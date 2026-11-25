@@ -54,6 +54,43 @@ pub(super) fn fifo_positions(
     Ok(positions)
 }
 
+/// Visit maximal constant-allocation intervals inside one public mark cell.
+/// FIFO positions are sorted and disjoint by construction in fifo_positions.
+pub(super) fn visit_fifo_allocations(
+    positions: &[(i64, i64)],
+    mut lower: i64,
+    upper: Option<i64>,
+    limit: usize,
+    mut visit: impl FnMut(i64, Option<i64>, Vec<i64>) -> Result<()>,
+) -> Result<()> {
+    let mut next_order = 0;
+    for _ in 0..limit {
+        let mut end = upper;
+        while let Some(&(ahead, remaining)) = positions.get(next_order) {
+            // An order changes its allocation at ahead+1 through ahead+remaining.
+            if remaining == 0 || lower.saturating_sub(ahead) >= remaining {
+                next_order += 1;
+                continue;
+            }
+            let unchanged_through = ahead.max(lower);
+            end = Some(upper.map_or(unchanged_through, |hi| hi.min(unchanged_through)));
+            break;
+        }
+        let fills = positions
+            .iter()
+            .map(|&(ahead, remaining)| fifo_fill_lots(lower, ahead, remaining))
+            .collect();
+        visit(lower, end, fills)?;
+        if end == upper {
+            return Ok(());
+        }
+        lower = end
+            .and_then(|hi| hi.checked_add(1))
+            .ok_or("sweep threshold overflow")?;
+    }
+    Err("physical sweep regions exceed construction capacity".into())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OrderKey {
     pub id: u64,

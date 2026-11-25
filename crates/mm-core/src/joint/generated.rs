@@ -2867,93 +2867,27 @@ fn physical_drafts(
                         let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>, i64), Vec<f64>> =
                             BTreeMap::new();
                         for (starts, hypotheses) in &allocation_hypotheses {
-                            let edges = &g.schema.trade_lots;
-                            let bin_lo = bin.checked_sub(1).map_or(1, |i| edges[i]);
-                            let bin_hi = edges.get(bin).map(|edge| edge - 1);
-                            // Only enumerate queue changes inside this receipt bin. A singleton
-                            // lot bin has just one sweep, however large the resting order is.
-                            if bin_hi.is_some_and(|hi| hi < bin_lo) {
-                                continue;
-                            }
-                            let mut changes = Vec::with_capacity(starts.len());
-                            for &(ahead, quantity) in starts {
-                                if quantity == 0 {
-                                    continue;
-                                }
-                                let last = ahead
-                                    .checked_add(quantity)
-                                    .ok_or("sweep threshold overflow")?;
-                                let hi = bin_hi.map_or(last, |v| v.min(last));
-                                let first = ahead + 1; // quantity > 0 and last was checked
-                                let Some(after_start) = bin_lo.checked_add(1) else { continue };
-                                let lo = first.max(after_start);
-                                if lo <= hi {
-                                    changes.push((lo, hi));
-                                }
-                            }
-                            changes.sort_unstable();
-                            let mut last_change = bin_lo;
-                            let mut region_count = 1usize;
-                            changes.retain_mut(|(first, last)| {
-                                if last_change >= *last {
-                                    return false;
-                                }
-                                *first = (*first).max(last_change + 1);
-                                last_change = *last;
-                                true
-                            });
-                            for &(first, last) in &changes {
-                                let count = usize::try_from(last - first + 1)
-                                    .map_err(|_| "sweep region count overflow")?;
-                                region_count = region_count.checked_add(count)
-                                    .filter(|&n| n <= limit)
-                                    .ok_or("physical sweep regions exceed construction capacity")?;
-                            }
-                            let mut breaks = std::iter::once(bin_lo)
-                                .chain(changes.into_iter().flat_map(|(first, last)| first..=last))
-                                .peekable();
-                            let cells = &public_cells[channel][bin];
-                            let mut public_index = 0;
-                            while let Some(from) = breaks.next() {
-                                let hi = breaks.peek().map(|next| next - 1).or(bin_hi);
-                                while let Some(cell) = cells.get(public_index) {
-                                    if hi.is_some_and(|end| end < cell.lower) {
-                                        break;
-                                    }
-                                    let lo = from.max(cell.lower);
-                                    let end = hi.into_iter().chain(cell.upper).min();
-                                    let probability = if lo == cell.lower && end == cell.upper {
-                                        cell.probability
-                                    } else {
-                                        p.channels[channel].marks.quantity_interval_mass_below_range(0, lo, end)?
-                                    };
-                                    if probability > 0.0 {
-                                        let fills = starts
-                                            .iter()
-                                            .map(|(ahead, quantity)| {
-                                                super::market::fifo_fill_lots(from, *ahead, *quantity)
-                                            })
-                                            .collect();
-                                        let probabilities = merged
-                                            .entry((fills, lo, end, cell.lower))
-                                            .or_insert_with(|| vec![0.0; g.hidden()]);
-                                        for &theta in hypotheses {
-                                            probabilities[theta] = probability;
+                            for cell in &public_cells[channel][bin] {
+                                super::market::visit_fifo_allocations(
+                                    starts, cell.lower, cell.upper, limit, |lo, end, fills| {
+                                        let probability = if lo == cell.lower && end == cell.upper {
+                                            cell.probability
+                                        } else {
+                                            p.channels[channel].marks.quantity_interval_mass_below_range(0, lo, end)?
+                                        };
+                                        if probability > 0.0 {
+                                            let probabilities = merged.entry((fills, lo, end, cell.lower))
+                                                .or_insert_with(|| vec![0.0; g.hidden()]);
+                                            for &theta in hypotheses {
+                                                probabilities[theta] = probability;
+                                            }
+                                            if merged.len() > limit {
+                                                return Err("sweep memory resolution exceeds physical row capacity".into());
+                                            }
                                         }
-                                        if merged.len() > limit {
-                                            return Err(
-                                            "sweep memory resolution exceeds physical row capacity"
-                                                .into(),
-                                        );
-                                        }
+                                        Ok(())
                                     }
-                                    if end == cell.upper {
-                                        public_index += 1;
-                                    }
-                                    if end == hi {
-                                        break;
-                                    }
-                                }
+                                )?;
                             }
                         }
                         for ((fills, lower, upper, public_mark_lots), probabilities) in merged {
