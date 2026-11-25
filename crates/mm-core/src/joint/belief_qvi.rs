@@ -6750,7 +6750,7 @@ impl JointMarkWealth {
 type QuantityCells =
     std::collections::BTreeMap<(String, i8), (usize, std::collections::BTreeSet<i64>)>;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ArrivalMark {
     Public(String, SweepQuantity),
     Other(String),
@@ -7267,9 +7267,9 @@ impl JointKernel<'_> {
     /// Emission weights per second. The split step first races existing
     /// anonymous receipts, then propagates other channels conditional on no
     /// such receipt. Without a step, every channel uses its point intensity.
-    fn predicted_emissions(
+    fn predicted_emissions<'b>(
         &self,
-        state: &JointPosterior,
+        branches: impl IntoIterator<Item = &'b JointBranch>,
         flow: &str,
         step: Option<f64>,
         emitted: Emitted,
@@ -7392,7 +7392,7 @@ impl JointKernel<'_> {
                 })?;
             Ok(())
         };
-        for branch in &state.branches {
+        for branch in branches {
             if emitted == Emitted::Notifications {
                 emit_other(branch, &mut groups)?;
                 continue;
@@ -8297,17 +8297,31 @@ impl JointKernel<'_> {
                 let mut absorbed = MarkedArrivals::new();
                 let mut measure = JointBranchMeasure::new(self.law.maximum_branches).retain_bounded();
                 {
+                    let mut notification_rows = std::collections::HashMap::new();
                     let mut sink = |current: &JointPosterior, weight: f64| -> Result<()> {
-                        if weight > 0.0 {
-                                for (label, rows) in self.predicted_emissions(current, flow, None, Emitted::Notifications)? {
-                                    let entry = absorbed.entry(label).or_default();
-                                    for mut row in rows {
-                                        row.mass = positive_product(row.mass, weight)?;
-                                        if row.mass > 0.0 {
-                                            entry.push(row);
-                                        }
-                                    }
+                        if weight == 0.0 { return Ok(()); }
+                        for branch in &current.branches {
+                            qvi::check_decision_deadline()?;
+                            let mut unit = branch.clone();
+                            unit.mass = 1.0;
+                            let key = serde_json::to_vec(&unit).map_err(|e| e.to_string())?;
+                            let cache_room = notification_rows.len() < self.law.maximum_branches;
+                            let generated;
+                            let marks = match notification_rows.entry(key) {
+                                std::collections::hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    generated = self.predicted_emissions(std::iter::once(&unit), flow, None, Emitted::Notifications)?;
+                                    if cache_room { &*entry.insert(generated) } else { &generated }
                                 }
+                            };
+                            for (label, rows) in marks {
+                                let entry = absorbed.entry(label.clone()).or_default();
+                                for row in rows {
+                                    let mut row = row.clone();
+                                    row.mass = positive_product(positive_product(row.mass, branch.mass)?, weight)?;
+                                    if row.mass > 0.0 { entry.push(row); }
+                                }
+                            }
                         }
                         Ok(())
                     };
@@ -8332,7 +8346,7 @@ impl JointKernel<'_> {
                 // Count rows carry the label-specific, time-averaged first
                 // receipt density of the PGF split over this interval.
                 if endpoint.branches.iter().any(|branch| !branch.unnotified.is_empty()) {
-                    for (label, branches) in self.predicted_emissions(&endpoint, flow, Some(sub), Emitted::Counts)? {
+                    for (label, branches) in self.predicted_emissions(&endpoint.branches, flow, Some(sub), Emitted::Counts)? {
                         let entry = absorbed.entry(label).or_default();
                         for mut row in branches {
                             row.mass = positive_product(row.mass, sub)?;
