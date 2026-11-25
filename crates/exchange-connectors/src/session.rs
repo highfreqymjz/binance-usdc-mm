@@ -1044,7 +1044,7 @@ impl Session {
                     };
                     stamp(Mark::Qvi);
                     if assessment.readiness.admits_send() {
-                        engine.decide_continuous(received, now_ns)?;
+                        engine.commit_assessed_decision(assessment, received)?;
                         self.proposals.set(self.proposals.get() + 1);
                         stamp(Mark::Proposal);
                         stamp(Mark::Admit);

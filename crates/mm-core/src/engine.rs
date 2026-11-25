@@ -8492,6 +8492,31 @@ impl Engine {
         }
         Ok(())
     }
+    /// Commit an admitted assessment through the normal WAL decision checks.
+    pub fn commit_assessed_decision(
+        &mut self,
+        proposal: crate::joint::qvi_runtime::Proposal,
+        delivered: Delivered,
+    ) -> Result<()> {
+        let now_ns = proposal.now_ns;
+        if !proposal.readiness.admits_send() {
+            return Err("refused assessment cannot prepare a decision".into());
+        }
+        if proposal.engine_sequence != self.state.sequence {
+            self.decide_continuous(delivered, now_ns)?;
+            return Ok(());
+        }
+        let result = self.apply(Event::ContinuousDecision {
+            proposal: Box::new(proposal),
+            delivered: delivered.clone(),
+        });
+        if let Err(reason) = &result
+            && crate::joint::qvi::compute_deadline(reason)
+        {
+            self.apply(Event::ContinuousComputeDeadline { delivered, now_ns })?;
+        }
+        result.map(|_| ())
+    }
     pub fn record_continuous_assessment(
         &mut self,
         proposal: crate::joint::qvi_runtime::Proposal,
