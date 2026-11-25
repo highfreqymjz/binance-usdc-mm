@@ -1997,6 +1997,7 @@ struct PhysicalDraft {
     base: String,
     channel: usize,
     sweep: Option<crate::joint::belief_qvi::SweepQuantity>,
+    public_mark_lots: Option<i64>,
     transition: Transition,
     guard: Vec<(usize, CommandEffect)>,
     priority: Vec<usize>,
@@ -2733,6 +2734,7 @@ fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<Ph
                 base: String::new(),
                 channel: 0,
                 sweep: None,
+                public_mark_lots: None,
                 transition,
                 guard: vec![(command, CommandEffect::NotEffective)],
                 priority: vec![],
@@ -2752,42 +2754,11 @@ fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<Ph
     }
     Ok(out)
 }
-/// Largest contiguous cell satisfying the declared error at the compiled
-/// lower-end jump. Try the unbounded remainder first; finite cuts use
-/// monotonicity, not iteration over every possible exchange quantity.
-fn sweep_cell_end(
-    channel: &crate::joint::hawkes::Channel,
-    beta: f64,
-    lo: i64,
-    hi: Option<i64>,
-    tolerance: f64,
-) -> Result<Option<i64>> {
-    let shift = beta * channel.excitation_strength(lo)?;
-    let fits =
-        |end| -> Result<bool> { Ok(channel.excitation_error(lo, end, beta, shift)? <= tolerance) };
-    if fits(hi)? {
-        return Ok(hi);
-    }
-    if !fits(Some(lo))? {
-        return Err("sweep jump tolerance below singleton floating point enclosure".into());
-    }
-    let mut left = lo;
-    let mut right = hi.unwrap_or(i64::MAX);
-    while left < right {
-        let width = right - left;
-        let mid = left + width / 2 + width % 2;
-        if fits(Some(mid))? {
-            left = mid;
-        } else {
-            right = mid - 1;
-        }
-    }
-    Ok(Some(left))
-}
 fn physical_drafts(
     g: &Generator,
     mode: &CatalogMode,
     queue_ahead_by_theta: &[Vec<i64>],
+    public_cells: &[Vec<Vec<super::hawkes::SweepCell>>],
 ) -> Result<Vec<PhysicalDraft>> {
     let joint = g
         .joint
@@ -2881,34 +2852,19 @@ fn physical_drafts(
                     // Equal FIFO thresholds induce the same allocation for every trade size.
                     let mut allocation_hypotheses = BTreeMap::<Vec<(i64, i64)>, Vec<usize>>::new();
                     for (theta, queue_ahead) in queue_ahead_by_theta.iter().enumerate() {
-                        let mut ahead = 0i64;
-                        let mut reducible = (-i64::from(side) * mode.inventory_lots).max(0);
-                        let mut starts = Vec::with_capacity(priority.len());
-                        for (rank, slot) in priority.iter().enumerate() {
-                            let (mut quantity, _) = quantities[*slot];
-                            if matches!(
-                                mode.sides[*slot].1,
-                                SideState::Order {
-                                    reduce_only: true,
-                                    ..
-                                }
-                            ) {
-                                quantity = quantity.min(reducible);
-                                reducible -= quantity;
-                            }
-                            let volume = queue_ahead[cells[rank]]
-                                .checked_add(ahead)
-                                .and_then(|volume| volume.checked_add(depth_ahead(cells[rank])))
-                                .ok_or("queue volume overflow")?;
-                            starts.push((volume, quantity));
-                            ahead = ahead
-                                .checked_add(quantity)
-                                .ok_or("own sweep volume overflow")?;
-                        }
+                        let orders = priority.iter().zip(cells.iter()).map(|(&slot, &cell)| {
+                            let external = queue_ahead[cell].checked_add(depth_ahead(cell))
+                                .ok_or("external queue volume overflow")?;
+                            let reduce_only = matches!(
+                                mode.sides[slot].1, SideState::Order { reduce_only: true, .. }
+                            );
+                            Ok((external, quantities[slot].0, reduce_only))
+                        });
+                        let starts = super::market::fifo_positions(side, mode.inventory_lots, orders)?;
                         allocation_hypotheses.entry(starts).or_default().push(theta);
                     }
                     for bin in 0..=g.schema.trade_lots.len() {
-                        let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>), Vec<f64>> =
+                        let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>, i64), Vec<f64>> =
                             BTreeMap::new();
                         for (starts, hypotheses) in &allocation_hypotheses {
                             let edges = &g.schema.trade_lots;
@@ -2956,29 +2912,30 @@ fn physical_drafts(
                             let mut breaks = std::iter::once(bin_lo)
                                 .chain(changes.into_iter().flat_map(|(first, last)| first..=last))
                                 .peekable();
+                            let cells = &public_cells[channel][bin];
+                            let mut public_index = 0;
                             while let Some(from) = breaks.next() {
                                 let hi = breaks.peek().map(|next| next - 1).or(bin_hi);
-                                let mut lo = from;
-                                loop {
-                                    let end = sweep_cell_end(
-                                        &p.channels[channel],
-                                        p.beta[0],
-                                        lo,
-                                        hi,
-                                        joint.maximum_sweep_jump_error,
-                                    )?;
-                                    let probability = p.channels[channel]
-                                        .marks
-                                        .quantity_interval_mass_below_range(0, lo, end)?;
+                                while let Some(cell) = cells.get(public_index) {
+                                    if hi.is_some_and(|end| end < cell.lower) {
+                                        break;
+                                    }
+                                    let lo = from.max(cell.lower);
+                                    let end = hi.into_iter().chain(cell.upper).min();
+                                    let probability = if lo == cell.lower && end == cell.upper {
+                                        cell.probability
+                                    } else {
+                                        p.channels[channel].marks.quantity_interval_mass_below_range(0, lo, end)?
+                                    };
                                     if probability > 0.0 {
                                         let fills = starts
                                             .iter()
                                             .map(|(ahead, quantity)| {
-                                                (from - *ahead).clamp(0, *quantity)
+                                                super::market::fifo_fill_lots(from, *ahead, *quantity)
                                             })
                                             .collect();
                                         let probabilities = merged
-                                            .entry((fills, lo, end))
+                                            .entry((fills, lo, end, cell.lower))
                                             .or_insert_with(|| vec![0.0; g.hidden()]);
                                         for &theta in hypotheses {
                                             probabilities[theta] = probability;
@@ -2990,16 +2947,16 @@ fn physical_drafts(
                                         );
                                         }
                                     }
+                                    if end == cell.upper {
+                                        public_index += 1;
+                                    }
                                     if end == hi {
                                         break;
                                     }
-                                    lo = end
-                                        .and_then(|q| q.checked_add(1))
-                                        .ok_or("cannot represent tail excitation partition")?;
                                 }
                             }
                         }
-                        for ((fills, lower, upper), probabilities) in merged {
+                        for ((fills, lower, upper, public_mark_lots), probabilities) in merged {
                             let mut transition = Transition::new(g, mode);
                             let mut legs = Vec::new();
                             let mut removals = Vec::new();
@@ -3046,6 +3003,7 @@ fn physical_drafts(
                                     label,
                                     base,
                                     channel,
+                                    public_mark_lots: Some(public_mark_lots),
                                     sweep: Some(crate::joint::belief_qvi::SweepQuantity {
                                         channel,
                                         side: -side,
@@ -3115,6 +3073,7 @@ fn physical_drafts(
                         base: outcome.public_label.clone().unwrap_or_default(),
                         channel: 0,
                         sweep: None,
+                        public_mark_lots: None,
                         transition,
                         guard: vec![(command, CommandEffect::Effective)],
                         priority: vec![],
@@ -3331,6 +3290,7 @@ pub struct GeneratedOperator<'a> {
     catalog: Catalog,
     hawkes: crate::joint::shared::Shared<Parameters>,
     queue_ahead_by_theta: Vec<Vec<i64>>,
+    public_cells: Vec<Vec<Vec<super::hawkes::SweepCell>>>,
     tick_lot: f64,
     end: f64,
     /// The h × h zero matrix every mark starts its kernel and wealth from,
@@ -3387,6 +3347,7 @@ impl<'a> GeneratedOperator<'a> {
             market,
             catalog,
             hawkes: crate::joint::shared::Shared::new(physical_hawkes.clone()),
+            public_cells: super::hawkes::public_sweep_cells(physical_hawkes, &g.schema.trade_lots, joint.maximum_sweep_jump_error, joint.options.maximum_outcomes)?,
             queue_ahead_by_theta,
             tick_lot,
             end,
@@ -3399,7 +3360,7 @@ impl<'a> GeneratedOperator<'a> {
         Ok(ModeDrafts {
             actions: action_drafts(g, &self.catalog, mode)?,
             progress: progress_drafts(g, mode)?,
-            physical: physical_drafts(g, mode, &self.queue_ahead_by_theta)?,
+            physical: physical_drafts(g, mode, &self.queue_ahead_by_theta, &self.public_cells)?,
             local: local_drafts(g, mode)?,
         })
     }
@@ -3719,8 +3680,7 @@ impl<'a> GeneratedOperator<'a> {
                 wealth: self.zero.clone(),
                 reset,
             });
-            if let Some(interval) = event.sweep {
-                let quantity = interval.lower;
+            if let Some(quantity) = event.public_mark_lots {
                 received.push((
                     label.clone(),
                     event.channel,

@@ -243,6 +243,89 @@ impl Channel {
         range.mul(Interval::point(beta))
     }
 }
+/// Largest contiguous cell satisfying the declared error at the compiled
+/// lower-end jump. Try the unbounded remainder first; finite cuts use
+/// monotonicity, not iteration over every possible exchange quantity.
+fn sweep_cell_end(
+    channel: &Channel,
+    beta: f64,
+    lo: i64,
+    hi: Option<i64>,
+    tolerance: f64,
+) -> Result<Option<i64>> {
+    let shift = beta * channel.excitation_strength(lo)?;
+    let fits =
+        |end| -> Result<bool> { Ok(channel.excitation_error(lo, end, beta, shift)? <= tolerance) };
+    if fits(hi)? {
+        return Ok(hi);
+    }
+    if !fits(Some(lo))? {
+        return Err("sweep jump tolerance below singleton floating point enclosure".into());
+    }
+    let mut left = lo;
+    let mut right = hi.unwrap_or(i64::MAX);
+    while left < right {
+        let width = right - left;
+        let mid = left + width / 2 + width % 2;
+        if fits(Some(mid))? {
+            left = mid;
+        } else {
+            right = mid - 1;
+        }
+    }
+    Ok(Some(left))
+}
+/// A partition of the public trade mark, constructed once per generator.
+pub(super) struct SweepCell {
+    pub lower: i64,
+    pub upper: Option<i64>,
+    pub probability: f64,
+}
+
+pub(super) fn public_sweep_cells(
+    parameters: &Parameters,
+    receipt_edges: &[i64],
+    tolerance: f64,
+    limit: usize,
+) -> Result<Vec<Vec<Vec<SweepCell>>>> {
+    let mut channels = Vec::new();
+    for channel in &parameters.channels {
+        let mut bins = Vec::new();
+        let mut count = 0usize;
+        for bin in 0..=receipt_edges.len() {
+            let mut lower = bin.checked_sub(1).map_or(1, |i| receipt_edges[i]);
+            let upper = receipt_edges.get(bin).map(|edge| edge - 1);
+            let mut cells = Vec::new();
+            while upper.is_none_or(|end| lower <= end) {
+                let end = sweep_cell_end(channel, parameters.beta[0], lower, upper, tolerance)?;
+                let probability = channel
+                    .marks
+                    .quantity_interval_mass_below_range(0, lower, end)?;
+                if probability > 0.0 {
+                    if count == limit {
+                        return Err("public sweep cells exceed physical row capacity".into());
+                    }
+                    cells.push(SweepCell {
+                        lower,
+                        upper: end,
+                        probability,
+                    });
+                    count += 1;
+                }
+                if end == upper {
+                    break;
+                }
+                lower = end
+                    .and_then(|q| q.checked_add(1))
+                    .ok_or("public sweep quantity overflow")?;
+            }
+            bins.push(cells);
+        }
+        channels.push(bins);
+    }
+    Ok(channels)
+}
+
 /// Unit convention (normalised kernel, final design §5.1):
 ///   phi_ejk(t) = A_ejk * beta_k * g * exp(-beta_k t),
 ///   h_jk(t+dt) = exp(-beta_k dt) h_jk(t) + beta_k * g(mark),

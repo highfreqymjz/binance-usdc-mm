@@ -13,6 +13,47 @@ use std::collections::{BTreeMap, BTreeSet};
 /// track explicit out-of-support mass account for it; everyone else fails
 /// closed on it.
 pub const UNKNOWN_DEPTH: &str = "service reaches unknown depth: expand support";
+/// Quantity served by one common aggressor mark at a FIFO position, in lots.
+/// The caller supplies nonnegative queue volume and remaining order quantity.
+pub(super) fn fifo_fill_lots(sweep: i64, ahead: i64, remaining: i64) -> i64 {
+    sweep.saturating_sub(ahead).clamp(0, remaining)
+}
+
+/// Assign absolute sweep thresholds in price-time order. Each input contains
+/// external lots ahead, own remaining lots and the venue reduce-only flag.
+/// A later order can only execute after all earlier executable lots.
+pub(super) fn fifo_positions(
+    side: i8,
+    inventory: i64,
+    orders: impl IntoIterator<Item = Result<(i64, i64, bool)>>,
+) -> Result<Vec<(i64, i64)>> {
+    let mut reducible = (-i128::from(side) * i128::from(inventory)).max(0);
+    let mut own_ahead = 0i64;
+    let mut external_ahead = 0;
+    let mut positions = Vec::new();
+    for order in orders {
+        let (external, remaining, reduce_only) = order?;
+        if external < 0 || remaining < 0 {
+            return Err("negative FIFO queue volume".into());
+        }
+        external_ahead = external_ahead.max(external);
+        let ahead = own_ahead
+            .checked_add(external_ahead)
+            .ok_or("queue volume overflow")?;
+        let quantity = if reduce_only {
+            i128::from(remaining).min(reducible) as i64
+        } else {
+            remaining
+        };
+        reducible = (reducible - i128::from(quantity)).max(0);
+        own_ahead = own_ahead
+            .checked_add(quantity)
+            .ok_or("own sweep volume overflow")?;
+        positions.push((ahead, quantity));
+    }
+    Ok(positions)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OrderKey {
     pub id: u64,
@@ -279,7 +320,7 @@ impl Market {
             .sum()
     }
     fn consume(&mut self, side: i8, quantity: i64) -> Result<()> {
-        let mut left = quantity;
+        let mut served = 0;
         let prices: Vec<i64> = if side == 1 {
             self.bids.keys().rev().copied().collect()
         } else {
@@ -294,7 +335,7 @@ impl Market {
             let level = book.get_mut(&price).ok_or("missing queue")?;
             let mut executed = 0_i64;
             for segment in &mut level.segments {
-                let n = left.min(segment.quantity);
+                let n = fifo_fill_lots(quantity, served, segment.quantity);
                 if n == 0 {
                     break;
                 }
@@ -307,19 +348,19 @@ impl Market {
                         time: self.time,
                     });
                 }
-                left -= n;
+                served += n;
                 segment.quantity -= n;
                 executed = executed.checked_add(n).ok_or("service overflow")?;
             }
             let total = self.trades.entry(format!("{side}:{price}")).or_default();
             *total = total.checked_add(executed).ok_or("trade total overflow")?;
             level.segments.retain(|s| s.quantity > 0);
-            if left == 0 {
+            if served == quantity {
                 break;
             }
         }
         book.retain(|_, l| !l.segments.is_empty());
-        if left > 0 {
+        if served < quantity {
             return Err(UNKNOWN_DEPTH.into());
         }
         self.best()?;
