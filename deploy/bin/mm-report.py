@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarize one shadow run directory; optionally pack the result bundle.
 
-usage: mm-report.py RUN_DIR [--bin exchange-offline] [--out DIR] [--pack]
+usage: mm-report.py RUN_DIR [--bin exchange-connectors] [--out DIR] [--pack]
 
 Reads (never writes) RUN_DIR: config.json, runlog/, both alerts files, report.json,
 the WAL files' sizes and archive/. Writes DIR/summary.md and DIR/summary.json
@@ -496,7 +496,7 @@ def markdown(s):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("run_dir")
-    ap.add_argument("--bin", help="exchange-offline binary: also run wal-verify and evidence-report")
+    ap.add_argument("--bin", help="exchange-connectors binary: also run wal-verify and evidence-report")
     ap.add_argument("--out")
     ap.add_argument("--pack", action="store_true", help="also write OUT.tar.gz (summaries, runlog, alerts)")
     a = ap.parse_args(argv)

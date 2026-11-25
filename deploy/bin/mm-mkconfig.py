@@ -310,7 +310,10 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
     if not isinstance(value, dict):
         raise Refused("Shadow mandate must be an object")
     fields = set(value)
-    required = MANDATE_VALUES | MANDATE_AUTHORIZATION
+    # A net quantity ceiling is an optional additional authorization. Leaving
+    # it out lets the account's live margin and the venue's quantity rules
+    # determine the feasible inventory domain.
+    required = (MANDATE_VALUES - {"max_absolute_quantity_atoms"}) | MANDATE_AUTHORIZATION
     utility = value.get("utility")
     if utility is not None:
         if not isinstance(utility, dict) or set(utility) != {"eta", "reference_equity_product_atoms"}:

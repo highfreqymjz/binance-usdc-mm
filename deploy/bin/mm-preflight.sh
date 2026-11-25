@@ -2,14 +2,14 @@
 # Pre-launch checks of a server for the shadow service, one PASS/FAIL
 # line each; exit 1 if any check fails.
 #
-# usage: mm-preflight.sh [--bin BIN] [--offline-bin BIN] [--repo DIR] [--state-root /var/lib/mm]
+# usage: mm-preflight.sh [--bin BIN] [--repo DIR] [--state-root /var/lib/mm]
 #          [--instances 1] [--gb-per-instance 70] [--census-gb 0]
 #          [--bench-records 100000] [--require-records-per-s 6400]
 #          [--user mm] [--prefix /opt/mm]
 #
 # Run it with sudo from the repository. As root it only reads system state and
 # switches user: wal-bench runs as the service user --user, with the installed
-# offline binary when present. Without root it runs as the caller.
+# runtime binary. Without root it runs as the caller.
 #
 #   time       chronyc tracking (leap status normal, |offset| <= 0.1 s) or, without
 #              chrony, timedatectl NTPSynchronized=yes
@@ -19,16 +19,14 @@
 #   fds        hard open-file limit >= 4096 and fs.file-max >= 65536 (the unit sets
 #              LimitNOFILE=65536)
 #   python3    >= 3.9 (mm-mkconfig, mm-report, the wrappers)
-#   binaries   BIN and OFFLINE_BIN start on this host (--help, no network)
-#   wal-bench  exchange-offline wal-bench on --state-root, the disk the WALs will use; it must
+#   binaries   BIN starts on this host (--help, no network)
+#   wal-bench  exchange-connectors wal-bench on --state-root, the disk the WALs will use; it must
 #              reach --require-records-per-s (default 6400: twice the 3 200/s bursts
 #              historically observed on a different venue; remeasure for Binance) and it removes its files afterwards
 set -uo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 bin=
-offline_bin=
-offline_bin_explicit=0
 state_root=/var/lib/mm
 instances=1
 gb_per_instance=70
@@ -40,7 +38,6 @@ prefix=/opt/mm
 while (($#)); do
   case $1 in
     --bin) bin=$2; shift ;;
-    --offline-bin) offline_bin=$2; offline_bin_explicit=1; shift ;;
     --repo) repo=$2; shift ;;
     --state-root) state_root=$2; shift ;;
     --instances) instances=$2; shift ;;
@@ -55,10 +52,9 @@ while (($#)); do
   esac
   shift
 done
-bin=${bin:-${CARGO_TARGET_DIR:-$repo/target}/release/exchange-connectors}
-if ((offline_bin_explicit == 0)); then
-  offline_bin=${CARGO_TARGET_DIR:-$repo/target}/release/exchange-offline
-  if [[ -x $prefix/bin/exchange-offline ]]; then offline_bin=$prefix/bin/exchange-offline; fi
+if [[ -z $bin ]]; then
+  bin=$prefix/current/bin/exchange-connectors
+  [[ -x $bin ]] || bin=${CARGO_TARGET_DIR:-$repo/target}/release/exchange-connectors
 fi
 
 failed=0
@@ -130,22 +126,17 @@ else
   fail python3 "python3 >= 3.9 not found (got '${version:-none}')"
 fi
 
-# binaries: both start and print their command list (no network)
-if [[ ! -x $bin || ! -x $offline_bin ]]; then
-  fail binaries "need live binary $bin and offline binary $offline_bin (pass --bin/--offline-bin)"
-elif "$bin" --help >/dev/null 2>&1 && "$offline_bin" --help >/dev/null 2>&1; then
-  pass binaries "$bin and $offline_bin start"
+# Check that the installed runtime exposes the mandatory WAL benchmark.
+if "$bin" --venue binance --symbol BTCUSDC wal-bench --help >/dev/null 2>&1; then
+  pass binaries "$bin starts"
 else
-  fail binaries "$bin or $offline_bin does not start on this host"
+  fail binaries "$bin cannot run wal-bench"
 fi
 
-# wal-bench: the explicitly offline operator binary, as the user that writes
-# the WALs. The live service executable does not contain offline subcommands.
-bench_bin=$offline_bin
-bench=("$bench_bin" --venue binance --symbol BTCUSDC wal-bench --dir "$state_root"
+bench=("$bin" --venue binance --symbol BTCUSDC wal-bench --dir "$state_root"
   --records "$bench_records" --require-records-per-s "$require_rate")
-if [[ ! -x $bench_bin ]]; then
-  fail wal-bench "$offline benchmark binary $bench_bin not found"
+if [[ ! -x $bin ]]; then
+  fail wal-bench "benchmark binary $bin not found"
 elif [[ ! -d $state_root ]]; then
   fail wal-bench "$state_root is missing; create it (mm-install.sh)"
 elif ((EUID == 0)) && ! id -u "$user" >/dev/null 2>&1; then

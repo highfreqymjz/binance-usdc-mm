@@ -103,14 +103,13 @@ def main():
     parser.add_argument("--target", required=True,
                         choices=("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"))
     parser.add_argument("--glibc", required=True)
-    parser.add_argument("binaries", nargs="+", type=Path)
+    parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     version(args.glibc)
     data = {
         "schema": "mm-linux-abi-v1", "target_triple": args.target,
         "glibc_ceiling": args.glibc, "target_execution_verified": False,
-        "binaries": [inspect(path, args.readobj, args.target, args.glibc)
-                     for path in args.binaries],
+        "binaries": [inspect(args.binary, args.readobj, args.target, args.glibc)],
     }
     print(json.dumps(data, indent=2, sort_keys=True))
 

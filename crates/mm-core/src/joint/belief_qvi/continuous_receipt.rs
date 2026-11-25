@@ -529,9 +529,6 @@ impl JointKernel<'_> {
                 if !log_mass.is_finite() {
                     return Err(unsupported());
                 }
-                if weighted.len() >= self.law.maximum_branches {
-                    return Err(qvi::COMPUTE_DEADLINE.into());
-                }
                 let mut next = self.model.joint_point(&advanced, i, 1.0)?;
                 next.add_accrued_wealth(dt * constant(&f.wealth_rate[i])?)?;
                 weighted.push((log_mass, next));
@@ -551,7 +548,16 @@ impl JointKernel<'_> {
                 Ok(b)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut posterior = prior.with_branches(branches);
+        // Endpoint conditioning may create more atoms than the retained
+        // posterior budget. Apply the same explicit finite projection used by
+        // the other physical operators instead of treating that budget as a
+        // support theorem.
+        let mut retained = JointBranchMeasure::new(self.law.maximum_branches).retain_bounded();
+        for branch in branches {
+            retained.insert(branch)?;
+        }
+        let escaped = retained.escaped().upper;
+        let mut posterior = prior.with_branches(retained.into_belief());
         posterior.time = end;
         for &(axis, value) in observed {
             posterior.known_coordinates[axis] = value;
@@ -564,8 +570,16 @@ impl JointKernel<'_> {
             expected_wealth: joint_wealth(&posterior),
             posterior,
             log_likelihood,
-            operator_error: JointOperatorError::from_projection(None),
-            support_projection: None,
+            operator_error: JointOperatorError::from_projection((escaped > 0.0).then_some(
+                JointSupportProjection {
+                    upper_odds: Some(escaped.min(1.0)),
+                    public_count_ceiling: None,
+                },
+            )),
+            support_projection: (escaped > 0.0).then_some(JointSupportProjection {
+                upper_odds: Some(escaped.min(1.0)),
+                public_count_ceiling: None,
+            }),
         })
     }
 }

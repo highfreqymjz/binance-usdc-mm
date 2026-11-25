@@ -1,5 +1,7 @@
 # 实时系统部署
 
+复用同一个目标、工具链和 `--target-dir` 保存增量编译缓存。本地保留带调试信息的可执行文件；打包脚本使用 LLVM 工具精简 staging 副本，再核验 ABI、计算最终 SHA。构建秒数和发布二进制字节数记录在 `build-provenance.json`。此构建配置的热路径性能仍待实机测量。
+
 最终发布包含单写者 Trader、无发送权限的 Learner、独立 watchdog，以及真实查询与只读监控入口。安装器须核验构建 SHA、清单、目标 Linux ABI、配置权限、磁盘空间和服务账户。模型由持续运行的 Calibration/Learning Core 实时预热、校准、优化并发布；回放、诊断冻结及离线复算工具从部署包和预检依赖删除。现有脚本与最终合同之间的差异见[状态](../docs/IMPLEMENTATION_STATUS.md)。
 
 Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real 独立核对授权文件的配置/二进制 SHA、账户、标的、期限和处置范围。授权文件位于 /etc/mm/<instance>.authorization.json，禁止组或其他用户写入。切换发布前先撤险、核账、确认残仓交接并停止旧服务。Trader 和 Learner 分配独立资源与权限，确认 Learner OOM 后 Trader 继续处理事实与保护。启动先恢复有效参数、统计、水位和待成熟真实订单标签，再对缺失或失效部分进行实时预热；模型就绪由证据与动作资格判定，而非固定时长。
@@ -8,14 +10,14 @@ Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real
 
 以下命令描述仓库现有打包工具。最终安装包对离线复算的依赖按删除清单移除。
 
-当前脚本仍编译并打包 `exchange-offline`。下方示例中的 `--model-release` 是现有打包器的可选参数。移除离线复算的发布依赖后，以实时 Learner 发布的策略及 Trader 的域内核验确认模型就绪。
+代码包不携带模型。模型就绪由实时 Learner 发布的版本及 Trader 对当前域的核验确定。
 
 ### 当前版本的不可变发布
 
 在与目标服务器 CPU/ABI 相容的 GNU Linux 构建机运行（`VERSION` 必须是已安装并批准的精确 Rust 版本，需同工具链的 `llvm-tools`）：
 
 ```sh
-deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION --model-release /absolute/model-release.json
+deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION
 # 将输出的 <sha> 整个目录传到目标机；保持其目录名。
 deploy/bin/mm-release-install.sh --release /absolute/upload/<sha>
 # 人工完成旧 Real 撤单、核账及退出，停止所有 mm units 后：
@@ -28,12 +30,12 @@ macOS 等开发机构建相同 GNU Linux 产物时，先在专用工具目录准
 ```sh
 deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION \
   --cross-zig --target x86_64-unknown-linux-gnu --glibc-version 2.39 \
-  --target-dir /absolute/linux-target --model-release /absolute/model-release.json
+  --target-dir /absolute/linux-target
 ```
 
-`2.39` 仅是已审计 Ubuntu 24.04 主机的实际 glibc；其他主机须先只读核验，不能把它作为通用默认值。脚本使用 `--locked --offline`，依赖必须已按 Cargo.lock 缓存。构建拒绝未提交或未跟踪源码，构建结束再次核对提交和工作树。`target_triple` 保持标准 Rust triple；Zig 的 glibc 后缀单独记录在 `build-provenance.json`，连同 host、Zig/cargo-zigbuild 版本一起被 manifest 覆盖。`abi.json` 从实际两份 ELF 读取 SHA、CPU、动态加载器、全部共享依赖及版本要求，并拒绝超过声明 glibc 上限的符号。
+`2.39` 仅是已审计 Ubuntu 24.04 主机的实际 glibc；其他主机须先只读核验，不能把它作为通用默认值。脚本使用 `--locked --offline`，依赖必须已按 Cargo.lock 缓存。构建拒绝未提交或未跟踪源码，构建结束再次核对提交和工作树。`target_triple` 保持标准 Rust triple；Zig 的 glibc 后缀单独记录在 `build-provenance.json`，连同 host、Zig/cargo-zigbuild 版本一起被 manifest 覆盖。`abi.json` 从发布副本中的唯一 ELF 读取 SHA、CPU、动态加载器、全部共享依赖及版本要求，并拒绝超过声明 glibc 上限的符号。
 
-manifest 覆盖全部二进制、启动器、systemd、构建/ABI 记录与可选模型。安装在锁内核验 SHA 目录、完整文件集合、无链接/特殊文件、可执行位、模型 SHA 和实际 ELF 架构；临时目录拷贝后再核验、fsync、原子发布。已存在的版本也重新检查每个文件，绝不覆盖。禁止活动服务期间切换。ABI 符号检查没有执行目标程序，也未证明目标主机具备全部依赖库；运行、最新模型资格和完整 Shadow 仍须目标机验收。省略 `--model-release` 会明确记录 `model_release_sha256=null`，不能把这类代码产物宣称为完整模型发布或完整 Shadow 验收。
+v2 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录。安装器在锁内核验清单 SHA、文件摘要、可执行权限与 ELF 架构，复核临时副本后原子发布。切换前必须停止相关服务。目标主机依赖、持久状态恢复和 Shadow 决策须在目标机分别验证。
 
 ### Real 启动授权文件
 

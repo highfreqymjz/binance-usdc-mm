@@ -10,11 +10,10 @@
 #          [--unit-dir /etc/systemd/system] [--config-dir /etc/mm] [--state-root /var/lib/mm]
 #          [--user mm] [--target-dir DIR]
 #
-# 1. build the default live binary and the explicitly feature-gated offline operator
-#    binary (skipped with --no-build; never as root);
+# 1. build the runtime binary (skipped with --no-build; never as root);
 # 2. install them under releases/<sha>/ (immutable), atomically switch
 #    $prefix/current -> releases/<sha>, install Shadow/Real/watchdog launchers,
-#    systemd units and the offline operator; no independent long-running
+#    systemd units; no independent long-running
 #    research collector;
 # 3. create the state, config, model and log directories when missing.
 # It never runs systemctl enable/start/restart, never deletes anything, never
@@ -74,26 +73,18 @@ mkdir_if_missing() { # mode dir [owned by the service user]
 }
 
 bin=$target/release/exchange-connectors
-offline_bin=$target/release/exchange-offline
 if ((build)); then
   if [[ $EUID -eq 0 ]] && ((!dry)); then
     echo "mm-install: not building as root. Build as your user first:" >&2
     echo "  cargo build --locked --release -p exchange-connectors" >&2
-    echo "  cargo build --locked --release -p exchange-connectors --no-default-features --features offline-tools --bin exchange-offline" >&2
     echo "then: sudo $0 --no-build" >&2
     exit 1
   fi
   run env CARGO_TARGET_DIR="$target" cargo build --locked --release -p exchange-connectors \
     --manifest-path "$repo/Cargo.toml"
-  run env CARGO_TARGET_DIR="$target" cargo build --locked --release -p exchange-connectors \
-    --no-default-features --features offline-tools --bin exchange-offline --manifest-path "$repo/Cargo.toml"
 fi
 if ((!dry)) && [[ ! -x $bin ]]; then
   echo "mm-install: $bin is missing; build it first (or pass --target-dir)" >&2
-  exit 1
-fi
-if ((!dry)) && [[ ! -x $offline_bin ]]; then
-  echo "mm-install: $offline_bin is missing; build it with --no-default-features --features offline-tools --bin exchange-offline" >&2
   exit 1
 fi
 if ! id -u "$user" >/dev/null 2>&1; then
@@ -109,7 +100,6 @@ trap 'rm -rf "$manifest_dir"' EXIT
 mkdir -p "$manifest_dir/bin"
 if ((!dry)); then
   install -m 0755 "$bin" "$manifest_dir/bin/exchange-connectors"
-  install -m 0755 "$offline_bin" "$manifest_dir/bin/exchange-offline"
 fi
 for f in mm-shadow-run mm-shadow-stop mm mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh; do
   install -m 0755 "$repo/deploy/bin/$f" "$manifest_dir/bin/$f"
@@ -235,7 +225,7 @@ Installed development-only Release $sha under $release_dir (nothing was enabled 
   $current -> $release_dir
 Next steps:
   sudo systemctl daemon-reload
-  (cd $repo && sudo deploy/bin/mm-preflight.sh --bin $current/bin/exchange-connectors --offline-bin $current/bin/exchange-offline --state-root $state_root)
+  (cd $repo && sudo deploy/bin/mm-preflight.sh --bin $current/bin/exchange-connectors --state-root $state_root)
   # one shadow instance (see $prefix/share/deploy/README.md):
   sudo -u $user mkdir -m 0750 $state_root/binance-BTCUSDC
   sudo -u $user $current/bin/exchange-connectors --venue binance --environment live --symbol BTCUSDC \\

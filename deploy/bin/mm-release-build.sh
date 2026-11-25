@@ -2,19 +2,18 @@
 # Build one immutable Linux release with a native or explicit Zig cross
 # toolchain (final design §15.6). Never build on the live server.
 #
-# usage: mm-release-build.sh --out DIR --toolchain VERSION [--model-release FILE]
+# usage: mm-release-build.sh --out DIR --toolchain VERSION
 #        [--target-dir DIR] [--cross-zig --target TRIPLE --glibc-version X.Y]
 #
-# Produces DIR/<release_sha>/ with bin/exchange-connectors, bin/exchange-offline,
+# Produces DIR/<release_sha>/ with bin/exchange-connectors,
 # the deploy launchers and manifest.json:
 #   source commit, clean-tree flag, Cargo.lock sha256, rustc version, target
-#   triple, binary sha256s, optional model_release sha256, built_at.
+#   triple, binary sha256s, built_at.
 # release_sha is the sha256 of manifest.json. Dynamic exchange facts are not
 # part of a release: the service queries them at start.
 set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 out=
-model=
 toolchain=
 target=${CARGO_TARGET_DIR:-$repo/target}
 triple=
@@ -23,7 +22,6 @@ glibc=
 while (($#)); do
   case $1 in
     --out) out=$2; shift ;;
-    --model-release) model=$2; shift ;;
     --toolchain) toolchain=$2; shift ;;
     --target-dir) target=$2; shift ;;
     --target) triple=$2; shift ;;
@@ -67,60 +65,61 @@ fi
 sysroot=$(rustc +"$toolchain" --print sysroot)
 readobj="$sysroot/lib/rustlib/$host/bin/llvm-readobj"
 [[ -x $readobj ]] || { echo "mm-release-build: pinned toolchain needs llvm-tools for ELF/ABI verification" >&2; exit 1; }
+strip_tool="$sysroot/lib/rustlib/$host/bin/llvm-strip"
+if [[ ! -x $strip_tool ]]; then
+  strip_tool=$(command -v llvm-strip || command -v rust-objcopy || true)
+fi
+[[ -x $strip_tool ]] || { echo "mm-release-build: LLVM strip or rust-objcopy is required for Linux ELF packaging" >&2; exit 1; }
+build_started=$SECONDS
 build_target=$triple
 [[ $cross == 0 ]] || build_target="$triple.$glibc"
 env CARGO_TARGET_DIR="$target" cargo +"$toolchain" "$build_command" --target "$build_target" --locked --offline --release -p exchange-connectors \
   --bin exchange-connectors --manifest-path "$repo/Cargo.toml"
-env CARGO_TARGET_DIR="$target" cargo +"$toolchain" "$build_command" --target "$build_target" --locked --offline --release -p exchange-connectors \
-  --no-default-features --features offline-tools --bin exchange-offline --manifest-path "$repo/Cargo.toml"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/bin" "$stage/systemd"
 install -m 0755 "$target/$triple/release/exchange-connectors" "$stage/bin/exchange-connectors"
-install -m 0755 "$target/$triple/release/exchange-offline" "$stage/bin/exchange-offline"
+build_elapsed=$((SECONDS - build_started))
+"$strip_tool" --strip-debug "$stage/bin/exchange-connectors"
 for f in mm-shadow-run mm-shadow-stop mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm mm-mkconfig.py mm-report.py mm-preflight.sh mm-release-manifest.py mm-release-install.sh; do
   install -m 0755 "$repo/deploy/bin/$f" "$stage/bin/$f"
 done
 for u in "$repo"/deploy/systemd/*.service; do
   install -m 0644 "$u" "$stage/systemd/"
 done
-model_sha=null
-if [[ -n $model ]]; then
-  install -m 0644 "$model" "$stage/model-release.json"
-  model_sha="\"$(sha "$stage/model-release.json")\""
-fi
 [[ $(git -C "$repo" rev-parse HEAD) == "$commit" && -z $(git -C "$repo" status --porcelain) ]] || { echo "mm-release-build: source changed during build" >&2; exit 1; }
 python3 -I "$repo/deploy/bin/mm-release-abi.py" --readobj "$readobj" --target "$triple" --glibc "$glibc" \
-  "$stage/bin/exchange-connectors" "$stage/bin/exchange-offline" > "$stage/abi.json"
-python3 -I - "$stage" "$host" "$cross" "$zig_version" "$zigbuild_version" "$build_target" <<'PY'
+  "$stage/bin/exchange-connectors" > "$stage/abi.json"
+python3 -I - "$stage" "$host" "$cross" "$zig_version" "$zigbuild_version" "$build_target" "$build_elapsed" <<'PY'
 import json, platform, sys
 from pathlib import Path
-stage, host, cross, zig, zigbuild, target = sys.argv[1:]
+stage, host, cross, zig, zigbuild, target, build_seconds = sys.argv[1:]
 data = {"schema": "mm-build-provenance-v1", "host_triple": host,
         "host_system": platform.system(), "cross_zig": cross == "1",
         "zig_version": zig or None, "cargo_zigbuild_version": zigbuild or None,
         "build_target": target, "cargo_locked": True, "cargo_offline": True,
+        "build_seconds": int(build_seconds),
+        "runtime_binary_bytes": {"exchange-connectors": (Path(stage) / "bin/exchange-connectors").stat().st_size},
         "target_runtime_verified": False}
 (Path(stage) / "build-provenance.json").write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
 PY
 python3 -I - "$stage" "$commit" "$clean" "$(sha "$repo/Cargo.lock")" "$(rustc +"$toolchain" -V)" \
-  "$triple" "$model_sha" <<'PY'
+  "$triple" <<'PY'
 import hashlib, json, os, sys, datetime
-stage, commit, clean, lock, rustc, triple, model = sys.argv[1:8]
+stage, commit, clean, lock, rustc, triple = sys.argv[1:]
 files = {}
 for root, _, names in os.walk(stage):
     for n in sorted(names):
         p = os.path.join(root, n)
         files[os.path.relpath(p, stage)] = hashlib.sha256(open(p, 'rb').read()).hexdigest()
 manifest = {
-    "schema": "mm-release-v1",
+    "schema": "mm-release-v2",
     "source_commit": commit,
     "source_clean": clean == "true",
     "cargo_lock_sha256": lock,
     "rustc": rustc,
     "target_triple": triple,
     "files": files,
-    "model_release_sha256": json.loads(model),
     "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
 open(os.path.join(stage, "manifest.json"), "w").write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")

@@ -172,7 +172,6 @@ pub mod watchdog;
 
 pub mod broker;
 
-#[cfg(feature = "offline-tools")]
 pub mod wal_bench;
 
 /// Extraction and statistical qualification of real own-order lifecycle

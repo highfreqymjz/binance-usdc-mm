@@ -361,7 +361,6 @@ enum Mode {
         note: String,
     },
     /// Check retained WAL frame hashes and stored checkpoint anchors.
-    #[cfg(feature = "offline-tools")]
     WalVerify {
         #[arg(long)]
         wal: PathBuf,
@@ -382,7 +381,6 @@ enum Mode {
     /// clock, exchange-minus-receive time, silences and rates per data
     /// category, faults. JSON on stdout, a summary on stderr; exits non-zero
     /// when the chain is damaged.
-    #[cfg(feature = "offline-tools")]
     EvidenceReport {
         #[arg(long)]
         wal: PathBuf,
@@ -409,7 +407,6 @@ enum Mode {
     /// commit, segment rotation) for --records records, then its files are
     /// removed. Prints a JSON report; exits non-zero below
     /// --require-records-per-s.
-    #[cfg(feature = "offline-tools")]
     WalBench {
         #[arg(long)]
         dir: PathBuf,
@@ -521,12 +518,9 @@ fn offline_command(command: &Mode) -> bool {
             | Mode::ScorePublicTrades { .. }
             | Mode::ForecastOrderAction { .. }
             | Mode::ExportTraining { .. }
-            | Mode::WalVerify { .. }
             | Mode::WalCheckpoint { .. }
-            | Mode::EvidenceReport { .. }
             | Mode::LearningReport { .. }
             | Mode::CompactLearning { .. }
-            | Mode::WalBench { .. }
     )
 }
 #[cfg(feature = "offline-tools")]
@@ -1408,7 +1402,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
-        #[cfg(feature = "offline-tools")]
         Mode::WalVerify { wal } => {
             let report = mm_core::engine::Engine::verify_offline(wal, cli.maximum_bytes)?;
             if report.instrument != cli.symbol {
@@ -1445,7 +1438,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        #[cfg(feature = "offline-tools")]
         Mode::EvidenceReport { wal } => {
             let report = exchange_connectors::evidence_report::run(
                 &exchange_connectors::evidence_report::Options {
@@ -1464,7 +1456,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        #[cfg(feature = "offline-tools")]
         Mode::WalBench {
             dir,
             records,

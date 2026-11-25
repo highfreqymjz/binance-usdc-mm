@@ -127,7 +127,6 @@
       "capital_product_atoms": 10000000,
       "protected_product_atoms": 0,
       "maximum_loss_product_atoms": 100000,
-      "max_absolute_quantity_atoms": 100000,
       "experiment_loss_product_atoms": 0,
       "provenance": "public-shadow-observation-only; PLACEHOLDER grid: rewrite limits with deploy/bin/mm-mkconfig.py from this symbol exchangeInfo before use",
       "expires_ns": null,

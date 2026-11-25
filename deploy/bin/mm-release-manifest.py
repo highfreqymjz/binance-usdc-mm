@@ -12,7 +12,7 @@ import struct
 import sys
 
 REQUIRED = {
-    "bin/exchange-connectors", "bin/exchange-offline",
+    "bin/exchange-connectors", "abi.json", "build-provenance.json",
     *("bin/" + name for name in (
         "mm", "mm-shadow-run", "mm-shadow-stop", "mm-real-run",
         "mm-real-stop", "mm-watchdog-run", "mm-watchdog-stop",
@@ -28,7 +28,7 @@ REQUIRED = {
 
 MANIFEST_FIELDS = {
     "schema", "source_commit", "source_clean", "cargo_lock_sha256", "rustc",
-    "target_triple", "files", "model_release_sha256", "built_at",
+    "target_triple", "files", "built_at",
 }
 
 
@@ -90,7 +90,7 @@ def verify(root, expected=None, machine=None, production=False):
     built_at = datetime.datetime.fromisoformat(data["built_at"].replace("Z", "+00:00"))
     if built_at.tzinfo is None:
         raise ValueError("release build timestamp must have an explicit UTC offset")
-    if data.get("schema") != "mm-release-v1":
+    if data.get("schema") != "mm-release-v2":
         raise ValueError("unknown release manifest schema")
     if production and data.get("source_clean") is not True:
         raise ValueError("production release requires a clean committed source tree")
@@ -99,8 +99,8 @@ def verify(root, expected=None, machine=None, production=False):
     if not isinstance(data["cargo_lock_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", data["cargo_lock_sha256"]):
         raise ValueError("invalid Cargo.lock identity")
     files = data.get("files")
-    if not isinstance(files, dict) or not REQUIRED <= files.keys():
-        raise ValueError("release omits required binaries, launchers or units")
+    if not isinstance(files, dict) or set(files) != REQUIRED:
+        raise ValueError("release must contain exactly the runtime files, ABI and build provenance")
     for name, value in files.items():
         path = PurePosixPath(name)
         if not name or not path.parts or path.is_absolute() or path.as_posix() != name or any(p in (".", "..") for p in path.parts):
@@ -121,17 +121,14 @@ def verify(root, expected=None, machine=None, production=False):
         expected_machine = {"x86_64": 62, "aarch64": 183}.get(arch)
         if expected_machine is None:
             raise ValueError(f"unsupported release CPU architecture: {arch}")
-        for name in ("exchange-connectors", "exchange-offline"):
-            with (root / "bin" / name).open("rb") as binary:
-                header = binary.read(20)
-            if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", header, 18)[0] != expected_machine:
-                raise ValueError(f"{name} is not a matching 64-bit Linux ELF binary")
+        name = "exchange-connectors"
+        with (root / "bin" / name).open("rb") as binary:
+            header = binary.read(20)
+        if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", header, 18)[0] != expected_machine:
+            raise ValueError(f"{name} is not a matching 64-bit Linux ELF binary")
     for name in REQUIRED:
         if name.startswith("bin/") and not (root / name).stat().st_mode & 0o111:
             raise ValueError(f"release entry is not executable: {name}")
-    model = files.get("model-release.json")
-    if data.get("model_release_sha256") != model:
-        raise ValueError("model identity differs from the packaged model")
     return identity
 
 

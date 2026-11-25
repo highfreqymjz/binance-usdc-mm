@@ -222,9 +222,6 @@ impl JointKernel<'_> {
         let mut pending = Vec::new();
         let mut enqueue = |mode, pending: &mut Vec<usize>| -> Result<()> {
             if modes.insert(mode) {
-                if modes.len() > self.law.maximum_branches {
-                    return Err(qvi::COMPUTE_DEADLINE.into());
-                }
                 pending.push(mode);
             }
             Ok(())

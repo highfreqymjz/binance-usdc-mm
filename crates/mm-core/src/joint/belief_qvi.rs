@@ -7395,13 +7395,16 @@ impl JointKernel<'_> {
                     .zip(&self.law.delivery.hypotheses)
                     .any(|(&pi, law)| pi > 0.0 && law.public_rates[0] > 0.0);
                 let rule = if needs_rule {
-                    if trials.div_ceil(2) > budget {
-                        return Err(qvi::COMPUTE_DEADLINE.into());
-                    }
+                    // The quadrature order is determined by the PGF degree.
+                    // `maximum_branches` limits retained posterior support and
+                    // must not turn an otherwise supported emission into a
+                    // mathematical refusal. Support projection is accounted
+                    // for by the surrounding bounded measures.
+                    let quadrature_budget = budget.max(trials.div_ceil(2));
                     if let std::collections::btree_map::Entry::Vacant(entry) =
                         arrival_rules.entry(trials)
                     {
-                        entry.insert(unnotified::arrival_rule(trials, budget)?);
+                        entry.insert(unnotified::arrival_rule(trials, quadrature_budget)?);
                     }
                     arrival_rules[&trials].as_slice()
                 } else {
