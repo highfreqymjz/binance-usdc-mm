@@ -1881,6 +1881,34 @@ impl State {
     /// with own orders excluded. The released distance is a support limit,
     /// not a future exit-price law or a proof of G_g; the joint terminal
     /// policy is evaluated separately under the same physical kernel.
+    /// Upper bound on our visible size at each price. An unresolved amend
+    /// can be visible at either price until the exchange confirms its effect.
+    pub fn own_displayed_bounds(&self) -> Result<BTreeMap<(i64, i64), i128>> {
+        let mut sizes = BTreeMap::new();
+        for (&id, managed) in self.orders.iter().filter(|(_, o)| !o.order.terminal) {
+            let order = &managed.order;
+            let mut prices = BTreeSet::from([managed.price]);
+            if matches!(order.pending, Pending::Amend { .. } | Pending::UnknownAmend { .. }) {
+                let intent = self.commands.values().find(|intent| {
+                    matches!(intent.status, CommandStatus::Prepared | CommandStatus::Attempted | CommandStatus::Unknown)
+                        && matches!(&intent.command.action, Action::Amend { key, .. }
+                            if key.id == id && key.generation == managed.generation)
+                }).ok_or("unresolved amend lacks price evidence")?;
+                if let Action::Amend { price, .. } = &intent.command.action {
+                    prices.insert(price.checked_mul(self.config.contract.units().tick)
+                        .ok_or("amend price overflow")?);
+                    prices.insert(intent.previous_price.ok_or("unresolved amend lacks previous price")?);
+                }
+            }
+            for price in prices {
+                let size = sizes.entry((order.side, price)).or_insert(0i128);
+                *size = size.checked_add(i128::from(order.remaining_bound()))
+                    .ok_or("own displayed size overflow")?;
+            }
+        }
+        Ok(sizes)
+    }
+
     fn exit_depth_gate(&self, low: i64, high: i64, mark: i64) -> Result<()> {
         let Some(ticks) = self
             .continuous
@@ -1906,15 +1934,10 @@ impl State {
         else {
             return refuse();
         };
+        let own = self.own_displayed_bounds()?;
         let external = |side: i64, price: i64, quantity: i64| -> Result<i128> {
-            let own = self
-                .orders
-                .values()
-                .filter(|o| !o.order.terminal && o.order.side == side && o.price == price)
-                .map(|o| (i128::from(o.order.total) - i128::from(o.order.filled)).max(0))
-                .try_fold(0i128, |sum, quantity| sum.checked_add(quantity))
-                .ok_or("own exit quantity overflow")?;
-            Ok((i128::from(quantity) - own).max(0))
+            let reserved = own.get(&(side, price)).copied().unwrap_or(0);
+            Ok((i128::from(quantity) - reserved).max(0))
         };
         for (quantity, sell) in [(i128::from(high), true), (-i128::from(low), false)] {
             if quantity <= 0 {

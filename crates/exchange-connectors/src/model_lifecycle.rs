@@ -554,6 +554,7 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
             return Err("IOC depth needs a synchronized book".into());
         }
         let units = state.config.contract.units();
+        let own = state.own_displayed_bounds()?;
         let levels = |side: i8| -> Result<Vec<(i64, i64)>> {
             let rows: Box<dyn Iterator<Item = (&i64, &i64)> + '_> = if side > 0 {
                 Box::new(book.bids.iter().rev().take_while(|(p, _)| **p > coverage.bid_floor))
@@ -568,7 +569,9 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
                 if distance % units.tick as u64 != 0 || volume < 0 {
                     return Err("invalid price or volume in IOC book".into());
                 }
-                let lots = volume / units.lot;
+                let reserved = own.get(&(i64::from(side), price)).copied().unwrap_or(0);
+                let external = (i128::from(volume) - reserved).max(0) as i64;
+                let lots = external / units.lot;
                 if lots > 0 {
                     depth.push((i64::try_from(distance / units.tick as u64)
                         .map_err(|_| "IOC depth offset overflow")?, lots));
