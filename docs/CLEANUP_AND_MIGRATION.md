@@ -57,10 +57,10 @@
 | joint/shared.rs | 保留真正有用的共享与身份缓存 |
 | joint/queue_lift.rs | 与参数化队列执行统一 |
 | qvi_runtime/continuation_bound.rs | 只保留新局部效用续值需要的部分 |
-| qvi_runtime/disposal_bound.rs | 替换旧主动退出假设 |
+| qvi_runtime/disposal_bound.rs | 按实际盘口、费用、延迟和失败分布计算主动与被动处置的价值界，去除到期必成假设 |
 | qvi/cell_enclosure | 保留实际数值误差与风险必要原语 |
 | cme_fsp/coupled_clock | 只保留新模型仍使用的时钟语义 |
-| cme_fsp/slot_moment | 核查是否能被条件执行模型替代 |
+| cme_fsp/slot_moment | 只保留条件执行核仍消费且有误差界的矩，删除与条件解析传播重复或无生产消费者的实现 |
 
 ## 完整移除回放
 
