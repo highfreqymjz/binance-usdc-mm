@@ -1491,19 +1491,10 @@ fn paired_decision(
         if candidate.action == comparison.baseline {
             return executable_baseline.then_some(0.0);
         }
-        if !observation_only {
-            return comparison.eligible_improvement(candidate);
-        }
-        if !executable_baseline
-            || comparison.protection_due
-            || candidate.prefix_risk_refusal.is_some()
-        {
+        if observation_only && (!executable_baseline || comparison.protection_due) {
             return None;
         }
-        // Shadow can rank the represented posterior when the payoff range
-        // needed to transport its value is unavailable. Real always uses
-        // eligible_improvement, which requires both independent qualifications.
-        shadow_value_lower(candidate)
+        comparison.eligible_improvement(candidate)
     };
     let mut candidates = comparison
         .candidates
@@ -1541,10 +1532,7 @@ fn paired_decision(
         } else {
             qvi::Choice::Intervene(action.to_owned())
         };
-        let candidate_scale = candidate.model_delta.unwrap_or(advantage).abs();
-        let advantage_scale = advantage.abs() / (candidate_scale + 1.0);
-        let review_factor = (0.5 + 0.5 * advantage_scale.min(1.0)).clamp(0.5, 1.0);
-        let next_review = (rooted.time + candidate.review_seconds * review_factor).min(policy.end);
+        let next_review = (rooted.time + candidate.review_seconds).min(policy.end);
         if next_review <= rooted.time {
             continue;
         }
