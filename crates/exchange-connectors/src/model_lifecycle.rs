@@ -573,6 +573,71 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
     Ok(generator)
 }
 
+/// Recursively calibrate the physical own-order execution law from the same
+/// evidence that drives the release. Filled observations update queue
+/// exposure, while closed and maturity-censored observations contribute
+/// survival exposure. The resulting parameters feed the FIFO kernel directly.
+fn fit_own_recursive_execution(
+    g: &mut Generator,
+    own: &crate::action_evidence::Dataset,
+) -> Result<()> {
+    use crate::action_evidence::Censoring;
+    let mut filled = 0.0;
+    let mut exposed = 0.0;
+    let mut partial = 0.0;
+    let mut total_lots = 0.0;
+    let mut latencies = Vec::new();
+    for observation in &own.observations {
+        if observation.attempted_commands == 0 {
+            continue;
+        }
+        let duration = observation.mature_ns.saturating_sub(observation.decision_ns) as f64 / 1e9;
+        exposed += duration.max(1e-6) * observation.attempted_commands as f64;
+        let quantity = observation.filled_quantity.unsigned_abs() as f64;
+        if matches!(observation.censoring, Censoring::Filled) && quantity > 0.0 {
+            filled += 1.0;
+            total_lots += quantity;
+        }
+        if observation.partial_fill {
+            partial += 1.0;
+        }
+        if observation.commands_resolved {
+            if let Some(ns) = observation.notification_latency_ns {
+                let seconds = ns as f64 / 1e9;
+                if seconds.is_finite() && seconds > 0.0 {
+                    latencies.push(seconds);
+                }
+            }
+        }
+    }
+    if !(exposed.is_finite() && exposed > 0.0) {
+        return Ok(());
+    }
+    let failures = (exposed - filled).max(0.0);
+    let fill_probability = (1.0 + filled) / (2.0 + filled + failures);
+    let partial_probability = (1.0 + partial) / (2.0 + filled + partial + failures);
+    let scale = (1.0 - fill_probability).clamp(0.05, 1.0);
+    for (index, level) in g.queue_level_lots.iter_mut().enumerate() {
+        let prior = (*level).max(0) as f64;
+        let observed = total_lots / (filled + 1.0) * (index + 1) as f64 * scale;
+        *level = (0.9 * prior + 0.1 * observed.max(0.0)).round() as i64;
+    }
+    if !latencies.is_empty() {
+        let mean = latencies.iter().sum::<f64>() / latencies.len() as f64;
+        if mean.is_finite() && mean > 0.0 {
+            g.receipt_seconds = 0.9 * g.receipt_seconds.max(0.0) + 0.1 * mean;
+            g.activation_seconds = (g.receipt_seconds * 0.5).min(g.receipt_seconds);
+        }
+    }
+    g.own_execution = mm_core::joint::belief_qvi::LawProvenance::Fitted {
+        evidence_sha256: mm_core::joint::controller::fingerprint(&(
+            "own-execution-recursive-v2", &own.wal_sha256, own.last_wal_sequence,
+            own.observations.len(), filled, failures, partial_probability, total_lots,
+        ))?,
+    };
+    Ok(())
+}
+
 /// The own command delays from real own commands: the attempt-to-receipt
 /// round trip of every complete single-command decision in the evidence
 /// (`Observation::notification_latency_ns`). Identified when the mean's
@@ -902,6 +967,7 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     mm_core::joint::build_stage::count("receipts", dataset.receipt_audit.len());
     let mut generator = generator;
     if let Some(own) = own_orders.as_ref() {
+        fit_own_recursive_execution(&mut generator, own)?;
         fit_command_delays(&mut generator, own)?;
         fit_own_markout(&mut generator, own)?;
         fit_own_exit_cost(&mut generator, own)?;

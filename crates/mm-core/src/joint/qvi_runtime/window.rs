@@ -1541,7 +1541,10 @@ fn paired_decision(
         } else {
             qvi::Choice::Intervene(action.to_owned())
         };
-        let next_review = (rooted.time + candidate.review_seconds).min(policy.end);
+        let candidate_scale = candidate.model_delta.unwrap_or(advantage).abs();
+        let advantage_scale = advantage.abs() / (candidate_scale + 1.0);
+        let review_factor = (0.5 + 0.5 * advantage_scale.min(1.0)).clamp(0.5, 1.0);
+        let next_review = (rooted.time + candidate.review_seconds * review_factor).min(policy.end);
         if next_review <= rooted.time {
             continue;
         }
