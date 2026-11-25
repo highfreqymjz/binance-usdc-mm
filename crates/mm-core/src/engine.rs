@@ -8360,15 +8360,32 @@ impl Engine {
             .map(|a| a.joint.rooted_window.minimum_review_seconds)
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(std::time::Duration::from_secs_f64);
+        // The whole decision's wall clock: its information is stale after
+        // the release's longest review interval, so no part of it may run
+        // longer (a 100 s decision on the single writer stopped the live
+        // Trader on ingress overload). Past it every remaining expansion is
+        // a compute deadline: the solve keeps what it completed.
+        let wall = self
+            .state
+            .continuous
+            .as_ref()
+            .map(|a| a.maximum_review_seconds)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| started + std::time::Duration::from_secs_f64(s));
+        crate::joint::qvi::set_decision_deadline(wall);
         let result = loop {
             let result = solve(self);
             match self.extend_demanded_frontier() {
                 Ok(true) if deadline.is_none_or(|d| started.elapsed() < d) => continue,
                 Ok(_) => break result,
                 Err(reason) if crate::joint::qvi::compute_deadline(&reason) => break result,
-                Err(reason) => return Err(reason),
+                Err(reason) => {
+                    crate::joint::qvi::set_decision_deadline(None);
+                    return Err(reason);
+                }
             }
         };
+        crate::joint::qvi::set_decision_deadline(None);
         // After the decision, not inside it: the solve keeps every row it
         // used, and the next one recompiles what it reaches again.
         self.evict_cold_rows()?;
