@@ -378,6 +378,10 @@ enum Mode {
         config: PathBuf,
         #[arg(long)]
         now_ns: u64,
+        /// Stop the decision at this wall-clock deadline (the stage
+        /// proportions stay measurable); omitted, no deadline.
+        #[arg(long)]
+        deadline_seconds: Option<f64>,
     },
     /// Offline and read-only: verify a core WAL's hash chain and every
     /// checkpoint beside it, and print a JSON report. Exits non-zero when the
@@ -1435,7 +1439,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
         #[cfg(feature = "offline-tools")]
-        Mode::ReplayDecision { core_wal, sequence, chain_hash, config, now_ns } => {
+        Mode::ReplayDecision { core_wal, sequence, chain_hash, config, now_ns, deadline_seconds } => {
             let hash = mm_core::journal::parse_hex(chain_hash).ok_or("invalid Core chain hash")?;
             let started = std::time::Instant::now();
             let mut state = mm_core::engine::Engine::inspect_history_through(
@@ -1474,8 +1478,12 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             let filter_ns = filter_started.elapsed().as_nanos() as u64;
             let decision_started = std::time::Instant::now();
+            mm_core::joint::qvi::set_decision_deadline(
+                deadline_seconds.map(|s| decision_started + std::time::Duration::from_secs_f64(s)),
+            );
             let artifact = state.continuous.clone().ok_or("no installed model after the filter")?;
             let proposal = artifact.propose_observation(&state, &received, *now_ns);
+            mm_core::joint::qvi::set_decision_deadline(None);
             let decision_ns = decision_started.elapsed().as_nanos() as u64;
             let report = serde_json::json!({
                 "replay_ns": replayed_ns,

@@ -627,11 +627,34 @@ impl Memory {
     }
     pub fn rates(&self, p: &Parameters, features: &[f64]) -> Result<Vec<f64>> {
         self.validate(p)?;
+        Self::excited_rates(p, &self.h, features)
+    }
+    /// The checks `from_state(p, 0.0, h)` makes on coordinates bound to the
+    /// basis of `p`, without building that basis.
+    pub fn validate_coordinates(p: &Parameters, h: &[Vec<f64>]) -> Result<()> {
+        if p.beta.is_empty()
+            || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
+            || h.len() != p.channels.len()
+            || h
+                .iter()
+                .any(|h| h.len() != p.beta.len() || h.iter().any(|v| !v.is_finite() || *v < 0.0))
+        {
+            return Err("invalid memory/time or kernel version".into());
+        }
+        Ok(())
+    }
+    /// `from_state(p, 0.0, h)?.rates(p, features)` without building the
+    /// memory: the same values and errors.
+    pub fn rates_at(p: &Parameters, h: &[Vec<f64>], features: &[f64]) -> Result<Vec<f64>> {
+        Self::validate_coordinates(p, h)?;
+        Self::excited_rates(p, h, features)
+    }
+    fn excited_rates(p: &Parameters, h: &[Vec<f64>], features: &[f64]) -> Result<Vec<f64>> {
         let mut out = p.baseline(features)?;
         for (e, r) in p.excitation.iter().enumerate() {
             for (j, a) in r.iter().enumerate() {
                 for (k, v) in a.iter().enumerate() {
-                    out[e] += v * self.h[j][k];
+                    out[e] += v * h[j][k];
                 }
             }
         }

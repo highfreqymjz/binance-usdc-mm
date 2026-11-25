@@ -86,7 +86,54 @@ pub enum Nonlinear {
         channel: usize,
         mark: Option<super::hawkes::Mark>,
         context: super::hawkes::MarkContext,
+        /// The state-independent part of this term, computed once.
+        #[serde(skip)]
+        cache: HawkesMarkCache,
     },
+}
+/// Mark support and mark probability of one `HawkesMark` term under its own
+/// context. Neither depends on the state, yet a hazard row is evaluated for
+/// every successor of every visited branch; each evaluation used to repeat
+/// the bounded mark mass of every channel twice. The cache is bound to the
+/// parameter allocation it was computed from and is never serialized, so it
+/// changes no value, error or model identity.
+#[derive(Debug, Clone, Default)]
+pub struct HawkesMarkCache(
+    std::sync::OnceLock<(
+        super::shared::Shared<super::hawkes::Parameters>,
+        Result<Vec<bool>>,
+        Result<f64>,
+    )>,
+);
+impl HawkesMarkCache {
+    fn get(
+        &self,
+        parameters: &super::shared::Shared<super::hawkes::Parameters>,
+        channel: usize,
+        mark: Option<&super::hawkes::Mark>,
+        context: &super::hawkes::MarkContext,
+    ) -> (Result<Vec<bool>>, Result<f64>) {
+        let compute = || {
+            (
+                context.enabled(parameters),
+                match mark {
+                    Some(mark) => context
+                        .log_probability(parameters, channel, mark)
+                        .map(f64::exp),
+                    None => Ok(1.0),
+                },
+            )
+        };
+        let (bound, enabled, probability) = self.0.get_or_init(|| {
+            let (enabled, probability) = compute();
+            (parameters.clone(), enabled, probability)
+        });
+        if bound.same(parameters) {
+            (enabled.clone(), probability.clone())
+        } else {
+            compute()
+        }
+    }
 }
 impl Affine {
     /// Every Hawkes parameter set under this field, however nested.
@@ -119,8 +166,10 @@ impl Affine {
                 Nonlinear::HawkesMark {
                     parameters,
                     features,
+                    cache,
                     ..
                 } => {
+                    *cache = HawkesMarkCache::default();
                     out.push(parameters);
                     for feature in features {
                         feature.hawkes_parameters_mut(out);
@@ -217,6 +266,7 @@ impl Affine {
                     channel,
                     mark,
                     context,
+                    cache,
                 } => {
                     // Parameters are validated once with the model
                     // (`Model::validate`), not on every evaluation.
@@ -225,36 +275,30 @@ impl Affine {
                     {
                         return Err("Hawkes coordinate map dimension mismatch".into());
                     }
-                    let memory = super::hawkes::Memory::from_state(
-                        parameters,
-                        0.0,
-                        memory_axes
-                            .iter()
-                            .map(|r| {
-                                r.iter()
-                                    .map(|i| {
-                                        x.get(*i).copied().ok_or_else(|| {
-                                            "Hawkes memory coordinate missing".to_string()
-                                        })
+                    let memory = memory_axes
+                        .iter()
+                        .map(|r| {
+                            r.iter()
+                                .map(|i| {
+                                    x.get(*i).copied().ok_or_else(|| {
+                                        "Hawkes memory coordinate missing".to_string()
                                     })
-                                    .collect()
-                            })
-                            .collect::<Result<_>>()?,
-                    )?;
+                                })
+                                .collect()
+                        })
+                        .collect::<Result<Vec<Vec<f64>>>>()?;
+                    super::hawkes::Memory::validate_coordinates(parameters, &memory)?;
                     let features = features
                         .iter()
                         .map(|f| f.at(x))
                         .collect::<Result<Vec<_>>>()?;
-                    let enabled = context.enabled(parameters)?;
-                    let rate = *memory
-                        .rates(parameters, &features)?
+                    let (enabled, probability) =
+                        cache.get(parameters, *channel, mark.as_ref(), context);
+                    let enabled = enabled?;
+                    let rate = *super::hawkes::Memory::rates_at(parameters, &memory, &features)?
                         .get(*channel)
                         .ok_or("unknown Hawkes channel")?;
-                    let probability = if let Some(mark) = mark {
-                        context.log_probability(parameters, *channel, mark)?.exp()
-                    } else {
-                        1.0
-                    };
+                    let probability = probability?;
                     if !enabled
                         .get(*channel)
                         .copied()
@@ -3760,6 +3804,7 @@ impl Model {
         mass: f64,
     ) -> Result<Vec<JointBranch>> {
         let e = &law.events[event];
+        let _timer = qvi::profile::stage(qvi::profile::Stage::PhysicalPath);
         if !self.joint_mark_enabled(law, b, &e.flow, &e.label)? {
             return Err("physical event violates command effect or priority guard".into());
         }
@@ -3775,7 +3820,10 @@ impl Model {
             .ok_or("joint physical mark missing")?;
         let mut base = b.clone();
         base.mass = mass;
-        base.state = mark.reset.apply(&b.state)?;
+        base.state = {
+            let _timer = qvi::profile::stage(qvi::profile::Stage::ResetApply);
+            mark.reset.apply(&b.state)?
+        };
         base.transform_covariance(&mark.reset)?;
         let mut p = vec![0.0; self.hidden_states];
         p[j] = 1.0;
@@ -3943,6 +3991,7 @@ impl Model {
     /// `rates_at` (the step-averaged coordinates, `Model::rate_coordinates`;
     /// guards and resets stay at the state's own coordinates).
     fn joint_hazard_at(&self, law: &JointLaw, b: &JointBranch, flow: &str, i: usize, rates_at: &[f64]) -> Result<f64> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::Hazard);
         // Mesh selection can pass a mixture; the row being bounded is the
         // one actually propagated at delta-i, not its mean diagnostic prefix.
         if b.theta
@@ -5050,6 +5099,7 @@ impl Model {
             f64,
         ) -> Result<()>,
     ) -> Result<()> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::HiddenJumps);
         let f = self.joint_flow(&source.state, flow)?;
         for j in 0..self.hidden_states {
             if i == j {

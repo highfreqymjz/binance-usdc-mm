@@ -62,6 +62,7 @@ impl Fixture {
             channel: 0,
             mark: None,
             context: MarkContext { bounds: vec![None] },
+            cache: Default::default(),
         });
         let sweep = MarkedObservation {
             label: "sell-one".into(),
