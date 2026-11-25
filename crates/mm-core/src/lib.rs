@@ -29,7 +29,6 @@ pub mod fencing;
 pub mod handoff;
 pub mod recovery;
 
-pub mod actions;
 
 pub mod status;
 
