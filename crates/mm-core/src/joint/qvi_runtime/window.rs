@@ -1338,7 +1338,7 @@ fn root_comparison(
                     {
                         return None;
                     }
-                    let lower = shadow_value_lower(candidate)?;
+                    let lower = candidate.qualified_delta?.lower;
                     Some((&row.id, lower))
                 })
                 .max_by(|(a, av), (b, bv)| av.total_cmp(bv).then_with(|| b.cmp(a)))
@@ -1358,20 +1358,6 @@ fn root_comparison(
             .map(|(_, _, candidate)| candidate)
             .collect(),
     })
-}
-
-fn shadow_value_lower(candidate: &qvi::RootActionComparison) -> Option<f64> {
-    let represented_only = if candidate.paired_payoff_range.is_none() {
-        candidate.represented_delta
-    } else {
-        None
-    };
-    candidate
-        .qualified_delta
-        .or(candidate.numerical_delta)
-        .or(represented_only)
-        .map(|difference| difference.lower)
-        .filter(|lower| *lower > 0.0)
 }
 
 type RootDecision = (qvi::Decision, Plan, String);
