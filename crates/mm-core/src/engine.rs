@@ -6790,58 +6790,15 @@ fn write_offline(
         skipped,
     })
 }
-/// What `Engine::verify_offline` found for one checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckStatus {
-    /// Decodes and continues the chain to its head.
-    Verified,
-    /// Intact, of another state structure version.
-    Incompatible,
-    /// Damaged or inconsistent.
-    Invalid,
-    /// Decodes, but the chain does not continue from it.
-    NotInChain,
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct CheckpointCheck {
-    pub sequence: u64,
-    pub path: PathBuf,
-    pub status: CheckStatus,
-    pub reason: Option<String>,
-    /// `checkpoint::digest` of the state it holds.
-    pub digest: Option<String>,
-    /// Records replayed on top of it to the chain head.
-    pub replayed: Option<u64>,
-    /// Digest at the chain head, replayed from it.
-    pub head_digest: Option<String>,
-    /// Digest a full replay gives at its record (with `full_replay`).
-    pub full_replay_digest: Option<String>,
-}
-/// Offline verification of a core journal and its checkpoints.
+/// Integrity of the retained journal frames and stored checkpoint anchors.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChainReport {
-    pub format: String,
-    /// `STATE_VERSION` of this binary.
-    pub state_version: u32,
-    pub instrument: Option<String>,
-    /// Last complete record.
     pub head_sequence: u64,
-    /// An incomplete final record (reported, not repaired).
-    pub torn_tail: Option<TornTail>,
-    /// Segments not in place: a full replay is impossible until restored.
+    pub head_sha256: String,
+    pub instrument: String,
     pub gap: Option<crate::journal::Gap>,
-    pub checkpoints: Vec<CheckpointCheck>,
-    pub quarantined: Vec<PathBuf>,
-    pub temporaries: Vec<PathBuf>,
-    /// Digest at the chain head by a full replay.
-    pub full_replay: Option<String>,
-    /// A resume can rebuild the state: a verified checkpoint, or every
-    /// segment in place.
-    pub resumable: bool,
-    /// Every head digest agrees, and each checkpoint equals the full replay
-    /// at its own record where one was made.
-    pub consistent: bool,
+    pub torn_tail: Option<TornTail>,
+    pub checkpoints: Vec<(PathBuf, std::result::Result<(), String>)>,
 }
 /// Payload form of `event` in the current journal. The encoding omits
 /// from an evidence frame what the state it is applied to or the frame itself
@@ -7391,145 +7348,48 @@ impl Engine {
         let replayed = replay.replayed;
         write_offline(path, at, None, replayed, skipped)
     }
-    /// Offline and read-only: verify the chain of the journal at `path` and
-    /// every checkpoint beside it. Each checkpoint that decodes is replayed
-    /// to the chain head; with `full_replay` (and every segment in place)
-    /// the journal is also replayed from record 1 and compared with each
-    /// checkpoint at its own record and at the head.
-    pub fn verify_offline(
-        path: &Path,
-        max_record: usize,
-        full_replay: bool,
-    ) -> Result<ChainReport> {
-        let _ = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
+    /// Validate frame hashes and checkpoint bindings in one sequential pass.
+    /// The state machine is never invoked on the journal payloads.
+    pub fn verify_offline(path: &Path, max_record: usize) -> Result<ChainReport> {
+        let candidates = crate::checkpoint::list(path)?;
+        let mut anchors: BTreeMap<u64, Option<[u8; 32]>> = candidates.iter()
+            .map(|(sequence, _)| (*sequence, None)).collect();
         let gap = crate::journal::gap(path)?;
-        let mut report = ChainReport {
-            format: "BMMWAL02".into(),
-            state_version: STATE_VERSION,
-            instrument: None,
-            head_sequence: 0,
-            torn_tail: None,
-            gap: gap.clone(),
-            checkpoints: Vec::new(),
-            quarantined: crate::checkpoint::quarantined(path)?
-                .into_iter()
-                .map(|(p, _)| p)
-                .collect(),
-            temporaries: crate::checkpoint::temporaries(path)?,
-            full_replay: None,
-            resumable: false,
-            consistent: true,
-        };
-        type At<'a> = Option<&'a mut dyn FnMut(u64, &State) -> Result<()>>;
-        let pass = |replay: &mut Replay,
-                    mut at: At<'_>|
-         -> Result<(u64, [u8; 32], Option<TornTail>)> {
-            let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
-            for row in reader.by_ref() {
-                let row = row?;
-                replay.visit(&row)?;
-                if let (Some(at), Some(state)) = (at.as_mut(), replay.state.as_ref()) {
-                    at(row.sequence, state)?;
-                }
+        let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
+        let mut instrument = None;
+        while let Some(record) = reader.next() {
+            let record = record?;
+            if record.sequence == 1 {
+                instrument = record.payload.pointer("/Initialize/contract/identity/instrument")
+                    .and_then(|value| value.as_str()).map(str::to_owned);
             }
-            let (next, hash) = reader.head();
-            Ok((next, hash, reader.torn().cloned()))
-        };
-        for (sequence, candidate) in crate::checkpoint::list(path)? {
-            let mut check = CheckpointCheck {
-                sequence,
-                path: candidate.clone(),
-                status: CheckStatus::Verified,
-                reason: None,
-                digest: None,
-                replayed: None,
-                head_digest: None,
-                full_replay_digest: None,
-            };
-            match crate::checkpoint::load_checked(&candidate) {
-                Err(refusal) => {
-                    check.status = match refusal {
-                        crate::checkpoint::Refusal::Incompatible { .. } => {
-                            CheckStatus::Incompatible
-                        }
-                        crate::checkpoint::Refusal::Invalid(_) => CheckStatus::Invalid,
-                    };
-                    check.reason = Some(refusal.to_string());
-                }
-                Ok(checkpoint) => {
-                    check.digest = Some(crate::checkpoint::digest(&checkpoint.state)?);
-                    report.instrument.get_or_insert_with(|| {
-                        checkpoint.state.config.contract.identity.instrument.clone()
-                    });
-                    let mut replay = Replay::from(checkpoint)?;
-                    let outcome = pass(&mut replay, None)
-                        .and_then(|(next, hash, _)| replay.finish((next, hash)));
-                    match outcome {
-                        Ok((state, origin)) => {
-                            check.replayed = Some(origin.replayed);
-                            check.head_digest = Some(crate::checkpoint::digest(&state)?);
-                        }
-                        Err(reason) if replay.mismatch.is_some() => {
-                            check.status = CheckStatus::NotInChain;
-                            check.reason = Some(reason);
-                        }
-                        Err(reason) => return Err(reason),
+            if let Some(anchor) = anchors.get_mut(&(record.sequence - 1)) {
+                *anchor = Some(record.previous_hash);
+            }
+            if let Some(anchor) = anchors.get_mut(&record.sequence) {
+                *anchor = Some(reader.head().1);
+            }
+        }
+        let (next, hash) = reader.head();
+        let instrument = instrument.ok_or("missing Core initialization identity")?;
+        let mut checkpoints = Vec::with_capacity(candidates.len());
+        for (sequence, path) in candidates {
+            let result = crate::checkpoint::load_checked(&path).map_err(|error| error.to_string())
+                .and_then(|checkpoint| {
+                    if checkpoint.state.config.contract.identity.instrument != instrument {
+                        return Err("checkpoint belongs to another instrument".into());
                     }
-                }
-            }
-            report.checkpoints.push(check);
+                    if anchors[&sequence] != Some(checkpoint.chain_hash()?) {
+                        return Err("checkpoint anchor unavailable or inconsistent with retained WAL".into());
+                    }
+                    Ok(())
+                });
+            checkpoints.push((path, result));
         }
-        if full_replay && gap.is_none() {
-            let wanted: Vec<u64> = report
-                .checkpoints
-                .iter()
-                .filter(|c| c.digest.is_some())
-                .map(|c| c.sequence)
-                .collect();
-            let mut found = BTreeMap::new();
-            let mut replay = Replay::scratch();
-            let mut at = |sequence: u64, state: &State| -> Result<()> {
-                if wanted.contains(&sequence) {
-                    found.insert(sequence, crate::checkpoint::digest(state)?);
-                }
-                Ok(())
-            };
-            let (next, hash, torn) = pass(&mut replay, Some(&mut at))?;
-            let (state, _) = replay.finish((next, hash))?;
-            report.head_sequence = next - 1;
-            report.torn_tail = torn;
-            report
-                .instrument
-                .get_or_insert_with(|| state.config.contract.identity.instrument.clone());
-            report.full_replay = Some(crate::checkpoint::digest(&state)?);
-            for check in &mut report.checkpoints {
-                check.full_replay_digest = found.get(&check.sequence).cloned();
-            }
-        } else {
-            let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
-            for row in reader.by_ref() {
-                row?;
-            }
-            report.head_sequence = reader.head().0 - 1;
-            report.torn_tail = reader.torn().cloned();
-        }
-        let heads: std::collections::BTreeSet<_> = report
-            .checkpoints
-            .iter()
-            .filter_map(|c| c.head_digest.clone())
-            .chain(report.full_replay.clone())
-            .collect();
-        report.consistent = heads.len() <= 1
-            && report
-                .checkpoints
-                .iter()
-                .all(|c| c.full_replay_digest.is_none() || c.full_replay_digest == c.digest);
-        report.resumable = gap.is_none()
-            || report
-                .checkpoints
-                .iter()
-                .any(|c| c.status == CheckStatus::Verified);
-        Ok(report)
+        Ok(ChainReport {
+            head_sequence: next - 1, head_sha256: crate::journal::hex(&hash),
+            instrument, gap, torn_tail: reader.torn().cloned(), checkpoints,
+        })
     }
     /// Write kernel checkpoints under `policy` (None: never).
     pub fn set_checkpoint_policy(&mut self, policy: Option<CheckpointPolicy>) -> Result<()> {

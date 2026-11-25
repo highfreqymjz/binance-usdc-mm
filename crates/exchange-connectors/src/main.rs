@@ -360,17 +360,11 @@ enum Mode {
         #[arg(long)]
         note: String,
     },
-    /// Offline and read-only: verify a core WAL's hash chain and every
-    /// checkpoint beside it, and print a JSON report. Exits non-zero when the
-    /// state cannot be rebuilt or two rebuilds disagree.
+    /// Check retained WAL frame hashes and stored checkpoint anchors.
     #[cfg(feature = "offline-tools")]
     WalVerify {
         #[arg(long)]
         wal: PathBuf,
-        /// Also replay from record 1 and compare with every checkpoint
-        /// (needs every segment in place; slow on long WALs).
-        #[arg(long)]
-        full_replay: bool,
     },
     /// Offline: write a checkpoint of a core WAL after record --through
     /// (default: its last record), replaying from the newest usable
@@ -1415,23 +1409,14 @@ fn run_cli(cli: Cli) -> Result<()> {
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
         #[cfg(feature = "offline-tools")]
-        Mode::WalVerify { wal, full_replay } => {
-            let report =
-                mm_core::engine::Engine::verify_offline(wal, cli.maximum_bytes, *full_replay)?;
-            if report.instrument.as_ref().is_some_and(|i| *i != cli.symbol) {
+        Mode::WalVerify { wal } => {
+            let report = mm_core::engine::Engine::verify_offline(wal, cli.maximum_bytes)?;
+            if report.instrument != cli.symbol {
                 return Err("WAL identity mismatch".into());
             }
             write_json(&mut std::io::stdout().lock(), &report)?;
-            if !report.resumable {
-                return Err(
-                    "core WAL cannot be resumed: no verified checkpoint and segments missing"
-                        .into(),
-                );
-            }
-            if !report.consistent {
-                return Err(
-                    "core WAL checkpoints disagree with each other or with a full replay".into(),
-                );
+            if report.torn_tail.is_some() || report.checkpoints.iter().any(|(_, status)| status.is_err()) {
+                return Err("WAL tail or checkpoint integrity could not be verified".into());
             }
             Ok(())
         }
