@@ -207,6 +207,11 @@ impl JointBranchMeasure {
         self
     }
 
+    /// Whether this measure keeps an account of escaped mass.
+    pub(super) fn bounded(&self) -> bool {
+        self.projection.is_some()
+    }
+
     pub(super) fn escaped(&self) -> Interval {
         self.projection
             .as_ref()

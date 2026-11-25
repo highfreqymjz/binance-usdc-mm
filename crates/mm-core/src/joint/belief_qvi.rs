@@ -4664,9 +4664,10 @@ impl Model {
         flow: &str,
         dt: f64,
         end: f64,
+        tail: f64,
     ) -> Result<JointPosterior> {
         let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("silence", end);
-        self.accumulate_joint_point_row(law, prior, flow, dt, end, true, &mut measure)?;
+        self.accumulate_joint_point_row(law, prior, flow, dt, end, true, tail, &mut measure)?;
         let mut result = prior.with_branches(measure.into_belief());
         result.time = end;
         Ok(result)
@@ -4680,9 +4681,10 @@ impl Model {
         dt: f64,
         end: f64,
         observed_silence: bool,
+        tail: f64,
     ) -> Result<(JointPosterior, qvi::cell_enclosure::Interval)> {
         let mut measure = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
-        self.accumulate_joint_point_row(law, prior, flow, dt, end, observed_silence, &mut measure)?;
+        self.accumulate_joint_point_row(law, prior, flow, dt, end, observed_silence, tail, &mut measure)?;
         let escaped = measure.escaped();
         let mut result = prior.with_branches(measure.into_belief());
         result.time = end;
@@ -4704,32 +4706,6 @@ impl Model {
     /// Λ and the step is recomputed. The tail is cut where its mass is below
     /// the rounding of the measure's own sums (1e-15); on a bounded measure
     /// it is recorded as escaped mass.
-    /// The largest step over which every pure exponential-decay axis of
-    /// `state`'s flow (the Hawkes memory: drift −β x, no diffusion, no common
-    /// factor) decays by at most e^{-1/2}: at most one half of its e-folding
-    /// time 1/β, the same one-half rule as the hazard bound. The point row
-    /// evaluates intensities at the step's endpoint; this keeps the memory's
-    /// move inside a step small. Infinite with no such axis.
-    pub(super) fn decay_step_bound(&self, state: &State, flow: &str) -> Result<f64> {
-        let f = self.joint_flow(state, flow)?;
-        let mut bound = f64::INFINITY;
-        for (axis, value) in state.coordinates.iter().enumerate() {
-            let drift = &f.drift[axis];
-            let variance = &f.variance[axis];
-            let pure = drift.intercept == 0.0
-                && drift.nonlinear.is_empty()
-                && drift.coefficients.iter().enumerate().all(|(k, c)| k == axis || *c == 0.0)
-                && variance.intercept == 0.0
-                && variance.nonlinear.is_empty()
-                && variance.coefficients.iter().all(|c| *c == 0.0)
-                && f.factors.iter().all(|factor| factor.loadings[axis] == 0.0);
-            let beta = -drift.coefficients.get(axis).copied().unwrap_or(0.0);
-            if pure && beta > 0.0 && *value != 0.0 {
-                bound = bound.min(0.5 / beta);
-            }
-        }
-        Ok(bound)
-    }
     /// The start of a uniformized step: per-θ atoms with the anonymous
     /// count law advanced over the whole step, the largest jump hazard among
     /// them (the first uniformization rate), and the mass the bounded
@@ -4767,9 +4743,19 @@ impl Model {
         dt: f64,
         end: f64,
         observed_silence: bool,
+        tail: f64,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
-        const TAIL: f64 = 1e-15;
+        // The Poisson series is cut where its tail is below the release's
+        // numerical tolerance (`Propagation::tolerance`); the cut mass is
+        // escaped on a bounded measure, in the step's error account.
+        // A measure without an escape account (an unobserved interval, which
+        // must conserve mass to rounding) keeps the series to rounding.
+        let tail_bound = if measure.bounded() && tail.is_finite() && tail > 0.0 {
+            tail
+        } else {
+            f64::EPSILON
+        };
         const UNIFORMIZATION_RESTARTS: usize = 16;
         if !dt.is_finite() || dt <= 0.0 {
             return Err("invalid joint point step".into());
@@ -4808,7 +4794,7 @@ impl Model {
                     }
                 }
                 cumulative += weight;
-                if 1.0 - cumulative <= TAIL || current.branches.is_empty() {
+                if 1.0 - cumulative <= tail_bound || current.branches.is_empty() {
                     break;
                 }
                 n += 1;
@@ -4884,8 +4870,10 @@ impl Model {
                 }
                 let source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
                 // Rates at the state's own coordinates, the ones its
-                // emissions and successors use: the step bound keeps the
-                // memory's decay inside one step small (`decay_step_bound`).
+                // emissions and successors use. The memory's decay inside a
+                // step is frozen at the endpoint, an error the hazard step
+                // bound keeps at its earlier level (a bound at the memory's
+                // e-folding time made the live filter fall behind ingress).
                 let _ = step;
                 let rates_at = source.state.coordinates.clone();
                 let mut emit =
@@ -7756,18 +7744,14 @@ impl JointKernel<'_> {
     /// step, shortened so that the hazard envelope times the step is at
     /// most one half. The point rows are uniformized
     /// (`Model::accumulate_joint_point_row`), positive at any step; this
-    /// bound limits how far the rates move while the step freezes the
-    /// continuous coordinates (Hawkes memory, imbalance) at its endpoint,
-    /// at most one expected jump per two steps. Filter and control use
-    /// this one rule.
+    /// bound keeps the Poisson series short and limits how far the rates
+    /// move while the step freezes the continuous coordinates at its
+    /// endpoint. Filter and control use this one rule.
     pub(super) fn adaptive_step(&self, state: &JointPosterior, flow: &str) -> Result<f64> {
         let hazard = self.hazard_envelope(state, flow)?;
         let mut step = self.propagation.maximum_step;
         if hazard > 0.0 {
             step = step.min(0.5 / hazard);
-        }
-        for branch in state.branches.iter().filter(|b| b.mass > 0.0) {
-            step = step.min(self.model.decay_step_bound(&branch.state, flow)?);
         }
         Ok(step.min(self.diffusion_step_bound(state, flow)?))
     }
@@ -8002,6 +7986,7 @@ impl JointKernel<'_> {
                     sub,
                     endpoint.time,
                     true,
+                    self.propagation.tolerance,
                 )?;
                 if !escaped.upper.is_finite() || escaped.lower < 0.0 {
                     return Err("first-arrival projection mass is invalid".into());
@@ -9528,9 +9513,10 @@ impl Model {
         flow: &str,
         dt: f64,
         end: f64,
+        tail: f64,
     ) -> Result<JointPosterior> {
         let mut measure = JointBranchMeasure::new(law.maximum_branches).at_stage("gap", end);
-        self.accumulate_joint_point_row(law, prior, flow, dt, end, false, &mut measure)?;
+        self.accumulate_joint_point_row(law, prior, flow, dt, end, false, tail, &mut measure)?;
         let mut next = prior.with_branches(measure.into_belief());
         next.time = end;
         Ok(next)

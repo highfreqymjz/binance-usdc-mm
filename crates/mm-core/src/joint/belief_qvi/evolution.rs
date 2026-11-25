@@ -628,14 +628,15 @@ impl JointKernel<'_> {
                     dt,
                     next_time,
                     !unobserved,
+                    self.propagation.tolerance,
                 )?
             } else {
                 let next = if unobserved {
                     self.model
-                        .joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time)?
+                        .joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time, self.propagation.tolerance)?
                 } else {
                     self.model
-                        .joint_silent_step_with(self.law, &endpoint, flow, dt, next_time)?
+                        .joint_silent_step_with(self.law, &endpoint, flow, dt, next_time, self.propagation.tolerance)?
                 };
                 (next, Interval::point(0.0))
             };
