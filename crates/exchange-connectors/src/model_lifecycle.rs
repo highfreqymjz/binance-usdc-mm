@@ -1539,6 +1539,8 @@ struct Collection {
 struct Online {
     #[serde(skip)]
     law: Option<mm_core::joint::shared::Shared<mm_core::joint::hawkes::Parameters>>,
+    #[serde(skip)]
+    learner_law: Option<mm_core::joint::shared::Shared<mm_core::joint::hawkes::Parameters>>,
     // The artifact pointer is rebound from the authenticated Core cut.
     #[serde(skip)]
     artifact: Option<Arc<mm_core::joint::qvi_runtime::Artifact>>,
@@ -1584,6 +1586,7 @@ impl Collection {
                 }
                 Some(Online {
                     law: Some(law.clone()),
+                    learner_law: Some(law.clone()),
                     artifact: Some(Arc::clone(artifact)),
                     artifact_sha256: artifact.identity().ok()?.0,
                     filter,
@@ -1630,7 +1633,10 @@ impl Collection {
             online.filter.current_features().map(ToOwned::to_owned),
         ) {
             if let Err(reason) = online.filter.learn_step_with_memory(
-                &mut *online.law.as_mut().expect("online law bound"),
+                &mut *online
+                    .learner_law
+                    .as_mut()
+                    .expect("online learner law bound"),
                 memory,
                 &features,
                 learning_dt,
