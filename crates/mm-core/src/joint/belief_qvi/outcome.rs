@@ -241,8 +241,8 @@ impl JointKernel<'_> {
             }
             let index = step_end_times.len();
             let mut rows = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
-            'restart: for _ in 0..16 {
-                rows.clear();
+            let memo = super::SourceRowMemo::default();
+            {
                 let mut count = 0usize;
                 let mut add = |rows: &mut BTreeMap<Vec<OrderPath>, JointBranchMeasure>,
                                tag: Vec<OrderPath>,
@@ -265,17 +265,11 @@ impl JointKernel<'_> {
                             add(&mut rows, path.clone(), branch.clone())?;
                         }
                     }
-                    break 'restart;
-                }
-                let lambda_dt = positive_product(uniform, dt)?;
-                if lambda_dt > 700.0 {
-                    return Err(qvi::COMPUTE_DEADLINE.into());
-                }
-                let mut current: Vec<(Vec<OrderPath>, JointPosterior)> = starts.clone();
-                let mut weight = (-lambda_dt).exp();
-                let mut cumulative = 0.0_f64;
-                let mut n = 0usize;
-                loop {
+                } else {
+                let mut clock = super::birth_clock::BirthClock::default();
+                let mut current = starts;
+                while !current.is_empty() {
+                    let (weight, remaining) = clock.weights(uniform, dt)?;
                     for (path, posterior) in &current {
                         for branch in &posterior.branches {
                             let mut term = branch.clone();
@@ -285,18 +279,13 @@ impl JointKernel<'_> {
                             }
                         }
                     }
-                    cumulative += weight;
-                    if 1.0 - cumulative <= 1e-15 || current.is_empty() {
-                        break 'restart;
-                    }
-                    n += 1;
-                    if n > 4 * (lambda_dt.ceil() as usize) + 64 {
-                        return Err(qvi::COMPUTE_DEADLINE.into());
+                    if remaining <= 1e-15 {
+                        break;
                     }
                     let mut next = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
                     for (path, posterior) in &current {
-                        let visited = self.model.visit_joint_point_row_with(
-                            self.law, posterior, flow, 1.0 / uniform, dt, end, false,
+                        self.model.visit_joint_point_row_memo(
+                            self.law, posterior, flow, uniform, end, false, &memo,
                             |source, branch| {
                                 if branch.pending.len() > self.law.maximum_pending {
                                     return Err(qvi::COMPUTE_DEADLINE.into());
@@ -309,21 +298,16 @@ impl JointKernel<'_> {
                                     .or_insert_with(|| JointBranchMeasure::new(self.law.maximum_branches))
                                     .insert(branch)
                             },
-                        );
-                        match visited {
-                            Ok(()) => {}
-                            Err(reason) if reason == super::UNIFORMIZATION_BELOW_HAZARD => {
-                                uniform *= 2.0;
-                                continue 'restart;
-                            }
-                            Err(reason) => return Err(reason),
-                        }
+                        )?;
                     }
                     current = next
                         .into_iter()
                         .map(|(path, measure)| (path, known.with_branches(measure.into_belief())))
                         .collect();
-                    weight *= lambda_dt / n as f64;
+                    for (_, posterior) in &current {
+                        uniform = uniform.max(self.model.reached_rate(self.law, posterior, flow, &memo)?);
+                    }
+                }
                 }
             }
             known.time = end;

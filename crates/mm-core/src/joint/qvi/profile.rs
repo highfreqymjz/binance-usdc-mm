@@ -92,8 +92,8 @@ pub enum Stage {
     MeasureInsert,
     /// Counted only: Poisson terms of uniformized steps.
     UniformTerm,
-    /// Counted only: uniformization restarts at a doubled rate.
-    UniformRestart,
+    PhysicalRowGenerated,
+    PhysicalRowReused,
     /// Counted only: physical event rows a hidden-jump visit examined.
     EventRowScanned,
     /// Counted only: of those, rows whose guards enabled them.
@@ -107,7 +107,7 @@ pub enum Stage {
     /// The hidden-jump successors of one source (`joint_hidden_jumps`).
     HiddenJumps,
 }
-const STAGES: usize = 21;
+const STAGES: usize = 22;
 impl Stage {
     fn index(self) -> usize {
         self as usize
@@ -127,7 +127,8 @@ impl Stage {
         Stage::PointRowVisit,
         Stage::MeasureInsert,
         Stage::UniformTerm,
-        Stage::UniformRestart,
+        Stage::PhysicalRowGenerated,
+        Stage::PhysicalRowReused,
         Stage::EventRowScanned,
         Stage::EventRowEnabled,
         Stage::PhysicalPath,

@@ -8,8 +8,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 const REVIEW_TAG: &str = "@review:";
-pub(super) const PAIRED_POLICY_VERSION: &str = "joint-fixed-T-paired-frozen-forecast-v13";
-pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-paired-window-v54";
+pub(super) const PAIRED_POLICY_VERSION: &str = "joint-fixed-T-paired-frozen-forecast-v14";
+pub(super) const ONLINE_POLICY_VERSION: &str = "joint-online-fixed-T-paired-window-v55";
 
 /// The release's review plans below the maximum D: D/2, D/4, ... >= minimum.
 fn review_plans(maximum: f64, minimum: f64) -> Result<Vec<f64>> {
@@ -122,6 +122,7 @@ pub(super) struct SuffixCache {
 struct ContinuationBudget {
     spent: bool,
     rows: BTreeMap<[u8; 32], (qvi::SparseTerminal, Option<Interval>)>,
+    reviews: BTreeMap<[u8; 32], qvi::SparseAction<JointPosterior>>,
 }
 
 fn suffix_key(state: &JointPosterior) -> Result<[u8; 32]> {
@@ -219,7 +220,19 @@ impl<'a> WindowPolicy<'a> {
             root && !state.known_commands.iter().any(|old| &old.identity == identity)
         }, |_| {})?;
         let next = ready_attempts(self.artifact, self.runtime, next, |_| {})?;
-        let mut row = kernel.selected_review(time, remaining, &next, held, review)?;
+        let key = crate::joint::shared::Interner::key(&(time.to_bits(), remaining.to_bits(),
+            review.to_bits(), held, &next))?;
+        let cached = self.continuation_budget.borrow().reviews.get(&key).cloned();
+        let mut row = if let Some(row) = cached {
+            row
+        } else {
+            let row = kernel.selected_review(time, remaining, &next, held, review)?;
+            let mut budget = self.continuation_budget.borrow_mut();
+            if budget.reviews.len() < self.window.options.maximum_actions {
+                budget.reviews.insert(key, row.clone());
+            }
+            row
+        };
         row.id = id.into();
         // The successor carries command, fill and mark wealth. Price it once
         // at the leaves, including its arithmetic enclosure. Zero here refers
@@ -232,7 +245,6 @@ impl<'a> WindowPolicy<'a> {
         for outcome in &mut row.outcomes {
             outcome.reward = 0.0;
         }
-        row.local_error = Some(0.0);
         row
     }
 

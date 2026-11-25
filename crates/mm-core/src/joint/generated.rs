@@ -2812,8 +2812,13 @@ fn physical_drafts(
                 (command, effect)
             }));
             let mut eligible = Vec::new();
-            for &(slot, _) in &orders {
-                if physical_quantity(mode, slot, &guard)?.0 > 0 {
+            let mut quantities = vec![(0, None); mode.sides.len()];
+            let mut price_axes = vec![0; mode.sides.len()];
+            for (rank, &(slot, _)) in orders.iter().enumerate() {
+                let (quantity, command) = physical_quantity(mode, slot, &guard)?;
+                quantities[slot] = (quantity, command);
+                price_axes[slot] = command.map_or_else(|| g.price_axis(side, rank), |i| g.command_axis(i));
+                if quantity > 0 {
                     eligible.push(slot);
                 }
             }
@@ -2843,15 +2848,9 @@ fn physical_drafts(
                     let mut distance_guard = Vec::new();
                     if cells_per_order > 1 {
                         for (slot, cell) in priority.iter().zip(&cells) {
-                            let rank = live(mode, side)
-                                .iter()
-                                .position(|(s, _)| s == slot)
-                                .ok_or("sweep order rank absent")?;
-                            let (_, command) = physical_quantity(mode, *slot, &guard)?;
                             distance_guard.push(
                                 crate::joint::belief_qvi::JointPriceGuard::OrderBehindTouch {
-                                    price_axis: command
-                                        .map_or(g.price_axis(side, rank), |i| g.command_axis(i)),
+                                    price_axis: price_axes[*slot],
                                     best_axis: g.best_price_axis(side),
                                     side,
                                     lower_ticks: *cell as i64,
@@ -2867,7 +2866,7 @@ fn physical_drafts(
                         let mut reducible = (-i64::from(side) * mode.inventory_lots).max(0);
                         let mut starts = Vec::with_capacity(priority.len());
                         for (rank, slot) in priority.iter().enumerate() {
-                            let (mut quantity, _) = physical_quantity(mode, *slot, &guard)?;
+                            let (mut quantity, _) = quantities[*slot];
                             if matches!(
                                 mode.sides[*slot].1,
                                 SideState::Order {
@@ -2975,7 +2974,7 @@ fn physical_drafts(
                                     continue;
                                 }
                                 let slot = priority[rank];
-                                let (quantity, command) = physical_quantity(mode, slot, &guard)?;
+                                let (quantity, command) = quantities[slot];
                                 legs.push((slot, *filled, command));
                                 transition.state.inventory_lots = transition
                                     .state

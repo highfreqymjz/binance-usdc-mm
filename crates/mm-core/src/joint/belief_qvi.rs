@@ -29,6 +29,7 @@ mod posterior;
 use posterior::JointBranchMeasure;
 pub(crate) mod projection;
 mod theta;
+mod birth_clock;
 pub use projection::{
     JointOperatorError, JointSupportProjection, MarkedWealthCorrection, PropagationRoute,
 };
@@ -3826,6 +3827,7 @@ impl Model {
         law: &JointLaw,
         b: &JointBranch,
         event: usize,
+        mark: &MarkedObservation,
         i: usize,
         j: usize,
         time: f64,
@@ -3833,19 +3835,6 @@ impl Model {
     ) -> Result<Vec<JointBranch>> {
         let e = &law.events[event];
         let _timer = qvi::profile::stage(qvi::profile::Stage::PhysicalPath);
-        if !self.joint_mark_enabled(law, b, &e.flow, &e.label)? {
-            return Err("physical event violates command effect or priority guard".into());
-        }
-        let flow = self.modes[b.state.mode]
-            .flows
-            .iter()
-            .find(|f| f.id == e.flow)
-            .ok_or("joint physical flow missing")?;
-        let mark = flow
-            .observations
-            .iter()
-            .find(|m| m.label == e.label)
-            .ok_or("joint physical mark missing")?;
         let mut base = b.clone();
         base.mass = mass;
         base.state = {
@@ -4073,6 +4062,7 @@ impl Model {
         }
         if let Some(record) = record.as_deref_mut() {
             record.theta = i;
+            record.physical.clear();
             record.hidden = vec![0.0; f.hidden_rates[i].len()];
             record.marks = vec![None; f.observations.len()];
         }
@@ -4087,6 +4077,7 @@ impl Model {
             }
         }
         for (index, mark) in f.observations.iter().enumerate() {
+            qvi::profile::tally(qvi::profile::Stage::EventRowScanned);
             if !self.joint_mark_enabled(law, b, flow, &mark.label)? {
                 continue;
             }
@@ -4097,8 +4088,16 @@ impl Model {
                 hazard += rate;
             }
             if let Some(record) = record.as_deref_mut() {
+                if let Some((event, _)) = law.physical_event(b.state.mode, flow, &mark.label) {
+                    if rates.iter().any(|r| *r > 0.0) {
+                        record.physical.push((event, index));
+                    }
+                }
                 record.marks[index] = Some(rates);
             }
+        }
+        if let Some(record) = record {
+            record.physical.sort_unstable();
         }
         for activation in law.activations_of(b.state.mode)
         {
@@ -4135,6 +4134,7 @@ impl Model {
 /// `None` where it is not. Read by that same source's jumps only.
 #[derive(Debug, Default)]
 pub(super) struct SourceRates {
+    physical: Vec<(usize, usize)>,
     theta: usize,
     hidden: Vec<f64>,
     marks: Vec<Option<Vec<f64>>>,
@@ -4155,6 +4155,8 @@ pub(super) struct SourceRow {
 #[derive(Debug, Default)]
 pub(super) struct SourceRowMemo {
     rows: std::cell::RefCell<std::collections::HashMap<Vec<u8>, std::rc::Rc<SourceRow>>>,
+    // Scoped to one law, flow, endpoint and observation regime.
+    successors: std::cell::RefCell<std::collections::HashMap<Vec<u8>, Vec<JointBranch>>>,
 }
 impl SourceRowMemo {
     fn key(b: &JointBranch, i: usize) -> Result<Vec<u8>> {
@@ -4903,21 +4905,6 @@ impl Model {
         Ok((result, escaped))
     }
 
-    /// The point part of one propagation step of `dt`, by uniformization:
-    /// with Λ at least the jump hazard of every state the step reaches,
-    /// e^{dt Q} = Σ_n Pois(n; Λ dt) Pⁿ with P = I + Q/Λ, a stochastic (for
-    /// silence, substochastic) one-jump row. Every term is positive at any
-    /// step, and the sum is exact for the rates of the step's endpoint
-    /// coordinates up to the Poisson tail where it is cut. So the step
-    /// length controls only the accuracy of freezing the continuous
-    /// coordinates (`JointKernel::adaptive_step`), not positivity.
-    ///
-    /// Time-continuous transforms of the step (the anonymous public count
-    /// law) are applied once over `dt` before the jumps, per θ, as the
-    /// first-order row did. A reached state whose hazard exceeds Λ doubles
-    /// Λ and the step is recomputed. The tail is cut where its mass is below
-    /// the rounding of the measure's own sums (1e-15); on a bounded measure
-    /// it is recorded as escaped mass.
     /// The start of a uniformized step: per-θ atoms with the anonymous
     /// count law advanced over the whole step, the largest jump hazard among
     /// them (the first uniformization rate), and the mass the bounded
@@ -4960,13 +4947,8 @@ impl Model {
     ) -> Result<()> {
         self.accumulate_absorbing(law, prior, flow, dt, end, observed_silence, tail, measure, None)
     }
-    /// `accumulate_joint_point_row` that also reports each Poisson term's
-    /// measure to `absorb` with the probability that the next uniformization
-    /// event comes after it inside the step divided by the rate: the weight
-    /// of one jump from that measure at its instantaneous rate. A killed
-    /// (silent) row's observable transitions are absorbed there exactly:
-    /// the marked first-arrival measure mu_j = sum_n P(N > n) P_silent^n K_j / Lambda.
-    /// `absorb(None)` resets what it gathered (a restart at a higher rate).
+    /// Apply the silent or unconditional chain. Marked absorption integrates
+    /// the instantaneous emission rate against each stage's occupation time.
     #[allow(clippy::too_many_arguments)]
     fn accumulate_absorbing(
         &self,
@@ -4978,7 +4960,7 @@ impl Model {
         observed_silence: bool,
         tail: f64,
         measure: &mut JointBranchMeasure,
-        mut absorb: Option<&mut dyn FnMut(Option<(&JointPosterior, f64)>) -> Result<()>>,
+        mut absorb: Option<&mut dyn FnMut(&JointPosterior, f64) -> Result<()>>,
     ) -> Result<()> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::PointRows);
         // The Poisson series is cut where its tail is below the release's
@@ -4991,7 +4973,6 @@ impl Model {
         } else {
             f64::EPSILON
         };
-        const UNIFORMIZATION_RESTARTS: usize = 16;
         if !dt.is_finite() || dt <= 0.0 {
             return Err("invalid joint point step".into());
         }
@@ -5006,149 +4987,75 @@ impl Model {
             }
             return Ok(());
         }
-        // The uniformization rate must bound the hazard of every state the
-        // step reaches; a rate below one discards the series and restarts
-        // at twice the rate (measured: about two restarts per step on the
-        // live shadow-u decision, each throwing the computed terms away).
-        // Start from the largest hazard over the start atoms and their
-        // one-jump successors: exactness is the same at any bounding rate,
-        // and a state two jumps away rarely exceeds it.
         let memo = SourceRowMemo::default();
+        let mut clock = birth_clock::BirthClock::default();
+        let mut current = start;
         let mut uniform = rate;
-        if rate > 0.0 {
-            let mut successor_rate = 0.0_f64;
-            self.visit_joint_point_row_memo(law, &start, flow, 1.0 / rate, dt, end, observed_silence, Some(&memo), |_, next| {
-                if let Some(i) = next.theta.probabilities()?.iter().position(|p| *p > 0.0) {
-                    successor_rate = successor_rate
-                        .max(self.joint_source_row(law, &next, flow, i, Some(&memo))?.hazard);
+        loop {
+            let (weight, tail_mass) = clock.weights(uniform, dt)?;
+            qvi::profile::tally(qvi::profile::Stage::UniformTerm);
+            for branch in &current.branches {
+                let mut term = branch.clone();
+                term.mass = positive_product(term.mass, weight)?;
+                if term.mass > 0.0 {
+                    measure.insert(term)?;
                 }
-                Ok(())
-            })?;
-            uniform = uniform.max(successor_rate);
-        }
-        'restart: for _ in 0..UNIFORMIZATION_RESTARTS {
-            let lambda_dt = positive_product(uniform, dt)?;
-            if !lambda_dt.is_finite() || lambda_dt > 700.0 {
-                return Err(format!(
-                    "{}: uniformization rate times step {lambda_dt:e} leaves the representable Poisson weights",
-                    qvi::COMPUTE_DEADLINE
-                ));
             }
-            let mut result = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
-            let mut current = start.clone();
-            let mut weight = (-lambda_dt).exp();
-            let mut cumulative = 0.0_f64;
-            let mut n = 0usize;
-            loop {
-                for branch in &current.branches {
-                    let mut term = branch.clone();
-                    term.mass = positive_product(term.mass, weight)?;
-                    if term.mass > 0.0 {
-                        result.insert(term)?;
-                    }
-                }
-                cumulative += weight;
-                qvi::profile::tally(qvi::profile::Stage::UniformTerm);
-                if let Some(sink) = absorb.as_mut() {
-                    sink(Some((&current, (1.0 - cumulative).max(0.0) / uniform)))?;
-                }
-                if 1.0 - cumulative <= tail_bound || current.branches.is_empty() {
-                    break;
-                }
-                n += 1;
-                if n > 4 * (lambda_dt.ceil() as usize) + 64 {
-                    return Err(format!("{}: uniformization terms exceed their bound", qvi::COMPUTE_DEADLINE));
-                }
-                let mut next = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
-                let mut exceeded = false;
-                self.visit_joint_point_row_memo(law, &current, flow, 1.0 / uniform, dt, end, observed_silence, Some(&memo), |_, next_branch| {
-                    if next_branch.pending.len() > law.maximum_pending {
-                        return next.escape(qvi::cell_enclosure::Interval::point(next_branch.mass));
-                    }
-                    next.insert(next_branch)
-                }).or_else(|reason| {
-                    if reason == UNIFORMIZATION_BELOW_HAZARD {
-                        exceeded = true;
-                        Ok(())
-                    } else {
-                        Err(reason)
-                    }
-                })?;
-                if exceeded {
-                    qvi::profile::tally(qvi::profile::Stage::UniformRestart);
-                    if let Some(sink) = absorb.as_mut() {
-                        sink(None)?;
-                    }
-                    uniform *= 2.0;
-                    continue 'restart;
-                }
-                let escaped = next.escaped();
-                if escaped.upper > 0.0 {
-                    // Omitted mass of this term, weighted by the remaining
-                    // Poisson terms it would have fed.
-                    result.escape(qvi::cell_enclosure::Interval {
+            if let Some(sink) = absorb.as_mut() {
+                sink(&current, tail_mass / uniform)?;
+            }
+            if tail_mass <= tail_bound {
+                let reach: f64 = current.branches.iter().map(|b| b.mass).sum();
+                if measure.bounded() {
+                    measure.escape(qvi::cell_enclosure::Interval {
                         lower: 0.0,
-                        upper: escaped.upper * (1.0 - cumulative),
+                        upper: tail_mass * reach,
                     })?;
                 }
-                current = current.with_branches(next.into_belief());
-                weight *= lambda_dt / n as f64;
+                return Ok(());
             }
-            // The uncut Poisson terms m > N carry the mass of P^m applied to
-            // the last computed term, at most its mass |current_N| (the row
-            // is stochastic or, for silence, substochastic). Mass omitted at
-            // an earlier term k was already charged its whole remaining
-            // weight 1 - cum_{k-1}, tail included; charging the tail its full
-            // weight again counted that mass twice and pushed a silent
-            // step's enclosure past 1 (shadow-y WAL record 99985: retained
-            // 0.86844 + escape 0.13156 = 1 + 1.1e-10). With
-            // |current_N| + sum_k omitted_k <= |start| <= 1 the enclosure
-            // stays within the start mass.
-            let reach: f64 = current.branches.iter().map(|b| b.mass).sum();
-            let tail = (1.0 - cumulative).max(0.0) * reach.clamp(0.0, 1.0);
-            let result_escaped = result.escaped();
-            for branch in result.into_belief() {
-                measure.insert(branch)?;
+            let mut next = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
+            self.visit_joint_point_row_memo(law, &current, flow, uniform, end, observed_silence, &memo, |_, branch| {
+                if branch.pending.len() > law.maximum_pending {
+                    return next.escape(qvi::cell_enclosure::Interval::point(branch.mass));
+                }
+                next.insert(branch)
+            })?;
+            let omitted = next.escaped().upper;
+            if omitted > 0.0 {
+                measure.escape(qvi::cell_enclosure::Interval { lower: 0.0, upper: omitted * tail_mass })?;
             }
-            if result_escaped.upper > 0.0 {
-                measure.escape(result_escaped)?;
+            current = current.with_branches(next.into_belief());
+            if current.branches.is_empty() {
+                return Ok(());
             }
-            if tail > 0.0 {
-                // At or below rounding: recorded where the measure keeps an
-                // account, and otherwise lost in the sums' own rounding.
-                let _ = measure.escape(qvi::cell_enclosure::Interval { lower: 0.0, upper: tail });
-            }
-            return Ok(());
+            uniform = self.reached_rate(law, &current, flow, &memo)?.max(uniform);
         }
-        Err(format!("{}: uniformization rate did not bound the reached hazards", qvi::COMPUTE_DEADLINE))
     }
 
-    /// Visit each physical row of one step of the uniformized chain (`dt` =
-    /// 1/Λ) before posterior compaction discards event history: the stay
-    /// probability 1 − dt·hazard and each jump's dt·rate. The anonymous
-    /// count law is advanced once per step by the caller
-    /// (`Model::uniformization_start`). A state whose hazard exceeds Λ is
-    /// refused with `UNIFORMIZATION_BELOW_HAZARD` (the caller raises Λ).
-    #[allow(clippy::too_many_arguments)]
-    fn visit_joint_point_row_with(
-        &self, law: &JointLaw, prior: &JointPosterior, flow: &str, dt: f64, step: f64, end: f64,
-        observed_silence: bool,
-        visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
-    ) -> Result<()> {
-        self.visit_joint_point_row_memo(law, prior, flow, dt, step, end, observed_silence, None, visit)
+    fn reached_rate(&self, law: &JointLaw, prior: &JointPosterior, flow: &str, memo: &SourceRowMemo) -> Result<f64> {
+        let mut maximum = 0.0_f64;
+        for b in &prior.branches {
+            qvi::check_decision_deadline()?;
+            for (i, p) in b.theta.probabilities()?.into_iter().enumerate() {
+                if p > 0.0 {
+                    let point = self.joint_point(b, i, 1.0)?;
+                    maximum = maximum.max(self.joint_source_row(law, &point, flow, i, Some(memo))?.hazard);
+                }
+            }
+        }
+        Ok(maximum)
     }
-    /// `visit_joint_point_row_with` reading and recording source rows in
-    /// the step's `memo`.
     #[allow(clippy::too_many_arguments)]
     fn visit_joint_point_row_memo(
-        &self, law: &JointLaw, prior: &JointPosterior, flow: &str, dt: f64, step: f64, end: f64,
+        &self, law: &JointLaw, prior: &JointPosterior, flow: &str, uniform: f64, end: f64,
         observed_silence: bool,
-        memo: Option<&SourceRowMemo>,
+        memo: &SourceRowMemo,
         mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
     ) -> Result<()> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::PointRowVisit);
         for branch in &prior.branches {
-            let f = self.joint_flow(&branch.state, flow)?;
+            qvi::check_decision_deadline()?;
             for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
                 if pi == 0.0 {
                     continue;
@@ -5159,15 +5066,9 @@ impl Model {
                 // step is frozen at the endpoint, an error the hazard step
                 // bound keeps at its earlier level (a bound at the memory's
                 // e-folding time made the live filter fall behind ingress).
-                let _ = step;
-                let rates_at = source.state.coordinates.clone();
-                let mut emit =
-                    |next: JointBranch, _: Option<(&str, Option<SweepQuantity>)>| -> Result<()> {
-                        visit(&source, next)
-                    };
-                let row = self.joint_source_row(law, &source, flow, i, memo)?;
+                let row = self.joint_source_row(law, &source, flow, i, Some(memo))?;
                 let rows = &row.rows;
-                let exit = positive_product(dt, row.hazard)?;
+                let exit = row.hazard / uniform;
                 if exit > 1.0 {
                     return Err(UNIFORMIZATION_BELOW_HAZARD.into());
                 }
@@ -5178,54 +5079,95 @@ impl Model {
                 if remaining > 0.0 {
                     let mut stay = source.clone();
                     stay.mass = positive_product(stay.mass, remaining)?;
-                    emit(stay, None)?;
+                    visit(&source, stay)?;
                 }
-                self.joint_hidden_jumps(law, flow, &source, &rates_at, Some(rows), i, dt, end, |next, birth, _, _| {
-                    emit(next, birth)
-                })?;
-                // No source coverage: emissions do not kill mass. Use the same
-                // already-advanced physical branch, not a second propagation.
-                if observed_silence {
+                let mut unit = source.clone();
+                unit.mass = 1.0;
+                let key = serde_json::to_vec(&unit).map_err(|e| format!("physical row key: {e}"))?;
+                let mut apply = |mut next: JointBranch| {
+                    let probability = next.mass / uniform;
+                    if next.mass > 0.0 && probability == 0.0 {
+                        return Err("physical transition probability underflow".into());
+                    }
+                    next.mass = positive_product(source.mass, probability)?;
+                    visit(&source, next)
+                };
+                if let Some(destinations) = memo.successors.borrow().get(&key) {
+                    qvi::profile::tally(qvi::profile::Stage::PhysicalRowReused);
+                    for next in destinations {
+                        apply(next.clone())?;
+                    }
                     continue;
                 }
-                for (k, pending) in source.pending.iter().enumerate() {
-                    let phases = &law.delivery.hypotheses[i];
-                    if !pending.public_received && !pending.public_lost {
-                        let rate = phases.public_rates[pending.phase];
-                        if rate > 0.0 {
-                            let mut emitted = source.clone();
-                            emitted.mass =
-                                positive_product(positive_product(emitted.mass, dt)?, rate)?;
-                            emitted.pending[k].public_lost = true;
-                            emit(emitted, None)?;
-                        }
+                let cache = memo.successors.borrow().len() < law.maximum_branches;
+                qvi::profile::tally(qvi::profile::Stage::PhysicalRowGenerated);
+                let mut destinations = Vec::new();
+                self.visit_off_diagonal(law, flow, &unit, i, 1.0, end, observed_silence, rows, |next| {
+                    if cache {
+                        destinations.push(next.clone());
                     }
-                    for arrival in private_arrivals(law, pending)? {
-                        let rate = arrival.rates[i];
-                        if rate == 0.0 {
-                            continue;
-                        }
-                        let mut emitted = source.clone();
-                        emitted.mass = positive_product(positive_product(emitted.mass, dt)?, rate)?;
-                        apply_private_loss(
-                            &mut emitted.pending[k],
-                            arrival.leg,
-                            arrival.quantity_atoms,
-                            arrival.completion,
-                        )?;
-                        emit(emitted, None)?;
-                    }
-                }
-                for (index, mark) in f.observations.iter().enumerate() {
-                    if law.physical_event(source.state.mode, flow, &mark.label).is_some()
-                    {
-                        continue;
-                    }
-                    self.immediate_mark_row_with(law, flow, &source, &rates_at, i, mark, Some(rows.marks[index].as_deref()), dt, |next, _| {
-                        emit(next, None)
-                    })?;
+                    apply(next)
+                })?;
+                if cache {
+                    memo.successors.borrow_mut().insert(key, destinations);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_off_diagonal(
+        &self, law: &JointLaw, flow: &str, source: &JointBranch, i: usize, dt: f64,
+        end: f64, observed_silence: bool, rows: &SourceRates,
+        mut emit: impl FnMut(JointBranch) -> Result<()>,
+    ) -> Result<()> {
+        let f = self.joint_flow(&source.state, flow)?;
+        let rates_at = &source.state.coordinates;
+        self.joint_hidden_jumps(law, flow, source, rates_at, Some(rows), i, dt, end, |next, _, _, _| {
+            emit(next)
+        })?;
+        // No source coverage: emissions do not kill mass. Use the same
+        // already-advanced physical branch, not a second propagation.
+        if observed_silence {
+            return Ok(());
+        }
+        for (k, pending) in source.pending.iter().enumerate() {
+            let phases = &law.delivery.hypotheses[i];
+            if !pending.public_received && !pending.public_lost {
+                let rate = phases.public_rates[pending.phase];
+                if rate > 0.0 {
+                    let mut emitted = source.clone();
+                    emitted.mass =
+                        positive_product(positive_product(emitted.mass, dt)?, rate)?;
+                    emitted.pending[k].public_lost = true;
+                    emit(emitted)?;
+                }
+            }
+            for arrival in private_arrivals(law, pending)? {
+                let rate = arrival.rates[i];
+                if rate == 0.0 {
+                    continue;
+                }
+                let mut emitted = source.clone();
+                emitted.mass = positive_product(positive_product(emitted.mass, dt)?, rate)?;
+                apply_private_loss(
+                    &mut emitted.pending[k],
+                    arrival.leg,
+                    arrival.quantity_atoms,
+                    arrival.completion,
+                )?;
+                emit(emitted)?;
+            }
+        }
+        for (index, mark) in f.observations.iter().enumerate() {
+            if law.physical_event(source.state.mode, flow, &mark.label).is_some()
+            {
+                continue;
+            }
+            self.immediate_mark_row_with(law, flow, source, rates_at, i, mark, Some(rows.marks[index].as_deref()), dt, |next, _| {
+                emit(next)
+            })?;
         }
         Ok(())
     }
@@ -5274,34 +5216,24 @@ impl Model {
                 emit(next, None, rate, 1.0)?;
             }
         }
-        // One label index of the flow's marks per visit (a find per row
-        // made the visit quadratic in the mode's event rows).
-        let mut marks: std::collections::HashMap<&str, (usize, &MarkedObservation)> =
-            std::collections::HashMap::with_capacity(f.observations.len());
-        for (index, mark) in f.observations.iter().enumerate() {
-            marks.entry(mark.label.as_str()).or_insert((index, mark));
-        }
-        for (event, binding) in law
-            .events_of(source.state.mode)
-            .filter(|(_, e)| e.flow == flow)
-        {
-            qvi::profile::tally(qvi::profile::Stage::EventRowScanned);
-            // The hazard recorded this label's rates exactly when its mark
-            // was enabled for this source.
-            let found = marks.get(binding.label.as_str()).copied();
-            let recorded = match (rows, found) {
-                (Some(rows), Some((index, _))) => match &rows.marks[index] {
-                    Some(rates) => Some(rates.as_slice()),
-                    None => continue,
-                },
-                _ => {
-                    if !self.joint_mark_enabled(law, source, flow, &binding.label)? {
-                        continue;
+        let mut enabled = Vec::new();
+        let physical = if let Some(rows) = rows {
+            &rows.physical
+        } else {
+            for (index, mark) in f.observations.iter().enumerate() {
+                if let Some((event, _)) = law.physical_event(source.state.mode, flow, &mark.label) {
+                    if self.joint_mark_enabled(law, source, flow, &mark.label)? {
+                        enabled.push((event, index));
                     }
-                    None
                 }
-            };
-            let (_, mark) = found.ok_or("physical mark missing")?;
+            }
+            enabled.sort_unstable();
+            &enabled
+        };
+        for &(event, index) in physical {
+            let binding = &law.events[event];
+            let mark = &f.observations[index];
+            let recorded = rows.and_then(|rows| rows.marks[index].as_deref());
             qvi::profile::tally(qvi::profile::Stage::EventRowEnabled);
             for j in 0..self.hidden_states {
                 let rate = match recorded {
@@ -5313,6 +5245,7 @@ impl Model {
                         law,
                         source,
                         event,
+                        mark,
                         i,
                         j,
                         end,
@@ -8379,10 +8312,8 @@ impl JointKernel<'_> {
                     std::collections::BTreeMap::new();
                 let mut measure = JointBranchMeasure::new(self.law.maximum_branches).retain_bounded();
                 {
-                    let mut sink = |term: Option<(&JointPosterior, f64)>| -> Result<()> {
-                        match term {
-                            None => absorbed.clear(),
-                            Some((current, weight)) if weight > 0.0 => {
+                    let mut sink = |current: &JointPosterior, weight: f64| -> Result<()> {
+                        if weight > 0.0 {
                                 for (label, rows) in self.predicted_emissions(current, flow, None, Emitted::Notifications)? {
                                     let entry = absorbed.entry(label).or_default();
                                     for mut row in rows {
@@ -8392,8 +8323,6 @@ impl JointKernel<'_> {
                                         }
                                     }
                                 }
-                            }
-                            Some(_) => {}
                         }
                         Ok(())
                     };
@@ -9222,7 +9151,7 @@ impl JointKernel<'_> {
             "joint-normalization-neumaier-v1",
             "joint-complete-execution-support-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v50-stopped-continuous-mark-gain",
+            "joint-source-theta-receipt-law-v51-adaptive-birth-clock",
             "coupled-one-way-clock-envelope-v1",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
