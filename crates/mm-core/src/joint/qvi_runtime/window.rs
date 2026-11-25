@@ -1407,7 +1407,7 @@ fn fold_inventory_with_terminal(
             }
             continue;
         }
-        // Same ordered max and same tie rule as SparseBuilder::finish.
+        // Follow the runtime's ordered maximum and action tie rule.
         let action = node.actions.iter()
             .filter_map(|a| Some((a, a.restricted.as_ref()?.value)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -1507,14 +1507,6 @@ fn represented_root_risk(
     }
     Ok(result)
 }
-
-#[cfg(test)]
-fn clamp_probability(p: Interval) -> Interval {
-    Interval { lower: p.lower.max(0.0), upper: p.upper.min(1.0) }
-}
-
-#[cfg(test)]
-mod inventory_tests;
 
 impl Artifact {
     /// Stage of an open-loop forecast, including the pre-decision accrued

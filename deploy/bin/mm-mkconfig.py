@@ -6,7 +6,6 @@ usage: mm-mkconfig.py --venue binance --symbol SYMBOL --instruments FILE
                       --rules-refresh-ms N --rules-valid-for-ms N
                       --transport-drain-ms N --server-uncertainty-ms N
                       --exclusive-request-scopes
-                      [--maker-fee-millibp N --taker-fee-millibp N]
 
 FILE is what `exchange-connectors --venue binance --environment live --symbol S query
 instruments` printed (the {"status","payload",...} envelope) or the bare Binance
@@ -26,11 +25,7 @@ Refused: the contract is absent, listed twice, not trading, or a value is not an
 exact decimal on the grid. Refused as well, before and after: anything that is not a
 public shadow (private, execution, control_socket, inline model_release, or any
 order capability). WAL, stop file, runlog and alerts paths are placed under DIR.
-Fees: without the two fee options fee_schedule stays null. With them a fee
-schedule is written whose source says it is an operator-declared Shadow
-assumption, not an account rate: Shadow sends nothing, and a model release
-with fills needs the same contract (and fee schedule) as the service. Real Run
-must use the account's GET /fapi/v1/commissionRate instead.
+The public generator leaves account fee_schedule null. Account-specific rates require an authenticated observation.
 The mandate must use the complete current schema. Its six nullable risk
 permission fields must be explicit null; this public generator never copies
 or creates an approval. Monetary values must already be explicit in the template.
@@ -46,6 +41,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 
 D = decimal.Decimal
 I64 = 2 ** 63 - 1
@@ -493,6 +489,32 @@ def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):
             "server_uncertainty_ms": server_uncertainty_ms}
 
 
+def publish_config(directory, config, replace):
+    target = os.path.join(directory, "config.json")
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".config-", delete=False) as output:
+        temp_path = output.name
+        try:
+            json.dump(config, output, indent=1)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+            if replace:
+                os.replace(temp_path, target)
+            else:
+                try:
+                    os.link(temp_path, target)
+                except FileExistsError as error:
+                    raise Refused(f"{target} exists; use --replace after verifying state compatibility") from error
+        finally:
+            if os.path.lexists(temp_path):
+                os.unlink(temp_path)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--venue", required=True, choices=["binance"])
@@ -511,8 +533,6 @@ def main(argv=None):
                     help="operator-declared server clock uncertainty bound, verified at runtime")
     ap.add_argument("--exclusive-request-scopes", required=True, action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
-    ap.add_argument("--maker-fee-millibp", type=int, help="declared maker fee, 1/1000 bp (with --taker-fee-millibp)")
-    ap.add_argument("--taker-fee-millibp", type=int, help="declared taker fee, 1/1000 bp (with --maker-fee-millibp)")
     ap.add_argument("--public-learning", help="public market learning policy file (observation contract and resource bounds; no economic scope). The learner-evidence process then learns the market from this instance's committed Core WAL; its directory defaults to DIR/public-learner")
     ap.add_argument("--public-learning-origin-ns", type=int, help="fixed time origin of the public learner's model clock (ns); required with --public-learning")
     ap.add_argument("--core-archive-max-bytes", type=int, help="delete the oldest archived Core WAL segments beyond this many bytes (core_archive_retention). Omitted: every archived segment is kept. With it, recovery rests on the retained checkpoints and the WAL after them, not on a replay from the first record")
@@ -521,8 +541,6 @@ def main(argv=None):
     ap.add_argument("--lifecycle-origin-ns", type=int, help="fixed time origin of the model clock (ns)")
     ap.add_argument("--lifecycle-expires-ns", type=int, help="the instance's absolute T (ns), before the next funding settlement")
     a = ap.parse_args(argv)
-    if (a.maker_fee_millibp is None) != (a.taker_fee_millibp is None):
-        ap.error("--maker-fee-millibp and --taker-fee-millibp go together")
     if (a.public_learning is None) != (a.public_learning_origin_ns is None):
         ap.error("--public-learning and --public-learning-origin-ns go together")
     if len({a.lifecycle is None, a.lifecycle_origin_ns is None, a.lifecycle_expires_ns is None}) != 1:
@@ -585,24 +603,7 @@ def main(argv=None):
             else:
                 contract["price_band"] = dict(band)
         for contract in (c["binding"]["contract"], c["core"]["contract"]):
-            if a.maker_fee_millibp is None:
-                contract["fee_schedule"] = None
-            else:
-                contract["fee_schedule"] = {
-                    "venue": a.venue,
-                    "instrument": a.symbol,
-                    "account": contract["identity"].get("account", "shadow"),
-                    "source": "operator-declared Shadow assumption (maker %d, taker %d millibp); not an account rate; "
-                              "Real Run requires the account's GET /fapi/v1/commissionRate" % (a.maker_fee_millibp, a.taker_fee_millibp),
-                    "version": 1,
-                    "effective_ms": 1,
-                    "expires_ms": None,
-                    "maker_fee_millibp": a.maker_fee_millibp,
-                    "taker_fee_millibp": a.taker_fee_millibp,
-                    "fee_currency": "USDC",
-                    "eligible": True,
-                    "rounding_scale": 8,
-                }
+            contract["fee_schedule"] = None
         c["core"]["mandate"] = unapproved_shadow_mandate(c["core"]["mandate"])
         c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
             a.venue, os.path.basename(a.instruments), digest)
@@ -657,13 +658,7 @@ def main(argv=None):
             c["alerts"]["file"] = os.path.join(out, "alerts.jsonl")
         public_only(c, "the generated config")
         os.makedirs(out, mode=0o750, exist_ok=True)
-        tmp = target + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(c, f, indent=1)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, target)
+        publish_config(out, c, a.replace)
     except Refused as e:
         print("mm-mkconfig: refused: %s" % e, file=sys.stderr)
         return 2

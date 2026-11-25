@@ -20,10 +20,12 @@ Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real
 
 ```sh
 deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION
-# 将输出的 <sha> 整个目录传到目标机；保持其目录名。
-deploy/bin/mm-release-install.sh --release /absolute/upload/<sha>
+# 在构建机执行，记录输出的目标机暂存路径。rsync 统计写入 stderr。
+bash deploy/bin/mm-release-upload.sh /absolute/build-output/<sha> TARGET_HOST
+# 在目标机使用上一步输出的实际路径：
+deploy/bin/mm-release-install.sh --release /var/tmp/mm-upload.XXXXXXXXXX/<sha>
 # 人工完成旧 Real 撤单、核账及退出，停止所有 mm units 后：
-deploy/bin/mm-release-install.sh --release /absolute/upload/<sha> --switch
+deploy/bin/mm-release-install.sh --release /var/tmp/mm-upload.XXXXXXXXXX/<sha> --switch
 sudo systemctl daemon-reload
 ```
 

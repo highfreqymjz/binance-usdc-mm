@@ -895,7 +895,9 @@ impl JointKernel<'_> {
         if branches.is_empty() || !(relative > 0.0) || !evidence_log.is_finite() {
             return Err(unsupported_at(format!("visible receipt evidence {evidence_log} on {} atoms", branches.len())));
         }
-        let mut measure = JointBranchMeasure::new(self.law.maximum_branches).at_stage("visible", posterior.time);
+        let mut measure = JointBranchMeasure::new(self.law.maximum_branches)
+            .retain_bounded()
+            .at_stage("visible", posterior.time);
         for branch in branches {
             measure.insert(branch)?;
         }

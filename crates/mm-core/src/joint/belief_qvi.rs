@@ -5722,7 +5722,7 @@ impl Model {
         time_origin_ns: u64,
         known_mode: usize,
         reset_payload: &[(usize, f64)],
-        projection_mode: projection::ProjectionMode,
+        _projection_mode: projection::ProjectionMode,
         evolve: F,
         finish: G,
     ) -> Result<JointTransition>
@@ -5893,11 +5893,12 @@ impl Model {
                 if let Some(proof) = marked {
                     transition.log_likelihood = apply_endpoint(proof, posterior, support)?;
                 } else {
-                    let bounded = matches!(projection_mode, projection::ProjectionMode::Bounded(_));
-                    let mut measure = JointBranchMeasure::new(law.maximum_branches);
-                    if bounded {
-                        measure = measure.retain_bounded();
-                    }
+                    // Receipt conditioning can fan out across physical
+                    // execution states. Keep the same explicit finite
+                    // projection in both strict and bounded modes so the
+                    // branch budget never becomes an unsupported-state error.
+                    let mut measure = JointBranchMeasure::new(law.maximum_branches)
+                        .retain_bounded();
                     let mut emit = |branch| measure.insert(branch);
                     if let JointObservation::Public {
                         identity,
@@ -5922,33 +5923,31 @@ impl Model {
                     }
                     let escaped = measure.escaped();
                     let branches = measure.into_belief();
-                    if bounded || support.is_some() {
-                        if support.is_none() && escaped.upper > 0.0 {
-                            *support = Some(JointSupportProjection::start(posterior)?);
+                    if support.is_none() && escaped.upper > 0.0 {
+                        *support = Some(JointSupportProjection::start(posterior)?);
+                    }
+                    if let Some(projection) = support {
+                        if branches.is_empty() {
+                            return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
                         }
-                        if let Some(projection) = support {
-                            if branches.is_empty() {
-                                return Err("joint receipt lacks retained support and escaped likelihood is unresolved".into());
-                            }
-                            let upper = if projection.is_complete() {
-                                None
-                            } else {
-                                projection.observation_upper(self, law, flow, observation)?
-                            };
-                            // A finite-grid atom sum is not a lower bound on the
-                            // receipt evidence of an interval CME posterior. Its
-                            // retained weights can differ even before FSP escape.
-                            let retained = if transition
-                                .operator_error
-                                .transition
-                                .is_some_and(|tv| tv > 0.0)
-                            {
-                                qvi::cell_enclosure::Interval::point(0.0)
-                            } else {
-                                evolution::represented_mass(&branches)?
-                            };
-                            projection.reweight(upper, escaped, retained)?;
-                        }
+                        let upper = if projection.is_complete() {
+                            None
+                        } else {
+                            projection.observation_upper(self, law, flow, observation)?
+                        };
+                        // A finite-grid atom sum is not a lower bound on the
+                        // receipt evidence of an interval CME posterior. Its
+                        // retained weights can differ even before FSP escape.
+                        let retained = if transition
+                            .operator_error
+                            .transition
+                            .is_some_and(|tv| tv > 0.0)
+                        {
+                            qvi::cell_enclosure::Interval::point(0.0)
+                        } else {
+                            evolution::represented_mass(&branches)?
+                        };
+                        projection.reweight(upper, escaped, retained)?;
                     }
                     posterior.branches = branches;
                     if !reset_payload.is_empty() && posterior.branches.is_empty() {

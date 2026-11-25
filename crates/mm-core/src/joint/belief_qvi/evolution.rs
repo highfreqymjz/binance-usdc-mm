@@ -659,6 +659,10 @@ impl JointKernel<'_> {
             let mass_interval = retained.add(escaped)?;
             if let Some(projection) = &mut support {
                 projection.advance(escaped, retained)?;
+            } else if escaped.upper > 0.0 {
+                let mut projection = JointSupportProjection::start(&posterior)?;
+                projection.advance(escaped, retained)?;
+                support = Some(projection);
             }
             if unobserved {
                 if mass_interval.lower < 1.0 - 1e-10 || mass_interval.upper > 1.0 + 1e-10 {
