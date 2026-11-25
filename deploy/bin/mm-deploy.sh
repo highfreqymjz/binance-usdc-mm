@@ -57,4 +57,8 @@ release=$(bash "$here/mm-release-build.sh" --out "$out" ${base[@]+"${base[@]}"} 
 [[ $release =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid build result' >&2; exit 1; }
 dest=$(bash "$here/mm-release-upload.sh" "$out/$release" "$host")
 [[ $dest =~ ^/var/tmp/mm-upload\.[A-Za-z0-9]{10}/[0-9a-f]{64}$ && ${dest##*/} == "$release" ]] || exit 1
+cleanup_upload() {
+  ssh -o BatchMode=yes "$host" "rm -rf -- '$(dirname "$dest")'" >/dev/null 2>&1 || true
+}
+trap cleanup_upload EXIT
 ssh -o BatchMode=yes "$host" "bash '$dest/bin/mm-release-install.sh' --release '$dest' $activate"

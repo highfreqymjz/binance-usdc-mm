@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install and verify an immutable Linux release; never starts/stops services.
+# Install and verify an immutable Linux release, then resume the read-only
+# Shadow instances after an authenticated switch.
 # usage: mm-release-install.sh --release DIR [--prefix /opt/mm] [--switch]
 #          [--unit-dir /etc/systemd/system]
 set -euo pipefail
@@ -117,7 +118,18 @@ try:
                 if link.is_symlink():
                     link.unlink()
             sync_dir(prefix)
-            print(f'current -> releases/{identity}; run systemctl daemon-reload; services remain stopped')
+            subprocess.run(['systemctl', 'daemon-reload'], check=True)
+            enabled = subprocess.run([
+                'systemctl', 'list-unit-files', 'mm-shadow@*.service',
+                '--state=enabled', '--no-legend', '--plain', '--no-pager',
+            ], check=True, capture_output=True, text=True).stdout.splitlines()
+            instances = [line.split()[0] for line in enabled if line.split() and '@' in line and not line.split()[0].endswith('@.service')]
+            if instances:
+                subprocess.run(['systemctl', 'start', *instances], check=True)
+                subprocess.run([
+                    'systemctl', 'is-active', '--quiet', *instances,
+                ], check=True)
+            print(f'current -> releases/{identity}; daemon-reload complete; shadow instances resumed and verified: {len(instances)}')
 except (OSError, ValueError, subprocess.SubprocessError) as error:
     sys.exit(f'mm-release-install: {error}')
 finally:
