@@ -2162,6 +2162,10 @@ impl<K: Copy + Ord> RowIndex<K> {
 
 #[derive(Debug)]
 struct JointRowIndex {
+    /// (mode, flow, label) → index of its physical event row: the lookup a
+    /// guard check and a hazard sum make once per row and branch (a linear
+    /// scan over the mode's rows made both quadratic in the row count).
+    event_rows: std::collections::HashMap<usize, std::collections::HashMap<String, std::collections::HashMap<String, usize>>>,
     events: RowIndex<usize>,
     receipts: RowIndex<usize>,
     interventions: RowIndex<usize>,
@@ -2184,7 +2188,20 @@ fn execution_state_hash(
 
 impl JointRowIndex {
     fn new(law: &JointLaw) -> Self {
+        let mut event_rows: std::collections::HashMap<usize, std::collections::HashMap<String, std::collections::HashMap<String, usize>>> =
+            std::collections::HashMap::new();
+        for (index, row) in law.events.iter().enumerate() {
+            // The first row of a (mode, flow, label) is the one a scan finds.
+            event_rows
+                .entry(row.mode)
+                .or_default()
+                .entry(row.flow.clone())
+                .or_default()
+                .entry(row.label.clone())
+                .or_insert(index);
+        }
         Self {
+            event_rows,
             events: RowIndex::from_keys(law.events.iter().map(|row| row.mode)),
             receipts: RowIndex::from_keys(law.other_events.iter().map(|row| row.mode)),
             interventions: RowIndex::from_keys(law.interventions.iter().map(|row| row.mode)),
@@ -2500,6 +2517,19 @@ pub struct JointTransition {
     #[serde(deserialize_with = "required_joint_option")]
     pub support_projection: Option<JointSupportProjection>,
 }
+/// Which observable arrivals `predicted_emissions` produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Emitted {
+    /// Every observable arrival.
+    All,
+    /// Only the arrivals of anonymous public count cohorts (the PGF law the
+    /// step's start transforms over the whole step).
+    Counts,
+    /// Every arrival but the anonymous counts: the observable transitions a
+    /// uniformized silent row kills (pending public and private
+    /// notifications, immediate marks), at their instantaneous rates.
+    Notifications,
+}
 /// A state reached inside a uniformized step has a jump hazard above the
 /// step's uniformization rate (the caller raises the rate and recomputes).
 pub(super) const UNIFORMIZATION_BELOW_HAZARD: &str = "uniformization rate below a reached hazard";
@@ -2555,6 +2585,14 @@ impl JointLaw {
     pub(crate) fn physical_event(
         &self, mode: usize, flow: &str, label: &str,
     ) -> Option<(usize, &PhysicalEventBinding)> {
+        if let Some(index) = self.cache.rows.get() {
+            return index
+                .event_rows
+                .get(&mode)
+                .and_then(|flows| flows.get(flow))
+                .and_then(|labels| labels.get(label))
+                .and_then(|&i| self.events.get(i).map(|row| (i, row)));
+        }
         self.events_of(mode).find(|(_, row)| row.flow == flow && row.label == label)
     }
 
@@ -4746,6 +4784,28 @@ impl Model {
         tail: f64,
         measure: &mut JointBranchMeasure,
     ) -> Result<()> {
+        self.accumulate_absorbing(law, prior, flow, dt, end, observed_silence, tail, measure, None)
+    }
+    /// `accumulate_joint_point_row` that also reports each Poisson term's
+    /// measure to `absorb` with the probability that the next uniformization
+    /// event comes after it inside the step divided by the rate: the weight
+    /// of one jump from that measure at its instantaneous rate. A killed
+    /// (silent) row's observable transitions are absorbed there exactly:
+    /// the marked first-arrival measure mu_j = sum_n P(N > n) P_silent^n K_j / Lambda.
+    /// `absorb(None)` resets what it gathered (a restart at a higher rate).
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_absorbing(
+        &self,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        end: f64,
+        observed_silence: bool,
+        tail: f64,
+        measure: &mut JointBranchMeasure,
+        mut absorb: Option<&mut dyn FnMut(Option<(&JointPosterior, f64)>) -> Result<()>>,
+    ) -> Result<()> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::PointRows);
         // The Poisson series is cut where its tail is below the release's
         // numerical tolerance (`Propagation::tolerance`); the cut mass is
@@ -4772,7 +4832,24 @@ impl Model {
             }
             return Ok(());
         }
+        // The uniformization rate must bound the hazard of every state the
+        // step reaches; a rate below one discards the series and restarts
+        // at twice the rate (measured: about two restarts per step on the
+        // live shadow-u decision, each throwing the computed terms away).
+        // Start from the largest hazard over the start atoms and their
+        // one-jump successors: exactness is the same at any bounding rate,
+        // and a state two jumps away rarely exceeds it.
         let mut uniform = rate;
+        if rate > 0.0 {
+            let mut successor_rate = 0.0_f64;
+            self.visit_joint_point_row_with(law, &start, flow, 1.0 / rate, dt, end, observed_silence, |_, next| {
+                if let Some(i) = next.theta.probabilities()?.iter().position(|p| *p > 0.0) {
+                    successor_rate = successor_rate.max(self.joint_hazard(law, &next, flow, i)?);
+                }
+                Ok(())
+            })?;
+            uniform = uniform.max(successor_rate);
+        }
         'restart: for _ in 0..UNIFORMIZATION_RESTARTS {
             let lambda_dt = positive_product(uniform, dt)?;
             if !lambda_dt.is_finite() || lambda_dt > 700.0 {
@@ -4796,6 +4873,9 @@ impl Model {
                 }
                 cumulative += weight;
                 qvi::profile::tally(qvi::profile::Stage::UniformTerm);
+                if let Some(sink) = absorb.as_mut() {
+                    sink(Some((&current, (1.0 - cumulative).max(0.0) / uniform)))?;
+                }
                 if 1.0 - cumulative <= tail_bound || current.branches.is_empty() {
                     break;
                 }
@@ -4820,6 +4900,9 @@ impl Model {
                 })?;
                 if exceeded {
                     qvi::profile::tally(qvi::profile::Stage::UniformRestart);
+                    if let Some(sink) = absorb.as_mut() {
+                        sink(None)?;
+                    }
                     uniform *= 2.0;
                     continue 'restart;
                 }
@@ -4980,18 +5063,23 @@ impl Model {
                 emit(next, None, rate, 1.0)?;
             }
         }
+        // One label index of the flow's marks per visit (a find per row
+        // made the visit quadratic in the mode's event rows).
+        let mut marks: std::collections::HashMap<&str, &MarkedObservation> =
+            std::collections::HashMap::with_capacity(f.observations.len());
+        for mark in &f.observations {
+            marks.entry(mark.label.as_str()).or_insert(mark);
+        }
         for (event, binding) in law
             .events_of(source.state.mode)
             .filter(|(_, e)| e.flow == flow)
         {
+            qvi::profile::tally(qvi::profile::Stage::EventRowScanned);
             if !self.joint_mark_enabled(law, source, flow, &binding.label)? {
                 continue;
             }
-            let mark = f
-                .observations
-                .iter()
-                .find(|m| m.label == binding.label)
-                .ok_or("physical mark missing")?;
+            qvi::profile::tally(qvi::profile::Stage::EventRowEnabled);
+            let mark = *marks.get(binding.label.as_str()).ok_or("physical mark missing")?;
             for j in 0..self.hidden_states {
                 let rate = nonnegative_joint(mark.kernel[i][j].at(rates_at)?)?;
                 if rate > 0.0 {
@@ -6958,6 +7046,7 @@ impl JointKernel<'_> {
         state: &JointPosterior,
         flow: &str,
         step: Option<f64>,
+        emitted: Emitted,
     ) -> Result<Vec<(String, Vec<JointBranch>)>> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::Emissions);
         let mut groups: std::collections::BTreeMap<String, Vec<JointBranch>> =
@@ -7123,6 +7212,10 @@ impl JointKernel<'_> {
             Ok(())
         };
         for branch in &state.branches {
+            if emitted == Emitted::Notifications {
+                emit_other(branch, &mut groups)?;
+                continue;
+            }
             if let Some(dt) = step.filter(|_| branch.unnotified.iter().any(|u| u.presence() != 1.0))
             {
                 let trials = branch.unnotified_total()? as usize;
@@ -7181,9 +7274,11 @@ impl JointKernel<'_> {
                             }
                         }
                     }
-                    let mut silent = point;
-                    silent.advance_public_counts(rate, dt, true)?;
-                    emit_other(&silent, &mut groups)?;
+                    if emitted == Emitted::All {
+                        let mut silent = point;
+                        silent.advance_public_counts(rate, dt, true)?;
+                        emit_other(&silent, &mut groups)?;
+                    }
                 }
                 continue;
             }
@@ -7226,6 +7321,9 @@ impl JointKernel<'_> {
                 if let Some(next) = self.model.joint_reweight(&arrived, &weights)? {
                     public(&mut groups, label, item.sweep, next)?;
                 }
+            }
+            if emitted == Emitted::Counts {
+                continue;
             }
             let silent;
             let branch = if clocks.is_empty() {
@@ -7964,7 +8062,6 @@ impl JointKernel<'_> {
                     )
                     .into());
                 }
-                let sub_start_survival = survival_mass;
                 let mut sub_escaped = 0.0;
                 let bound = self.adaptive_step(&survivor, flow)?;
                 let (sub, inner_next) = self.mesh_step(grid_start, next_time, grid, inner, bound)?;
@@ -7983,80 +8080,109 @@ impl JointKernel<'_> {
                     sub_escaped += diffused.upper * survival_mass;
                     survival_mass = positive_product(survival_mass, 1.0 - diffused.upper)?;
                 }
-                // The silent submeasure is projected onto at most
-                // `maximum_branches` states (FSP): mass that would enter a
-                // further state is not renormalized into the rest.
-                let (mut silent, escaped) = self.model.bounded_joint_point_step(
-                    self.law,
-                    &endpoint,
-                    flow,
-                    sub,
-                    endpoint.time,
-                    true,
-                    self.propagation.tolerance,
-                )?;
+                // One marked absorbing propagation of the substep: the
+                // uniformized silent row on at most `maximum_branches`
+                // states (FSP: omitted mass is escaped, not renormalized),
+                // and, at every Poisson term n, each observable transition
+                // it kills absorbed at its successor with weight
+                // P(N > n) rate / Lambda — the marked first-arrival measure
+                // sum_n P(N > n) P_silent^n K_j / Lambda, label by label.
+                // Anonymous public counts are transformed over the whole
+                // substep at its start (the PGF law); their arrivals are the
+                // mass that transform removes, placed by the same PGF.
+                let before = survival_mass;
+                let mut absorbed: std::collections::BTreeMap<String, Vec<JointBranch>> =
+                    std::collections::BTreeMap::new();
+                let mut measure = JointBranchMeasure::new(self.law.maximum_branches).retain_bounded();
+                {
+                    let mut sink = |term: Option<(&JointPosterior, f64)>| -> Result<()> {
+                        match term {
+                            None => absorbed.clear(),
+                            Some((current, weight)) if weight > 0.0 => {
+                                for (label, rows) in self.predicted_emissions(current, flow, None, Emitted::Notifications)? {
+                                    let entry = absorbed.entry(label).or_default();
+                                    for mut row in rows {
+                                        row.mass = positive_product(row.mass, weight)?;
+                                        if row.mass > 0.0 {
+                                            entry.push(row);
+                                        }
+                                    }
+                                }
+                            }
+                            Some(_) => {}
+                        }
+                        Ok(())
+                    };
+                    self.model.accumulate_absorbing(
+                        self.law,
+                        &endpoint,
+                        flow,
+                        sub,
+                        endpoint.time,
+                        true,
+                        self.propagation.tolerance,
+                        &mut measure,
+                        Some(&mut sink),
+                    )?;
+                }
+                let escaped = measure.escaped();
+                let mut silent = endpoint.with_branches(measure.into_belief());
+                silent.time = endpoint.time;
                 if !escaped.upper.is_finite() || escaped.lower < 0.0 {
                     return Err("first-arrival projection mass is invalid".into());
                 }
-                let silent_mass = normalize_joint(&mut silent)?;
-                if !silent_mass.is_finite() || silent_mass < 0.0 || silent_mass + escaped.upper > 1.0 + 1e-9 {
-                    return Err("first-arrival split does not conserve probability".into());
-                }
-                sub_escaped += escaped.upper * survival_mass;
-                survival_mass = positive_product(survival_mass, silent_mass)?;
-                self.model.validate_joint(self.law, &silent)?;
-                // The escaped masses are upper bounds (a cut Poisson tail, a
-                // projection's omitted mass), so the arrival they leave may
-                // undershoot zero by at most what they allow.
-                let arrival = sub_start_survival - survival_mass - sub_escaped;
-                if !arrival.is_finite() || arrival < -(sub_escaped + 1e-12) {
-                    return Err("first-arrival split does not conserve probability".into());
-                }
-                let arrival = arrival.max(0.0);
-                if arrival > 0.0 {
-                    // mu_j = ∫ p_silent K_j dt over the substep by the
-                    // trapezoid rule: the jump rates of the measure that
-                    // entered the substep and of the one that survived it,
-                    // each with half the weight (the survivor carries the
-                    // states the substep's hidden jumps reached, whose
-                    // notifications the uniformized row can kill).
-                    let mut emissions = self.predicted_emissions(&endpoint, flow, Some(sub))?;
-                    let start_rates: f64 = emissions.iter().flat_map(|(_, b)| b).map(|b| b.mass).sum();
-                    let ending = self.predicted_emissions(&silent, flow, Some(sub))?;
-                    let end_rates: f64 = ending.iter().flat_map(|(_, b)| b).map(|b| b.mass).sum();
-                    for (_, branches) in &mut emissions {
-                        for branch in branches {
-                            branch.mass *= sub_start_survival;
+                // The anonymous counts' arrival mass: what the start's PGF
+                // silence transform removes from the (normalized) endpoint.
+                let mut tilted = 0.0;
+                for branch in &endpoint.branches {
+                    for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
+                        if pi == 0.0 {
+                            continue;
                         }
+                        let mut point = self.model.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
+                        point.advance_public_counts(self.law.delivery.hypotheses[i].public_rates[0], sub, true)?;
+                        tilted += point.mass;
                     }
-                    for (label, branches) in ending {
-                        let rows = emissions.iter_mut().find(|(l, _)| *l == label);
-                        let scaled: Vec<JointBranch> = branches
-                            .into_iter()
-                            .map(|mut b| {
-                                b.mass *= survival_mass;
-                                b
-                            })
-                            .collect();
-                        match rows {
-                            Some((_, rows)) => rows.extend(scaled),
-                            None => emissions.push((label, scaled)),
-                        }
+                }
+                let endpoint_mass: f64 = endpoint.branches.iter().map(|b| b.mass).sum();
+                let counted = (endpoint_mass - tilted).max(0.0);
+                if counted > 0.0 {
+                    let rows = self.predicted_emissions(&endpoint, flow, Some(sub), Emitted::Counts)?;
+                    let rates: f64 = rows.iter().flat_map(|(_, b)| b).map(|b| b.mass).sum();
+                    if !(rates.is_finite() && rates > 0.0) {
+                        return Err("anonymous count arrivals have no observable label".into());
                     }
-                    let rates = start_rates * sub_start_survival + end_rates * survival_mass;
-                    if !rates.is_finite() || rates <= 0.0 {
-                        if arrival > sub_escaped + 1e-12 {
-                            return Err("first-arrival mass has no observable label in its substep".into());
-                        }
-                    } else {
-                        for (label, branches) in emissions {
-                            let rows = arrivals.entry(label).or_default();
-                            for mut branch in branches {
-                                branch.mass = positive_product(branch.mass, arrival / rates)?;
-                                if branch.mass > 0.0 {
-                                    rows.push(branch);
-                                }
+                    for (label, branches) in rows {
+                        let entry = absorbed.entry(label).or_default();
+                        for mut row in branches {
+                            row.mass = positive_product(row.mass, counted / rates)?;
+                            if row.mass > 0.0 {
+                                entry.push(row);
                             }
+                        }
+                    }
+                }
+                let silent_mass = normalize_joint(&mut silent)?;
+                let absorbed_mass: f64 = absorbed.values().flatten().map(|b| b.mass).sum();
+                // Conservation is the check that every killed transition was
+                // absorbed: what is neither silent nor absorbed must be within
+                // the escaped (cut tail, omitted) mass.
+                let residual = 1.0 - silent_mass - absorbed_mass;
+                if !residual.is_finite() || residual < -1e-9 || residual > escaped.upper + 1e-9 {
+                    return Err(format!(
+                        "marked first arrival does not conserve mass: silent {silent_mass:e} absorbed {absorbed_mass:e} escaped <= {:e}",
+                        escaped.upper
+                    ));
+                }
+                self.model.validate_joint(self.law, &silent)?;
+                sub_escaped += escaped.upper * before;
+                survival_mass = positive_product(survival_mass, silent_mass)?;
+                for (label, branches) in absorbed {
+                    let rows = arrivals.entry(label).or_default();
+                    for mut branch in branches {
+                        branch.mass = positive_product(branch.mass, before)?;
+                        if branch.mass > 0.0 {
+                            rows.push(branch);
                         }
                     }
                 }
