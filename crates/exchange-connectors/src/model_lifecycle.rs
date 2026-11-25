@@ -592,11 +592,22 @@ fn fit_own_recursive_execution(
             continue;
         }
         let duration = observation.mature_ns.saturating_sub(observation.decision_ns) as f64 / 1e9;
-        exposed += duration.max(1e-6) * observation.attempted_commands as f64;
         let quantity = observation.filled_quantity.unsigned_abs() as f64;
-        if matches!(observation.censoring, Censoring::Filled) && quantity > 0.0 {
-            filled += 1.0;
-            total_lots += quantity;
+        match observation.censoring {
+            Censoring::Filled => {
+                exposed += duration.max(1e-6) * observation.attempted_commands as f64;
+                if quantity > 0.0 {
+                    filled += 1.0;
+                    total_lots += quantity;
+                }
+            }
+            Censoring::Closed | Censoring::ActiveAtMaturity => {
+                exposed += duration.max(1e-6) * observation.attempted_commands as f64;
+            }
+            Censoring::AmendCancelled => {
+                exposed += duration.max(1e-6) * observation.attempted_commands as f64 * 0.5;
+            }
+            Censoring::Rejected => {}
         }
         if observation.partial_fill {
             partial += 1.0;
