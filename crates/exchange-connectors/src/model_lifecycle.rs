@@ -1625,10 +1625,10 @@ impl Collection {
             .map(|previous| time - previous)
             .unwrap_or(0.0);
         let scoring_parameters = law.clone();
-        if let (Some(memory), Some(values)) = (learning_memory.as_ref(), covariates.as_ref()) {
-            let mut features = Vec::with_capacity(values.len() + 1);
-            features.push(1.0);
-            features.extend_from_slice(values);
+        if let (Some(memory), Some(features)) = (
+            learning_memory.as_ref(),
+            online.filter.current_features().map(ToOwned::to_owned),
+        ) {
             if let Err(reason) = online.filter.learn_step_with_memory(
                 &mut *online.law.as_mut().expect("online law bound"),
                 memory,

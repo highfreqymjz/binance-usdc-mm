@@ -5,10 +5,11 @@
 //! finite state, so the point-process likelihood of the stream accumulates
 //! exactly as it arrives: each event adds the log of its channel's
 //! intensity, each covered interval adds each channel's compensator
-//! ∫λ dt. Nothing here re-estimates the law: a change of decay, marks,
-//! covariates or structure has no finite sufficient statistic and needs the
-//! retained events (the calibration), and statistics accumulated under
-//! another law are not carried over (`parameters_sha256`).
+//! ∫λ dt. The optional projected estimator updates baseline and excitation
+//! parameters from the same predictable memory. Changes of decay, marks,
+//! covariates or structure still require retained events and a new calibration,
+//! and statistics accumulated under another law are not carried over
+//! (`parameters_sha256`).
 //!
 //! Consumers: the service reports them per model (`model_lifecycle.json`),
 //! where events over compensator per channel is the time-rescaling check of
@@ -281,6 +282,9 @@ impl OnlineFilter {
     }
     pub fn current_memory(&self) -> Option<&Memory> {
         self.memory.as_ref()
+    }
+    pub fn current_features(&self) -> Option<&[f64]> {
+        (!self.features.is_empty()).then_some(self.features.as_slice())
     }
     pub fn learn_step_with_memory(
         &mut self,
