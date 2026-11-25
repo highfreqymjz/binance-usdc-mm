@@ -16,6 +16,9 @@ fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {
+    /// Present only on a mandate explicitly migrated to normalized exponential utility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utility: Option<crate::joint::wealth::CapitalUtility>,
     pub capital_product_atoms: i128,
     pub protected_product_atoms: i128,
     pub maximum_loss_product_atoms: i128,
@@ -37,11 +40,11 @@ pub struct RiskMandate {
     pub max_gross_quantity_atoms: Option<i64>,
     /// Longest a nonzero position may be held before new risk stops (only
     /// protective cancels/reduces then).
-    #[serde(deserialize_with = "required_nullable")]
+    #[serde(default)]
     pub max_holding_ns: Option<u64>,
     /// Directional exposure-time budget: Σ |position| (quantity atoms) × ns
     /// over the authorization; used up, no new risk (§3.1 r, §4.3).
-    #[serde(deserialize_with = "required_nullable")]
+    #[serde(default)]
     pub max_exposure_atom_ns: Option<u128>,
     /// Identity of the approved terminal/exit policy g (what happens at T).
     #[serde(deserialize_with = "required_nullable")]
@@ -71,6 +74,9 @@ pub struct QuoteSides {
 }
 impl RiskMandate {
     pub fn validate(&self) -> Result<()> {
+        if let Some(utility) = &self.utility {
+            utility.validate()?;
+        }
         if self.provenance.is_empty()
             || self.capital_product_atoms <= 0
             || self.protected_product_atoms < 0
@@ -109,8 +115,8 @@ impl RiskMandate {
         if self.expires_ns.is_none()
             || self.quote_sides.is_none_or(|s| !s.bid && !s.ask)
             || self.max_gross_quantity_atoms.is_none()
-            || self.max_holding_ns.is_none()
-            || self.max_exposure_atom_ns.is_none()
+            || (self.utility.is_none()
+                && (self.max_holding_ns.is_none() || self.max_exposure_atom_ns.is_none()))
             || self.exit_policy.is_none()
         {
             return Err(
@@ -850,7 +856,9 @@ impl PathRiskState {
                 },
             );
         }
-        if let Some(age) = self.holding_age_seconds {
+        if let Some(age) = self.holding_age_seconds
+            && contract.mandate.max_holding_ns.is_some()
+        {
             let limit = contract.holding_limit()?;
             self.upper_boundary(
                 PathRiskBoundary::HoldingTime,
@@ -864,7 +872,9 @@ impl PathRiskState {
                 },
             );
         }
-        if let Some(exposure) = self.exposure_atom_seconds {
+        if let Some(exposure) = self.exposure_atom_seconds
+            && contract.mandate.max_exposure_atom_ns.is_some()
+        {
             let limit = contract.exposure_limit()?;
             self.upper_boundary(
                 PathRiskBoundary::ExposureTime,
@@ -894,24 +904,30 @@ impl PathRiskState {
         {
             return Err("inventory first-hit lacks a verified resource clock".into());
         }
-        let mut age = self
-            .holding_age_seconds
-            .ok_or("missing holding-age anchor")?;
-        let mut exposure = self
-            .exposure_atom_seconds
-            .ok_or("missing exposure-time anchor")?;
         let q = i128::from(self.quantity_atoms).abs();
-        if q != 0 && dt != 0.0 {
-            age = age.add(PathInterval::point(dt))?;
-            exposure = exposure.add(integer_interval(q).mul(PathInterval::point(dt))?)?;
-        }
-        let h = contract.holding_limit()?;
-        let e = contract.exposure_limit()?;
         let excess = q > i128::from(contract.mandate.max_absolute_quantity_atoms);
-        Ok((
-            excess || age.lower > h.upper || exposure.lower >= e.upper,
-            excess || age.upper > h.lower || exposure.upper >= e.lower,
-        ))
+        let mut certain = excess;
+        let mut possible = excess;
+        let elapsed = PathInterval::point(dt);
+        if contract.mandate.max_holding_ns.is_some() {
+            let mut age = self.holding_age_seconds.ok_or("missing holding-age anchor")?;
+            if q != 0 && dt != 0.0 {
+                age = age.add(elapsed)?;
+            }
+            let limit = contract.holding_limit()?;
+            certain |= age.lower > limit.upper;
+            possible |= age.upper > limit.lower;
+        }
+        if contract.mandate.max_exposure_atom_ns.is_some() {
+            let mut exposure = self.exposure_atom_seconds.ok_or("missing exposure-time anchor")?;
+            if q != 0 && dt != 0.0 {
+                exposure = exposure.add(integer_interval(q).mul(elapsed)?)?;
+            }
+            let limit = contract.exposure_limit()?;
+            certain |= exposure.lower >= limit.upper;
+            possible |= exposure.upper >= limit.lower;
+        }
+        Ok((certain, possible))
     }
     fn advance_resource_clock(&mut self, end_seconds: f64) -> Result<()> {
         if !end_seconds.is_finite() || end_seconds < self.at_seconds {

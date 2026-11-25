@@ -4,6 +4,38 @@
 use super::belief_qvi::Affine;
 use crate::Result;
 use serde::{Deserialize, Serialize};
+/// Risk preference and reference equity fixed for the lifetime of one authorization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapitalUtility {
+    pub eta: f64,
+    pub reference_equity_product_atoms: i128,
+}
+
+impl CapitalUtility {
+    pub fn validate(&self) -> Result<()> {
+        if self.reference_equity_product_atoms <= 0 || !self.eta.is_finite() || self.eta <= 0.0 {
+            return Err("utility needs positive reference equity and risk aversion".into());
+        }
+        Ok(())
+    }
+
+    /// Terminal path payoff; callers integrate these values over joint outcomes.
+    pub fn terminal(&self, net_equity_product_atoms: i128) -> Result<f64> {
+        self.validate()?;
+        let reference = self.reference_equity_product_atoms;
+        let change = net_equity_product_atoms.abs_diff(reference) as f64 / reference as f64;
+        let relative_gain = if net_equity_product_atoms < reference { -change } else { change };
+        let exponent = -self.eta * relative_gain;
+        let value = if exponent == 0.0 {
+            relative_gain
+        } else {
+            -exponent.exp_m1() / self.eta
+        };
+        value.is_finite().then_some(value).ok_or_else(|| "terminal utility outside numeric range".into())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinearWealth {

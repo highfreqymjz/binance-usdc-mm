@@ -28,6 +28,9 @@ pub struct Outcome {
     /// Difference of two floored trading-cash balances, within one atom of
     /// the ledger's exact difference. Capital flows are removed by Ledger.
     pub observed_trading_cash_change_atoms: i128,
+    /// Utility of reconciled flat account equity under the original mandate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_account_utility: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_exposure: Option<InitialExposure>,
     /// Final flat trading wealth minus the marked wealth at the decision.
@@ -95,6 +98,8 @@ struct Cycle {
     decision_ns: u64,
     terminal_ns: u64,
     start_cash: i128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    utility: Option<mm_core::joint::wealth::CapitalUtility>,
     initial_exposure: Option<InitialExposure>,
     root_commands: BTreeSet<u64>,
     attempted_root_commands: BTreeSet<u64>,
@@ -120,9 +125,8 @@ fn freeze_pair(before: &State, proposal: &Proposal) -> Result<Option<FrozenPair>
         return Ok(None);
     };
     let Some(selected) = comparison.candidates.iter().find(|row| {
-        let base = row.action.split_once("@review:").map_or(row.action.as_str(), |(base, _)| base);
         row.action == *chosen
-            && base == action
+            && row.action == action
             && row.plan == proposal.plan
             && proposal.decision.time + row.review_seconds == proposal.decision.next_review
             && row.prefix_risk_refusal.is_none()
@@ -292,6 +296,10 @@ impl Replay {
                     cash.checked_sub(initial.marked_trading_wealth_atoms)
                         .ok_or_else(|| "settled cycle marked wealth overflow".to_string())
                 }).transpose()?;
+                let terminal_account_utility = cycle.utility.as_ref()
+                    .filter(|utility| after.config.mandate.utility.as_ref() == Some(*utility))
+                    .map(|utility| utility.terminal(after.ledger.risk_cash(snapshot.money_decimals)?))
+                    .transpose()?;
                 let cycle = self.active.take().expect("active cycle");
                 self.outcomes.push(Outcome {
                     artifact_sha256: cycle.artifact_sha256,
@@ -310,6 +318,7 @@ impl Replay {
                     used_unbound_exit: cycle.used_unbound_exit,
                     money_decimals: snapshot.money_decimals,
                     observed_trading_cash_change_atoms: change,
+                    terminal_account_utility,
                     initial_exposure: cycle.initial_exposure,
                     observed_marked_wealth_change_atoms: marked_change,
                     frozen_pair: cycle.frozen_pair,
@@ -401,6 +410,7 @@ impl Replay {
             decision_wal_sequence: sequence,
             decision_ns: proposal.now_ns,
             terminal_ns: artifact.expires_ns,
+            utility: before.config.mandate.utility.clone(),
             start_cash: before.ledger.trading_cash(before.config.contract.money_decimals)?,
             initial_exposure,
             root_commands: proposal.plan.commands.iter().map(|c| c.id).collect(),
