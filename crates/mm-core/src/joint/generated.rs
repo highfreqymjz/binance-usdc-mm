@@ -2860,8 +2860,9 @@ fn physical_drafts(
                             );
                         }
                     }
-                    let mut starts_by_theta = Vec::with_capacity(queue_ahead_by_theta.len());
-                    for queue_ahead in queue_ahead_by_theta {
+                    // Equal FIFO thresholds induce the same allocation for every trade size.
+                    let mut allocation_hypotheses = BTreeMap::<Vec<(i64, i64)>, Vec<usize>>::new();
+                    for (theta, queue_ahead) in queue_ahead_by_theta.iter().enumerate() {
                         let mut ahead = 0i64;
                         let mut reducible = (-i64::from(side) * mode.inventory_lots).max(0);
                         let mut starts = Vec::with_capacity(priority.len());
@@ -2886,12 +2887,12 @@ fn physical_drafts(
                                 .checked_add(quantity)
                                 .ok_or("own sweep volume overflow")?;
                         }
-                        starts_by_theta.push(starts);
+                        allocation_hypotheses.entry(starts).or_default().push(theta);
                     }
                     for bin in 0..=g.schema.trade_lots.len() {
                         let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>), Vec<f64>> =
                             BTreeMap::new();
-                        for (theta, starts) in starts_by_theta.iter().enumerate() {
+                        for (starts, hypotheses) in &allocation_hypotheses {
                             let edges = &g.schema.trade_lots;
                             let bin_lo = bin.checked_sub(1).map_or(1, |i| edges[i]);
                             let bin_hi = edges.get(bin).map(|edge| edge - 1);
@@ -2945,10 +2946,12 @@ fn physical_drafts(
                                                 (*from - *ahead).clamp(0, *quantity)
                                             })
                                             .collect();
-                                        merged
+                                        let probabilities = merged
                                             .entry((fills, lo, end))
-                                            .or_insert_with(|| vec![0.0; g.hidden()])[theta] =
-                                            probability;
+                                            .or_insert_with(|| vec![0.0; g.hidden()]);
+                                        for &theta in hypotheses {
+                                            probabilities[theta] = probability;
+                                        }
                                         if merged.len() > limit {
                                             return Err(
                                             "sweep memory resolution exceeds physical row capacity"
