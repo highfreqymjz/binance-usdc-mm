@@ -31,6 +31,9 @@ pub struct Outcome {
     /// Utility of reconciled flat account equity under the original mandate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_account_utility: Option<f64>,
+    /// Outward bounds using the exact settled balance including fee residuals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_account_utility_bounds: Option<Interval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_exposure: Option<InitialExposure>,
     /// Final flat trading wealth minus the marked wealth at the decision.
@@ -296,10 +299,16 @@ impl Replay {
                     cash.checked_sub(initial.marked_trading_wealth_atoms)
                         .ok_or_else(|| "settled cycle marked wealth overflow".to_string())
                 }).transpose()?;
-                let terminal_account_utility = cycle.utility.as_ref()
-                    .filter(|utility| after.config.mandate.utility.as_ref() == Some(*utility))
-                    .map(|utility| utility.terminal(after.ledger.risk_cash(snapshot.money_decimals)?))
-                    .transpose()?;
+                let utility = cycle.utility.as_ref()
+                    .filter(|utility| after.config.mandate.utility.as_ref() == Some(*utility));
+                let (terminal_account_utility, terminal_account_utility_bounds) = if let Some(utility) = utility {
+                    let (cash, denominator) = after.ledger.exact_cash_ratio(snapshot.money_decimals)?;
+                    // Keep the cash outcome when a loss tail exceeds numeric support.
+                    (utility.terminal(cash.div_euclid(denominator)).ok(),
+                     utility.settled_bounds(cash, denominator).ok())
+                } else {
+                    (None, None)
+                };
                 let cycle = self.active.take().expect("active cycle");
                 self.outcomes.push(Outcome {
                     artifact_sha256: cycle.artifact_sha256,
@@ -319,6 +328,7 @@ impl Replay {
                     money_decimals: snapshot.money_decimals,
                     observed_trading_cash_change_atoms: change,
                     terminal_account_utility,
+                    terminal_account_utility_bounds,
                     initial_exposure: cycle.initial_exposure,
                     observed_marked_wealth_change_atoms: marked_change,
                     frozen_pair: cycle.frozen_pair,

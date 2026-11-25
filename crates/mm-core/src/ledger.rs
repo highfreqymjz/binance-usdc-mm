@@ -388,15 +388,21 @@ impl Ledger {
     /// an atom per booking, and in one direction when a fixed fee rate
     /// rounds the same way every time.
     pub fn risk_cash(&self, money_decimals: u8) -> Result<i128> {
+        let (exact, factor) = self.exact_cash_ratio(money_decimals)?;
+        Ok(exact.div_euclid(factor))
+    }
+
+    /// Exact cash in money atoms as a numerator and positive denominator.
+    pub fn exact_cash_ratio(&self, money_decimals: u8) -> Result<(i128, i128)> {
         let scale = crate::RESIDUAL_DECIMALS
             .checked_sub(money_decimals)
             .ok_or("money unit finer than the residual unit")?;
         let factor = 10i128.pow(u32::from(scale));
-        self.cash_product_atoms
+        let exact = self.cash_product_atoms
             .checked_mul(factor)
             .and_then(|c| c.checked_sub(self.fee_residual()))
-            .map(|exact| exact.div_euclid(factor))
-            .ok_or_else(|| "exact cash overflow".into())
+            .ok_or("exact cash overflow")?;
+        Ok((exact, factor))
     }
     /// Marked wealth on `risk_cash`: what loss limits, consumed loss and
     /// the marked-wealth readout use.

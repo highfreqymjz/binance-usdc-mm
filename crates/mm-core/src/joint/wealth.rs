@@ -20,6 +20,31 @@ impl CapitalUtility {
         Ok(())
     }
 
+    /// Outward utility bounds for one path with net equity expressed in
+    /// reference-equity atoms. Apply before averaging over joint outcomes.
+    pub fn terminal_bounds(
+        &self, equity_atoms: crate::risk::PathInterval,
+    ) -> Result<crate::risk::PathInterval> {
+        use super::belief_qvi::enclosure::exp_endpoint;
+        use crate::risk::{PathInterval as I, integer_interval};
+        self.validate()?;
+        let reference = integer_interval(self.reference_equity_product_atoms);
+        let gain = equity_atoms.sub(reference)?.div_positive(reference)?;
+        let exponent = gain.mul(I::point(-self.eta))?;
+        let exponential = I {
+            lower: exp_endpoint(exponent.lower)?.lower,
+            upper: exp_endpoint(exponent.upper)?.upper,
+        };
+        I::point(1.0).sub(exponential)?.div_positive(I::point(self.eta))
+    }
+
+    /// Convert exact settlement cash to utility without dropping fee residuals.
+    pub fn settled_bounds(&self, cash: i128, denominator: i128) -> Result<crate::risk::PathInterval> {
+        use crate::risk::integer_interval;
+        let equity = integer_interval(cash).div_positive(integer_interval(denominator))?;
+        self.terminal_bounds(equity)
+    }
+
     /// Terminal path payoff; callers integrate these values over joint outcomes.
     pub fn terminal(&self, net_equity_product_atoms: i128) -> Result<f64> {
         self.validate()?;
