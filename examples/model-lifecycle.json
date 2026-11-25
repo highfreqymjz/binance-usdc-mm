@@ -150,7 +150,6 @@
   "edge_points": 3,
   "memory_points": 3,
   "imbalance_levels": 5,
-  "imbalance_points": 3,
   "maximum_nodes": 50000000,
   "holdout_fraction": 0.3,
   "edge_sampling_seconds": 1.0,
@@ -164,7 +163,6 @@
     "queue_multiplier": 1.0,
     "delay_multiplier": 1.0,
     "mark_variance_multiplier": 1.0,
-    "imbalance_multiplier": 1.0,
     "intensity_standard_errors": -1.0,
     "prior": 0.25
    },
@@ -173,7 +171,6 @@
     "queue_multiplier": 1.0,
     "delay_multiplier": 1.0,
     "mark_variance_multiplier": 1.0,
-    "imbalance_multiplier": 1.0,
     "prior": 0.5
    },
    {
@@ -181,7 +178,6 @@
     "queue_multiplier": 1.0,
     "delay_multiplier": 1.0,
     "mark_variance_multiplier": 1.0,
-    "imbalance_multiplier": 1.0,
     "intensity_standard_errors": 1.0,
     "prior": 0.25
    }

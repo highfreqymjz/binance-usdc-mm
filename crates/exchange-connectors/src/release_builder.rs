@@ -92,21 +92,6 @@ fn mesh(values: &mut [f64], points: usize) -> Result<Vec<f64>> {
         .map(|k| lo + (hi - lo) * k as f64 / (n - 1) as f64)
         .collect())
 }
-/// Training-part series of feature `axis` (each sequence its own path).
-fn series(dataset: &Dataset, axis: usize, split: f64) -> Vec<Vec<(f64, f64)>> {
-    dataset
-        .sequences
-        .iter()
-        .map(|s| {
-            s.received
-                .iter()
-                .filter(|r| r.end <= split)
-                .filter_map(|r| r.features.get(axis).copied().flatten().map(|x| (r.end, x)))
-                .collect()
-        })
-        .collect()
-}
-
 /// A canonical initial value is usable as known context only when its source
 /// packets are retained and precede the snapshot. It is not a new receipt.
 fn initial_known_feature(
@@ -783,66 +768,6 @@ pub(crate) fn calibrate(
                 .collect();
         }
     }
-    // Depth imbalance: a Jacobi law dx = κ(θ − x)dt + σ·sqrt(1 − x²)dW on
-    // [−1, 1]. κ and θ from the mean-reverting fit; σ² from its average
-    // instantaneous variance, σ²_OU = σ²·E[1 − x²] over the training values.
-    let (imbalance, imbalance_mesh) = {
-        let request = DiffusionRequest {
-            series: series(dataset, imbalance_axis, f64::INFINITY),
-            holdout_fraction: g.holdout_fraction,
-            split_time: Some(split),
-        };
-        let fit = fitting::fit_mean_reverting_sampled(&request, g.edge_sampling_seconds)?;
-        if fit.status == fitting::NO_DATA || !(fit.kappa.is_finite() && fit.kappa > 0.0) {
-            return Err(format!(
-                "depth imbalance: no mean-reverting fit ({})",
-                fit.status
-            ));
-        }
-        let mut values: Vec<f64> = series(dataset, imbalance_axis, split)
-            .into_iter()
-            .flatten()
-            .map(|(_, x)| x)
-            .collect();
-        let room = values.iter().map(|x| 1.0 - x * x).sum::<f64>() / values.len().max(1) as f64;
-        if !(room.is_finite() && room > 0.0) {
-            return Err("depth imbalance: no interior training values".into());
-        }
-        let theta = fit.theta.clamp(-1.0, 1.0);
-        let law = (fit.kappa, theta, fit.variance / room);
-        // A1–D2 review, B5. With κ > 0 and |θ| ≤ 1 the closed interval
-        // [−1, 1] is invariant (diffusion 0 and drift inward at ±1), which is
-        // all the solve uses (the mesh contains ±1). The endpoints are
-        // unattainable from the interior only under Feller's condition
-        // κ(1 ± θ) ≥ σ² (Y = (x + 1)/2 is the standard [0, 1] Jacobi
-        // diffusion); otherwise the fitted law reaches them. σ²_OU/E[1 − x²]
-        // → σ² holds for a stationary ergodic Jacobi path sampled at a fixed
-        // interval; the resampled book imbalance (last value before each
-        // sample) of a jump process is not that, so no consistency is claimed.
-        let (kappa, sigma2) = (law.0, law.2);
-        let feller = [kappa * (1.0 + theta), kappa * (1.0 - theta)];
-        caveats.push(if feller.iter().all(|f| *f >= sigma2) {
-            format!(
-                "depth imbalance Jacobi law: Feller condition holds (κ(1+θ) = {:e}, κ(1−θ) = {:e} ≥ σ² = {sigma2:e}): ±1 unattainable from the interior; estimator consistency not claimed (resampled jump observations)",
-                feller[0], feller[1]
-            )
-        } else {
-            format!(
-                "depth imbalance Jacobi law: Feller condition fails (κ(1+θ) = {:e}, κ(1−θ) = {:e}, σ² = {sigma2:e}): an endpoint is attainable; the closed interval stays invariant (the mesh contains ±1) but no boundary-unattainability is assumed; estimator consistency not claimed (resampled jump observations)",
-                feller[0], feller[1]
-            )
-        });
-        let mut mesh = mesh(&mut values, g.imbalance_points)?;
-        let last = mesh.len() - 1;
-        mesh[0] = -1.0;
-        mesh[last] = 1.0;
-        mesh.dedup();
-        if mesh.len() < 2 {
-            return Err("depth imbalance: degenerate mesh".into());
-        }
-        mean_reverting.push((imbalance_axis, fit));
-        (law, mesh)
-    };
     // Only batches containing an actual OfficialMark receipt identify a
     // mark increment. Repeated snapshots on unrelated depth/private batches
     // must not manufacture zero increments or retime the same source value.
@@ -936,8 +861,6 @@ pub(crate) fn calibrate(
         mark_variance: mark_diffusion.variance,
         edge_mesh,
         memory_mesh,
-        imbalance,
-        imbalance_mesh,
         minimum_mark_ticks: marks_ticks.0,
         maximum_mark_ticks: marks_ticks.1,
     };

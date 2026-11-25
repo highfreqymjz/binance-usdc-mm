@@ -340,12 +340,8 @@ impl JointBranchMeasure {
             .coordinates
             .extend(coordinates.iter().map(|x| x.to_bits()));
         theta_ray(&theta.masses, &mut self.physical_key.theta)?;
-        // Point conditional laws admit additive reward moments. Preserve
-        // historical wealth on Gaussian cells and on every path-risk stratum.
-        let additive = covariance.is_none()
-            && path_risk.is_none()
-            && theta.masses.iter().filter(|mass| **mass > 0.0).count() == 1;
-        self.physical_key.wealth = (!additive).then(|| accrued_wealth.to_bits());
+        // Equal future execution laws can have different terminal utility.
+        self.physical_key.wealth = Some(accrued_wealth.to_bits());
         self.physical_key.unnotified.clone_from(unnotified);
         self.physical_key.covariance.clear();
         if let Some(covariance) = covariance {

@@ -14,9 +14,9 @@ pub(super) fn portfolio_distance(a: &Plan, b: &Plan) -> (usize, u128, u128) {
     fn legs(plan: &Plan) -> Vec<(i8, u64, i64, i64)> {
         let mut legs: Vec<_> = plan.commands.iter().map(|cmd| match &cmd.action {
             Action::Post { side, price, lots, .. } => (*side, 0, *price, *lots),
-            Action::Amend { key, price, total_lots } => (2, key.id, *price, *total_lots),
+            Action::Amend { key, price, total_lots, .. } => (2, key.id, *price, *total_lots),
             Action::Cancel { key } => (3, key.id, 0, 0),
-            Action::Reduce { side, lots, limit } => (4 * side, 0, *limit, *lots),
+            Action::Reduce { side, lots, limit } => (4 * side, 0, limit.unwrap_or(0), *lots),
         }).collect();
         legs.sort_unstable();
         legs

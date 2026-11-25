@@ -1146,6 +1146,15 @@ fn shadow_value_lower(candidate: &qvi::RootActionComparison) -> Option<f64> {
 
 type RootDecision = (qvi::Decision, Plan, String);
 
+pub(super) fn account_anchor(core: &EngineState, now_ns: u64) -> Result<Interval> {
+    let health = core.reconciled(now_ns)?;
+    let marked = core.ledger.wealth(health.mark_price)?.checked_sub(core.ledger.cash_product_atoms)
+        .ok_or("marked inventory overflow")?;
+    let (cash, scale) = core.ledger.exact_cash_ratio(core.config.contract.money_decimals)?;
+    crate::risk::integer_interval(cash).div_positive(crate::risk::integer_interval(scale))?
+        .add(crate::risk::integer_interval(marked))
+}
+
 fn paired_decision(
     policy: &WindowPolicy<'_>,
     core: &EngineState,
@@ -1157,7 +1166,11 @@ fn paired_decision(
 ) -> Result<RootDecision> {
     let capital = utility::Capital {
         utility: &core.config.mandate.utility,
-        equity: crate::risk::integer_interval(core.reconciled(now_ns)?.equity),
+        equity: account_anchor(core, now_ns).or_else(|err| {
+            if observation_only && policy.prefix_checks.as_ref().is_some_and(|p| p.conditional_public_reference) {
+                Ok(crate::risk::integer_interval(core.config.mandate.utility.reference_equity_product_atoms))
+            } else { Err(err) }
+        })?,
         decimals: core.config.contract.money_decimals,
     };
     let mut rows = Vec::new();

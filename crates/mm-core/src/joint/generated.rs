@@ -1029,7 +1029,6 @@ pub struct Generator {
     /// Book levels per side of the depth imbalance the Hawkes baseline
     /// conditions on (`Feature::DepthImbalance`), and its mesh points.
     pub imbalance_levels: usize,
-    pub imbalance_points: usize,
     pub maximum_nodes: usize,
     pub holdout_fraction: f64,
     /// Sampling scale (s) of the edges' mean-reverting fit.
@@ -1151,10 +1150,6 @@ pub struct Generator {
     /// edge OU diffusion under each hypothesis.
     #[serde(default)]
     pub mark_variance: f64,
-    /// Jacobi depth-imbalance law (κ, θ, σ²): scales the imbalance axis under
-    /// each hypothesis.
-    #[serde(default)]
-    pub imbalance: (f64, f64, f64),
     /// Relative standard error of the overall intensity scale of the
     /// released physical Hawkes law, set by `calibrate` from the fit: for a
     /// multiplicative scale m of a point-process intensity the Fisher
@@ -1178,10 +1173,6 @@ pub struct ExecutionHypothesis {
     /// dynamics, capturing uncertainty in mark dispersion that changes
     /// fill/wealth ordering.
     pub mark_variance_multiplier: f64,
-    /// Multiplies the Jacobi depth-imbalance law's reversion strength and
-    /// diffusion, capturing uncertainty in the imbalance axis that affects
-    /// action ordering.
-    pub imbalance_multiplier: f64,
     /// Multiplies the whole aggressor-trade intensity (baseline and
     /// excitation of every Hawkes channel) under this hypothesis: a market
     /// activity regime. Unlike the queue and delay multipliers it changes
@@ -1312,7 +1303,6 @@ impl Generator {
                     || !(h.queue_multiplier.is_finite() && h.queue_multiplier >= 0.0)
                     || !(h.delay_multiplier.is_finite() && h.delay_multiplier > 0.0)
                     || !(h.mark_variance_multiplier.is_finite() && h.mark_variance_multiplier > 0.0)
-                    || !(h.imbalance_multiplier.is_finite() && h.imbalance_multiplier > 0.0)
                     || !(h.intensity_multiplier.is_finite() && h.intensity_multiplier > 0.0)
                     || !h.intensity_standard_errors.is_finite()
                     || !(h.prior.is_finite() && h.prior > 0.0)
@@ -1358,9 +1348,9 @@ impl Generator {
         if self
             .hypotheses
             .iter()
-            .any(|h| h.mark_variance_multiplier != 1.0 || h.imbalance_multiplier != 1.0)
+            .any(|h| h.mark_variance_multiplier != 1.0)
         {
-            return Err("NotIdentified: theta-dependent mark/depth diffusion is not represented by the common diffusion operator".into());
+            return Err("NotIdentified: theta-dependent mark diffusion is not represented by the common diffusion operator".into());
         }
         let positive = |x: f64| x.is_finite() && x > 0.0;
         if self.levels == 0
@@ -1379,7 +1369,6 @@ impl Generator {
             || self.edge_points < 2
             || self.memory_points < 2
             || self.imbalance_levels == 0
-            || self.imbalance_points < 2
             || !positive(self.window_seconds)
             || !positive(self.time_step_seconds)
             || !positive(self.maximum_review_seconds)
@@ -1681,11 +1670,6 @@ pub struct MarketLaw {
     pub mark_variance: f64,
     pub edge_mesh: [Vec<f64>; 2],
     pub memory_mesh: Vec<f64>,
-    /// Jacobi law of the depth imbalance x ∈ [−1, 1]: dx = κ(θ − x)dt +
-    /// σ·sqrt(1 − x²)dW, as (κ, θ, σ²); variance 0 at ±1, so the closed
-    /// interval is the whole domain (no truncation).
-    pub imbalance: (f64, f64, f64),
-    pub imbalance_mesh: Vec<f64>,
     pub minimum_mark_ticks: f64,
     pub maximum_mark_ticks: f64,
 }
@@ -2326,7 +2310,7 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
     // Cartesian product of the two price/size lattices. Later reviews start
     // from the resulting portfolio and can resize either leg independently.
     if available >= 2 {
-        let lots: Vec<_> = g.maker_lots().iter().copied().collect();
+        let lots: Vec<_> = g.maker_lots().copied().collect();
         for (index, &size) in lots.iter().enumerate() {
             for side in [1, -1] {
                 let free = g.levels.saturating_sub(live(mode, side).len());
@@ -3216,12 +3200,11 @@ pub struct Built {
 
 /// Generate a program from the fitted market law and the declared execution law.
 pub fn generate(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<Program> {
-    // Market-fit values (mark variance, imbalance law) are not part of the
+    // Market-fit values (mark variance) are not part of the
     // user's evaluation mandate: they come from the fit and scale each
     // execution hypothesis' Θ dimensions.
     let mut g = g.clone();
     g.mark_variance = law.mark_variance;
-    g.imbalance = law.imbalance;
     g.validate()?;
     g.joint.as_ref().ok_or(
         "production generation requires actual joint posterior, physical calibration and notification law",
@@ -3474,7 +3457,7 @@ impl<'a> GeneratedOperator<'a> {
             },
         };
         let mut drift = vec![constant(0.0, d); d];
-        let mut variance = vec![constant(0.0, d); d];
+        let variance = vec![constant(0.0, d); d];
         let mut factors = Vec::new();
         let mut mark_loadings = vec![0.0; d];
         mark_loadings[g.mark_axis()] = 1.0;
@@ -3499,19 +3482,6 @@ impl<'a> GeneratedOperator<'a> {
             loadings: mark_loadings,
             variance: constant(law.mark_variance, d),
         });
-        let axis = g.imbalance_axis();
-        let (kappa, theta, sigma2) = law.imbalance;
-        drift[axis] = constant(kappa * theta, d);
-        drift[axis].coefficients[axis] = -kappa;
-        let x = affine_axis(g, axis);
-        let mut minus = x.clone();
-        minus.coefficients[axis] = -sigma2;
-        let mut v = constant(sigma2, d);
-        v.nonlinear.push(Nonlinear::Product {
-            left: Box::new(minus),
-            right: Box::new(x),
-        });
-        variance[axis] = v;
         let mut observations = Vec::new();
         let mut received = Vec::new();
         let mut fields = vec![constant(0.0, d); mode.sides.len()];
@@ -4163,7 +4133,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
             .chain([
                 law.memory_mesh.clone(),
                 law.memory_mesh.clone(),
-                law.imbalance_mesh.clone(),
+                vec![-1.0, 1.0],
                 (0..g.loss_points)
                     .map(|k| g.loss_budget * k as f64 / (g.loss_points - 1) as f64)
                     .collect(),
