@@ -2008,7 +2008,7 @@ struct ProgressDraft {
     guard: Vec<(usize, CommandEffect)>,
 }
 #[derive(Clone)]
-struct PhysicalDraft {
+struct PhysicalTransition {
     label: String,
     base: String,
     channel: usize,
@@ -2023,7 +2023,7 @@ struct PhysicalDraft {
     amend_cancel: Option<(usize, usize)>,
     price_guard: Vec<crate::joint::belief_qvi::JointPriceGuard>,
 }
-impl PhysicalDraft {
+impl PhysicalTransition {
     /// A terminal report consumes a command. The physical event can enter
     /// the notification queue before that command has been consumed.
     fn acknowledged_destination(&self) -> Result<Option<CatalogState>> {
@@ -2055,7 +2055,7 @@ struct ModeAddresses {
 struct ModeDrafts {
     actions: Vec<ActionDraft>,
     progress: Vec<ProgressDraft>,
-    physical: Vec<PhysicalDraft>,
+    physical: Vec<PhysicalTransition>,
     local: Vec<CatalogState>,
 }
 impl ModeAddresses {
@@ -2585,7 +2585,7 @@ fn visit_terminal_targets(
 }
 fn completion_binding(
     g: &Generator,
-    event: &PhysicalDraft,
+    event: &PhysicalTransition,
 ) -> Result<Option<crate::joint::belief_qvi::CommandCompletionBinding>> {
     let joint = g
         .joint
@@ -2622,7 +2622,7 @@ fn completion_binding(
         }
     }))
 }
-fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalDraft>> {
+fn amend_cancellation_transitions(g: &Generator, mode: &CatalogMode) -> Result<Vec<PhysicalTransition>> {
     let joint = g
         .joint
         .as_ref()
@@ -2656,7 +2656,7 @@ fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<Ph
         transition.normalize();
         bounded_push(
             &mut out,
-            PhysicalDraft {
+            PhysicalTransition {
                 label: format!(
                     "amend-cancelled-{command}-{}",
                     if quantity_trigger {
@@ -2683,18 +2683,18 @@ fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<Ph
                 },
             },
             limit,
-            "post-only amendment terminal outcomes",
+            "post-only amendment terminal transitions",
         )?;
     }
     Ok(out)
 }
-fn terminal_physical_drafts(
+fn terminal_physical_transitions(
     _include_public_only: bool,
     g: &Generator,
     mode: &CatalogMode,
     _queue_ahead_by_theta: &[Vec<i64>],
     _public_cells: &[Vec<Vec<super::hawkes::SweepCell>>],
-) -> Result<Vec<PhysicalDraft>> {
+) -> Result<Vec<PhysicalTransition>> {
     let joint = g
         .joint
         .as_ref()
@@ -2703,9 +2703,9 @@ fn terminal_physical_drafts(
     let mut out = Vec::new();
     // Sweep rows are resolved at runtime by `live_sweep_jumps`, which reads
     // the branch execution state and the calibrated FIFO thresholds. The
-    // catalog only materializes terminal command outcomes here.
-    for event in amend_cancellation_drafts(g, mode)? {
-        bounded_push(&mut out, event, limit, "joint physical outcomes")?;
+    // runtime bindings materialize command outcomes from the current execution state.
+    for event in amend_cancellation_transitions(g, mode)? {
+        bounded_push(&mut out, event, limit, "joint physical transitions")?;
     }
     if let Some(reduce) = &joint.reduce {
         for (command, intent) in mode.commands.iter().enumerate() {
@@ -2743,7 +2743,7 @@ fn terminal_physical_drafts(
                 transition.normalize();
                 bounded_push(
                     &mut out,
-                    PhysicalDraft {
+                    PhysicalTransition {
                         label: format!("ioc-{command}-{}", outcome.id),
                         base: outcome.public_label.clone().unwrap_or_default(),
                         channel: 0,
@@ -2763,7 +2763,7 @@ fn terminal_physical_drafts(
                         price_guard: vec![],
                     },
                     limit,
-                    "joint IOC outcomes",
+                    "joint IOC transitions",
                 )?;
             }
         }
@@ -2935,7 +2935,7 @@ impl<'a> GeneratedOperator<'a> {
         Ok(ModeDrafts {
             actions: action_drafts(g, &self.catalog, mode)?,
             progress: progress_drafts(g, mode)?,
-            physical: terminal_physical_drafts(self.include_public_only, g, mode, &self.queue_ahead_by_theta, &self.public_cells)?,
+            physical: terminal_physical_transitions(self.include_public_only, g, mode, &self.queue_ahead_by_theta, &self.public_cells)?,
             local: local_destinations(mode)?,
         })
     }
