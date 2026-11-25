@@ -11,6 +11,24 @@ impl Capital<'_> {
     pub fn value(&self, state: &JointPosterior) -> Result<Interval> {
         self.utility.expected(self.equity, state, self.decimals)
     }
+
+    /// Frozen local Gaussian mark approximation used only for policy
+    /// improvement. Limit the fitted horizon to the released market window.
+    fn inventory_value(&self, policy: &WindowPolicy<'_>, state: &JointPosterior) -> Result<Interval> {
+        let (Some(recipe), Some(mark)) = (&policy.runtime.recipe, &policy.runtime.mark_wealth)
+            else { return self.value(state) };
+        let horizon = (policy.business_end() - state.time).clamp(0.0, policy.window.seconds);
+        let variance = recipe.market.mark_variance * horizon;
+        if variance < 0.0 || !variance.is_finite() { return Err(qvi::OUTSIDE_SUPPORT.into()); }
+        policy.kernel().validate_state(state.time, state)?;
+        let tick_lot = mark.tick_lot_value * 10_f64.powi(i32::from(self.decimals));
+        let coefficient = 0.5 * self.utility.eta * variance /
+            self.utility.reference_equity_product_atoms as f64;
+        self.utility.expected_with_inventory(self.equity, state, self.decimals, |mode| {
+            let q = policy.runtime.law.catalog.get(mode).ok_or(qvi::OUTSIDE_SUPPORT)?.inventory_lots;
+            Ok(-coefficient * (q as f64 * tick_lot).powi(2))
+        })
+    }
 }
 
 pub(super) struct Evaluation {
@@ -55,7 +73,7 @@ fn baseline(policy: &WindowPolicy<'_>, capital: &Capital<'_>, state: &JointPoste
         let mut score = Interval::point(0.0);
         let total = mass(&row)?;
         for outcome in &row.outcomes {
-            score = score.add(Interval::point(outcome.probability).mul(capital.value(&outcome.state)?)?)?;
+            score = score.add(Interval::point(outcome.probability).mul(capital.inventory_value(policy, &outcome.state)?)?)?;
         }
         let score = midpoint(score.div_positive(total)?);
         if best.as_ref().is_none_or(|(incumbent, _)| score > *incumbent) {
