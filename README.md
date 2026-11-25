@@ -12,4 +12,6 @@
 | 运行、发布与恢复 | [运行手册](docs/OPERATIONS.md)、[部署](deploy/README.md) |
 | 最终验收与当前证据 | [验收](docs/MATHEMATICAL_ACCEPTANCE.md)、[状态](docs/IMPLEMENTATION_STATUS.md) |
 
+系统从实时行情启动预热，Trader 持续交易和更新信念，Learner 持续在线校准 Hawkes、队列、真实自身订单 Fill–Markout–Exit 与执行延迟，并异步更新局部效用策略。保留真实历史订单的增量统计、持久模型及待成熟标签；重启按有效证据重新预热。不依赖历史回放不等于不学习历史真实订单。公开 Shadow 不发送，Real 的初始真实识别须独立授权。
+
 Rust 工作区沿用 mm-core 和 exchange-connectors。目标机实测与 Real 授权分别记录。
