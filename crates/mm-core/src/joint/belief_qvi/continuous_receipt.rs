@@ -1,6 +1,7 @@
 //! Measurement support for canonical receipts and restricted exact endpoints.
 //! No continuous likelihood is inferred from a control cubature node.
 use super::*;
+use crate::joint::qvi::cell_enclosure::Interval;
 
 fn constant_field(field: &Affine, dimension: usize) -> Option<f64> {
     (field.coefficients.len() == dimension
@@ -456,7 +457,8 @@ impl JointKernel<'_> {
             }
             let mode = branch.state.mode;
             let f = self.model.joint_flow(&branch.state, flow)?;
-            if f.scheduled.is_some() || self.law.activations_of(mode).next().is_some() {
+            if self.law.fifo.as_ref().is_some_and(|p| p.flow == flow)
+                || f.scheduled.is_some() || self.law.activations_of(mode).next().is_some() {
                 return Err(unsupported());
             }
             let mut advanced = branch.clone();
@@ -558,6 +560,18 @@ impl JointKernel<'_> {
         }
         let escaped = retained.escaped().upper;
         let mut posterior = prior.with_branches(retained.into_belief());
+        let support_projection = if escaped > 0.0 {
+            let retained_mass = posterior.branches.iter().try_fold(
+                Interval::point(0.0),
+                |sum, branch| sum.add(Interval::point(branch.mass)),
+            )?;
+            Some(JointSupportProjection {
+                upper_odds: Some(Interval::point(escaped).div_positive(retained_mass)?.upper),
+                public_count_ceiling: None,
+            })
+        } else {
+            None
+        };
         posterior.time = end;
         for &(axis, value) in observed {
             posterior.known_coordinates[axis] = value;
@@ -570,16 +584,8 @@ impl JointKernel<'_> {
             expected_wealth: joint_wealth(&posterior),
             posterior,
             log_likelihood,
-            operator_error: JointOperatorError::from_projection((escaped > 0.0).then_some(
-                JointSupportProjection {
-                    upper_odds: Some(escaped.min(1.0)),
-                    public_count_ceiling: None,
-                },
-            )),
-            support_projection: (escaped > 0.0).then_some(JointSupportProjection {
-                upper_odds: Some(escaped.min(1.0)),
-                public_count_ceiling: None,
-            }),
+            operator_error: JointOperatorError::from_projection(support_projection),
+            support_projection,
         })
     }
 }

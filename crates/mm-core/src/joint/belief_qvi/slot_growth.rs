@@ -91,7 +91,30 @@ impl SlotGrowth {
                 return Err("slot growth excludes scheduled jumps".into());
             }
             let mut rows = vec![(I::point(0.0), I::point(0.0)); kernel.model.hidden_states];
+            let fifo = kernel.law.fifo.as_ref().filter(|params| params.flow == flow);
+            if let Some(params) = fifo {
+                for (channel, side) in [(0, -1), (1, 1)] {
+                    bound.slots = bound.slots.max(kernel.law.sweep_slot_bound(mode, side).ok_or("physical birth multiplicity overflow")?);
+                    let (base, coupling) = rate(&params.rates[channel], &mut bound.axes)?;
+                    let [Nonlinear::HawkesMark { parameters, .. }] =
+                        params.rates[channel].nonlinear.as_slice() else {
+                        return Err("public FIFO intensity has no Hawkes source".into());
+                    };
+                    for cell in params.cells[channel].iter().flatten() {
+                        for &beta in &parameters.beta {
+                            let increment = parameters.channels[channel].excitation_interval(cell.lower, cell.upper, beta)?;
+                            bound.jump = bound.jump.max(increment.upper);
+                        }
+                    }
+                    for (theta, (a, b)) in rows.iter_mut().enumerate() {
+                        let scale = I::point(kernel.law.intensity_scales.get(theta).copied().unwrap_or(1.0));
+                        *a = a.add(base.mul(scale)?)?;
+                        *b = b.add(coupling.mul(scale)?)?;
+                    }
+                }
+            }
             for (_, e) in kernel.law.events_of(mode).filter(|(_, e)| e.flow == flow) {
+                if fifo.is_some() && e.sweep.is_some() { continue; }
                 let slots = e
                     .delivery_slot_births()
                     .and_then(|n| u32::try_from(n).ok())
@@ -134,6 +157,9 @@ impl SlotGrowth {
                     return Err("slot growth requires nonexpanding noiseless memory".into());
                 }
                 for (_, e) in kernel.law.events_of(mode).filter(|(_, e)| e.flow == flow) {
+                    if e.sweep.is_some() && kernel.law.fifo.as_ref().is_some_and(|p| p.flow == flow) {
+                        continue;
+                    }
                     let mark = f
                         .observations
                         .iter()
@@ -323,6 +349,11 @@ impl JointKernel<'_> {
                 {
                     return Ok(None);
                 }
+                if let Some(params) = self.law.fifo.as_ref().filter(|p| p.flow == flow.id) {
+                    for field in &params.rates {
+                        if rate(field, &mut axes).is_err() { return Ok(None); }
+                    }
+                }
                 for (hidden, row) in flow.hidden_rates.iter().enumerate() {
                     for (next, field) in row.iter().enumerate() {
                         if hidden != next && rate(field, &mut axes).is_err() {
@@ -376,6 +407,66 @@ impl JointKernel<'_> {
         Ok(Some(axes))
     }
 
+    /// In a sweep each surviving price is copied once. All source price axes
+    /// are cleared before assigning the survivors. This partial permutation
+    /// contracts the Euclidean norm, even when a fill moves a later order up.
+    fn fifo_moment_coefficients(
+        &self, mode: usize, params: &super::super::market::FifoParameters,
+        known_price: I, channel: usize, side: i8,
+    ) -> Result<Option<(I, I)>> {
+        use super::super::parametric::{OrderPending, SideState};
+        let [Nonlinear::HawkesMark { parameters, memory_axes, .. }] =
+            params.rates[channel].nonlinear.as_slice() else { return Ok(None) };
+        let mut price_axes = BTreeSet::new();
+        for field in self.law.order_price_fields[mode].iter()
+            .chain(self.law.command_price_fields[mode].iter().flatten())
+        {
+            if field.intercept != 0.0 || !field.nonlinear.is_empty() {
+                return Ok(None);
+            }
+            let mut axes = field.coefficients.iter().enumerate().filter(|(_, c)| **c != 0.0);
+            if let Some((axis, &value)) = axes.next()
+                && (value != 1.0 || axes.next().is_some() || !price_axes.insert(axis)
+                    || axis < self.model.hidden_states - 1 || axis == params.loss_axis
+                    || memory_axes.iter().flatten().any(|&h| h == axis))
+            {
+                return Ok(None);
+            }
+        }
+        let catalog = &self.law.catalog[mode];
+        let mut lots = I::point(0.0);
+        for &(order_side, order) in &catalog.sides {
+            let SideState::Order { total_lots, filled_lots, pending, .. } = order else { continue };
+            if order_side != side || matches!(pending, OrderPending::Reduce(_)) { continue; }
+            let total = match pending {
+                OrderPending::Amend { new_total_lots, .. } => total_lots.max(new_total_lots),
+                _ => total_lots,
+            };
+            let remaining = total.checked_sub(filled_lots).ok_or("FIFO remaining lots overflow")?;
+            if remaining < 0 { return Err("negative FIFO remaining lots".into()); }
+            lots = lots.add(crate::risk::integer_interval(i128::from(remaining)))?;
+        }
+        let mut shift = I::point(0.0);
+        for &beta in &parameters.beta {
+            let mut max = 0.0_f64;
+            for cell in params.cells[channel].iter().flatten() {
+                max = max.max(parameters.channels[channel].excitation_interval(cell.lower, cell.upper, beta)?.upper);
+            }
+            shift = shift.add(I::point(max))?;
+        }
+        if lots.upper > 0.0 {
+            let inventory = crate::risk::integer_interval(i128::from(catalog.inventory_lots).abs());
+            shift = shift.add(inventory.add(lots)?.mul(I::point(params.reserve_per_lot))?)?;
+        }
+        let growth = shift.mul(I::point(2.0))?.add(shift.mul(shift)?)?;
+        // |reward| <= lots*tickLot*(|Mark|+(1+|fee|)*|price|).
+        // Planned prices are coordinate projections; known prices are frozen.
+        let price = I::point(known_price.upper.max(1.0));
+        let reward = lots.mul(I::point(params.wealth.tick_lot_value))?
+            .mul(I::point(1.0).add(I::point(1.0).add(I::point(params.maker_fee_rate.abs()))?.mul(price)?)?)?;
+        Ok(Some((growth, reward)))
+    }
+
     /// Uniform incremental wealth enclosure for a flow-only closure whose
     /// physical resets are coordinatewise contractions plus bounded shifts.
     /// Uses V=1+|x|² on physical coordinates, excluding the diagnostic theta
@@ -420,6 +511,18 @@ impl JointKernel<'_> {
             let (a, b) = rate(field, &mut BTreeSet::new())?;
             a.add(b)
         };
+        let mut known_price = 0.0_f64;
+        if let Some(params) = &self.law.fifo {
+            for branch in &state.branches {
+                for order in branch.order_keys.iter().flatten().chain(branch.commands.iter()
+                    .flat_map(|command| command.target.iter().chain(command.result.iter())))
+                {
+                    if let Some(ticks) = params.order_ticks(order.price_atoms)? {
+                        known_price = known_price.max(ticks);
+                    }
+                }
+            }
+        }
         let mut growth = 0.0_f64;
         let mut diffusion_source = 0.0_f64;
         let mut reward = 0.0_f64;
@@ -455,6 +558,16 @@ impl JointKernel<'_> {
                     }
                 }
                 diffusion_source = diffusion_source.max(diffusion.upper);
+                let fifo = self.law.fifo.as_ref().filter(|p| p.flow == flow.id);
+                let mut dynamic = Vec::new();
+                if let Some(params) = fifo {
+                    for (channel, side) in [(0, -1), (1, 1)] {
+                        let Some((jump, cost)) = self.fifo_moment_coefficients(
+                            mode, params, I::point(known_price), channel, side,
+                        )? else { return Ok(None) };
+                        dynamic.push((rate_size(&params.rates[channel])?, jump, cost));
+                    }
+                }
                 let mut shifts = Vec::with_capacity(flow.observations.len());
                 for mark in &flow.observations {
                     let reset = &mark.reset;
@@ -462,6 +575,7 @@ impl JointKernel<'_> {
                     let sweep = self.law.events_of(mode).any(|(_, event)| {
                         event.flow == flow.id && event.label == mark.label && event.sweep.is_some()
                     });
+                    if sweep && fifo.is_some() { continue; }
                     for axis in prefix..dimensions {
                         if reset.scale[axis].abs() > 1.0
                             || reset
@@ -478,7 +592,7 @@ impl JointKernel<'_> {
                     }
                     // l1 shift dominates its Euclidean norm. Then
                     // delta V <= (2J+J²)(1+|x|), including negative deltas.
-                    shifts.push(shift.mul(I::point(2.0))?.add(shift.mul(shift)?)?);
+                    shifts.push((mark, shift.mul(I::point(2.0))?.add(shift.mul(shift)?)?));
                 }
                 for hidden in 0..self.model.hidden_states {
                     let Some(mut row_reward) = wealth_size(&flow.wealth_rate[hidden])? else {
@@ -498,7 +612,13 @@ impl JointKernel<'_> {
                         row_reward = row_reward.add(intensity.mul(size)?.mul(I::point(2.0))?)?;
                     }
                     let mut row_growth = continuous;
-                    for (mark, &shift) in flow.observations.iter().zip(&shifts) {
+                    let scale = I::point(self.law.intensity_scales.get(hidden).copied().unwrap_or(1.0));
+                    for &(rate, shift, cost) in &dynamic {
+                        let weighted = rate.mul(scale)?.mul(I::point(2.0))?;
+                        row_growth = row_growth.add(weighted.mul(shift)?)?;
+                        row_reward = row_reward.add(weighted.mul(cost)?)?;
+                    }
+                    for &(mark, shift) in &shifts {
                         for (field, wealth) in mark.kernel[hidden].iter().zip(&mark.wealth[hidden])
                         {
                             let intensity = rate_size(field)?;

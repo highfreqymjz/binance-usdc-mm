@@ -639,7 +639,7 @@ fn seed_mode_dynamics_identity(
         .map(|(i, _)| seed_event_identity(model, law, i))
         .collect::<Result<Vec<_>>>()?;
     physical.sort();
-    let mut activation = law.activations_of(mode).cloned().collect::<Vec<_>>();
+    let mut activation = law.activations_of(mode).map(|row| row.into_owned()).collect::<Vec<_>>();
     for item in &mut activation {
         item.mode = 0;
     }
@@ -733,7 +733,8 @@ fn migrate_seed_events(g: &Generator, seed_map: &[usize], program: &mut Program)
     let model = program.model()?;
     let runtime = program.joint.as_ref().ok_or("new joint runtime absent")?;
     let law = &runtime.law;
-    if source.law.sweep_marks != law.sweep_marks
+    if source.law.fifo.is_some() && fingerprint(&source.law.fifo)? != fingerprint(&law.fifo)?
+        || source.law.sweep_marks != law.sweep_marks
         || source.law.lot_atoms != law.lot_atoms
         || source.model.dimension != model.dimension
         || source.model.hidden_states != model.hidden_states
@@ -759,18 +760,12 @@ fn migrate_seed_events(g: &Generator, seed_map: &[usize], program: &mut Program)
             return Err("RequiresCausalRefilter: seed price coordinate semantics changed".into());
         }
     }
-    let needed = joint
-        .seed
-        .branches
-        .iter()
-        .flat_map(|branch| &branch.pending)
-        .map(|pending| {
-            source
-                .law
-                .resolve_event(&pending.event)
-                .map(|(index, _)| index)
-        })
-        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    let mut needed = std::collections::BTreeSet::new();
+    for pending in joint.seed.branches.iter().flat_map(|branch| &branch.pending) {
+        if source.law.required_delivery_source(&pending.event)?.is_some() {
+            needed.insert(source.law.resolve_event(&pending.event)?.0);
+        }
+    }
     let mut supplied = BTreeMap::new();
     for reference in &source.events {
         if !needed.contains(&reference.source_event)
@@ -807,6 +802,9 @@ fn migrate_seed_events(g: &Generator, seed_map: &[usize], program: &mut Program)
     let seed = program.joint_seed.as_mut().ok_or("generated seed absent")?;
     for branch in &mut seed.branches {
         for pending in &mut branch.pending {
+            if source.law.required_delivery_source(&pending.event)?.is_none() {
+                continue;
+            }
             let source_index = source.law.resolve_event(&pending.event)?.0;
             pending.event = mapping
                 .get(&source_index)
@@ -1103,8 +1101,6 @@ pub struct Generator {
     pub imbalance_levels: usize,
     pub maximum_nodes: usize,
     pub holdout_fraction: f64,
-    /// Sampling scale (s) of the edges' mean-reverting fit.
-    pub edge_sampling_seconds: f64,
     /// Market volume resting at an own order's own price level, by the
     /// order's distance cell behind its touch (0, 1, ..., D−1 ticks, then D
     /// or more; D = `depth_ahead_lots.len()`): an order joins the back of
@@ -1196,10 +1192,6 @@ pub struct Generator {
     /// Price offset for historical fitted IOC scopes without an opposing-touch limit.
     #[serde(default, skip_serializing_if = "crate::joint::generated::zero_ticks")]
     pub reduce_cross_ticks: i64,
-    /// The venue's next funding settlement (ns, Binance premiumIndex
-    /// `nextFundingTime`): the authorization must end before it, so no
-    /// funding cash flow falls inside the solved problem.
-    pub next_funding_ns: u64,
     pub displacement_bp: f64,
     /// The estimate `displacement_bp` was released from (the calibration's
     /// public touch markout), or None for the mandate's own prior.
@@ -1444,7 +1436,6 @@ impl Generator {
             || !positive(self.window_seconds)
             || !positive(self.time_step_seconds)
             || !positive(self.maximum_review_seconds)
-            || !positive(self.edge_sampling_seconds)
             || !positive(self.receipt_seconds)
             || !positive(self.activation_seconds)
             || !(self.maximum_level_share > 0.0 && self.maximum_level_share <= 1.0)
@@ -1465,7 +1456,6 @@ impl Generator {
             || self.reduce_cross_ticks < 0
             || !positive(self.loss_budget)
             || self.loss_points < 2
-            || self.next_funding_ns <= self.expires_ns
         {
             return Err("invalid release generator".into());
         }
@@ -1557,18 +1547,17 @@ impl Generator {
         rules.extend([
             FeatureObservation::Predicted { tolerance: 0.0 },
             FeatureObservation::Predicted { tolerance: 0.0 },
-            FeatureObservation::Conditioned,
+            FeatureObservation::ExternalDepth,
             FeatureObservation::Predicted { tolerance: 0.0 },
             FeatureObservation::Conditioned,
-            FeatureObservation::Conditioned,
-            FeatureObservation::Conditioned,
+            FeatureObservation::ExternalDepth,
+            FeatureObservation::ExternalDepth,
             // A Core resource, not a market measurement.
             FeatureObservation::Predicted { tolerance: 0.0 },
         ]);
         rules
     }
-    /// Identity of the declared post-fill displacement prior the release
-    /// books its own fills with (`compile::AdverseSelection`).
+    /// Identity of the conditional markout evidence used for fill risk.
     pub fn displacement_estimate_sha256(&self) -> Result<String> {
         match &self.displacement_evidence_sha256 {
             Some(evidence) => fingerprint(&("public-touch-markout", self.displacement_bp, evidence)),
@@ -1735,8 +1724,6 @@ pub struct GenerationRecipe {
 #[serde(deny_unknown_fields)]
 pub struct MarketLaw {
     pub hawkes: Parameters,
-    /// Per side (bid, ask): OU (kappa, theta, variance) of the best edge.
-    pub ou: [(f64, f64, f64); 2],
     /// Variance per second (ticks²) of the official mark: the common
     /// factor of every live own order's edge.
     pub mark_variance: f64,
@@ -1804,7 +1791,8 @@ fn live(mode: &CatalogMode, side: i8) -> Vec<(usize, SideState)> {
         .map(|(i, (_, state))| (i, *state))
         .collect()
 }
-use crate::joint::belief_qvi::{CommandActivationBinding, CommandEffect};
+use crate::joint::belief_qvi::CommandEffect;
+use super::parametric::physical_quantity;
 
 fn seed_catalog(g: &Generator) -> Result<Catalog> {
     let joint = g
@@ -1916,14 +1904,7 @@ impl Transition {
         f: impl FnOnce(&mut crate::joint::parametric::CatalogTransport) -> Result<()>,
     ) -> Result<()> {
         use crate::joint::parametric::{CatalogPriceSource, CatalogTransport};
-        let mode = CatalogMode {
-            name: String::new(),
-            signature: String::new(),
-            inventory_lots: self.state.inventory_lots,
-            sides: self.state.sides.clone(),
-            commands: self.state.commands.clone(),
-        };
-        let mut transport = CatalogTransport::from_mode(&mode);
+        let mut transport = CatalogTransport::from_state(self.state.clone());
         f(&mut transport)?;
         let resolve = |source: Option<CatalogPriceSource>| {
             source.and_then(|source| match source {
@@ -1971,17 +1952,8 @@ impl Transition {
         })
         .expect("normalization has no failure branch");
     }
-    fn set_status(&mut self, index: usize, status: CommandStatus) -> Result<()> {
-        self.mutate(|transport| transport.set_status(index, status))
-    }
-    fn prepare(&mut self, index: usize) -> Result<()> {
-        self.mutate(|transport| transport.prepare(index))
-    }
     fn confirm(&mut self, index: usize) -> Result<()> {
         self.mutate(|transport| transport.confirm(index))
-    }
-    fn abandon(&mut self, index: usize) -> Result<()> {
-        self.mutate(|transport| transport.abandon(index))
     }
     fn reject(&mut self, index: usize) -> Result<()> {
         self.mutate(|transport| transport.reject(index))
@@ -2030,16 +2002,11 @@ struct ActionDraft {
 }
 #[derive(Clone)]
 struct ProgressDraft {
+    command_receipt: crate::joint::belief_qvi::CommandReceipt,
     label: String,
     transition: Transition,
     rates: Vec<f64>,
     guard: Vec<(usize, CommandEffect)>,
-}
-#[derive(Clone)]
-struct LocalDraft {
-    command: usize,
-    status: CommandStatus,
-    transition: Transition,
 }
 #[derive(Clone)]
 struct PhysicalDraft {
@@ -2085,21 +2052,12 @@ struct ModeAddresses {
     maximum: usize,
 }
 
-struct ReachableGraph {
-    addresses: ModeAddresses,
-    seed_map: Vec<usize>,
-    /// Drafts counted during release graph closure for build diagnostics.
-    drafted: [usize; 4],
-    /// Addresses below this are compiled; the rest are the frontier.
-    expanded: usize,
-}
-
 /// Outgoing transitions of one execution state before assigning storage keys.
 struct ModeDrafts {
     actions: Vec<ActionDraft>,
     progress: Vec<ProgressDraft>,
     physical: Vec<PhysicalDraft>,
-    local: Vec<LocalDraft>,
+    local: Vec<CatalogState>,
 }
 impl ModeAddresses {
     fn new(catalog: Catalog, lot: i64, maximum: usize) -> Self {
@@ -2110,14 +2068,6 @@ impl ModeAddresses {
             lot,
             maximum,
         }
-    }
-
-    fn id(&self, state: &CatalogState) -> Result<usize> {
-        let key = self.catalog.mode_key(self.lot, state)?;
-        self.ids
-            .get(&key)
-            .copied()
-            .ok_or_else(|| "reachable graph: a transition leaves the closure".to_string())
     }
 
     fn intern(&mut self, state: &CatalogState) -> Result<usize> {
@@ -2140,11 +2090,7 @@ impl ModeAddresses {
         Ok(id)
     }
 
-    fn truncate(&mut self, checkpoint: usize) {
-        self.ids.retain(|_, id| *id < checkpoint);
-        self.catalog.structured_modes.truncate(checkpoint);
-        self.modes.truncate(checkpoint);
-    }
+
 }
 fn bounded_push<T>(out: &mut Vec<T>, item: T, maximum: usize, kind: &str) -> Result<()> {
     if out.len() >= maximum {
@@ -2415,45 +2361,25 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
     }
     Ok(out)
 }
-fn local_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<LocalDraft>> {
-    let mut out = Vec::new();
-    for (command, intent) in mode.commands.iter().enumerate() {
-        if matches!(
-            intent.status,
-            CommandStatus::Waiting | CommandStatus::Prepared
-        ) {
-            let mut transition = Transition::new(g, mode);
-            transition.abandon(command)?;
-            out.push(LocalDraft {
-                command,
-                status: CommandStatus::Abandoned,
-                transition,
-            });
-        }
-        let mut transition = Transition::new(g, mode);
-        let status = match intent.status {
-            CommandStatus::Waiting if intent.after_ack.is_empty() => {
-                transition.prepare(command)?;
-                CommandStatus::Prepared
-            }
-            CommandStatus::Prepared => {
-                transition.set_status(command, CommandStatus::Attempted)?;
-                CommandStatus::Attempted
-            }
-            CommandStatus::Attempted => {
-                transition.set_status(command, CommandStatus::Unknown)?;
-                CommandStatus::Unknown
-            }
-            _ => continue,
+fn local_destinations(mode: &CatalogMode) -> Result<Vec<CatalogState>> {
+    use super::parametric::CatalogTransport;
+    let mut destinations = Vec::new();
+    for (index, command) in mode.commands.iter().enumerate() {
+        let phases: &[CommandStatus] = match command.status {
+            CommandStatus::Waiting if command.after_ack.is_empty() =>
+                &[CommandStatus::Abandoned, CommandStatus::Prepared],
+            CommandStatus::Waiting => &[CommandStatus::Abandoned],
+            CommandStatus::Prepared => &[CommandStatus::Abandoned, CommandStatus::Attempted],
+            CommandStatus::Attempted => &[CommandStatus::Unknown],
+            _ => &[],
         };
-        transition.normalize();
-        out.push(LocalDraft {
-            command,
-            status,
-            transition,
-        });
+        for &phase in phases {
+            let mut transport = CatalogTransport::from_mode(mode);
+            transport.local_phase(index, phase)?;
+            destinations.push(transport.state);
+        }
     }
-    Ok(out)
+    Ok(destinations)
 }
 fn amend_price_guard(
     g: &Generator,
@@ -2507,6 +2433,7 @@ fn progress_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<ProgressDraf
             let mut transition = Transition::new(g, mode);
             transition.reject(index)?;
             out.push(ProgressDraft {
+                command_receipt: crate::joint::belief_qvi::CommandReceipt::Rejected(index),
                 label: format!("rejected-{index}"),
                 transition,
                 rates,
@@ -2515,6 +2442,7 @@ fn progress_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<ProgressDraf
             let mut success = Transition::new(g, mode);
             success.confirm(index)?;
             out.push(ProgressDraft {
+                command_receipt: crate::joint::belief_qvi::CommandReceipt::Confirmed(index),
                 label: format!("receipt-{index}"),
                 transition: success,
                 rates: g
@@ -2528,6 +2456,7 @@ fn progress_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<ProgressDraf
             let mut transition = Transition::new(g, mode);
             transition.confirm(index)?;
             out.push(ProgressDraft {
+                command_receipt: crate::joint::belief_qvi::CommandReceipt::Confirmed(index),
                 label: format!("receipt-{index}"),
                 transition,
                 rates: g
@@ -2714,36 +2643,6 @@ fn visit_sweep_distances(
     }
 }
 
-fn physical_quantity(
-    mode: &CatalogMode,
-    slot: usize,
-    command: Option<usize>,
-    effective: bool,
-) -> (i64, Option<usize>) {
-    let SideState::Order {
-        total_lots,
-        filled_lots,
-        pending,
-        ..
-    } = mode.sides[slot].1
-    else {
-        return (0, None);
-    };
-    let (total, result) = match pending {
-        OrderPending::Place(CommandStatus::Attempted | CommandStatus::Unknown) if effective => {
-            (total_lots, None)
-        }
-        OrderPending::Place(_) | OrderPending::Reduce(_) => (0, None),
-        OrderPending::Cancel(CommandStatus::Attempted | CommandStatus::Unknown) if effective => {
-            (0, None)
-        }
-        OrderPending::Amend { new_total_lots, .. } if effective => {
-            (new_total_lots, command)
-        }
-        _ => (total_lots, None),
-    };
-    ((total - filled_lots).max(0), result)
-}
 fn completion_binding(
     g: &Generator,
     event: &PhysicalDraft,
@@ -2850,6 +2749,7 @@ fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<Ph
     Ok(out)
 }
 fn physical_drafts(
+    include_public_only: bool,
     g: &Generator,
     mode: &CatalogMode,
     queue_ahead_by_theta: &[Vec<i64>],
@@ -2877,17 +2777,22 @@ fn physical_drafts(
         }
     }
     for (channel, name, side) in [(0, "tb", -1), (1, "ts", 1)] {
-        let relevant: Vec<_> = mode
-            .commands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                c.action.side() == side
-                    && matches!(c.status, CommandStatus::Attempted | CommandStatus::Unknown)
-                    && !matches!(c.action, CatalogCommandAction::Reduce { .. })
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let orders = live(mode, side);
+        if orders.is_empty() && !include_public_only {
+            continue;
+        }
+        let mut relevant = Vec::new();
+        for &(slot, _) in &orders {
+            let Some(command) = slot_commands[slot] else { continue };
+            let intent = &mode.commands[command];
+            if matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
+                && physical_quantity(mode.sides[slot].1, Some(command), false)
+                    != physical_quantity(mode.sides[slot].1, Some(command), true)
+            {
+                relevant.push(command);
+            }
+        }
+        relevant.sort_unstable();
         let regions = u32::try_from(relevant.len())
             .ok()
             .and_then(|bits| 1usize.checked_shl(bits))
@@ -2895,7 +2800,6 @@ fn physical_drafts(
             .ok_or("sparse command effect regions exceed construction capacity")?;
         let mut guard = Vec::with_capacity(relevant.len());
         let mut effective = vec![false; mode.commands.len()];
-        let orders = live(mode, side);
         for region in 0..regions {
             guard.clear();
             guard.extend(relevant.iter().enumerate().map(|(index, &command)| {
@@ -2914,7 +2818,7 @@ fn physical_drafts(
             for (rank, &(slot, _)) in orders.iter().enumerate() {
                 let command = slot_commands[slot];
                 let (quantity, command) =
-                    physical_quantity(mode, slot, command, command.is_some_and(|i| effective[i]));
+                    physical_quantity(mode.sides[slot].1, command, command.is_some_and(|i| effective[i]));
                 quantities[slot] = (quantity, command);
                 price_axes[slot] = command.map_or_else(|| g.price_axis(side, rank), |i| g.command_axis(i));
                 if quantity > 0 {
@@ -2930,9 +2834,6 @@ fn physical_drafts(
                 // each carries its own complete partition of the trade size.
                 let cells_per_order = g.depth_ahead_lots.len() + 1;
                 visit_sweep_distances(priority.len(), g.depth_ahead_lots.len(), |cells| {
-                    let depth_ahead = |cell: usize| -> i64 {
-                        cell.checked_sub(1).map_or(0, |i| g.depth_ahead_lots[i])
-                    };
                     let mut distance_guard = Vec::new();
                     if cells_per_order > 1 {
                         for (slot, cell) in priority.iter().zip(cells) {
@@ -2948,75 +2849,30 @@ fn physical_drafts(
                             );
                         }
                     }
-                    // Equal FIFO thresholds induce the same allocation for every trade size.
-                    let mut allocation_hypotheses = BTreeMap::<Vec<(i64, i64)>, Vec<usize>>::new();
-                    for (theta, queue_ahead) in queue_ahead_by_theta.iter().enumerate() {
-                        let orders = priority.iter().zip(cells.iter()).map(|(&slot, &cell)| {
-                            let external = queue_ahead[cell].checked_add(depth_ahead(cell))
-                                .ok_or("external queue volume overflow")?;
-                            let reduce_only = matches!(
-                                mode.sides[slot].1, SideState::Order { reduce_only: true, .. }
-                            );
-                            Ok((external, quantities[slot].0, reduce_only))
-                        });
-                        let starts = super::market::fifo_positions(side, mode.inventory_lots, orders)?;
-                        allocation_hypotheses.entry(starts).or_default().push(theta);
-                    }
-                    for bin in 0..=g.schema.trade_lots.len() {
-                        let mut merged: BTreeMap<(Vec<i64>, i64, Option<i64>, i64), Vec<f64>> =
-                            BTreeMap::new();
-                        for (starts, hypotheses) in &allocation_hypotheses {
-                            for cell in &public_cells[channel][bin] {
-                                super::market::visit_fifo_allocations(
-                                    starts, cell.lower, cell.upper, limit, |lo, end, fills| {
-                                        let probability = if lo == cell.lower && end == cell.upper {
-                                            cell.probability
-                                        } else {
-                                            p.channels[channel].marks.quantity_interval_mass_below_range(0, lo, end)?
-                                        };
-                                        if probability > 0.0 {
-                                            let probabilities = merged.entry((fills, lo, end, cell.lower))
-                                                .or_insert_with(|| vec![0.0; g.hidden()]);
-                                            for &theta in hypotheses {
-                                                probabilities[theta] = probability;
-                                            }
-                                            if merged.len() > limit {
-                                                return Err("sweep memory resolution exceeds physical row capacity".into());
-                                            }
-                                        }
-                                        Ok(())
-                                    }
-                                )?;
-                            }
+                    let resting = priority.iter().zip(cells).map(|(&slot, &distance)| {
+                        super::market::RestingSweepOrder {
+                            distance,
+                            remaining: quantities[slot].0,
+                            reduce_only: matches!(mode.sides[slot].1, SideState::Order { reduce_only: true, .. }),
                         }
-                        for ((fills, lower, upper, public_mark_lots), probabilities) in merged {
+                    }).collect::<Vec<_>>();
+                    let sweep = super::market::ConditionalSweep::new(side, mode.inventory_lots,
+                        &resting, &g.depth_ahead_lots, queue_ahead_by_theta)?;
+                    for (bin, cells_for_mark) in public_cells[channel].iter().enumerate() {
+                        sweep.visit(cells_for_mark, &p.channels[channel].marks, limit,
+                            |fills, lower, upper, public_mark_lots, probabilities| {
                             let mut transition = Transition::new(g, mode);
                             let mut legs = Vec::new();
-                            let mut removals = Vec::new();
-                            for (rank, filled) in fills.iter().enumerate() {
-                                if *filled == 0 {
-                                    continue;
-                                }
-                                let slot = priority[rank];
-                                let (quantity, command) = quantities[slot];
-                                legs.push((slot, *filled, command));
-                                transition.state.inventory_lots = transition
-                                    .state
-                                    .inventory_lots
-                                    .checked_add(i64::from(side) * filled)
-                                    .ok_or("fill inventory overflow")?;
-                                if *filled == quantity {
-                                    removals.push(slot);
-                                } else if let SideState::Order { filled_lots, .. } =
-                                    &mut transition.state.sides[slot].1
-                                {
-                                    *filled_lots += filled;
+                            for (rank, &filled) in fills.iter().enumerate() {
+                                if filled > 0 {
+                                    let slot = priority[rank];
+                                    legs.push((slot, filled, quantities[slot].1));
                                 }
                             }
-                            for slot in removals {
-                                transition.remove_order(slot)?;
+                            if legs.is_empty() && !include_public_only {
+                                return Ok(());
                             }
-                            transition.normalize();
+                            transition.mutate(|transport| transport.apply_sweep(side, &legs))?;
                             let base = format!("{name}:v{bin}");
                             // Without distance cells the label is the one every
                             // earlier release of this mandate carries.
@@ -3054,8 +2910,8 @@ fn physical_drafts(
                                 },
                                 limit,
                                 "physical sweep outcomes",
-                            )?;
-                        }
+                            )
+                        })?;
                     }
                     Ok(())
                 })
@@ -3160,110 +3016,6 @@ fn physical_sweep_law(joint: &JointGeneration) -> Result<&Parameters> {
     Ok(p)
 }
 
-fn build_graph(operator: &GeneratedOperator<'_>) -> Result<ReachableGraph> {
-    let g = operator.generator;
-    let seed = seed_catalog(g)?;
-    let joint = g
-        .joint
-        .as_ref()
-        .ok_or("joint generation contract missing")?;
-    let mut catalog = seed;
-    let seed_states = std::mem::take(&mut catalog.structured_modes);
-    let mut graph = ReachableGraph {
-        addresses: ModeAddresses::new(catalog, g.contract.units().lot, joint.options.maximum_states),
-        seed_map: Vec::with_capacity(seed_states.len()),
-        drafted: [0; 4],
-        expanded: 0,
-    };
-    for state in &seed_states {
-        let id = graph.addresses.intern(state)?;
-        graph.seed_map.push(id);
-    }
-    if joint.materialized_states < seed_states.len() {
-        return Err("materialized state budget below the seed's own execution states".into());
-    }
-    let mut origins = [0usize; 5];
-    let mut by_commands = [0usize; 6];
-    let mut index = 0;
-    // Breadth-first from the actual seed: every seed state is compiled, and
-    // the states nearest the seed in transitions come before farther ones.
-    let seeds = graph.addresses.modes.len();
-    while index < graph.addresses.modes.len()
-        && (index < seeds
-            || (index < joint.materialized_states
-                && graph.drafted.iter().sum::<usize>() < joint.materialized_transitions))
-    {
-        let mode = graph.addresses.modes[index].clone();
-        let drafts = operator.drafts(&mode)?;
-        let mut before = graph.addresses.modes.len();
-        let mut found_by = |origin: usize, now: usize| {
-            origins[origin] += now - before;
-            before = now;
-        };
-        visit_terminal_targets(g, &mode, |state| graph.addresses.intern(&state).map(|_| ()))?;
-        found_by(0, graph.addresses.modes.len());
-        for item in &drafts.local {
-            graph.addresses.intern(&item.transition.state)?;
-        }
-        found_by(1, graph.addresses.modes.len());
-        for item in &drafts.actions {
-            graph.addresses.intern(&item.transition.state)?;
-        }
-        found_by(2, graph.addresses.modes.len());
-        for item in &drafts.progress {
-            graph.addresses.intern(&item.transition.state)?;
-        }
-        found_by(3, graph.addresses.modes.len());
-        for draft in &drafts.physical {
-            graph.addresses.intern(&draft.transition.state)?;
-            if let Some(state) = draft.acknowledged_destination()? {
-                graph.addresses.intern(&state)?;
-            }
-        }
-        found_by(4, graph.addresses.modes.len());
-        by_commands[mode.commands.len().min(by_commands.len() - 1)] += 1;
-        let counts = [
-            drafts.actions.len(),
-            drafts.progress.len(),
-            drafts.physical.len(),
-            drafts.local.len(),
-        ];
-        for (total, count) in graph.drafted.iter_mut().zip(counts) {
-            *total += count;
-        }
-        index += 1;
-        {
-            use crate::joint::build_stage::count;
-            count("modes_found", graph.addresses.modes.len());
-            count("modes_expanded", index);
-            count("actions", graph.drafted[0]);
-            count("progress_transitions", graph.drafted[1]);
-            count("physical_transitions", graph.drafted[2]);
-            count("local_transitions", graph.drafted[3]);
-            // Where each mode was first found, and the expanded modes by
-            // the number of commands they carry.
-            for (name, n) in [
-                "found_by_terminal_target",
-                "found_by_local",
-                "found_by_action",
-                "found_by_progress",
-                "found_by_physical",
-            ]
-            .iter()
-            .zip(origins)
-            {
-                count(name, n);
-            }
-            for (k, n) in by_commands.iter().enumerate() {
-                count(&format!("expanded_with_{k}_commands"), *n);
-            }
-        }
-    }
-    graph.expanded = index;
-    crate::joint::build_stage::count("frontier", graph.addresses.modes.len() - index);
-    Ok(graph)
-}
-
 /// The program and physical fill labels consumed by release calibration.
 pub struct Built {
     pub program: Program,
@@ -3295,9 +3047,7 @@ pub struct GeneratedModeBindings {
     pub physical: Vec<crate::joint::belief_qvi::PhysicalEventBinding>,
     pub others: Vec<crate::joint::belief_qvi::JointOtherBinding>,
     pub interventions: Vec<crate::joint::belief_qvi::JointInterventionBinding>,
-    pub activations: Vec<CommandActivationBinding>,
     pub templates: Vec<Template>,
-    pub local_execution: Vec<crate::joint::belief_qvi::JointLocalExecutionBinding>,
     pub order_price_fields: Vec<Affine>,
     pub command_price_fields: Vec<Option<Affine>>,
     /// Disposal action for this generated execution state.
@@ -3317,10 +3067,12 @@ struct ModeRows {
 /// of whether any successor rows have been generated. The caller assigns
 /// mode addresses and controls the lifetime of the reachable state store.
 pub struct GeneratedOperator<'a> {
+    include_public_only: bool,
     generator: &'a Generator,
     market: &'a MarketLaw,
     catalog: Catalog,
     hawkes: crate::joint::shared::Shared<Parameters>,
+    public_rates: Vec<Affine>,
     queue_ahead_by_theta: Vec<Vec<i64>>,
     public_cells: Vec<Vec<Vec<super::hawkes::SweepCell>>>,
     tick_lot: f64,
@@ -3374,11 +3126,16 @@ impl<'a> GeneratedOperator<'a> {
                     .collect()
             })
             .collect();
+        let hawkes = super::shared::Shared::new(physical_hawkes.clone());
+        let public_rates = (0..hawkes.channels.len())
+            .map(|channel| channel_rate(g, &hawkes, channel)).collect::<Result<_>>()?;
         Ok(Self {
             generator: g,
+            include_public_only: false,
             market,
             catalog,
-            hawkes: crate::joint::shared::Shared::new(physical_hawkes.clone()),
+            hawkes,
+            public_rates,
             public_cells: super::hawkes::public_sweep_cells(physical_hawkes, &g.schema.trade_lots, joint.maximum_sweep_jump_error, joint.options.maximum_outcomes)?,
             queue_ahead_by_theta,
             tick_lot,
@@ -3392,8 +3149,8 @@ impl<'a> GeneratedOperator<'a> {
         Ok(ModeDrafts {
             actions: action_drafts(g, &self.catalog, mode)?,
             progress: progress_drafts(g, mode)?,
-            physical: physical_drafts(g, mode, &self.queue_ahead_by_theta, &self.public_cells)?,
-            local: local_drafts(g, mode)?,
+            physical: physical_drafts(self.include_public_only, g, mode, &self.queue_ahead_by_theta, &self.public_cells)?,
+            local: local_destinations(mode)?,
         })
     }
 
@@ -3442,16 +3199,6 @@ impl<'a> GeneratedOperator<'a> {
             hidden_states: g.hidden(),
             features: &features,
         };
-        let mut displacement = HashMap::with_capacity(row.adverse_resets.len());
-        for reset in &row.adverse_resets {
-            let factor = 1.0 + super::adverse_selection::fill_mark_displacement(
-                reset.side,
-                reset.displacement_bp,
-            )?;
-            if displacement.insert(reset.label.as_str(), factor).is_some() {
-                return Err("duplicate generated adverse selection reset".into());
-            }
-        }
         let mut kernel = row.spec.into_mode();
         compiler.compile(
             &mut kernel,
@@ -3460,12 +3207,7 @@ impl<'a> GeneratedOperator<'a> {
                 wealth: row
                     .joint_wealth
                     .iter()
-                    .map(|item| (item, displacement.get(item.label.as_str()).copied()))
-                    .collect(),
-                displacements: row
-                    .adverse_resets
-                    .iter()
-                    .map(|reset| (reset, g.mark_axis()))
+                    .map(|item| (item, None))
                     .collect(),
                 memory: vec![&row.memory],
             },
@@ -3496,10 +3238,6 @@ impl<'a> GeneratedOperator<'a> {
         };
         let g = self.generator;
         let law = self.market;
-        let joint = g
-            .joint
-            .as_ref()
-            .ok_or("joint generation contract missing")?;
         let tick_lot = self.tick_lot;
         let shared_hawkes = &self.hawkes;
         let units = g.contract.units();
@@ -3515,9 +3253,7 @@ impl<'a> GeneratedOperator<'a> {
         let mut physical = Vec::new();
         let mut others = Vec::new();
         let mut interventions = Vec::new();
-        let mut activations = Vec::new();
         let mut templates = Vec::new();
-        let mut local_execution = Vec::new();
         let mut adverse_resets = Vec::new();
         let exit_rule = crate::joint::qvi_runtime::JointExitRule {
             mode: mi,
@@ -3528,32 +3264,16 @@ impl<'a> GeneratedOperator<'a> {
                 String::new()
             },
         };
-        let mut drift = vec![constant(0.0, d); d];
+        // Public quotes and depth change on their own source updates. Only
+        // official Mark risk evolves continuously between those updates.
+        let drift = vec![constant(0.0, d); d];
         let variance = vec![constant(0.0, d); d];
-        let mut factors = Vec::new();
-        let mut mark_loadings = vec![0.0; d];
-        mark_loadings[g.mark_axis()] = 1.0;
-        for (si, side) in [1, -1].into_iter().enumerate() {
-            let best = g.best_price_axis(side);
-            let (kappa, theta, var) = law.ou[si];
-            let mut mean = constant(-f64::from(side) * kappa * theta, d);
-            mean.coefficients[g.mark_axis()] = kappa;
-            mean.coefficients[best] = -kappa;
-            drift[best] = mean;
-            mark_loadings[best] = 1.0;
-            let mut loading = vec![0.0; d];
-            loading[best] = -f64::from(side);
-            if var > 0.0 {
-                factors.push(FactorSpec {
-                    loadings: loading,
-                    variance: constant(var, d),
-                });
-            }
-        }
-        factors.push(FactorSpec {
-            loadings: mark_loadings,
+        let mut loadings = vec![0.0; d];
+        loadings[g.mark_axis()] = 1.0;
+        let factors = vec![FactorSpec {
+            loadings,
             variance: constant(law.mark_variance, d),
-        });
+        }];
         let mut observations = Vec::new();
         let mut received = Vec::new();
         let mut fields = vec![constant(0.0, d); mode.sides.len()];
@@ -3574,53 +3294,12 @@ impl<'a> GeneratedOperator<'a> {
                     .then(|| affine_axis(g, g.command_axis(index)))
             })
             .collect();
-        for (index, command) in mode.commands.iter().enumerate() {
-            if !frontier && matches!(
-                command.status,
-                CommandStatus::Attempted | CommandStatus::Unknown
-            ) {
-                activations.push(CommandActivationBinding {
-                    mode: mi,
-                    command: index,
-                    rates_per_theta: g
-                        .hypotheses
-                        .iter()
-                        .enumerate()
-                        .map(|(theta_index, theta)| {
-                            if matches!(command.action.order(), CatalogOrderRef::Absent { .. })
-                                || amendment_below_physical_fills(mode, command)
-                            {
-                                Ok(0.0)
-                            } else if matches!(command.action, CatalogCommandAction::Amend { .. }) {
-                                joint
-                                    .amend_cancellation
-                                    .as_ref()
-                                    .and_then(|c| c.activation_rates_per_theta.get(theta_index))
-                                    .copied()
-                                    .ok_or_else(|| {
-                                        "NotIdentified: amendment activation law absent".to_string()
-                                    })
-                            } else {
-                                Ok(1.0 / (g.activation_seconds * theta.delay_multiplier))
-                            }
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                    price_guard: if matches!(command.action, CatalogCommandAction::Amend { .. })
-                        && !matches!(command.action.order(), CatalogOrderRef::Absent { .. })
-                        && !amendment_below_physical_fills(mode, command)
-                    {
-                        vec![amend_price_guard(g, index, false)]
-                    } else {
-                        vec![]
-                    },
-                });
-            }
-        }
+        let unit_rate = constant(1.0, d);
         for event in &drafts.physical {
             let rate = if event.ioc.is_some() || event.amend_cancel.is_some() {
-                constant(1.0, d)
+                &unit_rate
             } else {
-                channel_rate(g, shared_hawkes, event.channel)?
+                self.public_rates.get(event.channel).ok_or("public channel absent")?
             };
             let (destination, name) = resolve(&event.transition.state)?;
             if let Some(state) = event.acknowledged_destination()? {
@@ -3675,7 +3354,7 @@ impl<'a> GeneratedOperator<'a> {
                     // A Hawkes channel event runs at the regime's own
                     // intensity; an IOC or amendment outcome has no channel.
                     weight: scaled(
-                        &rate,
+                        rate,
                         if event.ioc.is_some() || event.amend_cancel.is_some() {
                             *probability
                         } else {
@@ -3683,7 +3362,7 @@ impl<'a> GeneratedOperator<'a> {
                         },
                     ),
                     fills: fills.clone(),
-                    settled_cash: 0.0,
+                    settled_cash: constant(0.0, d),
                 })
                 .collect();
             joint_wealth.push(JointWealthAttachment {
@@ -3763,16 +3442,8 @@ impl<'a> GeneratedOperator<'a> {
                 });
             }
         }
-        for event in &drafts.local {
-            let (destination, _) = resolve(&event.transition.state)?;
-            local_execution.push(crate::joint::belief_qvi::JointLocalExecutionBinding {
-                mode: mi,
-                command: event.command,
-                status: event.status,
-                reset: event.transition.reset(g, destination),
-                destination_slots: event.transition.slots.clone(),
-                destination_commands: event.transition.commands.clone(),
-            });
+        for state in &drafts.local {
+            resolve(state)?;
         }
         for event in &drafts.progress {
             let (destination, name) = resolve(&event.transition.state)?;
@@ -3784,6 +3455,7 @@ impl<'a> GeneratedOperator<'a> {
                 reset: event.transition.reset(g, destination),
             });
             others.push(JointOtherBinding {
+                command_receipt: Some(event.command_receipt),
                 mode: mi,
                 flow: FLOW.into(),
                 label,
@@ -3876,9 +3548,7 @@ impl<'a> GeneratedOperator<'a> {
                 physical,
                 others,
                 interventions,
-                activations,
                 templates,
-                local_execution,
                 order_price_fields,
                 command_price_fields,
                 exit_rule,
@@ -3910,7 +3580,6 @@ impl GeneratedOperator<'_> {
             Some(&g.contract),
             Attachments {
                 wealth: vec![],
-                displacements: vec![],
                 memory: vec![&row.memory],
             },
             |_| Err("a frontier row has no destination".into()),
@@ -3954,9 +3623,11 @@ pub fn extend_frontier(
     catalog: &Catalog,
     frontier: &[usize],
     capacity: usize,
+    include_public_only: bool,
 ) -> Result<FrontierExtension> {
     let g = &recipe.generator;
-    let operator = GeneratedOperator::new(g, &recipe.market)?;
+    let mut operator = GeneratedOperator::new(g, &recipe.market)?;
+    operator.include_public_only = include_public_only;
     let lot = g.contract.units().lot;
     let mut shell = catalog.clone();
     let states = std::mem::take(&mut shell.structured_modes);
@@ -4007,77 +3678,6 @@ pub fn frontier_stubs(
         .collect()
 }
 
-/// Bounded store for a demand-driven consumer of the generated joint kernel.
-/// Visiting a row interns only its direct structural successors. Their
-/// kernels are compiled only when subsequently requested.
-pub struct GeneratedStateStore<'operator, 'recipe> {
-    operator: &'operator GeneratedOperator<'recipe>,
-    addresses: ModeAddresses,
-    rows: HashMap<usize, GeneratedMode>,
-}
-
-impl<'operator, 'recipe> GeneratedStateStore<'operator, 'recipe> {
-    pub fn new(
-        operator: &'operator GeneratedOperator<'recipe>,
-        maximum_states: usize,
-    ) -> Result<Self> {
-        if maximum_states == 0 {
-            return Err("generated state store requires positive capacity".into());
-        }
-        Ok(Self {
-            operator,
-            addresses: ModeAddresses::new(
-                operator.catalog.clone(),
-                operator.generator.contract.units().lot,
-                maximum_states,
-            ),
-            rows: HashMap::new(),
-        })
-    }
-
-    pub fn intern(&mut self, state: &CatalogState) -> Result<usize> {
-        self.addresses.intern(state)
-    }
-
-    pub fn state(&self, address: usize) -> Option<&CatalogState> {
-        self.addresses.catalog.structured_modes.get(address)
-    }
-
-    pub fn row(&mut self, address: usize) -> Result<&GeneratedMode> {
-        use std::collections::hash_map::Entry;
-
-        match self.rows.entry(address) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let addresses = &mut self.addresses;
-                let state = addresses
-                    .catalog
-                    .structured_modes
-                    .get(address)
-                    .ok_or("generated source address absent")?
-                    .clone();
-                let checkpoint = addresses.modes.len();
-                let row = match self.operator.compile_row(address, &state, |state| {
-                    let target = addresses.intern(state)?;
-                    Ok((target, addresses.modes[target].name.clone()))
-                }) {
-                    Ok(row) => row,
-                    Err(error) => {
-                        // A budget exit can happen after visiting several
-                        // destinations. Keep the previous address space
-                        // intact when the new source row cannot be compiled.
-                        if addresses.modes.len() > checkpoint {
-                            addresses.truncate(checkpoint);
-                        }
-                        return Err(error);
-                    }
-                };
-                Ok(entry.insert(row))
-            }
-        }
-    }
-}
-
 /// Assemble the static program for release calibration using the shared single-mode compiler.
 pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Result<Built> {
     let joint = g
@@ -4088,18 +3688,15 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
     let physical_hawkes: &Parameters = &operator.hawkes;
     let end = operator.end;
     g.validate_joint_seed_prices()?;
-    crate::joint::build_stage::enter("GraphClosure");
-    let graph = build_graph(&operator)?;
-    {
-        use crate::joint::build_stage::count;
-        count("modes", graph.addresses.modes.len());
-        count("actions", graph.drafted[0]);
-        count("progress_transitions", graph.drafted[1]);
-        count("physical_transitions", graph.drafted[2]);
-        count("local_transitions", graph.drafted[3]);
-    }
     crate::joint::build_stage::enter("ProgramBuild");
-    let modes = &graph.addresses.modes;
+    let mut catalog = seed_catalog(g)?;
+    let seed_states = std::mem::take(&mut catalog.structured_modes);
+    if joint.materialized_states < seed_states.len() {
+        return Err("materialized state budget below the seed's own execution states".into());
+    }
+    let mut addresses = ModeAddresses::new(catalog, g.contract.units().lot, joint.options.maximum_states);
+    let seed_map = seed_states.iter().map(|state| addresses.intern(state)).collect::<Result<Vec<_>>>()?;
+    let seed_count = addresses.modes.len();
     let d = g.dimension();
     let h = g.hidden();
     let units = g.contract.units();
@@ -4112,26 +3709,31 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
     let mut physical = Vec::new();
     let mut others = Vec::new();
     let mut interventions = Vec::new();
-    let mut activations = Vec::new();
     let mut templates = Vec::new();
-    let mut local_execution = Vec::new();
     let mut adverse_resets = Vec::new();
     let mut order_price_fields = Vec::new();
     let mut command_price_fields = Vec::new();
     let mut exit_rules = Vec::new();
-    let expanded = graph.expanded;
-    for (mi, mode) in modes.iter().enumerate() {
-        // A frontier state keeps its continuous dynamics and Hawkes memory
-        // and has no compiled transition, action or exit rule.
-        let frontier = mi >= expanded;
+    let mut expanded = 0;
+    let mut transitions = 0;
+    while specs.len() < addresses.modes.len() {
+        let mi = specs.len();
+        let mode = addresses.modes[mi].clone();
+        let frontier = mi >= seed_count
+            && (mi >= joint.materialized_states || transitions >= joint.materialized_transitions);
         let drafts = if frontier {
             ModeDrafts { actions: vec![], progress: vec![], physical: vec![], local: vec![] }
         } else {
-            operator.drafts(mode)?
+            visit_terminal_targets(g, &mode, |state| addresses.intern(&state).map(|_| ()))?;
+            let drafts = operator.drafts(&mode)?;
+            transitions += drafts.actions.len() + drafts.progress.len()
+                + drafts.physical.len() + drafts.local.len();
+            expanded += 1;
+            drafts
         };
-        let row = operator.emit(mi, mode, drafts, frontier, |state| {
-            let destination = graph.addresses.id(state)?;
-            Ok((destination, modes[destination].name.clone()))
+        let row = operator.emit(mi, &mode, drafts, frontier, |state| {
+            let destination = addresses.intern(state)?;
+            Ok((destination, addresses.modes[destination].name.clone()))
         })?;
         specs.push(row.spec);
         memory.push(row.memory);
@@ -4140,9 +3742,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         physical.extend(row.bindings.physical);
         others.extend(row.bindings.others);
         interventions.extend(row.bindings.interventions);
-        activations.extend(row.bindings.activations);
         templates.extend(row.bindings.templates);
-        local_execution.extend(row.bindings.local_execution);
         adverse_resets.extend(row.adverse_resets);
         order_price_fields.push(row.bindings.order_price_fields);
         command_price_fields.push(row.bindings.command_price_fields);
@@ -4150,11 +3750,8 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
             exit_rules.push(row.bindings.exit_rule);
         }
     }
-    let ReachableGraph {
-        addresses,
-        seed_map,
-        ..
-    } = graph;
+    crate::joint::build_stage::count("modes_expanded", expanded);
+    crate::joint::build_stage::count("frontier", addresses.modes.len() - expanded);
     let ModeAddresses { catalog, modes, ids, .. } = addresses;
     drop(ids);
     let mode_signatures = modes.iter().map(|mode| mode.signature.clone()).collect();
@@ -4246,9 +3843,17 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         branch.state.mode = *seed_map
             .get(branch.state.mode)
             .ok_or("branch seed mode not declared")?;
+        branch.execution = Some(std::sync::Arc::new(mode_state(&modes[branch.state.mode])));
     }
     let mut source_labels = std::collections::BTreeSet::new();
-    for event in &physical {
+    for (bins, prefix) in operator.public_cells.iter().zip(["tb", "ts"]) {
+        for (bin, cells) in bins.iter().enumerate() {
+            if !cells.is_empty() {
+                source_labels.insert(format!("public:{prefix}:v{bin}"));
+            }
+        }
+    }
+    for event in physical.iter().filter(|event| event.sweep.is_none()) {
         if let Some(label) = &event.public_label {
             source_labels.insert(format!("public:{label}"));
         }
@@ -4287,6 +3892,24 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         joint: Some(crate::joint::qvi_runtime::JointRuntime {
             source_axes,
             law: crate::joint::belief_qvi::JointLaw {
+                fifo: Some(super::market::FifoParameters {
+                    flow: FLOW.into(),
+                    rates: operator.public_rates.clone(),
+                    cells: operator.public_cells.clone(),
+                    maximum_outcomes: joint.options.maximum_outcomes,
+                    loss_axis: g.loss_axis(),
+                    reserve_per_lot: (-g.displacement_bp).max(0.0) / 1e4 * law.maximum_mark_ticks * tick_lot,
+                    tick_atoms: Some(g.contract.units().tick),
+                    activation_rates: g.hypotheses.iter().map(|theta| 1.0 / (g.activation_seconds * theta.delay_multiplier)).collect(),
+                    amend_activation_rates: joint.amend_cancellation.as_ref()
+                        .map(|amend| amend.activation_rates_per_theta.clone()).unwrap_or_default(),
+                    maker_fee_rate: g.contract.fee_schedule.as_ref().ok_or("FIFO maker fee schedule absent")?.maker_fee_millibp as f64
+                        / crate::contracts::FEE_RATE_DENOMINATOR as f64,
+                    wealth: LinearWealth { tick_lot_value: tick_lot, mark_axis: g.mark_axis() },
+                    touch_axes: [g.best_price_axis(-1), g.best_price_axis(1)],
+                    depth_ahead: g.depth_ahead_lots.clone(),
+                    queues: operator.queue_ahead_by_theta.clone(),
+                }),
                 maximum_sweep_jump_error: joint.maximum_sweep_jump_error,
                 intensity_scales: if g.has_market_hypotheses() {
                     (0..g.hypotheses.len())
@@ -4314,8 +3937,8 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                 maximum_observations: joint.maximum_observations,
                 delivery: joint.delivery.clone(),
                 events: physical.into(),
-                command_activations: activations.into(),
-                local_execution: local_execution.into(),
+                command_activations: Default::default(),
+                local_execution: Default::default(),
                 order_price_fields,
                 command_price_fields,
                 cache: Default::default(),
@@ -4336,16 +3959,6 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                 {
                     return Err("invalid generated disposal horizon".into());
                 }
-                // Disposal is inside the solved problem and must finish before
-                // the next funding settlement.
-                if dispose_until
-                    >= crate::joint::belief_qvi::model_time(
-                        g.time_origin_ns,
-                        g.next_funding_ns,
-                    )?
-                {
-                    return Err("disposal g would run past the next funding settlement".into());
-                }
                 Some(crate::joint::qvi_runtime::JointExitContract {
                     dispose_until,
                     rules: exit_rules,
@@ -4353,10 +3966,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                         end: dispose_until,
                         ..generated.options.clone()
                     },
-                    tail: generated.tail.clone().map(|mut tail| {
-                        tail.first_unmodeled_funding_ns = Some(g.next_funding_ns);
-                        tail
-                    }),
+                    tail: generated.tail.clone(),
                 })
             },
             // The one online control path: every decision is solved from
@@ -4387,7 +3997,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
             g.maximum_commands,
             g.imbalance_levels
         ),
-        observation_version: "builder-v17:source-receipts+command-dag+physical-priority".into(),
+        observation_version: "builder-v19:observed-depth+public-mark-wealth".into(),
         calibration_version: calibration_version.into(),
         dimension: d,
         hidden_states: h,
@@ -4737,6 +4347,8 @@ pub fn joint_seed_from_state(
         })
         .transpose()?;
     let branch = JointBranch {
+        execution: None,
+        inventory_atoms: Some(state.ledger.position),
         mass: 1.0,
         theta: ThetaMeasure::new(priors)?,
         path_risk,

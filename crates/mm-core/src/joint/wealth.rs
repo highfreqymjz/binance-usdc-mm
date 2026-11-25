@@ -25,7 +25,7 @@ impl CapitalUtility {
     pub(super) fn expected_with_inventory(
         &self, account: crate::risk::PathInterval,
         posterior: &super::belief_qvi::JointPosterior, money_decimals: u8,
-        adjustment_atoms: impl Fn(usize) -> Result<f64>,
+        adjustment_atoms: impl Fn(&super::belief_qvi::JointBranch) -> Result<f64>,
     ) -> Result<super::qvi::cell_enclosure::Interval> {
         use super::qvi::cell_enclosure::Interval;
         let scale = crate::risk::integer_interval(10_i128.checked_pow(u32::from(money_decimals))
@@ -38,7 +38,7 @@ impl CapitalUtility {
             }
             let accrued = branch.accrued_wealth_bounds;
             let equity = account.add(accrued.mul(scale)?)?
-                .add(Interval::point(adjustment_atoms(branch.state.mode)?))?;
+                .add(Interval::point(adjustment_atoms(branch)?))?;
             let payoff = self.terminal_bounds(equity)?;
             let weight = Interval::point(branch.mass);
             value = value.add(weight.mul(Interval { lower: payoff.lower, upper: payoff.upper })?)?;
@@ -154,21 +154,27 @@ impl LinearWealth {
         (q, q_next): (i64, i64),
         mark_after: &Affine,
         fills: &[FillLeg],
-        settled_cash: f64,
+        settled_cash: &Affine,
     ) -> Result<Affine> {
         if mark_after.coefficients.len() != dimension
             || !mark_after.nonlinear.is_empty()
-            || !settled_cash.is_finite()
+            || settled_cash.coefficients.len() != dimension
+            || !settled_cash.nonlinear.is_empty()
+            || !settled_cash.intercept.is_finite()
+            || settled_cash.coefficients.iter().any(|v| !v.is_finite())
         {
             return Err("invalid affine wealth reset".into());
         }
         let mut reward = self.affine(
             dimension,
-            q_next as f64 * mark_after.intercept * self.tick_lot_value + settled_cash,
+            q_next as f64 * mark_after.intercept * self.tick_lot_value + settled_cash.intercept,
             0.0,
         )?;
         for (value, after) in reward.coefficients.iter_mut().zip(&mark_after.coefficients) {
             *value = q_next as f64 * after * self.tick_lot_value;
+        }
+        for (value, cash) in reward.coefficients.iter_mut().zip(&settled_cash.coefficients) {
+            *value += cash;
         }
         reward.coefficients[self.mark_axis] -= q as f64 * self.tick_lot_value;
         let mut inventory = q;

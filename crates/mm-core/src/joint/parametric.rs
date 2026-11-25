@@ -390,6 +390,35 @@ pub struct CatalogState {
     pub sides: Vec<(i8, SideState)>,
     pub commands: Vec<CatalogCommand>,
 }
+pub(super) fn physical_quantity(
+    state: SideState,
+    command: Option<usize>,
+    effective: bool,
+) -> (i64, Option<usize>) {
+    let SideState::Order {
+        total_lots,
+        filled_lots,
+        pending,
+        ..
+    } = state
+    else {
+        return (0, None);
+    };
+    let (total, result) = match pending {
+        OrderPending::Place(CommandStatus::Attempted | CommandStatus::Unknown) if effective => {
+            (total_lots, None)
+        }
+        OrderPending::Place(_) | OrderPending::Reduce(_) => (0, None),
+        OrderPending::Cancel(CommandStatus::Attempted | CommandStatus::Unknown) if effective => {
+            (0, None)
+        }
+        OrderPending::Amend { new_total_lots, .. } if effective => {
+            (new_total_lots, command)
+        }
+        _ => (total_lots, None),
+    };
+    ((total - filled_lots).max(0), result)
+}
 impl SideState {
     /// Maximum physical remainder while an unresolved amendment may take effect.
     pub(super) fn remaining_bound(&self) -> i64 {
@@ -524,31 +553,54 @@ pub struct CatalogTransport {
 }
 impl CatalogTransport {
     pub fn from_mode(mode: &CatalogMode) -> Self {
-        let mut prices = vec![None; mode.sides.len()];
-        for side in [1, -1] {
-            for (slot, _) in
-                mode.sides.iter().enumerate().filter(|(_, (s, state))| {
-                    *s == side && matches!(state, SideState::Order { .. })
-                })
-            {
-                prices[slot] = Some(CatalogPriceSource::OrderSlot(slot));
-            }
-        }
+        Self::from_state(catalog_mode_state(mode))
+    }
+
+    pub(super) fn from_state(state: CatalogState) -> Self {
+        let destination_slots: Vec<_> = state.sides.iter().enumerate().map(|(slot, (_, order))| {
+            matches!(order, SideState::Order { .. }).then_some(slot)
+        }).collect();
         Self {
-            state: catalog_mode_state(mode),
-            destination_slots: (0..mode.sides.len())
-                .map(|i| matches!(mode.sides[i].1, SideState::Order { .. }).then_some(i))
-                .collect(),
-            destination_commands: (0..mode.commands.len()).map(Some).collect(),
-            order_price_sources: prices,
-            command_price_sources: mode
-                .commands
-                .iter()
-                .enumerate()
-                .map(|(i, c)| c.action.has_price().then(|| CatalogPriceSource::Command(i)))
-                .collect(),
+            order_price_sources: destination_slots.iter()
+                .map(|slot| slot.map(CatalogPriceSource::OrderSlot)).collect(),
+            destination_slots,
+            destination_commands: (0..state.commands.len()).map(Some).collect(),
+            command_price_sources: state.commands.iter().enumerate()
+                .map(|(i, command)| command.action.has_price().then_some(CatalogPriceSource::Command(i))).collect(),
+            state,
         }
     }
+
+    pub(super) fn apply_sweep(&mut self, side: i8, fills: &[(usize, i64, Option<usize>)]) -> Result<()> {
+        for &(slot, lots, command) in fills {
+            let (order_side, order) = self.state.sides.get(slot).ok_or("sweep order absent")?;
+            let (remaining, _) = physical_quantity(*order, command, command.is_some() ||
+                matches!(order, SideState::Order { pending: OrderPending::Place(_), .. }));
+            if *order_side != side || lots <= 0 || lots > remaining {
+                return Err("sweep fill exceeds executable volume".into());
+            }
+            self.state.inventory_lots = self.state.inventory_lots
+                .checked_add(i64::from(side) * lots).ok_or("fill inventory overflow")?;
+            if lots == remaining {
+                self.remove_order(slot)?;
+            } else if let SideState::Order { filled_lots, .. } = &mut self.state.sides[slot].1 {
+                *filled_lots = filled_lots.checked_add(lots).ok_or("cumulative fill overflow")?;
+            }
+        }
+        self.normalize();
+        Ok(())
+    }
+    fn next_order_slot(&mut self, side: i8) -> usize {
+        if let Some(slot) = self.state.sides.iter().position(|&(s, state)| s == side && state == SideState::Empty) {
+            return slot;
+        }
+        let slot = self.state.sides.len();
+        self.state.sides.push((side, SideState::Empty));
+        self.destination_slots.push(None);
+        self.order_price_sources.push(None);
+        slot
+    }
+
     /// Add the exact known request bundle after resolving its stable order
     /// identities separately in this physical branch. Dependencies index the
     /// combined old/new command vector; frozen prices use bundle-local indices.
@@ -592,12 +644,7 @@ impl CatalogTransport {
                                 "new prepared order must append its side identity rank".into()
                             );
                         }
-                        let slot = self
-                            .state
-                            .sides
-                            .iter()
-                            .position(|(s, state)| s == side && *state == SideState::Empty)
-                            .ok_or("appended request exceeds active slot capacity")?;
+                        let slot = self.next_order_slot(*side);
                         let reduce = matches!(command.action, CatalogCommandAction::Reduce { .. });
                         self.state.sides[slot].1 = SideState::Order {
                             total_lots: *lots,
@@ -844,6 +891,18 @@ impl CatalogTransport {
             }
         }
     }
+    pub(super) fn local_phase(&mut self, command: usize, status: CommandStatus) -> Result<()> {
+        let intent = self.state.commands.get(command).ok_or("local command absent")?;
+        match (intent.status, status) {
+            (CommandStatus::Waiting, CommandStatus::Prepared) if intent.after_ack.is_empty() => self.prepare(command)?,
+            (CommandStatus::Prepared, CommandStatus::Attempted) | (CommandStatus::Attempted, CommandStatus::Unknown) => self.set_status(command, status)?,
+            (CommandStatus::Waiting | CommandStatus::Prepared, CommandStatus::Abandoned) => self.abandon(command)?,
+            _ => return Err("unsupported local command phase transition".into()),
+        }
+        self.normalize();
+        Ok(())
+    }
+
     pub fn set_status(&mut self, index: usize, status: CommandStatus) -> Result<()> {
         self.state.commands[index].status = status;
         let action = self.state.commands[index].action.clone();
@@ -874,12 +933,7 @@ impl CatalogTransport {
             } => {
                 if matches!(order, CatalogOrderRef::Absent { .. }) {
                     self.normalize();
-                    let slot = self
-                        .state
-                        .sides
-                        .iter()
-                        .position(|(s, v)| *s == side && *v == SideState::Empty)
-                        .ok_or("waiting post activation exceeds slot capacity")?;
+                    let slot = self.next_order_slot(side);
                     let rank = self
                         .state
                         .sides
@@ -1844,6 +1898,37 @@ fn known_terminal(state: &State, id: u64, order: &crate::engine::ManagedOrder) -
         .is_some_and(|report| report.order.id == id && report.order.generation == order.generation)
 }
 
+/// The currently visible Core orders in stable generation order within each side.
+pub(super) struct ActiveOrders<'a> {
+    sides: [Vec<(u64, &'a crate::engine::ManagedOrder)>; 2],
+}
+
+impl<'a> ActiveOrders<'a> {
+    pub(super) fn from_state(state: &'a State) -> Result<Self> {
+        let mut orders = Self { sides: [Vec::new(), Vec::new()] };
+        for (&id, order) in &state.orders {
+            if order.order.terminal || known_terminal(state, id, order) {
+                continue;
+            }
+            let index = match order.order.side {
+                -1 => 0,
+                1 => 1,
+                _ => return Err("invalid active order side".into()),
+            };
+            orders.sides[index].push((id, order));
+        }
+        Ok(orders)
+    }
+
+    pub(super) fn order(&self, side: i8, rank: usize) -> Option<(u64, &'a crate::engine::ManagedOrder)> {
+        match side {
+            -1 => self.sides[0].get(rank).copied(),
+            1 => self.sides[1].get(rank).copied(),
+            _ => None,
+        }
+    }
+}
+
 /// Immutable Core intents in creation order with their unresolved dependencies.
 fn unresolved_intents(state: &State) -> Result<Vec<(&crate::engine::Intent, Vec<usize>)>> {
     let mut pending = Vec::new();
@@ -2042,6 +2127,20 @@ fn validate_joint_prices(program: &Program) -> Result<()> {
         .as_ref()
         .ok_or("joint price proof contract absent")?
         .units();
+    if let Some(fifo) = &law.fifo {
+        let contract = program.contract.as_ref().ok_or("FIFO contract absent")?;
+        let schedule = contract.fee_schedule.as_ref().ok_or("FIFO maker fee schedule absent")?;
+        let fee = schedule.maker_fee_millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
+        let value = contract.notional(units.tick, units.lot)? as f64
+            / 10_f64.powi(i32::from(contract.money_decimals));
+        if fifo.tick_atoms.is_some_and(|tick| tick <= 0 || tick != units.tick)
+            || fifo.maker_fee_rate != fee || fifo.wealth.tick_lot_value != value
+            || runtime.mark_wealth.as_ref().is_none_or(|mark|
+                mark.mark_axis != fifo.wealth.mark_axis || mark.tick_lot_value != value)
+        {
+            return Err("FIFO settlement differs from public Mark or contract fee schedule".into());
+        }
+    }
     for event in &law.events {
         if event.fill_legs.is_empty() {
             continue;
@@ -2684,21 +2783,20 @@ impl Execution {
         }
         Ok(result)
     }
-    pub fn pending_command_price(state: &State, index: usize) -> Result<Option<f64>> {
-        let commands = unresolved_intents(state)?;
-        let Some((intent, _)) = commands.get(index) else {
-            return Ok(None);
-        };
-        let action = &intent.command.action;
-        let price = match action {
-            Action::Post { price, .. } | Action::Amend { price, .. } => Some(*price),
-            Action::Reduce { limit, .. } => *limit,
-            Action::Cancel { .. } => None,
-        };
-        if price.is_some_and(|p| p <= 0 || p > 9_007_199_254_740_991) {
-            return Err("pending command price is not an exact positive binary64 tick".into());
-        }
-        Ok(price.map(|p| p as f64))
+    /// Frozen limit ticks in Core command order. A missing limit is meaningful
+    /// for cancellation and for an unpriced reduce request.
+    pub fn pending_command_prices(state: &State) -> Result<Vec<Option<f64>>> {
+        unresolved_intents(state)?.into_iter().map(|(intent, _)| {
+            let price = match &intent.command.action {
+                Action::Post { price, .. } | Action::Amend { price, .. } => Some(*price),
+                Action::Reduce { limit, .. } => *limit,
+                Action::Cancel { .. } => None,
+            };
+            if price.is_some_and(|p| p <= 0 || p > 9_007_199_254_740_991) {
+                return Err("pending command price is not an exact positive binary64 tick".into());
+            }
+            Ok(price.map(|p| p as f64))
+        }).collect()
     }
     pub fn signature(&self, state: &State, features: &[Feature]) -> Result<String> {
         self.state_key(state, features)?.signature()
@@ -2933,29 +3031,29 @@ impl Execution {
         state: &State,
         _features: &[Feature],
     ) -> Result<Vec<Option<super::belief_qvi::JointOrderBinding>>> {
-        let sides = &self.catalog.as_ref().ok_or("joint slot layout missing")?.sides;
-        let positions = |side| sides.iter().enumerate()
-            .filter_map(move |(index, &s)| (s == side).then_some(index));
-        let mut slots = [positions(-1), positions(1)];
-        let mut result = vec![None; sides.len()];
-        for (&id, order) in &state.orders {
-            if order.order.terminal || known_terminal(state, id, order) {
-                continue;
-            }
-            let side = order.order.side;
-            let slot = match side {
-                -1 => slots[0].next(),
-                1 => slots[1].next(),
-                _ => return Err("invalid active order side".into()),
-            }.ok_or("active order exceeds physical slot layout")?;
-            result[slot] = Some(super::belief_qvi::JointOrderBinding {
-                key: super::belief_qvi::JointOrderIdentity::Canonical(OrderKey {
-                    id,
-                    generation: order.generation,
-                }),
-                side: side as i8,
-                price_atoms: Some(known_order_price(state, id)?),
-            });
+        let active = ActiveOrders::from_state(state)?;
+        let mut sides = self.catalog.as_ref().map(|catalog| catalog.sides.clone()).unwrap_or_default();
+        for side in [-1, 1] {
+            let count = active.sides[usize::from(side > 0)].len();
+            let allocated = sides.iter().filter(|&&s| s == side).count();
+            sides.extend(std::iter::repeat_n(side, count.saturating_sub(allocated)));
+        }
+        let mut ranks = [0; 2];
+        let mut result = Vec::with_capacity(sides.len());
+        for side in sides {
+            let rank = &mut ranks[usize::from(side > 0)];
+            let binding = active.order(side, *rank).map(|(id, order)| -> Result<_> {
+                Ok(super::belief_qvi::JointOrderBinding {
+                    key: super::belief_qvi::JointOrderIdentity::Canonical(OrderKey {
+                        id,
+                        generation: order.generation,
+                    }),
+                    side,
+                    price_atoms: Some(known_order_price(state, id)?),
+                })
+            }).transpose()?;
+            result.push(binding);
+            *rank += 1;
         }
         Ok(result)
     }
@@ -3056,9 +3154,10 @@ impl Execution {
             .len()
             .checked_sub(features.len())
             .ok_or("known joint command coordinate dimension mismatch")?;
+        let command_prices = Self::pending_command_prices(state)?;
         for (axis, feature) in features.iter().enumerate() {
             if let Feature::CommandPrice { index } = feature {
-                if let Some(price) = Self::pending_command_price(state, *index)? {
+                if let Some(price) = command_prices.get(*index).copied().flatten() {
                     if posterior.known_coordinates[offset + axis] != price {
                         return Err(
                             "joint frozen command price differs from prepared Core intent".into(),

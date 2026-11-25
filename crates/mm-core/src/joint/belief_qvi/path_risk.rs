@@ -103,7 +103,7 @@ impl JointKernel<'_> {
             );
         }
         let slope = crate::risk::integer_interval(i128::from(
-            self.law.catalog[point.state.mode].inventory_lots,
+            point.inventory_lots(self.law)?,
         ))
         .mul(PathInterval::point(mark.tick_lot_value))?;
         let amounts = |prices: PathInterval| -> Result<(PathInterval, PathInterval)> {
@@ -227,7 +227,7 @@ impl JointKernel<'_> {
                 coordinates: &point.state.coordinates,
                 physical_axis_start: self.model.hidden_states - 1,
                 hidden: theta,
-                inventory_lots: self.law.catalog[point.state.mode].inventory_lots,
+                inventory_lots: point.inventory_lots(self.law)?,
                 lot_atoms: self.law.lot_atoms,
                 mark_wealth: self.mark_wealth,
                 initial,
@@ -291,7 +291,7 @@ impl JointBranch {
         Ok(())
     }
     pub(super) fn physical_path_jump(&mut self, law: &JointLaw, wealth_delta: f64) -> Result<()> {
-        let mode = self.state.mode;
+        let inventory = self.physical_quantity(law)?;
         if let Some((contract, state)) = contract_state(law, self)? {
             // This is the reset path when no physical enclosure exists,
             // not proof of a receipt-only transition. Even at unchanged
@@ -302,7 +302,7 @@ impl JointBranch {
             next.mark_wealth_unknown();
             next.apply_physical_jump(
                 contract,
-                quantity(law, mode)?,
+                inventory,
                 PathInterval::point(wealth_delta),
                 None,
             )?;
@@ -326,7 +326,7 @@ impl JointBranch {
         let Some(initial) = source.path_risk.as_ref() else {
             return self.physical_path_jump(law, numerical_wealth);
         };
-        if initial.quantity_atoms != quantity(law, source.state.mode)? {
+        if initial.quantity_atoms != source.physical_quantity(law)? {
             return Err("physical reset source inventory disagrees with path resources".into());
         }
         let prefix = self.theta.probabilities()?.len() - 1;
@@ -411,7 +411,7 @@ impl JointBranch {
         for (axis, interval) in image.coordinates[..prefix].iter_mut().enumerate() {
             *interval = PathInterval::point(self.state.coordinates[axis]);
         }
-        let quantity = quantity(law, self.state.mode)?;
+        let quantity = self.physical_quantity(law)?;
         let reference = self.state.coordinates.clone();
         if let Some((contract, state)) = contract_state(law, self)? {
             state.apply_physical_jump(contract, quantity, wealth_delta, None)?;
@@ -427,7 +427,7 @@ impl JointBranch {
             (Some(contract), Some(state)) => {
                 state.validate(contract)?;
                 if state.at_seconds != time
-                    || state.quantity_atoms != quantity(law, self.state.mode)?
+                    || state.quantity_atoms != self.physical_quantity(law)?
                 {
                     return Err("joint path risk clock or physical inventory disagrees".into());
                 }

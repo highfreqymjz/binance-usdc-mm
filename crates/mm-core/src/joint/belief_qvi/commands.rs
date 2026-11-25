@@ -8,10 +8,16 @@ pub(super) fn command_slot(
     mode: usize,
     order: &CatalogOrderRef,
 ) -> Result<Option<usize>> {
+    execution_slot(&law.catalog.get(mode).ok_or("command source absent")?.sides, order)
+}
+
+fn execution_slot(
+    sides: &[(i8, super::super::parametric::SideState)],
+    order: &CatalogOrderRef,
+) -> Result<Option<usize>> {
     match order {
         CatalogOrderRef::Absent { .. } => Ok(None),
-        CatalogOrderRef::Active { side, index } => law.catalog[mode]
-            .sides
+        CatalogOrderRef::Active { side, index } => sides
             .iter()
             .enumerate()
             .filter(|(_, (s, state))| {
@@ -188,7 +194,7 @@ impl JointLaw {
             }
         }
         let mut seen = BTreeSet::new();
-        for activation in self.command_activations.iter().filter(|a| !skip(a.mode)) {
+        for activation in (0..self.catalog.len()).filter(|&mode| !skip(mode)).flat_map(|mode| self.activations_of(mode)) {
             self.validate_price_guards(model, activation.mode, &activation.price_guard)?;
             let command = self
                 .catalog
@@ -266,15 +272,7 @@ impl JointLaw {
             }
             let mut expected =
                 super::super::parametric::CatalogTransport::from_mode(&self.catalog[binding.mode]);
-            match binding.status {
-                CommandStatus::Prepared => expected.prepare(binding.command)?,
-                CommandStatus::Attempted | CommandStatus::Unknown => {
-                    expected.set_status(binding.command, binding.status)?
-                }
-                CommandStatus::Abandoned => expected.abandon(binding.command)?,
-                _ => return Err("unsupported local command destination status".into()),
-            }
-            expected.normalize();
+            expected.local_phase(binding.command, binding.status)?;
             let destination = self
                 .catalog
                 .get(binding.reset.mode)
@@ -521,6 +519,12 @@ impl JointBranch {
         Ok(())
     }
     pub(super) fn slot_price(&self, law: &JointLaw, slot: usize) -> Result<f64> {
+        if let Some(params) = &law.fifo
+            && let Some(binding) = self.order_keys.get(slot).and_then(Option::as_ref)
+            && let Some(ticks) = params.order_ticks(binding.price_atoms)?
+        {
+            return Ok(ticks);
+        }
         let mut field = law
             .order_price_fields
             .get(self.state.mode)
@@ -546,46 +550,76 @@ impl JointBranch {
         }
         Ok(price)
     }
-    pub(super) fn priority_matches(&self, law: &JointLaw, guard: &[usize]) -> Result<bool> {
-        if guard.is_empty() {
-            return Ok(true);
-        }
-        let catalog = &law.catalog[self.state.mode];
-        let side = catalog
-            .sides
-            .get(guard[0])
-            .ok_or("priority guard slot absent")?
-            .0;
-        let mut seen = BTreeSet::new();
-        let mut previous: Option<(f64, u64)> = None;
-        for slot in guard {
-            if !seen.insert(*slot) || catalog.sides.get(*slot).is_none_or(|s| s.0 != side) {
-                return Err("invalid physical priority guard".into());
-            }
-            let Some(priority) = self.order_priority.get(*slot).copied().flatten() else {
-                return Ok(false);
-            };
-            let price = self.slot_price(law, *slot)?;
-            if previous.is_some_and(|(p, q)| {
-                if price == p {
-                    priority <= q
-                } else if side > 0 {
-                    price > p
-                } else {
-                    price < p
+    fn ordered_prices(&self, law: &JointLaw, side: i8) -> Result<Vec<(usize, f64, u64)>> {
+        let (_, commands) = self.orders_and_commands(law)?;
+        let mut orders = Vec::new();
+        for (slot, binding) in self.order_keys.iter().enumerate() {
+            let Some(binding) = binding else { continue };
+            if binding.side != side { continue; }
+            if let Some(priority) = self.order_priority.get(slot).ok_or("FIFO priority slot absent")? {
+                // Reduce IOC has a separate terminal-outcome law and never rests.
+                if self.commands.iter().enumerate().any(|(i, command)| {
+                    command.result.as_ref() == Some(binding)
+                        && matches!(commands[i].action, CatalogCommandAction::Reduce { .. })
+                }) {
+                    continue;
                 }
-            }) {
-                return Ok(false);
+                orders.push((slot, self.slot_price(law, slot)?, *priority));
             }
-            previous = Some((price, priority));
         }
-        Ok(catalog.sides.iter().enumerate().all(|(slot, (s, _))| {
-            *s != side || self.order_priority[slot].is_none() || seen.contains(&slot)
-        }))
+        orders.sort_unstable_by(|a, b| {
+            let price = if side > 0 { b.1.total_cmp(&a.1) } else { a.1.total_cmp(&b.1) };
+            price.then_with(|| a.2.cmp(&b.2))
+        });
+        Ok(orders)
+    }
+
+    fn fifo_order(&self, law: &JointLaw, side: i8) -> Result<Vec<usize>> {
+        Ok(self.ordered_prices(law, side)?.into_iter().map(|(slot, _, _)| slot).collect())
+    }
+
+    pub(super) fn resting_positions(
+        &self, law: &JointLaw, params: &super::super::market::FifoParameters,
+        side: i8, theta: usize,
+    ) -> Result<Vec<SweepPosition>> {
+        use super::super::{market::RestingSweepOrder, parametric::{SideState, physical_quantity}};
+        let (sides, _) = self.orders_and_commands(law)?;
+        let touch = self.state.coordinates[params.touch_axes[usize::from(side > 0)]];
+        let mut orders = Vec::new();
+        let mut keys = Vec::new();
+        for (slot, price, _) in self.ordered_prices(law, side)? {
+            let state = sides.get(slot).ok_or("FIFO order terms absent")?.1;
+            let SideState::Order { reduce_only, .. } = state else {
+                return Err("FIFO order has no physical quantity".into());
+            };
+            let effective = self.commands.iter().enumerate().position(|(index, command)| {
+                self.command_effects[index] == CommandEffect::Effective
+                    && command.result.is_some() && command.result == self.order_keys[slot]
+            });
+            let (remaining, command) = physical_quantity(state, effective, effective.is_some());
+            if remaining == 0 { continue; }
+            let distance = (f64::from(side) * (touch - price)).round().clamp(0.0, params.depth_ahead.len() as f64) as usize;
+            orders.push(RestingSweepOrder { distance, remaining, reduce_only });
+            keys.push((slot, command));
+        }
+        let positions = params.positions(side, self.inventory_lots(law)?, &orders, theta)?;
+        Ok(keys.into_iter().zip(positions).map(|((slot, command), (ahead, remaining))|
+            SweepPosition { slot, command, ahead, remaining }
+        ).collect())
+    }
+
+    fn matches_fifo(&self, law: &JointLaw, guard: &[usize], ordered: &mut [Option<Vec<usize>>; 2]) -> Result<bool> {
+        let Some(first) = guard.first() else { return Ok(true) };
+        let Some(order) = self.order_keys.get(*first).and_then(Option::as_ref) else { return Ok(false) };
+        let index = usize::from(order.side > 0);
+        if ordered[index].is_none() {
+            ordered[index] = Some(self.fifo_order(law, order.side)?);
+        }
+        Ok(ordered[index].as_deref() == Some(guard))
     }
     pub(super) fn validate_commands(&self, law: &JointLaw) -> Result<()> {
-        let catalog = &law.catalog[self.state.mode];
-        if self.commands.len() != catalog.commands.len()
+        let (_, descriptors) = self.orders_and_commands(law)?;
+        if self.commands.len() != descriptors.len()
             || self.command_effects.len() != self.commands.len()
             || self.order_priority.len() != self.order_keys.len()
         {
@@ -607,7 +641,7 @@ impl JointBranch {
         }
         let mut identities = BTreeSet::new();
         for (index, command) in self.commands.iter().enumerate() {
-            let descriptor = &catalog.commands[index];
+            let descriptor = &descriptors[index];
             if self.command_effects[index] == CommandEffect::Effective
                 && !matches!(
                     descriptor.status,
@@ -659,8 +693,9 @@ impl JointBranch {
         if self.command_effects.get(command) != Some(&CommandEffect::NotEffective) {
             return Err("command activation is not a fresh physical effect".into());
         }
-        let action = &law.catalog[self.state.mode].commands[command].action;
-        if let Some(slot) = command_slot(law, self.state.mode, order_ref(action))? {
+        let (sides, commands) = self.orders_and_commands(law)?;
+        let action = &commands.get(command).ok_or("activated command absent")?.action;
+        if let Some(slot) = execution_slot(sides, action.order())? {
             match action {
                 CatalogCommandAction::Post { .. }
                 | CatalogCommandAction::Amend { .. }
@@ -687,6 +722,9 @@ impl JointBranch {
         Ok(())
     }
     pub(super) fn install_command_orders(&mut self, law: &JointLaw) -> Result<()> {
+        if let Some(state) = &self.execution {
+            return install_orders(&state.sides, &state.commands, &mut self.order_keys, &self.commands);
+        }
         install_command_orders(law, self.state.mode, &mut self.order_keys, &self.commands)
     }
     pub(super) fn transport_commands(
@@ -737,6 +775,85 @@ impl JointBranch {
     }
 }
 
+pub(super) struct SweepPosition {
+    pub(super) slot: usize,
+    pub(super) command: Option<usize>,
+    pub(super) ahead: i64,
+    pub(super) remaining: i64,
+}
+
+/// Sparse lookup for point propagation. The branch determines the price/time
+/// ordering. Rows of all other orderings are unreachable at this point.
+#[derive(Debug, Default)]
+pub(super) struct FifoRows {
+    universal: Vec<usize>,
+    sides: [std::collections::HashMap<Vec<usize>, Vec<usize>>; 2],
+}
+
+impl FifoRows {
+    fn new(law: &JointLaw, mode: usize, flow: &FlowSpec) -> Self {
+        let mut rows = Self::default();
+        for (index, mark) in flow.observations.iter().enumerate() {
+            let physical = law.physical_event(mode, &flow.id, &mark.label);
+            if law.fifo.as_ref().is_some_and(|p| p.flow == flow.id) && physical.is_some_and(|(_, row)| row.sweep.is_some()) { continue; }
+            if let Some((_, binding)) = physical
+                && let Some(&first) = binding.priority_guard.first()
+            {
+                let side = law.catalog[mode].sides[first].0;
+                rows.sides[usize::from(side > 0)].entry(binding.priority_guard.clone())
+                    .or_default().push(index);
+            } else {
+                rows.universal.push(index);
+            }
+        }
+        rows
+    }
+}
+
+impl Model {
+    pub(super) fn point_mark_indices(&self, law: &JointLaw, branch: &JointBranch, flow: &FlowSpec) -> Result<Vec<usize>> {
+        let mode = branch.state.mode;
+        if law.cache.validated.get() != Some(&(self as *const Model as usize)) {
+            let mut fifo = [None, None];
+            let mut indices = Vec::new();
+            for (index, mark) in flow.observations.iter().enumerate() {
+                if law.fifo.as_ref().is_some_and(|p| p.flow == flow.id) && law.physical_event(mode, &flow.id, &mark.label).is_some_and(|(_, row)| row.sweep.is_some()) { continue; }
+                if self.mark_enabled_with_fifo(law, branch, &flow.id, &mark.label, &mut fifo)? {
+                    indices.push(index);
+                }
+            }
+            return Ok(indices);
+        }
+
+        let groups = {
+            let mut cache = law.cache.point_rows.lock().unwrap_or_else(|e| e.into_inner());
+            cache.entry((mode, flow.id.clone()))
+                .or_insert_with(|| std::sync::Arc::new(FifoRows::new(law, mode, flow))).clone()
+        };
+        let mut candidates = groups.universal.clone();
+        for (side, indexed) in [-1, 1].into_iter().zip(&groups.sides) {
+            if !indexed.is_empty() {
+                let order = branch.fifo_order(law, side)?;
+                if let Some(indices) = indexed.get(&order) {
+                    candidates.extend_from_slice(indices);
+                }
+            }
+        }
+        candidates.sort_unstable();
+        let mut enabled = Vec::with_capacity(candidates.len());
+        for index in candidates {
+            let label = &flow.observations[index].label;
+            let active = match law.physical_event(mode, &flow.id, label) {
+                Some((_, row)) => branch.effect_matches(&row.effect_guard)?
+                    && law.price_guards_match(mode, &branch.state.coordinates, &row.price_guard)?,
+                None => self.joint_mark_enabled(law, branch, &flow.id, label)?,
+            };
+            if active { enabled.push(index); }
+        }
+        Ok(enabled)
+    }
+}
+
 impl Model {
     pub(super) fn joint_mark_enabled(
         &self,
@@ -745,10 +862,15 @@ impl Model {
         flow: &str,
         label: &str,
     ) -> Result<bool> {
+        self.mark_enabled_with_fifo(law, branch, flow, label, &mut [None, None])
+    }
+
+    pub(super) fn mark_enabled_with_fifo(&self, law: &JointLaw, branch: &JointBranch,
+        flow: &str, label: &str, ordered: &mut [Option<Vec<usize>>; 2]) -> Result<bool> {
         if let Some((_, event)) = law.physical_event(branch.state.mode, flow, label)
         {
             return Ok(branch.effect_matches(&event.effect_guard)?
-                && branch.priority_matches(law, &event.priority_guard)?
+                && branch.matches_fifo(law, &event.priority_guard, ordered)?
                 && law.price_guards_match(
                     branch.state.mode,
                     &branch.state.coordinates,
@@ -800,15 +922,17 @@ impl Model {
                 .iter()
                 .position(|c| &c.identity == identity)
                 .ok_or("local command absent from physical branch")?;
-            let binding = law.local_binding(source.state.mode, index, status)
+            let mut transport = source.execution_transport(law)?;
+            transport.local_phase(index, status)?;
+            let mode = law.transport_destinations(&transport.state).next()
                 .ok_or("local command transition outside released support")?;
-            branch.state = binding.reset.apply(&source.state)?;
-            branch.transform_covariance(&binding.reset)?;
-            branch.transport_commands(&source, &binding.destination_commands)?;
-            branch.transport_priority(&source, &binding.destination_slots)?;
-            branch.order_keys = binding
-                .destination_slots
-                .iter()
+            let reset = transport.price_reset(law, source.state.mode, mode, self.dimension)?;
+            branch.state = reset.apply(&source.state)?;
+            branch.transform_covariance(&reset)?;
+            branch.execution = Some(std::sync::Arc::new(transport.state));
+            branch.transport_commands(&source, &transport.destination_commands)?;
+            branch.transport_priority(&source, &transport.destination_slots)?;
+            branch.order_keys = transport.destination_slots.iter()
                 .map(|from| from.and_then(|i| source.order_keys.get(i).cloned().flatten()))
                 .collect();
             branch.install_command_orders(law)?;
@@ -824,9 +948,9 @@ impl Model {
             .iter()
             .position(|c| &c.identity == identity)
             .ok_or("local command absent from known state")?;
-        let binding = law.local_binding(prior.known_mode, index, status)
-            .ok_or("known local command transition outside released support")?;
-        let known = binding.reset.apply(&State {
+        let (mode, binding) = law.local_transport(prior.known_mode, index, status)?;
+        let reset = binding.price_reset(law, prior.known_mode, mode, self.dimension)?;
+        let known = reset.apply(&State {
             mode: prior.known_mode,
             coordinates: prior.known_coordinates.clone(),
         })?;
@@ -863,21 +987,19 @@ impl JointBranch {
     pub(super) fn confirm_completion_command(
         &mut self,
         law: &JointLaw,
-        event: &PhysicalEventBinding,
+        contract: &CommandCompletionBinding,
         order: &JointOrderBinding,
     ) -> Result<()> {
-        self.confirm_completion_command_with_reset(law, event, order, false)
+        self.confirm_completion_command_with_reset(law, contract, order, false)
     }
 
     pub(super) fn confirm_completion_command_with_reset(
         &mut self,
         law: &JointLaw,
-        event: &PhysicalEventBinding,
+        contract: &CommandCompletionBinding,
         order: &JointOrderBinding,
         require_exact: bool,
     ) -> Result<()> {
-        let contract = event.completion.as_ref()
-            .ok_or("terminal receipt completion contract absent")?;
         if contract.source_command.is_none() {
             return Ok(());
         }
@@ -906,8 +1028,7 @@ impl JointBranch {
             return Err("terminal receipt lacks its effective physical command".into());
         }
         let source = self.clone();
-        let mut transport =
-            super::super::parametric::CatalogTransport::from_mode(&law.catalog[source.state.mode]);
+        let mut transport = source.execution_transport(law)?;
         transport.confirm(index)?;
         let mode = law.transport_destinations(&transport.state).next()
             .ok_or("physical completion lifecycle leaves released catalog")?;
@@ -938,6 +1059,7 @@ impl JointBranch {
             self.transform_covariance(&reset)?;
         }
         self.state = state;
+        self.execution = Some(std::sync::Arc::new(transport.state));
         self.transport_commands(&source, &transport.destination_commands)?;
         self.transport_priority(&source, &transport.destination_slots)?;
         self.order_keys = transport
@@ -1001,6 +1123,7 @@ impl JointBranch {
             model,
             law,
             source.state.mode,
+            source.execution_transport(law)?,
             &source.order_keys,
             &source.commands,
             known_before,
@@ -1011,6 +1134,7 @@ impl JointBranch {
             new_indices,
         )?;
         self.state = reset.apply(&source.state)?;
+        self.execution = Some(std::sync::Arc::new(transport.state));
         self.transform_covariance(&reset)?;
         self.transport_priority(&source, &transport.destination_slots)?;
         self.order_keys = transport
@@ -1039,6 +1163,7 @@ pub(super) fn common_command_transport(
     model: &Model,
     law: &JointLaw,
     source_mode: usize,
+    mut transport: super::super::parametric::CatalogTransport,
     source_orders: &[Option<JointOrderBinding>],
     source_commands: &[JointCommandBinding],
     known_before: &JointPosterior,
@@ -1048,9 +1173,12 @@ pub(super) fn common_command_transport(
     known_coordinates: &[f64],
     new_indices: &[usize],
 ) -> Result<(super::super::parametric::CatalogTransport, Reset)> {
-    use super::super::parametric::{CatalogCommand, CatalogTransport, SideState};
+    use super::super::parametric::{CatalogCommand, SideState};
     use crate::engine::CommandStatus;
-    let source_catalog = &law.catalog[source_mode];
+    let source_catalog = &transport.state;
+    if source_catalog.sides.len() != source_orders.len() || source_catalog.commands.len() != source_commands.len() {
+        return Err("common command source dimensions differ".into());
+    }
     let known_destination = known_action.reset.mode;
     if known_action.wealth.intercept != 0.0
         || known_action.wealth.coefficients.iter().any(|v| *v != 0.0)
@@ -1305,7 +1433,6 @@ pub(super) fn common_command_transport(
             nonlinear: vec![],
         });
     }
-    let mut transport = CatalogTransport::from_mode(source_catalog);
     transport.append_commands(&appended)?;
     let destination = {
         let mut modes = law.transport_destinations(&transport.state)
@@ -1341,13 +1468,26 @@ pub(super) fn install_command_orders(
     orders: &mut [Option<JointOrderBinding>],
     commands: &[JointCommandBinding],
 ) -> Result<()> {
-    for (index, descriptor) in law.catalog[mode].commands.iter().enumerate() {
-        if let Some(slot) = command_slot(law, mode, descriptor.action.order())? {
+    let source = law.catalog.get(mode).ok_or("command source absent")?;
+    install_orders(&source.sides, &source.commands, orders, commands)
+}
+
+fn install_orders(
+    sides: &[(i8, super::super::parametric::SideState)],
+    descriptors: &[super::super::parametric::CatalogCommand],
+    orders: &mut [Option<JointOrderBinding>],
+    commands: &[JointCommandBinding],
+) -> Result<()> {
+    if descriptors.len() != commands.len() || sides.len() != orders.len() {
+        return Err("command order binding dimensions differ".into());
+    }
+    for (descriptor, command) in descriptors.iter().zip(commands) {
+        if let Some(slot) = execution_slot(sides, descriptor.action.order())? {
             if orders[slot].is_none() {
-                orders[slot] = commands[index]
+                orders[slot] = command
                     .result
                     .clone()
-                    .or_else(|| commands[index].target.clone());
+                    .or_else(|| command.target.clone());
             }
         }
     }

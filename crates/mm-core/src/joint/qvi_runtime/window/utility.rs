@@ -33,14 +33,8 @@ impl Capital<'_> {
         let coefficient =
             0.5 * self.utility.eta * variance / self.utility.reference_equity_product_atoms as f64;
         self.utility
-            .expected_with_inventory(self.equity, state, self.decimals, |mode| {
-                let q = policy
-                    .runtime
-                    .law
-                    .catalog
-                    .get(mode)
-                    .ok_or(qvi::OUTSIDE_SUPPORT)?
-                    .inventory_lots;
+            .expected_with_inventory(self.equity, state, self.decimals, |branch| {
+                let q = branch.inventory_lots(&policy.runtime.law)?;
                 Ok(-coefficient * (q as f64 * tick_lot).powi(2))
             })
     }

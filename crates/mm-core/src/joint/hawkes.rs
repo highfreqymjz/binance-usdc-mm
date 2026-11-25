@@ -276,7 +276,8 @@ fn sweep_cell_end(
     Ok(Some(left))
 }
 /// A partition of the public trade mark, constructed once per generator.
-pub(super) struct SweepCell {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweepCell {
     pub lower: i64,
     pub upper: Option<i64>,
     pub probability: f64,
@@ -492,6 +493,40 @@ pub struct Memory {
     /// Required on restoration; dimension equality alone is not compatibility.
     pub basis: MemoryBasis,
 }
+/// Most consecutive evaluations change the order portfolio or the allocation
+/// of a public mark while the external market inputs remain identical.
+struct PublicRates {
+    parameters: super::shared::Shared<Parameters>,
+    memory: Vec<Vec<f64>>,
+    features: Vec<f64>,
+    rates: Vec<f64>,
+}
+
+thread_local! {
+    static LAST_PUBLIC_RATES: std::cell::RefCell<Option<PublicRates>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn public_channel_rate(
+    parameters: &super::shared::Shared<Parameters>,
+    memory: Vec<Vec<f64>>,
+    features: Vec<f64>,
+    channel: usize,
+) -> Result<f64> {
+    LAST_PUBLIC_RATES.with_borrow_mut(|last| {
+        if let Some(previous) = last
+            && previous.parameters.same(parameters)
+            && previous.memory == memory
+            && previous.features == features
+        {
+            return previous.rates.get(channel).copied().ok_or_else(|| "unknown Hawkes channel".into());
+        }
+        let rates = Memory::rates_at(parameters, &memory, &features)?;
+        let rate = *rates.get(channel).ok_or("unknown Hawkes channel")?;
+        *last = Some(PublicRates { parameters: parameters.clone(), memory, features, rates });
+        Ok(rate)
+    })
+}
+
 impl Memory {
     pub fn validate(&self, p: &Parameters) -> Result<()> {
         if !self.time.is_finite()

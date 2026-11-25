@@ -288,7 +288,6 @@ impl Affine {
                                 .collect()
                         })
                         .collect::<Result<Vec<Vec<f64>>>>()?;
-                    super::hawkes::Memory::validate_coordinates(parameters, &memory)?;
                     let features = features
                         .iter()
                         .map(|f| f.at(x))
@@ -296,9 +295,7 @@ impl Affine {
                     let (enabled, probability) =
                         cache.get(parameters, *channel, mark.as_ref(), context);
                     let enabled = enabled?;
-                    let rate = *super::hawkes::Memory::rates_at(parameters, &memory, &features)?
-                        .get(*channel)
-                        .ok_or("unknown Hawkes channel")?;
+                    let rate = super::hawkes::public_channel_rate(parameters, memory, features, *channel)?;
                     let probability = probability?;
                     if !enabled
                         .get(*channel)
@@ -1931,7 +1928,7 @@ pub struct NotificationPhases {
     pub public_rates: Vec<f64>,
     pub private_rates: Vec<f64>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationLeg {
     pub slot: usize,
@@ -1947,13 +1944,13 @@ fn required_joint_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 ) -> std::result::Result<Option<T>, D::Error> {
     Option::<T>::deserialize(deserializer)
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CommandCompletionKind {
     Reduce,
     AmendCancelled,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandCompletionBinding {
     pub kind: CommandCompletionKind,
@@ -2066,6 +2063,8 @@ pub const SWEEP_MASS_ENVELOPE: f64 = 1e-12;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointLaw {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fifo: Option<super::market::FifoParameters>,
     /// Maximum absolute error of one sweep memory increment, per basis (1/s).
     pub maximum_sweep_jump_error: f64,
     pub sweep_marks: Vec<super::hawkes::MarkLaw>,
@@ -2124,6 +2123,7 @@ pub struct JointLaw {
 /// the immutable model it is released with). A clone starts empty.
 #[derive(Debug, Default)]
 pub struct JointLawCache {
+    point_rows: std::sync::Mutex<std::collections::HashMap<(usize, String), std::sync::Arc<commands::FifoRows>>>,
     /// Address of the model this law instance was fully validated against.
     validated: std::sync::OnceLock<usize>,
     /// Look up the rows of one validated execution state.
@@ -2271,6 +2271,8 @@ impl Clone for JointLawCache {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointOtherBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_receipt: Option<CommandReceipt>,
     pub mode: usize,
     pub flow: String,
     pub label: String,
@@ -2278,6 +2280,27 @@ pub struct JointOtherBinding {
     pub destination_commands: Vec<Option<usize>>,
     pub effect_guard: Vec<(usize, CommandEffect)>,
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandReceipt {
+    Confirmed(usize),
+    Rejected(usize),
+}
+
+impl CommandReceipt {
+    fn apply(self, transport: &mut super::parametric::CatalogTransport) -> Result<()> {
+        let index = match self { Self::Confirmed(i) | Self::Rejected(i) => i };
+        let command = transport.state.commands.get(index).ok_or("receipt command absent")?;
+        if !matches!(command.status, crate::engine::CommandStatus::Attempted | crate::engine::CommandStatus::Unknown) {
+            return Err("receipt names an unsent command".into());
+        }
+        match self {
+            Self::Confirmed(i) => transport.confirm(i),
+            Self::Rejected(i) => transport.reject(i),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CommandEffect {
@@ -2335,6 +2358,44 @@ pub struct CommandActivationBinding {
     pub command: usize,
     pub rates_per_theta: Vec<f64>,
 }
+
+pub(super) fn command_activations<'a>(
+    mode: usize,
+    sides: &'a [(i8, super::parametric::SideState)],
+    commands: &'a [super::parametric::CatalogCommand],
+    normal: &'a [f64],
+    amend: &'a [f64],
+    touch: [usize; 2],
+) -> impl Iterator<Item = CommandActivationBinding> + 'a {
+    use super::parametric::{CatalogCommandAction, CatalogOrderRef, SideState};
+    use crate::engine::CommandStatus;
+    commands.iter().enumerate().filter_map(move |(index, descriptor)| {
+                if !matches!(descriptor.status, CommandStatus::Attempted | CommandStatus::Unknown) {
+                    return None;
+                }
+                let mut price_guard = Vec::new();
+                let rates = match descriptor.action.order() {
+                    CatalogOrderRef::Absent { .. } => vec![0.0; normal.len()],
+                    CatalogOrderRef::Active { side, index: rank } => match &descriptor.action {
+                        CatalogCommandAction::Amend { total_lots, .. } => {
+                            let order = sides.iter().filter(|(s, state)| s == side && matches!(state, SideState::Order { .. })).nth(*rank);
+                            if matches!(order, Some((_, SideState::Order { filled_lots, .. })) if total_lots > filled_lots) {
+                                price_guard.push(JointPriceGuard::CommandCrossesBook {
+                                    command: index, best_bid_axis: touch[1],
+                                    best_ask_axis: touch[0], crosses: false,
+                                });
+                                amend.to_vec()
+                            } else {
+                                vec![0.0; normal.len()]
+                            }
+                        }
+                        _ => normal.to_vec(),
+                    },
+                };
+                Some(CommandActivationBinding { mode, command: index, rates_per_theta: rates, price_guard })
+            })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointLocalExecutionBinding {
@@ -2439,6 +2500,11 @@ pub struct KnownTerminalClaim {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointBranch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<std::sync::Arc<super::parametric::CatalogState>>,
+    /// Physical inventory carried by this branch, in exchange quantity atoms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_atoms: Option<i64>,
     pub mass: f64,
     /// Complete conditional theta measure; State posterior coordinates are diagnostic only.
     pub theta: ThetaMeasure,
@@ -2478,6 +2544,44 @@ fn project_theta(state: &mut State, theta: &ThetaMeasure) -> Result<()> {
     qvi::project_posterior_prefix(prefix)
 }
 impl JointBranch {
+    pub(crate) fn load_execution(&mut self, law: &JointLaw) -> Result<()> {
+        let mode = law.catalog.get(self.state.mode).ok_or("physical execution mode absent")?;
+        self.execution = Some(std::sync::Arc::new(super::parametric::catalog_mode_state(mode)));
+        Ok(())
+    }
+
+    fn execution_transport(&self, law: &JointLaw) -> Result<super::parametric::CatalogTransport> {
+        match &self.execution {
+            Some(state) => Ok(super::parametric::CatalogTransport::from_state(state.as_ref().clone())),
+            None => Ok(super::parametric::CatalogTransport::from_mode(
+                law.catalog.get(self.state.mode).ok_or("physical execution mode absent")?
+            )),
+        }
+    }
+
+    fn orders_and_commands<'a>(&'a self, law: &'a JointLaw) -> Result<(&'a [(i8, super::parametric::SideState)], &'a [super::parametric::CatalogCommand])> {
+        if let Some(state) = &self.execution {
+            return Ok((&state.sides, &state.commands));
+        }
+        let mode = law.catalog.get(self.state.mode).ok_or("physical execution mode absent")?;
+        Ok((&mode.sides, &mode.commands))
+    }
+
+    pub(crate) fn physical_quantity(&self, law: &JointLaw) -> Result<i64> {
+        match self.inventory_atoms {
+            Some(atoms) => Ok(atoms),
+            None => path_risk::quantity(law, self.state.mode),
+        }
+    }
+
+    pub(crate) fn inventory_lots(&self, law: &JointLaw) -> Result<i64> {
+        let atoms = self.physical_quantity(law)?;
+        if law.lot_atoms <= 0 || atoms % law.lot_atoms != 0 {
+            return Err("branch inventory is not a whole number of lots".into());
+        }
+        Ok(atoms / law.lot_atoms)
+    }
+
     pub(super) fn reset_accrued_wealth(&mut self) {
         self.accrued_wealth = 0.0;
         self.accrued_wealth_bounds = qvi::cell_enclosure::Interval::point(0.0);
@@ -2676,9 +2780,24 @@ impl JointLaw {
             .find(|row| row.action == id)
     }
 
-    pub(super) fn activations_of(&self, mode: usize) -> impl Iterator<Item = &CommandActivationBinding> {
-        self.mode_rows(&self.command_activations, mode, |rows| &rows.activations, |row| row.mode)
-            .map(|(_, row)| row)
+    pub(super) fn activations_of(&self, mode: usize) -> impl Iterator<Item = std::borrow::Cow<'_, CommandActivationBinding>> {
+        let catalog = &self.catalog[mode];
+        self.execution_activations(mode, &catalog.sides, &catalog.commands)
+    }
+
+    fn execution_activations<'a>(
+        &'a self, mode: usize, sides: &'a [(i8, super::parametric::SideState)],
+        commands: &'a [super::parametric::CatalogCommand],
+    ) -> impl Iterator<Item = std::borrow::Cow<'a, CommandActivationBinding>> {
+        use std::borrow::Cow;
+        let params = self.fifo.as_ref().filter(|p| !p.activation_rates.is_empty());
+        let legacy = self.mode_rows(&self.command_activations, mode, |rows| &rows.activations, |row| row.mode)
+            .filter(move |_| params.is_none()).map(|(_, row)| Cow::Borrowed(row));
+        let dynamic = params.into_iter().filter(move |_| !self.is_frontier(mode)).flat_map(move |params| {
+            command_activations(mode, sides, commands, &params.activation_rates, &params.amend_activation_rates, params.touch_axes)
+                .map(Cow::Owned)
+        });
+        legacy.chain(dynamic)
     }
 
     pub(super) fn local_execution_of(
@@ -2689,14 +2808,15 @@ impl JointLaw {
             .map(|(_, row)| row)
     }
 
-    fn local_binding(
-        &self,
-        mode: usize,
-        command: usize,
-        status: crate::engine::CommandStatus,
-    ) -> Option<&JointLocalExecutionBinding> {
-        self.local_execution_of(mode)
-            .find(|row| row.command == command && row.status == status)
+    fn local_transport(&self, mode: usize, index: usize, status: crate::engine::CommandStatus)
+        -> Result<(usize, super::parametric::CatalogTransport)> {
+        let mut transport = super::parametric::CatalogTransport::from_mode(
+            self.catalog.get(mode).ok_or("local command source absent")?
+        );
+        transport.local_phase(index, status)?;
+        let destination = self.transport_destinations(&transport.state).next()
+            .ok_or("local command destination absent")?;
+        Ok((destination, transport))
     }
 
     /// Look up the exact image of a transport. The hash selects candidates
@@ -2761,6 +2881,73 @@ impl JointLaw {
         model: &Model,
         scope: Option<&std::collections::BTreeSet<usize>>,
     ) -> Result<()> {
+        if let Some(fifo) = &self.fifo {
+            if !self.intensity_scales.is_empty() && (self.intensity_scales.len() != model.hidden_states
+                || self.intensity_scales.iter().any(|s| !s.is_finite() || *s <= 0.0)) {
+                return Err("invalid hypothesis intensity scales".into());
+            }
+            if fifo.cells.len() != 2 || fifo.rates.len() != 2 || fifo.flow.is_empty() || fifo.maximum_outcomes == 0
+                || fifo.loss_axis >= model.dimension || !fifo.reserve_per_lot.is_finite() || fifo.reserve_per_lot < 0.0
+                || fifo.tick_atoms.is_some_and(|tick| tick <= 0)
+                || !fifo.maker_fee_rate.is_finite() || fifo.wealth.mark_axis >= model.dimension
+                || !fifo.wealth.tick_lot_value.is_finite() || fifo.wealth.tick_lot_value <= 0.0
+                || fifo.touch_axes[0] == fifo.touch_axes[1]
+                || fifo.touch_axes.iter().any(|axis| *axis >= model.dimension)
+                || fifo.depth_ahead.iter().any(|depth| *depth < 0)
+                || fifo.queues.len() != model.hidden_states
+                || fifo.queues.iter().any(|queue| queue.len() != fifo.depth_ahead.len() + 1 || queue.iter().any(|q| *q < 0))
+            {
+                return Err("invalid conditional FIFO parameters".into());
+            }
+            for rates in [&fifo.activation_rates, &fifo.amend_activation_rates] {
+                if !rates.is_empty() && (rates.len() != model.hidden_states || rates.iter().any(|r| !r.is_finite() || *r < 0.0)) {
+                    return Err("invalid conditional command activation rates".into());
+                }
+            }
+            if !fifo.activation_rates.is_empty() && !self.command_activations.is_empty() {
+                return Err("duplicate command activation laws".into());
+            }
+            let mut bindings = HawkesBindings::default();
+            for (channel, field) in fifo.rates.iter().enumerate() {
+                let [Nonlinear::HawkesMark { parameters, weight, channel: source, memory_axes,
+                    features, mark: None, context, .. }] = field.nonlinear.as_slice() else {
+                    return Err("missing public FIFO channel".into());
+                };
+                if *source != channel || *weight != 1.0 || field.intercept != 0.0
+                    || field.coefficients.len() != model.dimension || field.coefficients.iter().any(|x| *x != 0.0)
+                    || features.len() != parameters.channels.get(channel).ok_or("FIFO source absent")?.weights.len()
+                    || features.iter().any(|f| f.coefficients.len() != model.dimension)
+                    || parameters.channels.len() != 2 || parameters.beta.len() != 1
+                    || context.bounds != [None, None]
+                    || memory_axes.iter().flatten().any(|axis| *axis >= model.dimension)
+                    || self.sweep_marks.get(channel) != Some(&parameters.channels[channel].marks)
+                {
+                    return Err("FIFO intensity and public mark law disagree".into());
+                }
+                validate_hawkes(field, &mut bindings)?;
+                let mut end = Some(0);
+                let mut mass = 0.0;
+                for cell in fifo.cells[channel].iter().flatten() {
+                    if end.is_none_or(|previous| previous >= cell.lower) {
+                        return Err("overlapping public FIFO mark intervals".into());
+                    }
+                    end = cell.upper;
+                    let actual = self.sweep_marks[channel].quantity_interval_mass(0, cell.lower, cell.upper)?;
+                    if actual <= 0.0 || !cell.probability.is_finite()
+                        || (actual - cell.probability).abs() > SWEEP_MASS_ENVELOPE * actual {
+                        return Err("invalid public FIFO interval probability".into());
+                    }
+                    let source = &parameters.channels[channel];
+                    let beta = parameters.beta[0];
+                    if source.excitation_error(cell.lower, cell.upper, beta, beta * source.excitation_strength(cell.lower)?)?
+                        > self.maximum_sweep_jump_error {
+                        return Err("public FIFO mark exceeds memory tolerance".into());
+                    }
+                    mass += cell.probability;
+                }
+                if (mass - 1.0).abs() > 1e-10 { return Err("incomplete public FIFO mark law".into()); }
+            }
+        }
         let skip = |mode: usize| scope.is_some_and(|s| !s.contains(&mode));
         if self.frontier.windows(2).any(|w| w[0] >= w[1])
             || self.frontier.last().is_some_and(|&m| m >= self.catalog.len())
@@ -2814,7 +3001,7 @@ impl JointLaw {
                 .abs()
                 > 1e-12
             || self.delivery.hypotheses.len() != model.hidden_states
-            || self.events.is_empty()
+            || self.events.is_empty() && self.fifo.is_none()
         {
             return Err("incomplete joint notification contract".into());
         }
@@ -3270,6 +3457,15 @@ impl JointLaw {
                 .and_then(|m| m.flows.iter().find(|f| f.id == e.flow))
                 .and_then(|f| f.observations.iter().find(|m| m.label == e.label))
                 .ok_or("other event absent from joint kernel")?;
+            if let Some(receipt) = e.command_receipt {
+                let mut expected = super::parametric::CatalogTransport::from_mode(&self.catalog[e.mode]);
+                receipt.apply(&mut expected)?;
+                if self.transport_destinations(&expected.state).all(|mode| mode != mark.reset.mode)
+                    || expected.destination_slots != e.destination_slots
+                    || expected.destination_commands != e.destination_commands {
+                    return Err("receipt transport disagrees with the released successor".into());
+                }
+            }
             transport(e.mode, mark.reset.mode, &e.destination_slots)?;
             self.command_transport(e.mode, mark.reset.mode, &e.destination_commands)?;
             self.validate_effect_guard(e.mode, &e.effect_guard)?;
@@ -3380,6 +3576,8 @@ impl Model {
             known_coordinates: state.coordinates.clone(),
             time,
             branches: vec![JointBranch {
+                execution: Some(std::sync::Arc::new(super::parametric::catalog_mode_state(law.catalog.get(state.mode).ok_or("seed execution mode absent")?))),
+                inventory_atoms: Some(path_risk::quantity(law, state.mode)?),
                 mass: 1.0,
                 theta,
                 path_risk: path_risk::initial(law, initial_risk)?,
@@ -3455,6 +3653,18 @@ impl Model {
         }
         let mut total = 0.0;
         for b in &p.branches {
+            if let Some(execution) = &b.execution {
+                let mode = law.catalog.get(b.state.mode).ok_or("physical execution mode absent")?;
+                if execution.sides != mode.sides || execution.commands != mode.commands
+                    || execution.inventory_lots != mode.inventory_lots {
+                    return Err("physical execution differs from released reset".into());
+                }
+            }
+            if let Some(atoms) = b.inventory_atoms
+                && atoms != path_risk::quantity(law, b.state.mode)?
+            {
+                return Err("physical fill inventory disagrees with execution state".into());
+            }
             b.validate_path(law, p.time)?;
             b.theta.validate(self.hidden_states)?;
             b.validate_commands(law)?;
@@ -3521,7 +3731,8 @@ impl Model {
             let mut branch_records = std::collections::BTreeSet::new();
             let mut print_endpoints = std::collections::BTreeSet::new();
             for (index, pending) in b.pending.iter().enumerate() {
-                let (_, event) = law.resolve_event(&pending.event)?;
+                let event = law.delivery_mark(&pending.event)?;
+                let facts = law.execution_facts(&pending.event)?;
                 if pending.phase >= law.delivery.hypotheses[0].initial.len()
                     || !pending.occurred_at.is_finite()
                     || pending.occurred_at > p.time
@@ -3557,13 +3768,11 @@ impl Model {
                         "pending completion or public channel differs from event law".into(),
                     );
                 }
-                if let (Some(completion), Some(contract)) = (&pending.completion, &event.completion)
-                {
-                    if completion.order.side
-                        != law.catalog[event.mode].sides[contract.source_slot].0
-                        || (completion.total_atoms, completion.filled_atoms)
-                            != completion_quantities(law, event)?
-                    {
+                if pending.completion.is_some() != facts.completion.is_some() {
+                    return Err("pending terminal facts differ from its physical event".into());
+                }
+                if let (Some(completion), Some(expected)) = (&pending.completion, facts.completion) {
+                    if (completion.order.side, completion.total_atoms, completion.filled_atoms) != expected {
                         return Err(
                             "pending IOC completion side differs from its physical source".into(),
                         );
@@ -3597,13 +3806,13 @@ impl Model {
                         return Err("queried terminal lacks its unresolved accounting claim".into());
                     }
                 }
-                if pending.fills.len() != event.fill_legs.len() {
+                if pending.fills.len() != facts.legs.len() {
                     return Err("pending physical leg count differs from its event".into());
                 }
-                for (fill, leg) in pending.fills.iter().zip(&event.fill_legs) {
+                for (fill, leg) in pending.fills.iter().zip(&facts.legs) {
                     if fill.quantity_atoms != leg.quantity_atoms
                         || fill.price_offset_atoms != leg.price_offset_atoms
-                        || fill.order.side != law.catalog[event.mode].sides[leg.slot].0
+                        || fill.order.side != leg.side
                     {
                         return Err(
                             "pending fill quantity, price or side differs from physical event"
@@ -3810,39 +4019,29 @@ impl Model {
         &self,
         law: &JointLaw,
         b: &JointBranch,
-        event: usize,
-        mark: &MarkedObservation,
-        i: usize,
+        e: &PhysicalEventBinding,
+        successor: Option<super::parametric::CatalogState>,
+        reference: impl FnOnce() -> Result<PhysicalEventReference>,
+        reset: &Reset,
+        wealth: &Affine,
+        intensity: &Affine,
         j: usize,
         time: f64,
         mass: f64,
     ) -> Result<Vec<JointBranch>> {
-        let e = &law.events[event];
         let _timer = qvi::profile::stage(qvi::profile::Stage::PhysicalPath);
         let mut base = b.clone();
         base.mass = mass;
         base.state = {
             let _timer = qvi::profile::stage(qvi::profile::Stage::ResetApply);
-            mark.reset.apply(&b.state)?
+            reset.apply(&b.state)?
         };
-        base.transform_covariance(&mark.reset)?;
+        base.transform_covariance(reset)?;
         let mut p = vec![0.0; self.hidden_states];
         p[j] = 1.0;
         base.set_theta(ThetaMeasure::new(p)?)?;
-        let wealth_delta = mark.wealth[i][j].at(&b.state.coordinates)?;
-        base.advance_path(law, time, 0.0)?;
-        base.add_accrued_wealth(wealth_delta)?;
-        base.physical_path_reset(
-            law,
-            b,
-            &mark.reset,
-            &mark.wealth[i][j],
-            wealth_delta,
-            e.sweep.map(|sweep| (sweep, &mark.kernel[i][j])),
-        )?;
-        let fills = e
-            .fill_legs
-            .iter()
+        let legs = &e.fill_legs;
+        let fills = legs.iter()
             .map(|l| {
                 Ok(PendingFillLeg {
                     order: if let Some(command) = l.command {
@@ -3868,12 +4067,72 @@ impl Model {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        base.order_keys = e
-            .destination_slots
-            .iter()
+        let inventory = fills.iter().try_fold(b.physical_quantity(law)?, |qty, fill| {
+            qty.checked_add(i64::from(fill.order.side) * fill.quantity_atoms)
+                .ok_or("physical fill inventory overflow")
+        })?;
+        base.inventory_atoms = Some(inventory);
+        let maker_wealth;
+        let wealth = if let (Some(params), Some(sweep)) = (&law.fifo, e.sweep) {
+            let side = -sweep.side;
+            let mut priced = Vec::with_capacity(legs.len());
+            for (leg, fill) in legs.iter().zip(&fills) {
+                let frozen_ticks = params.order_ticks(fill.order.price_atoms)?;
+                let axis = if frozen_ticks.is_some() {
+                    None
+                } else {
+                    let price = match leg.command {
+                        Some(command) => law.command_price_fields[b.state.mode][command].as_ref()
+                            .ok_or("FIFO command price absent")?,
+                        None => &law.order_price_fields[b.state.mode][leg.slot],
+                    };
+                    let axis = price.coefficients.iter().position(|v| *v != 0.0)
+                        .filter(|&axis| price.intercept == 0.0 && price.nonlinear.is_empty()
+                            && price.coefficients[axis] == 1.0 && single_axis(price, axis))
+                        .ok_or("FIFO price coordinate absent")?;
+                    Some(axis)
+                };
+                priced.push(super::wealth::FillLeg {
+                    liquidity: Some(super::wealth::Liquidity::Maker), side,
+                    lots: leg.quantity_atoms / law.lot_atoms, price_axis: axis,
+                    price_ticks: frozen_ticks.unwrap_or(0.0), fee_rate: Some(params.maker_fee_rate), fee: 0.0,
+                });
+            }
+            let mut mark = Affine { intercept: 0.0, coefficients: vec![0.0; self.dimension], nonlinear: vec![] };
+            mark.coefficients[params.wealth.mark_axis] = 1.0;
+            maker_wealth = params.wealth.transition_at_inventory(self.dimension,
+                (b.inventory_lots(law)?, base.inventory_lots(law)?), &mark, &priced,
+                &Affine {
+                    intercept: 0.0,
+                    coefficients: vec![0.0; self.dimension],
+                    nonlinear: Vec::new(),
+                })?;
+            &maker_wealth
+        } else {
+            wealth
+        };
+        let wealth_delta = wealth.at(&b.state.coordinates)?;
+        base.advance_path(law, time, 0.0)?;
+        base.add_accrued_wealth(wealth_delta)?;
+        base.physical_path_reset(
+            law,
+            b,
+            reset,
+            wealth,
+            wealth_delta,
+            e.sweep.map(|sweep| (sweep, intensity)),
+        )?;
+        if let Some(state) = successor {
+            base.execution = Some(std::sync::Arc::new(state));
+        } else {
+            base.load_execution(law)?;
+        }
+        let slots = &e.destination_slots;
+        let commands = &e.destination_commands;
+        base.order_keys = slots.iter()
             .map(|s| s.and_then(|i| b.order_keys.get(i).cloned().flatten()))
             .collect();
-        base.transport_commands(b, &e.destination_commands)?;
+        base.transport_commands(b, commands)?;
         if let Some(completion) = &e.completion {
             if matches!(completion.kind, CommandCompletionKind::AmendCancelled) {
                 let source_command = completion
@@ -3887,7 +4146,7 @@ impl Model {
                 base.command_effects[destination_command] = CommandEffect::Effective;
             }
         }
-        base.transport_priority(b, &e.destination_slots)?;
+        base.transport_priority(b, slots)?;
         if let Some(label) = unnotified::anonymous_label(law, e) {
             unnotified::add_count(&mut base.unnotified, label)?;
             return Ok(vec![base]);
@@ -3897,7 +4156,36 @@ impl Model {
             // wealth, Hawkes memory and execution transport have already run.
             return Ok(vec![base]);
         }
-        let event_reference = law.event_reference(event)?;
+        let event_reference = reference()?;
+        let facts = law.execution_facts(&event_reference)?;
+        let completion = e
+            .completion
+            .as_ref()
+            .map(|completion| {
+                let (_, total_atoms, filled_atoms) = facts.completion.ok_or("terminal execution facts absent")?;
+                Ok::<PendingCommandCompletion, String>(PendingCommandCompletion {
+                    order: if let Some(command) = completion.source_command {
+                        b.commands
+                            .get(command)
+                            .and_then(|c| match completion.kind {
+                                CommandCompletionKind::Reduce => c.result.clone(),
+                                CommandCompletionKind::AmendCancelled => c.target.clone(),
+                            })
+                            .ok_or("completion command order identity absent")?
+                    } else {
+                        b.order_keys
+                            .get(completion.source_slot)
+                            .and_then(Clone::clone)
+                            .ok_or("IOC completion lacks stable order identity")?
+                    },
+                    total_atoms,
+                    filled_atoms,
+                    queried: false,
+                    received: false,
+                    lost: false,
+                })
+            })
+            .transpose()?;
         let mut result = vec![];
         for (phase, weight) in law.delivery.hypotheses[j].initial.iter().enumerate() {
             if *weight == 0.0 {
@@ -3912,34 +4200,7 @@ impl Model {
                 public_range: None,
                 public_received: e.public_label.is_none(),
                 public_lost: false,
-                completion: e
-                    .completion
-                    .as_ref()
-                    .map(|completion| {
-                        let (total_atoms, filled_atoms) = completion_quantities(law, e)?;
-                        Ok::<PendingCommandCompletion, String>(PendingCommandCompletion {
-                            order: if let Some(command) = completion.source_command {
-                                b.commands
-                                    .get(command)
-                                    .and_then(|c| match completion.kind {
-                                        CommandCompletionKind::Reduce => c.result.clone(),
-                                        CommandCompletionKind::AmendCancelled => c.target.clone(),
-                                    })
-                                    .ok_or("completion command order identity absent")?
-                            } else {
-                                b.order_keys
-                                    .get(completion.source_slot)
-                                    .and_then(Clone::clone)
-                                    .ok_or("IOC completion lacks stable order identity")?
-                            },
-                            total_atoms,
-                            filled_atoms,
-                            queried: false,
-                            received: false,
-                            lost: false,
-                        })
-                    })
-                    .transpose()?,
+                completion: completion.clone(),
                 fills: fills.clone(),
             });
             result.push(next);
@@ -4063,11 +4324,16 @@ impl Model {
                 hazard += rate;
             }
         }
-        for (index, mark) in f.observations.iter().enumerate() {
-            qvi::profile::tally(qvi::profile::Stage::EventRowScanned);
-            if !self.joint_mark_enabled(law, b, flow, &mark.label)? {
-                continue;
+        let fifo = law.fifo.as_ref().filter(|params| params.flow == flow);
+        if let Some(params) = fifo {
+            let scale = law.intensity_scales.get(i).copied().unwrap_or(1.0);
+            for rate in &params.rates {
+                hazard += nonnegative_joint(rate.at(rates_at)? * scale)?;
             }
+        }
+        for index in self.point_mark_indices(law, b, f)? {
+            let mark = &f.observations[index];
+            qvi::profile::tally(qvi::profile::Stage::EventRowScanned);
             let mut rates = Vec::with_capacity(mark.kernel[i].len());
             for rate in &mark.kernel[i] {
                 let rate = nonnegative_joint(rate.at(rates_at)?)?;
@@ -4086,8 +4352,8 @@ impl Model {
         if let Some(record) = record {
             record.physical.sort_unstable();
         }
-        for activation in law.activations_of(b.state.mode)
-        {
+        let (sides, commands) = b.orders_and_commands(law)?;
+        for activation in law.execution_activations(b.state.mode, sides, commands) {
             if b.command_effects[activation.command] == CommandEffect::NotEffective
                 && law.price_guards_match(
                     b.state.mode,
@@ -4250,7 +4516,7 @@ fn apply_private_loss(
 /// A queried terminal can still be delivered; only received/lost closes its clock.
 fn eligible_completion<'a>(
     law: &'a JointLaw,
-    pending: &PendingNotification,
+    pending: &'a PendingNotification,
     fill: Option<(usize, i64)>,
 ) -> Result<Option<&'a CommandCompletionBinding>> {
     if !pending
@@ -4260,9 +4526,8 @@ fn eligible_completion<'a>(
     {
         return Ok(None);
     }
-    let contract = law.resolve_event(&pending.event)?.1
+    let contract = law.delivery_mark(&pending.event)?
         .completion
-        .as_ref()
         .ok_or("completion law absent")?;
     let eligible = contract.arrival_policy == CompletionArrivalPolicy::IndependentAfterExecution
         || match fill {
@@ -4407,8 +4672,9 @@ fn apply_private_receipt(
             .ok_or("completion state absent")?;
         terminal.received = true;
         if !terminal.queried {
-            let (event, order) = (law.resolve_event(&pending.event)?.1, terminal.order.clone());
-            next.confirm_completion_command(law, event, &order)?;
+            let contract = law.delivery_mark(&pending.event)?.completion.ok_or("terminal contract absent")?.clone();
+            let order = terminal.order.clone();
+            next.confirm_completion_command(law, &contract, &order)?;
         }
     }
     next.pending.retain(pending_notification_unresolved);
@@ -4424,9 +4690,8 @@ fn completion_matches(
         c.order.key == JointOrderIdentity::Canonical(receipt.order.clone())
             && c.total_atoms == receipt.total_atoms
             && c.filled_atoms == receipt.filled_atoms
-    }) && law.resolve_event(&pending.event)?.1
+    }) && law.delivery_mark(&pending.event)?
         .completion
-        .as_ref()
         .is_some_and(|c| c.label == receipt.label))
 }
 
@@ -4445,8 +4710,9 @@ fn apply_terminal_query(
     let Some((index, pending)) = owner else { return Ok(false) };
     let completion = pending.completion.as_ref().ok_or("completion state absent")?;
     if !completion.queried {
-        let (event, order) = (law.resolve_event(&pending.event)?.1, completion.order.clone());
-        branch.confirm_completion_command_with_reset(law, event, &order, require_exact)?;
+        let contract = law.delivery_mark(&pending.event)?.completion.ok_or("terminal contract absent")?.clone();
+        let order = completion.order.clone();
+        branch.confirm_completion_command_with_reset(law, &contract, &order, require_exact)?;
     }
     branch.pending[index].completion.as_mut().ok_or("completion state absent")?.queried = true;
     Ok(true)
@@ -5155,12 +5421,80 @@ impl Model {
         Ok(())
     }
 
+    fn live_sweep_jumps(
+        &self, law: &JointLaw, params: &super::market::FifoParameters, branch: &JointBranch,
+        rates_at: &[f64], theta: usize, dt: f64, end: f64,
+        mut emit: impl FnMut(JointBranch, Option<(&str, Option<SweepQuantity>)>, f64, f64) -> Result<()>,
+    ) -> Result<()> {
+        let scale = law.intensity_scales.get(theta).copied().unwrap_or(1.0);
+        for (channel, side, prefix) in [(0, -1, "tb"), (1, 1, "ts")] {
+            let field = &params.rates[channel];
+            let intensity = nonnegative_joint(field.at(rates_at)?)?;
+            if intensity == 0.0 { continue; }
+            let [Nonlinear::HawkesMark { parameters, memory_axes, .. }] = field.nonlinear.as_slice() else {
+                return Err("public FIFO intensity has no Hawkes source".into());
+            };
+            let positions = branch.resting_positions(law, params, side, theta)?;
+            let thresholds: Vec<_> = positions.iter().map(|p| (p.ahead, p.remaining)).collect();
+            for (bin, cells) in params.cells[channel].iter().enumerate() {
+                let label = format!("{prefix}:v{bin}");
+                for cell in cells {
+                    let memory = parameters.channels[channel].excitation_strength(cell.lower)?;
+                    super::market::visit_fifo_allocations(&thresholds, cell.lower, cell.upper, params.maximum_outcomes,
+                        |lower, upper, fills| {
+                            let probability = if lower == cell.lower && upper == cell.upper { cell.probability } else {
+                                law.sweep_marks[channel].quantity_interval_mass_below_range(0, lower, upper)?
+                            };
+                            if probability == 0.0 { return Ok(()); }
+                            let rate = nonnegative_joint((probability * scale) * intensity)?;
+                            if rate == 0.0 { return Ok(()); }
+                            let mut lots = Vec::new();
+                            let mut legs = Vec::new();
+                            for (order, quantity) in positions.iter().zip(fills) {
+                                if quantity == 0 { continue; }
+                                lots.push((order.slot, quantity, order.command));
+                                legs.push(NotificationLeg { slot: order.slot, command: order.command,
+                                    quantity_atoms: quantity.checked_mul(law.lot_atoms).ok_or("FIFO quantity overflow")?,
+                                    price_offset_atoms: 0 });
+                            }
+                            let mut transport = branch.execution_transport(law)?;
+                            transport.apply_sweep(side, &lots)?;
+                            let mode = if lots.is_empty() { branch.state.mode } else {
+                                law.transport_destinations(&transport.state).next().ok_or("FIFO destination absent")?
+                            };
+                            let mut reset = transport.price_reset(law, branch.state.mode, mode, self.dimension)?;
+                            for (&axis, &beta) in memory_axes[channel].iter().zip(&parameters.beta) {
+                                reset.shift[axis] = beta * memory;
+                            }
+                            if !legs.is_empty() {
+                                reset.shift[params.loss_axis] = -(transport.state.inventory_lots.unsigned_abs() as f64) * params.reserve_per_lot;
+                            }
+                            let binding = PhysicalEventBinding { mode: branch.state.mode, flow: params.flow.clone(),
+                                label: label.clone(), public_label: Some(label.clone()), sweep: Some(SweepQuantity {
+                                    channel, side: -side, lower, upper
+                                }), completion: None, fill_legs: legs, destination_slots: transport.destination_slots,
+                                destination_commands: transport.destination_commands, effect_guard: vec![],
+                                priority_guard: vec![], price_guard: vec![] };
+                            for destination in self.joint_physical_path(law, branch, &binding, Some(transport.state),
+                                || law.sweep_reference(&binding), &reset, field, field, theta, end,
+                                positive_product(positive_product(branch.mass, dt)?, rate)?)? {
+                                let phase = destination.pending.get(branch.pending.len()).map_or(1.0, |p| law.delivery.hypotheses[theta].initial[p.phase]);
+                                emit(destination, unnotified::anonymous_label(law, &binding), rate, phase)?;
+                            }
+                            Ok(())
+                        })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Shared latent transitions. `rate` and `phase_weight` are emitted
     /// separately so the CME can enclose their product before any rounding.
     #[allow(clippy::too_many_arguments)]
-    fn joint_hidden_jumps<'l>(
+    fn joint_hidden_jumps(
         &self,
-        law: &'l JointLaw,
+        law: &JointLaw,
         flow: &str,
         source: &JointBranch,
         rates_at: &[f64],
@@ -5170,7 +5504,7 @@ impl Model {
         end: f64,
         mut emit: impl FnMut(
             JointBranch,
-            Option<(&'l str, Option<SweepQuantity>)>,
+            Option<(&str, Option<SweepQuantity>)>,
             f64,
             f64,
         ) -> Result<()>,
@@ -5199,15 +5533,18 @@ impl Model {
                 emit(next, None, rate, 1.0)?;
             }
         }
+        let fifo = law.fifo.as_ref().filter(|params| params.flow == flow);
+        if let Some(params) = fifo {
+            self.live_sweep_jumps(law, params, source, rates_at, i, dt, end, &mut emit)?;
+        }
         let mut enabled = Vec::new();
         let physical = if let Some(rows) = rows {
             &rows.physical
         } else {
-            for (index, mark) in f.observations.iter().enumerate() {
+            for index in self.point_mark_indices(law, source, f)? {
+                let mark = &f.observations[index];
                 if let Some((event, _)) = law.physical_event(source.state.mode, flow, &mark.label) {
-                    if self.joint_mark_enabled(law, source, flow, &mark.label)? {
-                        enabled.push((event, index));
-                    }
+                    enabled.push((event, index));
                 }
             }
             enabled.sort_unstable();
@@ -5227,9 +5564,12 @@ impl Model {
                     for destination in self.joint_physical_path(
                         law,
                         source,
-                        event,
-                        mark,
-                        i,
+                        binding,
+                        None,
+                        || law.event_reference(event),
+                        &mark.reset,
+                        &mark.wealth[i][j],
+                        &mark.kernel[i][j],
                         j,
                         end,
                         positive_product(positive_product(source.mass, dt)?, rate)?,
@@ -5250,8 +5590,8 @@ impl Model {
                 }
             }
         }
-        for activation in law.activations_of(source.state.mode)
-        {
+        let (sides, commands) = source.orders_and_commands(law)?;
+        for activation in law.execution_activations(source.state.mode, sides, commands) {
             let rate = activation.rates_per_theta[i];
             if source.command_effects[activation.command] == CommandEffect::NotEffective
                 && law.price_guards_match(
@@ -5309,7 +5649,7 @@ impl JointBranch {
         owner: Option<usize>,
     ) -> Result<bool> {
         let pending = &self.pending[index];
-        Ok(law.resolve_event(&pending.event)?.1.public_label.is_none()
+        Ok(law.delivery_mark(&pending.event)?.public_label.is_none()
             || (owner.is_none_or(|k| k == index)
                 && pending
                     .public_range
@@ -5385,7 +5725,7 @@ impl Model {
             }
             let mut required = None;
             for (index, pending) in branch.pending.iter().enumerate() {
-                let owns_print = law.resolve_event(&pending.event)?.1.public_label.is_some()
+                let owns_print = law.delivery_mark(&pending.event)?.public_label.is_some()
                     && pending.fills.iter()
                         .flat_map(|f| f.deliveries.iter().chain(&f.reconciliations))
                         .any(|leg| is_print_endpoint(leg.trade_id, range));
@@ -5412,7 +5752,7 @@ impl Model {
             emit(PublicOwner::Anonymous(index, group), weight)?;
         }
         for (k, pending) in branch.pending.iter().enumerate() {
-            let (_, event) = law.resolve_event(&pending.event)?;
+            let event = law.delivery_mark(&pending.event)?;
             if required.is_some_and(|owner| owner != k)
                 || pending.public_received
                 || pending.public_lost
@@ -5500,7 +5840,7 @@ impl Model {
             }
             if pending.public_received
                 && pending.public_range.is_none()
-                && law.resolve_event(&pending.event)?.1.public_label.is_some()
+                && law.delivery_mark(&pending.event)?.public_label.is_some()
             {
                 return Err("private correlation requires public trade range".into());
             }
@@ -5692,10 +6032,7 @@ impl Model {
                 if received.is_some_and(|(l, _)| observed_joint_label(l) != label) {
                     continue;
                 }
-                if law
-                    .events_of(branch.state.mode)
-                    .any(|(_, e)| e.flow == flow && e.label == mark.label)
-                {
+                if law.physical_event(branch.state.mode, flow, &mark.label).is_some() {
                     if received.is_some() {
                         return Err(
                             "physical event cannot be conditioned as an independent command".into(),
@@ -6312,12 +6649,14 @@ impl Model {
                 mode: prior.known_mode,
                 coordinates: prior.known_coordinates.clone(),
             };
+            known_source.load_execution(law)?;
             known_source.order_keys = prior.known_order_keys.clone();
             known_source.commands = prior.known_commands.clone();
             known_source.command_effects =
                 vec![CommandEffect::NotEffective; prior.known_commands.len()];
             let mut known_execution = known_source.clone();
             known_execution.state = known;
+            known_execution.load_execution(law)?;
             known_execution.order_keys = posterior.known_order_keys.clone();
             known_execution.initialize_intervention_commands(
                 law,
@@ -6416,6 +6755,7 @@ impl Model {
             let wealth_delta = action.wealth.at(&branch.state.coordinates)?;
             branch.add_accrued_wealth(wealth_delta)?;
             branch.state = destination;
+            branch.load_execution(law)?;
             branch.transform_covariance(&action.reset)?;
             branch.transport_priority(&source, &binding.destination_slots)?;
             branch.initialize_intervention_commands(
@@ -6454,6 +6794,7 @@ impl Model {
         // effects and priorities remain on their original physical branches.
         let mut known_execution = posterior.branches[0].clone();
         known_execution.state.mode = known_mode;
+        known_execution.load_execution(law)?;
         known_execution.order_keys = posterior.known_order_keys.clone();
         let mut known_source = known_execution.clone();
         known_source.commands = prior.known_commands.clone();
@@ -6867,6 +7208,7 @@ impl JointKernel<'_> {
         self.model.validate_joint(self.law, state)?;
         use qvi::cell_enclosure::Interval;
         if self.model.hidden_states != 1
+            || self.law.fifo.as_ref().is_some_and(|params| params.flow == flow)
             || state.branches.len() != 1
             || !self.observation.clock_axes.is_empty()
             || self.law.path_risk.is_some()
@@ -7114,34 +7456,18 @@ impl JointKernel<'_> {
     /// submitted price carried by the known catalog transport. A hidden fill
     /// cannot change this anchor.
     pub(super) fn refresh_known_quote_edges(&self, after: &mut JointPosterior) -> Result<()> {
-        use super::parametric::SideState;
-        let current = self
-            .law
-            .catalog
-            .get(after.known_mode)
-            .ok_or("known quote destination absent")?;
         for map in &self.observation.quote_edges {
-            let live: Vec<_> = current
-                .sides
-                .iter()
-                .enumerate()
-                .filter(|(_, (side, state))| {
-                    *side == map.side && matches!(state, SideState::Order { .. })
-                })
-                .collect();
-            let price = if let Some((slot, _)) = live.get(map.rank) {
-                let order = after
-                    .known_order_keys
-                    .get(*slot)
-                    .and_then(|key| key.as_ref())
-                    .ok_or("known quote lacks submitted identity")?;
+            let live = after.known_order_keys.iter().enumerate().filter_map(|(slot, binding)| {
+                binding.as_ref().filter(|order| order.side == map.side).map(|order| (slot, order))
+            }).nth(map.rank);
+            let price = if let Some((slot, order)) = live {
                 if let Some(price) = order.price_atoms {
                     price as f64 / map.price_atoms_per_tick as f64
                 } else {
                     self.law
                         .order_price_fields
                         .get(after.known_mode)
-                        .and_then(|row| row.get(*slot))
+                        .and_then(|row| row.get(slot))
                         .ok_or("planned quote lacks a frozen destination price field")?
                         .at(&after.known_coordinates)?
                 }
@@ -7291,7 +7617,7 @@ impl JointKernel<'_> {
                     if let Some(mut next) = self.model.joint_reweight(branch, &weights)? {
                         next.pending[k].public_received = true;
                         next.pending.retain(pending_notification_unresolved);
-                        let event = self.law.resolve_event(&pending.event)?.1;
+                        let event = self.law.delivery_mark(&pending.event)?;
                         public(
                             groups,
                             event
@@ -7312,9 +7638,8 @@ impl JointKernel<'_> {
                             .completion
                             .as_ref()
                             .ok_or("completion state absent")?;
-                        let label = &self.law.resolve_event(&pending.event)?.1
+                        let label = &self.law.delivery_mark(&pending.event)?
                             .completion
-                            .as_ref()
                             .ok_or("completion law absent")?
                             .label;
                         next.pending[k]
@@ -7361,7 +7686,7 @@ impl JointKernel<'_> {
                     {
                         next.confirm_completion_command(
                             self.law,
-                            self.law.resolve_event(&pending.event)?.1,
+                            self.law.delivery_mark(&pending.event)?.completion.ok_or("terminal contract absent")?,
                             &pending
                                 .completion
                                 .as_ref()
@@ -8726,11 +9051,7 @@ impl JointKernel<'_> {
             let mark = match self.mark_wealth {
                 Some(mark) => Some((
                     mark.mark_axis,
-                    self.law
-                        .catalog
-                        .get(branch.state.mode)
-                        .ok_or("physical mark wealth inventory absent")?
-                        .inventory_lots as f64
+                    branch.inventory_lots(self.law)? as f64
                         * mark.tick_lot_value,
                 )),
                 None => None,
@@ -8833,7 +9154,7 @@ impl JointKernel<'_> {
                                 coordinates: &source.state.coordinates,
                                 physical_axis_start: prefix,
                                 hidden,
-                                inventory_lots: self.law.catalog[source.state.mode].inventory_lots,
+                                inventory_lots: source.inventory_lots(self.law)?,
                                 lot_atoms: self.law.lot_atoms,
                                 mark_wealth: self.mark_wealth,
                                 initial,
@@ -8920,12 +9241,7 @@ impl JointKernel<'_> {
                         // The point step has already changed inventory and
                         // booked fills, fees and price jumps. Use that physical
                         // inventory, not the last notified account position.
-                        let inventory = self
-                            .law
-                            .catalog
-                            .get(source.state.mode)
-                            .ok_or("physical mark wealth inventory absent")?
-                            .inventory_lots;
+                        let inventory = source.inventory_lots(self.law)?;
                         let before_mark = source.state.coordinates[mark.mark_axis];
                         let after_mark = candidate.state.coordinates[mark.mark_axis];
                         if !before_mark.is_finite()
@@ -9265,12 +9581,26 @@ fn transport_other_orders(
     let binding = law.receipts_of(source).find(|e| e.flow == flow && e.label == label)
         .ok_or("command event lacks physical order transport")?;
     let before = branch.clone();
-    branch.transport_commands(&before, &binding.destination_commands)?;
-    branch.transport_priority(&before, &binding.destination_slots)?;
-    branch.order_keys = binding
-        .destination_slots
-        .iter()
-        .map(|slot| slot.and_then(|i| branch.order_keys.get(i).cloned().flatten()))
+    let transport;
+    let (slots, commands) = if let Some(receipt) = binding.command_receipt {
+        transport = {
+            let mut transport = match &before.execution {
+                Some(state) => super::parametric::CatalogTransport::from_state(state.as_ref().clone()),
+                None => super::parametric::CatalogTransport::from_mode(&law.catalog[source]),
+            };
+            receipt.apply(&mut transport)?;
+            transport
+        };
+        branch.execution = Some(std::sync::Arc::new(transport.state));
+        (&transport.destination_slots, &transport.destination_commands)
+    } else {
+        branch.load_execution(law)?;
+        (&binding.destination_slots, &binding.destination_commands)
+    };
+    branch.transport_commands(&before, commands)?;
+    branch.transport_priority(&before, slots)?;
+    branch.order_keys = slots.iter()
+        .map(|slot| slot.and_then(|i| before.order_keys.get(i).cloned().flatten()))
         .collect();
     branch.install_command_orders(law)?;
     Ok(())

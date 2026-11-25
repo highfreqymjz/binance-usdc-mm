@@ -587,7 +587,7 @@ pub(crate) fn calibrate(
         "joint public/private notification law: explicit physical-time calibration, pending physical inventory, notification phases and partial quantities feed one joint posterior and fixed-T value kernel; public/private deliveries condition the same physical event and never repeat its wealth. Source identities and correlation survive WAL. Declared phase parameters are not statistical evidence; finite branch-dependent covariance and received-atom likelihood share the same positive operator; continuous observation density, continuation-domain approximation and certified total errors remain NotVerified".to_string(),
         "QVI numerics (A1–D2 review, A1/A2): common-factor steps land on a mesh level of every loaded coordinate (no interpolation), which makes the factor generator locally consistent at the nodes; the multi-event term bounds the numerical chain against its exact matrix exponential only, not mesh, truncation or model error".to_string(),
         "protective reduce: explicit joint.reduce scopes can provide competing partial/full/rejected IOC outcomes, better-price taker wealth and explicit phase-dependent terminal delivery before/after fills or as a mark of the same private arrival. Absent scopes offer no Reduce value action. Parameters and provenance do not establish empirical qualification; every reachable concurrent-order inventory requires an explicit IOC scope, and unidentified private batch laws remain unsupported".to_string(),
-        "funding: the finite mandate and disposal window precede next_funding_ns. Stationary disposal waits with exposure at that settlement require a funding continuation".to_string(),
+        "funding: public funding forecasts are informational. Settled funding is booked once from the actual private cash event and remains part of trading wealth across the full authorization and disposal horizon".to_string(),
     ];
     // A mandate without distance cells keeps the report, and with it the
     // calibration identity, it had before the field existed.
@@ -709,7 +709,6 @@ pub(crate) fn calibrate(
     // Fit independent book edges from authoritative Mark and BBO snapshots
     // on their actual source updates, even when an own order is present.
     let mut mean_reverting = Vec::new();
-    let mut ou = [(0.0, 0.0, 0.0); 2];
     let mut edge_mesh = [vec![], vec![]];
     for (si, side) in [1i8, -1].into_iter().enumerate() {
         let axis = g.feature_index(g.best_price_axis(side));
@@ -727,14 +726,13 @@ pub(crate) fn calibrate(
             holdout_fraction: g.holdout_fraction,
             split_time: Some(split),
         };
-        let fit = fitting::fit_mean_reverting_sampled(&request, g.edge_sampling_seconds)?;
+        let fit = fitting::fit_mean_reverting_sampled(&request, g.receipt_seconds)?;
         if fit.status == fitting::NO_DATA || !(fit.kappa.is_finite() && fit.kappa > 0.0) {
             return Err(format!(
                 "edge {side}: no mean-reverting fit ({})",
                 fit.status
             ));
         }
-        ou[si] = (fit.kappa, fit.theta, fit.variance);
         let mut values: Vec<f64> = book_edge(split)
             .into_iter()
             .flatten()
@@ -857,7 +855,6 @@ pub(crate) fn calibrate(
     );
     let law = MarketLaw {
         hawkes: parameters.clone(),
-        ou,
         mark_variance: mark_diffusion.variance,
         edge_mesh,
         memory_mesh,

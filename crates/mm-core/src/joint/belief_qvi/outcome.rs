@@ -32,7 +32,7 @@ impl OrderPath {
             for leg in packet.fills.iter().filter(|leg| &leg.order.key == order) {
                 let px =
                     pending_fill_price(leg)?.ok_or("forecast needs a bound execution price")?;
-                let inventory = law.catalog[next.state.mode].inventory_lots;
+                let inventory = next.inventory_lots(law)?;
                 self.inventory_after_first_fill_lots.get_or_insert(inventory);
                 self.inventory_after_last_fill_lots = Some(inventory);
                 self.first_fill_step.get_or_insert(step);
@@ -349,7 +349,7 @@ impl JointKernel<'_> {
                 }
                 cells.push(BundleCell {
                     paths: paths.clone(),
-                    inventory_lots: self.law.catalog[branch.state.mode].inventory_lots,
+                    inventory_lots: branch.inventory_lots(self.law)?,
                     branch,
                 });
             }

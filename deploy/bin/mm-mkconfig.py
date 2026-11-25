@@ -385,8 +385,6 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
     if ("depth_ahead_lots" in m or "queue_level_lots" in m or "queue_ahead_lots" in m or "post_offsets" in m
             or not (isinstance(m.get("depth_ahead_levels"), int) and m["depth_ahead_levels"] >= 1)):
         raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and no hand-entered depth_ahead_lots, queue_level_lots, queue_ahead_lots or post_offsets")
-    if m.get("next_funding_ns") is not None:
-        raise Refused("lifecycle mandate next_funding_ns must be null: the observed settlement time is used")
     joint = m.get("joint")
     if not isinstance(joint, dict):
         raise Refused("lifecycle mandate needs its joint contract")

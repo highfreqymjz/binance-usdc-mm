@@ -91,6 +91,129 @@ pub(super) fn visit_fifo_allocations(
     Err("physical sweep regions exceed construction capacity".into())
 }
 
+/// Remaining lots and observable price distance of one effective order,
+/// supplied in exchange price/time order.
+pub(super) struct RestingSweepOrder {
+    pub distance: usize,
+    pub remaining: i64,
+    pub reduce_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FifoParameters {
+    pub flow: String,
+    pub rates: Vec<super::belief_qvi::Affine>,
+    pub cells: Vec<Vec<Vec<super::hawkes::SweepCell>>>,
+    pub maximum_outcomes: usize,
+    pub loss_axis: usize,
+    pub reserve_per_lot: f64,
+    pub maker_fee_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_atoms: Option<i64>,
+    pub wealth: super::wealth::LinearWealth,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activation_rates: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amend_activation_rates: Vec<f64>,
+    pub touch_axes: [usize; 2],
+    pub depth_ahead: Vec<i64>,
+    pub queues: Vec<Vec<i64>>,
+}
+
+fn queue_positions(
+    side: i8,
+    inventory: i64,
+    orders: &[RestingSweepOrder],
+    depth_ahead: &[i64],
+    queue: &[i64],
+) -> Result<Vec<(i64, i64)>> {
+    fifo_positions(side, inventory, orders.iter().map(|order| {
+        let better = match order.distance.checked_sub(1) {
+            None => 0,
+            Some(index) => *depth_ahead.get(index).ok_or("FIFO distance outside depth support")?,
+        };
+        let external = queue.get(order.distance).ok_or("FIFO queue hypothesis absent")?
+            .checked_add(better).ok_or("external queue volume overflow")?;
+        Ok((external, order.remaining, order.reduce_only))
+    }))
+}
+
+impl FifoParameters {
+    pub(super) fn order_ticks(&self, price_atoms: Option<i64>) -> Result<Option<f64>> {
+        let (Some(atoms), Some(tick)) = (price_atoms, self.tick_atoms) else {
+            return Ok(None);
+        };
+        if tick <= 0 || atoms <= 0 || atoms % tick != 0 || atoms / tick > 9_007_199_254_740_991 {
+            return Err("FIFO order price is not an exact positive tick value".into());
+        }
+        Ok(Some((atoms / tick) as f64))
+    }
+
+    pub(super) fn positions(&self, side: i8, inventory: i64, orders: &[RestingSweepOrder], theta: usize) -> Result<Vec<(i64, i64)>> {
+        let queue = self.queues.get(theta).ok_or("FIFO queue hypothesis absent")?;
+        queue_positions(side, inventory, orders, &self.depth_ahead, queue)
+    }
+}
+
+/// Conditional FIFO thresholds at a single market and execution state.
+/// Hypotheses with identical thresholds share the same mark partition.
+pub(super) struct ConditionalSweep {
+    starts: BTreeMap<Vec<(i64, i64)>, Vec<usize>>,
+    hypotheses: usize,
+}
+
+impl ConditionalSweep {
+    pub fn new(
+        side: i8,
+        inventory: i64,
+        orders: &[RestingSweepOrder],
+        depth_ahead: &[i64],
+        queues: &[Vec<i64>],
+    ) -> Result<Self> {
+        let mut starts = BTreeMap::<_, Vec<usize>>::new();
+        for (theta, queue) in queues.iter().enumerate() {
+            let positions = queue_positions(side, inventory, orders, depth_ahead, queue)?;
+            starts.entry(positions).or_default().push(theta);
+        }
+        Ok(Self { starts, hypotheses: queues.len() })
+    }
+
+    pub fn visit(
+        &self,
+        cells: &[super::hawkes::SweepCell],
+        marks: &super::hawkes::MarkLaw,
+        limit: usize,
+        mut emit: impl FnMut(Vec<i64>, i64, Option<i64>, i64, Vec<f64>) -> Result<()>,
+    ) -> Result<()> {
+        let mut outcomes = BTreeMap::<(Vec<i64>, i64, Option<i64>, i64), Vec<f64>>::new();
+        for (positions, hypotheses) in &self.starts {
+            for cell in cells {
+                visit_fifo_allocations(positions, cell.lower, cell.upper, limit, |lower, upper, fills| {
+                    let mass = if (lower, upper) == (cell.lower, cell.upper) {
+                        cell.probability
+                    } else {
+                        marks.quantity_interval_mass_below_range(0, lower, upper)?
+                    };
+                    if mass > 0.0 {
+                        let weights = outcomes.entry((fills, lower, upper, cell.lower))
+                            .or_insert_with(|| vec![0.0; self.hypotheses]);
+                        for &theta in hypotheses { weights[theta] = mass; }
+                        if outcomes.len() > limit {
+                            return Err("sweep outcomes exceed retained capacity".into());
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        for ((fills, lower, upper, public_mark), weights) in outcomes {
+            emit(fills, lower, upper, public_mark, weights)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OrderKey {
     pub id: u64,

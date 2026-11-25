@@ -563,7 +563,10 @@ pub(super) fn verified_prefix_path_risk(
             let unknown = Interval { lower: 0.0, upper: 1.0 };
             let Some(risk) = &cell.path_risk else { return Ok(Some(unknown)) };
             risk.validate(contract)?;
-            let quantity = super::super::belief_qvi::path_risk::quantity(kernel.law, cell.state.mode)?;
+            let quantity = match cell.inventory_atoms {
+                Some(atoms) => atoms,
+                None => super::super::belief_qvi::path_risk::quantity(kernel.law, cell.state.mode)?,
+            };
             if risk.at_seconds != state.time || risk.quantity_atoms != quantity {
                 return Ok(Some(unknown));
             }
@@ -628,7 +631,7 @@ pub(super) fn represented_boundary_risk<'a>(
             risk.validate(contract)?;
             if risk.at_seconds != time
                 || risk.quantity_atoms
-                    != super::super::belief_qvi::path_risk::quantity(law, branch.state.mode)?
+                    != branch.physical_quantity(law)?
             {
                 return Ok((None, true));
             }

@@ -41,7 +41,9 @@ pub struct LocalPath {
     pub destination: usize,
     pub weight: Affine,
     pub fills: Vec<super::wealth::FillLeg>,
-    pub settled_cash: f64,
+    /// Cash jump settled on this physical path. Funding uses the signed
+    /// `-q*M*F` affine form when a settlement path is present.
+    pub settled_cash: Affine,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,14 +55,9 @@ pub struct JointWealthAttachment {
     pub wealth: super::wealth::LinearWealth,
     pub paths: Vec<LocalPath>,
 }
-/// Adverse selection of one own-fill label (audit C3): the self-financing
-/// wealth of the fill is booked against the mark displaced to
-/// `mark * (1 + side * displacement_bp / 10^4)` (see
-/// `joint::adverse_selection`), i.e. the post-fill reset of the mark used
-/// to value the fill. `displacement_bp` is the conservative
-/// (worst-horizon lower bound) displacement of the estimate's from-fill
-/// table for the cell of the fill, positive in the order's favour; it is
-/// written by `calibrate-release` from the estimate, not by hand.
+/// Conditional markout evidence for an own-fill label. Production joint
+/// wealth settles at the public mark. The generated risk budget reserves
+/// for adverse markout separately from that self-financing transition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdverseSelectionReset {
@@ -642,21 +639,9 @@ impl Program {
                 .get_mut(attachment.mode)
                 .ok_or("local economics mode absent")?
                 .wealth
-                .push((attachment, displacement.get(&key).copied()));
+                .push((attachment, if self.joint.is_some() { None } else { displacement.get(&key).copied() }));
         }
         drop(economic_labels);
-        if self.joint.is_some() && let Some(adverse) = &self.adverse_selection {
-            let axis = compiler
-                .mark_axis()
-                .ok_or("joint adverse price reset requires official MarkPrice")?;
-            for reset in &adverse.resets {
-                attachments
-                    .get_mut(reset.mode)
-                    .ok_or("joint adverse mark mode absent")?
-                    .displacements
-                    .push((reset, axis));
-            }
-        }
         for attachment in &self.memory {
             attachments
                 .get_mut(attachment.mode)
@@ -1023,10 +1008,8 @@ impl Program {
     /// official mark there must be the identity (scale 1, shift 0, no
     /// coupling): the displacement is defined once.
     ///
-    /// The factor values the fill against the displaced mark. Joint model
-    /// construction then applies the identical jump to the physical MarkPrice
-    /// and all derived quote edges. Dense diagnostics retain their historical
-    /// reward-only scenario and cannot become a production release.
+    /// Only the separate dense diagnostic uses a displaced valuation.
+    /// A production joint fill cannot move the external mark.
     #[allow(clippy::type_complexity)]
     fn adverse_selection_factors(
         &self,

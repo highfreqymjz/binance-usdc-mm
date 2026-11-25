@@ -338,6 +338,7 @@ impl CommandSupport {
                 model,
                 law,
                 configuration.mode,
+                crate::joint::parametric::CatalogTransport::from_mode(&law.catalog[configuration.mode]),
                 &configuration.orders,
                 &configuration.commands,
                 prior,
@@ -427,13 +428,12 @@ impl CommandSupport {
         }
         let mut edges = Vec::new();
         for &(mode, index) in &active.locations {
-            let binding = law.local_binding(mode, index, status)
-                .ok_or("omitted local command phase map is incomplete")?;
+            let (destination, transport) = law.local_transport(mode, index, status)?;
             edges.push(Edge {
                 source: mode,
-                destination: binding.reset.mode,
-                commands: binding.destination_commands.clone(),
-                slots: binding.destination_slots.clone(),
+                destination,
+                commands: transport.destination_commands,
+                slots: transport.destination_slots,
                 activation: None,
                 install_orders: true,
             });

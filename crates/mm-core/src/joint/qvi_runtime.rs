@@ -157,6 +157,8 @@ pub enum FeatureObservation {
     /// the coordinate. Between receipts the model holds its own propagation,
     /// which is never compared against the receipt.
     Conditioned,
+    /// A received depth covariate, held until the next source packet.
+    ExternalDepth,
 }
 /// Received value of every feature in `features` (None for unobserved
 /// resources): what the live kernel conditions on, and what the training
@@ -166,28 +168,22 @@ pub fn observed_values(
     state: &EngineState,
     delivered: &Delivered,
 ) -> Result<Vec<Option<f64>>> {
+    let active = super::parametric::ActiveOrders::from_state(state)?;
+    let command_prices = if features.iter().any(|feature| matches!(feature, Feature::CommandPrice { .. })) {
+        super::parametric::Execution::pending_command_prices(state)?
+    } else {
+        Vec::new()
+    };
     let mut values = Vec::with_capacity(features.len());
     for feature in features {
         let observed = match feature {
-            Feature::SlotPrice { side, index } => super::parametric::Slot {
-                side: *side,
-                index: *index,
-            }
-            .order(state)
-            .ok()
-            .map(|(id, _)| {
-                super::parametric::known_order_price(state, id)
-                    .map(|price| price as f64 / state.config.contract.units().tick as f64)
-            })
-            .transpose()?,
+            Feature::SlotPrice { side, index } => active.order(*side, *index)
+                .map(|(id, _)| super::parametric::known_order_price(state, id)
+                    .map(|price| price as f64 / state.config.contract.units().tick as f64))
+                .transpose()?,
             Feature::SlotUnfilledLots { side, index } => Some(
-                super::parametric::Slot {
-                    side: *side,
-                    index: *index,
-                }
-                .order(state)
-                .map_or(0., |(_, o)| {
-                    (o.order.total - o.order.filled) as f64
+                active.order(*side, *index).map_or(0.0, |(_, order)| {
+                    (order.order.total - order.order.filled) as f64
                         / state.config.contract.units().lot as f64
                 }),
             ),
@@ -241,7 +237,7 @@ pub fn observed_values(
                 }))
             }
             Feature::CommandPrice { index } => {
-                super::parametric::Execution::pending_command_price(state, *index)?
+                command_prices.get(*index).copied().flatten()
             }
             Feature::IntentAge { command_id } => {
                 Some(if let Some(intent) = state.commands.get(command_id) {
@@ -265,12 +261,7 @@ pub fn observed_values(
                     .ok_or("official mark evidence missing")?
                     .price_atoms as f64
                     / tick;
-                let live = super::parametric::Slot {
-                    side: *side,
-                    index: *rank,
-                }
-                .order(state)
-                .ok()
+                let live = active.order(*side, *rank)
                 .map(|(id, _)| super::parametric::known_order_price(state, id))
                 .transpose()?;
                 let price = match live {
@@ -545,9 +536,6 @@ pub struct JointExitRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointExitTailContract {
-    /// First settlement outside the generated funding law, on the release clock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_unmodeled_funding_ns: Option<u64>,
     pub maximum_states: usize,
     pub maximum_outcomes: usize,
     pub maximum_iterations: usize,
@@ -1741,11 +1729,7 @@ impl FiniteJointProof {
     ) -> Result<Option<JointPosterior>> {
         if kernel.law.path_risk.is_some()
             || kernel.law.request_headroom_axis.is_some()
-            || kernel
-                .law
-                .local_execution
-                .iter()
-                .any(|edge| edge.mode == state.known_mode)
+            || !state.known_commands.is_empty()
             || kernel.model.hidden_states != 1
             || state.branches.len() != 1
             || state.branches[0].mass != 1.0
@@ -1951,14 +1935,6 @@ impl FiniteJointProof {
             let Some(row) = rows.get(&rule.action_id) else {
                 return Ok(None);
             };
-            // An exponential holding time has positive survival at every finite
-            // settlement date. An absorbing embedded chain proves eventual exit
-            // but cannot price that settlement without its cash-flow law.
-            if tail.first_unmodeled_funding_ns.is_some() && state.branches.iter().any(|branch| {
-                kernel.law.catalog[branch.state.mode].inventory_lots != 0
-            }) {
-                return Ok(None);
-            }
             tail_edges = tail_edges
                 .checked_add(row.rates.len())
                 .ok_or(qvi::COMPUTE_DEADLINE)?;
@@ -2143,7 +2119,7 @@ impl Artifact {
         {
             return Err("execution catalog, joint law and model disagree on the states".into());
         }
-        let extension = generated::extend_frontier(recipe, catalog, &requested, capacity)?;
+        let extension = generated::extend_frontier(recipe, catalog, &requested, capacity, law.fifo.is_none())?;
         let (release_sha256, release_model_version) = self.identity()?;
         let release_kernel_version = self.current_joint_kernel_version()?;
         let mut data = self.data.clone();
@@ -2166,8 +2142,18 @@ impl Artifact {
             law.sweep_masses.extend(masses);
             law.other_events.extend(rows.others);
             law.interventions.extend(rows.interventions);
-            law.command_activations.extend(rows.activations);
-            law.local_execution.extend(rows.local_execution);
+            if law.fifo.as_ref().is_none_or(|p| p.activation_rates.is_empty()) {
+                let generator = &recipe.generator;
+                let normal: Vec<_> = generator.hypotheses.iter()
+                    .map(|theta| 1.0 / (generator.activation_seconds * theta.delay_multiplier)).collect();
+                let amend = generator.joint.as_ref().and_then(|joint| joint.amend_cancellation.as_ref())
+                    .map_or(&[][..], |amend| amend.activation_rates_per_theta.as_slice());
+                let state = &law.catalog[mode];
+                law.command_activations.extend(super::belief_qvi::command_activations(
+                    mode, &state.sides, &state.commands, &normal, amend,
+                    [generator.best_price_axis(-1), generator.best_price_axis(1)],
+                ));
+            }
             law.order_price_fields[mode] = rows.order_price_fields;
             law.command_price_fields[mode] = rows.command_price_fields;
             execution.templates.retain(|template| template.mode != mode);
@@ -2181,8 +2167,7 @@ impl Artifact {
             if !(rows.physical.is_empty()
                 && rows.others.is_empty()
                 && rows.interventions.is_empty()
-                && rows.activations.is_empty()
-                && rows.local_execution.is_empty())
+                )
             {
                 return Err("a new frontier row carries compiled transitions".into());
             }
@@ -2511,6 +2496,16 @@ impl Artifact {
         if let Some(risk) = &mut risk_semantics {
             risk.mandate.exit_policy = None;
         }
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum PhysicalLawIdentity<'a> {
+            Rows(&'a imbl::Vector<super::belief_qvi::CommandActivationBinding>),
+            Conditional(&'a imbl::Vector<super::belief_qvi::CommandActivationBinding>, &'a super::market::FifoParameters),
+        }
+        let physical_law = match &runtime.law.fifo {
+            Some(params) => PhysicalLawIdentity::Conditional(&runtime.law.command_activations, params),
+            None => PhysicalLawIdentity::Rows(&runtime.law.command_activations),
+        };
         let policy = controller::fingerprint(&(
             "approved-joint-exit-policy-v5-held-flow",
             self.time_origin_ns,
@@ -2522,7 +2517,7 @@ impl Artifact {
             &runtime.law.catalog,
             (
                 &runtime.law.delivery,
-                &runtime.law.command_activations,
+                physical_law,
                 &runtime.law.local_execution,
                 &runtime.law.order_price_fields,
                 &runtime.law.command_price_fields,
@@ -2536,10 +2531,11 @@ impl Artifact {
             &self.model.risk_budgets,
             &self.contract_hash,
         ))?;
-        match contract.tail.as_ref().and_then(|tail| tail.first_unmodeled_funding_ns) {
-            Some(boundary) => controller::fingerprint(&(policy, "first-unmodeled-funding-ns", boundary)),
-            None => Ok(policy),
-        }
+        let policy = match &runtime.law.fifo {
+            Some(fifo) => controller::fingerprint(&(policy, fifo))?,
+            None => policy,
+        };
+        Ok(policy)
     }
     fn joint_contract_hash(&self, runtime: &JointRuntime) -> Result<String> {
         controller::fingerprint(&(
@@ -2668,16 +2664,6 @@ impl Artifact {
             return Err("invalid fixed terminal disposal horizon/capacity".into());
         }
         self.model_deadline_ns(contract.dispose_until)?;
-        if let Some(funding) = contract.tail.as_ref().and_then(|t| t.first_unmodeled_funding_ns)
-            && self.model_deadline_ns(contract.dispose_until)? >= funding
-        {
-            return Err("finite disposal horizon reaches the first unmodeled funding settlement".into());
-        }
-        if self.model.identity.venue.eq_ignore_ascii_case("binance")
-            && contract.tail.as_ref().is_some_and(|tail| tail.first_unmodeled_funding_ns.is_none())
-        {
-            return Err("Binance exit tail lacks its first unmodeled funding settlement".into());
-        }
         if contract.tail.as_ref().is_some_and(|tail| {
             tail.maximum_states == 0
                 || tail.maximum_outcomes == 0
@@ -2802,6 +2788,8 @@ impl Artifact {
             let prefix = self.model.hidden_states - 1;
             for branch in &mut p.branches {
                 branch.state.mode = information.mode;
+                branch.load_execution(&runtime.law)?;
+                branch.inventory_atoms = Some(state.ledger.position);
                 let mut coordinates = information.coordinates.clone();
                 coordinates[..prefix].copy_from_slice(&branch.state.coordinates[..prefix]);
                 branch.state.coordinates = coordinates;
@@ -2820,7 +2808,7 @@ impl Artifact {
             // either, even if the public projection and clock happen to match.
             for branch in &mut posterior.branches {
                 let quantity =
-                    super::belief_qvi::path_risk::quantity(&runtime.law, branch.state.mode)?;
+                    branch.physical_quantity(&runtime.law)?;
                 branch.path_risk = Some(root_path_risk(contract, state, time, quantity)?);
             }
         }
@@ -3273,6 +3261,17 @@ impl Artifact {
                 Some(proof) => Ok(Some(proof)),
             },
         };
+        let prefix = self.model.hidden_states.checked_sub(1).ok_or("empty theta support")?;
+        let (external_depth, modeled): (Vec<_>, Vec<_>) = observed.iter().copied().partition(
+            |&(axis, _)| axis.checked_sub(prefix)
+                .and_then(|index| self.binding.observation.get(index))
+                .is_some_and(|rule| matches!(rule, FeatureObservation::ExternalDepth)),
+        );
+        if !external_depth.is_empty() && !observation.identity().is_some_and(|identity|
+            identity.source.ends_with("/public/depth"))
+        {
+            return Err("external depth requires a depth receipt".into());
+        }
         let mut transition = self.joint_kernel(runtime)
             .condition_canonical_received_with_projection(
                 prior,
@@ -3280,7 +3279,7 @@ impl Artifact {
                 observation,
                 self.time_origin_ns,
                 known_mode,
-                observed,
+                &modeled,
                 super::belief_qvi::projection::ProjectionMode::Bounded(
                     record.and_then(|record| record.support_projection),
                 ),
@@ -3294,6 +3293,15 @@ impl Artifact {
                         .as_ref()
                         .ok_or("joint observation lacks execution catalog")?;
                     let project = |next: &mut JointPosterior| {
+                        for &(axis, value) in &external_depth {
+                            let valid = match self.binding.features.get(axis - prefix) {
+                                Some(Feature::DepthImbalance { .. }) => (-1.0..=1.0).contains(&value),
+                                Some(Feature::BestBid | Feature::BestAsk) => value.is_finite() && value > 0.0 && value.fract() == 0.0,
+                                _ => false,
+                            };
+                            if !valid { return Err("invalid external book observation".into()); }
+                            next.receive_book_coordinate(axis, value)?;
+                        }
                         execution.bind_joint_execution(state, &self.binding.features, next)?;
                         self.invalidate_unbounded_account_margin(runtime, state, next)
                     };
@@ -3436,13 +3444,7 @@ impl Artifact {
             return Err("joint posterior has not consumed current evidence".into());
         }
         let mut projection = self.model.known_projection(posterior)?;
-        let signature = self.execution_signature(state)?;
-        projection.mode = self
-            .binding
-            .mode_signatures
-            .iter()
-            .position(|s| s == &signature)
-            .ok_or("known execution state outside joint catalog")?;
+        projection.mode = self.known_execution_mode(state, posterior.known_mode)?;
         let offset = self
             .model
             .hidden_states
@@ -3487,6 +3489,18 @@ impl Artifact {
         self.joint_projection(state, posterior, delivered)
     }
     /// Discrete authoritative execution signature the binding's modes refer to.
+    pub(crate) fn known_execution_mode(&self, state: &EngineState, previous: usize) -> Result<usize> {
+        let signature = self.execution_signature(state)?;
+        if self.binding.mode_signatures.get(previous) == Some(&signature) {
+            return Ok(previous);
+        }
+        let mode = self.joint.law.mode_for_signature(&signature)
+            .filter(|&mode| self.binding.mode_signatures.get(mode) == Some(&signature))
+            .or_else(|| self.binding.mode_signatures.iter().position(|value| value == &signature))
+            .ok_or("known execution state outside joint catalog")?;
+        Ok(mode)
+    }
+
     pub fn execution_signature(&self, state: &EngineState) -> Result<String> {
         if let Some(execution) = &self.execution {
             execution.signature(state, &self.binding.features)
@@ -4950,6 +4964,7 @@ impl Artifact {
                     !tolerance.is_finite() || *tolerance < 0.0
                 }
                 FeatureObservation::Conditioned => unobserved,
+                FeatureObservation::ExternalDepth => !matches!(feature, Feature::DepthImbalance { .. } | Feature::BestBid | Feature::BestAsk),
             };
             if invalid {
                 return Err("invalid feature observation contract".into());

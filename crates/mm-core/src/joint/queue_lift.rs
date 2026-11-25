@@ -12,18 +12,10 @@ pub fn topology_key(market: &Market) -> Result<String> {
     market.normalize_public_depth()?;
     market.time = 0.0;
     market.trades.clear();
-    let ids: std::collections::BTreeSet<_> = market
-        .fills
-        .iter()
-        .map(|f| f.key.id)
-        .chain(market.initial_cumulative.keys().copied())
-        .collect();
-    let cumulative = ids
-        .into_iter()
-        .map(|id| Ok((id, market.cumulative(id)?)))
-        .collect::<Result<_>>()?;
-    market.initial_cumulative = cumulative;
-    market.fills.clear();
+    for fill in market.fills.drain(..) {
+        let total = market.initial_cumulative.entry(fill.key.id).or_default();
+        *total = total.checked_add(fill.quantity).ok_or("cumulative fill overflow")?;
+    }
     for level in market.bids.values_mut().chain(market.asks.values_mut()) {
         for segment in &mut level.segments {
             if let Owner::External { born } = &mut segment.owner {

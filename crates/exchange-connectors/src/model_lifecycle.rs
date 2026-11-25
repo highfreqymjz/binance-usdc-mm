@@ -439,22 +439,6 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
         .map_err(|e| format!("lifecycle mandate (seed fields): {e}"))?;
     let (seed, catalog) = crate::release_builder::joint_seed_from_state(&request, state)?;
     let object = value.as_object_mut().ok_or("mandate must be a JSON object")?;
-    // The venue's own next funding settlement, when the mandate leaves it to
-    // the observed forecast. The generator refuses a T at or after it.
-    if object.get("next_funding_ns").is_none_or(serde_json::Value::is_null) {
-        let forecast = state
-            .funding_forecast
-            .as_ref()
-            .ok_or("no funding forecast observed: next funding settlement unknown")?;
-        object.insert(
-            "next_funding_ns".into(),
-            forecast
-                .next_funding_ms
-                .checked_mul(1_000_000)
-                .ok_or("funding time overflow")?
-                .into(),
-        );
-    }
     // Market volume in front of an order behind the touch, measured from
     // the committed book at the seed state when the mandate asks for it.
     if let Some(levels) = object.remove("depth_ahead_levels") {

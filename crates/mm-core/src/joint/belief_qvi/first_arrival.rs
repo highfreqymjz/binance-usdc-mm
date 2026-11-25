@@ -968,11 +968,18 @@ impl JointKernel<'_> {
                             hidden = hidden.add(rate(field)?)?;
                         }
                     }
+                    let fifo = self.law.fifo.as_ref().filter(|params| params.flow == flow);
+                    if let Some(params) = fifo {
+                        let scale = Interval::point(self.law.intensity_scales.get(i).copied().unwrap_or(1.0));
+                        for channel in &params.rates {
+                            hidden = hidden.add(rate(channel)?.mul(scale)?)?;
+                        }
+                    }
                     for mark in &f.observations {
-                        let physical = self
-                            .law
-                            .events_of(point.state.mode)
-                            .find(|(_, e)| e.flow == flow && e.label == mark.label);
+                        let physical = self.law.physical_event(point.state.mode, flow, &mark.label);
+                        if fifo.is_some() && physical.is_some_and(|(_, row)| row.sweep.is_some()) {
+                            continue;
+                        }
                         // Moving price guards may change inside the tube; a
                         // disabled endpoint cannot exclude that physical jump.
                         let variable_guard = physical.is_some_and(|(_, e)| {
@@ -1233,7 +1240,7 @@ impl JointKernel<'_> {
                         add_weighted_moment(&mut destination.pre_wealth, w, running);
                         if let Some(mark) = self.mark_wealth {
                             let axis = mark.mark_axis;
-                            let inventory = self.law.catalog[point.state.mode].inventory_lots;
+                            let inventory = point.inventory_lots(self.law)?;
                             let move_wealth = || -> Option<Interval> {
                                 if inventory == 0 || dt == 0.0 {
                                     return Some(zero);
@@ -1549,7 +1556,7 @@ impl JointKernel<'_> {
                         .ok_or("missing inventory first-hit resources")?;
                     if resources.at_seconds != prior.time
                         || resources.quantity_atoms
-                            != super::path_risk::quantity(self.law, point.state.mode)?
+                            != point.physical_quantity(self.law)?
                     {
                         return Err("inventory first-hit physical anchor mismatch".into());
                     }

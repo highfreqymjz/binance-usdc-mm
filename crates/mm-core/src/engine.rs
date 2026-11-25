@@ -1453,13 +1453,7 @@ impl State {
             &input.support,
             input.maximum_market_age_ns,
         )?;
-        let signature = artifact.execution_signature(self)?;
-        let known_mode = artifact
-            .binding
-            .mode_signatures
-            .iter()
-            .position(|mode| mode == &signature)
-            .ok_or("joint known execution outside released catalog")?;
+        let known_mode = artifact.known_execution_mode(self, prior.known_mode)?;
         let observed = artifact.received_joint_coordinates(self, &delivered, &input.observation)?;
         let transition = artifact.condition_joint_observation(
             self,

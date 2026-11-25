@@ -7,10 +7,11 @@ use std::fmt::Write as _;
 
 // Atom iteration and the representative of proportional theta measures affect
 // numerical replay and persisted value artifacts, even with no wire change.
-pub(super) const KEY_VERSION: &str = "joint-posterior-key-v7-pgf-derivative-products-cme";
+pub(super) const KEY_VERSION: &str = "joint-posterior-key-v10-execution-state";
 
 #[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PhysicalKey {
+    inventory_atoms: Option<i64>,
     mode: usize,
     coordinates: Vec<u64>,
     theta: Vec<(u64, i32)>,
@@ -26,6 +27,7 @@ struct PhysicalKey {
 /// posterior has the same wire schema.
 #[derive(Serialize)]
 struct ExecutionKey<'a> {
+    execution: &'a Option<std::sync::Arc<super::super::parametric::CatalogState>>,
     path_risk: &'a Option<crate::risk::PathRiskState>,
     pending: PendingKey<'a>,
     order_keys: &'a [Option<JointOrderBinding>],
@@ -124,6 +126,7 @@ struct ConditionalGroup {
 }
 
 struct ExecutionContext {
+    execution: Option<std::sync::Arc<super::super::parametric::CatalogState>>,
     path_risk: Option<crate::risk::PathRiskState>,
     pending: Vec<PendingNotification>,
     order_keys: Vec<Option<JointOrderBinding>>,
@@ -134,6 +137,7 @@ struct ExecutionContext {
 }
 
 struct PhysicalAtom {
+    inventory_atoms: Option<i64>,
     mass: f64,
     theta: ThetaMeasure,
     state: State,
@@ -141,8 +145,6 @@ struct PhysicalAtom {
     accrued_wealth: f64,
     wealth_is_mean: bool,
     accrued_wealth_bounds: Interval,
-    reward_moment: f64,
-    reward_correction: f64,
     covariance: Option<BranchCovariance>,
     unnotified: Vec<UnnotifiedPublic>,
 }
@@ -154,6 +156,8 @@ impl PhysicalAtom {
             message.occurred_at = time;
         }
         JointBranch {
+            execution: execution.execution.clone(),
+            inventory_atoms: self.inventory_atoms,
             mass: self.mass + correction,
             theta: self.theta,
             path_risk: execution.path_risk.clone(),
@@ -170,6 +174,30 @@ impl PhysicalAtom {
             covariance: self.covariance,
             unnotified: self.unnotified,
         }
+    }
+}
+
+impl JointPosterior {
+    /// A fresh depth packet supplies this covariate to every execution hypothesis
+    /// after the preceding interval has been filtered at its previous value.
+    pub(crate) fn receive_book_coordinate(&mut self, axis: usize, value: f64) -> Result<()> {
+        *self.known_coordinates.get_mut(axis).ok_or("depth axis missing")? = value;
+        for branch in &mut self.branches {
+            if branch.covariance.as_ref().is_some_and(|c| c.axes.contains(&axis)) {
+                return Err("received external depth has latent covariance".into());
+            }
+            *branch.state.coordinates.get_mut(axis).ok_or("branch depth axis missing")? = value;
+            if let Some(risk) = &mut branch.path_risk {
+                if let Some(tube) = &mut risk.physical_coordinate_tube {
+                    *tube.get_mut(axis).ok_or("risk depth axis missing")? =
+                        crate::risk::PathInterval::point(value);
+                }
+                if let Some(reference) = &mut risk.physical_coordinate_reference {
+                    *reference.get_mut(axis).ok_or("risk depth reference missing")? = value;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -315,6 +343,8 @@ impl JointBranchMeasure {
         }
 
         let JointBranch {
+            execution,
+            inventory_atoms,
             mass: _,
             theta,
             path_risk,
@@ -334,6 +364,7 @@ impl JointBranchMeasure {
         if !accrued_wealth.is_finite() || coordinates.iter().any(|x| !x.is_finite()) {
             return Err("nonfinite physical coordinate or wealth in posterior key".into());
         }
+        self.physical_key.inventory_atoms = *inventory_atoms;
         self.physical_key.mode = *mode;
         self.physical_key.coordinates.clear();
         self.physical_key
@@ -356,6 +387,7 @@ impl JointBranchMeasure {
         serde_json::to_writer(
             &mut self.context_key,
             &ExecutionKey {
+                execution,
                 path_risk,
                 pending: PendingKey(pending),
                 order_keys,
@@ -375,42 +407,12 @@ impl JointBranchMeasure {
                 return Err("ambiguous path risk identity in posterior key".into());
             }
             if let Some((existing, correction)) = group.atoms.get_mut(&self.physical_key) {
-                let old_mass = existing.mass + *correction;
-                let incoming_reward = branch.mass * branch.accrued_wealth;
-                if !incoming_reward.is_finite()
-                    || branch.mass != 0.0 && branch.accrued_wealth != 0.0 && incoming_reward == 0.0
-                {
-                    return Err("additive reward moment outside numeric support".into());
-                }
-                let total_reward = existing.reward_moment + incoming_reward;
-                let reward_lost = if existing.reward_moment.abs() >= incoming_reward.abs() {
-                    (existing.reward_moment - total_reward) + incoming_reward
-                } else {
-                    (incoming_reward - total_reward) + existing.reward_moment
-                };
-                let reward_correction = existing.reward_correction + reward_lost;
-                let total_mass = old_mass + branch.mass;
-                let reward_mean = if existing.accrued_wealth == branch.accrued_wealth {
-                    existing.accrued_wealth
-                } else {
-                    (total_reward + reward_correction) / total_mass
-                };
-                if !total_reward.is_finite()
-                    || !reward_correction.is_finite()
-                    || !reward_mean.is_finite()
-                {
-                    return Err("additive reward moment overflow".into());
-                }
-                let old_weight =
-                    Interval::point(existing.mass).add(Interval::point(*correction))?;
-                let incoming_weight = Interval::point(branch.mass);
-                let reward_bounds = old_weight
-                    .mul(existing.accrued_wealth_bounds)?
-                    .add(incoming_weight.mul(branch.accrued_wealth_bounds)?)?
-                    .div_positive(old_weight.add(incoming_weight)?)?;
-                let wealth_is_mean = existing.wealth_is_mean
-                    || branch.wealth_is_mean
-                    || existing.accrued_wealth != branch.accrued_wealth;
+                // The key includes nominal wealth. Enclose both histories.
+                existing.accrued_wealth_bounds.lower = existing.accrued_wealth_bounds.lower
+                    .min(branch.accrued_wealth_bounds.lower);
+                existing.accrued_wealth_bounds.upper = existing.accrued_wealth_bounds.upper
+                    .max(branch.accrued_wealth_bounds.upper);
+                existing.wealth_is_mean |= branch.wealth_is_mean;
                 let mass = existing.mass + branch.mass;
                 if !mass.is_finite() {
                     return Err("joint branch mass overflow".into());
@@ -445,21 +447,6 @@ impl JointBranchMeasure {
                     existing.mass = mass;
                     *correction = next_correction;
                 }
-                existing.accrued_wealth = reward_mean;
-                existing.wealth_is_mean = wealth_is_mean;
-                existing.accrued_wealth_bounds = Interval {
-                    lower: reward_bounds.lower.min(reward_mean),
-                    upper: reward_bounds.upper.max(reward_mean),
-                };
-                if self.projection.is_some() {
-                    // The retained mass is a submeasure. Use the same
-                    // conditional reward mean for its represented part.
-                    existing.reward_moment = existing.mass * reward_mean;
-                    existing.reward_correction = 0.0;
-                } else {
-                    existing.reward_moment = total_reward;
-                    existing.reward_correction = reward_correction;
-                }
                 // Do not synthesize/round a new theta vector. Either representative
                 // has the same ratios and exact guard signs. Choose deterministically.
                 if branch
@@ -493,11 +480,8 @@ impl JointBranchMeasure {
                 return Err(self.capacity_error(&branch));
             }
         }
-        let reward_moment = branch.mass * branch.accrued_wealth;
-        if !reward_moment.is_finite() || branch.accrued_wealth != 0.0 && reward_moment == 0.0 {
-            return Err("additive reward moment outside numeric support".into());
-        }
         let atom = PhysicalAtom {
+            inventory_atoms: branch.inventory_atoms,
             mass: branch.mass,
             theta: branch.theta,
             state: branch.state,
@@ -505,8 +489,6 @@ impl JointBranchMeasure {
             accrued_wealth: branch.accrued_wealth,
             wealth_is_mean: branch.wealth_is_mean,
             accrued_wealth_bounds: branch.accrued_wealth_bounds,
-            reward_moment,
-            reward_correction: 0.0,
             covariance: branch.covariance,
             unnotified: branch.unnotified,
         };
@@ -515,6 +497,7 @@ impl JointBranchMeasure {
             .entry(self.context_key.clone())
             .or_insert_with(|| ConditionalGroup {
                 execution: ExecutionContext {
+                    execution: branch.execution,
                     path_risk: branch.path_risk,
                     pending: branch.pending,
                     order_keys: branch.order_keys,

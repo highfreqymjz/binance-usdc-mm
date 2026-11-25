@@ -1,7 +1,7 @@
 //! Materialize the economic and Hawkes rows of one execution state.
 //! Destination inventories are supplied by the caller's execution catalog.
 use super::{
-    AdverseSelectionReset, JointWealthAttachment, MemoryAttachment, ModeSpec, contract_fills,
+    JointWealthAttachment, MemoryAttachment, ModeSpec, contract_fills,
 };
 use crate::joint::{
     belief_qvi::{self, Affine, FlowSpec, MarkedObservation, Mode},
@@ -28,7 +28,6 @@ impl ModeSpec {
 #[derive(Default)]
 pub(in crate::joint) struct Attachments<'a> {
     pub wealth: Vec<(&'a JointWealthAttachment, Option<f64>)>,
-    pub displacements: Vec<(&'a AdverseSelectionReset, usize)>,
     pub memory: Vec<&'a MemoryAttachment>,
 }
 
@@ -57,13 +56,6 @@ fn mark_mut<'a>(flow: &'a mut FlowSpec, label: &str) -> Result<&'a mut MarkedObs
 }
 
 impl Compiler<'_> {
-    pub(in crate::joint) fn mark_axis(&self) -> Option<usize> {
-        self.features
-            .iter()
-            .position(|f| matches!(f, Feature::MarkPrice))
-            .map(|index| self.hidden_states - 1 + index)
-    }
-
     pub(in crate::joint) fn compile(
         &self,
         mode: &mut Mode,
@@ -74,9 +66,6 @@ impl Compiler<'_> {
         for (attachment, displacement) in rows.wealth {
             let contract = contract.ok_or("local economics requires explicit contract units")?;
             self.attach_wealth(mode, contract, attachment, displacement, &inventory)?;
-        }
-        for (reset, axis) in rows.displacements {
-            self.attach_mark_displacement(mode, reset, axis)?;
         }
         for attachment in rows.memory {
             attach_memory(mode, attachment)?;
@@ -166,7 +155,7 @@ impl Compiler<'_> {
                 inventory,
                 &mark_after,
                 &fills,
-                path.settled_cash,
+                &path.settled_cash,
             )?;
             let rate = mark
                 .kernel
@@ -183,42 +172,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Apply the same mark jump used to value the path to its successor.
-    fn attach_mark_displacement(
-        &self,
-        mode: &mut Mode,
-        reset: &AdverseSelectionReset,
-        mark_axis: usize,
-    ) -> Result<()> {
-        let mark = mark_mut(flow_mut(mode, &reset.flow)?, &reset.label)?;
-        let offset = self.hidden_states - 1;
-        if mark.reset.scale[mark_axis] != 1.0
-            || mark.reset.shift[mark_axis] != 0.0
-            || mark
-                .reset
-                .couplings
-                .get(mark_axis)
-                .is_some_and(|row| row.iter().any(|v| *v != 0.0))
-        {
-            return Err("joint adverse mark displacement is already in the physical reset".into());
-        }
-        let delta = crate::joint::adverse_selection::fill_mark_displacement(
-            reset.side,
-            reset.displacement_bp,
-        )?;
-        mark.reset.scale[mark_axis] += delta;
-        if delta != 0.0 {
-            if mark.reset.couplings.is_empty() {
-                mark.reset.couplings = vec![vec![0.0; self.dimension]; self.dimension];
-            }
-            for (i, feature) in self.features.iter().enumerate() {
-                if let Feature::QuoteEdge { side, .. } = feature {
-                    mark.reset.couplings[offset + i][mark_axis] += f64::from(*side) * delta;
-                }
-            }
-        }
-        Ok(())
-    }
+
 }
 
 fn attach_memory(mode: &mut Mode, attachment: &MemoryAttachment) -> Result<()> {

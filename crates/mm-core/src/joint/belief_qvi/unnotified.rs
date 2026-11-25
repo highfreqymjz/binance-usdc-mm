@@ -96,21 +96,38 @@ impl JointBranch {
         if self.unnotified.is_empty() {
             return Ok(());
         }
-        let labels = law.cache.anonymous_public_labels.get_or_init(|| {
-            law.events
-                .iter()
-                .filter_map(|event| {
-                    anonymous_label(law, event).map(|(label, sweep)| (label.to_owned(), sweep))
-                })
-                .collect()
-        });
+        let supported = |u: &UnnotifiedPublic| {
+            if let (Some(params), Some(sweep)) = (&law.fifo, u.sweep) {
+                let (prefix, channel) = match sweep.side {
+                    1 => ("tb:v", 0),
+                    -1 => ("ts:v", 1),
+                    _ => return false,
+                };
+                if sweep.channel != channel || sweep.lower < 1 || sweep.upper.is_some_and(|hi| hi < sweep.lower) {
+                    return false;
+                }
+                return u.label.strip_prefix(prefix).and_then(|bin| bin.parse::<usize>().ok())
+                    .and_then(|bin| params.cells[channel].get(bin))
+                    .is_some_and(|cells| cells.iter().any(|cell| cell.lower <= sweep.lower
+                        && cell.upper.is_none_or(|end| sweep.upper.is_some_and(|hi| hi <= end))));
+            }
+            law.cache.anonymous_public_labels.get_or_init(|| {
+                law.events
+                    .iter()
+                    .filter(|event| law.fifo.is_none() || event.sweep.is_none())
+                    .filter_map(|event| {
+                        anonymous_label(law, event).map(|(label, sweep)| (label.to_owned(), sweep))
+                    })
+                    .collect()
+            }).contains(&(u.label.clone(), u.sweep))
+        };
         if self.unnotified.windows(2).any(|w| {
             (&w[0].label, w[0].sweep, w[0].presence_bits)
                 >= (&w[1].label, w[1].sweep, w[1].presence_bits)
         }) || self.unnotified.iter().any(|u| {
             u.count == 0
                 || !(u.presence() > 0.0 && u.presence() <= 1.0)
-                || !labels.contains(&(u.label.clone(), u.sweep))
+                || !supported(u)
         }) {
             return Err("invalid anonymous public receipt counts".into());
         }

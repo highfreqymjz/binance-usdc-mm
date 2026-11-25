@@ -59,7 +59,8 @@ pub(super) fn independent_gaussian_generator(
     flow: &str,
     prior: &JointPosterior,
 ) -> Result<bool> {
-    if kernel.law.path_risk.is_some()
+    if kernel.law.fifo.as_ref().is_some_and(|params| params.flow == flow)
+        || kernel.law.path_risk.is_some()
         || !kernel.model.risk_budgets.is_empty()
         || kernel.mark_wealth.is_some()
         || !kernel.observation.clock_axes.is_empty()

@@ -14,6 +14,16 @@ mod command_support;
 pub use slot_moment::SlotMoment;
 pub use command_support::CommandSupport;
 
+impl JointLaw {
+    pub(super) fn sweep_slot_bound(&self, mode: usize, side: i8) -> Option<u32> {
+        use super::super::parametric::{OrderPending, SideState};
+        let orders = self.catalog.get(mode)?.sides.iter().filter(|(s, order)| {
+            *s == side && matches!(order, SideState::Order { pending, .. } if !matches!(pending, OrderPending::Reduce(_)))
+        }).count();
+        u32::try_from(orders).ok()?.checked_add(1)
+    }
+}
+
 impl PhysicalEventBinding {
     pub(super) fn delivery_slot_births(&self) -> Option<usize> {
         self.fill_legs
@@ -91,6 +101,10 @@ pub struct ConditionalCmeNotification {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConditionalCmeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<std::sync::Arc<super::super::parametric::CatalogState>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_atoms: Option<i64>,
     pub theta: ThetaMeasure,
     pub path_risk: Option<crate::risk::PathRiskState>,
     pub state: State,
@@ -113,6 +127,8 @@ impl ConditionalCmeState {
     /// Delivery rates use the phase. The occurrence timestamp is diagnostic.
     pub(crate) fn into_branch(self, mass: f64, diagnostic_time: f64) -> JointBranch {
         JointBranch {
+            execution: self.execution,
+            inventory_atoms: self.inventory_atoms,
             mass,
             theta: self.theta,
             path_risk: self.path_risk,
@@ -146,6 +162,8 @@ impl ConditionalCmeState {
 
     pub(crate) fn from_branch(branch: JointBranch, mass: Interval) -> Self {
         Self {
+            execution: branch.execution,
+            inventory_atoms: branch.inventory_atoms,
             theta: branch.theta,
             path_risk: branch.path_risk,
             state: branch.state,
@@ -1160,6 +1178,19 @@ impl JointKernel<'_> {
                 domain.select(i);
                 let abs = |v: Interval| Interval::point(v.lower.abs().max(v.upper.abs()));
                 let mut row = abs(domain.range(&f.wealth_rate[i])?);
+                let fifo = self.law.fifo.as_ref().filter(|params| params.flow == flow);
+                if let Some(params) = fifo {
+                    for (channel, side) in [(0, -1), (1, 1)] {
+                        // A fill has a nonzero coefficient on the official Mark.
+                        // The global physical domain leaves that axis unbounded.
+                        if self.law.sweep_slot_bound(mode, side)? > 1
+                            && self.law.intensity_scales.get(i).copied().unwrap_or(1.0) > 0.0
+                            && domain.rate_cap(&params.rates[channel])?.upper > 0.0
+                        {
+                            return None;
+                        }
+                    }
+                }
                 let mut edge = |rate: &Affine, reward: &Affine| -> Option<()> {
                     let cost = domain.range(reward).map(abs);
                     if cost == Some(Interval::point(0.0)) {
@@ -1177,7 +1208,9 @@ impl JointKernel<'_> {
                     }
                 }
                 for mark in f.observations.iter().filter(|mark| {
-                    unobserved || self.law.events_of(mode).any(|(_, e)| e.flow == flow && e.label == mark.label)
+                    let event = self.law.physical_event(mode, flow, &mark.label);
+                    (unobserved || event.is_some())
+                        && !(fifo.is_some() && event.is_some_and(|(_, row)| row.sweep.is_some()))
                 }) {
                     for j in 0..self.model.hidden_states {
                         edge(&mark.kernel[i][j], &mark.wealth[i][j])?;
@@ -1210,7 +1243,17 @@ impl JointKernel<'_> {
             for i in 0..self.model.hidden_states {
                 domain.select(i);
                 let mut row = Interval::point(0.0);
+                let fifo = self.law.fifo.as_ref().filter(|p| p.flow == flow);
+                if let Some(params) = fifo {
+                    let scale = Interval::point(self.law.intensity_scales.get(i).copied().unwrap_or(1.0));
+                    for (channel, side) in [(0, -1), (1, 1)] {
+                        let slots = self.law.sweep_slot_bound(mode, side)?;
+                        row = row.add(domain.rate_cap(&params.rates[channel])?.mul(scale).ok()?
+                            .mul(Interval::point(f64::from(slots))).ok()?).ok()?;
+                    }
+                }
                 for (_, e) in self.law.events_of(mode).filter(|(_, e)| e.flow == flow) {
+                    if fifo.is_some() && e.sweep.is_some() { continue; }
                     let slots = u32::try_from(e.delivery_slot_births()?).ok()?;
                     if slots == 0 {
                         continue;
@@ -1238,12 +1281,21 @@ impl JointKernel<'_> {
         flow: &str,
         modes: impl Iterator<Item = usize>,
     ) -> Option<usize> {
-        modes
-            .flat_map(|mode| self.law.events_of(mode))
-            .filter(|(_, event)| event.flow == flow)
-            .try_fold(0usize, |bound, (_, event)| {
-                Some(bound.max(event.delivery_slot_births()?))
-            })
+        let dynamic = self.law.fifo.as_ref().is_some_and(|p| p.flow == flow);
+        let mut maximum = 0;
+        for mode in modes {
+            if dynamic {
+                for side in [-1, 1] {
+                    maximum = maximum.max(usize::try_from(self.law.sweep_slot_bound(mode, side)?).ok()?);
+                }
+            }
+            for (_, event) in self.law.events_of(mode).filter(|(_, e)| e.flow == flow) {
+                if !dynamic || event.sweep.is_none() {
+                    maximum = maximum.max(event.delivery_slot_births()?);
+                }
+            }
+        }
+        Some(maximum)
     }
 
     /// Solve the finite killed CME until `duration`, retaining at most
@@ -1550,10 +1602,8 @@ impl JointKernel<'_> {
             // A quantity-binned Hawkes reset with a nonzero allowed excitation
             // error is not an exact state image, even when its binary reset is exact.
             if self.law.maximum_sweep_jump_error != 0.0
-                && self
-                    .law
-                    .events_of(source.state.mode)
-                    .any(|(_, e)| e.flow == flow && e.sweep.is_some())
+                && (self.law.fifo.as_ref().is_some_and(|p| p.flow == flow)
+                    || self.law.events_of(source.state.mode).any(|(_, e)| e.flow == flow && e.sweep.is_some()))
             {
                 return Ok(None);
             }
