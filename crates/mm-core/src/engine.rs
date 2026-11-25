@@ -8344,6 +8344,8 @@ impl Engine {
         &mut self,
         mut solve: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        // Eviction advances the WAL sequence. Take the solve snapshot after it.
+        self.evict_cold_rows()?;
         if let Some(artifact) = self.state.continuous.as_ref() {
             // Demand left by evidence steps was compiled where it arose.
             artifact.joint.law.take_frontier_demand();
@@ -8385,7 +8387,11 @@ impl Engine {
             match self.extend_demanded_frontier() {
                 Ok(true) if deadline.is_none_or(|d| started.elapsed() < d)
                     && wall.is_none_or(|d| std::time::Instant::now() < d) => continue,
-                Ok(_) => break result,
+                Ok(true) => break Err(format!(
+                    "{}: frontier changed after the final solve",
+                    crate::joint::qvi::COMPUTE_DEADLINE
+                )),
+                Ok(false) => break result,
                 Err(reason) if crate::joint::qvi::compute_deadline(&reason) => break result,
                 Err(reason) => {
                     crate::joint::qvi::set_decision_deadline(None);
@@ -8394,9 +8400,6 @@ impl Engine {
             }
         };
         crate::joint::qvi::set_decision_deadline(None);
-        // After the decision, not inside it: the solve keeps every row it
-        // used, and the next one recompiles what it reaches again.
-        self.evict_cold_rows()?;
         result
     }
     pub fn decide_continuous(
