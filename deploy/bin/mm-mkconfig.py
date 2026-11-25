@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Write a public-only shadow config.json from the venue's own contract rules.
+"""Update an operator-supplied config.json using the venue's current rules.
 
 usage: mm-mkconfig.py --venue binance --symbol SYMBOL --instruments FILE
-                      --example examples/<venue>-shadow.json --out DIR [--replace]
+                      --example CONFIG.json --out DIR [--replace]
                       --rules-refresh-ms N --rules-valid-for-ms N
                       --transport-drain-ms N --server-uncertainty-ms N
                       --exclusive-request-scopes
@@ -497,6 +497,8 @@ def publish_config(directory, config, replace):
             json.dump(config, output, indent=1)
             output.write("\n")
             output.flush()
+            # The credential-free Learner reads the Trader's public config via group mm.
+            os.fchmod(output.fileno(), 0o640)
             os.fsync(output.fileno())
             if replace:
                 os.replace(temp_path, target)
