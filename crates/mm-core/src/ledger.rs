@@ -294,8 +294,10 @@ impl Ledger {
         self.trades.insert(t.id, t);
         Ok(signed)
     }
-    /// Books `delta` money atoms once per `id` as trading income or cost
-    /// (funding, rebates): `cash_flow` with `capital` false.
+    /// Books one physical trading cash settlement once per `id` as trading
+    /// income or cost. Funding rows use their exchange transaction identity,
+    /// so a public forecast never books cash and a repeated private row is an
+    /// idempotent replay of the same settlement.
     pub fn cash_event(&mut self, id: String, delta: i128, residual: i128) -> Result<()> {
         self.cash_flow(id, delta, residual, false)
     }

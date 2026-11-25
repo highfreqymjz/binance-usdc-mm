@@ -2584,43 +2584,6 @@ fn visit_terminal_targets(
     }
     Ok(())
 }
-/// Enumerate each feasible price/time priority region with one working row.
-/// Its order matches walking the source slots in order at each rank.
-fn visit_priorities(
-    slots: &[usize],
-    maximum: usize,
-    mut visit: impl FnMut(&[usize]) -> Result<()>,
-) -> Result<()> {
-    let mut regions = 1usize;
-    for rank in 2..=slots.len() {
-        regions = regions
-            .checked_mul(rank)
-            .ok_or("physical priority region count overflow")?;
-        if regions > maximum {
-            return Err("physical priority regions exceed construction capacity".into());
-        }
-    }
-    if regions > maximum {
-        return Err("physical priority regions exceed construction capacity".into());
-    }
-    let mut indices: Vec<_> = (0..slots.len()).collect();
-    let mut priority = slots.to_vec();
-    loop {
-        visit(&priority)?;
-        let Some(pivot) = indices.windows(2).rposition(|pair| pair[0] < pair[1]) else {
-            return Ok(());
-        };
-        let swap = (pivot + 1..indices.len())
-            .rev()
-            .find(|&i| indices[i] > indices[pivot])
-            .ok_or("physical priority successor absent")?;
-        indices.swap(pivot, swap);
-        indices[pivot + 1..].reverse();
-        for (slot, &index) in priority.iter_mut().zip(&indices) {
-            *slot = slots[index];
-        }
-    }
-}
 /// Enumerate the distance cells compatible with a fixed best-to-worst
 /// priority order. Distance from the same touch is monotone on either side,
 /// including after rounding to ticks and coalescing the last depth bucket.
@@ -2825,7 +2788,10 @@ fn physical_drafts(
                     eligible.push(slot);
                 }
             }
-            visit_priorities(&eligible, limit, |priority| {
+            // The canonical order in the execution state is the FIFO order.
+            // Runtime queue positions are resolved by ConditionalSweep. Do not
+            // enumerate alternative priority permutations.
+            let priority = eligible;
                 // Distance cells of each eligible order behind its touch
                 // (0, 1, ..., D−1 levels, then D or more): an aggressor
                 // trade reaches an order only after the market volume
@@ -2914,8 +2880,7 @@ fn physical_drafts(
                         })?;
                     }
                     Ok(())
-                })
-            })?;
+                })?;
         }
     }
     for event in amend_cancellation_drafts(g, mode)? {

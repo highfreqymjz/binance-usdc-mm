@@ -486,7 +486,7 @@ impl MemoryBasis {
                 .all(|((kind, scale), c)| *kind == c.kind && *scale == c.mark_scale)
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Memory {
     pub time: f64,
     pub h: Vec<Vec<f64>>,

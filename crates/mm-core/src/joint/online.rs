@@ -55,6 +55,15 @@ pub struct OnlineStats {
     /// Observations whose time preceded the previous one's: taken at the
     /// previous time, with no exposure.
     pub reordered: u64,
+    /// Live Hawkes state required to continue the covered interval after restart.
+    #[serde(default)]
+    pub memory: Option<Memory>,
+    #[serde(default)]
+    pub features: Vec<f64>,
+    #[serde(default)]
+    pub left_rates: Vec<f64>,
+    #[serde(default)]
+    pub at_initial_boundary: bool,
 }
 impl OnlineStats {
     /// Log-likelihood of the covered stream under the law, up to the mark
@@ -97,6 +106,10 @@ impl OnlineFilter {
                 channels: vec![ChannelStats::default(); parameters.channels.len()],
                 unsupported_events: 0,
                 reordered: 0,
+                memory: None,
+                features: Vec::new(),
+                left_rates: Vec::new(),
+                at_initial_boundary: false,
             },
             memory: None,
             features: Vec::new(),
@@ -104,10 +117,7 @@ impl OnlineFilter {
             at_initial_boundary: false,
         })
     }
-    /// Continues sums saved under the same law and clock. The memory is not
-    /// restored: the time since is not covered and the next interval starts
-    /// from rest. None when the saved state is of another law, clock or
-    /// version.
+    /// Continues sums and live Hawkes memory saved under the same law and clock.
     pub fn resume(parameters: &Parameters, clock: &str, saved: OnlineStats) -> Result<Option<Self>> {
         let fresh = Self::new(parameters, clock)?;
         if saved.version != ONLINE_STATS_VERSION
@@ -117,10 +127,33 @@ impl OnlineFilter {
         {
             return Ok(None);
         }
+        if let Some(memory) = &saved.memory {
+            if saved.time != Some(memory.time)
+                || saved.features.first() != Some(&1.0)
+                || memory.validate(parameters).is_err()
+                || parameters.baseline(&saved.features).is_err()
+                || saved.left_rates.len() != parameters.channels.len()
+                || saved.left_rates.iter().any(|rate| !rate.is_finite() || *rate < 0.0)
+            {
+                return Ok(None);
+            }
+        } else if !saved.features.is_empty() || !saved.left_rates.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(Self {
+            memory: saved.memory.clone(),
+            features: saved.features.clone(),
+            left_rates: saved.left_rates.clone(),
+            at_initial_boundary: saved.at_initial_boundary,
             stats: saved,
             ..fresh
         }))
+    }
+    fn snapshot(&mut self) {
+        self.stats.memory = self.memory.clone();
+        self.stats.features.clone_from(&self.features);
+        self.stats.left_rates.clone_from(&self.left_rates);
+        self.stats.at_initial_boundary = self.at_initial_boundary;
     }
     /// Check the serialized live coordinates before attaching them to a WAL cut.
     pub fn validate_checkpoint(&self, law: &Parameters, clock: &str, cut: u64) -> Result<()> {
@@ -156,6 +189,7 @@ impl OnlineFilter {
         self.at_initial_boundary = false;
         self.features.clear();
         self.left_rates.clear();
+        self.snapshot();
     }
     /// One observation of the stream at model time `time`: the events at
     /// that instant as (channel, quantity in lots), and the baseline
@@ -198,6 +232,7 @@ impl OnlineFilter {
                 self.at_initial_boundary = true;
                 self.stats.covered_intervals += 1;
                 self.stats.time = Some(time);
+                self.snapshot();
             }
             return Ok(());
         }
@@ -249,6 +284,7 @@ impl OnlineFilter {
         if let Some(values) = covariates {
             self.features[1..].copy_from_slice(values);
         }
+        self.snapshot();
         Ok(())
     }
 }
