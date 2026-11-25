@@ -383,6 +383,15 @@ enum Mode {
         #[arg(long)]
         deadline_seconds: Option<f64>,
     },
+    /// Offline and read-only: replay a core WAL from its start (every
+    /// segment in place) and print the first record after which the Core
+    /// carries a model fault, with the fault and the event kind; the
+    /// replay re-runs the filter, so the fault is reproduced, not read.
+    #[cfg(feature = "offline-tools")]
+    WalFirstFault {
+        #[arg(long)]
+        wal: PathBuf,
+    },
     /// Offline and read-only: verify a core WAL's hash chain and every
     /// checkpoint beside it, and print a JSON report. Exits non-zero when the
     /// state cannot be rebuilt or two rebuilds disagree.
@@ -551,6 +560,7 @@ fn offline_command(command: &Mode) -> bool {
             | Mode::ForecastOrderAction { .. }
             | Mode::ExportTraining { .. }
             | Mode::WalVerify { .. }
+            | Mode::WalFirstFault { .. }
             | Mode::ReplayDecision { .. }
             | Mode::WalCheckpoint { .. }
             | Mode::EvidenceReport { .. }
@@ -1499,6 +1509,38 @@ fn run_cli(cli: Cli) -> Result<()> {
             });
             println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
             Ok(())
+        }
+        #[cfg(feature = "offline-tools")]
+        Mode::WalFirstFault { wal } => {
+            const FOUND: &str = "first model fault found";
+            let mut found = None;
+            let replayed = mm_core::engine::Engine::inspect_history(
+                wal,
+                cli.maximum_bytes,
+                mm_core::journal::TailPolicy::Strict,
+                |sequence, before, event, after| {
+                    if before.model_fault.is_none() && after.model_fault.is_some() {
+                        let kind = serde_json::to_value(event)
+                            .ok()
+                            .and_then(|v| v.as_object().and_then(|o| o.keys().next().cloned()))
+                            .unwrap_or_default();
+                        found = Some(serde_json::json!({
+                            "sequence": sequence,
+                            "event": kind,
+                            "fault": after.model_fault,
+                            "clock_ns": after.clock_ns,
+                        }));
+                        return Err(FOUND.into());
+                    }
+                    Ok(())
+                },
+            );
+            match (replayed, found) {
+                (Err(reason), Some(report)) if reason == FOUND => write_json(&mut std::io::stdout().lock(), &report),
+                (Ok(_), None) => write_json(&mut std::io::stdout().lock(), &serde_json::json!({"fault": null})),
+                (Err(reason), _) => Err(reason),
+                (Ok(_), Some(report)) => write_json(&mut std::io::stdout().lock(), &report),
+            }
         }
         #[cfg(feature = "offline-tools")]
         Mode::WalVerify { wal, full_replay } => {

@@ -5094,7 +5094,18 @@ impl Model {
                 current = current.with_branches(next.into_belief());
                 weight *= lambda_dt / n as f64;
             }
-            let tail = (1.0 - cumulative).max(0.0);
+            // The uncut Poisson terms m > N carry the mass of P^m applied to
+            // the last computed term, at most its mass |current_N| (the row
+            // is stochastic or, for silence, substochastic). Mass omitted at
+            // an earlier term k was already charged its whole remaining
+            // weight 1 - cum_{k-1}, tail included; charging the tail its full
+            // weight again counted that mass twice and pushed a silent
+            // step's enclosure past 1 (shadow-y WAL record 99985: retained
+            // 0.86844 + escape 0.13156 = 1 + 1.1e-10). With
+            // |current_N| + sum_k omitted_k <= |start| <= 1 the enclosure
+            // stays within the start mass.
+            let reach: f64 = current.branches.iter().map(|b| b.mass).sum();
+            let tail = (1.0 - cumulative).max(0.0) * reach.clamp(0.0, 1.0);
             let result_escaped = result.escaped();
             for branch in result.into_belief() {
                 measure.insert(branch)?;

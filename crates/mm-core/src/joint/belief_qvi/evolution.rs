@@ -664,7 +664,11 @@ impl JointKernel<'_> {
                     );
                 }
             } else if mass_interval.upper > 1.0 + 1e-10 {
-                return Err("joint hybrid survival mass not enclosed within tolerance".into());
+                return Err(format!(
+                    "joint hybrid survival mass not enclosed within tolerance: retained [{:e}, {:e}] point escape <= {:e} continuous escape <= {:e} step {dt:e} s of {duration:e} s, {} branches before, {} after",
+                    retained.lower, retained.upper, point_escape.upper, continuous_escape.upper,
+                    posterior.branches.len(), next.branches.len()
+                ));
             }
             let mass = normalize_joint(&mut next)?;
             if !unobserved {
