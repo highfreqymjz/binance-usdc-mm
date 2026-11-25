@@ -1402,6 +1402,14 @@ impl State {
         if joint_evidence_already_consumed(prior, &input.observation, artifact.time_origin_ns)? {
             return Ok(());
         }
+        if let JointObservation::Funding { settlement_id, .. } = &input.observation
+            && prior
+                .funding_settlements
+                .iter()
+                .any(|old| old == settlement_id)
+        {
+            return Ok(());
+        }
         if crate::joint::belief_qvi::private_notification_consumed(prior, &input.observation)? {
             // Preserve new fee metadata and source IDs without treating a
             // retransmission as another survival or continuous observation.
@@ -1483,6 +1491,7 @@ impl State {
             }
             JointObservation::Private { .. } => Some("private-fill".into()),
             JointObservation::Reconciliation { .. } => Some("reconciled-execution".into()),
+            JointObservation::Funding { .. } => Some("funding-settlement".into()),
             JointObservation::NoMessage { .. } | JointObservation::Side { .. } => None,
         };
         let mut operator_error = transition

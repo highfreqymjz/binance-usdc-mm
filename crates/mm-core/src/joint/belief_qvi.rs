@@ -1826,6 +1826,14 @@ pub enum JointObservation {
         legs: Vec<DeliveredFillLeg>,
         completions: Vec<DeliveredCommandCompletion>,
     },
+    /// One exchange funding settlement. The signed cash amount per lot is
+    /// `mark * rate * tick_lot_value`, and each physical branch books
+    /// `-q * M * F` exactly once at this absolute event time.
+    Funding {
+        identity: ObservationIdentity,
+        settlement_id: String,
+        cash_per_lot: f64,
+    },
     NoMessage {
         receive_ns: u64,
         coverage_complete: bool,
@@ -1838,7 +1846,8 @@ impl JointObservation {
             | Self::Public { identity, .. }
             | Self::Private { identity, .. }
             | Self::Other { identity, .. }
-            | Self::Reconciliation { identity, .. } => Some(identity),
+            | Self::Reconciliation { identity, .. }
+            | Self::Funding { identity, .. } => Some(identity),
             Self::NoMessage { .. } => None,
         }
     }
@@ -2625,6 +2634,8 @@ pub struct JointPosterior {
     pub time: f64,
     pub branches: JointBelief,
     pub consumed: Vec<ObservationIdentity>,
+    /// Exchange settlement identities already applied to physical wealth.
+    pub funding_settlements: Vec<String>,
     pub confirmed_fills: Vec<DeliveredFillLeg>,
     /// Arrival deduplication is distinct from accounting/query confirmation.
     pub received_fills: Vec<DeliveredFillLeg>,
@@ -2647,6 +2658,7 @@ impl JointPosterior {
             time: self.time,
             branches: branches.into(),
             consumed: self.consumed.clone(),
+            funding_settlements: self.funding_settlements.clone(),
             confirmed_fills: self.confirmed_fills.clone(),
             received_fills: self.received_fills.clone(),
             completed_commands: self.completed_commands.clone(),
@@ -3596,6 +3608,7 @@ impl Model {
             }]
             .into(),
             consumed: vec![],
+            funding_settlements: vec![],
             confirmed_fills: vec![],
             received_fills: vec![],
             completed_commands: vec![],
@@ -6226,6 +6239,24 @@ impl Model {
                     return Err("unknown source gap cannot condition no-message survival".into());
                 }
             }
+            JointObservation::Funding {
+                settlement_id,
+                cash_per_lot,
+                ..
+            } => {
+                if settlement_id.trim().is_empty()
+                    || !cash_per_lot.is_finite()
+                {
+                    return Err("invalid funding settlement identity or cash contract".into());
+                }
+                for branch in &mut posterior.branches {
+                    let lots = branch.inventory_lots(law)?;
+                    let delta = -(lots as f64) * *cash_per_lot;
+                    branch.add_accrued_wealth(delta)?;
+                    branch.physical_path_jump(law, delta)?;
+                }
+                posterior.funding_settlements.push(settlement_id.clone());
+            }
             JointObservation::Public { .. } | JointObservation::Other { .. } => {
                 if let Some(proof) = marked {
                     transition.log_likelihood = apply_endpoint(proof, posterior, support)?;
@@ -6470,6 +6501,7 @@ impl Model {
             if matches!(
                 observation,
                 JointObservation::Other { .. }
+                    | JointObservation::Funding { .. }
                     | JointObservation::Private { .. }
                     | JointObservation::Public { .. }
             ) {

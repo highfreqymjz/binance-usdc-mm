@@ -262,6 +262,7 @@ impl JointKernel<'_> {
                     | JointObservation::Reconciliation { .. }
                     | JointObservation::NoMessage { .. } => Some("silent".into()),
                     JointObservation::Side { .. } => None,
+                    JointObservation::Funding { .. } => Some("funding".into()),
                 };
                 if let Some(label) = source_label {
                     let allowed = self.observation.axes_for_source(

@@ -762,6 +762,7 @@ fn prediction_records(
                 JointObservation::NoMessage { .. } => "covered_no_message",
                 JointObservation::Side { .. } => "received_side_evidence",
                 JointObservation::Reconciliation { .. } => "exogenous_reconciliation",
+                JointObservation::Funding { .. } => "funding_settlement",
             };
             if let (Some(prior), Some(prior_hash), Some(score)) = (&prior, &prior_hash, score) {
                 out.push(json!({"kind":"prediction_scored", "schema":1,

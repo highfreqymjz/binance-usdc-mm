@@ -156,64 +156,6 @@ impl FifoParameters {
     }
 }
 
-/// Conditional FIFO thresholds at a single market and execution state.
-/// Hypotheses with identical thresholds share the same mark partition.
-pub(super) struct ConditionalSweep {
-    starts: BTreeMap<Vec<(i64, i64)>, Vec<usize>>,
-    hypotheses: usize,
-}
-
-impl ConditionalSweep {
-    pub fn new(
-        side: i8,
-        inventory: i64,
-        orders: &[RestingSweepOrder],
-        depth_ahead: &[i64],
-        queues: &[Vec<i64>],
-    ) -> Result<Self> {
-        let mut starts = BTreeMap::<_, Vec<usize>>::new();
-        for (theta, queue) in queues.iter().enumerate() {
-            let positions = queue_positions(side, inventory, orders, depth_ahead, queue)?;
-            starts.entry(positions).or_default().push(theta);
-        }
-        Ok(Self { starts, hypotheses: queues.len() })
-    }
-
-    pub fn visit(
-        &self,
-        cells: &[super::hawkes::SweepCell],
-        marks: &super::hawkes::MarkLaw,
-        limit: usize,
-        mut emit: impl FnMut(Vec<i64>, i64, Option<i64>, i64, Vec<f64>) -> Result<()>,
-    ) -> Result<()> {
-        let mut outcomes = BTreeMap::<(Vec<i64>, i64, Option<i64>, i64), Vec<f64>>::new();
-        for (positions, hypotheses) in &self.starts {
-            for cell in cells {
-                visit_fifo_allocations(positions, cell.lower, cell.upper, limit, |lower, upper, fills| {
-                    let mass = if (lower, upper) == (cell.lower, cell.upper) {
-                        cell.probability
-                    } else {
-                        marks.quantity_interval_mass_below_range(0, lower, upper)?
-                    };
-                    if mass > 0.0 {
-                        let weights = outcomes.entry((fills, lower, upper, cell.lower))
-                            .or_insert_with(|| vec![0.0; self.hypotheses]);
-                        for &theta in hypotheses { weights[theta] = mass; }
-                        if outcomes.len() > limit {
-                            return Err("sweep outcomes exceed retained capacity".into());
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        for ((fills, lower, upper, public_mark), weights) in outcomes {
-            emit(fills, lower, upper, public_mark, weights)?;
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OrderKey {
     pub id: u64,

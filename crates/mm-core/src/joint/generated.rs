@@ -1792,7 +1792,6 @@ fn live(mode: &CatalogMode, side: i8) -> Vec<(usize, SideState)> {
         .collect()
 }
 use crate::joint::belief_qvi::CommandEffect;
-use super::parametric::physical_quantity;
 
 fn seed_catalog(g: &Generator) -> Result<Catalog> {
     let joint = g
@@ -2584,28 +2583,6 @@ fn visit_terminal_targets(
     }
     Ok(())
 }
-/// Enumerate the distance cells compatible with a fixed best-to-worst
-/// priority order. Distance from the same touch is monotone on either side,
-/// including after rounding to ticks and coalescing the last depth bucket.
-fn visit_sweep_distances(
-    orders: usize,
-    levels: usize,
-    mut visit: impl FnMut(&[usize]) -> Result<()>,
-) -> Result<()> {
-    let mut cells = vec![0; orders];
-    loop {
-        visit(&cells)?;
-        // Keep the catalog's previous ordering among the reachable rows.
-        let Some(at) = (0..orders).find(|&i| {
-            cells[i] < cells.get(i + 1).copied().unwrap_or(levels)
-        }) else {
-            return Ok(());
-        };
-        cells[..at].fill(0);
-        cells[at] += 1;
-    }
-}
-
 fn completion_binding(
     g: &Generator,
     event: &PhysicalDraft,
@@ -2711,178 +2688,22 @@ fn amend_cancellation_drafts(g: &Generator, mode: &CatalogMode) -> Result<Vec<Ph
     }
     Ok(out)
 }
-fn physical_drafts(
-    include_public_only: bool,
+fn terminal_physical_drafts(
+    _include_public_only: bool,
     g: &Generator,
     mode: &CatalogMode,
-    queue_ahead_by_theta: &[Vec<i64>],
-    public_cells: &[Vec<Vec<super::hawkes::SweepCell>>],
+    _queue_ahead_by_theta: &[Vec<i64>],
+    _public_cells: &[Vec<Vec<super::hawkes::SweepCell>>],
 ) -> Result<Vec<PhysicalDraft>> {
     let joint = g
         .joint
         .as_ref()
         .ok_or("joint generation contract missing")?;
     let limit = joint.options.maximum_outcomes;
-    let p = joint
-        .physical_hawkes
-        .as_ref()
-        .ok_or("physical-time Hawkes not calibrated: run calibrate on exchange-time evidence")?;
     let mut out = Vec::new();
-    // The order referenced by a command is a catalog fact shared by every
-    // hidden effectiveness context of this mode.
-    let state = mode_state(mode);
-    let mut slot_commands = vec![None; mode.sides.len()];
-    for (index, command) in mode.commands.iter().enumerate() {
-        if command.status != CommandStatus::Waiting
-            && let Some(slot) = order_slot(&state, command.action.order())
-        {
-            slot_commands[slot].get_or_insert(index);
-        }
-    }
-    for (channel, name, side) in [(0, "tb", -1), (1, "ts", 1)] {
-        let orders = live(mode, side);
-        if orders.is_empty() && !include_public_only {
-            continue;
-        }
-        let mut relevant = Vec::new();
-        for &(slot, _) in &orders {
-            let Some(command) = slot_commands[slot] else { continue };
-            let intent = &mode.commands[command];
-            if matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
-                && physical_quantity(mode.sides[slot].1, Some(command), false)
-                    != physical_quantity(mode.sides[slot].1, Some(command), true)
-            {
-                relevant.push(command);
-            }
-        }
-        relevant.sort_unstable();
-        let regions = u32::try_from(relevant.len())
-            .ok()
-            .and_then(|bits| 1usize.checked_shl(bits))
-            .filter(|regions| *regions <= limit)
-            .ok_or("sparse command effect regions exceed construction capacity")?;
-        let mut guard = Vec::with_capacity(relevant.len());
-        let mut effective = vec![false; mode.commands.len()];
-        for region in 0..regions {
-            guard.clear();
-            guard.extend(relevant.iter().enumerate().map(|(index, &command)| {
-                let bit = relevant.len() - 1 - index;
-                effective[command] = region & (1 << bit) != 0;
-                let effect = if effective[command] {
-                    CommandEffect::Effective
-                } else {
-                    CommandEffect::NotEffective
-                };
-                (command, effect)
-            }));
-            let mut eligible = Vec::new();
-            let mut quantities = vec![(0, None); mode.sides.len()];
-            let mut price_axes = vec![0; mode.sides.len()];
-            for (rank, &(slot, _)) in orders.iter().enumerate() {
-                let command = slot_commands[slot];
-                let (quantity, command) =
-                    physical_quantity(mode.sides[slot].1, command, command.is_some_and(|i| effective[i]));
-                quantities[slot] = (quantity, command);
-                price_axes[slot] = command.map_or_else(|| g.price_axis(side, rank), |i| g.command_axis(i));
-                if quantity > 0 {
-                    eligible.push(slot);
-                }
-            }
-            // The canonical order in the execution state is the FIFO order.
-            // Runtime queue positions are resolved by ConditionalSweep. Do not
-            // enumerate alternative priority permutations.
-            let priority = eligible;
-                // Distance cells of each eligible order behind its touch
-                // (0, 1, ..., D−1 levels, then D or more): an aggressor
-                // trade reaches an order only after the market volume
-                // resting at the better price levels. One combination of
-                // cells is enabled at any state (`OrderBehindTouch`), and
-                // each carries its own complete partition of the trade size.
-                let cells_per_order = g.depth_ahead_lots.len() + 1;
-                visit_sweep_distances(priority.len(), g.depth_ahead_lots.len(), |cells| {
-                    let mut distance_guard = Vec::new();
-                    if cells_per_order > 1 {
-                        for (slot, cell) in priority.iter().zip(cells) {
-                            distance_guard.push(
-                                crate::joint::belief_qvi::JointPriceGuard::OrderBehindTouch {
-                                    price_axis: price_axes[*slot],
-                                    best_axis: g.best_price_axis(side),
-                                    side,
-                                    lower_ticks: *cell as i64,
-                                    upper_ticks: (*cell + 1 < cells_per_order)
-                                        .then_some(*cell as i64),
-                                },
-                            );
-                        }
-                    }
-                    let resting = priority.iter().zip(cells).map(|(&slot, &distance)| {
-                        super::market::RestingSweepOrder {
-                            distance,
-                            remaining: quantities[slot].0,
-                            reduce_only: matches!(mode.sides[slot].1, SideState::Order { reduce_only: true, .. }),
-                        }
-                    }).collect::<Vec<_>>();
-                    let sweep = super::market::ConditionalSweep::new(side, mode.inventory_lots,
-                        &resting, &g.depth_ahead_lots, queue_ahead_by_theta)?;
-                    for (bin, cells_for_mark) in public_cells[channel].iter().enumerate() {
-                        sweep.visit(cells_for_mark, &p.channels[channel].marks, limit,
-                            |fills, lower, upper, public_mark_lots, probabilities| {
-                            let mut transition = Transition::new(g, mode);
-                            let mut legs = Vec::new();
-                            for (rank, &filled) in fills.iter().enumerate() {
-                                if filled > 0 {
-                                    let slot = priority[rank];
-                                    legs.push((slot, filled, quantities[slot].1));
-                                }
-                            }
-                            if legs.is_empty() && !include_public_only {
-                                return Ok(());
-                            }
-                            transition.mutate(|transport| transport.apply_sweep(side, &legs))?;
-                            let base = format!("{name}:v{bin}");
-                            // Without distance cells the label is the one every
-                            // earlier release of this mandate carries.
-                            let label = format!(
-                                "{base}:physical:{}",
-                                if cells_per_order > 1 {
-                                    fingerprint(&(&guard, &priority, &fills, lower, upper, cells))?
-                                } else {
-                                    fingerprint(&(&guard, &priority, &fills, lower, upper))?
-                                }
-                                .get(..24)
-                                .ok_or("physical label fingerprint too short")?
-                            );
-                            bounded_push(
-                                &mut out,
-                                PhysicalDraft {
-                                    label,
-                                    base,
-                                    channel,
-                                    public_mark_lots: Some(public_mark_lots),
-                                    sweep: Some(crate::joint::belief_qvi::SweepQuantity {
-                                        channel,
-                                        side: -side,
-                                        lower,
-                                        upper,
-                                    }),
-                                    transition,
-                                    guard: guard.clone(),
-                                    priority: priority.to_vec(),
-                                    fills: legs,
-                                    probabilities,
-                                    ioc: None,
-                                    amend_cancel: None,
-                                    price_guard: distance_guard.clone(),
-                                },
-                                limit,
-                                "physical sweep outcomes",
-                            )
-                        })?;
-                    }
-                    Ok(())
-                })?;
-        }
-    }
+    // Sweep rows are resolved at runtime by `live_sweep_jumps`, which reads
+    // the branch execution state and the calibrated FIFO thresholds. The
+    // catalog only materializes terminal command outcomes here.
     for event in amend_cancellation_drafts(g, mode)? {
         bounded_push(&mut out, event, limit, "joint physical outcomes")?;
     }
@@ -3114,7 +2935,7 @@ impl<'a> GeneratedOperator<'a> {
         Ok(ModeDrafts {
             actions: action_drafts(g, &self.catalog, mode)?,
             progress: progress_drafts(g, mode)?,
-            physical: physical_drafts(self.include_public_only, g, mode, &self.queue_ahead_by_theta, &self.public_cells)?,
+            physical: terminal_physical_drafts(self.include_public_only, g, mode, &self.queue_ahead_by_theta, &self.public_cells)?,
             local: local_destinations(mode)?,
         })
     }
@@ -4341,6 +4162,7 @@ pub fn joint_seed_from_state(
         time,
         branches: vec![branch].into(),
         consumed: vec![],
+        funding_settlements: vec![],
         confirmed_fills: vec![],
         received_fills: vec![],
         completed_commands: vec![],

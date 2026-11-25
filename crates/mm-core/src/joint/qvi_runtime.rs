@@ -3314,6 +3314,7 @@ impl Artifact {
                         JointObservation::Side { .. } => None,
                         JointObservation::Private { .. } | JointObservation::Reconciliation { .. }
                         | JointObservation::NoMessage { .. } => Some("silent".into()),
+                        JointObservation::Funding { .. } => Some("funding".into()),
                     };
                     if let Some(source) = source {
                         let expected = self.joint_observation_map(runtime)
