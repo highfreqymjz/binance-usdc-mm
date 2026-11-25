@@ -2024,7 +2024,9 @@ impl SweepQuantity {
             .sweep_marks
             .get(self.channel)
             .ok_or("missing physical sweep law")?;
-        let point = marks.quantity_interval_mass(0, lo, hi)?;
+        // A sub-cell deep in the tail can be below the f64 range while the
+        // released interval is not; it is a zero row the caller drops.
+        let point = marks.quantity_interval_mass_below_range(0, lo, hi)?;
         let total = marks.quantity_interval_mass(0, self.lower, self.upper)?;
         if total <= 0.0 {
             return Err("empty released sweep interval".into());

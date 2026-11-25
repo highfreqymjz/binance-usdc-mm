@@ -2938,7 +2938,7 @@ fn physical_drafts(
                                     )?;
                                     let probability = p.channels[channel]
                                         .marks
-                                        .quantity_interval_mass(0, lo, end)?;
+                                        .quantity_interval_mass_below_range(0, lo, end)?;
                                     if probability > 0.0 {
                                         let fills = starts
                                             .iter()
