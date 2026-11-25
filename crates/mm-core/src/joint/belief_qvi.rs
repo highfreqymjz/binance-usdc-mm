@@ -7689,14 +7689,16 @@ impl JointKernel<'_> {
             });
         }
         let total: f64 = outcomes.iter().map(|o| o.probability).sum();
-        if !total.is_finite() || total <= 0.0 || (total + escaped - 1.0).abs() > 1e-9 {
+        let missing = 1.0 - total;
+        if !total.is_finite() || total <= 0.0 || !escaped.is_finite() || escaped < 0.0
+            || missing < -1e-9 || missing > escaped + 1e-9
+        {
             return Err("joint observable transition does not conserve probability".into());
         }
         if escaped > 0.0 {
             // The retained rows are the projection of the first-arrival law
-            // on the represented states. Renormalizing after omitting mass
-            // e is at total variation e, hence at L1 distance 2e, from the
-            // complete law; the field is an L1 bound. No value range is
+            // on the represented states. Twice the omitted-mass upper bound
+            // encloses the L1 cost of renormalizing. No value range is
             // proved for the omitted mass, so the local error is Unknown.
             for outcome in &mut outcomes {
                 outcome.probability /= total;
@@ -7705,7 +7707,7 @@ impl JointKernel<'_> {
                 id: flow.into(),
                 outcomes,
                 local_error: None,
-                first_arrival_numerical_error: Some(2.0 * escaped),
+                first_arrival_numerical_error: Some(2.0 * escaped.min(1.0)),
             });
         }
         // The mesh remains the production transition. An unsupported or
@@ -8226,16 +8228,8 @@ impl JointKernel<'_> {
         let mut elapsed = 0.0;
         let mut outcomes = Vec::new();
         let mut substeps = 0usize;
-        // The released mesh is the grid of arrival outcomes: an observable
-        // first arrival inside a grid step is the outcome at its end, as
-        // before. Inside each grid step the silent path (silence and every
-        // unobserved hidden transition) advances by adaptive substeps,
-        // whose bound is recomputed from the surviving posterior after
-        // each one: a hidden activation or fill can raise the hazard
-        // without any message. The step's observable arrival mass is what
-        // survival lost minus what the projection omitted, shared among the
-        // labels in proportion to their rates at the step's end, so it is
-        // nonnegative and conserves probability at any substep size.
+        // A receipt is timed at its adaptive substep endpoint. Only the
+        // silent posterior advances into the following substep.
         for step in mesh.iter().copied() {
             if !step.is_finite() || step <= 0.0 || elapsed >= dt {
                 return Err("invalid frozen first-arrival mesh".into());
@@ -8253,19 +8247,6 @@ impl JointKernel<'_> {
             if next_time <= survivor.time {
                 return Err("frozen first-arrival mesh violates clock".into());
             }
-            // Observable first arrivals of this grid step, by label: the
-            // marked first-arrival measure mu_j(dt, ds') = p_silent(t, ds)
-            // K_j(s, ds') dt summed over the adaptive substeps. Each
-            // substep's arrival mass (the survival it lost, less what its
-            // projection omitted) is placed on the labels and successors in
-            // proportion to the jump rates of that substep's surviving
-            // measure, so an arrival is never attributed to a state the
-            // silent path only reached later. The outcome is reported at the
-            // grid step's end (the time bin); the bin and the within-substep
-            // allocation are an O(substep) approximation without a
-            // certified bound.
-            let mut arrivals: std::collections::BTreeMap<String, Vec<JointBranch>> =
-                std::collections::BTreeMap::new();
             let grid_start = survivor.time;
             let grid = next_time - grid_start;
             let mut inner = 0.0;
@@ -8290,12 +8271,15 @@ impl JointKernel<'_> {
                 let (mut endpoint, _) =
                     self.latent_endpoint(&survivor, flow, sub_end, sub, Some(&mut diffused))?;
                 if diffused.upper > 0.0 {
-                    if !diffused.upper.is_finite() || diffused.upper >= 1.0 {
+                    if !diffused.upper.is_finite() || endpoint.branches.is_empty() {
                         return Err(format!("{}: first-arrival diffusion lost its support", qvi::COMPUTE_DEADLINE).into());
                     }
-                    normalize_joint(&mut endpoint)?;
+                    let retained = normalize_joint(&mut endpoint)?;
+                    if retained > 1.0 + 1e-9 || 1.0 - retained > diffused.upper + 1e-9 {
+                        return Err("first-arrival diffusion mass outside projection enclosure".into());
+                    }
                     sub_escaped += diffused.upper * survival_mass;
-                    survival_mass = positive_product(survival_mass, 1.0 - diffused.upper)?;
+                    survival_mass = positive_product(survival_mass, retained)?;
                 }
                 // One marked absorbing propagation of the substep: the
                 // uniformized silent row on at most `maximum_branches`
@@ -8344,31 +8328,13 @@ impl JointKernel<'_> {
                 if !escaped.upper.is_finite() || escaped.lower < 0.0 {
                     return Err("first-arrival projection mass is invalid".into());
                 }
-                // The anonymous counts' arrival mass: what the start's PGF
-                // silence transform removes from the (normalized) endpoint.
-                let mut tilted = 0.0;
-                for branch in &endpoint.branches {
-                    for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
-                        if pi == 0.0 {
-                            continue;
-                        }
-                        let mut point = self.model.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
-                        point.advance_public_counts(self.law.delivery.hypotheses[i].public_rates[0], sub, true)?;
-                        tilted += point.mass;
-                    }
-                }
-                let endpoint_mass: f64 = endpoint.branches.iter().map(|b| b.mass).sum();
-                let counted = (endpoint_mass - tilted).max(0.0);
-                if counted > 0.0 {
-                    let rows = self.predicted_emissions(&endpoint, flow, Some(sub), Emitted::Counts)?;
-                    let rates: f64 = rows.iter().flat_map(|(_, b)| b).map(|b| b.mass).sum();
-                    if !(rates.is_finite() && rates > 0.0) {
-                        return Err("anonymous count arrivals have no observable label".into());
-                    }
-                    for (label, branches) in rows {
+                // Count rows carry the label-specific, time-averaged first
+                // receipt density of the PGF split over this interval.
+                if endpoint.branches.iter().any(|branch| !branch.unnotified.is_empty()) {
+                    for (label, branches) in self.predicted_emissions(&endpoint, flow, Some(sub), Emitted::Counts)? {
                         let entry = absorbed.entry(label).or_default();
                         for mut row in branches {
-                            row.mass = positive_product(row.mass, counted / rates)?;
+                            row.mass = positive_product(row.mass, sub)?;
                             if row.mass > 0.0 {
                                 entry.push(row);
                             }
@@ -8390,21 +8356,15 @@ impl JointKernel<'_> {
                 self.model.validate_joint(self.law, &silent)?;
                 sub_escaped += escaped.upper * before;
                 survival_mass = positive_product(survival_mass, silent_mass)?;
-                for (label, branches) in absorbed {
-                    let rows = arrivals.entry(label).or_default();
-                    for mut branch in branches {
+                for branches in absorbed.values_mut() {
+                    for branch in branches {
                         branch.mass = positive_product(branch.mass, before)?;
-                        if branch.mass > 0.0 {
-                            rows.push(branch);
-                        }
                     }
                 }
+                outcomes.extend(self.project_first_arrival(&silent, flow, absorbed.into_iter().collect())?);
                 *escaped_mass += sub_escaped;
                 survivor = silent;
                 inner = inner_next;
-            }
-            if !arrivals.is_empty() {
-                outcomes.extend(self.project_first_arrival(&survivor, flow, arrivals.into_iter().collect())?);
             }
             // The count of outcomes is the Bellman solver's resource
             // (`SparseOptions::maximum_outcomes`, a budget leaf when it is
@@ -9151,7 +9111,7 @@ impl JointKernel<'_> {
             "joint-normalization-neumaier-v1",
             "joint-complete-execution-support-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v51-adaptive-birth-clock",
+            "joint-source-theta-receipt-law-v52-substep-marked-arrivals",
             "coupled-one-way-clock-envelope-v1",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,
