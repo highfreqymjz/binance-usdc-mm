@@ -1702,6 +1702,7 @@ fn channel_rate(
         context: MarkContext {
             bounds: vec![None; p.channels.len()],
         },
+        cache: Default::default(),
     });
     Ok(rate)
 }

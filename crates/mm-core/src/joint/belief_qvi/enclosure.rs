@@ -755,6 +755,7 @@ impl Affine {
                     channel,
                     mark,
                     context,
+                    ..
                 } => {
                     let c = parameters
                         .channels

@@ -98,8 +98,16 @@ pub enum Stage {
     EventRowScanned,
     /// Counted only: of those, rows whose guards enabled them.
     EventRowEnabled,
+    /// One physical event's successors (`joint_physical_path`).
+    PhysicalPath,
+    /// The reset of one physical successor (`Reset::apply`).
+    ResetApply,
+    /// One branch's total jump hazard (`joint_hazard_at`).
+    Hazard,
+    /// The hidden-jump successors of one source (`joint_hidden_jumps`).
+    HiddenJumps,
 }
-const STAGES: usize = 17;
+const STAGES: usize = 21;
 impl Stage {
     fn index(self) -> usize {
         self as usize
@@ -122,6 +130,10 @@ impl Stage {
         Stage::UniformRestart,
         Stage::EventRowScanned,
         Stage::EventRowEnabled,
+        Stage::PhysicalPath,
+        Stage::ResetApply,
+        Stage::Hazard,
+        Stage::HiddenJumps,
     ];
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]

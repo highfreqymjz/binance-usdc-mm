@@ -73,9 +73,7 @@ impl JointLaw {
             .get(row.mode)
             .ok_or("physical event source absent")?;
         let address = self
-            .cache
-            .rows
-            .get()
+.row_index()
             .and_then(|cache| cache.event_addresses.address(index, row, mode))
             .unwrap_or_else(|| {
                 Arc::new(PhysicalEventAddress::new(

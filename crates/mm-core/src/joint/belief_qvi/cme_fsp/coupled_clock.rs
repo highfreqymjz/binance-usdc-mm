@@ -464,6 +464,7 @@ mod tests {
             channel: 0,
             mark: None,
             context: MarkContext { bounds: vec![None] },
+            cache: Default::default(),
         });
         model.validate().unwrap();
         law.validate(&model).unwrap();
