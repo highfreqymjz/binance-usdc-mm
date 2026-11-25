@@ -3735,7 +3735,7 @@ impl Artifact {
             let Ok((low, high)) = exposure else { return i64::MAX };
             if unsent_maker { return i64::MAX; }
             let (low, high) = (i128::from(low), i128::from(high));
-            let net = i128::from(mandate.max_absolute_quantity_atoms);
+            let net = i128::from(mandate.max_absolute_quantity_atoms.unwrap_or(i64::MAX));
             if low < -net || high > net {
                 return 0;
             }

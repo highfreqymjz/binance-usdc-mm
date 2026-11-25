@@ -22,7 +22,9 @@ pub struct RiskMandate {
     pub capital_product_atoms: i128,
     pub protected_product_atoms: i128,
     pub maximum_loss_product_atoms: i128,
-    pub max_absolute_quantity_atoms: i64,
+    /// Optional additional net exposure limit on migrated utility mandates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_absolute_quantity_atoms: Option<i64>,
     pub experiment_loss_product_atoms: i128,
     pub provenance: String,
     /// Final design §4.3: what the user must state explicitly before any
@@ -81,7 +83,8 @@ impl RiskMandate {
             || self.capital_product_atoms <= 0
             || self.protected_product_atoms < 0
             || self.maximum_loss_product_atoms <= 0
-            || self.max_absolute_quantity_atoms <= 0
+            || self.max_absolute_quantity_atoms.is_some_and(|net| net <= 0)
+            || (self.utility.is_none() && self.max_absolute_quantity_atoms.is_none())
             || self.experiment_loss_product_atoms < 0
             || self.protected_product_atoms > self.capital_product_atoms
             || self.maximum_loss_product_atoms
@@ -90,7 +93,7 @@ impl RiskMandate {
             || self.expires_ns == Some(0)
             || self
                 .max_gross_quantity_atoms
-                .is_some_and(|g| g < self.max_absolute_quantity_atoms)
+                .is_some_and(|g| g <= 0 || self.max_absolute_quantity_atoms.is_some_and(|net| g < net))
             || self.max_holding_ns == Some(0)
             || self
                 .exit_policy
@@ -131,11 +134,15 @@ impl RiskMandate {
         self.quote_sides
             .is_some_and(|s| if side > 0 { s.bid } else { s.ask })
     }
+    fn exceeds_net_limit(&self, magnitude: i128) -> bool {
+        self.max_absolute_quantity_atoms.is_some_and(|cap| magnitude > i128::from(cap))
+    }
+
     pub fn exposure(&self, lo: i64, hi: i64) -> Result<()> {
         self.validate()?;
         if lo > hi
-            || i128::from(lo).abs() > i128::from(self.max_absolute_quantity_atoms)
-            || i128::from(hi).abs() > i128::from(self.max_absolute_quantity_atoms)
+            || self.exceeds_net_limit(i128::from(lo).abs())
+            || self.exceeds_net_limit(i128::from(hi).abs())
         {
             return Err("reachable exposure exceeds mandate".into());
         }
@@ -844,9 +851,7 @@ impl PathRiskState {
                 self.boundary_unknown = true;
             }
         }
-        if i128::from(self.quantity_atoms).abs()
-            > i128::from(contract.mandate.max_absolute_quantity_atoms)
-        {
+        if contract.mandate.exceeds_net_limit(i128::from(self.quantity_atoms).abs()) {
             self.latch(
                 PathRiskBoundary::AbsoluteQuantity,
                 if self.history_unknown || self.boundary_unknown {
@@ -905,7 +910,7 @@ impl PathRiskState {
             return Err("inventory first-hit lacks a verified resource clock".into());
         }
         let q = i128::from(self.quantity_atoms).abs();
-        let excess = q > i128::from(contract.mandate.max_absolute_quantity_atoms);
+        let excess = contract.mandate.exceeds_net_limit(q);
         let mut certain = excess;
         let mut possible = excess;
         let elapsed = PathInterval::point(dt);

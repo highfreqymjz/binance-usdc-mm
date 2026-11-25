@@ -322,7 +322,7 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
                 or not 0 < eta <= sys.float_info.max or not math.isfinite(eta)
                 or type(reference) is not int or not 0 < reference < (1 << 127)):
             raise Refused("invalid normalized account utility")
-        required = required - {"max_holding_ns", "max_exposure_atom_ns"}
+        required = required - {"max_holding_ns", "max_exposure_atom_ns", "max_absolute_quantity_atoms"}
     if not required <= fields <= MANDATE_VALUES | MANDATE_AUTHORIZATION | {"utility"}:
         raise Refused("Shadow mandate contains unknown fields or lacks required authorization fields")
     if any(value.get(key) is not None for key in MANDATE_AUTHORIZATION if key != "expires_ns"):
@@ -331,7 +331,7 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
         raise Refused("public Shadow evaluation T must equal the lifecycle T (or be null without lifecycle)")
     if not isinstance(value["provenance"], str) or not value["provenance"].strip():
         raise Refused("Shadow mandate requires explicit provenance")
-    for key in MANDATE_VALUES - {"provenance"}:
+    for key in (MANDATE_VALUES & fields) - {"provenance"}:
         if isinstance(value[key], bool) or not isinstance(value[key], int):
             raise Refused("Shadow mandate requires an explicit integer for " + key)
     capital = value["capital_product_atoms"]
@@ -339,7 +339,7 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
     loss = value["maximum_loss_product_atoms"]
     if (capital <= 0 or protected < 0 or protected > capital
             or not 0 < loss <= capital - protected
-            or value["max_absolute_quantity_atoms"] <= 0
+            or ("max_absolute_quantity_atoms" in value and value["max_absolute_quantity_atoms"] <= 0)
             or not 0 <= value["experiment_loss_product_atoms"] <= loss):
         raise Refused("invalid explicit Shadow mandate bounds")
     return dict(value)
@@ -354,8 +354,8 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
     The operator's policy file gives the model's structure and its declared
     priors. What the account's evaluation scope decides is never taken from
     it: order sizes come from the reconciled account (`sizing`, never a lot
-    table or a declared capital), the inventory ceiling from the declared
-    absolute quantity, the path-loss budget
+    table or a declared capital), the inventory scope from the explicit net limit or the public
+    venue quantity domain, the path-loss budget
     from the declared maximum loss, and the clock from the two explicit
     instants. A policy that fixes any of those, hand-enters the market volume
     in front of an order, supplies its own physical Hawkes law, or leaves out
@@ -396,7 +396,10 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
     if expires_ns <= origin_ns:
         raise Refused("lifecycle-expires-ns must follow lifecycle-origin-ns")
     lot = rules["units"]["lot"]
-    inventory = core_mandate["max_absolute_quantity_atoms"] // lot
+    # This generator creates public no-send configurations. When the utility
+    # mandate omits a net limit, seed the model domain from the venue rules.
+    # resolve_sizing narrows public Maker candidates to the smallest legal lot.
+    inventory = core_mandate.get("max_absolute_quantity_atoms", rules["max_quantity"]) // lot
     if inventory < 1:
         raise Refused("core.mandate max_absolute_quantity_atoms is below one lot")
     out = json.loads(json.dumps(policy))
