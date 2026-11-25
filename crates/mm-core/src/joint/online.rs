@@ -74,8 +74,12 @@ impl ProjectedNaturalGradient {
             for (weight, feature) in weights.iter_mut().zip(features) {
                 let derivative = cap * sigmoid * (1.0 - sigmoid) * *feature;
                 let gradient = derivative * likelihood_factor;
-                self.information[index] = forgetting * self.information[index] + gradient * gradient + self.ridge * dt.max(1e-9);
-                *weight += self.learning_rate * gradient / self.information[index].max(self.ridge);
+                let fisher = derivative * derivative * dt / rate;
+                self.information[index] = forgetting * self.information[index]
+                    + fisher.max(0.0)
+                    + self.ridge * dt.max(1e-9);
+                *weight += self.learning_rate * gradient
+                    / (self.information[index] + self.ridge).max(self.ridge);
                 index += 1;
             }
         }
@@ -85,8 +89,14 @@ impl ProjectedNaturalGradient {
                 for (basis, coefficient) in column.iter_mut().enumerate() {
                     let h = memory.h[source][basis];
                     let gradient = h * (observed[target] / rate - integrals[basis]);
-                    self.information[index] = forgetting * self.information[index] + gradient * gradient + self.ridge * dt.max(1e-9);
-                    *coefficient = (*coefficient + self.learning_rate * gradient / self.information[index].max(self.ridge)).max(0.0);
+                    let fisher = h * h * integrals[basis] / rate;
+                    self.information[index] = forgetting * self.information[index]
+                        + fisher.max(0.0)
+                        + self.ridge * dt.max(1e-9);
+                    *coefficient = (*coefficient
+                        + self.learning_rate * gradient
+                            / (self.information[index] + self.ridge).max(self.ridge))
+                        .max(0.0);
                     index += 1;
                 }
             }
