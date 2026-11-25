@@ -2162,6 +2162,10 @@ impl<K: Copy + Ord> RowIndex<K> {
 
 #[derive(Debug)]
 struct JointRowIndex {
+    /// (mode, flow, label) → index of its physical event row: the lookup a
+    /// guard check and a hazard sum make once per row and branch (a linear
+    /// scan over the mode's rows made both quadratic in the row count).
+    event_rows: std::collections::HashMap<usize, std::collections::HashMap<String, std::collections::HashMap<String, usize>>>,
     events: RowIndex<usize>,
     receipts: RowIndex<usize>,
     interventions: RowIndex<usize>,
@@ -2184,7 +2188,20 @@ fn execution_state_hash(
 
 impl JointRowIndex {
     fn new(law: &JointLaw) -> Self {
+        let mut event_rows: std::collections::HashMap<usize, std::collections::HashMap<String, std::collections::HashMap<String, usize>>> =
+            std::collections::HashMap::new();
+        for (index, row) in law.events.iter().enumerate() {
+            // The first row of a (mode, flow, label) is the one a scan finds.
+            event_rows
+                .entry(row.mode)
+                .or_default()
+                .entry(row.flow.clone())
+                .or_default()
+                .entry(row.label.clone())
+                .or_insert(index);
+        }
         Self {
+            event_rows,
             events: RowIndex::from_keys(law.events.iter().map(|row| row.mode)),
             receipts: RowIndex::from_keys(law.other_events.iter().map(|row| row.mode)),
             interventions: RowIndex::from_keys(law.interventions.iter().map(|row| row.mode)),
@@ -2568,6 +2585,14 @@ impl JointLaw {
     pub(crate) fn physical_event(
         &self, mode: usize, flow: &str, label: &str,
     ) -> Option<(usize, &PhysicalEventBinding)> {
+        if let Some(index) = self.cache.rows.get() {
+            return index
+                .event_rows
+                .get(&mode)
+                .and_then(|flows| flows.get(flow))
+                .and_then(|labels| labels.get(label))
+                .and_then(|&i| self.events.get(i).map(|row| (i, row)));
+        }
         self.events_of(mode).find(|(_, row)| row.flow == flow && row.label == label)
     }
 
@@ -5038,18 +5063,23 @@ impl Model {
                 emit(next, None, rate, 1.0)?;
             }
         }
+        // One label index of the flow's marks per visit (a find per row
+        // made the visit quadratic in the mode's event rows).
+        let mut marks: std::collections::HashMap<&str, &MarkedObservation> =
+            std::collections::HashMap::with_capacity(f.observations.len());
+        for mark in &f.observations {
+            marks.entry(mark.label.as_str()).or_insert(mark);
+        }
         for (event, binding) in law
             .events_of(source.state.mode)
             .filter(|(_, e)| e.flow == flow)
         {
+            qvi::profile::tally(qvi::profile::Stage::EventRowScanned);
             if !self.joint_mark_enabled(law, source, flow, &binding.label)? {
                 continue;
             }
-            let mark = f
-                .observations
-                .iter()
-                .find(|m| m.label == binding.label)
-                .ok_or("physical mark missing")?;
+            qvi::profile::tally(qvi::profile::Stage::EventRowEnabled);
+            let mark = *marks.get(binding.label.as_str()).ok_or("physical mark missing")?;
             for j in 0..self.hidden_states {
                 let rate = nonnegative_joint(mark.kernel[i][j].at(rates_at)?)?;
                 if rate > 0.0 {

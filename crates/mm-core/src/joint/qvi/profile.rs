@@ -94,8 +94,12 @@ pub enum Stage {
     UniformTerm,
     /// Counted only: uniformization restarts at a doubled rate.
     UniformRestart,
+    /// Counted only: physical event rows a hidden-jump visit examined.
+    EventRowScanned,
+    /// Counted only: of those, rows whose guards enabled them.
+    EventRowEnabled,
 }
-const STAGES: usize = 15;
+const STAGES: usize = 17;
 impl Stage {
     fn index(self) -> usize {
         self as usize
@@ -116,6 +120,8 @@ impl Stage {
         Stage::MeasureInsert,
         Stage::UniformTerm,
         Stage::UniformRestart,
+        Stage::EventRowScanned,
+        Stage::EventRowEnabled,
     ];
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
