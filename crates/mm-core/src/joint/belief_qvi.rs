@@ -7893,8 +7893,34 @@ impl JointKernel<'_> {
             let separable = bounded.iter().all(|&(b, _, _)| {
                 (0..k).all(|j| j == b || cov[b * k + j].abs() <= 1e-9 * (scale(b) * scale(j)).sqrt())
             });
-            if supports.is_none() && !bounded.is_empty() || !separable {
-                out.extend(group);
+            if !separable {
+                // A bounded coordinate correlated with the rest: the sigma
+                // pairs of the whole covariance, each kept inside the
+                // bounded supports by its own asymmetric pair.
+                match correlated_sigma_points(&mean, &cov, k, &bounded) {
+                    Some(points) => {
+                        let template = group[0].clone();
+                        let bounds = group.iter().skip(1).fold(template.accrued_wealth_bounds, |a, b| {
+                            qvi::cell_enclosure::Interval {
+                                lower: a.lower.min(b.accrued_wealth_bounds.lower),
+                                upper: a.upper.max(b.accrued_wealth_bounds.upper),
+                            }
+                        });
+                        for (x, weight) in points {
+                            let mut b = template.clone();
+                            b.mass = positive_product(mass, weight)?;
+                            for (slot, &axis) in axes.iter().enumerate() {
+                                b.state.coordinates[axis] = x[slot];
+                            }
+                            b.accrued_wealth = x[k - 1];
+                            b.accrued_wealth_bounds = bounds;
+                            if b.mass > 0.0 {
+                                out.push(b);
+                            }
+                        }
+                    }
+                    None => out.extend(group),
+                }
                 continue;
             }
             let free: Vec<usize> = (0..k).filter(|i| !bounded.iter().any(|(b, _, _)| b == i)).collect();
@@ -9993,4 +10019,95 @@ impl Model {
         }
         Ok(branches)
     }
+}
+
+/// Points with the mean `mean` and covariance `cov` (k × k) of a context,
+/// inside the supports `bounded` ((slot, lower, upper)) of its bounded
+/// coordinates, for a bounded coordinate correlated with the others.
+///
+/// With C = L Lᵀ (null pivots skipped, r columns), column c contributes the
+/// pair mean − a·l_c and mean + b·l_c with weights b/((a+b) r) and
+/// a/((a+b) r). Its mean along l_c is 0 and its second moment ab/r; with
+/// ab = r every column adds exactly l_c l_cᵀ, so the points have mean `mean`
+/// and covariance Σ l_c l_cᵀ = C. Symmetric a = b = √r unless a point leaves
+/// a support; then a, b are chosen inside the room the supports leave
+/// along ±l_c (the separable `bounded_pair` is the one-axis case). None when
+/// no such pair fits (ab = r exceeds the room product): the caller keeps the
+/// atoms. Closing the law at two moments is the same uncertified
+/// approximation as the separable compression.
+fn correlated_sigma_points(
+    mean: &[f64],
+    cov: &[f64],
+    k: usize,
+    bounded: &[(usize, f64, f64)],
+) -> Option<Vec<(Vec<f64>, f64)>> {
+    if mean.len() != k || cov.len() != k * k {
+        return None;
+    }
+    if bounded.iter().any(|&(b, lo, hi)| !(lo <= mean[b] && mean[b] <= hi)) {
+        return None;
+    }
+    let scale = |i: usize| cov[i * k + i].abs().max(1e-300);
+    let mut l = vec![0.0; k * k];
+    let mut columns = Vec::new();
+    for c in 0..k {
+        let mut d = cov[c * k + c];
+        for t in 0..c {
+            d -= l[c * k + t] * l[c * k + t];
+        }
+        if d <= 1e-12 * scale(c) {
+            continue;
+        }
+        let root = d.sqrt();
+        l[c * k + c] = root;
+        for r in c + 1..k {
+            let mut v = cov[r * k + c];
+            for t in 0..c {
+                v -= l[r * k + t] * l[c * k + t];
+            }
+            l[r * k + c] = v / root;
+        }
+        columns.push(c);
+    }
+    if columns.is_empty() {
+        return Some(vec![(mean.to_vec(), 1.0)]);
+    }
+    let r = columns.len() as f64;
+    let symmetric = r.sqrt();
+    let mut points = Vec::with_capacity(2 * columns.len());
+    for &c in &columns {
+        let v: Vec<f64> = (0..k).map(|row| l[row * k + c]).collect();
+        // Largest multiples of v and of −v that stay inside every support.
+        let (mut room_up, mut room_down) = (f64::INFINITY, f64::INFINITY);
+        for &(b, lo, hi) in bounded {
+            let x = v[b];
+            if x > 0.0 {
+                room_up = room_up.min((hi - mean[b]) / x);
+                room_down = room_down.min((mean[b] - lo) / x);
+            } else if x < 0.0 {
+                room_up = room_up.min((mean[b] - lo) / -x);
+                room_down = room_down.min((hi - mean[b]) / -x);
+            }
+        }
+        room_up *= 1.0 - 1e-12;
+        room_down *= 1.0 - 1e-12;
+        let (down, up) = if symmetric <= room_down && symmetric <= room_up {
+            (symmetric, symmetric)
+        } else {
+            if !(room_down > 0.0 && room_up > 0.0) || room_down * room_up < r {
+                return None;
+            }
+            let down = symmetric.clamp(r / room_up, room_down);
+            (down, r / down)
+        };
+        if !(down.is_finite() && up.is_finite() && down > 0.0 && up > 0.0) {
+            return None;
+        }
+        let total = down + up;
+        let low: Vec<f64> = mean.iter().zip(&v).map(|(m, x)| m - down * x).collect();
+        let high: Vec<f64> = mean.iter().zip(&v).map(|(m, x)| m + up * x).collect();
+        points.push((low, up / total / r));
+        points.push((high, down / total / r));
+    }
+    Some(points)
 }
