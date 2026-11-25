@@ -9335,20 +9335,11 @@ impl Engine {
         next_command_id: u64,
     ) -> Result<Processed> {
         let now = frame.receive_ns;
-        let delivered = frame.delivered.clone();
-        let repeated = self
-            .state
-            .source_sequences
-            .get(&frame.source)
-            .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
         let sequence = self.apply(Event::EvidenceFrame(Box::new(frame)))?;
-        let mut proposal = None;
-        let work = self.next_work(now, next_command_id)?;
-        if !repeated && matches!(work, Work::DecideContinuous { .. }) {
-            let received =
-                delivered.ok_or("scheduled QVI review requires current canonical observation")?;
-            proposal = Some(self.decide_continuous(received, now)?);
-        }
+        // Economic evaluation is produced by the learner and committed through
+        // `commit_assessed_decision`. Evidence ingestion never runs the heavy
+        // window solver on the trader thread.
+        let proposal = None;
         let next = self.next_work(now, next_command_id)?;
         Ok(Processed {
             wal_sequence: sequence,
