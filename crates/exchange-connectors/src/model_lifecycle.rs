@@ -1578,6 +1578,10 @@ impl Collection {
                     Some(filter) => filter,
                     None => mm_core::joint::online::OnlineFilter::new(law, ONLINE_CLOCK).ok()?,
                 };
+                let mut filter = filter;
+                if filter.stats.estimator.is_none() {
+                    filter.enable_learning(law);
+                }
                 Some(Online {
                     law: Some(law.clone()),
                     artifact: Some(Arc::clone(artifact)),
@@ -1592,7 +1596,7 @@ impl Collection {
         if online.failure.is_some() {
             return;
         }
-        let Some(law) = online.law.as_deref() else { return };
+        let Some(law) = online.law.as_ref().cloned() else { return };
         if online.ordinal != Some(record.ordinal) {
             online.filter.interrupt();
             online.ordinal = Some(record.ordinal);
@@ -1614,8 +1618,30 @@ impl Collection {
             }
         }
         let covariates = record.imbalance.map(|x| [x]);
+        let previous_time = online.filter.stats.time;
+        let learning_memory = online.filter.current_memory().cloned();
+        let learning_dt = previous_time
+            .filter(|previous| time > *previous)
+            .map(|previous| time - previous)
+            .unwrap_or(0.0);
+        let scoring_parameters = law.clone();
+        if let (Some(memory), Some(values)) = (learning_memory.as_ref(), covariates.as_ref()) {
+            let mut features = Vec::with_capacity(values.len() + 1);
+            features.push(1.0);
+            features.extend_from_slice(values);
+            if let Err(reason) = online.filter.learn_step_with_memory(
+                &mut *online.law.as_mut().expect("online law bound"),
+                memory,
+                &features,
+                learning_dt,
+                &events,
+            ) {
+                online.failure = Some(reason);
+                return;
+            }
+        }
         if let Err(reason) = online.filter.observe(
-            law,
+            &scoring_parameters,
             time,
             &events,
             covariates.as_ref().map(|values| values.as_slice()),

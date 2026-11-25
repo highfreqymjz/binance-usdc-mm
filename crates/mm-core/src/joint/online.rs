@@ -279,6 +279,20 @@ impl OnlineFilter {
         let memory = self.memory.as_ref().ok_or("online estimator: memory unavailable")?;
         estimator.step(parameters, memory, &self.features, dt, events)
     }
+    pub fn current_memory(&self) -> Option<&Memory> {
+        self.memory.as_ref()
+    }
+    pub fn learn_step_with_memory(
+        &mut self,
+        parameters: &mut Parameters,
+        memory: &Memory,
+        features: &[f64],
+        dt: f64,
+        events: &[(usize, i64)],
+    ) -> Result<()> {
+        let Some(estimator) = self.stats.estimator.as_mut() else { return Ok(()); };
+        estimator.step(parameters, memory, features, dt, events)
+    }
     /// Ends the covered interval: what follows a stream interruption is not
     /// silence, and the excitation before it is not known to still hold.
     pub fn interrupt(&mut self) {

@@ -134,15 +134,19 @@ fn affordable_lots(
     if maximum_lots <= 0 || budget <= 0 {
         return Ok(0);
     }
+    let notional_per_lot = contract.notional(price, lot_atoms)?;
+    let bracket_cap = contract.maintenance.last().ok_or("missing margin ladder")?.cap;
+    // The ladder's last cap is exclusive. Keep the search inside the
+    // supported interval even when the venue quantity ceiling is larger.
+    let bracket_lots = (bracket_cap - 1) / notional_per_lot;
     let fits = |lots: i64| -> Result<bool> {
-        let quantity = lots
-            .checked_mul(lot_atoms)
-            .ok_or("sized quantity overflow")?;
-        let notional = contract.notional(price, quantity)?;
+        let notional = notional_per_lot
+            .checked_mul(i128::from(lots))
+            .ok_or("sized notional overflow")?;
         Ok(contract.required_margin(notional)? <= budget)
     };
     let mut low = 0;
-    let mut high = maximum_lots;
+    let mut high = maximum_lots.min(i64::try_from(bracket_lots).unwrap_or(i64::MAX));
     while low < high {
         let middle = low + (high - low) / 2 + 1;
         if fits(middle)? {
@@ -227,7 +231,7 @@ pub fn resolve_sizing(
                     .max(0);
                 affordable_lots(
                     contract,
-                    price,
+                    mark_price_atoms,
                     lot,
                     ceiling,
                     eligible.min(account.free_margin),
@@ -287,7 +291,7 @@ pub fn resolve_sizing(
                 .max(0);
             affordable_lots(
                 contract,
-                price,
+                mark_price_atoms,
                 lot,
                 contract.limits.max_quantity / lot,
                 eligible,
@@ -303,7 +307,7 @@ pub fn resolve_sizing(
         g.maximum_inventory_lots.max(held_lots)
     };
     sizing.resolved = candidates;
-    sizing.mark_price_atoms = Some(price);
+    sizing.mark_price_atoms = Some(mark_price_atoms);
     sizing.reference_lot_range = reference_lot_range;
     Ok(())
 }
