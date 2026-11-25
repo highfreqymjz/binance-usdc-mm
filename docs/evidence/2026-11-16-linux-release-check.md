@@ -1,5 +1,7 @@
 # Linux build and target loader evidence
 
+> 历史归档。下文保留当时的版本、命令与实测结果。当前系统按[最终设计](../FINAL_SYSTEM_DESIGN.md)运行，历史流程不进入部署或验收。
+
 > 证据索引（2026-11-20）。二进制与装载器身份，供复核部署和回滚环境。 下文的日期、SHA 和运行结果按原记录解释。[当前实施状态](../IMPLEMENTATION_STATUS.md)
 
 Source: `0e17025f6c067d1fceb894925a70e5422197e45e` (independent `git clone --no-hardlinks`, detached, clean before/after build). This is State21 / Release8 source, not subsequent working-tree changes.

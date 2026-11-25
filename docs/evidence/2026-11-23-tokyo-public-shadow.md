@@ -1,5 +1,7 @@
 # 2026-11-23 东京主机：公开数据 Shadow 与公共市场学习器
 
+> 历史归档。下文保留当时的版本、命令与实测结果。当前系统按[最终设计](../FINAL_SYSTEM_DESIGN.md)运行，历史流程不进入部署或验收。
+
 范围：Shadow 验收合同的 S0/S1（公开数据、无账户、无密钥、无订单）以及公共市场学习器的七项验收。**不含**任何模型安装、QVI 决策、自身成交或收益结论；Gate 0（#262）要求的真实研究资金、最大亏损、最大库存与 Reduce 律仍未提供，S3–S5 未开始。
 
 主机：AWS Lightsail 东京，2 vCPU / 1.9 GB，Ubuntu，glibc 2.39。产品 BTCUSDC（Binance USD-M，live 公共流）。每次修复都作为新发布并排安装、以新实例运行；`/opt/mm/current` 未切换，写入中的实例从未被替换二进制。配置由 `mm-mkconfig.py` 从 `examples/binance-shadow.json` 与 `examples/public-learning.json` 原样生成（窗口 200 000 收据、首拟合 60 000 条、评分 20 000 条），未为主机缩小。

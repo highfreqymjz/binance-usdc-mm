@@ -1,5 +1,7 @@
 # 2026-11-23 东京主机：完整生命周期（Hawkes → 联合后验 → QVI）首次运行
 
+> 历史归档。下文保留当时的版本、命令与实测结果。当前系统按[最终设计](../FINAL_SYSTEM_DESIGN.md)运行，历史流程不进入部署或验收。
+
 范围：用操作者声明的 20 USDC 研究范围（`examples/research-20usdc/`，#277）在不发单 Shadow 中运行完整模型生命周期。不含账户、密钥、订单；`transport_enabled=false`、`send_authorized=false`。
 
 ## 输入

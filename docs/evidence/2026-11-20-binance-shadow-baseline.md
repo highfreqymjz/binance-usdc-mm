@@ -1,5 +1,7 @@
 # Binance BTCUSDC 无发送 Shadow：真实基线验收
 
+> 历史归档。下文保留当时的版本、命令与实测结果。当前系统按[最终设计](../FINAL_SYSTEM_DESIGN.md)运行，历史流程不进入部署或验收。
+
 **结论：`ShadowOperational = NotVerified`。** 现有系统的真实公共数据采集已有历史运行证据；尚无一趟同版、有真实来源且经完整验证的诊断 ModelRelease、从 Binance 行情推进到 Rooted QVI 决策日志的运行。此次现网检查止于公共 REST：2026 年 11 月 20 日 21:06:11 EST，官方 `GET https://fapi.binance.com/fapi/v1/exchangeInfo` 返回 **HTTP 451（restricted location）**。最初沙箱内请求未能解析 DNS，获准出网后得到该 HTTP 响应。没有换端点、代理或远程跳板继续采集，没有启动生产服务、访问私有接口或授予发送权限。451 是访问条件拒绝，不是模型缺失、数值失败或经济等待。
 
 ## 1. 此次实际执行了什么

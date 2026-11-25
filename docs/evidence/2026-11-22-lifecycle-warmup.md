@@ -1,5 +1,7 @@
 # BTCUSDC Shadow warmup, 2026-11-22 UTC
 
+> 历史归档。下文保留当时的版本、命令与实测结果。当前系统按[最终设计](../FINAL_SYSTEM_DESIGN.md)运行，历史流程不进入部署或验收。
+
 At 06:28 UTC the running Linux `binance-BTCUSDC-lc2` instance reported 8,725,758 window wire bytes, 37,627 `canonical market state unavailable` breaks, zero accepted records, zero fits, and `send_authorized=false`. Its configured minimum was 40,000 records and the absolute evaluation horizon was 07:45 UTC. The stopped instance ultimately reported 86,000 such breaks and zero collector drops. The frozen public evidence WAL SHA-256 was `fed7a6f9aa36b1ce2d1285f0e782e1249c0b1e6a1a10f26bbfcc19a73f52f410`. At 06:38 UTC a separate `lc3` instance was bootstrapping. These readings concern the existing deployments.
 
 The code at `0f3a6b66` overwrites the applied timestamp with the receive timestamp before projecting features from a later kernel state. The projection rejects an instant earlier than the state clock. The working revision carries the snapshot at the exact `EvidenceApplied` cut and retains the actual application timestamp for evidence and freshness. It uses the packet's receipt time for the statistical interval and rejects a snapshot with a later public cursor. Operational acceptance requires a release identity, first posterior and QVI evaluation, followed by causal replay on the same build. These observations establish no installed candidate or replacement yet.

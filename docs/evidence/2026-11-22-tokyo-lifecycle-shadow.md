@@ -1,5 +1,7 @@
 # 2026-11-22 东京主机：自动模型生命周期的首次真实 Shadow
 
+> 历史归档。下文保留当时的版本、命令与实测结果。当前系统按[最终设计](../FINAL_SYSTEM_DESIGN.md)运行，历史流程不进入部署或验收。
+
 范围：`model_lifecycle` 无发送 Shadow，Binance USD-M BTCUSDC 公共行情，`private=false`，无执行、无控制 socket、无账户。主机 2 核、1.9 GB 内存、无交换。被测源码从 `0f3a6b66` 起，逐次修复后到 `876bfe83`（分支 `fix/lifecycle-window-breaks`）。评估 mandate 的先验和声明律（队列、延迟、IOC 结果、改单与终态回执速率、两个强度状态及其转移速率）是为本次运行手写的声明值，不是测量结果，也不是账户许可。
 
 ## 实际发生的事
