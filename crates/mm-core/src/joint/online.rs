@@ -25,7 +25,7 @@ pub const ONLINE_STATS_VERSION: u32 = 3;
 pub struct ProjectedNaturalGradient {
     pub updates: u64,
     pub learning_rate: f64,
-    pub decay: f64,
+    pub information_time_scale: f64,
     pub ridge: f64,
     pub information: Vec<f64>,
 }
@@ -33,40 +33,59 @@ impl ProjectedNaturalGradient {
     pub fn new(parameters: &Parameters) -> Self {
         let baseline = parameters.channels.iter().map(|c| c.weights.len()).sum::<usize>();
         let excitation = parameters.excitation.iter().flatten().map(Vec::len).sum::<usize>();
-        Self { updates: 0, learning_rate: 0.02, decay: 0.995, ridge: 1e-6, information: vec![1e-6; baseline + excitation] }
+        let information_time_scale = 1.0 / parameters.beta.iter().copied().fold(f64::INFINITY, f64::min);
+        Self {
+            updates: 0,
+            learning_rate: 1.0,
+            information_time_scale: information_time_scale.max(1e-6),
+            ridge: f64::EPSILON.sqrt(),
+            information: vec![f64::EPSILON.sqrt(); baseline + excitation],
+        }
     }
     pub fn step(&mut self, parameters: &mut Parameters, memory: &Memory, features: &[f64], dt: f64, events: &[(usize, i64)]) -> Result<()> {
-        if !dt.is_finite() || dt < 0.0 { return Err("online estimator: invalid interval".into()); }
+        if !dt.is_finite() || dt < 0.0 || !self.information_time_scale.is_finite() || self.information_time_scale <= 0.0 {
+            return Err("online estimator: invalid interval or information scale".into());
+        }
         let mut candidate = parameters.clone();
         let expected = candidate.channels.iter().map(|c| c.weights.len()).sum::<usize>()
             + candidate.excitation.iter().flatten().map(Vec::len).sum::<usize>();
-        if self.information.len() != expected || features.len() != candidate.channels[0].weights.len() {
+        if self.information.len() != expected || features.len() != candidate.channels[0].weights.len()
+            || !self.learning_rate.is_finite() || self.learning_rate <= 0.0
+            || !self.ridge.is_finite() || self.ridge <= 0.0 {
             return Err("online estimator: parameter or feature dimension changed".into());
         }
+        memory.validate(&candidate)?;
         let rates = memory.rates(&candidate, features)?;
-        let mut observed = vec![0.0; parameters.channels.len()];
+        let mut observed = vec![0.0; candidate.channels.len()];
         for &(channel, _) in events { *observed.get_mut(channel).ok_or("online estimator: invalid channel")? += 1.0; }
+        let forgetting = (-dt / self.information_time_scale).exp();
+        let integrals: Vec<f64> = candidate.beta.iter()
+            .map(|beta| -(-beta * dt).exp_m1() / beta)
+            .collect();
         let mut index = 0;
         for (channel, rate) in rates.iter().copied().enumerate() {
-            let residual = observed[channel] - rate * dt;
+            if !rate.is_finite() || rate <= 0.0 { return Err("online estimator: nonpositive intensity".into()); }
+            let cap = candidate.channels[channel].cap;
             let weights = &mut candidate.channels[channel].weights;
             let predictor = weights.iter().zip(features).map(|(w, x)| w * x).sum::<f64>();
-            let slope = (-predictor.abs()).exp().min(1.0);
+            let sigmoid = crate::joint::numeric::sigmoid(predictor);
+            let likelihood_factor = observed[channel] / rate - dt;
             for (weight, feature) in weights.iter_mut().zip(features) {
-                let gradient = residual * slope * *feature;
-                self.information[index] = self.decay * self.information[index] + gradient * gradient + self.ridge;
-                *weight = (*weight + self.learning_rate * gradient / self.information[index].sqrt()).clamp(-20.0, 20.0);
+                let derivative = cap * sigmoid * (1.0 - sigmoid) * *feature;
+                let gradient = derivative * likelihood_factor;
+                self.information[index] = forgetting * self.information[index] + gradient * gradient + self.ridge * dt.max(1e-9);
+                *weight += self.learning_rate * gradient / self.information[index].max(self.ridge);
                 index += 1;
             }
         }
-        for row in &mut candidate.excitation {
-            for column in row {
-                for coefficient in column {
-                    let h = memory.h.iter().map(|r| r.iter().sum::<f64>()).sum::<f64>();
-                    let residual = observed.iter().sum::<f64>() - rates.iter().sum::<f64>() * dt;
-                    let gradient = residual * h;
-                    self.information[index] = self.decay * self.information[index] + gradient * gradient + self.ridge;
-                    *coefficient = (*coefficient + self.learning_rate * gradient / self.information[index].sqrt()).max(0.0);
+        for (target, row) in candidate.excitation.iter_mut().enumerate() {
+            let rate = rates[target];
+            for (source, column) in row.iter_mut().enumerate() {
+                for (basis, coefficient) in column.iter_mut().enumerate() {
+                    let h = memory.h[source][basis];
+                    let gradient = h * (observed[target] / rate - integrals[basis]);
+                    self.information[index] = forgetting * self.information[index] + gradient * gradient + self.ridge * dt.max(1e-9);
+                    *coefficient = (*coefficient + self.learning_rate * gradient / self.information[index].max(self.ridge)).max(0.0);
                     index += 1;
                 }
             }
@@ -192,7 +211,7 @@ impl OnlineFilter {
             let expected = parameters.channels.iter().map(|c| c.weights.len()).sum::<usize>()
                 + parameters.excitation.iter().flatten().map(Vec::len).sum::<usize>();
             if estimator.information.len() != expected || !estimator.learning_rate.is_finite()
-                || !estimator.decay.is_finite() || !(0.0..=1.0).contains(&estimator.decay)
+                || !estimator.information_time_scale.is_finite() || estimator.information_time_scale <= 0.0
                 || !estimator.ridge.is_finite() || estimator.ridge <= 0.0 {
                 return Ok(None);
             }

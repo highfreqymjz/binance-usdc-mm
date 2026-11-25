@@ -84,15 +84,13 @@ impl CapitalUtility {
     /// Terminal path payoff; callers integrate these values over joint outcomes.
     pub fn terminal(&self, net_equity_product_atoms: i128) -> Result<f64> {
         self.validate()?;
-        let reference = self.reference_equity_product_atoms;
-        let change = net_equity_product_atoms.abs_diff(reference) as f64 / reference as f64;
-        let relative_gain = if net_equity_product_atoms < reference { -change } else { change };
-        let exponent = -self.eta * relative_gain;
-        let value = if exponent == 0.0 {
-            relative_gain
-        } else {
-            -exponent.exp_m1() / self.eta
-        };
+        let reference = self.reference_equity_product_atoms as f64;
+        let normalized_equity = net_equity_product_atoms as f64 / reference;
+        if !normalized_equity.is_finite() {
+            return Err("terminal utility outside numeric range".into());
+        }
+        let exponent = -self.eta * (normalized_equity - 1.0);
+        let value = -exponent.exp_m1() / self.eta;
         value.is_finite().then_some(value).ok_or_else(|| "terminal utility outside numeric range".into())
     }
 }
