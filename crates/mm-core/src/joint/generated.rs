@@ -124,6 +124,36 @@ impl AccountResources {
     }
 }
 
+fn affordable_lots(
+    contract: &Contract,
+    price: i64,
+    lot_atoms: i64,
+    maximum_lots: i64,
+    budget: i128,
+) -> Result<i64> {
+    if maximum_lots <= 0 || budget <= 0 {
+        return Ok(0);
+    }
+    let fits = |lots: i64| -> Result<bool> {
+        let quantity = lots
+            .checked_mul(lot_atoms)
+            .ok_or("sized quantity overflow")?;
+        let notional = contract.notional(price, quantity)?;
+        Ok(contract.required_margin(notional)? <= budget)
+    };
+    let mut low = 0;
+    let mut high = maximum_lots;
+    while low < high {
+        let middle = low + (high - low + 1) / 2;
+        if fits(middle)? {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    Ok(low)
+}
+
 /// The lot domain at the recorded reference mark, sized from the account.
 /// Actual price, inventory and margin are checked again by Core at every
 /// decision (the action menu's margin and exposure filters).
@@ -147,19 +177,10 @@ pub struct QuoteSizing {
     pub reference_lot_range: Option<[i64; 2]>,
 }
 
-/// Resolve the Maker lot domain: every integer lot from the venue's
-/// minimum legal order up to the venue's maximum and the mandate's
-/// authorized inventory, at the recorded mark. It is not cut at the
-/// margin the account had when the release was built: every decision
-/// filters the menu by the live account (`engine::AccountMargin`, free
-/// margin for every reachable increase, equity for the whole reachable
-/// quantity), so a larger balance admits larger orders at once and a
-/// smaller one removes them, with no rebuild. With no account (public
-/// Shadow) the domain is the minimum legal order alone. A domain with no
-/// legal Maker order is empty: the model then has no Post action and keeps
-/// observing and learning; it is not refused. The inventory bound is the
-/// same domain, widened to the seed's own inventory, which must stay
-/// representable for disposal.
+/// Resolve the Maker lot domain from the marked account and the exchange
+/// margin ladder. A zero inventory bound asks for capital-derived sizing.
+/// Core still rechecks each action against its fresher live account before
+/// sending it. With no account, public Shadow represents the venue minimum.
 pub fn resolve_sizing(
     g: &mut Generator,
     mark_price_atoms: i64,
@@ -180,13 +201,31 @@ pub fn resolve_sizing(
         return Err("sizing needs a positive recorded mark".into());
     }
     let lot = contract.units().lot;
-    let authorized = g.maximum_inventory_lots;
     let mut reference_lot_range = None;
     if let Some((minimum, venue_maximum)) = contract.limits.quantity_domain(price, false)? {
-        let ceiling = venue_maximum.min(authorized);
+        let ceiling = if g.maximum_inventory_lots == 0 {
+            venue_maximum
+        } else {
+            venue_maximum.min(g.maximum_inventory_lots)
+        };
         let maximum = match &sizing.account {
             None => minimum.min(ceiling),
-            Some(_) => ceiling,
+            Some(account) => {
+                if account.equity < 0 || account.free_margin < 0 {
+                    return Err("sizing account has negative equity or free margin".into());
+                }
+                let eligible = account
+                    .equity
+                    .saturating_sub(sizing.protected_product_atoms)
+                    .max(0);
+                affordable_lots(
+                    contract,
+                    price,
+                    lot,
+                    ceiling,
+                    eligible.min(account.free_margin),
+                )?
+            }
         };
         if minimum <= maximum {
             reference_lot_range = Some([minimum, maximum]);
@@ -264,7 +303,29 @@ pub fn resolve_sizing(
         return Err("NoFeasibleModelOrder: seed or protection quantity is non-positive".into());
     }
     let held_lots = i64::try_from(held_lots).map_err(|_| "seed inventory overflow")?;
-    g.maximum_inventory_lots = reference_lot_range.map_or(0, |[_, maximum]| maximum).max(held_lots);
+    let capital_inventory = match (&sizing.account, reference_lot_range) {
+        (Some(account), Some([_, maximum])) => {
+            let eligible = account
+                .equity
+                .saturating_sub(sizing.protected_product_atoms)
+                .max(0);
+            affordable_lots(
+                contract,
+                price,
+                lot,
+                contract.limits.max_quantity / lot,
+                eligible,
+            )?
+            .max(maximum)
+        }
+        (Some(_), None) | (None, None) => 0,
+        (None, Some([_, maximum])) => maximum,
+    };
+    g.maximum_inventory_lots = if g.maximum_inventory_lots == 0 {
+        capital_inventory.max(held_lots)
+    } else {
+        g.maximum_inventory_lots.max(held_lots)
+    };
     sizing.resolved = candidates;
     sizing.mark_price_atoms = Some(price);
     sizing.reference_lot_range = reference_lot_range;
