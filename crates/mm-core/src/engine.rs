@@ -134,10 +134,12 @@ pub(crate) struct AccountMargin {
 }
 
 impl AccountMargin {
-    fn at_position(health: &AccountHealth, held_atoms: i64) -> Self {
+    fn at_position(health: &AccountHealth, held_atoms: i64, mandate: &RiskMandate) -> Self {
+        let eligible = health.equity.min(mandate.capital_product_atoms)
+            .saturating_sub(mandate.protected_product_atoms).max(0);
         Self {
-            equity: health.equity,
-            free_margin: health.free_margin,
+            equity: eligible,
+            free_margin: health.free_margin.min(eligible),
             held_atoms: held_atoms.saturating_abs(),
         }
     }
@@ -2102,7 +2104,7 @@ impl State {
             return Ok(None);
         }
         let health = self.marked(self.reconciled(now)?)?;
-        let margin = AccountMargin::at_position(&health, self.ledger.position);
+        let margin = AccountMargin::at_position(&health, self.ledger.position, &self.config.mandate);
         let worst_price = self.orders.values()
             .filter(|order| !order.order.terminal)
             .map(|order| order.price)
@@ -2127,7 +2129,7 @@ impl State {
                 .checked_abs()
                 .ok_or("position overflow")?,
         )?;
-        AccountMargin::at_position(&h, self.ledger.position)
+        AccountMargin::at_position(&h, self.ledger.position, &self.config.mandate)
             .check(&self.config.contract, price, quantity)?;
         let (own, needed) = self.position_margin(&h, position_notional)?;
         if own < needed {
