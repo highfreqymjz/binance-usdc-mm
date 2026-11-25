@@ -503,93 +503,22 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         valued: &[qvi::SparseActionValue],
         remaining: &mut [String],
     ) -> Result<()> {
-        use super::super::control::Action;
-        let plan = |id: &str| -> Result<&Plan> {
-            self.scope.plan(self.scope.source_mode, id)
-        };
-        let quote = |plan: &Plan| {
-            let mut quotes = plan.commands.iter().filter_map(|command| match &command.action {
-                Action::Post { side, price, lots, .. } => Some((*side, None, *price, *lots)),
-                Action::Amend { key, price, total_lots, .. } => {
-                    Some((0, Some((key.id, key.generation)), *price, *total_lots))
-                }
-                _ => None,
-            });
-            let first = quotes.next()?;
-            quotes.next().is_none().then_some(first)
-        };
-        let Some((last, previous)) = valued.split_last() else { return Ok(()) };
-        let usable = |id: &str| {
-            self.prefix_checks.as_ref().is_none_or(|checks| {
-                checks.search_first(id)
-            })
-        };
-        if !usable(&last.id) { return Ok(()); }
-        let selected_plan = plan(&last.id)?;
-        let Some((side, order, price, lots)) = quote(selected_plan) else { return Ok(()) };
-        let Some(lower) = last.restricted.as_ref().map(|row| row.bounds()).transpose()?.flatten()
-            .map(|bound| bound.lower) else { return Ok(()) };
-        let mut reference_upper: Option<f64> = None;
-        let selected_action = last.id.as_str();
-        let mut compared_review = false;
-        for row in previous {
-            if !usable(&row.id) { continue; }
-            let bound = row.restricted.as_ref().map(|row| row.bounds()).transpose()?.flatten();
-            if Artifact::adds_risk(plan(&row.id)?) {
-                compared_review |= row.id == selected_action;
-                if bound.is_some_and(|bound| bound.lower >= lower) {
-                    return Ok(()); // Not a new bounded Maker incumbent.
-                }
-            } else if let Some(bound) = bound {
-                reference_upper = Some(reference_upper.map_or(bound.upper, |upper| upper.max(bound.upper)));
-            }
-        }
-        if reference_upper.is_none_or(|upper| lower <= upper) {
-            return Ok(());
-        }
-        // A strict improvement promotes a neighbor in the same command DAG.
-        // Other rows stay on the frontier. This orders the budget; it proves
-        // no monotonicity or bound on the rows that remain unvisited.
-        let same_prefix = |candidate: &Plan| {
-            candidate.commands.len() == selected_plan.commands.len()
-                && candidate.commands.iter().zip(&selected_plan.commands).all(|(other, chosen)| {
-                    other.after_ack == chosen.after_ack && match (&other.action, &chosen.action) {
-                        (Action::Post { side: a, .. }, Action::Post { side: b, .. }) => a == b,
-                        (Action::Amend { key: a, .. }, Action::Amend { key: b, .. }) => a == b,
-                        (a, b) => a == b,
-                    }
-                })
-        };
-        let mut first_maker = None;
+        let checks = self.prefix_checks.as_ref();
+        let usable = |id: &str| checks.is_none_or(|checks| checks.search_first(id));
+        let Some(best) = valued.iter().filter(|row| usable(&row.id))
+            .max_by(|a, b| a.value.total_cmp(&b.value)) else { return Ok(()) };
+        let incumbent = self.scope.plan(self.scope.source_mode, &best.id)?;
+        if incumbent.commands.is_empty() { return Ok(()); }
         let mut nearest = None;
         for (index, id) in remaining.iter().enumerate() {
             if !usable(id) { continue; }
-            let candidate = plan(id)?;
-            if !Artifact::adds_risk(candidate) {
-                continue;
-            }
-            first_maker.get_or_insert(index);
-            if !same_prefix(candidate) {
-                continue;
-            }
-            let Some((other_side, other_order, other_price, other_lots)) = quote(candidate)
-                else { continue };
-            if (side, order) != (other_side, other_order)
-                || (compared_review && (price, lots) == (other_price, other_lots))
-            {
-                continue;
-            }
-            let distance = (
-                price.abs_diff(other_price), lots.abs_diff(other_lots),
-                0, index,
-            );
-            if nearest.is_none_or(|best| distance < best) {
-                nearest = Some(distance);
+            let plan = self.scope.plan(self.scope.source_mode, id)?;
+            let distance = super::super::action_domain::portfolio_distance(incumbent, plan);
+            if nearest.is_none_or(|(prior, _)| distance < prior) {
+                nearest = Some((distance, index));
             }
         }
-        if let (Some(first), Some((_, _, _, neighbor))) = (first_maker, nearest) {
-            remaining.swap(first, neighbor);
-        }
+        if let Some((_, index)) = nearest { remaining.swap(0, index); }
         Ok(())
     }
 
@@ -1011,6 +940,7 @@ fn root_comparison(
     rooted: &JointPosterior,
     rows: &[qvi::SparseActionValue],
     represented_risk: &BTreeMap<String, Interval>,
+    reviews: &BTreeMap<String, f64>,
     now_ns: u64,
 ) -> Result<qvi::RootComparison> {
     use super::super::control::Action;
@@ -1053,11 +983,7 @@ fn root_comparison(
         let id = row.id.as_str();
         let binding = policy.scope.binding(rooted.known_mode, id)?;
         let plan = binding.plan.clone();
-        let review_flow = if binding.successor.is_none() {
-            id
-        } else {
-            &policy.artifact.baseline_action
-        };
+
         let adds_risk = Artifact::adds_risk(&plan);
         let checked = prefixes.entries.get(id).ok_or("valued row lacks a checked Core prefix")?;
         let prefix_risk_refusal = checked.refusal.clone();
@@ -1071,11 +997,7 @@ fn root_comparison(
         candidates.push((row, adds_risk, qvi::RootActionComparison {
             action: row.id.clone(),
             plan,
-            review_seconds: policy.kernel().review_duration(
-                &rooted,
-                policy.end - rooted.time,
-                review_flow,
-            )?,
+            review_seconds: *reviews.get(id).ok_or("utility candidate lacks review clock")?,
             model_delta: None,
             represented_delta: None,
             numerical_delta: None,
@@ -1240,15 +1162,38 @@ fn paired_decision(
     };
     let mut rows = Vec::new();
     let mut risks = BTreeMap::new();
+    let mut reviews = BTreeMap::new();
     let mut menu = policy.paired_menu(rooted, true)?;
     while !menu.is_empty() && rows.len() < policy.window.options.maximum_actions {
         if qvi::check_decision_deadline().is_err() { break; }
         policy.refine_root_order(&rows, &mut menu)?;
         let id = menu.remove(0);
-        let evaluated = policy.expand_root_action(rooted.time, policy.end - rooted.time, rooted, &id)
-            .and_then(|row| utility::evaluate(policy, &capital, rooted, Some(row)));
-        match evaluated {
-            Ok(result) => {
+        let flow = policy.scope.binding(rooted.known_mode, &id)?.successor.is_none();
+        let remaining = policy.end - rooted.time;
+        let held = if flow { id.as_str() } else { &policy.artifact.baseline_action };
+        let base = policy.kernel().review_duration(rooted, remaining, held)?;
+        let evaluate = |duration| {
+            let row = policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, duration)?;
+            utility::evaluate(policy, &capital, rooted, Some(row))
+        };
+        match evaluate(base) {
+            Ok(mut result) => {
+                let mut review = base;
+                if let Some(keep) = rows.iter().find(|row| row.id == policy.artifact.baseline_action) {
+                    let gain = (0.5 * result.value.lower + 0.5 * result.value.upper - keep.value).abs();
+                    // The normalized utility difference gives the local certainty-equivalent
+                    // scale. Near indifference schedule an earlier review; a strong
+                    // advantage can survive a larger fraction of the hazard horizon.
+                    let strength = gain * capital.utility.eta;
+                    let trial = base * (1.0 - 0.5 / (1.0 + strength));
+                    if trial < base && rooted.time + trial > rooted.time
+                        && let Ok(other) = evaluate(trial)
+                        && other.value.lower > result.value.upper {
+                        result = other;
+                        review = trial;
+                    }
+                }
+                reviews.insert(id.clone(), review);
                 if let Some(risk) = result.risk { risks.insert(id.clone(), risk); }
                 rows.push(qvi::utility_action_value(id, result.value)?);
             }
@@ -1258,7 +1203,7 @@ fn paired_decision(
     if !menu.is_empty() {
         policy.root_omissions.borrow_mut().diagnostics.push(format!("unvalued root alternatives: {}", menu.join(", ")));
     }
-    let comparison = root_comparison(policy, core, current, rooted, &rows, &risks, now_ns)?;
+    let comparison = root_comparison(policy, core, current, rooted, &rows, &risks, &reviews, now_ns)?;
     let artifact = policy.artifact;
     let executable_baseline = comparison.candidates.iter().any(|candidate| {
         candidate.action == comparison.baseline && candidate.prefix_risk_refusal.is_none()
