@@ -548,9 +548,36 @@ fn generator(policy: &Policy, binding: &Binding, state: &State) -> Result<Genera
         .is_some_and(|joint| joint.reduce.is_none())
         && generator.maximum_inventory_lots > 0;
     if derive_reduce {
-        let cross = usize::try_from(generator.reduce_cross_ticks)
-            .map_err(|_| "reduce_cross_ticks must be nonnegative")?;
-        let [bids, asks] = side_levels(state, cross + 1)?;
+        let book = &state.book;
+        let coverage = book.coverage.as_ref().ok_or("IOC depth lacks coverage bounds")?;
+        if book.invalid.is_some() {
+            return Err("IOC depth needs a synchronized book".into());
+        }
+        let units = state.config.contract.units();
+        let levels = |side: i8| -> Result<Vec<(i64, i64)>> {
+            let rows: Box<dyn Iterator<Item = (&i64, &i64)> + '_> = if side > 0 {
+                Box::new(book.bids.iter().rev().take_while(|(p, _)| **p > coverage.bid_floor))
+            } else {
+                Box::new(book.asks.iter().take_while(|(p, _)| **p < coverage.ask_ceiling))
+            };
+            let mut touch = None;
+            let mut depth = Vec::new();
+            for (&price, &volume) in rows {
+                let best = *touch.get_or_insert(price);
+                let distance = best.abs_diff(price);
+                if distance % units.tick as u64 != 0 || volume < 0 {
+                    return Err("invalid price or volume in IOC book".into());
+                }
+                let lots = volume / units.lot;
+                if lots > 0 {
+                    depth.push((i64::try_from(distance / units.tick as u64)
+                        .map_err(|_| "IOC depth offset overflow")?, lots));
+                }
+            }
+            Ok(depth)
+        };
+        let bids = levels(1)?;
+        let asks = levels(-1)?;
         let reduce = mm_core::joint::generated::reduce_from_book(&generator, [&bids, &asks])?;
         if let Some(joint) = generator.joint.as_mut() {
             joint.reduce = Some(reduce);
@@ -746,42 +773,6 @@ fn solver_state_budget(seed: &impl Serialize) -> Result<Option<usize>> {
     let per_state = serde_json::to_vec(seed).map_err(|e| e.to_string())?.len().max(1) as u64;
     let states = limit.saturating_sub(resident) / 2 / per_state;
     Ok(Some(usize::try_from(states).unwrap_or(usize::MAX).max(1)))
-}
-
-/// Displayed lots of the committed book at 0, 1, ..., `levels`−1 ticks
-/// behind each touch, bid side then ask side, rounded down to whole lots:
-/// what a crossing order can actually take there.
-fn side_levels(state: &State, levels: usize) -> Result<[Vec<i64>; 2]> {
-    let book = &state.book;
-    if book.invalid.is_some() {
-        return Err("book levels: the committed book is invalid".into());
-    }
-    let coverage = book
-        .coverage
-        .as_ref()
-        .ok_or("book levels: the book has no coverage bounds")?;
-    let units = state.config.contract.units();
-    let (tick, lot) = (units.tick, units.lot);
-    let best_bid = *book.bids.iter().next_back().ok_or("book levels: no bid")?.0;
-    let best_ask = *book.asks.iter().next().ok_or("book levels: no ask")?.0;
-    let mut bids = Vec::with_capacity(levels);
-    let mut asks = Vec::with_capacity(levels);
-    for k in 0..levels {
-        let reach = i64::try_from(k)
-            .ok()
-            .and_then(|k| k.checked_mul(tick))
-            .ok_or("book levels: level overflow")?;
-        let (bid, ask) = (best_bid - reach, best_ask + reach);
-        if bid <= coverage.bid_floor || ask >= coverage.ask_ceiling {
-            return Err(format!("book levels: coverage does not reach {k} ticks behind the touch"));
-        }
-        let lots = |volume: Option<&i64>| -> Result<i64> {
-            Ok(volume.copied().unwrap_or(0).max(0) / lot)
-        };
-        bids.push(lots(book.bids.get(&bid))?);
-        asks.push(lots(book.asks.get(&ask))?);
-    }
-    Ok([bids, asks])
 }
 
 /// Cumulative resting volume (lots) of the first 1..=`levels` price ticks of

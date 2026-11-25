@@ -272,34 +272,23 @@ pub fn resolve_sizing(
     Ok(())
 }
 
-/// The reduce-only IOC law of a generated mandate from the displayed book.
-///
-/// `levels[0]` and `levels[1]` are the displayed lots of the bid and ask
-/// side at 0, 1, ..., `reduce_cross_ticks` ticks behind each touch (the
-/// model lifecycle measures them from the committed seed book, rounded
-/// down: no fill is claimed on volume that is not there). For every
-/// supported inventory, the closing IOC takes the largest released lot
-/// size not above the inventory; limited `reduce_cross_ticks` beyond the
-/// closing side's touch, it takes the displayed volume up to its limit at
-/// its activation, and its fill price improves on the limit by the
-/// volume-weighted levels it reaches (rounded down). Activation and
-/// receipt rates are the generator's own command delays scaled by each
-/// θ. Latency movement of the book, hidden liquidity and venue rejection
-/// are not identified by a snapshot, so the law is NotIdentified.
-pub fn reduce_from_book(g: &Generator, levels: [&[i64]; 2]) -> Result<ReduceGeneration> {
+fn zero_ticks(ticks: &i64) -> bool {
+    *ticks == 0
+}
+
+/// Visible IOC execution conditional on this book. Each side lists occupied
+/// levels as (nonnegative ticks behind the opposing touch, whole lots).
+pub fn reduce_from_book(g: &Generator, levels: [&[(i64, i64)]; 2]) -> Result<ReduceGeneration> {
     use crate::joint::belief_qvi::{CompletionArrivalPolicy, LawProvenance};
     let joint = g.joint.as_ref().ok_or("joint generation contract missing")?;
-    let phases = joint
-        .delivery
-        .hypotheses
-        .first()
-        .ok_or("IOC law requires explicit notification phases")?
-        .initial
-        .len();
-    let cross = usize::try_from(g.reduce_cross_ticks)
-        .map_err(|_| "reduce_cross_ticks must be nonnegative")?;
-    if levels.iter().any(|side| side.len() != cross + 1 || side.iter().any(|v| *v < 0)) {
-        return Err("reduce law needs the displayed lots of every level within the cross".into());
+    let phases = joint.delivery.hypotheses.first()
+        .ok_or("IOC law requires explicit notification phases")?.initial.len();
+    for side in levels {
+        if side.is_empty() || side.iter().any(|&(ticks, lots)| ticks < 0 || lots <= 0)
+            || side.windows(2).any(|w| w[0].0 >= w[1].0)
+        {
+            return Err("IOC depth needs positive displayed lots in price order".into());
+        }
     }
     let activation: Vec<f64> = g
         .hypotheses
@@ -312,23 +301,21 @@ pub fn reduce_from_book(g: &Generator, levels: [&[i64]; 2]) -> Result<ReduceGene
         .map(|theta| vec![1.0 / (g.receipt_seconds * theta.delay_multiplier); phases])
         .collect();
     let mut scopes = Vec::new();
-    for inventory in (-g.maximum_inventory_lots..=g.maximum_inventory_lots).filter(|i| *i != 0) {
-        let Some(&order_lots) = g
-            .order_lots
-            .iter()
-            .filter(|lots| **lots <= inventory.abs())
-            .max()
-        else {
-            continue;
-        };
-        // A long position sells into the bids; a short one buys the asks.
-        let (side, book) = if inventory > 0 { (-1, levels[0]) } else { (1, levels[1]) };
+    let sizes: std::collections::BTreeSet<_> = g.order_lots.iter().copied()
+        .filter(|&lots| lots > 0 && lots <= g.maximum_inventory_lots)
+        .collect();
+    for (side, book, order_lots) in [(-1i8, levels[0]), (1i8, levels[1])]
+        .into_iter()
+        .flat_map(|(side, book)| sizes.iter().map(move |&lots| (side, book, lots)))
+    {
         let mut filled = 0i64;
-        let mut improvement = 0i128;
-        for (distance, &displayed) in book.iter().enumerate() {
+        let mut tick_lots = 0i128;
+        let mut limit_distance = 0;
+        for &(distance, displayed) in book {
             let take = displayed.min(order_lots - filled);
             filled += take;
-            improvement += i128::from(take) * (cross - distance) as i128;
+            tick_lots += i128::from(take) * i128::from(distance);
+            limit_distance = distance;
             if filled == order_lots {
                 break;
             }
@@ -341,13 +328,15 @@ pub fn reduce_from_book(g: &Generator, levels: [&[i64]; 2]) -> Result<ReduceGene
             ("expired", "EXPIRED")
         };
         let price_improvement_ticks = if filled > 0 {
-            i64::try_from(improvement / i128::from(filled)).map_err(|_| "IOC improvement overflow")?
+            i64::try_from((i128::from(limit_distance) * i128::from(filled) - tick_lots) / i128::from(filled)).map_err(|_| "IOC improvement overflow")?
         } else {
             0
         };
         let probability = if filled > 0 { 1.0 } else { 0.0 };
         scopes.push(ReduceScope {
-            inventory_lots: inventory,
+            inventory_lots: -i64::from(side) * order_lots,
+            maximum_inventory_magnitude: Some(g.maximum_inventory_lots),
+            opposing_touch_distance: Some(limit_distance),
             side,
             order_lots,
             outcomes: vec![ReduceOutcome {
@@ -365,10 +354,7 @@ pub fn reduce_from_book(g: &Generator, levels: [&[i64]; 2]) -> Result<ReduceGene
     }
     let law = ReduceGeneration {
         provenance: LawProvenance::NotIdentified {
-            reason: format!(
-                "reduce-only IOC outcomes from the seed book's displayed depth within {} ticks and the own-execution delay prior; book movement during activation, hidden liquidity and rejection are not identified",
-                g.reduce_cross_ticks
-            ),
+            reason: "IOC price and volume from displayed opposing depth; latency, hidden liquidity and rejection are not identified".into(),
         },
         scopes,
     };
@@ -830,6 +816,13 @@ pub struct ReduceGeneration {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReduceScope {
+    /// No upper endpoint means a fitted law for precisely inventory_lots.
+    /// Displayed depth for a given order size is shared across larger holdings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_inventory_magnitude: Option<i64>,
+    /// Legacy releases express the limit from the same-side touch instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opposing_touch_distance: Option<i64>,
     pub inventory_lots: i64,
     pub side: i8,
     pub order_lots: i64,
@@ -852,6 +845,26 @@ pub struct ReduceOutcome {
     #[serde(deserialize_with = "required_nullable")]
     pub public_label: Option<String>,
 }
+impl ReduceScope {
+    fn covers_inventory(&self, inventory: i64) -> bool {
+        self.inventory_lots.signum() == inventory.signum()
+            && (self.inventory_lots.unsigned_abs()
+                ..=self.maximum_inventory_magnitude.unwrap_or(self.inventory_lots).unsigned_abs())
+                .contains(&inventory.unsigned_abs())
+    }
+
+    fn limit_price(&self, generator: &Generator) -> Price {
+        let (axis_side, distance) = match self.opposing_touch_distance {
+            Some(distance) => (-self.side, distance),
+            None => (self.side, generator.reduce_cross_ticks),
+        };
+        Price {
+            axis: generator.best_price_axis(axis_side),
+            offset_ticks: i64::from(self.side) * distance,
+        }
+    }
+}
+
 impl ReduceGeneration {
     fn validate(&self, g: &Generator) -> Result<()> {
         self.provenance.validate()?;
@@ -865,16 +878,28 @@ impl ReduceGeneration {
             .ok_or("IOC law requires explicit notification phases")?
             .initial
             .len();
-        let mut scopes = std::collections::BTreeSet::new();
+        let mut ranges = std::collections::BTreeMap::new();
         for scope in &self.scopes {
-            if ![-1, 1].contains(&scope.side)
+            let low = scope.inventory_lots.unsigned_abs();
+            let high = scope.maximum_inventory_magnitude.map_or(low, i64::unsigned_abs);
+            let by_start: &mut std::collections::BTreeMap<u64, u64> =
+                ranges.entry((scope.side, scope.order_lots)).or_default();
+            if high < low || high > g.maximum_inventory_lots as u64
+                || scope.maximum_inventory_magnitude.is_some_and(|v| v <= 0)
+                || by_start.range(..=high).next_back().is_some_and(|(_, end)| *end >= low)
+            {
+                return Err("invalid or overlapping IOC inventory range".into());
+            }
+            by_start.insert(low, high);
+            if (scope.opposing_touch_distance.is_none() && g.reduce_cross_ticks <= 0)
+                || scope.opposing_touch_distance.is_some_and(|ticks| ticks < 0)
+                || ![-1, 1].contains(&scope.side)
                 || scope.order_lots <= 0
                 || !g.order_lots.contains(&scope.order_lots)
                 || scope.inventory_lots.unsigned_abs() > g.maximum_inventory_lots as u64
                 || i128::from(scope.inventory_lots) * i128::from(scope.side) >= 0
                 || i128::from(scope.order_lots) > i128::from(scope.inventory_lots).abs()
                 || scope.outcomes.is_empty()
-                || !scopes.insert((scope.inventory_lots, scope.side, scope.order_lots))
             {
                 return Err("IOC scope does not strictly reduce a supported inventory".into());
             }
@@ -1101,9 +1126,8 @@ pub struct Generator {
     /// user's mandate, never inferred.
     pub loss_budget: f64,
     pub loss_points: usize,
-    /// Authorized protective reduce: ticks its reduce-only IOC limit
-    /// crosses beyond the side's own best price (the mandate's exit
-    /// aggressiveness, declared, never estimated).
+    /// Price offset for historical fitted IOC scopes without an opposing-touch limit.
+    #[serde(default, skip_serializing_if = "crate::joint::generated::zero_ticks")]
     pub reduce_cross_ticks: i64,
     /// The venue's next funding settlement (ns, Binance premiumIndex
     /// `nextFundingTime`): the authorization must end before it, so no
@@ -1383,7 +1407,7 @@ impl Generator {
             || !positive(self.z)
             || self.expires_ns == 0
             || terminal_time < self.window_seconds
-            || self.reduce_cross_ticks < 1
+            || self.reduce_cross_ticks < 0
             || !positive(self.loss_budget)
             || self.loss_points < 2
             || self.next_funding_ns <= self.expires_ns
@@ -2267,15 +2291,12 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
                 for scope in reduce
                     .scopes
                     .iter()
-                    .filter(|scope| scope.inventory_lots == mode.inventory_lots)
+                    .filter(|scope| scope.covers_inventory(mode.inventory_lots))
                 {
                     let mut reduce_command = cmd(TemplateAction::Reduce {
                         side: scope.side,
                         lots: scope.order_lots,
-                        price: Price {
-                            axis: g.best_price_axis(scope.side),
-                            offset_ticks: i64::from(scope.side) * g.reduce_cross_ticks,
-                        },
+                        price: scope.limit_price(g),
                     });
                     reduce_command.after_ack = vec![0];
                     add_plan(vec![cancel.clone(), reduce_command])?;
@@ -2295,15 +2316,12 @@ fn action_drafts(g: &Generator, catalog: &Catalog, mode: &CatalogMode) -> Result
             }
             if let Some(reduce) = &joint.reduce {
                 for scope in reduce.scopes.iter().filter(|scope| {
-                    scope.inventory_lots == mode.inventory_lots && scope.side == side
+                    scope.covers_inventory(mode.inventory_lots) && scope.side == side
                 }) {
                     add_plan(vec![cmd(TemplateAction::Reduce {
                         side,
                         lots: scope.order_lots,
-                        price: Price {
-                            axis: g.best_price_axis(side),
-                            offset_ticks: i64::from(side) * g.reduce_cross_ticks,
-                        },
+                        price: scope.limit_price(g),
                     })])?;
                 }
             }
@@ -3077,7 +3095,7 @@ fn physical_drafts(
                 .scopes
                 .iter()
                 .find(|scope| {
-                    scope.inventory_lots == mode.inventory_lots
+                    scope.covers_inventory(mode.inventory_lots)
                         && scope.side == *side
                         && scope.order_lots == *lots
                 })
@@ -4184,7 +4202,8 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         .post_offsets
         .iter()
         .copied()
-        .chain([g.reduce_cross_ticks])
+        .chain(joint.reduce.iter().flat_map(|reduce| reduce.scopes.iter())
+            .map(|scope| scope.opposing_touch_distance.unwrap_or(g.reduce_cross_ticks)))
         .map(i64::unsigned_abs)
         .max()
         .unwrap_or(0) as f64;

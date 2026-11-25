@@ -367,7 +367,7 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
     if joint.get("exit") is not None or not isinstance(joint.get("generated_exit"), dict):
         raise Refused("lifecycle mandate needs joint.generated_exit and a null joint.exit")
     # A null joint.reduce is derived by the model lifecycle from the seed
-    # book's displayed depth within reduce_cross_ticks (NotIdentified).
+    # displayed depth of the opposing book for each size (NotIdentified).
     hypotheses = m.get("hypotheses")
     if (not isinstance(hypotheses, list) or len(hypotheses) < 2
             or not any(h.get("intensity_standard_errors", 0) != 0 for h in hypotheses)):

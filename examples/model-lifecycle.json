@@ -206,7 +206,6 @@
   ],
   "posterior_cells": 4,
   "loss_points": 3,
-  "reduce_cross_ticks": 2,
   "next_funding_ns": null,
   "displacement_bp": -0.5,
   "exit_ticks": 1.0,
