@@ -7949,6 +7949,7 @@ impl JointKernel<'_> {
             let grid = next_time - grid_start;
             let mut inner = 0.0;
             while inner < grid {
+                qvi::check_decision_deadline()?;
                 substeps += 1;
                 if substeps > self.propagation.maximum_steps {
                     return Err(format!(
@@ -7998,22 +7999,47 @@ impl JointKernel<'_> {
                 sub_escaped += escaped.upper * survival_mass;
                 survival_mass = positive_product(survival_mass, silent_mass)?;
                 self.model.validate_joint(self.law, &silent)?;
+                // The escaped masses are upper bounds (a cut Poisson tail, a
+                // projection's omitted mass), so the arrival they leave may
+                // undershoot zero by at most what they allow.
                 let arrival = sub_start_survival - survival_mass - sub_escaped;
-                if !arrival.is_finite() || arrival < -1e-12 {
+                if !arrival.is_finite() || arrival < -(sub_escaped + 1e-12) {
                     return Err("first-arrival split does not conserve probability".into());
                 }
+                let arrival = arrival.max(0.0);
                 if arrival > 0.0 {
-                    // Rates of the measure that survived into this substep,
-                    // at its endpoint coordinates (the same frozen-coordinate
-                    // splitting as the silent row).
-                    let emissions = self.predicted_emissions(&endpoint, flow, Some(sub))?;
-                    let rates: f64 = emissions
-                        .iter()
-                        .flat_map(|(_, branches)| branches)
-                        .map(|branch| branch.mass)
-                        .sum();
+                    // mu_j = ∫ p_silent K_j dt over the substep by the
+                    // trapezoid rule: the jump rates of the measure that
+                    // entered the substep and of the one that survived it,
+                    // each with half the weight (the survivor carries the
+                    // states the substep's hidden jumps reached, whose
+                    // notifications the uniformized row can kill).
+                    let mut emissions = self.predicted_emissions(&endpoint, flow, Some(sub))?;
+                    let start_rates: f64 = emissions.iter().flat_map(|(_, b)| b).map(|b| b.mass).sum();
+                    let ending = self.predicted_emissions(&silent, flow, Some(sub))?;
+                    let end_rates: f64 = ending.iter().flat_map(|(_, b)| b).map(|b| b.mass).sum();
+                    for (_, branches) in &mut emissions {
+                        for branch in branches {
+                            branch.mass *= sub_start_survival;
+                        }
+                    }
+                    for (label, branches) in ending {
+                        let rows = emissions.iter_mut().find(|(l, _)| *l == label);
+                        let scaled: Vec<JointBranch> = branches
+                            .into_iter()
+                            .map(|mut b| {
+                                b.mass *= survival_mass;
+                                b
+                            })
+                            .collect();
+                        match rows {
+                            Some((_, rows)) => rows.extend(scaled),
+                            None => emissions.push((label, scaled)),
+                        }
+                    }
+                    let rates = start_rates * sub_start_survival + end_rates * survival_mass;
                     if !rates.is_finite() || rates <= 0.0 {
-                        if arrival > 1e-12 {
+                        if arrival > sub_escaped + 1e-12 {
                             return Err("first-arrival mass has no observable label in its substep".into());
                         }
                     } else {
@@ -8021,7 +8047,9 @@ impl JointKernel<'_> {
                             let rows = arrivals.entry(label).or_default();
                             for mut branch in branches {
                                 branch.mass = positive_product(branch.mass, arrival / rates)?;
-                                rows.push(branch);
+                                if branch.mass > 0.0 {
+                                    rows.push(branch);
+                                }
                             }
                         }
                     }

@@ -35,6 +35,24 @@ pub fn outside_value_support(error: &str) -> bool {
 /// Exhausting computation resources does not falsify a model or remove an
 /// otherwise legal action. Callers classify this separately from model faults.
 pub const COMPUTE_DEADLINE: &str = "sparse Bellman compute capacity/deadline exceeded";
+thread_local! {
+    static DECISION_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+/// Set (or clear) the wall-clock deadline of the decision this thread is
+/// computing: every solve, first-arrival propagation and retry of it
+/// shares it (final production contract §5). Decisions are not replayed
+/// (their proposals are journaled), so a wall clock is admissible here; the
+/// state transition never reads it.
+pub fn set_decision_deadline(deadline: Option<std::time::Instant>) {
+    DECISION_DEADLINE.with(|cell| cell.set(deadline));
+}
+/// A compute-deadline refusal once this thread's decision deadline passed.
+pub fn check_decision_deadline() -> Result<()> {
+    if DECISION_DEADLINE.with(|cell| cell.get()).is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(format!("{COMPUTE_DEADLINE}: the decision's wall-clock deadline passed"));
+    }
+    Ok(())
+}
 /// A capacity/deadline refusal. Sites may append ": <where>" so an operator
 /// can tell which capacity was exhausted; the semantics are the same.
 pub fn compute_deadline(error: &str) -> bool {
