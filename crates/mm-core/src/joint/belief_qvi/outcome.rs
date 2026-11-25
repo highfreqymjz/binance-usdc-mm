@@ -228,11 +228,12 @@ impl JointKernel<'_> {
             // sum_n Pois(n; Lambda dt) P^n, each jump advancing the order paths.
             let mut starts = Vec::with_capacity(groups.len());
             let mut uniform = 0.0_f64;
+            let memo = super::SourceRowMemo::default();
             for (path, branches) in groups {
                 let endpoint =
                     self.latent_continuous_endpoint(&known.with_branches(branches), flow, end, dt)?;
                 let (start, rate, escaped) =
-                    self.model.uniformization_start(self.law, &endpoint, flow, dt, false)?;
+                    self.model.uniformization_start(self.law, &endpoint, flow, dt, false, &memo)?;
                 if escaped.upper > 0.0 {
                     return Err(qvi::COMPUTE_DEADLINE.into());
                 }
@@ -241,7 +242,6 @@ impl JointKernel<'_> {
             }
             let index = step_end_times.len();
             let mut rows = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
-            let memo = super::SourceRowMemo::default();
             {
                 let mut count = 0usize;
                 let add = |rows: &mut BTreeMap<Vec<OrderPath>, JointBranchMeasure>,

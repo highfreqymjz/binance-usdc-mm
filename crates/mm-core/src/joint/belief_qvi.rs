@@ -4024,7 +4024,10 @@ impl Model {
         let hazard = self.joint_hazard_at(law, b, flow, i, &b.state.coordinates, Some(&mut rows))?;
         let row = std::rc::Rc::new(SourceRow { hazard, rows });
         if let (Some(memo), Some(key)) = (memo, key) {
-            memo.rows.borrow_mut().insert(key, std::rc::Rc::clone(&row));
+            let mut cache = memo.rows.borrow_mut();
+            if cache.len() < law.maximum_branches {
+                cache.insert(key, std::rc::Rc::clone(&row));
+            }
         }
         Ok(row)
     }
@@ -4916,6 +4919,7 @@ impl Model {
         flow: &str,
         dt: f64,
         observed_silence: bool,
+        memo: &SourceRowMemo,
     ) -> Result<(JointPosterior, f64, qvi::cell_enclosure::Interval)> {
         let mut start = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
         let mut rate = 0.0_f64;
@@ -4927,7 +4931,7 @@ impl Model {
                 let mut source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
                 let public_rate = law.delivery.hypotheses[i].public_rates[0];
                 source.advance_public_counts(public_rate, dt, observed_silence)?;
-                rate = rate.max(self.joint_hazard(law, &source, flow, i)?);
+                rate = rate.max(self.joint_source_row(law, &source, flow, i, Some(memo))?.hazard);
                 start.insert(source)?;
             }
         }
@@ -4976,8 +4980,9 @@ impl Model {
         if !dt.is_finite() || dt <= 0.0 {
             return Err("invalid joint point step".into());
         }
+        let memo = SourceRowMemo::default();
         let (start, rate, start_escaped) =
-            self.uniformization_start(law, prior, flow, dt, observed_silence)?;
+            self.uniformization_start(law, prior, flow, dt, observed_silence, &memo)?;
         if start_escaped.upper > 0.0 {
             measure.escape(start_escaped)?;
         }
@@ -4987,7 +4992,6 @@ impl Model {
             }
             return Ok(());
         }
-        let memo = SourceRowMemo::default();
         let mut clock = birth_clock::BirthClock::default();
         let mut current = start;
         let mut uniform = rate;
