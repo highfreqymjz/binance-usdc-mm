@@ -1,5 +1,7 @@
 # 实时系统部署
 
+2 vCPU、约 1.9 GiB 主机的 Learner 单元初始预算为 `MemoryHigh=512M`、`MemoryMax=600M`，包含其子进程。部署后用 `systemctl show mm-learner@实例名 -p MemoryCurrent -p MemoryHigh -p MemoryMax -p ControlGroup` 核对实际生效值。在相应 cgroup 的 `memory.events` 中检查 high、max 和 oom_kill 的增量，同时确认 Learner 消费水位仍在推进。预算调整依据目标机实测。
+
 实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT`。公共 Shadow 不配置交易密钥。经授权的账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`，密钥禁止提现和转账。单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
 
 复用同一个目标、工具链和 `--target-dir` 保存增量编译缓存。本地保留带调试信息的可执行文件；打包脚本使用 LLVM 工具精简 staging 副本，再核验 ABI、计算最终 SHA。构建秒数和发布二进制字节数记录在 `build-provenance.json`。此构建配置的热路径性能仍待实机测量。

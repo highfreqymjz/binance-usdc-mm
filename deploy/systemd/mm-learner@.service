@@ -41,17 +41,13 @@ RestartMaxDelaySec=600
 RestartPreventExitStatus=78
 UMask=0027
 
-# Resources: learning never competes with the Trader. A public market
-# learner holds a bounded stream (`window_receipts` records of a few dozen
-# bytes) and fits well inside this limit. A model lifecycle's Learner also
-# runs the full release build in its own short-lived process in this unit:
-# give it room with a drop-in (MemoryMax=) sized to that build, which on a
-# 2 vCPU / 1.9 GiB host is above 1.4 GiB. A build the limit ends is that
-# build's failure only: the Learner reports it and continues (OOMPolicy).
+# Initial whole-unit budget for the 2-vCPU, 1.9-GiB host, including children.
+# Check memory.events and the durable learner watermark after pressure.
 Nice=19
 CPUWeight=20
 CPUQuota=80%
-MemoryMax=512M
+MemoryHigh=512M
+MemoryMax=600M
 OOMPolicy=continue
 
 # Hardening. Writable: its own state directory only. The Trader's run

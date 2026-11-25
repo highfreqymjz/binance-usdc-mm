@@ -162,11 +162,8 @@ for f in mm-shadow-run mm-shadow-stop mm mm-real-run mm-real-stop mm-watchdog-ru
 done
 
 mkdir_if_missing 0755 "$prefix/share"
-for d in examples deploy docs; do
+for d in deploy docs; do
   mkdir_if_missing 0755 "$prefix/share/$d"
-done
-for f in binance-shadow.json model-lifecycle.json public-learning.json README.md; do
-  put 0644 "$repo/examples/$f" "$prefix/share/examples/$f"
 done
 put 0644 "$repo/deploy/README.md" "$prefix/share/deploy/README.md"
 for f in OPERATIONS.md IMPLEMENTATION_STATUS.md FINAL_SYSTEM_DESIGN.md; do
@@ -185,21 +182,6 @@ done
 
 mkdir_if_missing 0755 "$config_dir"
 mkdir_if_missing 0750 "$state_root" owned
-target_file=$config_dir/shadow.env.example
-if [[ -e $target_file ]]; then
-  echo "mm-install: keeping existing $target_file"
-else
-  printf '# Copy to %s/<instance>.env, e.g. binance-BTCUSDC.env\nVENUE=binance\nSYMBOL=BTCUSDC\nENVIRONMENT=live\n# TAIL_POLICY=repair-torn   (only for one start after a torn WAL tail; remove afterwards)\n' "$config_dir" >"$tmp_units/shadow"
-  put 0644 "$tmp_units/shadow" "$target_file"
-fi
-target_file=$config_dir/real.env.example
-if [[ -e $target_file ]]; then
-  echo "mm-install: keeping existing $target_file"
-else
-  printf '# Copy to /etc/mm/<instance>.env, e.g. /etc/mm/binance-BTCUSDC.env\n# chmod 0600 and owned by mm. Never commit this file.\nVENUE=binance\nSYMBOL=BTCUSDC\nENVIRONMENT=live\n# BINANCE_API_KEY and BINANCE_API_SECRET are read from this file by the\n# service process. Do not put them anywhere else; grant no withdrawal or\n# transfer permission to this key.\n# BINANCE_API_KEY=\n# BINANCE_API_SECRET=\n# Optional tail policy used only with --resume after a torn WAL tail.\n# TAIL_POLICY=repair-torn\n' "$config_dir" >"$tmp_units/real"
-  put 0644 "$tmp_units/real" "$target_file"
-fi
-
 # Production directory contract (FINAL_SYSTEM_DESIGN §15.6). Directories are
 # created empty; the instance config and model Release are written by hand
 # before the first start.
@@ -225,13 +207,10 @@ Installed development-only Release $sha under $release_dir (nothing was enabled 
 Next steps:
   sudo systemctl daemon-reload
   (cd $repo && sudo deploy/bin/mm-preflight.sh --bin $current/bin/exchange-connectors --state-root $state_root)
-  # one shadow instance (see $prefix/share/deploy/README.md):
-  sudo -u $user mkdir -m 0750 $state_root/binance-BTCUSDC
-  sudo -u $user $current/bin/exchange-connectors --venue binance --environment live --symbol BTCUSDC \\
-    query instruments --state-dir $state_root/binance-BTCUSDC > /tmp/instruments.json
-  sudo -u $user $current/bin/mm-mkconfig.py --venue binance --symbol BTCUSDC --instruments /tmp/instruments.json \\
-    --example $prefix/share/examples/binance-shadow.json --out $state_root/binance-BTCUSDC
-  sudo cp $config_dir/shadow.env.example $config_dir/binance-BTCUSDC.env
+  # Prepare an instance config.json from the account's actual exchange rules,
+  # account snapshot, risk authorization and active utility contract before
+  # enabling a service. No capital, margin or inventory example is packaged.
+  # Provision the actual instance environment in $config_dir according to the deployment manual.
   sudo systemctl enable --now mm-shadow@binance-BTCUSDC
   # Without model_release_file the shadow collects read-only and reports
   # ModelUnavailable. To log no-send QVI candidates, put a verified release in

@@ -2,7 +2,7 @@
 """Update an operator-supplied config.json using the venue's current rules.
 
 usage: mm-mkconfig.py --venue binance --symbol SYMBOL --instruments FILE
-                      --example CONFIG.json --out DIR [--replace]
+                      --out DIR [--replace]
                       --rules-refresh-ms N --rules-valid-for-ms N
                       --transport-drain-ms N --server-uncertainty-ms N
                       --exclusive-request-scopes
@@ -14,7 +14,7 @@ instruments` printed (the {"status","payload",...} envelope) or the bare Binance
 Units (price_decimals, quantity_decimals, tick, lot) and limits are derived
 exactly from Binance rules, the same way the service checks them
 (crates/exchange-connectors/src/instrument.rs, crates/exchange-connectors/src/adapter.rs):
-  money_decimals is raised to price + quantity decimals when the example's
+  money_decimals is raised to price + quantity decimals when the instance's
            is smaller (the service refuses a scale that cannot represent price x
            quantity exactly); initial_cash is rescaled to the same amount.
   Binance  PRICE_FILTER / LOT_SIZE / MIN_NOTIONAL (MARKET_LOT_SIZE stepSize must
@@ -522,7 +522,6 @@ def main(argv=None):
     ap.add_argument("--venue", required=True, choices=["binance"])
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--instruments", required=True)
-    ap.add_argument("--example", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--replace", action="store_true", help="overwrite an existing DIR/config.json")
     ap.add_argument("--rules-refresh-ms", required=True, type=int,
@@ -550,29 +549,29 @@ def main(argv=None):
     try:
         raw, body = load(a.instruments)
         body = unwrap(body, a.venue)
-        with open(a.example) as f:
-            example = json.load(f)
-        public_only(example, a.example)
-        if example.get("binding", {}).get("venue") != a.venue:
-            raise Refused("the example is for venue %s, not %s" % (example.get("binding", {}).get("venue"), a.venue))
+        target = os.path.join(os.path.abspath(a.out), "config.json")
+        with open(target) as f:
+            c = json.load(f)
+        public_only(c, target)
+        if c["binding"]["venue"] != a.venue or c["binding"]["contract"]["identity"]["instrument"] != a.symbol:
+            raise Refused("instance venue or symbol differs from the requested rules")
         rules, (num, den), limits, band = binance(body, a.symbol)
         check_rules(rules)
         out = os.path.abspath(a.out)
         target = os.path.join(out, "config.json")
         if os.path.exists(target) and not a.replace:
             raise Refused("%s exists; pass --replace to overwrite it (the WALs beside it are bound to the old config)" % target)
-        c = example
         c["official_rules"] = official_rules_policy(
             a.rules_refresh_ms, a.rules_valid_for_ms, c["timeout_ms"])
         digest = hashlib.sha256(raw).hexdigest()
         # The service needs money_decimals >= price + quantity decimals, or it
         # cannot represent price x quantity exactly and refuses the contract.
-        # Raise the example's scale to fit; initial_cash is in money atoms, so
+        # Raise the instance's scale to fit; initial_cash is in money atoms, so
         # it is rescaled to the same amount.
         product = rules["units"]["price_decimals"] + rules["units"]["quantity_decimals"]
         base = c["core"]["contract"]["money_decimals"]
         if c["binding"]["contract"]["money_decimals"] != base:
-            raise Refused("the example's binding and core money_decimals differ")
+            raise Refused("the instance's binding and core money_decimals differ")
         money = max(base, product)
         if a.lifecycle is not None:
             bound = c["core"]["mandate"]
@@ -611,7 +610,7 @@ def main(argv=None):
             a.venue, os.path.basename(a.instruments), digest)
         if a.lifecycle is not None:
             if c.get("model_lifecycle") is not None or c.get("model_release_file") is not None:
-                raise Refused("the example already names a model: a lifecycle is given with --lifecycle only")
+                raise Refused("the instance already names a model: a lifecycle is given with --lifecycle only")
             with open(a.lifecycle) as f:
                 policy = json.load(f)
             c["model_lifecycle"] = lifecycle_policy(
