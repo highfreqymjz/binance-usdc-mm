@@ -85,6 +85,7 @@ fn emit_shadow_evaluations(
             "evaluated_ns": evaluation.evaluated_ns,
             "decision_elapsed_ns": evaluation.decision_elapsed_ns,
             "decision_work": evaluation.work,
+            "decision_stages": evaluation.stages,
             "prior_review_ns": evaluation.prior_review_ns,
             "scheduled_review_ns": evaluation.scheduled_review_ns,
             "review_lateness_ns": if source.is_none() {

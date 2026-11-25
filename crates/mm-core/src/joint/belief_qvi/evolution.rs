@@ -356,6 +356,7 @@ impl JointKernel<'_> {
         duration: f64,
         escaped: Option<&mut Interval>,
     ) -> Result<(JointPosterior, DiffusionMode)> {
+        let _timer = qvi::profile::stage(qvi::profile::Stage::ContinuousEndpoint);
         let mut endpoint = prior.clone();
         endpoint.time = end;
         self.observation
