@@ -2007,6 +2007,10 @@ impl JointKernel<'_> {
         let mut result = current;
         let mut tail = Interval::point(0.0);
         let mut last_time = 0.0;
+        let transition = rows.iter().map(|row| {
+            qvi::check_decision_deadline()?;
+            UniformizedRow::from_rates(row, Interval::point(rate))
+        }).collect::<Result<Vec<_>>>()?;
         for slice in 1..=slices {
             // Already absorbed mass stays in its sink with probability one.
             // Propagate only unabsorbed mass into that sink this slice. This
@@ -2016,7 +2020,7 @@ impl JointKernel<'_> {
                 carried.push(std::mem::replace(&mut result[sink], Interval::point(0.0)));
             }
             let (next, local_tail) = uniformization_step(
-                &rows,
+                &transition,
                 result,
                 rate,
                 step_time,
@@ -2093,10 +2097,31 @@ impl JointKernel<'_> {
     }
 }
 
+struct UniformizedRow {
+    stay: Interval,
+    edges: Vec<(usize, Interval)>,
+    escape: Interval,
+    arrival: [Interval; 3],
+}
+
+impl UniformizedRow {
+    fn from_rates(row: &Row, rate: Interval) -> Result<Self> {
+        let stay = probability(Interval::point(1.0).sub(row.total.div_positive(rate)?)?)?;
+        let edges = row.edges.iter().map(|&(target, edge)| {
+            Ok((target, edge.div_positive(rate)?))
+        }).collect::<Result<_>>()?;
+        let mut arrival = row.arrival;
+        for value in &mut arrival {
+            *value = value.div_positive(rate)?;
+        }
+        Ok(Self { stay, edges, escape: row.escape.div_positive(rate)?, arrival })
+    }
+}
+
 /// Matrix-free action of one stationary killed semigroup, with independent
 /// absorbing coordinates for support escape and each receipt source/state.
 fn uniformization_step(
-    rows: &[Row],
+    rows: &[UniformizedRow],
     mut current: Vec<Interval>,
     rate: f64,
     duration: Interval,
@@ -2109,6 +2134,7 @@ fn uniformization_step(
     let mut sum_poisson = Interval::point(0.0);
     let mut result = vec![Interval::point(0.0); current.len()];
     for term in 0..maximum_terms {
+        qvi::check_decision_deadline()?;
         sum_poisson = sum_poisson.add(poisson)?;
         for (out, mass) in result.iter_mut().zip(&current) {
             *out = out.add(poisson.mul(*mass)?)?;
@@ -2120,20 +2146,20 @@ fn uniformization_step(
         let mut next = vec![Interval::point(0.0); size * 4 + 1];
         next[size..].copy_from_slice(&current[size..]);
         for (i, row) in rows.iter().enumerate() {
-            let stay = probability(
-                Interval::point(1.0).sub(row.total.div_positive(Interval::point(rate))?)?,
-            )?;
-            next[i] = next[i].add(current[i].mul(stay)?)?;
+            if current[i].upper == 0.0 {
+                continue;
+            }
+            next[i] = next[i].add(current[i].mul(row.stay)?)?;
             for &(target, edge) in &row.edges {
                 next[target] =
-                    next[target].add(current[i].mul(edge.div_positive(Interval::point(rate))?)?)?;
+                    next[target].add(current[i].mul(edge)?)?;
             }
             next[size] =
-                next[size].add(current[i].mul(row.escape.div_positive(Interval::point(rate))?)?)?;
-            for (source, &source_rate) in row.arrival.iter().enumerate() {
+                next[size].add(current[i].mul(row.escape)?)?;
+            for (source, &source_probability) in row.arrival.iter().enumerate() {
                 let target = size + 1 + i * 3 + source;
                 next[target] = next[target]
-                    .add(current[i].mul(source_rate.div_positive(Interval::point(rate))?)?)?;
+                    .add(current[i].mul(source_probability)?)?;
             }
         }
         for value in &mut next {
