@@ -8520,8 +8520,7 @@ impl Engine {
             return Err("refused assessment cannot prepare a decision".into());
         }
         if proposal.engine_sequence != self.state.sequence {
-            self.decide_continuous(delivered, now_ns)?;
-            return Ok(());
+            return Err("continuous proposal is stale and must be replaced by the latest learner snapshot".into());
         }
         let result = self.apply(Event::ContinuousDecision {
             proposal: Box::new(proposal),
