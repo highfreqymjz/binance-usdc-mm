@@ -3740,7 +3740,7 @@ impl Artifact {
                 return 0;
             }
             let room = if side > 0 { net - high } else { net + low };
-            let gross_room = mandate.max_gross_quantity_atoms
+            let gross_room = mandate.max_gross_quantity_atoms.fixed()
                 .map_or(room, |cap| i128::from(cap) - (high - low + position.abs()));
             i64::try_from(room.min(gross_room).max(0) / i128::from(lot)).unwrap_or(i64::MAX)
         };
@@ -3764,10 +3764,11 @@ impl Artifact {
                 -1 => (lo.checked_sub(quantity), Some(hi)),
                 _ => return Err("invalid Maker side".into()),
             };
-            let magnitude = |end: Option<i64>| {
-                end.and_then(i64::checked_abs).ok_or("direct-Post exposure overflow")
-            };
-            let reachable = magnitude(lo)?.max(magnitude(hi)?);
+            let reachable = mandate.max_gross_quantity_atoms.funding_quantity(
+                state.ledger.position,
+                lo.ok_or("direct-Post exposure overflow")?,
+                hi.ok_or("direct-Post exposure overflow")?,
+            )?;
             let contract = &state.config.contract;
             margin.check(contract, price.max(*worst_price), reachable)
         };

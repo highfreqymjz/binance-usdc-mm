@@ -322,7 +322,8 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
                 or not 0 < eta <= sys.float_info.max or not math.isfinite(eta)
                 or type(reference) is not int or not 0 < reference < (1 << 127)):
             raise Refused("invalid normalized account utility")
-        required = required - {"max_holding_ns", "max_exposure_atom_ns", "max_absolute_quantity_atoms"}
+        required -= {"max_holding_ns", "max_exposure_atom_ns", "max_absolute_quantity_atoms",
+                     "max_gross_quantity_atoms"}
     if not required <= fields <= MANDATE_VALUES | MANDATE_AUTHORIZATION | {"utility"}:
         raise Refused("Shadow mandate contains unknown fields or lacks required authorization fields")
     if any(value.get(key) is not None for key in MANDATE_AUTHORIZATION if key != "expires_ns"):

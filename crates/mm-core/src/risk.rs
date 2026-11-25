@@ -13,6 +13,52 @@ fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     Option::<T>::deserialize(deserializer)
 }
 
+/// A missing gross cap selects live funding on utility mandates. An explicit
+/// JSON null preserves the historical no-new-risk authorization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GrossQuantityLimit {
+    #[default]
+    AccountResources,
+    Unauthorized,
+    Fixed(i64),
+}
+
+impl GrossQuantityLimit {
+    fn from_account(&self) -> bool {
+        matches!(self, Self::AccountResources)
+    }
+
+    /// Reserve both sides on account-funded mandates. An explicit gross
+    /// authorization is enforced separately on the same exposure envelope.
+    pub(crate) fn funding_quantity(self, position: i64, low: i64, high: i64) -> Result<i64> {
+        let quantity = if self.from_account() {
+            i128::from(high) - i128::from(low) + i128::from(position).abs()
+        } else {
+            i128::from(low).abs().max(i128::from(high).abs())
+        };
+        i64::try_from(quantity).map_err(|_| "funding quantity overflow".into())
+    }
+
+    pub(crate) fn fixed(self) -> Option<i64> {
+        match self {
+            Self::Fixed(limit) => Some(limit),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GrossQuantityLimit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Ok(Option::<i64>::deserialize(deserializer)?.map_or(Self::Unauthorized, Self::Fixed))
+    }
+}
+
+impl Serialize for GrossQuantityLimit {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.fixed().serialize(serializer)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {
@@ -38,8 +84,8 @@ pub struct RiskMandate {
     /// Gross reachable quantity: |position| plus every remaining live,
     /// pending or unknown order on both sides (`max_absolute_quantity_atoms`
     /// bounds the net reachable position).
-    #[serde(deserialize_with = "required_nullable")]
-    pub max_gross_quantity_atoms: Option<i64>,
+    #[serde(default, skip_serializing_if = "GrossQuantityLimit::from_account")]
+    pub max_gross_quantity_atoms: GrossQuantityLimit,
     /// Longest a nonzero position may be held before new risk stops (only
     /// protective cancels/reduces then).
     #[serde(default)]
@@ -91,8 +137,8 @@ impl RiskMandate {
                 > self.capital_product_atoms - self.protected_product_atoms
             || self.experiment_loss_product_atoms > self.maximum_loss_product_atoms
             || self.expires_ns == Some(0)
-            || self
-                .max_gross_quantity_atoms
+            || (self.utility.is_none() && self.max_gross_quantity_atoms.from_account())
+            || self.max_gross_quantity_atoms.fixed()
                 .is_some_and(|g| g <= 0 || self.max_absolute_quantity_atoms.is_some_and(|net| g < net))
             || self.max_holding_ns == Some(0)
             || self
@@ -117,13 +163,13 @@ impl RiskMandate {
         self.validate()?;
         if self.expires_ns.is_none()
             || self.quote_sides.is_none_or(|s| !s.bid && !s.ask)
-            || self.max_gross_quantity_atoms.is_none()
+            || self.max_gross_quantity_atoms == GrossQuantityLimit::Unauthorized
             || (self.utility.is_none()
                 && (self.max_holding_ns.is_none() || self.max_exposure_atom_ns.is_none()))
             || self.exit_policy.is_none()
         {
             return Err(
-                "risk mandate incomplete (T, quoted sides, gross and holding limits, exit policy g): no new risk"
+                "risk mandate incomplete (T, quoted sides, gross authorization, legacy holding limits, exit policy g): no new risk"
                     .into(),
             );
         }

@@ -2088,11 +2088,14 @@ impl State {
         self.exit_depth_gate(low, high, mark)?;
         // Gross: |position| plus every remaining order on both sides.
         let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
-        if mandate
-            .max_gross_quantity_atoms
-            .is_none_or(|g| gross > i128::from(g))
-        {
-            return Err("reachable gross quantity exceeds the mandate".into());
+        match mandate.max_gross_quantity_atoms {
+            crate::risk::GrossQuantityLimit::Unauthorized => {
+                return Err("gross exposure is not authorized".into());
+            }
+            crate::risk::GrossQuantityLimit::Fixed(limit) if gross > i128::from(limit) => {
+                return Err("reachable gross quantity exceeds the mandate".into());
+            }
+            _ => {}
         }
         Ok((low, high))
     }
@@ -2117,10 +2120,8 @@ impl State {
         let h = self.marked(self.healthy(now)?)?;
         let (low, high) = self.check_prefix_exposure(h.mark_price)?;
         let active = self.orders.values().filter(|o| !o.order.terminal);
-        let quantity = low
-            .checked_abs()
-            .ok_or("exposure overflow")?
-            .max(high.checked_abs().ok_or("exposure overflow")?);
+        let quantity = self.config.mandate.max_gross_quantity_atoms
+            .funding_quantity(self.ledger.position, low, high)?;
         let price = active.map(|o| o.price).fold(h.mark_price, i64::max);
         let position_notional = self.config.contract.notional(
             h.mark_price,
