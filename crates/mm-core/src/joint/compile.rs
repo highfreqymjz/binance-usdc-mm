@@ -1469,7 +1469,6 @@ impl Program {
             artifact.flat_continuation_v1 = Some(coefficients);
         }
         artifact.disposal_continuation_v1 = artifact.compile_disposal_continuation()?;
-        artifact.paired_continuation_v1 = artifact.compile_paired_continuation()?;
         super::build_stage::enter("ProgramHash");
         Ok(Compiled {
             program_hash: super::controller::fingerprint(self)?,

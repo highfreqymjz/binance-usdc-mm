@@ -216,7 +216,7 @@ impl<'a> WindowPolicy<'a> {
             }
         } else {
             for (id, flow) in kernel.action_candidates(state)? {
-                if (flow || !self.artifact.adds_risk_offline(state.known_mode, id)?)
+                if (flow || self.reference_admits(state, id)?)
                     && kernel.supports_action(state, id)?
                 {
                     menu.push((id, flow, false));
@@ -279,6 +279,42 @@ impl<'a> WindowPolicy<'a> {
 
     fn business_end(&self) -> f64 {
         self.runtime.options.end
+    }
+
+    fn reference_admits(&self, state: &JointPosterior, id: &str) -> Result<bool> {
+        use super::super::parametric::{TemplateAction, CatalogCommandAction, CatalogOrderRef};
+        let template = self.artifact.execution.as_ref().and_then(|exec| exec.templates.iter()
+            .find(|template| template.mode == state.known_mode && template.action_id == id))
+            .ok_or("reference intervention lacks an execution template")?;
+        for branch in &state.branches {
+            let mode = self.runtime.law.catalog.get(branch.state.mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+            let exit_side = -mode.inventory_lots.signum() as i8;
+            let mut required = 0i128;
+            for cmd in &template.commands {
+                let (side, lots) = match &cmd.action {
+                    TemplateAction::Cancel { .. } => continue,
+                    TemplateAction::Post { side, lots, .. } | TemplateAction::Reduce { side, lots, .. } => (*side, *lots),
+                    TemplateAction::Amend { slot, total_lots, .. } => (slot.side, *total_lots),
+                };
+                if side != exit_side || lots <= 0 { return Ok(false); }
+                required += i128::from(lots);
+            }
+            if required == 0 { continue; }
+            for (side, order) in &mode.sides {
+                if *side == exit_side { required += i128::from(order.remaining_bound()); }
+            }
+            for cmd in &mode.commands {
+                if cmd.action.side() == exit_side && matches!(cmd.action.order(), CatalogOrderRef::Absent { .. }) {
+                    required += match cmd.action {
+                        CatalogCommandAction::Post { lots, .. } | CatalogCommandAction::Reduce { lots, .. } => i128::from(lots),
+                        CatalogCommandAction::Amend { total_lots, .. } => i128::from(total_lots),
+                        CatalogCommandAction::Cancel { .. } => 0,
+                    };
+                }
+            }
+            if required > i128::from(mode.inventory_lots).abs() { return Ok(false); }
+        }
+        Ok(true)
     }
 
     fn value_leaf(&self, state: &JointPosterior, suffix: qvi::SparseTerminal) -> Result<qvi::SparseTerminal> {
@@ -1597,9 +1633,6 @@ fn clamp_probability(p: Interval) -> Interval {
 mod inventory_tests;
 
 impl Artifact {
-    pub(crate) fn compile_paired_continuation(&self) -> Result<Option<BTreeMap<String, PairedSuffix>>> {
-        Ok(None)
-    }
     /// Stage of an open-loop forecast, including the pre-decision accrued
     /// component. Bundle cells share one mass across all order generations.
     pub fn forecast_bundle_stage(
@@ -1658,7 +1691,7 @@ impl Artifact {
         kernel_version: &str,
         state: &JointPosterior,
     ) -> Result<crate::joint::wealth::ForecastEndpointValue> {
-        self.forecast_policy_value(value_hash, kernel_version, state, None)
+        self.forecast_policy_value(value_hash, kernel_version, state, None, None)
     }
 
     /// Q conditional on the Core-bound successor already incorporating this action's
@@ -1694,12 +1727,13 @@ impl Artifact {
             .is_some_and(|mode| mode.flows.iter().any(|f| f.id == flow)) {
             return Err(format!("forced forecast flow unavailable: {flow}"));
         }
-        self.forecast_policy_value(value_hash, kernel_version, action_successor, Some((flow, duration)))
+        self.forecast_policy_value(value_hash, kernel_version, action_successor, Some((flow, duration)), None)
     }
 
-    fn forecast_policy_value(
+    pub(super) fn forecast_policy_value(
         &self, value_hash: &str, kernel_version: &str, state: &JointPosterior,
         forced_review: Option<(&str, f64)>,
+        account: Option<(&crate::risk::RiskMandate, Interval, u8)>,
     ) -> Result<crate::joint::wealth::ForecastEndpointValue> {
         use crate::joint::wealth::{ForecastEndpointValue, ForecastStage, represented_wealth};
         self.check_forecast_identity(value_hash, kernel_version)?;
@@ -1735,11 +1769,14 @@ impl Artifact {
             continuation_budget: Default::default(),
             root_omissions: Default::default(),
         };
-        let risk = runtime.law.path_risk.as_ref().ok_or("forecast lacks capital utility mandate")?;
-        let capital = utility::Capital {
-            utility: &risk.mandate.utility,
-            equity: crate::risk::integer_interval(risk.initial_cash_product_atoms),
-            decimals: risk.money_decimals,
+        let capital = match account {
+            Some((mandate, equity, decimals)) => utility::Capital { utility: &mandate.utility, equity, decimals },
+            None => {
+                let risk = runtime.law.path_risk.as_ref().ok_or("forecast lacks capital utility mandate")?;
+                utility::Capital { utility: &risk.mandate.utility,
+                    equity: crate::risk::integer_interval(risk.initial_cash_product_atoms),
+                    decimals: risk.money_decimals }
+            }
         };
         let first = forced_review.map(|(flow, dt)| policy.kernel().selected_review(
             state.time, policy.business_end() - state.time, state, flow, dt,

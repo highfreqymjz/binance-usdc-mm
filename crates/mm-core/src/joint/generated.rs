@@ -144,7 +144,7 @@ fn affordable_lots(
     let mut low = 0;
     let mut high = maximum_lots;
     while low < high {
-        let middle = low + (high - low + 1) / 2;
+        let middle = low + (high - low) / 2 + 1;
         if fits(middle)? {
             low = middle;
         } else {
@@ -186,11 +186,20 @@ pub fn resolve_sizing(
     mark_price_atoms: i64,
     account: Option<AccountResources>,
 ) -> Result<()> {
+    let capital_authorization = g.joint.as_ref()
+        .and_then(|joint| joint.path_risk.as_ref())
+        .map(|risk| (
+            risk.mandate.capital_product_atoms,
+            risk.mandate.protected_product_atoms,
+        ));
     let Some(sizing) = g.sizing.as_mut() else {
         return Ok(());
     };
     if !g.order_lots.is_empty() {
         return Err("a sized mandate derives order_lots; leave them empty".into());
+    }
+    if let Some((_, protected)) = capital_authorization {
+        sizing.protected_product_atoms = protected;
     }
     sizing.account = account;
     let contract = &g.contract;
@@ -214,8 +223,9 @@ pub fn resolve_sizing(
                 if account.equity < 0 || account.free_margin < 0 {
                     return Err("sizing account has negative equity or free margin".into());
                 }
-                let eligible = account
-                    .equity
+                let authorized_capital = capital_authorization
+                    .map_or(account.equity, |(capital, _)| account.equity.min(capital));
+                let eligible = authorized_capital
                     .saturating_sub(sizing.protected_product_atoms)
                     .max(0);
                 affordable_lots(
@@ -305,8 +315,9 @@ pub fn resolve_sizing(
     let held_lots = i64::try_from(held_lots).map_err(|_| "seed inventory overflow")?;
     let capital_inventory = match (&sizing.account, reference_lot_range) {
         (Some(account), Some([_, maximum])) => {
-            let eligible = account
-                .equity
+            let authorized_capital = capital_authorization
+                .map_or(account.equity, |(capital, _)| account.equity.min(capital));
+            let eligible = authorized_capital
                 .saturating_sub(sizing.protected_product_atoms)
                 .max(0);
             affordable_lots(

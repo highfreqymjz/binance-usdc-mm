@@ -392,7 +392,7 @@ pub struct CatalogState {
 }
 impl SideState {
     /// Maximum physical remainder while an unresolved amendment may take effect.
-    fn remaining_bound(&self) -> i64 {
+    pub(super) fn remaining_bound(&self) -> i64 {
         match self {
             Self::Order {
                 total_lots,

@@ -4980,10 +4980,8 @@ impl Artifact {
                 _ => return Err("path-risk axis is not bound to its persistent resource".into()),
             }
         }
-        if self.paired_continuation_v1.is_some()
-            && self.compile_paired_continuation()? != self.paired_continuation_v1
-        {
-            return Err("released paired continuation differs from its joint value problem".into());
+        if self.paired_continuation_v1.is_some() {
+            return Err("legacy cash continuation requires a new utility release".into());
         }
         if self.disposal_continuation_v1.is_some()
             && self.compile_disposal_continuation()? != self.disposal_continuation_v1

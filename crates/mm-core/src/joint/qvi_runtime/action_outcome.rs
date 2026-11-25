@@ -107,7 +107,8 @@ pub fn forecast_order_action(
         return Err("order forecast outside the decision or mandate clock".into());
     }
     let accounting = window::server_accounting_time_range(core, core.clock_ns);
-    let root = artifact.rooted_execution_posterior(core, prior, accounting)?;
+    let mut root = artifact.rooted_execution_posterior(core, prior, accounting)?;
+    root.branches.reset_accrued_wealth();
     if information.mode != root.known_mode {
         return Err("forecast action binding mode differs from joint posterior".into());
     }
@@ -156,13 +157,13 @@ pub fn forecast_order_action(
     let window = &artifact.joint.rooted_window;
     let end = (root.time + window.seconds).min(artifact.joint.options.end);
     let review_seconds = kernel.review_duration(&root, end - root.time, flow)?;
-    let mut continuation = artifact.forecast_review_value(
+    let mut continuation = window::account_anchor(core, core.clock_ns).and_then(|equity| artifact.forecast_policy_value(
         &value_hash,
         &artifact.current_joint_kernel_version()?,
         &successor,
-        flow,
-        review_seconds,
-    );
+        Some((flow, review_seconds)),
+        Some((&core.config.mandate, equity, core.config.contract.money_decimals)),
+    ));
     // The value graph starts on the represented posterior. Without a bound
     // on the filtering error, its interval cannot bound the true action Q.
     if let Ok(value) = &mut continuation
