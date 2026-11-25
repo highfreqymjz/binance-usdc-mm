@@ -124,7 +124,12 @@ impl Contract {
         if let Some(band) = &self.price_band {
             band.validate()?;
         }
-        crate::risk::maintenance(0, &self.maintenance)?;
+        if !self.maintenance.is_empty() || self.capabilities.post_only || self.capabilities.cancel
+            || self.capabilities.amend_loses_priority || self.capabilities.reduce_only_limit
+            || self.capabilities.reduce_only_market
+        {
+            crate::risk::maintenance(0, &self.maintenance)?;
+        }
         if let Some(fees) = &self.fee_schedule {
             fees.validate()?;
             // Fees are booked in settlement currency; a schedule charged in
@@ -804,10 +809,6 @@ impl ModelRelease {
         }
         if self.artifact.disposal_continuation_v1.is_none() && rebuilt.artifact.disposal_continuation_v1.is_some() {
             rebuilt.artifact.disposal_continuation_v1 = None;
-            rebuilt.artifact_hash = rebuilt.artifact.identity()?.0;
-        }
-        if self.artifact.paired_continuation_v1.is_none() && rebuilt.artifact.paired_continuation_v1.is_some() {
-            rebuilt.artifact.paired_continuation_v1 = None;
             rebuilt.artifact_hash = rebuilt.artifact.identity()?.0;
         }
         if rebuilt.artifact_hash != self.artifact_hash {

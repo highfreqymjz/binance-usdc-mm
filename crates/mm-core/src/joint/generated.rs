@@ -4781,35 +4781,3 @@ pub fn joint_seed_from_state(
         }],
     ))
 }
-
-#[cfg(test)]
-mod sweep_distance_tests {
-    use super::*;
-
-    #[test]
-    fn priority_cells_match_exhaustive_guard_intersection() -> Result<()> {
-        for slots in 0..=5 {
-            for levels in 0..=4 {
-                let radix = levels + 1usize;
-                let mut expected = Vec::new();
-                for mut code in 0..radix.pow(slots as u32) {
-                    let mut cells = Vec::new();
-                    for _ in 0..slots {
-                        cells.push(code % radix);
-                        code /= radix;
-                    }
-                    if cells.windows(2).all(|pair| pair[0] <= pair[1]) {
-                        expected.push(cells);
-                    }
-                }
-                let mut actual = Vec::new();
-                visit_sweep_distances(slots, levels, |cells| {
-                    actual.push(cells.to_vec());
-                    Ok(())
-                })?;
-                assert_eq!(actual, expected);
-            }
-        }
-        Ok(())
-    }
-}

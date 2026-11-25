@@ -1633,6 +1633,9 @@ impl ConfigFile {
             policy.validate(self.timeout_ms)?;
         }
         if self.execution.is_none() && self.account_observation.is_none() {
+            if self.binding.contract.fee_schedule.is_some() || self.core.contract.fee_schedule.is_some() {
+                return Err("public observation cannot establish account commission; fee_schedule must be null".into());
+            }
             self.official_rules
                 .ok_or("public run requires explicit official_rules policy")?;
             let policy = self

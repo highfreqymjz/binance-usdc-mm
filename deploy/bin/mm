@@ -20,6 +20,12 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 case ${1:-} in
-  status | monitor | incidents) exec "$BIN" "$@" ;;
+  status | monitor | incidents)
+    command=$1
+    shift
+    exec "$BIN" --venue "${VENUE:?set VENUE from the instance environment}" \
+      --symbol "${SYMBOL:?set SYMBOL from the instance environment}" \
+      --environment "${ENVIRONMENT:?set ENVIRONMENT from the instance environment}" "$command" "$@"
+    ;;
   *) echo "usage: mm {status|monitor|incidents} [arguments]" >&2; exit 64 ;;
 esac

@@ -78,6 +78,9 @@ pub struct OnlineFilter {
     /// Predictable rates before the first change at memory.time, shared by tied packets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     left_rates: Vec<f64>,
+    /// Events at the initial observation time seed history without a scored left limit.
+    #[serde(default)]
+    at_initial_boundary: bool,
 }
 impl OnlineFilter {
     pub fn new(parameters: &Parameters, clock: &str) -> Result<Self> {
@@ -98,6 +101,7 @@ impl OnlineFilter {
             memory: None,
             features: Vec::new(),
             left_rates: Vec::new(),
+            at_initial_boundary: false,
         })
     }
     /// Continues sums saved under the same law and clock. The memory is not
@@ -149,6 +153,7 @@ impl OnlineFilter {
     /// silence, and the excitation before it is not known to still hold.
     pub fn interrupt(&mut self) {
         self.memory = None;
+        self.at_initial_boundary = false;
         self.features.clear();
         self.left_rates.clear();
     }
@@ -184,8 +189,13 @@ impl OnlineFilter {
                 features.extend_from_slice(values);
                 // The law decides whether these are its covariates.
                 parameters.baseline(&features)?;
+                let mut memory = Memory::empty(parameters, time)?;
+                for &(channel, quantity) in events {
+                    memory.excite(parameters, channel, &Mark { quantity, offset: 0 })?;
+                }
                 self.features = features;
-                self.memory = Some(Memory::empty(parameters, time)?);
+                self.memory = Some(memory);
+                self.at_initial_boundary = true;
                 self.stats.covered_intervals += 1;
                 self.stats.time = Some(time);
             }
@@ -202,16 +212,20 @@ impl OnlineFilter {
             }
             self.stats.exposure_seconds += time - memory.time;
             memory.advance(parameters, time)?;
+            self.at_initial_boundary = false;
             self.left_rates.clear();
             self.stats.time = Some(time);
         } else if time < memory.time {
             self.stats.reordered += 1;
         }
-        if self.left_rates.is_empty() && (!events.is_empty() || covariates.is_some()) {
+        if !self.at_initial_boundary && self.left_rates.is_empty() && (!events.is_empty() || covariates.is_some()) {
             self.left_rates = memory.rates(parameters, &self.features)?;
         }
         if !events.is_empty() {
             for (channel, _) in events {
+                if self.at_initial_boundary {
+                    break;
+                }
                 match self.left_rates.get(*channel) {
                     Some(rate) if rate.is_finite() && *rate > 0.0 => {
                         self.stats.channels[*channel].events += 1;

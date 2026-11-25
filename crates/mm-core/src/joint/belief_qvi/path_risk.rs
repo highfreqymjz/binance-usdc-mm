@@ -36,7 +36,9 @@ pub(in crate::joint) fn quantity(law: &JointLaw, mode: usize) -> Result<i64> {
 
 fn mandate_floor(contract: &PathRiskContract) -> Result<PathInterval> {
     let floor = contract
-        .initial_cash_product_atoms
+        .mandate
+        .utility
+        .reference_equity_product_atoms
         .checked_sub(contract.mandate.maximum_loss_product_atoms)
         .ok_or("mandate loss floor overflow")?
         .max(contract.mandate.protected_product_atoms);

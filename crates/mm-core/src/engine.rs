@@ -46,7 +46,6 @@ fn check_operator_note(note: &str, what: &str) -> Result<()> {
 pub struct Config {
     pub contract: Contract,
     pub mandate: RiskMandate,
-    pub initial_cash: i128,
     /// Concurrent nonterminal orders; resolved evidence is retained for replay.
     pub maximum_orders: usize,
     pub maximum_book_levels: usize,
@@ -136,8 +135,11 @@ pub(crate) struct AccountMargin {
 
 impl AccountMargin {
     fn at_position(health: &AccountHealth, held_atoms: i64, mandate: &RiskMandate) -> Self {
-        let eligible = mandate.capital_authorization.eligible_equity(health.equity)
-            .saturating_sub(mandate.protected_product_atoms).max(0);
+        let eligible = mandate
+            .capital_authorization
+            .eligible_equity(health.equity)
+            .saturating_sub(mandate.protected_product_atoms)
+            .max(0);
         Self {
             equity: eligible,
             free_margin: health.free_margin.min(eligible),
@@ -146,14 +148,25 @@ impl AccountMargin {
     }
 
     pub(crate) fn reserve_fee(&mut self, fee: i128) -> Result<()> {
-        self.equity = self.equity.checked_sub(fee).ok_or("fee reserve equity overflow")?;
-        self.free_margin = self.free_margin.checked_sub(fee).ok_or("fee reserve margin overflow")?;
+        self.equity = self
+            .equity
+            .checked_sub(fee)
+            .ok_or("fee reserve equity overflow")?;
+        self.free_margin = self
+            .free_margin
+            .checked_sub(fee)
+            .ok_or("fee reserve margin overflow")?;
         Ok(())
     }
 
     /// `reachable_atoms`: the largest absolute position any execution
     /// prefix reaches, at `price` (the most expensive open price).
-    pub(crate) fn check(&self, contract: &Contract, price: i64, reachable_atoms: i64) -> Result<()> {
+    pub(crate) fn check(
+        &self,
+        contract: &Contract,
+        price: i64,
+        reachable_atoms: i64,
+    ) -> Result<()> {
         let reachable = reachable_atoms.saturating_abs();
         let margin = contract.required_margin(contract.notional(price, reachable)?)?;
         let added = reachable.saturating_sub(self.held_atoms);
@@ -1527,7 +1540,9 @@ impl State {
         let mut posterior = artifact.apply_prepared_choice(self, prior, choice)?;
         if let Some(delivered) = delivered {
             let projection = artifact.joint_projection(self, &posterior, delivered)?;
-            artifact.model.set_known_projection(&mut posterior, &projection)?;
+            artifact
+                .model
+                .set_known_projection(&mut posterior, &projection)?;
         }
         let likelihood = artifact.prepared_choice_likelihood(self, prior, &posterior, choice)?;
         self.continuous_likelihood = likelihood;
@@ -1554,15 +1569,19 @@ impl State {
             || config.maximum_commands == 0
             || config.maximum_frame_facts == 0
             || config.maximum_sources == 0
-            || config.initial_cash < 0
         {
             return Err("invalid core resource bounds".into());
         }
-        let ledger = Ledger::with_contract(&config.contract, config.initial_cash)?;
+        // The strategy ledger records self-financing gains and losses only.
+        // Account equity and operating capital come from reconciled exchange
+        // facts under the authorization's reference-equity contract.
+        let ledger = Ledger::with_contract(&config.contract, 0)?;
         let requests = config.requests.clone();
         let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
         let book = crate::facts::Book::new(*config.contract.units(), config.maximum_book_levels)?;
-        let feedback_cancel_ttl_ns = config.safety_policy.health_ttl_ms
+        let feedback_cancel_ttl_ns = config
+            .safety_policy
+            .health_ttl_ms
             .checked_mul(1_000_000)
             .ok_or("protective cancel lifetime overflow")?;
         Ok(Self {
@@ -1875,7 +1894,9 @@ impl State {
     fn consume_loss_at(&mut self, mark: i64) -> Result<()> {
         let loss = self
             .config
-            .initial_cash
+            .mandate
+            .utility
+            .reference_equity_product_atoms
             .checked_sub(
                 self.ledger
                     .trading_wealth(mark, self.config.contract.money_decimals)?,
@@ -1897,21 +1918,40 @@ impl State {
         for (&id, managed) in self.orders.iter().filter(|(_, o)| !o.order.terminal) {
             let order = &managed.order;
             let mut prices = BTreeSet::from([managed.price]);
-            if matches!(order.pending, Pending::Amend { .. } | Pending::UnknownAmend { .. }) {
-                let intent = self.commands.values().find(|intent| {
-                    matches!(intent.status, CommandStatus::Prepared | CommandStatus::Attempted | CommandStatus::Unknown)
-                        && matches!(&intent.command.action, Action::Amend { key, .. }
+            if matches!(
+                order.pending,
+                Pending::Amend { .. } | Pending::UnknownAmend { .. }
+            ) {
+                let intent = self
+                    .commands
+                    .values()
+                    .find(|intent| {
+                        matches!(
+                            intent.status,
+                            CommandStatus::Prepared
+                                | CommandStatus::Attempted
+                                | CommandStatus::Unknown
+                        ) && matches!(&intent.command.action, Action::Amend { key, .. }
                             if key.id == id && key.generation == managed.generation)
-                }).ok_or("unresolved amend lacks price evidence")?;
+                    })
+                    .ok_or("unresolved amend lacks price evidence")?;
                 if let Action::Amend { price, .. } = &intent.command.action {
-                    prices.insert(price.checked_mul(self.config.contract.units().tick)
-                        .ok_or("amend price overflow")?);
-                    prices.insert(intent.previous_price.ok_or("unresolved amend lacks previous price")?);
+                    prices.insert(
+                        price
+                            .checked_mul(self.config.contract.units().tick)
+                            .ok_or("amend price overflow")?,
+                    );
+                    prices.insert(
+                        intent
+                            .previous_price
+                            .ok_or("unresolved amend lacks previous price")?,
+                    );
                 }
             }
             for price in prices {
                 let size = sizes.entry((order.side, price)).or_insert(0i128);
-                *size = size.checked_add(i128::from(order.remaining_bound()))
+                *size = size
+                    .checked_add(i128::from(order.remaining_bound()))
                     .ok_or("own displayed size overflow")?;
             }
         }
@@ -2045,20 +2085,28 @@ impl State {
 
     fn funded_margin(&self, health: &AccountHealth, now: u64) -> Result<AccountMargin> {
         let contract = &self.config.contract;
-        let mut margin = AccountMargin::at_position(health, self.ledger.position, &self.config.mandate);
+        let mut margin =
+            AccountMargin::at_position(health, self.ledger.position, &self.config.mandate);
         for (&id, managed) in self.orders.iter().filter(|(_, o)| !o.order.terminal) {
             // Passive fills take their resting price. A sell IOC may execute
             // above its limit, and a market order has no limit on either side.
             let price = if managed.reduce_only {
                 match self.commands.get(&id).map(|intent| &intent.command.action) {
-                    Some(Action::Reduce { side: 1, limit: Some(_), .. }) => managed.price,
+                    Some(Action::Reduce {
+                        side: 1,
+                        limit: Some(_),
+                        ..
+                    }) => managed.price,
                     _ => contract.limits.max_price,
                 }
             } else {
                 managed.price
             };
             let fee = contract.execution_fee_reserve(
-                price, managed.order.remaining_bound(), managed.reduce_only, now,
+                price,
+                managed.order.remaining_bound(),
+                managed.reduce_only,
+                now,
             )?;
             margin.reserve_fee(fee)?;
         }
@@ -2073,11 +2121,95 @@ impl State {
         }
         let health = self.marked(self.reconciled(now)?)?;
         let margin = self.funded_margin(&health, now)?;
-        let worst_price = self.orders.values()
+        let worst_price = self
+            .orders
+            .values()
             .filter(|order| !order.order.terminal)
             .map(|order| order.price)
             .fold(health.mark_price, i64::max);
         Ok(Some((margin, worst_price)))
+    }
+
+    /// Largest single Maker order lot count supported by the reconciled
+    /// account, current execution envelope, authorization and exchange
+    /// margin ladder. The action-domain builder uses this as its live upper
+    /// bound, then Core preview rechecks the complete joint command plan.
+    pub(crate) fn maximum_post_lots(&self, side: i8, price: i64, now: u64) -> Result<i64> {
+        if ![-1, 1].contains(&side) || price <= 0 {
+            return Err("invalid side or price for dynamic order sizing".into());
+        }
+        if self.health.is_none() {
+            return Ok(0);
+        }
+        let health = self.marked(self.reconciled(now)?)?;
+        let (low, high) = crate::orders::exposure_of(
+            self.ledger.position,
+            self.orders
+                .values()
+                .filter(|managed| !managed.order.terminal)
+                .map(|managed| &managed.order),
+        )?;
+        self.config.mandate.exposure(low, high)?;
+        let contract = &self.config.contract;
+        let lot = contract.units().lot;
+        let venue_maximum = contract.limits.max_quantity / lot;
+        let margin = self.funded_margin(&health, now)?;
+        let worst_price = self
+            .orders
+            .values()
+            .filter(|managed| !managed.order.terminal)
+            .map(|managed| managed.price)
+            .fold(price, i64::max);
+        let fits = |lots: i64| -> Result<bool> {
+            if lots == 0 {
+                return Ok(true);
+            }
+            let quantity = lots.checked_mul(lot).ok_or("sized quantity overflow")?;
+            let (candidate_low, candidate_high) = if side > 0 {
+                (low, high.checked_add(quantity).ok_or("exposure overflow")?)
+            } else {
+                (low.checked_sub(quantity).ok_or("exposure overflow")?, high)
+            };
+            if self
+                .config
+                .mandate
+                .exposure(candidate_low, candidate_high)
+                .is_err()
+            {
+                return Ok(false);
+            }
+            let gross = i128::from(candidate_high) - i128::from(candidate_low)
+                + i128::from(self.ledger.position).abs();
+            match self.config.mandate.max_gross_quantity_atoms {
+                crate::risk::GrossQuantityLimit::Unauthorized => return Ok(false),
+                crate::risk::GrossQuantityLimit::Fixed(limit)
+                    if gross > i128::from(limit) =>
+                {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+            let fee = contract.execution_fee_reserve(worst_price, quantity, false, now)?;
+            let mut funded = margin;
+            if funded.reserve_fee(fee).is_err() {
+                return Ok(false);
+            }
+            let reachable = candidate_low
+                .saturating_abs()
+                .max(candidate_high.saturating_abs());
+            Ok(funded.check(contract, worst_price, reachable).is_ok())
+        };
+        let mut low_lots = 0;
+        let mut high_lots = venue_maximum;
+        while low_lots < high_lots {
+            let middle = low_lots + (high_lots - low_lots) / 2 + 1;
+            if fits(middle)? {
+                low_lots = middle;
+            } else {
+                high_lots = middle - 1;
+            }
+        }
+        Ok(low_lots)
     }
 
     pub(crate) fn check_risk(&self, now: u64) -> Result<()> {
@@ -2085,7 +2217,10 @@ impl State {
         let h = self.marked(self.healthy(now)?)?;
         let (low, high) = self.check_prefix_exposure(h.mark_price)?;
         let active = self.orders.values().filter(|o| !o.order.terminal);
-        let quantity = self.config.mandate.max_gross_quantity_atoms
+        let quantity = self
+            .config
+            .mandate
+            .max_gross_quantity_atoms
             .funding_quantity(self.ledger.position, low, high)?;
         let price = active.map(|o| o.price).fold(h.mark_price, i64::max);
         let position_notional = self.config.contract.notional(
@@ -2108,7 +2243,9 @@ impl State {
             .trading_wealth(h.mark_price, self.config.contract.money_decimals)?;
         let loss = self
             .config
-            .initial_cash
+            .mandate
+            .utility
+            .reference_equity_product_atoms
             .checked_sub(wealth)
             .ok_or("wealth overflow")?
             .max(0);
@@ -2157,12 +2294,22 @@ impl State {
     /// Every new command occupies a pending record, including commands that
     /// will wait for an acknowledgement before activation.
     pub(crate) fn pending_command_headroom(&self) -> Result<usize> {
-        let pending = self.commands.values().filter(|intent| {
-            matches!(intent.status,
-                CommandStatus::Waiting | CommandStatus::Prepared
-                    | CommandStatus::Attempted | CommandStatus::Unknown)
-        }).count();
-        self.config.maximum_commands.checked_sub(pending)
+        let pending = self
+            .commands
+            .values()
+            .filter(|intent| {
+                matches!(
+                    intent.status,
+                    CommandStatus::Waiting
+                        | CommandStatus::Prepared
+                        | CommandStatus::Attempted
+                        | CommandStatus::Unknown
+                )
+            })
+            .count();
+        self.config
+            .maximum_commands
+            .checked_sub(pending)
             .ok_or_else(|| "pending command capacity exceeded".into())
     }
 
@@ -2348,7 +2495,6 @@ impl State {
             if risk.time_origin_ns != artifact.time_origin_ns
                 || risk.mandate.expires_ns != Some(artifact.expires_ns)
                 || risk.money_decimals != self.config.contract.money_decimals
-                || risk.initial_cash_product_atoms != self.config.initial_cash
                 || crate::joint::controller::fingerprint(&risk.mandate)?
                     != crate::joint::controller::fingerprint(&self.config.mandate)?
             {
@@ -2426,15 +2572,20 @@ impl State {
         )
     }
 
-
     /// Qualification for consumers whose payoff has no error transport.
     pub(crate) fn check_exact_joint_support(&self) -> Result<()> {
-        let record = self.continuous_likelihood.as_ref()
+        let record = self
+            .continuous_likelihood
+            .as_ref()
             .ok_or(crate::joint::belief_qvi::projection::UNQUALIFIED)?;
-        let artifact = self.continuous.as_ref()
+        let artifact = self
+            .continuous
+            .as_ref()
             .ok_or("joint operator error lacks installed artifact")?;
         if record.support_projection.is_none()
-            && record.operator_error.exact_for_unbudgeted_control(&artifact.current_joint_kernel_version()?)
+            && record
+                .operator_error
+                .exact_for_unbudgeted_control(&artifact.current_joint_kernel_version()?)
         {
             Ok(())
         } else {
@@ -2962,7 +3113,9 @@ impl State {
         Ok(())
     }
     fn check_intent_model(&self, intent: &Intent, now_ns: u64) -> Result<()> {
-        if now_ns < intent.created_ns || now_ns >= self.feedback_send_deadline_ns(intent.command.id)? {
+        if now_ns < intent.created_ns
+            || now_ns >= self.feedback_send_deadline_ns(intent.command.id)?
+        {
             return Err("Maker attempt is outside its originating feedback review".into());
         }
         let certificate = intent
@@ -2990,7 +3143,9 @@ impl State {
     }
     fn feedback_fact_watermark_hash(&self) -> Result<String> {
         crate::joint::controller::fingerprint(&(
-            &self.source_sequences, &self.public_sources, &self.continuous_sources,
+            &self.source_sequences,
+            &self.public_sources,
+            &self.continuous_sources,
         ))
     }
     /// The first of the selected review, absolute T, and command expiry. Do
@@ -3023,7 +3178,9 @@ impl State {
             Action::Post { .. } | Action::Amend { .. }
         ) || proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION
             || self.last_continuous_execution_signature.as_ref()
-                != Some(&crate::joint::qvi_runtime::feedback_execution_signature(self)?)
+                != Some(&crate::joint::qvi_runtime::feedback_execution_signature(
+                    self,
+                )?)
             || proposal.feedback_cancel_ttl_ns != self.feedback_cancel_ttl_ns
             || latest.engine_sequence != proposal.engine_sequence
             || latest.readiness.candidate_hash != certificate.candidate_hash
@@ -3233,12 +3390,17 @@ impl State {
         now_ns: u64,
         first_command_id: u64,
     ) -> Result<Option<(SafeExit, Plan)>> {
-        let Some((mut exit, fallback)) = self.protective_exit_plan(now_ns, first_command_id)? else {
+        let Some((mut exit, fallback)) = self.protective_exit_plan(now_ns, first_command_id)?
+        else {
             return Ok(None);
         };
         // Match release g to Core's complete scheduled-expiry protection,
         // including empty plans when g changes the held in-flight flow.
-        if exit.reasons.iter().map(String::as_str).eq(["session_expired"])
+        if exit
+            .reasons
+            .iter()
+            .map(String::as_str)
+            .eq(["session_expired"])
             && self.check_model_available().is_ok()
             && let Some(artifact) = &self.continuous
             && self.check_artifact_contract(artifact).is_ok()
@@ -3368,7 +3530,10 @@ impl State {
                 self.commands.get(command).is_none_or(|intent| {
                     !matches!(
                         intent.status,
-                        CommandStatus::Waiting | CommandStatus::Prepared | CommandStatus::Attempted | CommandStatus::Unknown
+                        CommandStatus::Waiting
+                            | CommandStatus::Prepared
+                            | CommandStatus::Attempted
+                            | CommandStatus::Unknown
                     )
                 })
             })
@@ -3377,9 +3542,14 @@ impl State {
         if closed.is_empty() {
             return Ok(());
         }
-        let wealth = self.ledger.trading_wealth(mark, self.config.contract.money_decimals)?;
+        let wealth = self
+            .ledger
+            .trading_wealth(mark, self.config.contract.money_decimals)?;
         for (id, (_, start)) in closed {
-            let loss = start.checked_sub(wealth).ok_or("identification loss overflow")?.max(0);
+            let loss = start
+                .checked_sub(wealth)
+                .ok_or("identification loss overflow")?
+                .max(0);
             self.safety.charge_experiment(&id, loss)?;
             self.safety.release(&id);
             self.safety.identification_cycles.remove(&id);
@@ -3474,7 +3644,9 @@ impl State {
                 let wealth = self.ledger.trading_wealth(price, contract.money_decimals)?;
                 let loss = self
                     .config
-                    .initial_cash
+                    .mandate
+                    .utility
+                    .reference_equity_product_atoms
                     .checked_sub(wealth)
                     .ok_or("loss overflow")?;
                 let quantity = self
@@ -3521,25 +3693,52 @@ impl State {
             && self.continuous_joint.is_some()
         {
             let update = self.with_frontier_rows(|this| {
-                let artifact = this.continuous.clone().ok_or("joint lifecycle artifact missing")?;
-                let prior = this.continuous_joint.as_ref().ok_or("joint lifecycle posterior missing")?;
+                let artifact = this
+                    .continuous
+                    .clone()
+                    .ok_or("joint lifecycle artifact missing")?;
+                let prior = this
+                    .continuous_joint
+                    .as_ref()
+                    .ok_or("joint lifecycle posterior missing")?;
                 let state: &Self = this;
                 let law = &artifact.joint.law;
-                let mode = law.catalog.get(prior.known_mode).ok_or("joint lifecycle mode missing")?;
-                let changed = mode.commands.len() != prior.known_commands.len()
-                    || mode.commands.iter().zip(&prior.known_commands).any(|(catalog, known)| {
-                    let crate::joint::belief_qvi::JointCommandIdentity::Canonical(id) = known.identity else { return true };
-                    state.commands.get(&id).is_none_or(|actual| actual.status != catalog.status)
-                });
-                if !changed { return Ok(None); }
+                let mode = law
+                    .catalog
+                    .get(prior.known_mode)
+                    .ok_or("joint lifecycle mode missing")?;
+                let changed =
+                    mode.commands.len() != prior.known_commands.len()
+                        || mode.commands.iter().zip(&prior.known_commands).any(
+                            |(catalog, known)| {
+                                let crate::joint::belief_qvi::JointCommandIdentity::Canonical(id) =
+                                    known.identity
+                                else {
+                                    return true;
+                                };
+                                state
+                                    .commands
+                                    .get(&id)
+                                    .is_none_or(|actual| actual.status != catalog.status)
+                            },
+                        );
+                if !changed {
+                    return Ok(None);
+                }
                 // A local event cannot manufacture coverage of the interval
                 // since the latest source-aware filter watermark.
                 if prior.time != artifact.model_time(state.clock_ns)? {
-                    return Err("local execution needs causal filtering through its durable timestamp".into());
+                    return Err(
+                        "local execution needs causal filtering through its durable timestamp"
+                            .into(),
+                    );
                 }
                 let mut posterior = prior.clone();
                 artifact.apply_local_execution(state, &mut posterior)?;
-                artifact.execution.as_ref().ok_or("joint lifecycle catalog missing")?
+                artifact
+                    .execution
+                    .as_ref()
+                    .ok_or("joint lifecycle catalog missing")?
                     .bind_joint_execution(state, &artifact.binding.features, &mut posterior)?;
                 artifact.model.validate_live_joint(law, &posterior)?;
                 let information = artifact.model.known_projection(&posterior)?;
@@ -3593,16 +3792,18 @@ impl State {
             && local_transported
             && self.last_continuous.is_some()
             && self.check_model_available().is_ok()
-            && self.commands.get(command_id).is_some_and(|intent| matches!(
-                intent.command.action, Action::Post { .. } | Action::Amend { .. }
-            ))
+            && self.commands.get(command_id).is_some_and(|intent| {
+                matches!(
+                    intent.command.action,
+                    Action::Post { .. } | Action::Amend { .. }
+                )
+            })
         {
             self.last_continuous_execution_signature = Some(
                 crate::joint::qvi_runtime::feedback_execution_signature(self)?,
             );
-            self.last_continuous_dispatch_watermark_hash = Some(
-                self.feedback_fact_watermark_hash()?,
-            );
+            self.last_continuous_dispatch_watermark_hash =
+                Some(self.feedback_fact_watermark_hash()?);
         }
         Ok(())
     }
@@ -4092,12 +4293,14 @@ impl State {
                 self.apply_scoped(&Event::EvidenceFrame(frame.clone()), joint.is_some())?;
                 if !repeated && joint.is_none() {
                     if let Some(coverage) = &mut self.joint_frame_coverage {
-                        coverage.without_joint_input = coverage.without_joint_input.saturating_add(1);
+                        coverage.without_joint_input =
+                            coverage.without_joint_input.saturating_add(1);
                     }
                 }
                 if !repeated && let Some(input) = joint {
                     let batches_before = self.continuous_likelihood.as_ref().map(|r| r.batches);
-                    let unavailable = self.model_unavailable.is_some() || self.model_fault.is_some();
+                    let unavailable =
+                        self.model_unavailable.is_some() || self.model_fault.is_some();
                     let checked = (|| -> Result<()> {
                         let identity = input
                             .observation
@@ -4127,17 +4330,21 @@ impl State {
                             coverage.rejected = coverage.rejected.saturating_add(1);
                         } else if unavailable {
                             coverage.unavailable = coverage.unavailable.saturating_add(1);
-                        } else if let Some(record) = self.continuous_likelihood.as_ref()
+                        } else if let Some(record) = self
+                            .continuous_likelihood
+                            .as_ref()
                             .filter(|record| Some(record.batches) != batches_before)
                         {
                             if let Some(route) = record.operator_error.propagation_route {
                                 let count = coverage.routes.entry(route).or_default();
                                 *count = count.saturating_add(1);
                             } else {
-                                coverage.completed_without_route = coverage.completed_without_route.saturating_add(1);
+                                coverage.completed_without_route =
+                                    coverage.completed_without_route.saturating_add(1);
                             }
                         } else {
-                            coverage.no_new_likelihood = coverage.no_new_likelihood.saturating_add(1);
+                            coverage.no_new_likelihood =
+                                coverage.no_new_likelihood.saturating_add(1);
                         }
                     }
                     if let Err(reason) = checked {
@@ -4461,7 +4668,9 @@ impl State {
                     .trading_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
                 let loss = self
                     .config
-                    .initial_cash
+                    .mandate
+                    .utility
+                    .reference_equity_product_atoms
                     .checked_sub(wealth)
                     .ok_or("mark loss overflow")?
                     .max(0);
@@ -4861,8 +5070,7 @@ impl State {
                 }
                 if self.continuous_state.is_some() {
                     return Err(
-                        "an active posterior is replaced by a refiltered model, not retired"
-                            .into(),
+                        "an active posterior is replaced by a refiltered model, not retired".into(),
                     );
                 }
                 if self.orders.values().any(|o| !o.order.terminal)
@@ -4889,15 +5097,17 @@ impl State {
                     (&self.continuous, &self.retained_continuous)
                     && let Some(joint) = &retained.joint
                 {
-                    let probabilities = hypothesis_marginal(
-                        joint,
-                        artifact.model.hypotheses.len(),
-                    )?;
+                    let probabilities =
+                        hypothesis_marginal(joint, artifact.model.hypotheses.len())?;
                     self.execution_posterior = Some(ExecutionPosterior {
                         artifact_sha256: retained.artifact_sha256.clone(),
-                        execution_coordinates: artifact.model.hypotheses.iter()
+                        execution_coordinates: artifact
+                            .model
+                            .hypotheses
+                            .iter()
                             .map(|h| h.execution_coordinate_sha256.clone())
-                            .collect::<Option<Vec<_>>>().unwrap_or_default(),
+                            .collect::<Option<Vec<_>>>()
+                            .unwrap_or_default(),
                         hypotheses: artifact
                             .model
                             .hypotheses
@@ -5140,18 +5350,40 @@ impl State {
                         .ok_or("continuous value artifact missing")?
                         .identification_order(&state_snapshot, &proposal.plan, proposal.now_ns)?
                         .ok_or("identification order outside its authorization")?;
-                    let command = proposal.plan.commands.first().ok_or("identification order without a command")?;
+                    let command = proposal
+                        .plan
+                        .commands
+                        .first()
+                        .ok_or("identification order without a command")?;
                     let id = format!("identification:{}", command.id);
-                    let mark = self.official_mark.as_ref().ok_or("identification without the official mark")?.price_atoms;
-                    let wealth = self.ledger.trading_wealth(mark, self.config.contract.money_decimals)?;
-                    self.safety.reserve(&id, crate::safety::Reservation { loss: reserve, experiment: reserve, margin: 0 })?;
+                    let mark = self
+                        .official_mark
+                        .as_ref()
+                        .ok_or("identification without the official mark")?
+                        .price_atoms;
+                    let wealth = self
+                        .ledger
+                        .trading_wealth(mark, self.config.contract.money_decimals)?;
+                    self.safety.reserve(
+                        &id,
+                        crate::safety::Reservation {
+                            loss: reserve,
+                            experiment: reserve,
+                            margin: 0,
+                        },
+                    )?;
                     self.safety.check_budget(&self.config.mandate)?;
-                    self.safety.identification_cycles.insert(id, (command.id, wealth));
+                    self.safety
+                        .identification_cycles
+                        .insert(id, (command.id, wealth));
                 }
                 self.prepare(&proposal.plan, proposal.now_ns, proposal.expires_ns)?;
                 for command in &proposal.plan.commands {
                     if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
-                        let intent = self.commands.get_mut(&command.id).ok_or("missing decided intent")?;
+                        let intent = self
+                            .commands
+                            .get_mut(&command.id)
+                            .ok_or("missing decided intent")?;
                         // Unsent Maker work expires at review; an attempted or
                         // unknown venue write still requires reconciliation.
                         intent.expires_ns = intent.expires_ns.min(review_deadline);
@@ -5176,9 +5408,7 @@ impl State {
                 self.continuous_state = Some(next);
                 self.continuous_time = Some(delivered.time);
                 self.continuous_flow = Some(match &proposal.decision.choice {
-                    crate::joint::qvi::Choice::Wait(id) => {
-                        id.to_owned()
-                    },
+                    crate::joint::qvi::Choice::Wait(id) => id.to_owned(),
                     crate::joint::qvi::Choice::Intervene(_) => artifact.baseline_action.clone(),
                     crate::joint::qvi::Choice::Boundary | crate::joint::qvi::Choice::Terminal => {
                         return Err("resolved decision cannot leave an active flow".into());
@@ -5187,12 +5417,15 @@ impl State {
                 self.last_continuous_execution_signature = Some(
                     crate::joint::qvi_runtime::feedback_execution_signature(self)?,
                 );
-                self.last_continuous_dispatch_watermark_hash = Some(
-                    self.feedback_fact_watermark_hash()?,
-                );
+                self.last_continuous_dispatch_watermark_hash =
+                    Some(self.feedback_fact_watermark_hash()?);
                 self.last_continuous = Some((**proposal).clone());
                 self.last_action_assessment = Some((**proposal).clone());
-                self.protective_cancel_ttl_ns = proposal.decision.error_report.root_comparison.as_ref()
+                self.protective_cancel_ttl_ns = proposal
+                    .decision
+                    .error_report
+                    .root_comparison
+                    .as_ref()
                     .filter(|pair| pair.protection_due)
                     .map(|_| self.feedback_cancel_ttl_ns);
             }
@@ -5240,7 +5473,10 @@ impl State {
                     for branch in &posterior.branches {
                         for pending in &branch.pending {
                             if states.contains(&law.resolve_event(&pending.event)?.0) {
-                                return Err("row eviction names the source of a pending notification".into());
+                                return Err(
+                                    "row eviction names the source of a pending notification"
+                                        .into(),
+                                );
                             }
                         }
                     }
@@ -5262,11 +5498,16 @@ impl State {
                 self.last_continuous_dispatch_watermark_hash = None;
                 self.protective_cancel_ttl_ns = Some(self.feedback_cancel_ttl_ns);
             }
-            Event::FeedbackProtectionConfigured { cancel_ttl_ns, now_ns } => {
+            Event::FeedbackProtectionConfigured {
+                cancel_ttl_ns,
+                now_ns,
+            } => {
                 if *cancel_ttl_ns == 0 {
                     return Err("zero feedback cancel lifetime".into());
                 }
-                now_ns.checked_add(*cancel_ttl_ns).ok_or("cancel deadline overflow")?;
+                now_ns
+                    .checked_add(*cancel_ttl_ns)
+                    .ok_or("cancel deadline overflow")?;
                 self.clock(*now_ns)?;
                 if self.feedback_cancel_ttl_ns != *cancel_ttl_ns {
                     if self.last_continuous.is_some() || self.protective_cancel_ttl_ns.is_some() {
@@ -5402,8 +5643,14 @@ impl State {
                 }
                 let first = match plan.commands.first() {
                     Some(command) => command.id,
-                    None => self.commands.keys().next_back().copied().unwrap_or(0)
-                        .checked_add(1).ok_or("command id overflow")?,
+                    None => self
+                        .commands
+                        .keys()
+                        .next_back()
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or("command id overflow")?,
                 };
                 let expected_exit = if exit.disposal.is_some() {
                     self.exit_plan(*now_ns, first)?
@@ -5441,11 +5688,21 @@ impl State {
                     };
                     match self.apply_joint_choice(&choice, None) {
                         Ok(()) => {
-                            let artifact = self.continuous.as_ref().ok_or("disposal artifact missing")?;
-                            let posterior = self.continuous_joint.as_ref().ok_or("disposal posterior missing")?;
+                            let artifact = self
+                                .continuous
+                                .as_ref()
+                                .ok_or("disposal artifact missing")?;
+                            let posterior = self
+                                .continuous_joint
+                                .as_ref()
+                                .ok_or("disposal posterior missing")?;
                             let information = artifact.model.known_projection(posterior)?;
-                            self.continuous_resources = artifact.model.risk_budgets.iter()
-                                .map(|budget| information.coordinates[budget.axis]).collect();
+                            self.continuous_resources = artifact
+                                .model
+                                .risk_budgets
+                                .iter()
+                                .map(|budget| information.coordinates[budget.axis])
+                                .collect();
                             self.continuous_state = Some(information);
                             self.continuous_flow = Some(binding.continuation_flow.clone());
                             self.last_continuous = None;
@@ -5553,9 +5810,13 @@ impl State {
                     .get(command_id)
                     .ok_or("unknown withdrawn command")?
                     .clone();
-                if !matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)
-                    || !matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
-                {
+                if !matches!(
+                    intent.status,
+                    CommandStatus::Waiting | CommandStatus::Prepared
+                ) || !matches!(
+                    intent.command.action,
+                    Action::Post { .. } | Action::Amend { .. }
+                ) {
                     return Err("only an unsent Maker command can be withdrawn".into());
                 }
                 let Err(reason) = self.unsent_maker_eligibility(&intent, *now_ns) else {
@@ -5563,7 +5824,10 @@ impl State {
                 };
                 if intent.status == CommandStatus::Prepared {
                     let order_id = Self::target(&intent.command)?;
-                    let order = self.orders.get_mut(&order_id).ok_or("withdrawn order missing")?;
+                    let order = self
+                        .orders
+                        .get_mut(&order_id)
+                        .ok_or("withdrawn order missing")?;
                     order.order.reject_command()?;
                     if let Some(price) = intent.previous_price {
                         order.price = price;
@@ -6210,52 +6474,103 @@ impl Refilter {
             candidate_log_score: 0.0,
         })
     }
-    pub fn score_after(&self) -> u64 { self.score_after }
+    pub fn score_after(&self) -> u64 {
+        self.score_after
+    }
 
     pub fn scored_posterior(&self) -> Result<ScoredPosterior> {
         let state = self.filter.as_ref().ok_or("candidate prior unavailable")?;
         Ok(ScoredPosterior {
-            artifact: self.artifact_hash()?, base: self.base.clone().ok_or("missing lineage prior")?,
-            sequence: self.last_sequence, evidence_records: self.evidence_records,
-            score_after: self.score_after, scores: self.scores(),
-            information: state.continuous_state.clone().ok_or("missing candidate information")?,
-            joint: state.continuous_joint.clone().ok_or("missing candidate joint posterior")?,
+            artifact: self.artifact_hash()?,
+            base: self.base.clone().ok_or("missing lineage prior")?,
+            sequence: self.last_sequence,
+            evidence_records: self.evidence_records,
+            score_after: self.score_after,
+            scores: self.scores(),
+            information: state
+                .continuous_state
+                .clone()
+                .ok_or("missing candidate information")?,
+            joint: state
+                .continuous_joint
+                .clone()
+                .ok_or("missing candidate joint posterior")?,
             time: state.continuous_time.ok_or("missing candidate clock")?,
-            flow: state.continuous_flow.clone().ok_or("missing candidate flow")?,
-            resources: state.continuous_resources.clone(), batch_time: state.continuous_batch_time,
-            sources: state.continuous_sources.clone().ok_or("missing candidate sources")?,
+            flow: state
+                .continuous_flow
+                .clone()
+                .ok_or("missing candidate flow")?,
+            resources: state.continuous_resources.clone(),
+            batch_time: state.continuous_batch_time,
+            sources: state
+                .continuous_sources
+                .clone()
+                .ok_or("missing candidate sources")?,
             likelihood: state.continuous_likelihood.clone(),
         })
     }
 
-    pub fn accept_scored(&mut self, result: ScoredPosterior, cut: u64, mut context: State) -> Result<()> {
-        if result.sequence != cut || result.artifact != self.artifact_hash()? || result.score_after != self.score_after
-            || result.base.0 == 0 || result.base.0 > cut || result.evidence_records > cut.saturating_sub(result.base.0)
+    pub fn accept_scored(
+        &mut self,
+        result: ScoredPosterior,
+        cut: u64,
+        mut context: State,
+    ) -> Result<()> {
+        if result.sequence != cut
+            || result.artifact != self.artifact_hash()?
+            || result.score_after != self.score_after
+            || result.base.0 == 0
+            || result.base.0 > cut
+            || result.evidence_records > cut.saturating_sub(result.base.0)
             || result.sources.core_sequence > context.sequence
             || result.time > self.artifact.model_time(context.clock_ns)?
-            || result.batch_time.is_some_and(|t| !t.is_finite() || t < 0.0 || t > result.time)
-            || !self.artifact.model.modes.get(result.information.mode).is_some_and(|mode| {
-                mode.flows.iter().any(|flow| flow.id == result.flow)
-            })
+            || result
+                .batch_time
+                .is_some_and(|t| !t.is_finite() || t < 0.0 || t > result.time)
+            || !self
+                .artifact
+                .model
+                .modes
+                .get(result.information.mode)
+                .is_some_and(|mode| mode.flows.iter().any(|flow| flow.id == result.flow))
             || result.scores.0 > cut.saturating_sub(self.score_after)
-            || !result.scores.1.is_finite() || !result.scores.2.is_finite()
-            || result.joint.time != result.time || result.sources.source_sequences != context.source_sequences
-            || result.sources.public_sources != context.public_sources {
-            return Err("scored posterior differs from the requested model, cut or source watermarks".into());
+            || !result.scores.1.is_finite()
+            || !result.scores.2.is_finite()
+            || result.joint.time != result.time
+            || result.sources.source_sequences != context.source_sequences
+            || result.sources.public_sources != context.public_sources
+        {
+            return Err(
+                "scored posterior differs from the requested model, cut or source watermarks"
+                    .into(),
+            );
         }
         use crate::joint::qvi::SparseInformationModel;
-        self.artifact.joint_kernel(&self.artifact.joint).validate_state(result.time, &result.joint)?;
+        self.artifact
+            .joint_kernel(&self.artifact.joint)
+            .validate_state(result.time, &result.joint)?;
         let projected = self.artifact.model.known_projection(&result.joint)?;
-        if crate::joint::controller::fingerprint(&projected)? != crate::joint::controller::fingerprint(&result.information)? {
+        if crate::joint::controller::fingerprint(&projected)?
+            != crate::joint::controller::fingerprint(&result.information)?
+        {
             return Err("scored posterior projection mismatch".into());
         }
         let budgets = &self.artifact.model.risk_budgets;
-        if result.resources.len() != budgets.len() || context.continuous_resources.len() != budgets.len()
-            || budgets.iter().zip(&result.resources).zip(&context.continuous_resources).any(|((budget, resource), ceiling)| {
-                !resource.is_finite() || !ceiling.is_finite() || *resource < budget.minimum
-                        || *resource > budget.maximum || resource > ceiling
+        if result.resources.len() != budgets.len()
+            || context.continuous_resources.len() != budgets.len()
+            || budgets
+                .iter()
+                .zip(&result.resources)
+                .zip(&context.continuous_resources)
+                .any(|((budget, resource), ceiling)| {
+                    !resource.is_finite()
+                        || !ceiling.is_finite()
+                        || *resource < budget.minimum
+                        || *resource > budget.maximum
+                        || resource > ceiling
                         || projected.coordinates.get(budget.axis) != Some(resource)
-            }) {
+                })
+        {
             return Err("scored posterior exceeds available risk resources".into());
         }
         context.continuous = Some(Arc::new(self.artifact.clone()));
@@ -6271,7 +6586,11 @@ impl Refilter {
         self.base = Some(result.base);
         self.last_sequence = cut;
         self.evidence_records = result.evidence_records;
-        (self.scored_records, self.incumbent_log_score, self.candidate_log_score) = result.scores;
+        (
+            self.scored_records,
+            self.incumbent_log_score,
+            self.candidate_log_score,
+        ) = result.scores;
         Ok(())
     }
     /// Journal record this refilter has consumed through.
@@ -6290,7 +6609,13 @@ impl Refilter {
     pub fn artifact_hash(&self) -> Result<String> {
         Ok(self.artifact.identity()?.0)
     }
-    pub fn visit(&mut self, sequence: u64, before: &State, event: &Event, after: &State) -> Result<()> {
+    pub fn visit(
+        &mut self,
+        sequence: u64,
+        before: &State,
+        event: &Event,
+        after: &State,
+    ) -> Result<()> {
         if self.last_sequence != 0 && self.last_sequence.checked_add(1) != Some(sequence) {
             return Err("refilter records are not consecutive".into());
         }
@@ -6315,8 +6640,7 @@ impl Refilter {
                 // model's posterior.
                 let received = (**received).clone();
                 let model_hash = self.artifact.identity()?.1;
-                let evidence_hash =
-                    crate::joint::controller::fingerprint(&(sequence, &received))?;
+                let evidence_hash = crate::joint::controller::fingerprint(&(sequence, &received))?;
                 let mut start = after.clone();
                 start.continuous = Some(Arc::from(self.artifact.clone()));
                 start.continuous_state = None;
@@ -6350,8 +6674,17 @@ impl Refilter {
             return Ok(());
         };
         let base_sequence = *base_sequence;
-        let batches = |state: &State| state.continuous_likelihood.as_ref().map_or(0, |r| r.batches);
-        let scored_from = self.filter.as_ref().map(batches).ok_or("refilter base missing")?;
+        let batches = |state: &State| {
+            state
+                .continuous_likelihood
+                .as_ref()
+                .map_or(0, |r| r.batches)
+        };
+        let scored_from = self
+            .filter
+            .as_ref()
+            .map(batches)
+            .ok_or("refilter base missing")?;
         let filter = self.filter.as_mut().ok_or("refilter base missing")?;
         let stepped: Result<()> = (|| {
             // Canonical facts advance independently of the candidate filter.
@@ -6513,9 +6846,17 @@ impl Refilter {
         // scored when it happened and the candidate scores now, both from
         // their own state before it.
         if sequence > self.score_after
-            && matches!(event, Event::JointEvidence { .. } | Event::EvidenceApplied { .. } | Event::EvidenceFrame(_))
+            && matches!(
+                event,
+                Event::JointEvidence { .. }
+                    | Event::EvidenceApplied { .. }
+                    | Event::EvidenceFrame(_)
+            )
             && let Some(incumbent) = &after.continuous_likelihood
-            && let Some(candidate) = self.filter.as_ref().and_then(|state| state.continuous_likelihood.as_ref())
+            && let Some(candidate) = self
+                .filter
+                .as_ref()
+                .and_then(|state| state.continuous_likelihood.as_ref())
             && batches(before).checked_add(1) == Some(incumbent.batches)
             && scored_from.checked_add(1) == Some(candidate.batches)
         {
@@ -6527,7 +6868,10 @@ impl Refilter {
             if !incumbent_total.is_finite() || !candidate_total.is_finite() {
                 return Err("nonfinite paired holdout score".into());
             }
-            self.scored_records = self.scored_records.checked_add(1).ok_or("paired score count overflow")?;
+            self.scored_records = self
+                .scored_records
+                .checked_add(1)
+                .ok_or("paired score count overflow")?;
             self.incumbent_log_score = incumbent_total;
             self.candidate_log_score = candidate_total;
         }
@@ -7280,16 +7624,21 @@ impl Engine {
     /// The state machine is never invoked on the journal payloads.
     pub fn verify_offline(path: &Path, max_record: usize) -> Result<ChainReport> {
         let candidates = crate::checkpoint::list(path)?;
-        let mut anchors: BTreeMap<u64, Option<[u8; 32]>> = candidates.iter()
-            .map(|(sequence, _)| (*sequence, None)).collect();
+        let mut anchors: BTreeMap<u64, Option<[u8; 32]>> = candidates
+            .iter()
+            .map(|(sequence, _)| (*sequence, None))
+            .collect();
         let gap = crate::journal::gap(path)?;
         let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
         let mut instrument = None;
         while let Some(record) = reader.next() {
             let record = record?;
             if record.sequence == 1 {
-                instrument = record.payload.pointer("/Initialize/contract/identity/instrument")
-                    .and_then(|value| value.as_str()).map(str::to_owned);
+                instrument = record
+                    .payload
+                    .pointer("/Initialize/contract/identity/instrument")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned);
             }
             if let Some(anchor) = anchors.get_mut(&(record.sequence - 1)) {
                 *anchor = Some(record.previous_hash);
@@ -7302,21 +7651,29 @@ impl Engine {
         let instrument = instrument.ok_or("missing Core initialization identity")?;
         let mut checkpoints = Vec::with_capacity(candidates.len());
         for (sequence, path) in candidates {
-            let result = crate::checkpoint::load_checked(&path).map_err(|error| error.to_string())
+            let result = crate::checkpoint::load_checked(&path)
+                .map_err(|error| error.to_string())
                 .and_then(|checkpoint| {
                     if checkpoint.state.config.contract.identity.instrument != instrument {
                         return Err("checkpoint belongs to another instrument".into());
                     }
                     if anchors[&sequence] != Some(checkpoint.chain_hash()?) {
-                        return Err("checkpoint anchor unavailable or inconsistent with retained WAL".into());
+                        return Err(
+                            "checkpoint anchor unavailable or inconsistent with retained WAL"
+                                .into(),
+                        );
                     }
                     Ok(())
                 });
             checkpoints.push((path, result));
         }
         Ok(ChainReport {
-            head_sequence: next - 1, head_sha256: crate::journal::hex(&hash),
-            instrument, gap, torn_tail: reader.torn().cloned(), checkpoints,
+            head_sequence: next - 1,
+            head_sha256: crate::journal::hex(&hash),
+            instrument,
+            gap,
+            torn_tail: reader.torn().cloned(),
+            checkpoints,
         })
     }
     /// Write kernel checkpoints under `policy` (None: never).
@@ -7397,7 +7754,11 @@ impl Engine {
         self.checkpoint_finish_through(file, u64::MAX)
     }
     /// Keep all records after the slowest durable external consumer.
-    pub fn checkpoint_finish_through(&mut self, file: CheckpointFile, archive_through: u64) -> Result<CheckpointReport> {
+    pub fn checkpoint_finish_through(
+        &mut self,
+        file: CheckpointFile,
+        archive_through: u64,
+    ) -> Result<CheckpointReport> {
         self.checkpoint_finish_with(file, archive_through, &mut |_| Ok(()))
     }
     fn checkpoint_finish_with(
@@ -7506,7 +7867,9 @@ impl Engine {
     }
     /// See `Journal::set_segment_bytes`.
     #[cfg(unix)]
-    pub fn allow_journal_reader_group(&mut self) -> Result<()> { self.journal.allow_reader_group() }
+    pub fn allow_journal_reader_group(&mut self) -> Result<()> {
+        self.journal.allow_reader_group()
+    }
     pub fn set_journal_segment_bytes(&mut self, limit: Option<u64>) -> Result<()> {
         self.journal.set_segment_bytes(limit)
     }
@@ -7590,9 +7953,13 @@ impl Engine {
         cut: (u64, [u8; 32]),
         refilter: &mut Refilter,
     ) -> Result<()> {
-        Self::inspect_history_through(path, max_record, cut.0, cut.1, |sequence, before, event, after| {
-            refilter.visit(sequence, before, event, after)
-        })?;
+        Self::inspect_history_through(
+            path,
+            max_record,
+            cut.0,
+            cut.1,
+            |sequence, before, event, after| refilter.visit(sequence, before, event, after),
+        )?;
         if refilter.last_sequence != cut.0 {
             return Err("refilter did not reach its journal cut".into());
         }
@@ -7613,7 +7980,9 @@ impl Engine {
     pub fn journal_cut(&mut self) -> Result<(u64, [u8; 32])> {
         self.journal.commit()?;
         let (next, hash) = self.journal.head();
-        let sequence = next.checked_sub(1).filter(|sequence| *sequence > 0)
+        let sequence = next
+            .checked_sub(1)
+            .filter(|sequence| *sequence > 0)
             .ok_or("canonical WAL has no committed record")?;
         Ok((sequence, hash))
     }
@@ -8073,7 +8442,8 @@ impl Engine {
         self.learning_complete &= !evidence_gap;
         self.learning.extend(records.into_iter().take(capacity));
         if let Some(tap) = self.history_tap.as_mut()
-            && !tap.overflowed && tap.records.len() < tap.capacity
+            && !tap.overflowed
+            && tap.records.len() < tap.capacity
         {
             let before = std::mem::replace(&mut self.state, next.clone());
             tap.records.push((sequence, before, event, next));
@@ -8126,126 +8496,19 @@ impl Engine {
             now_ns,
         })
     }
-    /// Journals the compilation of the frontier states the installed
-    /// kernel's last solves reached (`JointLaw::take_frontier_demand`).
-    /// Whether rows were compiled: the solve that reached them must run
-    /// again, since it omitted every action whose outcome reached them.
-    fn extend_demanded_frontier(&mut self) -> Result<bool> {
-        let Some(artifact) = self.state.continuous.as_ref() else {
-            return Ok(false);
-        };
-        let frontier = artifact.joint.law.take_frontier_demand();
-        if frontier.is_empty() {
-            return Ok(false);
-        }
-        self.apply(Event::ExtendContinuous { frontier })?;
-        Ok(true)
-    }
-    /// Journals the eviction of compiled rows beyond the release's compute
-    /// budget (`Artifact::compiled_row_budget`): the rows the live posterior
-    /// does not occupy, highest addresses (latest compiled) first, until the
-    /// compiled rows are back within the budget.
-    fn evict_cold_rows(&mut self) -> Result<()> {
-        let Some(artifact) = self.state.continuous.as_ref() else {
-            return Ok(());
-        };
-        let Some(budget) = artifact.compiled_row_budget() else {
-            return Ok(());
-        };
-        let excess = artifact.compiled_rows().saturating_sub(budget);
-        if excess == 0 {
-            return Ok(());
-        }
-        let law = &artifact.joint.law;
-        // Kept: every state the posterior occupies, and every source state
-        // of a still-pending notification (its row resolves the delivery).
-        let mut occupied = std::collections::BTreeSet::new();
-        if let Some(posterior) = &self.state.continuous_joint {
-            occupied.insert(posterior.known_mode);
-            for branch in &posterior.branches {
-                occupied.insert(branch.state.mode);
-                for pending in &branch.pending {
-                    occupied.insert(law.resolve_event(&pending.event)?.0);
-                }
-            }
-        }
-        let states: Vec<usize> = (0..law.catalog.len())
-            .rev()
-            .filter(|mode| !law.is_frontier(*mode) && !occupied.contains(mode))
-            .take(excess)
-            .collect();
-        if states.is_empty() {
-            return Ok(());
-        }
-        self.apply(Event::EvictContinuous { states })?;
-        Ok(())
-    }
-    /// Runs a decision solve until it reaches no uncompiled state. Each
-    /// round compiles at least one row of a bounded catalog; the capacity
-    /// ends it with a compute deadline.
-    fn solve_compiling_frontier<T>(
-        &mut self,
-        mut solve: impl FnMut(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        // Eviction advances the WAL sequence. Take the solve snapshot after it.
-        self.evict_cold_rows()?;
-        if let Some(artifact) = self.state.continuous.as_ref() {
-            // Demand left by evidence steps was compiled where it arose.
-            artifact.joint.law.take_frontier_demand();
-        }
-        let started = std::time::Instant::now();
-        // The whole decision's wall clock: its information is stale after
-        // the release's longest review interval, so no part of it may run
-        // longer (a 100 s decision on the single writer stopped the live
-        // Trader on ingress overload). Past it every remaining expansion is
-        // a compute deadline: the solve keeps what it completed.
-        let wall = self
-            .state
-            .continuous
-            .as_ref()
-            .map(|a| a.maximum_review_seconds)
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .map(|s| started + std::time::Duration::from_secs_f64(s));
-        crate::joint::qvi::set_decision_deadline(wall);
-        let result = loop {
-            let result = solve(self);
-            // Frontier expansion serves the next attempt. Do not start it
-            // on the writer when this decision can no longer retry.
-            if wall.is_some_and(|d| std::time::Instant::now() >= d) {
-                break result;
-            }
-            match self.extend_demanded_frontier() {
-                Ok(true) if wall.is_none_or(|d| std::time::Instant::now() < d) => continue,
-                Ok(true) => break Err(format!(
-                    "{}: frontier changed after the final solve",
-                    crate::joint::qvi::COMPUTE_DEADLINE
-                )),
-                Ok(false) => break result,
-                Err(reason) if crate::joint::qvi::compute_deadline(&reason) => break result,
-                Err(reason) => {
-                    crate::joint::qvi::set_decision_deadline(None);
-                    return Err(reason);
-                }
-            }
-        };
-        crate::joint::qvi::set_decision_deadline(None);
-        result
-    }
     pub fn decide_continuous(
         &mut self,
         delivered: Delivered,
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
         let result = (|| -> Result<crate::joint::qvi_runtime::Proposal> {
-            let proposal = self.solve_compiling_frontier(|engine| {
-                let state = engine.state.clone();
-                engine
-                    .state
-                    .continuous
-                    .as_ref()
-                    .ok_or("continuous value artifact missing")?
-                    .propose(&state, &delivered, now_ns)
-            })?;
+            let state = self.state.clone();
+            let proposal = self
+                .state
+                .continuous
+                .as_ref()
+                .ok_or("continuous value artifact missing")?
+                .propose(&state, &delivered, now_ns)?;
             self.apply(Event::ContinuousDecision {
                 proposal: Box::new(proposal.clone()),
                 delivered: delivered.clone(),
@@ -8268,15 +8531,13 @@ impl Engine {
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
         self.state.check_delivered(delivered, now_ns)?;
-        let result = self.solve_compiling_frontier(|engine| {
-            let state = engine.state.clone();
-            engine
-                .state
-                .continuous
-                .as_ref()
-                .ok_or("continuous value artifact missing")?
-                .assess(&state, delivered, now_ns)
-        });
+        let state = self.state.clone();
+        let result = self
+            .state
+            .continuous
+            .as_ref()
+            .ok_or("continuous value artifact missing")?
+            .assess(&state, delivered, now_ns);
         if let Err(reason) = &result
             && crate::joint::qvi::compute_deadline(reason)
         {
@@ -8290,7 +8551,10 @@ impl Engine {
     /// Persist the configured fallback before any proposal can bind to it.
     pub fn configure_feedback_protection(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
         if self.state.feedback_cancel_ttl_ns != cancel_ttl_ns {
-            self.apply(Event::FeedbackProtectionConfigured { cancel_ttl_ns, now_ns })?;
+            self.apply(Event::FeedbackProtectionConfigured {
+                cancel_ttl_ns,
+                now_ns,
+            })?;
         }
         Ok(())
     }
@@ -8378,14 +8642,11 @@ impl Engine {
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
         self.state.check_delivered(&delivered, now_ns)?;
-        self.solve_compiling_frontier(|engine| {
-            engine
-                .state
-                .continuous
-                .as_ref()
-                .ok_or("continuous value artifact missing")?
-                .propose_observation(&engine.state, &delivered, now_ns)
-        })
+        self.state
+            .continuous
+            .as_ref()
+            .ok_or("continuous value artifact missing")?
+            .propose_observation(&self.state, &delivered, now_ns)
     }
     /// The command part of [`State::exit_plan`] at the kernel clock; empty
     /// when no emergency is latched or nothing can be sent yet.
@@ -8471,7 +8732,14 @@ impl Engine {
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,
     {
-        Self::inspect_history_to(path, max_record, policy, None, &mut None, |s, _, _, b, e, a| visit(s, b, e, a))
+        Self::inspect_history_to(
+            path,
+            max_record,
+            policy,
+            None,
+            &mut None,
+            |s, _, _, b, e, a| visit(s, b, e, a),
+        )
     }
     /// Inspect the same Core event path through an exact durable chain cut.
     /// The cutoff record is validated and applied, but no subsequent frame is
@@ -8487,29 +8755,62 @@ impl Engine {
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,
     {
-        Self::inspect_history_through_hashed(path, max_record, sequence, chain_hash, |s, _, b, e, a| visit(s, b, e, a))
+        Self::inspect_history_through_hashed(
+            path,
+            max_record,
+            sequence,
+            chain_hash,
+            |s, _, b, e, a| visit(s, b, e, a),
+        )
     }
     /// Includes the verified chain hash of each visited record in the same pass.
-    pub fn inspect_history_through_hashed<F>(path: &Path, max_record: usize, sequence: u64, chain_hash: [u8; 32], visit: F) -> Result<State>
-    where F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
+    pub fn inspect_history_through_hashed<F>(
+        path: &Path,
+        max_record: usize,
+        sequence: u64,
+        chain_hash: [u8; 32],
+        visit: F,
+    ) -> Result<State>
+    where
+        F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
-        Self::inspect_history_through_position(path, max_record, sequence, chain_hash, &mut None, visit)
+        Self::inspect_history_through_position(
+            path, max_record, sequence, chain_hash, &mut None, visit,
+        )
     }
     /// Capture the physical position of the verified cutoff on the initial pass.
-    pub fn inspect_history_through_position<F>(path: &Path, max_record: usize, sequence: u64,
-        chain_hash: [u8; 32], position: &mut Option<crate::journal::ReadPosition>, visit: F,
+    pub fn inspect_history_through_position<F>(
+        path: &Path,
+        max_record: usize,
+        sequence: u64,
+        chain_hash: [u8; 32],
+        position: &mut Option<crate::journal::ReadPosition>,
+        visit: F,
     ) -> Result<State>
-    where F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
+    where
+        F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
         let mut visit = visit;
-        Self::inspect_history_through_bookmarks(path, max_record, sequence, chain_hash, position,
-            |seq, hash, _, before, event, after| visit(seq, hash, before, event, after))
+        Self::inspect_history_through_bookmarks(
+            path,
+            max_record,
+            sequence,
+            chain_hash,
+            position,
+            |seq, hash, _, before, event, after| visit(seq, hash, before, event, after),
+        )
     }
     /// Emit the verified physical boundary of each record alongside its chain hash.
-    pub fn inspect_history_through_bookmarks<F>(path: &Path, max_record: usize, sequence: u64,
-        chain_hash: [u8; 32], position: &mut Option<crate::journal::ReadPosition>, visit: F,
+    pub fn inspect_history_through_bookmarks<F>(
+        path: &Path,
+        max_record: usize,
+        sequence: u64,
+        chain_hash: [u8; 32],
+        position: &mut Option<crate::journal::ReadPosition>,
+        visit: F,
     ) -> Result<State>
-    where F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
+    where
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
     {
         if sequence == 0 {
             return Err("causal history cut precedes Core initialization".into());
@@ -8553,7 +8854,14 @@ impl Engine {
                 .as_ref()
                 .ok_or("core journal missing initialization")?;
             if let Some(before) = before.as_ref() {
-                visit(row.sequence, reader.head().1, reader.position(), before, &event, after)?;
+                visit(
+                    row.sequence,
+                    reader.head().1,
+                    reader.position(),
+                    before,
+                    &event,
+                    after,
+                )?;
             }
             if let Some((sequence, expected_hash)) = cut
                 && row.sequence == sequence
@@ -8592,8 +8900,14 @@ impl Engine {
     where
         F: FnMut(u64, &State, &Event, &State) -> Result<()>,
     {
-        Self::inspect_history_after_hashed(path, max_record, state, after, through,
-            |sequence, _, before, event, current| visit(sequence, before, event, current))
+        Self::inspect_history_after_hashed(
+            path,
+            max_record,
+            state,
+            after,
+            through,
+            |sequence, _, before, event, current| visit(sequence, before, event, current),
+        )
     }
     /// As `inspect_history_after`, with the verified hash of each visited row.
     pub fn inspect_history_after_hashed<F>(
@@ -8607,7 +8921,9 @@ impl Engine {
     where
         F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
-        Self::inspect_history_after_position(path, max_record, state, after, through, &mut None, visit)
+        Self::inspect_history_after_position(
+            path, max_record, state, after, through, &mut None, visit,
+        )
     }
     /// Resume a consumer from its physical frame boundary and update that
     /// position only after the requested logical cut has been reached.
@@ -8623,8 +8939,15 @@ impl Engine {
     where
         F: FnMut(u64, [u8; 32], &State, &Event, &State) -> Result<()>,
     {
-        Self::inspect_history_after_bookmarks(path, max_record, state, after, through, position,
-            |seq, hash, _, before, event, after| visit(seq, hash, before, event, after))
+        Self::inspect_history_after_bookmarks(
+            path,
+            max_record,
+            state,
+            after,
+            through,
+            position,
+            |seq, hash, _, before, event, after| visit(seq, hash, before, event, after),
+        )
     }
     /// Resume from a verified cut and expose each successor's physical boundary.
     pub fn inspect_history_after_bookmarks<F>(
@@ -8666,14 +8989,24 @@ impl Engine {
             if row.sequence > through {
                 break;
             }
-            let before = replay.state.clone().ok_or("history continuation has no state")?;
+            let before = replay
+                .state
+                .clone()
+                .ok_or("history continuation has no state")?;
             let event = unwire(Some(&before), &row.payload)?;
             replay.visit_decoded(&row, &event)?;
             let current = replay
                 .state
                 .as_ref()
                 .ok_or("history continuation has no state")?;
-            visit(row.sequence, reader.head().1, reader.position(), &before, &event, current)?;
+            visit(
+                row.sequence,
+                reader.head().1,
+                reader.position(),
+                &before,
+                &event,
+                current,
+            )?;
             if row.sequence == through {
                 // The chain hash after `through`, for a caller that holds
                 // the cut it asked for.
@@ -9006,7 +9339,10 @@ impl Engine {
         // do not treat that as evidence about the predecessor at the venue.
         for (id, intent) in &self.state.commands {
             if intent.status == CommandStatus::Waiting
-                && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+                && matches!(
+                    intent.command.action,
+                    Action::Post { .. } | Action::Amend { .. }
+                )
                 && self.state.unsent_maker_eligibility(intent, now_ns).is_err()
             {
                 return Ok(Work::Withdraw { command_id: *id });

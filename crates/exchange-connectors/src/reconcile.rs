@@ -281,8 +281,15 @@ pub fn open_algo_orders(binding: &Binding, bytes: &[u8]) -> Result<u64> {
 /// maintenance margin ratio as an exact decimal fraction.
 pub fn leverage_brackets(binding: &Binding, bytes: &[u8]) -> Result<Vec<mm_core::risk::Bracket>> {
     binding.validate()?;
+    brackets_for_symbol(&binding.contract.identity.instrument, binding.contract.money_decimals, bytes)
+}
+
+/// Decode signed account tiers in the same monetary units used by the ledger.
+pub fn brackets_for_symbol(symbol: &str, decimals: u8, bytes: &[u8]) -> Result<Vec<mm_core::risk::Bracket>> {
+    if decimals > 18 {
+        return Err("unsupported bracket money scale".into());
+    }
     let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid leverage bracket JSON")?;
-    let symbol = &binding.contract.identity.instrument;
     let entry = match &root {
         Value::Array(rows) => {
             let matches = rows
@@ -298,7 +305,6 @@ pub fn leverage_brackets(binding: &Binding, bytes: &[u8]) -> Result<Vec<mm_core:
         Value::Object(_) if root["symbol"].as_str() == Some(symbol) => &root,
         _ => return Err("missing leverage bracket entry".into()),
     };
-    let decimals = binding.contract.money_decimals;
     // Numbers or strings, read exactly from their decimal text.
     let text = |v: &Value| -> Result<String> {
         match v {

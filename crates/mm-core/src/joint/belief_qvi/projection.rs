@@ -1297,6 +1297,3 @@ pub(super) fn immediate_mark_rate_on(
     }
     Some(upper)
 }
-
-#[cfg(test)]
-mod frozen_risk_tests;

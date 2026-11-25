@@ -1,5 +1,9 @@
 # 实时系统部署
 
+公共 Shadow 首装使用 `mm-mkconfig.py --policy` 指定经营和资源策略，`--out` 指定空实例目录。策略的顶层字段为 `deployment`、`account`、`account_policy`、`exit_reserve_numerator`、`exit_reserve_denominator`、`money_decimals`、`core` 和 `runtime`。`core` 提供经营授权、请求预算和安全策略，`runtime` 提供进程与存储预算。WebSocket 使用经营方显式声明的本地限流窗。
+
+生成器通过同目录下的 `exchange-connectors query instruments` 获取实际交易规则和 REST 请求窗，记录响应 SHA-256，再用 `shadow --validate-only` 校验临时配置。校验通过后才原子发布。公共手续费为 null，保证金档位为空；涉及账户保证金的计算需要真实档位。已有实例在核对 WAL 绑定后使用 `--replace`。源码目录运行时可用 `--bin` 指定二进制。
+
 2 vCPU、约 1.9 GiB 主机的 Learner 单元初始预算为 `MemoryHigh=512M`、`MemoryMax=600M`，包含其子进程。部署后用 `systemctl show mm-learner@实例名 -p MemoryCurrent -p MemoryHigh -p MemoryMax -p ControlGroup` 核对实际生效值。在相应 cgroup 的 `memory.events` 中检查 high、max 和 oom_kill 的增量，同时确认 Learner 消费水位仍在推进。预算调整依据目标机实测。
 
 实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT`。公共 Shadow 不配置交易密钥。经授权的账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`，密钥禁止提现和转账。单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
@@ -12,7 +16,15 @@ Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real
 
 ## 当前发布脚本与授权文件
 
-以下命令描述仓库现有打包工具。最终安装包对离线复算的依赖按删除清单移除。
+在构建机使用统一入口。SSH 用户需要具备目标安装目录的写权限。下列变量分别指定目标主机、持久构建输出目录和已安装的精确 Rust 版本。
+
+```sh
+bash deploy/bin/mm-deploy.sh "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_VERSION"
+```
+
+脚本从目标机读取当前发布清单，核验摘要后比较源码提交。工作树须干净。仅文档变化时，构建、上传和安装均跳过。有运行文件变化时，默认将验证后的代码包并排安装，当前服务继续使用原版本。交叉编译时，在同一命令后追加下文的目标和 glibc 参数。
+
+若本次安装需要同时激活，先完成旧发送者隔离、未决命令核账并停止相关服务，然后将 `--switch` 放在输出目录与 `--toolchain` 之间。安装器会再次核对服务状态。切换后在目标机执行 `systemctl daemon-reload`，按实例恢复并核验 Shadow。若已经并排安装，直接通过安装器切换到已核验的版本目录即可。
 
 代码包不携带模型。模型就绪由实时 Learner 发布的版本及 Trader 对当前域的核验确定。
 

@@ -81,7 +81,7 @@ pub fn authoritative_domain(
     if slot_count > maximum_slots {
         return Err("authoritative action slot capacity exceeded; domain not truncated".into());
     }
-    let quote_bounds = |side: i8| -> Result<(i64, i64, i64)> {
+    let quote_bounds = |side: i8, existing: bool| -> Result<(i64, i64, i64)> {
         if !sides.contains(&side) {
             return Ok((1, 1, 0)); // only Keep/Cancel remain representable
         }
@@ -130,9 +130,15 @@ pub fn authoritative_domain(
         if upper < lower {
             return Ok((1, 1, 0));
         }
-        // Do not cap amendment TOTAL quantity at remaining risk capacity:
-        // partially filled orders can have a larger lawful total quantity.
-        Ok((lower, upper, rules.max_quantity / rules.units.lot))
+        // Amendments specify total order quantity, so retain their venue
+        // bound and let the joint preview account for already-filled lots.
+        // A new order is bounded by live reconciled capital and margin tiers.
+        let maximum_lots = if existing {
+            rules.max_quantity / rules.units.lot
+        } else {
+            state.maximum_post_lots(side, upper * rules.units.tick, now_ns)?
+        };
+        Ok((lower, upper, maximum_lots))
     };
     let mut next_order = state
         .orders
@@ -201,7 +207,8 @@ pub fn authoritative_domain(
         )
     {
         let (side, existing) = item?;
-        let (minimum_price_tick, maximum_price_tick, maximum_lots) = quote_bounds(side)?;
+        let (minimum_price_tick, maximum_price_tick, maximum_lots) =
+            quote_bounds(side, existing.is_some())?;
         slots.push(Slot {
             side,
             existing,

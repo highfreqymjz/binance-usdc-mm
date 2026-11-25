@@ -51,7 +51,12 @@ enum Mode {
     #[command(hide = true)]
     ModelBuild,
     /// Follow durable own-order and maturity evidence with a private recovery cursor.
-    LearnerEvidence { #[arg(long)] config: PathBuf, #[arg(long, default_value_t = 30)] poll_seconds: u64 },
+    LearnerEvidence {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value_t = 30)]
+        poll_seconds: u64,
+    },
     /// Independently fence and recover a failed owner into separate emergency WALs.
     Watchdog {
         #[arg(long)]
@@ -99,6 +104,9 @@ enum Mode {
     Monitor {
         #[arg(long)]
         socket: PathBuf,
+        /// The same instance's public-learner.json, for saved recovery evidence.
+        #[arg(long)]
+        learner_status: Option<PathBuf>,
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
     },
@@ -143,6 +151,9 @@ enum Mode {
     Query {
         #[arg(value_enum)]
         query: Query,
+        /// Settlement atom scale for normalizing a signed leverage-bracket response.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=18))]
+        money_decimals: Option<u8>,
         #[arg(long)]
         client_id: Option<String>,
         /// Directory checked for, and receiving, compliance_halt.json.
@@ -366,6 +377,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Mode::Monitor {
             socket,
+            learner_status,
             interval_ms,
         } => {
             use std::io::{BufRead, Write};
@@ -415,6 +427,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                         .unwrap_or(serde_json::Value::Null),
                 ) {
                     print_monitor_panel(&status);
+                    if let Some(path) = &learner_status {
+                        print_learner_recovery(path);
+                    }
                 } else {
                     eprintln!("monitor: unable to parse status snapshot");
                 }
@@ -516,21 +531,39 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::LearnerEvidence { config, poll_seconds } => {
+        Mode::LearnerEvidence {
+            config,
+            poll_seconds,
+        } => {
             let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if cli.venue != config.binding.venue || cli.environment != config.binding.environment
-                || cli.symbol != config.binding.contract.identity.instrument {
+            if cli.venue != config.binding.venue
+                || cli.environment != config.binding.environment
+                || cli.symbol != config.binding.contract.identity.instrument
+            {
                 return Err("learner deployment identity mismatch".into());
             }
             // Three kinds of evidence, one learner: public market learning
             // needs no economic lifecycle; the joint lifecycle and the
             // own-order evidence checkpoint keep their own requirements.
             if config.public_learning.is_some() {
-                exchange_connectors::model_lifecycle::public_learner::serve(&config, Duration::from_secs(*poll_seconds))
-            } else if config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some()) {
-                exchange_connectors::model_lifecycle::learner::serve(&config, Duration::from_secs(*poll_seconds))
+                exchange_connectors::model_lifecycle::public_learner::serve(
+                    &config,
+                    Duration::from_secs(*poll_seconds),
+                )
+            } else if config
+                .model_lifecycle
+                .as_ref()
+                .is_some_and(|p| p.learner_directory.is_some())
+            {
+                exchange_connectors::model_lifecycle::learner::serve(
+                    &config,
+                    Duration::from_secs(*poll_seconds),
+                )
             } else {
-                exchange_connectors::model_lifecycle::evidence_checkpoint::serve(&config, Duration::from_secs(*poll_seconds))
+                exchange_connectors::model_lifecycle::evidence_checkpoint::serve(
+                    &config,
+                    Duration::from_secs(*poll_seconds),
+                )
             }
         }
         Mode::ModelBuild => {
@@ -558,15 +591,18 @@ fn run_cli(cli: Cli) -> Result<()> {
             if *validate_only {
                 config.validate()?;
                 config.validate_shadow_fence()?;
-                return write_json(&mut std::io::stdout().lock(), &serde_json::json!({
-                    "validated": true,
-                    "config_sha256": exchange_connectors::watchdog::configuration_hash(&config)?,
-                    "instrument": config.binding.contract.identity.instrument,
-                    "model_lifecycle_configured": config.model_lifecycle.is_some(),
-                    "supplied_release": config.model_release.as_ref().map(|release| &release.artifact_hash),
-                    "transport_enabled": false,
-                    "account_observation": config.account_observation.is_some(),
-                }));
+                return write_json(
+                    &mut std::io::stdout().lock(),
+                    &serde_json::json!({
+                        "validated": true,
+                        "config_sha256": exchange_connectors::watchdog::configuration_hash(&config)?,
+                        "instrument": config.binding.contract.identity.instrument,
+                        "model_lifecycle_configured": config.model_lifecycle.is_some(),
+                        "supplied_release": config.model_release.as_ref().map(|release| &release.artifact_hash),
+                        "transport_enabled": false,
+                        "account_observation": config.account_observation.is_some(),
+                    }),
+                );
             }
             let report = exchange_connectors::daemon::run_shadow(
                 config,
@@ -595,9 +631,13 @@ fn run_cli(cli: Cli) -> Result<()> {
         },
         Mode::Query {
             query,
+            money_decimals,
             client_id,
             state_dir,
         } => {
+            if money_decimals.is_some() && !matches!(query, Query::LeverageBracket) {
+                return Err("--money-decimals applies only to leverage-bracket".into());
+            }
             exchange_connectors::network::arm(state_dir)?;
             let client = Client::new(
                 cli.venue,
@@ -632,13 +672,24 @@ fn run_cli(cli: Cli) -> Result<()> {
                 && payload.get("error").is_none()
                 && payload["result"] != "error"
                 && !payload["code"].as_i64().is_some_and(|code| code < 0);
+            let normalized = match (accepted, query, money_decimals) {
+                (true, Query::Commission, _) => {
+                    let (maker, taker) = exchange_connectors::fees::commission_for_symbol(&cli.symbol, &r.body)?;
+                    Some(serde_json::json!({"maker_fee_millibp":maker, "taker_fee_millibp":taker}))
+                }
+                (true, Query::LeverageBracket, Some(scale)) => {
+                    let tiers = exchange_connectors::reconcile::brackets_for_symbol(&cli.symbol, *scale, &r.body)?;
+                    Some(serde_json::json!({"money_decimals":scale, "maintenance":tiers}))
+                }
+                _ => None,
+            };
             write_json(
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({
                     "schema":"mm-query-evidence-v1",
                     "venue":cli.venue,"environment":cli.environment,"symbol":cli.symbol,
                     "status":r.status,"counters":r.counters,"payload":payload,
-                    "accepted":accepted,
+                    "accepted":accepted,"normalized":normalized,
                     "source":{
                         "method":wire.method,"path":wire.path,"parameters":wire.parameters,
                         "authenticated":private,"requested_at_ms":requested_ms,
@@ -708,7 +759,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                 return Err("WAL identity mismatch".into());
             }
             write_json(&mut std::io::stdout().lock(), &report)?;
-            if report.torn_tail.is_some() || report.checkpoints.iter().any(|(_, status)| status.is_err()) {
+            if report.torn_tail.is_some()
+                || report.checkpoints.iter().any(|(_, status)| status.is_err())
+            {
                 return Err("WAL tail or checkpoint integrity could not be verified".into());
             }
             Ok(())
@@ -795,6 +848,34 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
     }
 }
+fn print_learner_recovery(path: &std::path::Path) {
+    use std::io::Read;
+    let snapshot = std::fs::File::open(path)
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file.take(4 << 20)).ok());
+    let field = |key: &str| snapshot.as_ref()?.get("recovery")?.get(key);
+    let loaded = field("checkpoint_loaded").and_then(|v| v.as_bool());
+    println!(
+        "Public learner recovery (saved snapshot): {}",
+        match loaded {
+            Some(true) => "checkpoint loaded",
+            Some(false) => "cold start",
+            None => "Unknown",
+        }
+    );
+    if loaded == Some(true) {
+        for key in [
+            "wal_sequence",
+            "window_records",
+            "incumbent_parameters_sha256",
+            "challenger_parameters_sha256",
+        ] {
+            let value = field(key).filter(|v| !v.is_null()).map(ToString::to_string);
+            println!("  {key}: {}", value.as_deref().unwrap_or("Unknown"));
+        }
+    }
+}
+
 fn print_monitor_panel(status: &mm_core::status::Status) {
     println!("============================================================");
     println!("  SCHERIA MM  —  STATUS MONITOR  (read-only, no control)");

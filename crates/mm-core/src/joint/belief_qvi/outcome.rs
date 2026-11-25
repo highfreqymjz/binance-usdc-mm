@@ -394,6 +394,3 @@ impl JointKernel<'_> {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

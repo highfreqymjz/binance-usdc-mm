@@ -14,23 +14,41 @@ pub(super) const ONLINE_POLICY_VERSION: &str = "local-utility-qvi-v1";
 /// Counterfactual dispatch at the review boundary. The release's venue
 /// activation and delivery laws run after this local phase change. The
 /// delay between the decision and actual attempt is a calibration term.
-pub(super) fn ready_attempts(artifact: &Artifact, runtime: &JointRuntime, mut state: JointPosterior, mut attempted: impl FnMut(&super::super::belief_qvi::JointCommandIdentity)) -> Result<JointPosterior> {
+pub(super) fn ready_attempts(
+    artifact: &Artifact,
+    runtime: &JointRuntime,
+    mut state: JointPosterior,
+    mut attempted: impl FnMut(&super::super::belief_qvi::JointCommandIdentity),
+) -> Result<JointPosterior> {
     use crate::engine::CommandStatus;
-    let identities: Vec<_> = state.known_commands.iter().map(|c| c.identity.clone()).collect();
+    let identities: Vec<_> = state
+        .known_commands
+        .iter()
+        .map(|c| c.identity.clone())
+        .collect();
     for identity in identities {
         let catalog = &runtime.law.catalog[state.known_mode];
-        let index = state.known_commands.iter().position(|c| c.identity == identity)
+        let index = state
+            .known_commands
+            .iter()
+            .position(|c| c.identity == identity)
             .ok_or("forecast command identity disappeared")?;
         let command = &catalog.commands[index];
         if command.status == CommandStatus::Waiting && command.after_ack.is_empty() {
             state = artifact.model.joint_local_execution(
-                &runtime.law, &state, &identity, CommandStatus::Prepared,
+                &runtime.law,
+                &state,
+                &identity,
+                CommandStatus::Prepared,
             )?;
         } else if command.status != CommandStatus::Prepared {
             continue;
         }
         state = artifact.model.joint_local_execution(
-            &runtime.law, &state, &identity, CommandStatus::Attempted,
+            &runtime.law,
+            &state,
+            &identity,
+            CommandStatus::Attempted,
         )?;
         attempted(&identity);
     }
@@ -44,38 +62,42 @@ pub(super) fn withdraw_unsent_maker(
     retained: impl Fn(&super::super::belief_qvi::JointCommandIdentity) -> bool,
     mut withdrawn: impl FnMut(&super::super::belief_qvi::JointCommandIdentity),
 ) -> Result<JointPosterior> {
-    use crate::engine::CommandStatus;
     use super::super::parametric::CatalogCommandAction;
+    use crate::engine::CommandStatus;
     loop {
         let mode = &runtime.law.catalog[state.known_mode];
-        let Some(index) = mode.commands.iter().enumerate().position(|(index, command)| {
-            matches!(command.status, CommandStatus::Prepared | CommandStatus::Waiting)
-                && matches!(command.action,
-                    CatalogCommandAction::Post { .. } | CatalogCommandAction::Amend { .. })
-                && !retained(&state.known_commands[index].identity)
-        }) else { return Ok(state) };
+        let Some(index) = mode
+            .commands
+            .iter()
+            .enumerate()
+            .position(|(index, command)| {
+                matches!(
+                    command.status,
+                    CommandStatus::Prepared | CommandStatus::Waiting
+                ) && matches!(
+                    command.action,
+                    CatalogCommandAction::Post { .. } | CatalogCommandAction::Amend { .. }
+                ) && !retained(&state.known_commands[index].identity)
+            })
+        else {
+            return Ok(state);
+        };
         let identity = &state.known_commands[index].identity;
         withdrawn(identity);
         state = artifact.model.joint_local_execution(
-            &runtime.law, &state, identity, CommandStatus::Abandoned,
+            &runtime.law,
+            &state,
+            identity,
+            CommandStatus::Abandoned,
         )?;
     }
 }
 
-
-
 #[derive(Default)]
 struct ContinuationBudget {
-
-    #[cfg(test)]
-    rows: BTreeMap<[u8; 32], (qvi::SparseTerminal, Option<Interval>)>,
     reviews: BTreeMap<[u8; 32], qvi::SparseAction<JointPosterior>>,
 }
 
-#[cfg(test)]
-fn suffix_key(state: &JointPosterior) -> Result<[u8; 32]> {
-    crate::joint::shared::Interner::key(state)
-}
 
 #[derive(Default)]
 struct RootOmissions {
@@ -91,7 +113,10 @@ impl RootOmissions {
 
     fn missing_baseline(&self) -> String {
         if self.compute_deadline {
-            format!("{}: no valued no-new-risk baseline; protective handling required", qvi::COMPUTE_DEADLINE)
+            format!(
+                "{}: no valued no-new-risk baseline; protective handling required",
+                qvi::COMPUTE_DEADLINE
+            )
         } else {
             "no modeled no-new-risk baseline; protective handling required".into()
         }
@@ -127,29 +152,45 @@ impl<'a> WindowPolicy<'a> {
         }
     }
     fn at_root(&self, time: f64, state: &JointPosterior) -> Result<bool> {
-        Ok(!self.scope.bindings.is_empty() && time.to_bits() == self.root.0 && state.known_mode == self.scope.source_mode
+        Ok(!self.scope.bindings.is_empty()
+            && time.to_bits() == self.root.0
+            && state.known_mode == self.scope.source_mode
             && self.kernel().state_key(time, state)? == self.root)
     }
 
     fn paired_row(
-        &self, time: f64, remaining: f64, state: &JointPosterior, id: &str,
-        flow: bool, root: bool, review: f64,
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &JointPosterior,
+        id: &str,
+        flow: bool,
+        root: bool,
+        review: f64,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
         let kernel = self.kernel();
         let next = if flow {
             state.clone()
         } else {
             let impulse = if root {
-                let bound = self.scope.binding(state.known_mode, id)?.successor.as_ref()
+                let bound = self
+                    .scope
+                    .binding(state.known_mode, id)?
+                    .successor
+                    .as_ref()
                     .ok_or("root command lacks Core successor")?;
                 JointKernel::intervention_action(state, id, bound.clone())
             } else {
                 kernel.selected_action(time, remaining, state, id)?
             };
-            let [outcome]: [_; 1] = impulse.outcomes.try_into()
+            let [outcome]: [_; 1] = impulse
+                .outcomes
+                .try_into()
                 .map_err(|_| "forecast requires one command reset")?;
             if outcome.duration != 0.0 || outcome.probability != 1.0 {
-                return Err("forecast requires an instantaneous deterministic command reset".into());
+                return Err(
+                    "forecast requires an instantaneous deterministic command reset".into(),
+                );
             }
             outcome.state
         };
@@ -164,9 +205,18 @@ impl<'a> WindowPolicy<'a> {
         // A new decision does not transfer dispatch rights from the previous
         // feedback plan. Withdraw unsent Maker intents, keeping physical claims
         // from already-attempted commands in the joint state.
-        let next = withdraw_unsent_maker(self.artifact, self.runtime, next, |identity| {
-            root && !state.known_commands.iter().any(|old| &old.identity == identity)
-        }, |_| {})?;
+        let next = withdraw_unsent_maker(
+            self.artifact,
+            self.runtime,
+            next,
+            |identity| {
+                root && !state
+                    .known_commands
+                    .iter()
+                    .any(|old| &old.identity == identity)
+            },
+            |_| {},
+        )?;
         let next = ready_attempts(self.artifact, self.runtime, next, |_| {})?;
         let duration = kernel.selected_review_duration(time, remaining, &next, held, review)?;
         let key = crate::joint::shared::Interner::key(&(duration.to_bits(), held, &next))?;
@@ -189,7 +239,9 @@ impl<'a> WindowPolicy<'a> {
         Ok(Self::wealth_at_leaves(row))
     }
 
-    fn wealth_at_leaves(mut row: qvi::SparseAction<JointPosterior>) -> qvi::SparseAction<JointPosterior> {
+    fn wealth_at_leaves(
+        mut row: qvi::SparseAction<JointPosterior>,
+    ) -> qvi::SparseAction<JointPosterior> {
         for outcome in &mut row.outcomes {
             outcome.reward = 0.0;
         }
@@ -198,7 +250,11 @@ impl<'a> WindowPolicy<'a> {
 
     fn review_remaining(&self, time: f64, remaining: f64) -> f64 {
         // Keep the originally offered review at W on the extended graph.
-        let cut = if time < self.end { self.end } else { self.business_end() };
+        let cut = if time < self.end {
+            self.end
+        } else {
+            self.business_end()
+        };
         remaining.min(cut - time)
     }
 
@@ -209,7 +265,11 @@ impl<'a> WindowPolicy<'a> {
         if root {
             for id in &self.scope.order {
                 let binding = self.scope.binding(state.known_mode, id)?;
-                menu.push((id.as_str(), binding.successor.is_none(), Artifact::adds_risk(&binding.plan)));
+                menu.push((
+                    id.as_str(),
+                    binding.successor.is_none(),
+                    Artifact::adds_risk(&binding.plan),
+                ));
             }
         } else {
             for (id, flow) in kernel.action_candidates(state)? {
@@ -219,26 +279,35 @@ impl<'a> WindowPolicy<'a> {
                     menu.push((id, flow, false));
                 }
             }
-            menu.sort_unstable_by_key(|&(id, flow, _)| (!flow, id != self.artifact.baseline_action, id));
+            menu.sort_unstable_by_key(|&(id, flow, _)| {
+                (!flow, id != self.artifact.baseline_action, id)
+            });
         }
         let safe_count = menu.iter().take_while(|row| !row.2).count();
         let mut candidates: Vec<usize> = (0..menu.len()).collect();
         if root {
             let checks = self.prefix_checks.as_ref();
             let usable = |id| checks.is_none_or(|checked| checked.search_first(id));
-            let protection = menu.iter().take(safe_count).position(|&(id, flow, _)| !flow && usable(id));
-            let keep = menu.iter().take(safe_count).position(|&(id, flow, _)| {
-                flow && id == self.artifact.baseline_action
-            });
+            let protection = menu
+                .iter()
+                .take(safe_count)
+                .position(|&(id, flow, _)| !flow && usable(id));
+            let keep = menu
+                .iter()
+                .take(safe_count)
+                .position(|&(id, flow, _)| flow && id == self.artifact.baseline_action);
             let protection_first = checks.is_none_or(|checked| checked.protection_due);
             let mut counts = [[0; 2]; 2];
-            let ranks: Vec<_> = menu.iter().map(|&(id, _, maker)| {
-                let blocked = usize::from(!usable(id));
-                let count = &mut counts[blocked][usize::from(maker)];
-                let rank = *count;
-                *count += 1;
-                (blocked, rank, maker)
-            }).collect();
+            let ranks: Vec<_> = menu
+                .iter()
+                .map(|&(id, _, maker)| {
+                    let blocked = usize::from(!usable(id));
+                    let count = &mut counts[blocked][usize::from(maker)];
+                    let rank = *count;
+                    *count += 1;
+                    (blocked, rank, maker)
+                })
+                .collect();
             // Keep and the first executable protection are the anchors.
             // Interleave eligible protection and Maker actions first. A
             // refused prefix remains a diagnostic row, not an incumbent.
@@ -252,20 +321,40 @@ impl<'a> WindowPolicy<'a> {
                 (priority, rank, maker, index)
             });
         }
-        Ok(candidates.into_iter().map(|index| menu[index].0.to_owned()).collect())
+        Ok(candidates
+            .into_iter()
+            .map(|index| menu[index].0.to_owned())
+            .collect())
     }
 
     fn paired_action(
-        &self, time: f64, remaining: f64, state: &JointPosterior, root: bool, key: &str,
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &JointPosterior,
+        root: bool,
+        key: &str,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
         let id = key;
         let flow = if root {
-            self.scope.binding(state.known_mode, id)?.successor.is_none()
+            self.scope
+                .binding(state.known_mode, id)?
+                .successor
+                .is_none()
         } else {
-            self.artifact.model.modes[state.known_mode].flows.iter().any(|flow| flow.id == id)
+            self.artifact.model.modes[state.known_mode]
+                .flows
+                .iter()
+                .any(|flow| flow.id == id)
         };
-        let review_flow = if flow { id } else { &self.artifact.baseline_action };
-        let review = self.kernel().review_duration(state, remaining, review_flow)?;
+        let review_flow = if flow {
+            id
+        } else {
+            &self.artifact.baseline_action
+        };
+        let review = self
+            .kernel()
+            .review_duration(state, remaining, review_flow)?;
         let mut row = self.paired_row(time, remaining, state, id, flow, root, review)?;
         if row.outcomes.len() > self.window.options.maximum_outcomes {
             return Err(qvi::COMPUTE_DEADLINE.into());
@@ -279,42 +368,72 @@ impl<'a> WindowPolicy<'a> {
     }
 
     fn reference_admits(&self, state: &JointPosterior, id: &str) -> Result<bool> {
-        use super::super::parametric::{TemplateAction, CatalogCommandAction, CatalogOrderRef};
-        let template = self.artifact.execution.as_ref().and_then(|exec| exec.templates.iter()
-            .find(|template| template.mode == state.known_mode && template.action_id == id))
+        use super::super::parametric::{CatalogCommandAction, CatalogOrderRef, TemplateAction};
+        let template = self
+            .artifact
+            .execution
+            .as_ref()
+            .and_then(|exec| {
+                exec.templates
+                    .iter()
+                    .find(|template| template.mode == state.known_mode && template.action_id == id)
+            })
             .ok_or("reference intervention lacks an execution template")?;
         for branch in &state.branches {
-            let mode = self.runtime.law.catalog.get(branch.state.mode).ok_or(qvi::OUTSIDE_SUPPORT)?;
+            let mode = self
+                .runtime
+                .law
+                .catalog
+                .get(branch.state.mode)
+                .ok_or(qvi::OUTSIDE_SUPPORT)?;
             let exit_side = -mode.inventory_lots.signum() as i8;
             let mut required = 0i128;
             for cmd in &template.commands {
                 let (side, lots) = match &cmd.action {
                     TemplateAction::Cancel { .. } => continue,
-                    TemplateAction::Post { side, lots, .. } | TemplateAction::Reduce { side, lots, .. } => (*side, *lots),
-                    TemplateAction::Amend { slot, total_lots, .. } => (slot.side, *total_lots),
+                    TemplateAction::Post { side, lots, .. }
+                    | TemplateAction::Reduce { side, lots, .. } => (*side, *lots),
+                    TemplateAction::Amend {
+                        slot, total_lots, ..
+                    } => (slot.side, *total_lots),
                 };
-                if side != exit_side || lots <= 0 { return Ok(false); }
+                if side != exit_side || lots <= 0 {
+                    return Ok(false);
+                }
                 required += i128::from(lots);
             }
-            if required == 0 { continue; }
+            if required == 0 {
+                continue;
+            }
             for (side, order) in &mode.sides {
-                if *side == exit_side { required += i128::from(order.remaining_bound()); }
+                if *side == exit_side {
+                    required += i128::from(order.remaining_bound());
+                }
             }
             for cmd in &mode.commands {
-                if cmd.action.side() == exit_side && matches!(cmd.action.order(), CatalogOrderRef::Absent { .. }) {
+                if cmd.action.side() == exit_side
+                    && matches!(cmd.action.order(), CatalogOrderRef::Absent { .. })
+                {
                     required += match cmd.action {
-                        CatalogCommandAction::Post { lots, .. } | CatalogCommandAction::Reduce { lots, .. } => i128::from(lots),
+                        CatalogCommandAction::Post { lots, .. }
+                        | CatalogCommandAction::Reduce { lots, .. } => i128::from(lots),
                         CatalogCommandAction::Amend { total_lots, .. } => i128::from(total_lots),
                         CatalogCommandAction::Cancel { .. } => 0,
                     };
                 }
             }
-            if required > i128::from(mode.inventory_lots).abs() { return Ok(false); }
+            if required > i128::from(mode.inventory_lots).abs() {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
 
-    fn value_leaf(&self, state: &JointPosterior, suffix: qvi::SparseTerminal) -> Result<qvi::SparseTerminal> {
+    fn value_leaf(
+        &self,
+        state: &JointPosterior,
+        suffix: qvi::SparseTerminal,
+    ) -> Result<qvi::SparseTerminal> {
         let Some(error) = suffix.error else {
             let value = super::super::belief_qvi::joint_wealth(state) + suffix.value;
             return if value.is_finite() {
@@ -325,13 +444,14 @@ impl<'a> WindowPolicy<'a> {
         };
         let accrued = super::super::wealth::represented_wealth(state.branches.iter())?;
         let final_wealth = Interval::point(suffix.value)
-            .add(Interval { lower: -error, upper: error })?
+            .add(Interval {
+                lower: -error,
+                upper: error,
+            })?
             .add(accrued)?;
         enclosed_leaf(final_wealth.lower, final_wealth.upper)
             .ok_or_else(|| "nonfinite represented liquidation wealth enclosure".into())
     }
-
-
 
     fn modeled_disposal_row(
         &self,
@@ -339,18 +459,35 @@ impl<'a> WindowPolicy<'a> {
         remaining: f64,
         state: &JointPosterior,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
-        let state = withdraw_unsent_maker(self.artifact, self.runtime, state.clone(), |_| false, |_| {})?;
-        let rule = self.contract.rules.iter().find(|rule| rule.mode == state.known_mode)
+        let state = withdraw_unsent_maker(
+            self.artifact,
+            self.runtime,
+            state.clone(),
+            |_| false,
+            |_| {},
+        )?;
+        let rule = self
+            .contract
+            .rules
+            .iter()
+            .find(|rule| rule.mode == state.known_mode)
             .ok_or("fixed exit policy lacks observed execution mode")?;
         self.exit().check_action(&state, &rule.action_id)?;
-        let flow = self.artifact.model.modes[state.known_mode].flows.iter()
+        let flow = self.artifact.model.modes[state.known_mode]
+            .flows
+            .iter()
             .any(|flow| flow.id == rule.action_id);
-        self.paired_row(time, remaining, &state, &rule.action_id, flow, false,
-            self.kernel().maximum_review_seconds)
+        self.paired_row(
+            time,
+            remaining,
+            &state,
+            &rule.action_id,
+            flow,
+            false,
+            self.kernel().maximum_review_seconds,
+        )
     }
 }
-
-
 
 impl qvi::SparseInformationModel for WindowPolicy<'_> {
     type State = JointPosterior;
@@ -369,7 +506,12 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             &self.scope.omissions,
         ))?;
         match self.forced_review {
-            Some((flow, duration)) => controller::fingerprint(&(version, "forced-first-arrival-v1", flow, duration.to_bits())),
+            Some((flow, duration)) => controller::fingerprint(&(
+                version,
+                "forced-first-arrival-v1",
+                flow,
+                duration.to_bits(),
+            )),
             None => Ok(version),
         }
     }
@@ -385,7 +527,11 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     fn stopped(&self, time: f64, state: &JointPosterior) -> Result<bool> {
         Ok(time >= self.business_end() && self.exit().resolved(state)?)
     }
-    fn enclosed_suffix(&self, time: f64, state: &JointPosterior) -> Result<Option<qvi::SparseTerminal>> {
+    fn enclosed_suffix(
+        &self,
+        time: f64,
+        state: &JointPosterior,
+    ) -> Result<Option<qvi::SparseTerminal>> {
         // The root still needs an actual choice, including its first review.
         // At a later flat endpoint the proof covers every released no-new-risk
         // flow through the same T/g, so expanding those observations has no
@@ -393,7 +539,8 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         // suffix as unexpanded and keeps its possible breach mass.
         if time > f64::from_bits(self.root.0) && time < self.business_end() {
             continuation_bound::paired_flat_leaf(&self.exit(), state)?
-                .map(|leaf| self.value_leaf(state, leaf)).transpose()
+                .map(|leaf| self.value_leaf(state, leaf))
+                .transpose()
         } else {
             Ok(None)
         }
@@ -419,9 +566,14 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         remaining: f64,
         state: &JointPosterior,
     ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
-        if let Some((flow, duration)) = self.forced_review.filter(|_| time.to_bits() == self.root.0) {
+        if let Some((flow, duration)) = self.forced_review.filter(|_| time.to_bits() == self.root.0)
+        {
             let row = self.kernel().selected_review(
-                time, remaining.min(self.business_end() - time), state, flow, duration,
+                time,
+                remaining.min(self.business_end() - time),
+                state,
+                flow,
+                duration,
             )?;
             return Ok(vec![Self::wealth_at_leaves(row)]);
         }
@@ -434,10 +586,17 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         if menu.len() > self.window.options.maximum_actions {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
-        menu.iter().map(|id| self.paired_action(time, remaining, state, at_root, id)).collect()
+        menu.iter()
+            .map(|id| self.paired_action(time, remaining, state, at_root, id))
+            .collect()
     }
 
-    fn action_ids(&self, time: f64, _remaining: f64, state: &JointPosterior) -> Result<Option<Vec<String>>> {
+    fn action_ids(
+        &self,
+        time: f64,
+        _remaining: f64,
+        state: &JointPosterior,
+    ) -> Result<Option<Vec<String>>> {
         if time >= self.business_end()
             || (self.forced_review.is_some() && time.to_bits() == self.root.0)
         {
@@ -446,7 +605,12 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         self.paired_menu(state, false).map(Some)
     }
 
-    fn root_action_ids(&self, time: f64, _remaining: f64, state: &JointPosterior) -> Result<Option<Vec<String>>> {
+    fn root_action_ids(
+        &self,
+        time: f64,
+        _remaining: f64,
+        state: &JointPosterior,
+    ) -> Result<Option<Vec<String>>> {
         if time < self.business_end() && self.at_root(time, state)? {
             self.paired_menu(state, true).map(Some)
         } else {
@@ -455,15 +619,35 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     }
 
     fn expand_action(
-        &self, time: f64, remaining: f64, state: &JointPosterior, id: &str,
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &JointPosterior,
+        id: &str,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
-        self.paired_action(time, self.review_remaining(time, remaining), state, false, id)
+        self.paired_action(
+            time,
+            self.review_remaining(time, remaining),
+            state,
+            false,
+            id,
+        )
     }
 
     fn expand_root_action(
-        &self, time: f64, remaining: f64, state: &JointPosterior, id: &str,
+        &self,
+        time: f64,
+        remaining: f64,
+        state: &JointPosterior,
+        id: &str,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
-        self.paired_action(time, self.review_remaining(time, remaining), state, true, id)
+        self.paired_action(
+            time,
+            self.review_remaining(time, remaining),
+            state,
+            true,
+            id,
+        )
     }
 
     fn refine_root_order(
@@ -473,20 +657,31 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
     ) -> Result<()> {
         let checks = self.prefix_checks.as_ref();
         let usable = |id: &str| checks.is_none_or(|checks| checks.search_first(id));
-        let Some(best) = valued.iter().filter(|row| usable(&row.id))
-            .max_by(|a, b| a.value.total_cmp(&b.value)) else { return Ok(()) };
+        let Some(best) = valued
+            .iter()
+            .filter(|row| usable(&row.id))
+            .max_by(|a, b| a.value.total_cmp(&b.value))
+        else {
+            return Ok(());
+        };
         let incumbent = self.scope.plan(self.scope.source_mode, &best.id)?;
-        if incumbent.commands.is_empty() { return Ok(()); }
+        if incumbent.commands.is_empty() {
+            return Ok(());
+        }
         let mut nearest = None;
         for (index, id) in remaining.iter().enumerate() {
-            if !usable(id) { continue; }
+            if !usable(id) {
+                continue;
+            }
             let plan = self.scope.plan(self.scope.source_mode, id)?;
             let distance = super::super::action_domain::portfolio_distance(incumbent, plan);
             if nearest.is_none_or(|(prior, _)| distance < prior) {
                 nearest = Some((distance, index));
             }
         }
-        if let Some((_, index)) = nearest { remaining.swap(0, index); }
+        if let Some((_, index)) = nearest {
+            remaining.swap(0, index);
+        }
         Ok(())
     }
 
@@ -508,7 +703,10 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         state: &JointPosterior,
     ) -> Result<Option<qvi::SparseTerminal>> {
         if self.forced_review.is_some() && time.to_bits() == self.root.0 {
-            return Err(format!("{}: forced first-arrival row exceeds graph budget", qvi::COMPUTE_DEADLINE));
+            return Err(format!(
+                "{}: forced first-arrival row exceeds graph budget",
+                qvi::COMPUTE_DEADLINE
+            ));
         }
         if self.at_root(time, state)? {
             return Ok(None);
@@ -521,7 +719,8 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
 
         // An unresolved inventory suffix before T cannot use g early.
         continuation_bound::disposal_leaf(&self.exit(), time, state)?
-            .map(|leaf| self.value_leaf(state, leaf)).transpose()
+            .map(|leaf| self.value_leaf(state, leaf))
+            .transpose()
     }
 
     /// The no-new-risk policy on the same graph: before T every action that
@@ -622,7 +821,8 @@ fn paired_value_bound(
         return Ok((None, None));
     }
     let numerical = budget.transport_value(nominal, pair.payoff_range)?;
-    let qualified = pair.calibration_error
+    let qualified = pair
+        .calibration_error
         .map(|error| numerical.add(error))
         .transpose()?;
     Ok((Some(numerical), qualified))
@@ -646,7 +846,9 @@ struct RootPrefixChecks {
 impl RootPrefixChecks {
     fn search_first(&self, id: &str) -> bool {
         self.entries.get(id).is_some_and(|row| {
-            row.refusal.is_none() || row.public_post || (self.conditional_public_reference && row.command_free)
+            row.refusal.is_none()
+                || row.public_post
+                || (self.conditional_public_reference && row.command_free)
         })
     }
 }
@@ -666,45 +868,75 @@ fn check_root_prefixes(
     let artifact = policy.artifact;
     let kernel_version = policy.kernel().version()?;
     let endpoint = controller::fingerprint(current)?;
-    let record = core.continuous_likelihood.as_ref().filter(|r| r.time == current.time);
-    let prefix_risk = record.and_then(|record| {
-        match continuation_bound::verified_prefix_path_risk(
-            &policy.kernel(), current, record, &kernel_version, &endpoint,
-        ) {
-            Ok(risk) => risk,
-            Err(reason) => {
-                policy.root_omissions.borrow_mut().diagnostics.push(format!("prefix path risk: {reason}"));
-                None
+    let record = core
+        .continuous_likelihood
+        .as_ref()
+        .filter(|r| r.time == current.time);
+    let prefix_risk =
+        record.and_then(|record| {
+            match continuation_bound::verified_prefix_path_risk(
+                &policy.kernel(),
+                current,
+                record,
+                &kernel_version,
+                &endpoint,
+            ) {
+                Ok(risk) => risk,
+                Err(reason) => {
+                    policy
+                        .root_omissions
+                        .borrow_mut()
+                        .diagnostics
+                        .push(format!("prefix path risk: {reason}"));
+                    None
+                }
             }
-        }
-    });
+        });
     let keep_refusal = core.check_risk(now_ns).err();
     let prefix_breach = prefix_risk.is_some_and(|risk| risk.lower > 0.0);
     let live_orders = core.orders.values().any(|order| !order.order.terminal);
     let unresolved = |intent: &crate::engine::Intent| {
-        matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared
-            | CommandStatus::Attempted | CommandStatus::Unknown)
+        matches!(
+            intent.status,
+            CommandStatus::Waiting
+                | CommandStatus::Prepared
+                | CommandStatus::Attempted
+                | CommandStatus::Unknown
+        )
     };
     let pending_maker = core.commands.values().any(|intent| {
-        unresolved(intent) && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+        unresolved(intent)
+            && matches!(
+                intent.command.action,
+                Action::Post { .. } | Action::Amend { .. }
+            )
     });
     let outstanding = core.ledger.position != 0
         || live_orders
         || core.commands.values().any(unresolved)
         || !core.terminal_reports.is_empty()
         || !policy.exit().resolved(current)?;
-    let protection_due = (core.protective_cancel_ttl_ns.is_some() && (live_orders || pending_maker))
-        || (outstanding && (prefix_breach
-            || core.safety.emergency_reason.is_some()
-            || !core.halted.is_empty()
-            || keep_refusal.is_some()));
+    let protection_due = (core.protective_cancel_ttl_ns.is_some()
+        && (live_orders || pending_maker))
+        || (outstanding
+            && (prefix_breach
+                || core.safety.emergency_reason.is_some()
+                || !core.halted.is_empty()
+                || keep_refusal.is_some()));
     // A public-only Core starts unreconciled and must stay that way. This
     // assumption is only for no-send comparison at a physically flat model
     // root. Never clear the reconciliation latch or ignore another halt.
-    let public_shadow = observation_only && core.health.is_none() && !outstanding
-        && !prefix_breach && !protection_due
-        && core.halted.iter().all(|reason| reason == "reconciliation_required")
-        && core.safety.emergency_reason.is_none() && core.authority_faults.is_empty()
+    let public_shadow = observation_only
+        && core.health.is_none()
+        && !outstanding
+        && !prefix_breach
+        && !protection_due
+        && core
+            .halted
+            .iter()
+            .all(|reason| reason == "reconciliation_required")
+        && core.safety.emergency_reason.is_none()
+        && core.authority_faults.is_empty()
         && core.config.mandate.expires_ns == Some(artifact.expires_ns)
         && policy.exit().resolved(rooted)?;
     let market_authority = if core.authority_faults.is_empty() {
@@ -716,14 +948,22 @@ fn check_root_prefixes(
         // Valuation of a hypothetical Maker action: the horizon only. The
         // public Shadow mandate holds no quote, exposure or exit authority
         // and never sends; that stays with check_risk_horizon.
-        let checked = core.check_evaluation_horizon(now_ns)
-            .and_then(|()| market_authority.clone())
-            .and_then(|()| core.official_mark.as_ref().map(|_| ())
-                .ok_or_else(|| "public Shadow lacks an official mark for exit support".into()));
+        let checked =
+            core.check_evaluation_horizon(now_ns)
+                .and_then(|()| market_authority.clone())
+                .and_then(|()| {
+                    core.official_mark.as_ref().map(|_| ()).ok_or_else(|| {
+                        "public Shadow lacks an official mark for exit support".into()
+                    })
+                });
         match checked {
             Ok(()) => true,
             Err(reason) => {
-                policy.root_omissions.borrow_mut().diagnostics.push(format!("public Shadow prefix: {reason}"));
+                policy
+                    .root_omissions
+                    .borrow_mut()
+                    .diagnostics
+                    .push(format!("public Shadow prefix: {reason}"));
                 false
             }
         }
@@ -743,7 +983,8 @@ fn check_root_prefixes(
                     keep_refusal.clone()
                 };
             }
-            if !request_time.is_some_and(|time| root_requests_admitted(plan, &core.requests, time)) {
+            if !request_time.is_some_and(|time| root_requests_admitted(plan, &core.requests, time))
+            {
                 return Some("current request ledger has no capacity for this prefix".into());
             }
             if adds_risk {
@@ -757,22 +998,32 @@ fn check_root_prefixes(
                     return Some(reason.clone());
                 }
                 let capabilities = &core.config.contract.capabilities;
-                if !observation_only && plan.commands.iter().any(|command| match command.action {
-                    Action::Post { .. } => !capabilities.post_only,
-                    Action::Amend { .. } => !capabilities.amend_loses_priority,
-                    _ => false,
-                }) {
+                if !observation_only
+                    && plan.commands.iter().any(|command| match command.action {
+                        Action::Post { .. } => !capabilities.post_only,
+                        Action::Amend { .. } => !capabilities.amend_loses_priority,
+                        _ => false,
+                    })
+                {
                     return Some("Maker execution capability is unavailable".into());
                 }
-                if core.config.contract.fee_schedule.as_ref()
+                if core
+                    .config
+                    .contract
+                    .fee_schedule
+                    .as_ref()
                     .is_none_or(|fees| !fees.usable_at(now_ns / 1_000_000))
                 {
-                    return Some("eligible signed Maker fee schedule is unavailable at this cut".into());
+                    return Some(
+                        "eligible signed Maker fee schedule is unavailable at this cut".into(),
+                    );
                 }
                 for command in &plan.commands {
                     let side = match command.action {
                         Action::Post { side, .. } => Some(i64::from(side)),
-                        Action::Amend { ref key, .. } => core.orders.get(&key.id).map(|o| o.order.side),
+                        Action::Amend { ref key, .. } => {
+                            core.orders.get(&key.id).map(|o| o.order.side)
+                        }
                         _ => continue,
                     };
                     let Some(side @ (-1 | 1)) = side else {
@@ -795,9 +1046,21 @@ fn check_root_prefixes(
             }
             binding.refusal.clone()
         })();
-        entries.insert(id.clone(), RootPrefixCheck { refusal, public_post, command_free: plan.commands.is_empty() });
+        entries.insert(
+            id.clone(),
+            RootPrefixCheck {
+                refusal,
+                public_post,
+                command_free: plan.commands.is_empty(),
+            },
+        );
     }
-    Ok(RootPrefixChecks { entries, prefix_risk, protection_due, conditional_public_reference })
+    Ok(RootPrefixChecks {
+        entries,
+        prefix_risk,
+        protection_due,
+        conditional_public_reference,
+    })
 }
 
 /// Rank against an executable reference under the same continuation class,
@@ -816,18 +1079,35 @@ fn root_comparison(
     let artifact = policy.artifact;
     let kernel_version = policy.kernel().version()?;
     let endpoint = controller::fingerprint(current)?;
-    let record = core.continuous_likelihood.as_ref().filter(|r| r.time == current.time);
+    let record = core
+        .continuous_likelihood
+        .as_ref()
+        .filter(|r| r.time == current.time);
     let policy_sha256 = artifact.paired_policy_identity()?;
-    let prefixes = policy.prefix_checks.as_ref().ok_or("paired decision lacks checked root prefixes")?;
-    let RootPrefixChecks { prefix_risk, protection_due, .. } = prefixes;
+    let prefixes = policy
+        .prefix_checks
+        .as_ref()
+        .ok_or("paired decision lacks checked root prefixes")?;
+    let RootPrefixChecks {
+        prefix_risk,
+        protection_due,
+        ..
+    } = prefixes;
     let (prefix_risk, protection_due) = (*prefix_risk, *protection_due);
     let budget = if let Some(record) = record {
         match record.operator_error.control_value_budget(
-            &kernel_version, &endpoint, current, record.support_projection.is_none(),
+            &kernel_version,
+            &endpoint,
+            current,
+            record.support_projection.is_none(),
         ) {
             Ok(budget) => budget,
             Err(reason) => {
-                policy.root_omissions.borrow_mut().diagnostics.push(format!("root posterior budget: {reason}"));
+                policy
+                    .root_omissions
+                    .borrow_mut()
+                    .diagnostics
+                    .push(format!("root posterior budget: {reason}"));
                 None
             }
         }
@@ -840,7 +1120,11 @@ fn root_comparison(
         match continuation_bound::flat_path_risk_bound(&policy.exit(), core, current, now_ns) {
             Ok(risk) => risk,
             Err(reason) => {
-                policy.root_omissions.borrow_mut().diagnostics.push(format!("command-free path risk: {reason}"));
+                policy
+                    .root_omissions
+                    .borrow_mut()
+                    .diagnostics
+                    .push(format!("command-free path risk: {reason}"));
                 None
             }
         }
@@ -854,15 +1138,26 @@ fn root_comparison(
         let plan = binding.plan.clone();
 
         let adds_risk = Artifact::adds_risk(&plan);
-        let checked = prefixes.entries.get(id).ok_or("valued row lacks a checked Core prefix")?;
+        let checked = prefixes
+            .entries
+            .get(id)
+            .ok_or("valued row lacks a checked Core prefix")?;
         let prefix_risk_refusal = checked.refusal.clone();
         // First hits are absorbing. A verified breach in the causal prefix
         // bounds every continuation, even if none of its future risk is known.
-        let same_policy_path_risk = plan.commands.is_empty().then_some(flat_path_risk).flatten()
-            .or_else(|| prefix_risk.filter(|risk| risk.lower > 0.0).map(|risk| Interval {
-                lower: risk.lower,
-                upper: 1.0,
-            }));
+        let same_policy_path_risk = plan
+            .commands
+            .is_empty()
+            .then_some(flat_path_risk)
+            .flatten()
+            .or_else(|| {
+                prefix_risk
+                    .filter(|risk| risk.lower > 0.0)
+                    .map(|risk| Interval {
+                        lower: risk.lower,
+                        upper: 1.0,
+                    })
+            });
         candidates.push((row, adds_risk, qvi::RootActionComparison {
             action: row.id.clone(),
             plan,
@@ -886,22 +1181,41 @@ fn root_comparison(
     let mut baseline = None;
     let mut baseline_key = None;
     for (index, (row, risk, candidate)) in candidates.iter().enumerate() {
-        let Some(value) = row.restricted.as_ref() else { continue };
-        if *risk { continue; }
-        let protective = candidate.plan.commands.iter().any(|c| {
-            matches!(c.action, Action::Cancel { .. } | Action::Reduce { .. })
-        });
+        let Some(value) = row.restricted.as_ref() else {
+            continue;
+        };
+        if *risk {
+            continue;
+        }
+        let protective = candidate
+            .plan
+            .commands
+            .iter()
+            .any(|c| matches!(c.action, Action::Cancel { .. } | Action::Reduce { .. }));
         let legal = candidate.prefix_risk_refusal.is_none();
         if !legal && protective {
             continue;
         }
         let lower = value.bounds()?.map(|bound| bound.lower);
-        let key = (legal, protection_due && protective,
-            lower.is_some(), lower.unwrap_or(value.value), row.id == artifact.baseline_action);
-        let improves = baseline_key.as_ref().is_none_or(|&(legal, protects, bounded, score, default)| {
-            key.0.cmp(&legal).then(key.1.cmp(&protects)).then(key.2.cmp(&bounded))
-                .then(key.3.total_cmp(&score)).then(key.4.cmp(&default)).is_gt()
-        });
+        let key = (
+            legal,
+            protection_due && protective,
+            lower.is_some(),
+            lower.unwrap_or(value.value),
+            row.id == artifact.baseline_action,
+        );
+        let improves =
+            baseline_key
+                .as_ref()
+                .is_none_or(|&(legal, protects, bounded, score, default)| {
+                    key.0
+                        .cmp(&legal)
+                        .then(key.1.cmp(&protects))
+                        .then(key.2.cmp(&bounded))
+                        .then(key.3.total_cmp(&score))
+                        .then(key.4.cmp(&default))
+                        .is_gt()
+                });
         if improves {
             baseline = Some(index);
             baseline_key = Some(key);
@@ -910,12 +1224,18 @@ fn root_comparison(
     let baseline = baseline.ok_or_else(|| policy.root_omissions.borrow().missing_baseline())?;
     let baseline_executable = candidates[baseline].2.prefix_risk_refusal.is_none();
     let baseline_id = candidates[baseline].0.id.clone();
-    let baseline_value = candidates[baseline].0.restricted.as_ref().ok_or("baseline value missing")?;
+    let baseline_value = candidates[baseline]
+        .0
+        .restricted
+        .as_ref()
+        .ok_or("baseline value missing")?;
     let baseline_interval = baseline_value.bounds()?;
     let mut economic_best = 0.0;
     let mut economic_candidate = baseline_id.clone();
     for (index, (row, _, candidate)) in candidates.iter_mut().enumerate() {
-        let Some(value) = row.restricted.as_ref() else { continue };
+        let Some(value) = row.restricted.as_ref() else {
+            continue;
+        };
         if index == baseline {
             candidate.model_delta = Some(0.0);
             candidate.represented_delta = Some(Interval::point(0.0));
@@ -924,20 +1244,31 @@ fn root_comparison(
         }
         let delta = value.value - baseline_value.value;
         candidate.model_delta = delta.is_finite().then_some(delta);
-        let pair = artifact.action_evidence_summaries.iter().find_map(|summary| {
-            if summary.mode != rooted.known_mode || summary.valid_from_ns > now_ns
-                || summary.valid_until_ns < artifact.expires_ns
-            {
-                return None;
-            }
-            summary.comparisons.iter().find(|pair| {
-                pair.policy_sha256 == policy_sha256 && pair.candidate == row.id
-                    && pair.baseline == baseline_id
-                    && pair.coordinates.len() == rooted.known_coordinates.len()
-                    && pair.coordinates.iter().zip(&rooted.known_coordinates)
-                        .all(|(interval, x)| interval.lower <= *x && *x <= interval.upper)
-            }).map(|pair| (summary, pair))
-        });
+        let pair =
+            artifact
+                .action_evidence_summaries
+                .iter()
+                .find_map(|summary| {
+                    if summary.mode != rooted.known_mode
+                        || summary.valid_from_ns > now_ns
+                        || summary.valid_until_ns < artifact.expires_ns
+                    {
+                        return None;
+                    }
+                    summary
+                        .comparisons
+                        .iter()
+                        .find(|pair| {
+                            pair.policy_sha256 == policy_sha256
+                                && pair.candidate == row.id
+                                && pair.baseline == baseline_id
+                                && pair.coordinates.len() == rooted.known_coordinates.len()
+                                && pair.coordinates.iter().zip(&rooted.known_coordinates).all(
+                                    |(interval, x)| interval.lower <= *x && *x <= interval.upper,
+                                )
+                        })
+                        .map(|pair| (summary, pair))
+                });
         if let Some((summary, pair)) = pair {
             candidate.calibration_error = pair.calibration_error;
             if pair.calibration_error.is_some() {
@@ -952,22 +1283,37 @@ fn root_comparison(
                 ));
             }
         }
-        candidate.represented_delta = value.bounds()?.zip(baseline_interval)
-            .map(|(value, reference)| value.sub(reference)).transpose()?;
+        candidate.represented_delta = value
+            .bounds()?
+            .zip(baseline_interval)
+            .map(|(value, reference)| value.sub(reference))
+            .transpose()?;
         (candidate.numerical_delta, candidate.qualified_delta) = paired_value_bound(
-            candidate.represented_delta, budget, pair.map(|(_, pair)| pair),
+            candidate.represented_delta,
+            budget,
+            pair.map(|(_, pair)| pair),
         )?;
-        let unavailable = match (candidate.represented_delta, budget, candidate.numerical_delta) {
+        let unavailable = match (
+            candidate.represented_delta,
+            budget,
+            candidate.numerical_delta,
+        ) {
             (None, _, _) => Some("no enclosed continuation for both sides through T/g"),
             (_, None, _) => Some("conditioned root posterior error bound unavailable"),
-            (_, Some(_), None) if candidate.paired_payoff_range.is_none() => {
-                Some("posterior transport requires a complete paired payoff range covering omitted states")
+            (_, Some(_), None) if candidate.paired_payoff_range.is_none() => Some(
+                "posterior transport requires a complete paired payoff range covering omitted states",
+            ),
+            (_, Some(_), None) => {
+                Some("represented wealth difference conflicts with the released payoff range")
             }
-            (_, Some(_), None) => Some("represented wealth difference conflicts with the released payoff range"),
             _ => None,
         };
         if let Some(reason) = unavailable {
-            policy.root_omissions.borrow_mut().diagnostics.push(format!("{} vs {baseline_id}: {reason}", candidate.action));
+            policy
+                .root_omissions
+                .borrow_mut()
+                .diagnostics
+                .push(format!("{} vs {baseline_id}: {reason}", candidate.action));
         }
         if let Some(qualified) = candidate.qualified_delta {
             if qualified.lower > economic_best {
@@ -976,22 +1322,30 @@ fn root_comparison(
             }
         }
     }
-    let public_shadow_candidate = if !baseline_executable && candidates[baseline].2.plan.commands.is_empty()
-    {
-        candidates.iter().filter_map(|(row, _, candidate)| {
-            let id = row.id.as_str();
-            if !prefixes.entries.get(id).is_some_and(|checked| checked.public_post)
-                || candidate.represented_path_risk.is_some_and(|risk| risk.lower > 0.0)
-            {
-                return None;
-            }
-            let lower = shadow_value_lower(candidate)?;
-            Some((&row.id, lower))
-        }).max_by(|(a, av), (b, bv)| av.total_cmp(bv).then_with(|| b.cmp(a)))
-            .map(|(id, _)| id.clone())
-    } else {
-        None
-    };
+    let public_shadow_candidate =
+        if !baseline_executable && candidates[baseline].2.plan.commands.is_empty() {
+            candidates
+                .iter()
+                .filter_map(|(row, _, candidate)| {
+                    let id = row.id.as_str();
+                    if !prefixes
+                        .entries
+                        .get(id)
+                        .is_some_and(|checked| checked.public_post)
+                        || candidate
+                            .represented_path_risk
+                            .is_some_and(|risk| risk.lower > 0.0)
+                    {
+                        return None;
+                    }
+                    let lower = shadow_value_lower(candidate)?;
+                    Some((&row.id, lower))
+                })
+                .max_by(|(a, av), (b, bv)| av.total_cmp(bv).then_with(|| b.cmp(a)))
+                .map(|(id, _)| id.clone())
+        } else {
+            None
+        };
     Ok(qvi::RootComparison {
         baseline: baseline_id,
         economic_candidate,
@@ -999,7 +1353,10 @@ fn root_comparison(
         posterior_budget: budget,
         protection_due,
         policy_sha256,
-        candidates: candidates.into_iter().map(|(_, _, candidate)| candidate).collect(),
+        candidates: candidates
+            .into_iter()
+            .map(|(_, _, candidate)| candidate)
+            .collect(),
     })
 }
 
@@ -1009,18 +1366,28 @@ fn shadow_value_lower(candidate: &qvi::RootActionComparison) -> Option<f64> {
     } else {
         None
     };
-    candidate.qualified_delta.or(candidate.numerical_delta).or(represented_only)
-        .map(|difference| difference.lower).filter(|lower| *lower > 0.0)
+    candidate
+        .qualified_delta
+        .or(candidate.numerical_delta)
+        .or(represented_only)
+        .map(|difference| difference.lower)
+        .filter(|lower| *lower > 0.0)
 }
 
 type RootDecision = (qvi::Decision, Plan, String);
 
 pub(super) fn account_anchor(core: &EngineState, now_ns: u64) -> Result<Interval> {
     let health = core.reconciled(now_ns)?;
-    let marked = core.ledger.wealth(health.mark_price)?.checked_sub(core.ledger.cash_product_atoms)
+    let marked = core
+        .ledger
+        .wealth(health.mark_price)?
+        .checked_sub(core.ledger.cash_product_atoms)
         .ok_or("marked inventory overflow")?;
-    let (cash, scale) = core.ledger.exact_cash_ratio(core.config.contract.money_decimals)?;
-    crate::risk::integer_interval(cash).div_positive(crate::risk::integer_interval(scale))?
+    let (cash, scale) = core
+        .ledger
+        .exact_cash_ratio(core.config.contract.money_decimals)?;
+    crate::risk::integer_interval(cash)
+        .div_positive(crate::risk::integer_interval(scale))?
         .add(crate::risk::integer_interval(marked))
 }
 
@@ -1036,9 +1403,18 @@ fn paired_decision(
     let capital = utility::Capital {
         utility: &core.config.mandate.utility,
         equity: account_anchor(core, now_ns).or_else(|err| {
-            if observation_only && policy.prefix_checks.as_ref().is_some_and(|p| p.conditional_public_reference) {
-                Ok(crate::risk::integer_interval(core.config.mandate.utility.reference_equity_product_atoms))
-            } else { Err(err) }
+            if observation_only
+                && policy
+                    .prefix_checks
+                    .as_ref()
+                    .is_some_and(|p| p.conditional_public_reference)
+            {
+                Ok(crate::risk::integer_interval(
+                    core.config.mandate.utility.reference_equity_product_atoms,
+                ))
+            } else {
+                Err(err)
+            }
         })?,
         decimals: core.config.contract.money_decimals,
     };
@@ -1047,36 +1423,34 @@ fn paired_decision(
     let mut reviews = BTreeMap::new();
     let mut menu = policy.paired_menu(rooted, true)?;
     while !menu.is_empty() && rows.len() < policy.window.options.maximum_actions {
-        if qvi::check_decision_deadline().is_err() { break; }
+        if qvi::check_decision_deadline().is_err() {
+            break;
+        }
         policy.refine_root_order(&rows, &mut menu)?;
         let id = menu.remove(0);
-        let flow = policy.scope.binding(rooted.known_mode, &id)?.successor.is_none();
+        let flow = policy
+            .scope
+            .binding(rooted.known_mode, &id)?
+            .successor
+            .is_none();
         let remaining = policy.end - rooted.time;
-        let held = if flow { id.as_str() } else { &policy.artifact.baseline_action };
+        let held = if flow {
+            id.as_str()
+        } else {
+            &policy.artifact.baseline_action
+        };
         let base = policy.kernel().review_duration(rooted, remaining, held)?;
         let evaluate = |duration| {
-            let row = policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, duration)?;
+            let row =
+                policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, duration)?;
             utility::evaluate(policy, &capital, rooted, Some(row))
         };
         match evaluate(base) {
-            Ok(mut result) => {
-                let mut review = base;
-                if let Some(keep) = rows.iter().find(|row| row.id == policy.artifact.baseline_action) {
-                    let gain = (0.5 * result.value.lower + 0.5 * result.value.upper - keep.value).abs();
-                    // The normalized utility difference gives the local certainty-equivalent
-                    // scale. Near indifference schedule an earlier review; a strong
-                    // advantage can survive a larger fraction of the hazard horizon.
-                    let strength = gain * capital.utility.eta;
-                    let trial = base * (1.0 - 0.5 / (1.0 + strength));
-                    if trial < base && rooted.time + trial > rooted.time
-                        && let Ok(other) = evaluate(trial)
-                        && other.value.lower > result.value.upper {
-                        result = other;
-                        review = trial;
-                    }
+            Ok(result) => {
+                reviews.insert(id.clone(), base);
+                if let Some(risk) = result.risk {
+                    risks.insert(id.clone(), risk);
                 }
-                reviews.insert(id.clone(), review);
-                if let Some(risk) = result.risk { risks.insert(id.clone(), risk); }
                 let mut row = qvi::utility_action_value(id.clone(), result.value)?;
                 if result.approximated_mass.upper > 0.0 || result.omitted_transition_mass {
                     policy.root_omissions.borrow_mut().diagnostics.push(format!(
@@ -1093,47 +1467,22 @@ fn paired_decision(
                 }
                 rows.push(row);
             }
-            Err(reason) => policy.root_omissions.borrow_mut().record_action(&id, &reason),
+            Err(reason) => policy
+                .root_omissions
+                .borrow_mut()
+                .record_action(&id, &reason),
         }
     }
     if !menu.is_empty() {
-        policy.root_omissions.borrow_mut().diagnostics.push(format!("unvalued root alternatives: {}", menu.join(", ")));
+        policy
+            .root_omissions
+            .borrow_mut()
+            .diagnostics
+            .push(format!("unvalued root alternatives: {}", menu.join(", ")));
     }
-    let keep_id = &policy.artifact.baseline_action;
-    if let Some(index) = rows.iter().position(|row| &row.id == keep_id)
-        && let Some(&base) = reviews.get(keep_id) {
-        use super::super::control::Action;
-        let mut earliest = base;
-        for (order_id, order) in &core.orders {
-            if order.order.terminal { continue; }
-            let competing = rows.iter().filter(|row| {
-                policy.prefix_checks.as_ref().is_some_and(|p| p.search_first(&row.id))
-                    && policy.scope.bindings.get(&row.id).is_some_and(|binding|
-                        binding.plan.commands.iter().any(|cmd| match &cmd.action {
-                            Action::Cancel { key } | Action::Amend { key, .. } =>
-                                key.id == *order_id && key.generation == order.generation,
-                            _ => false,
-                        }))
-            }).map(|row| row.value).max_by(f64::total_cmp);
-            if let Some(other) = competing {
-                let advantage = ((rows[index].value - other) * capital.utility.eta).max(0.0);
-                let duration = base * (1.0 - 0.5 / (1.0 + advantage));
-                earliest = earliest.min(duration);
-            }
-        }
-        if earliest < base && rooted.time + earliest > rooted.time
-            && let Ok(row) = policy.paired_row(rooted.time, policy.end - rooted.time,
-                rooted, keep_id, true, true, earliest)
-            && let Ok(evaluation) = utility::evaluate(policy, &capital, rooted, Some(row))
-            && evaluation.approximated_mass.upper == 0.0 && !evaluation.omitted_transition_mass
-            && evaluation.value.lower > rows[index].upper.unwrap_or(f64::INFINITY) {
-            rows[index] = qvi::utility_action_value(keep_id.clone(), evaluation.value)?;
-            reviews.insert(keep_id.clone(), earliest);
-            risks.remove(keep_id);
-            if let Some(risk) = evaluation.risk { risks.insert(keep_id.clone(), risk); }
-        }
-    }
-    let comparison = root_comparison(policy, core, current, rooted, &rows, &risks, &reviews, now_ns)?;
+    let comparison = root_comparison(
+        policy, core, current, rooted, &rows, &risks, &reviews, now_ns,
+    )?;
     let artifact = policy.artifact;
     let executable_baseline = comparison.candidates.iter().any(|candidate| {
         candidate.action == comparison.baseline && candidate.prefix_risk_refusal.is_none()
@@ -1145,7 +1494,10 @@ fn paired_decision(
         if !observation_only {
             return comparison.eligible_improvement(candidate);
         }
-        if !executable_baseline || comparison.protection_due || candidate.prefix_risk_refusal.is_some() {
+        if !executable_baseline
+            || comparison.protection_due
+            || candidate.prefix_risk_refusal.is_some()
+        {
             return None;
         }
         // Shadow can rank the represented posterior when the payoff range
@@ -1153,28 +1505,38 @@ fn paired_decision(
         // eligible_improvement, which requires both independent qualifications.
         shadow_value_lower(candidate)
     };
-    let mut candidates = comparison.candidates.iter().filter_map(|candidate| {
-        score(candidate).map(|value| (candidate, value))
-    }).collect::<Vec<_>>();
-    let selectable = candidates.iter().map(|(candidate, _)| candidate.action.as_str())
+    let mut candidates = comparison
+        .candidates
+        .iter()
+        .filter_map(|candidate| score(candidate).map(|value| (candidate, value)))
+        .collect::<Vec<_>>();
+    let selectable = candidates
+        .iter()
+        .map(|(candidate, _)| candidate.action.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    candidates.sort_by(|(a, av), (b, bv)| {
-        bv.total_cmp(av).then_with(|| a.action.cmp(&b.action))
-    });
+    candidates.sort_by(|(a, av), (b, bv)| bv.total_cmp(av).then_with(|| a.action.cmp(&b.action)));
     if let Some(id) = &comparison.public_shadow_candidate
         && let Some(candidate) = comparison.candidates.iter().find(|row| &row.action == id)
     {
         candidates.push((candidate, 0.0));
     }
     if !executable_baseline
-        && let Some(baseline) = comparison.candidates.iter().find(|row| row.action == comparison.baseline)
+        && let Some(baseline) = comparison
+            .candidates
+            .iter()
+            .find(|row| row.action == comparison.baseline)
     {
         candidates.push((baseline, 0.0));
     }
     let mut refused = None;
     for (candidate, advantage) in candidates {
         let action = candidate.action.as_str();
-        let choice = if policy.scope.binding(rooted.known_mode, action)?.successor.is_none() {
+        let choice = if policy
+            .scope
+            .binding(rooted.known_mode, action)?
+            .successor
+            .is_none()
+        {
             qvi::Choice::Wait(action.to_owned())
         } else {
             qvi::Choice::Intervene(action.to_owned())
@@ -1188,7 +1550,10 @@ fn paired_decision(
         omissions.push(policy.scope.paired_scope_summary());
         omissions.extend(policy.scope.omissions.iter().cloned());
         omissions.push("represented rows use the released activation and receipt law with conditional attempts; paired calibration must cover the numerical mesh and actual dispatch and feedback through fixed T/g".into());
-        omissions.push("unsearched legal prices, lots and review times have no verified value upper bound".into());
+        omissions.push(
+            "unsearched legal prices, lots and review times have no verified value upper bound"
+                .into(),
+        );
         if observation_only {
             omissions.push("Shadow ranks executable prefixes by calibrated or transported value differences, or by represented differences when no complete payoff range is released. Represented differences leave filtering error untransported".into());
         }
@@ -1206,12 +1571,14 @@ fn paired_decision(
         }
         let mut report = qvi::DecisionErrorReport::from_bounds(
             qvi::DecisionContinuation::JointRootedWindow,
-            rows.iter().map(|row| qvi::DecisionCandidateBound {
-                key: row.id.clone(),
-                estimate: row.restricted.as_ref().map(|r| r.value),
-                upper: None,
-                selectable: selectable.contains(row.id.as_str()),
-            }).collect(),
+            rows.iter()
+                .map(|row| qvi::DecisionCandidateBound {
+                    key: row.id.clone(),
+                    estimate: row.restricted.as_ref().map(|r| r.value),
+                    upper: None,
+                    selectable: selectable.contains(row.id.as_str()),
+                })
+                .collect(),
             comparable.then(|| candidate.action.clone()),
             None,
             omissions,
@@ -1219,34 +1586,55 @@ fn paired_decision(
         report.full_horizon_path_risk = candidate.same_policy_path_risk;
         report.root_comparison = Some(comparison.clone());
         let plan = candidate.plan.clone();
-        let value = |id: &str| rows.iter().find(|row| row.id == id)
-            .and_then(|row| row.restricted.as_ref()).map(|r| r.value);
+        let value = |id: &str| {
+            rows.iter()
+                .find(|row| row.id == id)
+                .and_then(|row| row.restricted.as_ref())
+                .map(|r| r.value)
+        };
         let decision = qvi::Decision {
             time: rooted.time,
             state: information.clone(),
             choice,
             value: value(&candidate.action).ok_or("paired action lacks continuation")?,
-            continuation_value: value(&comparison.baseline).ok_or("paired baseline lacks continuation")?,
+            continuation_value: value(&comparison.baseline)
+                .ok_or("paired baseline lacks continuation")?,
             advantage: (advantage > 0.0).then_some(advantage),
             next_review,
             error_report: report,
             unidentified: observation_only || !Artifact::adds_risk(&plan),
         };
         let hash = controller::fingerprint(&(
-            ONLINE_POLICY_VERSION, policy.version()?, core.sequence,
-            &policy.root, &decision, &plan,
+            ONLINE_POLICY_VERSION,
+            policy.version()?,
+            core.sequence,
+            &policy.root,
+            &decision,
+            &plan,
         ))?;
         if observation_only {
             return Ok((decision, plan, hash));
         }
-        match artifact.readiness(core, information, &decision, &plan, &hash,
-            &artifact.identity()?.0, now_ns, false) {
+        match artifact.readiness(
+            core,
+            information,
+            &decision,
+            &plan,
+            &hash,
+            &artifact.identity()?.0,
+            now_ns,
+            false,
+        ) {
             Ok(readiness) if readiness.admits_send() => {
                 return Ok((decision, plan, hash));
             }
             Ok(readiness) => {
                 let reason = format!("{}: {}", candidate.action, readiness.refusal());
-                policy.root_omissions.borrow_mut().diagnostics.push(reason.clone());
+                policy
+                    .root_omissions
+                    .borrow_mut()
+                    .diagnostics
+                    .push(reason.clone());
                 if refused.is_none() {
                     let mut decision = decision;
                     decision.error_report.omissions.push(reason);
@@ -1254,7 +1642,11 @@ fn paired_decision(
                     refused = Some((decision, plan, hash));
                 }
             }
-            Err(reason) => policy.root_omissions.borrow_mut().diagnostics.push(format!("{}: {reason}", candidate.action)),
+            Err(reason) => policy
+                .root_omissions
+                .borrow_mut()
+                .diagnostics
+                .push(format!("{}: {reason}", candidate.action)),
         }
     }
     refused.ok_or_else(|| "no usable QVI review; protective handling required".into())
@@ -1289,7 +1681,11 @@ pub(super) fn decision(
     incremental.branches.reset_accrued_wealth();
     let scope = artifact.build_action_scope(state, information, &incremental, now_ns)?;
     if scope.bindings.is_empty() {
-        return Err(format!("{}: no Core-bound joint root action; {}", qvi::OUTSIDE_SUPPORT, scope.evidence()));
+        return Err(format!(
+            "{}: no Core-bound joint root action; {}",
+            qvi::OUTSIDE_SUPPORT,
+            scope.evidence()
+        ));
     }
     let mut policy = WindowPolicy {
         artifact,
@@ -1298,7 +1694,9 @@ pub(super) fn decision(
         window,
         end,
         scope: &scope,
-        root: artifact.joint_kernel(runtime).state_key(time, &incremental)?,
+        root: artifact
+            .joint_kernel(runtime)
+            .state_key(time, &incremental)?,
         forced_review: None,
         track_inventory: runtime.law.path_risk.is_some(),
         prefix_checks: None,
@@ -1306,21 +1704,38 @@ pub(super) fn decision(
         root_omissions: Default::default(),
     };
     policy.prefix_checks = Some(check_root_prefixes(
-        &policy, state, posterior, &incremental, now_ns, request_time, observation_only,
+        &policy,
+        state,
+        posterior,
+        &incremental,
+        now_ns,
+        request_time,
+        observation_only,
     )?);
-    match paired_decision(&policy, state, information, posterior, &incremental, now_ns, observation_only) {
+    match paired_decision(
+        &policy,
+        state,
+        information,
+        posterior,
+        &incremental,
+        now_ns,
+        observation_only,
+    ) {
         Ok(decision) => Ok(decision),
         Err(reason) => {
-
             let mut omissions = policy.root_omissions.into_inner().diagnostics;
             omissions.extend(scope.omissions.iter().cloned());
             // Callers classify the refusal by its text: a support or compute
             // refusal is its constant, optionally followed by ": <where>".
             // Appended diagnostics must not turn either into a model fault.
             let classified = [
-                qvi::COMPUTE_DEADLINE, qvi::OUTSIDE_SUPPORT, qvi::TIME_OUTSIDE_SUPPORT,
-                qvi::RISK_OUTSIDE_SUPPORT, qvi::CROSSES_UNSUPPORTED,
-            ].contains(&reason.as_str());
+                qvi::COMPUTE_DEADLINE,
+                qvi::OUTSIDE_SUPPORT,
+                qvi::TIME_OUTSIDE_SUPPORT,
+                qvi::RISK_OUTSIDE_SUPPORT,
+                qvi::CROSSES_UNSUPPORTED,
+            ]
+            .contains(&reason.as_str());
             if omissions.is_empty() {
                 Err(reason)
             } else if classified {
@@ -1332,181 +1747,17 @@ pub(super) fn decision(
     }
 }
 
-#[cfg(test)]
-fn fold_inventory_with_terminal(
-    policy: &WindowPolicy<'_>, graph: &qvi::SparseSolution<JointPosterior>,
-    boundary_risk: &mut [crate::joint::wealth::ForecastBoundaryRisk], unknown_risk_mass: &mut bool,
-    terminal_wealth: &mut Option<Interval>,
-) -> Result<(Option<Interval>, Option<Interval>)> {
-    let mut order = graph
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(index, node)| {
-            Ok((
-                node.time.to_bits(),
-                std::cmp::Reverse(policy.intervention_rank(&node.state)?),
-                index,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    order.sort_unstable();
-    let zero = Interval::point(0.0);
-    let mut reach = vec![zero; graph.nodes.len()];
-    reach[graph.root] = Interval::point(1.0);
-    let mut wealth = Some(zero);
-    let terminal = policy.business_end();
-    let root = &graph.nodes[graph.root];
-    *terminal_wealth = if root.time == terminal {
-        Some(super::super::wealth::represented_wealth(root.state.branches.iter())?)
-    } else {
-        (root.time < terminal).then_some(zero)
+
+fn intersect_probability(value: Interval) -> Result<Interval> {
+    value.validate()?;
+    let bound = Interval {
+        lower: value.lower.max(0.0),
+        upper: value.upper.min(1.0),
     };
-
-    let mut breach = policy.runtime.law.path_risk.as_ref().map(|_| zero);
-    for (_, _, index) in order {
-        let p = reach[index];
-        if p.upper == 0.0 {
-            continue;
-        }
-        let node = &graph.nodes[index];
-        if node.actions.is_empty() {
-            if node.time < terminal {
-                *terminal_wealth = None;
-            }
-
-            let resolved = policy.stopped(node.time, &node.state)?;
-            if let Some(acc) = wealth {
-                let payoff = node.restricted.as_ref().ok_or("missing restricted leaf")?.bounds()?;
-                // An unenclosed payoff cannot erase the represented-law point
-                // value or the independent path-risk diagnostic.
-                wealth = payoff.map(|bound| acc.add(p.mul(bound)?)).transpose()?;
-            }
-            if let Some(event) = breach {
-                breach = match continuation_bound::inventory_path_risk(
-                    &policy.runtime.law,
-                    &node.state,
-                    resolved,
-                )? {
-                    Some(probability) => Some(event.add(p.mul(probability)?)?),
-                    None => None,
-                };
-            }
-            for item in boundary_risk.iter_mut() {
-                if let Some(acc) = item.probability {
-                    let (probability, uncertain) = continuation_bound::represented_boundary_risk(
-                        &policy.runtime.law, node.time, node.state.branches.iter(),
-                        resolved, Some(item.boundary),
-                    )?;
-                    *unknown_risk_mass |= uncertain;
-                    item.probability = match probability {
-                        Some(v) => Some(acc.add(p.mul(v)?)?),
-                        None => None,
-                    };
-                }
-            }
-            continue;
-        }
-        // Follow the runtime's ordered maximum and action tie rule.
-        let action = node.actions.iter()
-            .filter_map(|a| Some((a, a.restricted.as_ref()?.value)))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(a, _)| a)
-            .ok_or("missing selected inventory continuation")?;
-        let weights = &action.edge_weights;
-        if weights.len() != action.successors.len() {
-            return Err("inconsistent selected observable row".into());
-        }
-        for (&weight, &child) in weights.iter().zip(&action.successors) {
-            let mass = p.mul(weight)?;
-            reach[child] = reach[child].add(mass)?;
-            if node.time < terminal && let Some(accrued) = *terminal_wealth {
-                let next = &graph.nodes[child];
-                if next.time == terminal {
-                    let at_t = super::super::wealth::represented_wealth(next.state.branches.iter())?;
-                    *terminal_wealth = Some(accrued.add(mass.mul(at_t)?)?);
-                } else if next.time > terminal {
-                    *terminal_wealth = None;
-                }
-            }
-        }
-    }
-    for item in boundary_risk {
-        item.probability = item.probability.map(clamp_probability);
-    }
-    Ok((wealth, breach.map(clamp_probability)))
+    bound.validate()?;
+    Ok(bound)
 }
 
-/// Fold all root alternatives once. Each observable successor uses the same
-/// restricted Bellman choice as the wealth comparison. A budget leaf before
-/// resolution can still breach even when it has an enclosed cash value.
-#[cfg(test)]
-fn represented_root_risk(
-    policy: &WindowPolicy<'_>,
-    graph: &qvi::SparseSolution<JointPosterior>,
-    uses_window_cuts: bool,
-) -> Result<BTreeMap<String, Interval>> {
-    let mut order = graph.nodes.iter().enumerate().map(|(index, node)| {
-        Ok((node.time.to_bits(), std::cmp::Reverse(policy.intervention_rank(&node.state)?), index))
-    }).collect::<Result<Vec<_>>>()?;
-    order.sort_unstable();
-    let unknown = Interval { lower: 0.0, upper: 1.0 };
-    let mut event = vec![None; graph.nodes.len()];
-    let mut result = BTreeMap::new();
-    let continuation_budget = policy.continuation_budget.borrow();
-    for (_, _, index) in order.into_iter().rev() {
-        let node = &graph.nodes[index];
-        if node.actions.is_empty() {
-            if uses_window_cuts && !continuation_budget.rows.is_empty() {
-                let mut normalized = node.state.clone();
-                normalized.branches.reset_accrued_wealth();
-                if let Some((_, Some(risk))) = continuation_budget.rows.get(&suffix_key(&normalized)?) {
-                    event[index] = Some(*risk);
-                    continue;
-                }
-            }
-            let resolved = policy.stopped(node.time, &node.state)?;
-            event[index] = Some(continuation_bound::inventory_path_risk(
-                &policy.runtime.law, &node.state, resolved,
-            )?.unwrap_or(unknown));
-            continue;
-        }
-        let evaluate = |action: &qvi::SparseActionValue| -> Result<Interval> {
-            let row = &action.edge_weights;
-            if row.len() != action.successors.len() {
-                return Err("inconsistent represented risk row".into());
-            }
-            let bound = row.iter().zip(&action.successors).try_fold(
-                Interval::point(0.0), |total, (&weight, &child)| {
-                    let child = event.get(child).copied().flatten()
-                        .ok_or("represented risk successor not folded")?;
-                    total.add(weight.mul(child)?)
-                },
-            )?;
-            Ok(clamp_probability(bound))
-        };
-        if index == graph.root {
-            for action in node.actions.iter().filter(|action| action.restricted.is_some()) {
-                result.insert(action.id.clone(), evaluate(action)?);
-            }
-        } else {
-            let selected = if uses_window_cuts {
-                qvi::restricted_choice(&node.actions)
-            } else {
-                // The continuation leaf uses node.value, whose trajectory
-                // follows the recorded full choice even at an exact tie.
-                let id = node.choice.as_ref().ok_or("missing continuation action")?;
-                Some(node.actions.iter().find(|action| action.id == *id)
-                    .ok_or("continuation choice missing from its solved graph")?)
-            };
-            event[index] = Some(match selected {
-                Some(action) => evaluate(action)?,
-                None => unknown,
-            });
-        }
-    }
-    Ok(result)
-}
 
 impl Artifact {
     /// Stage of an open-loop forecast, including the pre-decision accrued
@@ -1597,17 +1848,33 @@ impl Artifact {
         duration: f64,
     ) -> Result<crate::joint::wealth::ForecastEndpointValue> {
         if !duration.is_finite() || duration <= 0.0 || duration > self.maximum_review_seconds {
-            return Err("forced review must be positive and within the released maximum (clipped at T)".into());
+            return Err(
+                "forced review must be positive and within the released maximum (clipped at T)"
+                    .into(),
+            );
         }
-        if !self.model.modes.get(action_successor.known_mode)
-            .is_some_and(|mode| mode.flows.iter().any(|f| f.id == flow)) {
+        if !self
+            .model
+            .modes
+            .get(action_successor.known_mode)
+            .is_some_and(|mode| mode.flows.iter().any(|f| f.id == flow))
+        {
             return Err(format!("forced forecast flow unavailable: {flow}"));
         }
-        self.forecast_policy_value(value_hash, kernel_version, action_successor, Some((flow, duration)), None)
+        self.forecast_policy_value(
+            value_hash,
+            kernel_version,
+            action_successor,
+            Some((flow, duration)),
+            None,
+        )
     }
 
     pub(super) fn forecast_policy_value(
-        &self, value_hash: &str, kernel_version: &str, state: &JointPosterior,
+        &self,
+        value_hash: &str,
+        kernel_version: &str,
+        state: &JointPosterior,
         forced_review: Option<(&str, f64)>,
         account: Option<(&crate::risk::RiskMandate, Interval, u8)>,
     ) -> Result<crate::joint::wealth::ForecastEndpointValue> {
@@ -1646,29 +1913,55 @@ impl Artifact {
             root_omissions: Default::default(),
         };
         let capital = match account {
-            Some((mandate, equity, decimals)) => utility::Capital { utility: &mandate.utility, equity, decimals },
+            Some((mandate, equity, decimals)) => utility::Capital {
+                utility: &mandate.utility,
+                equity,
+                decimals,
+            },
             None => {
-                let risk = runtime.law.path_risk.as_ref().ok_or("forecast lacks capital utility mandate")?;
-                utility::Capital { utility: &risk.mandate.utility,
-                    equity: crate::risk::integer_interval(risk.initial_cash_product_atoms),
-                    decimals: risk.money_decimals }
+                let risk = runtime
+                    .law
+                    .path_risk
+                    .as_ref()
+                    .ok_or("forecast lacks capital utility mandate")?;
+                utility::Capital {
+                    utility: &risk.mandate.utility,
+                    equity: crate::risk::integer_interval(
+                        risk.mandate.utility.reference_equity_product_atoms,
+                    ),
+                    decimals: risk.money_decimals,
+                }
             }
         };
-        let first = forced_review.map(|(flow, dt)| policy.kernel().selected_review(
-            state.time, policy.business_end() - state.time, state, flow, dt,
-        )).transpose()?;
+        let first = forced_review
+            .map(|(flow, dt)| {
+                policy.kernel().selected_review(
+                    state.time,
+                    policy.business_end() - state.time,
+                    state,
+                    flow,
+                    dt,
+                )
+            })
+            .transpose()?;
         let result = utility::evaluate(&policy, &capital, state, first)?;
         let incremental = result.value.sub(capital.value(state)?)?;
         Ok(ForecastEndpointValue {
             stage,
             incremental_estimate: 0.5 * incremental.lower + 0.5 * incremental.upper,
-            incremental_bound: (result.approximated_mass.upper == 0.0 && !result.omitted_transition_mass).then_some(incremental),
+            incremental_bound: (result.approximated_mass.upper == 0.0
+                && !result.omitted_transition_mass)
+                .then_some(incremental),
             modeled_final_estimate: 0.5 * result.value.lower + 0.5 * result.value.upper,
             modeled_boundary_risk: Vec::new(),
-            unsupported_reasons: vec!["represented policy utility; future boundary-specific path risk unverified".into()],
+            unsupported_reasons: vec![
+                "represented policy utility; future boundary-specific path risk unverified".into(),
+            ],
             modeled_final_wealth: (result.approximated_mass.upper == 0.0).then_some(result.wealth),
-            modeled_wealth_at_terminal: (result.approximated_mass.upper == 0.0).then_some(result.at_terminal),
-            modeled_disposal_increment: (result.approximated_mass.upper == 0.0).then_some(result.wealth.sub(result.at_terminal)?),
+            modeled_wealth_at_terminal: (result.approximated_mass.upper == 0.0)
+                .then_some(result.at_terminal),
+            modeled_disposal_increment: (result.approximated_mass.upper == 0.0)
+                .then_some(result.wealth.sub(result.at_terminal)?),
             modeled_path_risk: result.risk,
         })
     }

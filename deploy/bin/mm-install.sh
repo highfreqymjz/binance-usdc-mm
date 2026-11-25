@@ -207,15 +207,9 @@ Installed development-only Release $sha under $release_dir (nothing was enabled 
 Next steps:
   sudo systemctl daemon-reload
   (cd $repo && sudo deploy/bin/mm-preflight.sh --bin $current/bin/exchange-connectors --state-root $state_root)
-  # Prepare an instance config.json from the account's actual exchange rules,
-  # account snapshot, risk authorization and active utility contract before
-  # enabling a service. No capital, margin or inventory example is packaged.
-  # Provision the actual instance environment in $config_dir according to the deployment manual.
-  sudo systemctl enable --now mm-shadow@binance-BTCUSDC
-  # Without model_release_file the shadow collects read-only and reports
-  # ModelUnavailable. To log no-send QVI candidates, put a verified release in
-  # $state_root/binance-BTCUSDC and set model_release_file {path, sha256,
-  # maximum_bytes} in its config.json, then restart the unit.
+  # Prepare each instance config.json from current exchange rules, account
+  # facts, risk authorization and the active utility contract before enabling
+  # its service. The package contains no capital, margin or inventory model.
   # Real/watchdog cannot start from this development manifest.
   # Build a clean committed Linux production release with mm-release-build.sh,
   # install it with mm-release-install.sh, then follow the explicit authorization

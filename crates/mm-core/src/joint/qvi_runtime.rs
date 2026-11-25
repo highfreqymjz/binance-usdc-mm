@@ -634,20 +634,11 @@ pub struct FlatContinuationV1 {
     pathwise_constant: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PairedSuffix {
-    incremental: Interval,
-    represented_risk: Option<Interval>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flat_continuation_v1: Option<FlatContinuationV1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paired_continuation_v1: Option<std::collections::BTreeMap<String, PairedSuffix>>,
     /// Incremental wealth of the fixed disposal policy at each exact canonical
     /// posterior in the certified finite closure of the release seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4973,9 +4964,6 @@ impl Artifact {
                 Some(Feature::RiskBudget { index }) if *index == i => {}
                 _ => return Err("path-risk axis is not bound to its persistent resource".into()),
             }
-        }
-        if self.paired_continuation_v1.is_some() {
-            return Err("legacy cash continuation requires a new utility release".into());
         }
         if self.disposal_continuation_v1.is_some()
             && self.compile_disposal_continuation()? != self.disposal_continuation_v1

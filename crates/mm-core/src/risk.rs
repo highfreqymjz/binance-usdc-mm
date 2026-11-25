@@ -48,13 +48,18 @@ impl GrossQuantityLimit {
 }
 
 impl<'de> Deserialize<'de> for GrossQuantityLimit {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         Ok(Option::<i64>::deserialize(deserializer)?.map_or(Self::Unauthorized, Self::Fixed))
     }
 }
 
 impl Serialize for GrossQuantityLimit {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         self.fixed().serialize(serializer)
     }
 }
@@ -104,7 +109,12 @@ pub struct RiskMandate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "basis", content = "limit_product_atoms", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "basis",
+    content = "limit_product_atoms",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum CapitalAuthorization {
     AccountEquity,
     DedicatedAmount(i128),
@@ -140,18 +150,26 @@ impl RiskMandate {
     pub fn validate(&self) -> Result<()> {
         self.utility.validate()?;
         if self.provenance.is_empty()
-            || self.capital_authorization.dedicated_limit().is_some_and(|limit| limit <= 0)
+            || self
+                .capital_authorization
+                .dedicated_limit()
+                .is_some_and(|limit| limit <= 0)
             || self.protected_product_atoms < 0
             || self.maximum_loss_product_atoms <= 0
             || self.max_absolute_quantity_atoms.is_some_and(|net| net <= 0)
             || self.experiment_loss_product_atoms < 0
-            || self.capital_authorization.dedicated_limit().is_some_and(|limit|
-                self.protected_product_atoms > limit
-                    || self.maximum_loss_product_atoms > limit - self.protected_product_atoms)
+            || self
+                .capital_authorization
+                .dedicated_limit()
+                .is_some_and(|limit| {
+                    self.protected_product_atoms > limit
+                        || self.maximum_loss_product_atoms > limit - self.protected_product_atoms
+                })
             || self.experiment_loss_product_atoms > self.maximum_loss_product_atoms
             || self.expires_ns == Some(0)
-            || self.max_gross_quantity_atoms.fixed()
-                .is_some_and(|g| g <= 0 || self.max_absolute_quantity_atoms.is_some_and(|net| g < net))
+            || self.max_gross_quantity_atoms.fixed().is_some_and(|g| {
+                g <= 0 || self.max_absolute_quantity_atoms.is_some_and(|net| g < net)
+            })
             || self
                 .exit_policy
                 .as_ref()
@@ -164,7 +182,10 @@ impl RiskMandate {
                 || scope.expires_ns == 0
                 || self.expires_ns.is_none_or(|t| scope.expires_ns > t))
         {
-            return Err("identification needs an experiment budget and an end within the mandate's T".into());
+            return Err(
+                "identification needs an experiment budget and an end within the mandate's T"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -190,7 +211,8 @@ impl RiskMandate {
             .is_some_and(|s| if side > 0 { s.bid } else { s.ask })
     }
     fn exceeds_net_limit(&self, magnitude: i128) -> bool {
-        self.max_absolute_quantity_atoms.is_some_and(|cap| magnitude > i128::from(cap))
+        self.max_absolute_quantity_atoms
+            .is_some_and(|cap| magnitude > i128::from(cap))
     }
 
     pub fn exposure(&self, lo: i64, hi: i64) -> Result<()> {
@@ -288,7 +310,6 @@ pub fn maintenance(notional: i128, brackets: &[Bracket]) -> Result<i128> {
 pub struct PathRiskContract {
     pub mandate: RiskMandate,
     pub time_origin_ns: u64,
-    pub initial_cash_product_atoms: i128,
     pub money_decimals: u8,
     /// Exchange margin law of a Binance ISOLATED position (final design
     /// §4.4, §6.5). None: the margin path is unknown after every positive
@@ -428,12 +449,14 @@ impl PathRiskContract {
             law.validate()?;
         }
         if self.money_decimals > crate::RESIDUAL_DECIMALS
-            || self.initial_cash_product_atoms <= 0
             || self
                 .mandate
                 .expires_ns
                 .is_none_or(|t| t <= self.time_origin_ns)
-            || self.initial_cash_product_atoms
+            || self
+                .mandate
+                .utility
+                .reference_equity_product_atoms
                 .checked_sub(self.mandate.protected_product_atoms)
                 .is_none_or(|equity| equity < self.mandate.maximum_loss_product_atoms)
         {
@@ -864,7 +887,10 @@ impl PathRiskState {
                 resource_start
             };
         if let Some(wealth) = self.wealth.filter(|_| !self.wealth_unknown) {
-            let loss = sub_interval(contract.money(contract.initial_cash_product_atoms)?, wealth)?;
+            let loss = sub_interval(
+                contract.money(contract.mandate.utility.reference_equity_product_atoms)?,
+                wealth,
+            )?;
             self.upper_boundary(
                 PathRiskBoundary::MaximumLoss,
                 loss,
@@ -891,7 +917,10 @@ impl PathRiskState {
                 self.boundary_unknown = true;
             }
         }
-        if contract.mandate.exceeds_net_limit(i128::from(self.quantity_atoms).abs()) {
+        if contract
+            .mandate
+            .exceeds_net_limit(i128::from(self.quantity_atoms).abs())
+        {
             self.latch(
                 PathRiskBoundary::AbsoluteQuantity,
                 if self.history_unknown || self.boundary_unknown {
@@ -1001,7 +1030,7 @@ impl PathRiskState {
             let path_wealth = enclosure.whole_path_wealth();
             let floor = contract.money(contract.mandate.protected_product_atoms)?;
             let loss_floor = sub_interval(
-                contract.money(contract.initial_cash_product_atoms)?,
+                contract.money(contract.mandate.utility.reference_equity_product_atoms)?,
                 contract.money(contract.mandate.maximum_loss_product_atoms)?,
             )?;
             // Check the whole verified tube, including excursions between safe

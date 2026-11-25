@@ -101,6 +101,22 @@ pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<Str
     mm_core::joint::controller::fingerprint(&("public-market-learner-v1", policy, binding))
 }
 
+fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
+    mm_core::joint::controller::fingerprint(&(
+        "public-market-checkpoint-v2",
+        binding,
+        policy.time_origin_ns,
+        &policy.schema,
+        policy.imbalance_levels,
+        &policy.support,
+        policy.maximum_market_age_ns,
+        policy.window_receipts,
+        policy.scoring_records,
+        policy.execution_latency_seconds,
+        policy.holdout_fraction,
+    ))
+}
+
 /// A fitted law of the public aggressor stream with the evidence it came
 /// from. Market dynamics only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,7 +211,7 @@ struct Challenge {
     scored: Scored,
     /// The candidate's prospective log-likelihood and the accepted-record
     /// count when the challenge began: both are scored on what follows.
-    incumbent_start: f64,
+    incumbent_reference: Scored,
     collected_start: u64,
 }
 
@@ -246,7 +262,17 @@ struct PublicState {
 
 /// What the operator reads (`public-learner.json`).
 #[derive(Serialize)]
+struct Recovery {
+    checkpoint_loaded: bool,
+    wal_sequence: Option<u64>,
+    window_records: usize,
+    incumbent_parameters_sha256: Option<String>,
+    challenger_parameters_sha256: Option<String>,
+}
+
+#[derive(Serialize)]
 struct Status<'a> {
+    recovery: &'a Recovery,
     contract: &'a str,
     wal_sequence: Option<u64>,
     wal_chain_sha256: Option<String>,
@@ -272,7 +298,9 @@ struct Status<'a> {
 }
 
 fn publish_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let directory = path.parent().ok_or("public learner path has no directory")?;
+    let directory = path
+        .parent()
+        .ok_or("public learner path has no directory")?;
     let tmp = path.with_extension("partial");
     let mut file = OpenOptions::new()
         .create(true)
@@ -338,7 +366,10 @@ impl PublicState {
                     events: Default::default(),
                 });
             }
-            let run = self.runs.back_mut().ok_or("public window has no open run")?;
+            let run = self
+                .runs
+                .back_mut()
+                .ok_or("public window has no open run")?;
             for event in piece.events {
                 run.events.push_back(event);
                 self.held += 1;
@@ -360,6 +391,11 @@ impl PublicState {
                     .chain(self.challenger.iter_mut().map(|c| &mut c.scored))
                 {
                     scored.observe(record, batch.record_sequence);
+                }
+                if let Some(challenge) = self.challenger.as_mut() {
+                    challenge
+                        .incumbent_reference
+                        .observe(record, batch.record_sequence);
                 }
             }
         }
@@ -397,8 +433,8 @@ impl PublicState {
         imbalance_axis: usize,
         cut: &CoreWatermark,
     ) -> Result<()> {
-        let hash =
-            mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid public learner WAL hash")?;
+        let hash = mm_core::journal::parse_hex(&cut.chain_hash)
+            .ok_or("invalid public learner WAL hash")?;
         let position = self.position.take();
         let mut wal_position = self.wal_position.take();
         let mut failure = None;
@@ -475,13 +511,14 @@ impl PublicState {
     }
     /// Reads the checkpoint and gives its state back what its encoding does
     /// not carry.
-    fn restore(directory: &Path, contract: &str) -> Result<Self> {
-        let mut current: Self =
-            evidence_checkpoint::read_state(directory, SNAPSHOT, contract)?.unwrap_or_default();
+    fn restore(directory: &Path, checkpoint: &str) -> Result<(Self, Recovery)> {
+        let saved = evidence_checkpoint::read_state::<Self>(directory, SNAPSHOT, checkpoint)?;
+        let checkpoint_loaded = saved.is_some();
+        let mut current = saved.unwrap_or_default();
         if let Some((_, _, state)) = &mut current.position {
-            let [live, configured] = current
-                .requests_ready
-                .ok_or("public learner checkpoint lacks the request budget readiness of its state")?;
+            let [live, configured] = current.requests_ready.ok_or(
+                "public learner checkpoint lacks the request budget readiness of its state",
+            )?;
             let state = Arc::make_mut(state);
             state.requests.budget.ready = live;
             Arc::make_mut(&mut state.config).requests.budget.ready = configured;
@@ -492,16 +529,29 @@ impl PublicState {
                 *count += u64::from(seen);
             }
         }
-        Ok(current)
+        let recovery = Recovery {
+            checkpoint_loaded,
+            wal_sequence: current.position.as_ref().map(|p| p.0),
+            window_records: current.held,
+            incumbent_parameters_sha256: current
+                .incumbent
+                .as_ref()
+                .map(|s| s.candidate.parameters_sha256.clone()),
+            challenger_parameters_sha256: current
+                .challenger
+                .as_ref()
+                .map(|c| c.scored.candidate.parameters_sha256.clone()),
+        };
+        Ok((current, recovery))
     }
-    fn save(&mut self, directory: &Path, contract: &str) -> Result<()> {
+    fn save(&mut self, directory: &Path, checkpoint: &str, contract: &str) -> Result<()> {
         self.requests_ready = self.position.as_ref().map(|(_, _, state)| {
             [
                 state.requests.budget.ready,
                 state.config.requests.budget.ready,
             ]
         });
-        evidence_checkpoint::publish_state(directory, SNAPSHOT, contract, self)?;
+        evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
         // The checkpoint holds the window, the gates and the scores through
         // the position: once it is durable nothing before the position is
         // read again, and the Trader may archive it.
@@ -511,7 +561,13 @@ impl PublicState {
             .and_then(|(sequence, hash, _)| Some((*sequence, *hash, self.wal_position?)));
         learner::acknowledge(directory, contract, bookmark, None)
     }
-    fn status(&self, directory: &Path, contract: &str, fit_running: bool) -> Result<()> {
+    fn status(
+        &self,
+        directory: &Path,
+        contract: &str,
+        fit_running: bool,
+        recovery: &Recovery,
+    ) -> Result<()> {
         // The most frequent reasons only, so the status stays bounded.
         let mut breaks: Vec<(String, u64)> = self
             .gate
@@ -523,6 +579,7 @@ impl PublicState {
         publish_json(
             &directory.join(STATUS),
             &Status {
+                recovery,
                 contract,
                 wal_sequence: self.position.as_ref().map(|p| p.0),
                 wal_chain_sha256: self.position.as_ref().map(|p| mm_core::journal::hex(&p.1)),
@@ -575,9 +632,10 @@ fn fit(
         .parameters
         .clone()
         .ok_or_else(|| format!("public Hawkes fit: {} ({})", fit.status, fit.note))?;
-    let (Some(held_out), Some(poisson)) =
-        (fit.holdout_log_likelihood, fit.holdout_poisson_log_likelihood)
-    else {
+    let (Some(held_out), Some(poisson)) = (
+        fit.holdout_log_likelihood,
+        fit.holdout_poisson_log_likelihood,
+    ) else {
         return Err("public Hawkes fit has no held-out score".into());
     };
     if !(held_out.is_finite() && poisson.is_finite()) || held_out <= poisson {
@@ -652,15 +710,21 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         .features
         .iter()
         .position(|feature| {
-            matches!(feature, mm_core::joint::qvi_runtime::Feature::DepthImbalance { .. })
+            matches!(
+                feature,
+                mm_core::joint::qvi_runtime::Feature::DepthImbalance { .. }
+            )
         })
         .ok_or("public market window observes no depth imbalance")?;
-    let mut current = PublicState::restore(directory, &contract)?;
+    let checkpoint = checkpoint_identity(policy, &config.binding)?;
+    let (mut current, recovery) = PublicState::restore(directory, &checkpoint)?;
     let mut running: Option<std::thread::JoinHandle<Result<MarketCandidate>>> = None;
     let mut saved_at = Instant::now();
     let mut status_at = Instant::now();
     let index = crate::daemon::state_dir(config).join("learning");
-    current.status(directory, &contract, false)?;
+    current.status(directory, &contract, false, &recovery)?;
+    let mut checkpoint_pending = false;
+    let mut status_pending = false;
     loop {
         let mut changed = false;
         // A fit outcome or a decision between candidates is state that must
@@ -689,7 +753,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         }
                         Some(incumbent) => {
                             current.challenger = Some(Challenge {
-                                incumbent_start: incumbent.log_likelihood(),
+                                incumbent_reference: Scored::new(incumbent.candidate.clone())?,
                                 collected_start: current.collected,
                                 scored,
                             });
@@ -706,11 +770,22 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             decided = true;
         }
         if let Some(cut) = PendingIndex::published_cut(&index)? {
+            if let Some((sequence, _, _)) = &current.position
+                && *sequence > cut.sequence
+            {
+                return Err(format!(
+                    "public learner checkpoint at WAL sequence {sequence} is ahead of the Trader's published sequence {}; verify both state directories before resuming",
+                    cut.sequence
+                ));
+            }
             if let Some((sequence, hash, _)) = &current.position
                 && *sequence == cut.sequence
                 && mm_core::journal::hex(hash) != cut.chain_hash
             {
-                return Err("public learner checkpoint and the published cut disagree at one WAL sequence".into());
+                return Err(
+                    "public learner checkpoint and the published cut disagree at one WAL sequence"
+                        .into(),
+                );
             }
             if current.position.as_ref().is_none_or(|p| p.0 < cut.sequence) {
                 current.advance(config, policy, &spec, imbalance_axis, &cut)?;
@@ -720,24 +795,39 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         // A challenger is decided on the records both have seen since it
         // was fitted: neither was trained on them.
         if let Some(challenge) = current.challenger.take() {
-            if current.collected.saturating_sub(challenge.collected_start) < policy.scoring_records {
+            if current.collected.saturating_sub(challenge.collected_start) < policy.scoring_records
+            {
                 current.challenger = Some(challenge);
             } else {
-                let incumbent_gain = current
-                    .incumbent
-                    .as_ref()
-                    .map_or(f64::NEG_INFINITY, |s| s.log_likelihood() - challenge.incumbent_start);
+                let reference = &challenge.incumbent_reference;
+                let incumbent_gain = reference.log_likelihood();
                 let challenger_gain = challenge.scored.log_likelihood();
-                let scored_events: u64 =
-                    challenge.scored.filter.stats.channels.iter().map(|c| c.events).sum();
+                let scored_events: u64 = challenge
+                    .scored
+                    .filter
+                    .stats
+                    .channels
+                    .iter()
+                    .map(|c| c.events)
+                    .sum();
                 let usable = challenge.scored.failure.is_none()
+                    && reference.failure.is_none()
+                    && reference.filter.stats.unsupported_events == 0
+                    && reference.filter.stats.watermark == challenge.scored.filter.stats.watermark
+                    && reference.filter.stats.exposure_seconds == challenge.scored.filter.stats.exposure_seconds
+                    && incumbent_gain.is_finite()
                     && scored_events > 0
+                    && challenge.scored.filter.stats.unsupported_events == 0
                     && challenger_gain.is_finite();
                 let verdict = format!(
-                    "challenger {} against candidate {} on {} later events: log-likelihood {challenger_gain:.3} against {incumbent_gain:.3}",
+                    "challenger {} against candidate {} on {} later scored events ({} unsupported): log-likelihood {challenger_gain:.3} against {incumbent_gain:.3}",
                     challenge.scored.candidate.parameters_sha256,
-                    current.incumbent.as_ref().map_or("none", |s| s.candidate.parameters_sha256.as_str()),
+                    current
+                        .incumbent
+                        .as_ref()
+                        .map_or("none", |s| s.candidate.parameters_sha256.as_str()),
                     scored_events,
+                    challenge.scored.filter.stats.unsupported_events,
                 );
                 if usable && challenger_gain > incumbent_gain {
                     current.incumbent = Some(challenge.scored);
@@ -785,14 +875,18 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             // again from an earlier window.
             decided = true;
         }
-        if decided || (changed && saved_at.elapsed() >= poll) {
-            current.save(directory, &contract)?;
+        checkpoint_pending |= changed;
+        status_pending |= changed;
+        if decided || (checkpoint_pending && saved_at.elapsed() >= poll) {
+            current.save(directory, &checkpoint, &contract)?;
+            checkpoint_pending = false;
             saved_at = Instant::now();
         }
         // The Trader publishes a cut every second: the status follows the
         // decisions at once and the position at its own pace.
-        if decided || (changed && status_at.elapsed() >= STATUS_INTERVAL) {
-            current.status(directory, &contract, running.is_some())?;
+        if decided || (status_pending && status_at.elapsed() >= STATUS_INTERVAL) {
+            current.status(directory, &contract, running.is_some(), &recovery)?;
+            status_pending = false;
             status_at = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(500));

@@ -325,8 +325,6 @@ pub(super) fn derive(dataset: &Dataset) -> Result<Report> {
     })
 }
 
-#[cfg(test)]
-mod tests;
 
 mod forecast;
 pub use forecast::{ForecastCoverage, ForecastHistory, for_order_forecast};

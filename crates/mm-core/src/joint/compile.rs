@@ -1419,7 +1419,6 @@ impl Program {
         let mut artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
             flat_continuation_v1: None,
             disposal_continuation_v1: None,
-            paired_continuation_v1: None,
             time_origin_ns: self.time_origin_ns,
             joint: self
                 .joint

@@ -13,9 +13,8 @@
 #
 #   time       chronyc tracking (leap status normal, |offset| <= 0.1 s) or, without
 #              chrony, timedatectl NTPSynchronized=yes
-#   disk       free space under --state-root >= instances x gb-per-instance + census-gb
-#              (70 GB: one historical public instance at the example's in-place budgets and
-#              archive caps, see deploy/README.md)
+#   disk       free space under --state-root >= instances x gb-per-instance + census-gb;
+#              choose these values from the instance's configured retention and archive limits
 #   fds        hard open-file limit >= 4096 and fs.file-max >= 65536 (the unit sets
 #              LimitNOFILE=65536)
 #   python3    >= 3.9 (mm-mkconfig, mm-report, the wrappers)

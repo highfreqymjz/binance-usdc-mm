@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""Update an operator-supplied config.json using the venue's current rules.
+"""Create or refresh a public Shadow instance using the live exchangeInfo API.
 
-usage: mm-mkconfig.py --venue binance --symbol SYMBOL --instruments FILE
-                      --out DIR [--replace]
+usage: mm-mkconfig.py --venue binance --symbol SYMBOL [--bin PATH]
+                      --out DIR --replace
                       --rules-refresh-ms N --rules-valid-for-ms N
                       --transport-drain-ms N --server-uncertainty-ms N
                       --exclusive-request-scopes
 
-FILE is what `exchange-connectors --venue binance --environment live --symbol S query
-instruments` printed (the {"status","payload",...} envelope) or the bare Binance
-/fapi/v1/exchangeInfo response.
+The runtime fetches public exchangeInfo using the instance network guard.
 
 Units (price_decimals, quantity_decimals, tick, lot) and limits are derived
 exactly from Binance rules, the same way the service checks them
 (crates/exchange-connectors/src/instrument.rs, crates/exchange-connectors/src/adapter.rs):
   money_decimals is raised to price + quantity decimals when the instance's
            is smaller (the service refuses a scale that cannot represent price x
-           quantity exactly); initial_cash is rescaled to the same amount.
+           quantity exactly).
   Binance  PRICE_FILTER / LOT_SIZE / MIN_NOTIONAL (MARKET_LOT_SIZE stepSize must
            equal LOT_SIZE's); PERCENT_PRICE -> price_band (removed when the symbol
            lists none); rateLimits -> capacities
@@ -29,14 +27,15 @@ The public generator leaves account fee_schedule null. Account-specific rates re
 The mandate must use the complete current schema. Its six nullable risk
 permission fields must be explicit null; this public generator never copies
 or creates an approval. Monetary values must already be explicit in the template.
-Standard library only; reads files, never the network.
+The installed runtime performs the public API read.
 Rule freshness: the two required rule-age options are an operator policy, not
 a Binance validity promise. The accepted age must exceed refresh + 4 * HTTP
 timeout. Runtime official reads still fetch and validate the current rules.
 """
 import argparse
 import decimal
-import hashlib
+import re
+import subprocess
 import json
 import math
 import os
@@ -52,10 +51,25 @@ class Refused(Exception):
     pass
 
 
-def load(path):
-    raw = open(path, "rb").read()
-    # Numbers as exact decimals: never through binary floating point.
-    return raw, json.loads(raw, parse_float=D, parse_int=int)
+def read_instruments(binary, venue, symbol, directory):
+    result = subprocess.run([binary, "--venue", venue, "--environment", "live",
+                             "--symbol", symbol, "query", "instruments", "--state-dir", directory],
+                            stdout=subprocess.PIPE, check=False)
+    if result.returncode:
+        raise Refused(f"instruments query exited with status {result.returncode}")
+    evidence = json.loads(result.stdout, parse_float=D)
+    if not isinstance(evidence, dict):
+        raise Refused("invalid instruments query evidence")
+    source = evidence.get("source")
+    if (evidence.get("schema") != "mm-query-evidence-v1" or evidence.get("status") != 200
+            or evidence.get("accepted") is not True or evidence.get("venue") != venue
+            or evidence.get("environment") != "live" or evidence.get("symbol") != symbol
+            or not isinstance(source, dict) or source.get("method") != "GET"
+            or source.get("path") != "/fapi/v1/exchangeInfo" or source.get("authenticated") is not False
+            or not re.fullmatch(r"[0-9a-f]{64}", str(source.get("body_sha256")))
+            or not isinstance(evidence.get("payload"), dict)):
+        raise Refused("instruments evidence does not match the requested public API read")
+    return evidence["payload"], source["body_sha256"]
 
 
 def decimals_of(value, what):
@@ -105,19 +119,6 @@ def check_rules(r):
         raise Refused("derived values are not valid LIMIT rules: %s" % json.dumps(r))
 
 
-def unwrap(body, venue):
-    """Accept the `query instruments` envelope or the bare REST body."""
-    if isinstance(body, dict) and "payload" in body and "status" in body:
-        if body["status"] != 200:
-            raise Refused("the saved query has HTTP status %s, not 200" % body["status"])
-        if body.get("venue") not in (None, venue):
-            raise Refused("the saved query is for venue %s, not %s" % (body.get("venue"), venue))
-        if body.get("environment") not in (None, "live"):
-            raise Refused("the saved query is for environment %s, not live" % body.get("environment"))
-        return body["payload"]
-    return body
-
-
 def one(items, symbol, key):
     found = [i for i in items if isinstance(i, dict) and i.get(key) == symbol]
     if not found:
@@ -165,14 +166,20 @@ def binance(body, symbol):
         "max_quantity": atoms(lot["maxQty"], qd, "maxQty"),
         "min_notional_product_atoms": atoms(notional["notional"], pd + qd, "MIN_NOTIONAL", wide=True),
     }
+    market_rules = None
     if market is not None:
         binance_decimal(market.get("stepSize"), "MARKET_LOT_SIZE stepSize")
         if D(market["stepSize"]) != D(lot["stepSize"]):
             raise Refused("MARKET_LOT_SIZE stepSize %s differs from LOT_SIZE stepSize %s" % (market["stepSize"], lot["stepSize"]))
+        for key in ("minQty", "maxQty"):
+            binance_decimal(market.get(key), "MARKET_LOT_SIZE " + key)
+        market_rules = dict(rules, min_quantity=atoms(market["minQty"], qd, "market minQty"),
+                            max_quantity=atoms(market["maxQty"], qd, "market maxQty"))
+        check_rules(market_rules)
     band = get("PERCENT_PRICE", False)
     if band is not None:
         band = percent_price(band)
-    return rules, (1, 1), rate_limits(body), band
+    return rules, (1, 1), rate_limits(body), band, market_rules
 
 
 def rate_limits(body):
@@ -249,23 +256,15 @@ def rebuild_request_limits(requests, live):
             if cost:
                 preserved[dimension] = cost
         command_costs[command] = preserved
-    # Public WebSocket capabilities the Core charges (mm_core::service::Kind
-    # WsConnect/WsMessage; daemon startup refuses a config without them).
-    # Binance USD-M publishes them as connection-scope limits, not
-    # exchangeInfo rateLimits: 300 connection attempts per 5 minutes per IP
-    # and 10 incoming messages per second per connection. A template's own
-    # stricter local window is kept; an absent one gets the published limit.
-    for command, dimension, window_ms, capacity in (
-            ("ws_connect", "ws-connect-5m", 300000, 300),
-            ("ws_message", "ws-message-1s", 1000, 10)):
-        costs = command_costs.setdefault(command, {})
-        if not any(not k.startswith("x-mbx-") for k in costs):
-            costs[dimension] = 1
+    # exchangeInfo does not supply connection-scope windows. Require explicit
+    # local throttles for traffic that cannot be budgeted from its response.
+    for command in ("ws_connect", "ws_message"):
+        costs = command_costs.get(command, {})
+        if not any(cost > 0 and not key.startswith("x-mbx-") for key, cost in costs.items()):
+            raise Refused(f"{command} requires a positive cost in a local throttle window")
         for key in costs:
-            if not key.startswith("x-mbx-") and key not in budget["limits"]:
-                if key != dimension:
-                    raise Refused("request cost for %s names absent window: %s" % (command, key))
-                budget["limits"][key] = {"window_ms": window_ms, "capacity": capacity}
+            if key not in budget["limits"]:
+                raise Refused(f"{command} names missing throttle window {key}")
 
 
 def percent_price(f):
@@ -452,7 +451,7 @@ def public_only(c, where):
     problems = []
     if c.get("private") is not False:
         problems.append("private is not false")
-    for key in ("execution", "control_socket", "model_release"):
+    for key in ("execution", "account_observation", "control_socket", "model_release"):
         if c.get(key) is not None:
             problems.append("%s is set" % key)
     for name in ("binding", "core"):
@@ -489,7 +488,36 @@ def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):
             "server_uncertainty_ms": server_uncertainty_ms}
 
 
-def publish_config(directory, config, replace):
+def initial_config(policy, venue, symbol, rules, directory):
+    required = {"deployment", "account", "account_policy", "exit_reserve_numerator",
+                "exit_reserve_denominator", "money_decimals", "core", "runtime"}
+    if not isinstance(policy, dict) or set(policy) != required:
+        raise Refused("first-install policy requires exactly " + ", ".join(sorted(required)))
+    core = policy["core"]
+    if not isinstance(core, dict) or "contract" in core:
+        raise Refused("first-install core policy cannot supply a contract")
+    runtime = policy["runtime"]
+    allowed = {"timeout_ms", "maximum_record_bytes", "reconnects", "ping_interval_ms",
+               "silence_timeout_ms", "queue_capacity", "maximum_batch_records",
+               "maximum_core_wal_bytes", "maximum_evidence_wal_bytes", "storage_budget",
+               "core_wal_segment_bytes", "evidence_wal_segment_bytes", "runlog", "alerts",
+               "evidence_wal_retained_segments", "core_wal_checkpoint", "wal_group_commit"}
+    if not isinstance(runtime, dict) or runtime.keys() - allowed:
+        raise Refused("unexpected first-install runtime settings")
+    caps = dict.fromkeys(("post_only", "cancel", "amend_loses_priority", "reduce_only_limit",
+                          "reduce_only_market"), False)
+    contract = {key: policy[key] for key in ("money_decimals", "account_policy",
+                "exit_reserve_numerator", "exit_reserve_denominator")}
+    contract.update(identity={"venue": venue, "instrument": symbol, "account": policy["account"],
+                              "settlement_currency": "USDC", "rules_version": 1,
+                              "model_version": 1, "mandate_version": 1},
+                    capabilities=caps, maintenance=[], fee_schedule=None, limits=dict(rules, version=1))
+    return dict(runtime, private=False, binding={"venue": venue, "environment": "live",
+                "deployment": policy["deployment"], "contract": dict(contract)},
+                core=dict(core, contract=dict(contract)), status_socket=os.path.join(directory, "status.sock"))
+
+
+def publish_config(directory, config, replace, binary, venue, symbol):
     target = os.path.join(directory, "config.json")
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".config-", delete=False) as output:
         temp_path = output.name
@@ -500,6 +528,10 @@ def publish_config(directory, config, replace):
             # The credential-free Learner reads the Trader's public config via group mm.
             os.fchmod(output.fileno(), 0o640)
             os.fsync(output.fileno())
+            check = subprocess.run([binary, "--venue", venue, "--environment", "live", "--symbol", symbol,
+                                    "shadow", "--config", temp_path, "--validate-only"], stdout=subprocess.PIPE)
+            if check.returncode:
+                raise Refused("runtime rejected the generated Shadow configuration")
             if replace:
                 os.replace(temp_path, target)
             else:
@@ -521,8 +553,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--venue", required=True, choices=["binance"])
     ap.add_argument("--symbol", required=True)
-    ap.add_argument("--instruments", required=True)
+    ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--policy", help="operating and resource policy for first installation")
     ap.add_argument("--replace", action="store_true", help="overwrite an existing DIR/config.json")
     ap.add_argument("--rules-refresh-ms", required=True, type=int,
                     help="operator-selected official rules refresh period, in milliseconds")
@@ -540,34 +573,43 @@ def main(argv=None):
     ap.add_argument("--evidence-archive-max-bytes", type=int, help="as --core-archive-max-bytes, for the evidence WAL archive (evidence_archive_retention)")
     ap.add_argument("--lifecycle", help="model_lifecycle policy file (structure and declared priors); with the two instants below the service builds and installs its own full-scale model")
     ap.add_argument("--lifecycle-origin-ns", type=int, help="fixed time origin of the model clock (ns)")
-    ap.add_argument("--lifecycle-expires-ns", type=int, help="the instance's absolute T (ns), before the next funding settlement")
+    ap.add_argument("--lifecycle-expires-ns", type=int, help="absolute end of the public no-send evaluation (ns); funding settlement times come from market observations")
     a = ap.parse_args(argv)
     if (a.public_learning is None) != (a.public_learning_origin_ns is None):
         ap.error("--public-learning and --public-learning-origin-ns go together")
     if len({a.lifecycle is None, a.lifecycle_origin_ns is None, a.lifecycle_expires_ns is None}) != 1:
         ap.error("--lifecycle, --lifecycle-origin-ns and --lifecycle-expires-ns go together")
     try:
-        raw, body = load(a.instruments)
-        body = unwrap(body, a.venue)
         target = os.path.join(os.path.abspath(a.out), "config.json")
-        with open(target) as f:
-            c = json.load(f)
-        public_only(c, target)
-        if c["binding"]["venue"] != a.venue or c["binding"]["contract"]["identity"]["instrument"] != a.symbol:
-            raise Refused("instance venue or symbol differs from the requested rules")
-        rules, (num, den), limits, band = binance(body, a.symbol)
-        check_rules(rules)
         out = os.path.abspath(a.out)
-        target = os.path.join(out, "config.json")
-        if os.path.exists(target) and not a.replace:
-            raise Refused("%s exists; pass --replace to overwrite it (the WALs beside it are bound to the old config)" % target)
+        if a.policy and a.replace:
+            raise Refused("first installation cannot replace an existing instance")
+        os.makedirs(out, mode=0o750, exist_ok=True)
+        if a.policy:
+            if os.listdir(out):
+                raise Refused("first installation requires an empty instance directory")
+            with open(a.policy) as f:
+                policy = json.load(f)
+        else:
+            if not a.replace:
+                raise Refused("use --policy for first installation or --replace for rules refresh")
+            with open(target) as f:
+                c = json.load(f)
+            public_only(c, target)
+            if (c["binding"]["venue"] != a.venue or c["binding"]["environment"] != "live"
+                    or c["binding"]["contract"]["identity"]["instrument"] != a.symbol):
+                raise Refused("instance identity differs from the requested live instrument")
+        body, digest = read_instruments(a.bin, a.venue, a.symbol, out)
+        rules, (num, den), limits, band, market_rules = binance(body, a.symbol)
+        check_rules(rules)
+        if a.policy:
+            c = initial_config(policy, a.venue, a.symbol, rules, out)
+            public_only(c, a.policy)
         c["official_rules"] = official_rules_policy(
             a.rules_refresh_ms, a.rules_valid_for_ms, c["timeout_ms"])
-        digest = hashlib.sha256(raw).hexdigest()
         # The service needs money_decimals >= price + quantity decimals, or it
         # cannot represent price x quantity exactly and refuses the contract.
-        # Raise the instance's scale to fit; initial_cash is in money atoms, so
-        # it is rescaled to the same amount.
+        # Raise the instance's scale to fit exact price-times-quantity products.
         product = rules["units"]["price_decimals"] + rules["units"]["quantity_decimals"]
         base = c["core"]["contract"]["money_decimals"]
         if c["binding"]["contract"]["money_decimals"] != base:
@@ -584,7 +626,6 @@ def main(argv=None):
         if money > 18:
             raise Refused("price and quantity decimals together (%d) exceed the 18 money decimals the service supports" % product)
         scale = 10 ** (money - base)
-        c["core"]["initial_cash"] *= scale
         mandate = c["core"]["mandate"]
         for field in ("protected_product_atoms", "maximum_loss_product_atoms",
                       "experiment_loss_product_atoms"):
@@ -597,6 +638,7 @@ def main(argv=None):
             contract["identity"]["instrument"] = a.symbol
             version = contract["limits"].get("version", contract["identity"].get("rules_version", 1))
             contract["limits"] = dict(rules, version=version)
+            contract["market_limits"] = dict(market_rules, version=version) if market_rules is not None else None
             contract["multiplier_numerator"], contract["multiplier_denominator"] = num, den
             contract["money_decimals"] = money
             if band is None:
@@ -605,9 +647,10 @@ def main(argv=None):
                 contract["price_band"] = dict(band)
         for contract in (c["binding"]["contract"], c["core"]["contract"]):
             contract["fee_schedule"] = None
+            contract["maintenance"] = []
         c["core"]["mandate"] = unapproved_shadow_mandate(c["core"]["mandate"])
         c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
-            a.venue, os.path.basename(a.instruments), digest)
+            a.venue, "/fapi/v1/exchangeInfo", digest)
         if a.lifecycle is not None:
             if c.get("model_lifecycle") is not None or c.get("model_release_file") is not None:
                 raise Refused("the instance already names a model: a lifecycle is given with --lifecycle only")
@@ -659,7 +702,7 @@ def main(argv=None):
             c["alerts"]["file"] = os.path.join(out, "alerts.jsonl")
         public_only(c, "the generated config")
         os.makedirs(out, mode=0o750, exist_ok=True)
-        publish_config(out, c, a.replace)
+        publish_config(out, c, a.replace, a.bin, a.venue, a.symbol)
     except Refused as e:
         print("mm-mkconfig: refused: %s" % e, file=sys.stderr)
         return 2

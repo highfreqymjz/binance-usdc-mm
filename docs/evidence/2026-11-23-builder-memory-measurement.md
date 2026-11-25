@@ -7,7 +7,7 @@
 ## 环境与输入
 
 - 主机：AWS Lightsail 东京，2 vCPU / 1.9 GB，无交换（编译时临时挂过 3 GB 交换文件，只给编译单元用，复算前已撤掉）。
-- 数据：shadow-i 的 Core WAL 与学习器检查点（只读）；请求切点 393537，chain hash `764d9441…c1347`，epoch 0，shadow=true。配置为 shadow-i 原配置（`examples/research-20usdc/`），未缩小。
+- 数据：shadow-i 的 Core WAL 与学习器检查点（只读）；请求切点 393537，chain hash `764d9441…c1347`，epoch 0，shadow=true。配置为当时已退役的研究配置，未缩小。该配置已从交付树移除。
 - 运行：测量学习器在临时 systemd 单元中运行，`MemoryMax=1200M`、`MemorySwapMax=0`、`PrivateNetwork`，shadow-i 目录只读；学习器状态是原目录的副本，经 `BindPaths` 挂到原路径（学习器合同指纹含该路径）。
 - 二进制：主机上编译，`CARGO_PROFILE_RELEASE_{CODEGEN_UNITS=16,LTO=off,DEBUG=0}`（mm-core 用正式 release 配置编译需要 >1.1 GB）。只改编译方式，不改程序语义。
 - shadow-f 全程运行，未受影响。

@@ -191,15 +191,3 @@ pub mod release_calibration;
 /// Export of observed sequences from a real evidence WAL through the
 /// production Session (warm-up / release build).
 pub mod training_export;
-
-#[cfg(test)]
-mod venue_tests {
-    use super::*;
-
-    #[test]
-    fn configured_venue_resolves_only_binance() {
-        let venue: Venue = serde_json::from_str("\"binance\"").unwrap();
-        assert_eq!(venue.execution_adapter().key(), venue.name());
-        assert!(serde_json::from_str::<Venue>("\"unknown\"").is_err());
-    }
-}

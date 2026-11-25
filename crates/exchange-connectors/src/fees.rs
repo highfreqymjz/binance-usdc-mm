@@ -17,8 +17,13 @@ fn millibp(v: &Value) -> Result<i64> {
 /// `(maker, taker)` in 1/1000 bp for the bound symbol.
 pub fn binance_commission(binding: &Binding, raw: &[u8]) -> Result<(i64, i64)> {
     binding.validate()?;
+    commission_for_symbol(&binding.contract.identity.instrument, raw)
+}
+
+/// Decode an authenticated response before a contract exists at first installation.
+pub fn commission_for_symbol(symbol: &str, raw: &[u8]) -> Result<(i64, i64)> {
     let v: Value = serde_json::from_slice(raw).map_err(|_| "invalid commission JSON")?;
-    if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
+    if v["symbol"].as_str() != Some(symbol) {
         return Err("commission for another symbol".into());
     }
     Ok((
