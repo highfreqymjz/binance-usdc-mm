@@ -43,6 +43,7 @@ import argparse
 import decimal
 import hashlib
 import json
+import math
 import os
 import sys
 
@@ -307,9 +308,24 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
     All order-side, exposure and exit authorization fields remain null.
     A finite evaluation clock does not grant transport or risk permission.
     """
-    if not isinstance(value, dict) or set(value) != MANDATE_VALUES | MANDATE_AUTHORIZATION:
-        raise Refused("Shadow mandate requires every current field; unauthorized fields must be explicit null")
-    if any(value[key] is not None for key in MANDATE_AUTHORIZATION if key != "expires_ns"):
+    if not isinstance(value, dict):
+        raise Refused("Shadow mandate must be an object")
+    fields = set(value)
+    required = MANDATE_VALUES | MANDATE_AUTHORIZATION
+    utility = value.get("utility")
+    if utility is not None:
+        if not isinstance(utility, dict) or set(utility) != {"eta", "reference_equity_product_atoms"}:
+            raise Refused("utility needs eta and reference_equity_product_atoms")
+        eta = utility["eta"]
+        reference = utility["reference_equity_product_atoms"]
+        if (isinstance(eta, bool) or not isinstance(eta, (int, float))
+                or not 0 < eta <= sys.float_info.max or not math.isfinite(eta)
+                or type(reference) is not int or not 0 < reference < (1 << 127)):
+            raise Refused("invalid normalized account utility")
+        required = required - {"max_holding_ns", "max_exposure_atom_ns"}
+    if not required <= fields <= MANDATE_VALUES | MANDATE_AUTHORIZATION | {"utility"}:
+        raise Refused("Shadow mandate contains unknown fields or lacks required authorization fields")
+    if any(value.get(key) is not None for key in MANDATE_AUTHORIZATION if key != "expires_ns"):
         raise Refused("public Shadow cannot copy or create order/exposure/exit authorization")
     if value["expires_ns"] != evaluation_t:
         raise Refused("public Shadow evaluation T must equal the lifecycle T (or be null without lifecycle)")
@@ -528,7 +544,14 @@ def main(argv=None):
                 raise Refused("lifecycle monetary/quantity atom units differ from template; supply a reviewed scope in the venue's actual units")
         if money > 18:
             raise Refused("price and quantity decimals together (%d) exceed the 18 money decimals the service supports" % product)
-        c["core"]["initial_cash"] = c["core"]["initial_cash"] * 10 ** (money - base)
+        scale = 10 ** (money - base)
+        c["core"]["initial_cash"] *= scale
+        mandate = c["core"]["mandate"]
+        for field in ("capital_product_atoms", "protected_product_atoms",
+                      "maximum_loss_product_atoms", "experiment_loss_product_atoms"):
+            mandate[field] *= scale
+        if mandate.get("utility") is not None:
+            mandate["utility"]["reference_equity_product_atoms"] *= scale
         for contract in (c["binding"]["contract"], c["core"]["contract"]):
             contract["identity"]["instrument"] = a.symbol
             version = contract["limits"].get("version", contract["identity"].get("rules_version", 1))
