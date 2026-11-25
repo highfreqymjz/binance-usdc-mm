@@ -2898,7 +2898,10 @@ fn physical_drafts(
                             let bin_hi = edges.get(bin).map(|edge| edge - 1);
                             // Only enumerate queue changes inside this receipt bin. A singleton
                             // lot bin has just one sweep, however large the resting order is.
-                            let mut breaks = vec![bin_lo];
+                            if bin_hi.is_some_and(|hi| hi < bin_lo) {
+                                continue;
+                            }
+                            let mut changes = Vec::with_capacity(starts.len());
                             for &(ahead, quantity) in starts {
                                 if quantity == 0 {
                                     continue;
@@ -2908,26 +2911,36 @@ fn physical_drafts(
                                     .ok_or("sweep threshold overflow")?;
                                 let hi = bin_hi.map_or(last, |v| v.min(last));
                                 let first = ahead + 1; // quantity > 0 and last was checked
-                                // bin_lo is already present; fill ranges follow FIFO and do
-                                // not overlap. Enforce construction capacity before allocating.
-                                let lo = first.max(bin_lo.saturating_add(1));
+                                let Some(after_start) = bin_lo.checked_add(1) else { continue };
+                                let lo = first.max(after_start);
                                 if lo <= hi {
-                                    let count = usize::try_from(hi - lo + 1)
-                                        .map_err(|_| "sweep region count overflow")?;
-                                    if breaks.len().checked_add(count).is_none_or(|n| n > limit) {
-                                        return Err(
-                                            "physical sweep regions exceed construction capacity"
-                                                .into(),
-                                        );
-                                    }
-                                    breaks.extend(lo..=hi);
+                                    changes.push((lo, hi));
                                 }
                             }
-                            breaks.sort_unstable();
-                            breaks.dedup();
-                            for (i, from) in breaks.iter().enumerate() {
-                                let hi = breaks.get(i + 1).map(|next| next - 1).or(bin_hi);
-                                let mut lo = *from;
+                            changes.sort_unstable();
+                            let mut last_change = bin_lo;
+                            let mut region_count = 1usize;
+                            changes.retain_mut(|(first, last)| {
+                                if last_change >= *last {
+                                    return false;
+                                }
+                                *first = (*first).max(last_change + 1);
+                                last_change = *last;
+                                true
+                            });
+                            for &(first, last) in &changes {
+                                let count = usize::try_from(last - first + 1)
+                                    .map_err(|_| "sweep region count overflow")?;
+                                region_count = region_count.checked_add(count)
+                                    .filter(|&n| n <= limit)
+                                    .ok_or("physical sweep regions exceed construction capacity")?;
+                            }
+                            let mut breaks = std::iter::once(bin_lo)
+                                .chain(changes.into_iter().flat_map(|(first, last)| first..=last))
+                                .peekable();
+                            while let Some(from) = breaks.next() {
+                                let hi = breaks.peek().map(|next| next - 1).or(bin_hi);
+                                let mut lo = from;
                                 loop {
                                     let end = sweep_cell_end(
                                         &p.channels[channel],
@@ -2943,7 +2956,7 @@ fn physical_drafts(
                                         let fills = starts
                                             .iter()
                                             .map(|(ahead, quantity)| {
-                                                (*from - *ahead).clamp(0, *quantity)
+                                                (from - *ahead).clamp(0, *quantity)
                                             })
                                             .collect();
                                         let probabilities = merged
