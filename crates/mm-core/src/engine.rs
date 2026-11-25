@@ -8375,8 +8375,16 @@ impl Engine {
         crate::joint::qvi::set_decision_deadline(wall);
         let result = loop {
             let result = solve(self);
+            // Frontier expansion serves the next attempt. Do not start it
+            // on the writer when this decision can no longer retry.
+            if deadline.is_some_and(|d| started.elapsed() >= d)
+                || wall.is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                break result;
+            }
             match self.extend_demanded_frontier() {
-                Ok(true) if deadline.is_none_or(|d| started.elapsed() < d) => continue,
+                Ok(true) if deadline.is_none_or(|d| started.elapsed() < d)
+                    && wall.is_none_or(|d| std::time::Instant::now() < d) => continue,
                 Ok(_) => break result,
                 Err(reason) if crate::joint::qvi::compute_deadline(&reason) => break result,
                 Err(reason) => {
