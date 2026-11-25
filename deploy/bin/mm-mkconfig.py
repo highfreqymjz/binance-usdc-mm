@@ -380,8 +380,8 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
     given = [key for key in LIFECYCLE_DERIVED if key in m]
     if given:
         raise Refused("lifecycle mandate must not give %s: they are derived from core.mandate and the explicit instants" % ", ".join(given))
-    if m.get("order_lots") != []:
-        raise Refused("lifecycle mandate order_lots must be []: quantities are derived from capital, never a fixed lot table")
+    if "order_lots" in m:
+        raise Refused("lifecycle mandate must omit order_lots: quantities are derived from capital")
     if ("depth_ahead_lots" in m or "queue_level_lots" in m or "queue_ahead_lots" in m or "post_offsets" in m
             or not (isinstance(m.get("depth_ahead_levels"), int) and m["depth_ahead_levels"] >= 1)):
         raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and no hand-entered depth_ahead_lots, queue_level_lots, queue_ahead_lots or post_offsets")
@@ -414,6 +414,7 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
         raise Refused("core.mandate max_absolute_quantity_atoms is below one lot")
     out = json.loads(json.dumps(policy))
     m = out["mandate"]
+    m.pop("order_lots", None)
     m["time_origin_ns"] = origin_ns
     m["expires_ns"] = expires_ns
     # Order sizes come from the account the seed state reconciled (the

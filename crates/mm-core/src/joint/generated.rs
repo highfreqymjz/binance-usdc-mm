@@ -195,9 +195,6 @@ pub fn resolve_sizing(
     let Some(sizing) = g.sizing.as_mut() else {
         return Ok(());
     };
-    if !g.order_lots.is_empty() {
-        return Err("a sized mandate derives order_lots; leave them empty".into());
-    }
     if let Some((_, protected)) = capital_authorization {
         sizing.protected_product_atoms = protected;
     }
@@ -270,7 +267,6 @@ pub fn resolve_sizing(
         None => Vec::new(),
     };
 
-    let mut catalog_lots: std::collections::BTreeSet<_> = candidates.iter().copied().collect();
     let mut held_lots = sizing
         .account
         .map_or(0, |account| account.position_atoms.unsigned_abs() / lot.unsigned_abs());
@@ -279,38 +275,7 @@ pub fn resolve_sizing(
         // remain representable even when their sizes are not Maker candidates.
         for state in &joint.seed_catalog {
             held_lots = held_lots.max(state.inventory_lots.unsigned_abs());
-            for (_, side) in &state.sides {
-                if let SideState::Order {
-                    total_lots,
-                    pending,
-                    ..
-                } = side
-                {
-                    catalog_lots.insert(*total_lots);
-                    if let OrderPending::Amend { new_total_lots, .. } = pending {
-                        catalog_lots.insert(*new_total_lots);
-                    }
-                }
-            }
-            for command in &state.commands {
-                match command.action {
-                    CatalogCommandAction::Post { lots, .. }
-                    | CatalogCommandAction::Reduce { lots, .. } => {
-                        catalog_lots.insert(lots);
-                    }
-                    CatalogCommandAction::Amend { total_lots, .. } => {
-                        catalog_lots.insert(total_lots);
-                    }
-                    CatalogCommandAction::Cancel { .. } => {}
-                }
-            }
         }
-        if let Some(reduce) = &joint.reduce {
-            catalog_lots.extend(reduce.scopes.iter().map(|scope| scope.order_lots));
-        }
-    }
-    if catalog_lots.iter().any(|lots| *lots <= 0) {
-        return Err("NoFeasibleModelOrder: seed or protection quantity is non-positive".into());
     }
     let held_lots = i64::try_from(held_lots).map_err(|_| "seed inventory overflow")?;
     let capital_inventory = match (&sizing.account, reference_lot_range) {
@@ -340,8 +305,43 @@ pub fn resolve_sizing(
     sizing.resolved = candidates;
     sizing.mark_price_atoms = Some(price);
     sizing.reference_lot_range = reference_lot_range;
-    g.order_lots = catalog_lots.into_iter().collect();
     Ok(())
+}
+
+fn supported_order_lots(g: &Generator) -> std::collections::BTreeSet<i64> {
+    let mut lots: std::collections::BTreeSet<_> = g
+        .sizing
+        .as_ref()
+        .map(|sizing| sizing.resolved.iter().copied().collect())
+        .unwrap_or_default();
+    if let Some(joint) = &g.joint {
+        for state in &joint.seed_catalog {
+            for (_, side) in &state.sides {
+                if let SideState::Order { total_lots, pending, .. } = side {
+                    lots.insert(*total_lots);
+                    if let OrderPending::Amend { new_total_lots, .. } = pending {
+                        lots.insert(*new_total_lots);
+                    }
+                }
+            }
+            for command in &state.commands {
+                match command.action {
+                    CatalogCommandAction::Post { lots: value, .. }
+                    | CatalogCommandAction::Reduce { lots: value, .. } => {
+                        lots.insert(value);
+                    }
+                    CatalogCommandAction::Amend { total_lots: value, .. } => {
+                        lots.insert(value);
+                    }
+                    CatalogCommandAction::Cancel { .. } => {}
+                }
+            }
+        }
+        if let Some(reduce) = &joint.reduce {
+            lots.extend(reduce.scopes.iter().map(|scope| scope.order_lots));
+        }
+    }
+    lots
 }
 
 fn zero_ticks(ticks: &i64) -> bool {
@@ -373,7 +373,8 @@ pub fn reduce_from_book(g: &Generator, levels: [&[(i64, i64)]; 2]) -> Result<Red
         .map(|theta| vec![1.0 / (g.receipt_seconds * theta.delay_multiplier); phases])
         .collect();
     let mut scopes = Vec::new();
-    let sizes: std::collections::BTreeSet<_> = g.order_lots.iter().copied()
+    let sizes: std::collections::BTreeSet<_> = supported_order_lots(g)
+        .into_iter()
         .filter(|&lots| lots > 0 && lots <= g.maximum_inventory_lots)
         .collect();
     for (side, book, order_lots) in [(-1i8, levels[0]), (1i8, levels[1])]
@@ -965,7 +966,7 @@ impl ReduceGeneration {
                 || scope.opposing_touch_distance.is_some_and(|ticks| ticks < 0)
                 || ![-1, 1].contains(&scope.side)
                 || scope.order_lots <= 0
-                || !g.order_lots.contains(&scope.order_lots)
+                || !supported_order_lots(g).contains(&scope.order_lots)
                 || scope.inventory_lots.unsigned_abs() > g.maximum_inventory_lots as u64
                 || i128::from(scope.inventory_lots) * i128::from(scope.side) >= 0
                 || i128::from(scope.order_lots) > i128::from(scope.inventory_lots).abs()
@@ -1082,9 +1083,6 @@ pub struct Generator {
     pub levels: usize,
     /// Independent unresolved-command capacity, including waiting DAG children.
     pub maximum_commands: usize,
-    /// Order sizes (lots) a post, an amend or a reduce may use. With
-    /// `sizing` it is left empty in the mandate and derived by `release-plan`.
-    pub order_lots: Vec<i64>,
     /// Capital-normalized quantity domain (Jacky 2026-11-17): the candidate
     /// sizes are derived from the authorized capital and the venue's legal
     /// quantity at the recorded official mark, never a fixed amount table.
@@ -1343,12 +1341,9 @@ fn is_unit_multiplier(value: &f64) -> bool {
 }
 impl Generator {
     fn maker_lots(&self) -> impl Iterator<Item = &i64> {
-        let explicit = self.sizing.is_none().then_some(self.order_lots.as_slice());
-        explicit.into_iter().flatten().chain(
-            self.sizing
-                .iter()
-                .flat_map(|sizing| sizing.resolved.iter()),
-        )
+        self.sizing
+            .iter()
+            .flat_map(|sizing| sizing.resolved.iter())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1420,9 +1415,7 @@ impl Generator {
         if self.levels == 0
             || self.maximum_commands == 0
             // A sized domain may be empty: no legal Maker order fits.
-            || (self.order_lots.is_empty() && self.sizing.is_none())
-            || self.order_lots.iter().any(|l| *l <= 0)
-            || self.order_lots.windows(2).any(|w| w[0] >= w[1])
+            || self.maker_lots().any(|l| *l <= 0)
             || self.maximum_inventory_lots < 0
             || (self.maximum_inventory_lots == 0 && self.sizing.is_none())
             || self.post_offsets.is_empty()
@@ -1814,7 +1807,7 @@ fn execution_domain(g: &Generator) -> Catalog {
     sides.extend(vec![-1; g.levels]);
     Catalog {
         sides,
-        order_lots: g.order_lots.clone(),
+        order_lots: supported_order_lots(g).into_iter().collect(),
         reference_maker_lot_range: g
             .sizing
             .as_ref()
