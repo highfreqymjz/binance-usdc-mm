@@ -4518,6 +4518,17 @@ impl Model {
         nonnegative_joint(hazard)
     }
 }
+/// How public FIFO sweeps enter a propagation (final design §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublicSweeps {
+    /// Hidden physical jumps with delayed anonymous receipts (CME/FSP and
+    /// first-arrival consumers).
+    Hidden,
+    /// Hidden on an uncovered interval: no receipt will report them.
+    Unreported,
+    /// Covered interval: every sweep is an observed event, not a successor.
+    Observed,
+}
 /// The row rates of one point source, as its hazard evaluated them
 /// (`Model::joint_hazard_at`): per hidden destination, and per observation of
 /// the flow (in the flow's order) whose mark is enabled for that source,
@@ -5273,6 +5284,7 @@ impl Model {
         let mut measure = JointBranchMeasure::new(law.maximum_branches)
             .retain_bounded()
             .with_pooled_sweeps()
+            .with_observed_public()
             .at_stage("silence", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, true, tail, &mut measure)?;
         let escaped = measure.escaped();
@@ -5292,7 +5304,8 @@ impl Model {
         observed_silence: bool,
         tail: f64,
     ) -> Result<(JointPosterior, qvi::cell_enclosure::Interval, f64)> {
-        let mut measure = JointBranchMeasure::new(law.maximum_branches).retain_bounded().with_pooled_sweeps();
+        let mut measure = JointBranchMeasure::new(law.maximum_branches).retain_bounded().with_pooled_sweeps()
+            .with_observed_public();
         self.accumulate_joint_point_row(law, prior, flow, dt, end, observed_silence, tail, &mut measure)?;
         let escaped = measure.escaped();
         let approximation = measure.approximated();
@@ -5376,6 +5389,7 @@ impl Model {
         let memo = SourceRowMemo::default();
         // Unfilled sweeps are pooled only where their error has an account.
         let pooled = measure.pools();
+        let observed_public = measure.observes_public();
         let (start, rate, start_escaped) =
             self.uniformization_start(law, prior, flow, dt, observed_silence, &memo)?;
         if start_escaped.upper > 0.0 {
@@ -5405,7 +5419,7 @@ impl Model {
             Ok(())
         }, |measure, current, uniform, departure_upper| {
             let mut next = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
-            let (projected, approximated) = self.visit_joint_point_row_memo(law, &current, flow, uniform, end, observed_silence, pooled, &memo, |_, branch| {
+            let (projected, approximated) = self.visit_joint_point_row_memo(law, &current, flow, uniform, end, observed_silence, pooled, observed_public, &memo, |_, branch| {
                 if branch.pending.len() > law.maximum_pending {
                     return next.escape(qvi::cell_enclosure::Interval::point(branch.mass));
                 }
@@ -5447,6 +5461,7 @@ impl Model {
         &self, law: &JointLaw, prior: &JointPosterior, flow: &str, uniform: f64, end: f64,
         observed_silence: bool,
         pool_unfilled: bool,
+        observed_public: bool,
         memo: &SourceRowMemo,
         mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
     ) -> Result<(qvi::cell_enclosure::Interval, f64)> {
@@ -5512,7 +5527,7 @@ impl Model {
                 let cache = memo.successors.borrow().len() < law.maximum_branches;
                 qvi::profile::tally(qvi::profile::Stage::PhysicalRowGenerated);
                 let mut destinations = Vec::new();
-                let (rate, pooled) = self.visit_off_diagonal(law, flow, &unit, i, 1.0, end, observed_silence, pool_unfilled, rows, |next| {
+                let (rate, pooled) = self.visit_off_diagonal(law, flow, &unit, i, 1.0, end, observed_silence, pool_unfilled, observed_public, rows, |next| {
                     if cache {
                         destinations.push(next.clone());
                     }
@@ -5531,12 +5546,21 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     fn visit_off_diagonal(
         &self, law: &JointLaw, flow: &str, source: &JointBranch, i: usize, dt: f64,
-        end: f64, observed_silence: bool, pool_unfilled: bool, rows: &SourceRates,
+        end: f64, observed_silence: bool, pool_unfilled: bool, observed_public: bool, rows: &SourceRates,
         mut emit: impl FnMut(JointBranch) -> Result<()>,
     ) -> Result<(qvi::cell_enclosure::Interval, f64)> {
         let f = self.joint_flow(&source.state, flow)?;
         let rates_at = &source.state.coordinates;
-        let hidden = self.joint_hidden_jumps(law, flow, source, rates_at, Some(rows), i, dt, end, pool_unfilled, |next, _, _, _| {
+        // Observation-driven public market: on a covered interval a public
+        // sweep is an observed event (killed by silence, applied at its
+        // receipt by `observed_public_sweep`); uncovered, it stays hidden
+        // but births no anonymous receipt.
+        let public = match (observed_public, observed_silence) {
+            (false, _) => PublicSweeps::Hidden,
+            (true, true) => PublicSweeps::Observed,
+            (true, false) => PublicSweeps::Unreported,
+        };
+        let hidden = self.joint_hidden_jumps(law, flow, source, rates_at, Some(rows), i, dt, end, pool_unfilled, public, |next, _, _, _| {
             emit(next)
         })?;
         // No source coverage: emissions do not kill mass. Use the same
@@ -5605,9 +5629,11 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     fn live_sweep_jumps(
         &self, law: &JointLaw, params: &super::market::FifoParameters, branch: &JointBranch,
-        rates_at: &[f64], theta: usize, dt: f64, end: f64, pool_unfilled: bool,
+        rates_at: &[f64], theta: usize, dt: f64, end: f64, pool_unfilled: bool, unreported: bool,
         mut emit: impl FnMut(JointBranch, Option<(&str, Option<SweepQuantity>)>, f64, f64) -> Result<()>,
     ) -> Result<(qvi::cell_enclosure::Interval, f64)> {
+        // An unreported sweep (uncovered interval) has no later public receipt.
+        let public_label = |label: &String| (!unreported).then(|| label.clone());
         use qvi::cell_enclosure::Interval;
         let mut escaped = Interval::point(0.0);
         // Rate of the L1 mass by which pooled successors may differ from the
@@ -5706,7 +5732,7 @@ impl Model {
                                 reset.shift[params.loss_axis] = -(transport.state.inventory_lots.unsigned_abs() as f64) * params.reserve_per_lot;
                             }
                             let binding = PhysicalEventBinding { mode: branch.state.mode, flow: params.flow.clone(),
-                                label: label.clone(), public_label: Some(label.clone()), sweep: Some(SweepQuantity {
+                                label: label.clone(), public_label: public_label(&label), sweep: Some(SweepQuantity {
                                     channel, side: -side, lower, upper
                                 }), completion: None, fill_legs: legs, destination_slots: transport.destination_slots,
                                 destination_commands: transport.destination_commands, effect_guard: vec![],
@@ -5765,7 +5791,7 @@ impl Model {
                         reset.shift[axis] = beta * g_bar;
                     }
                     let binding = PhysicalEventBinding { mode: branch.state.mode, flow: params.flow.clone(),
-                        label: label.clone(), public_label: Some(label.clone()), sweep: Some(SweepQuantity {
+                        label: label.clone(), public_label: public_label(&label), sweep: Some(SweepQuantity {
                             channel, side: -side, lower, upper
                         }), completion: None, fill_legs: vec![], destination_slots: transport.destination_slots,
                         destination_commands: transport.destination_commands, effect_guard: vec![],
@@ -5797,6 +5823,7 @@ impl Model {
         dt: f64,
         end: f64,
         pool_unfilled: bool,
+        public: PublicSweeps,
         mut emit: impl FnMut(
             JointBranch,
             Option<(&str, Option<SweepQuantity>)>,
@@ -5830,7 +5857,9 @@ impl Model {
         }
         let fifo = law.fifo.as_ref().filter(|params| params.flow == flow);
         let (escaped, approximation) = match fifo {
-            Some(params) => self.live_sweep_jumps(law, params, source, rates_at, i, dt, end, pool_unfilled, &mut emit)?,
+            Some(_) if public == PublicSweeps::Observed => (qvi::cell_enclosure::Interval::point(0.0), 0.0),
+            Some(params) => self.live_sweep_jumps(law, params, source, rates_at, i, dt, end, pool_unfilled,
+                public == PublicSweeps::Unreported, &mut emit)?,
             None => (qvi::cell_enclosure::Interval::point(0.0), 0.0),
         };
         let mut enabled = Vec::new();
@@ -5954,6 +5983,106 @@ impl JointBranch {
 }
 
 impl Model {
+    /// Observation-driven public market (final design §3, §5.2): a public
+    /// trade is the sweep itself, applied at its receipt to every branch and
+    /// hidden hypothesis with its exact side and quantity: the FIFO map of
+    /// that quantity on the branch's resting orders, the exact Hawkes memory
+    /// jump beta * g(q), and the event density scale * lambda_c(x) * P(q).
+    /// No anonymous receipt is born; own fills keep their private delivery.
+    fn observed_public_sweep(
+        &self,
+        law: &JointLaw,
+        params: &super::market::FifoParameters,
+        prior: &JointPosterior,
+        label: &str,
+        trade: &crate::facts::PublicTrade,
+        mut emit: impl FnMut(JointBranch) -> Result<()>,
+    ) -> Result<()> {
+        if trade.quantity <= 0 || trade.quantity % law.lot_atoms != 0 {
+            return Err("public trade quantity is not a whole lot".into());
+        }
+        let q = trade.quantity / law.lot_atoms;
+        // Channel 0 ("tb") consumes bids and reports side +1; channel 1
+        // ("ts") consumes asks and reports side -1 (`live_sweep_jumps`).
+        let (channel, side) = match trade.side {
+            1 => (0usize, -1i8),
+            -1 => (1usize, 1i8),
+            _ => return Err("public trade side is not a sweep side".into()),
+        };
+        let field = params.rates.get(channel).ok_or("public FIFO channel absent")?;
+        let [Nonlinear::HawkesMark { parameters, memory_axes, .. }] = field.nonlinear.as_slice() else {
+            return Err("public FIFO intensity has no Hawkes source".into());
+        };
+        let marks = &law.sweep_marks[channel];
+        let mark = marks.quantity_interval_mass_below_range(0, q, Some(q))?;
+        if !(mark > 0.0) {
+            return Ok(());
+        }
+        let strength = parameters.channels.get(channel).ok_or("FIFO source absent")?.excitation_strength(q)?;
+        for branch in &prior.branches {
+            for (i, pi) in branch.theta.probabilities()?.into_iter().enumerate() {
+                if pi == 0.0 {
+                    continue;
+                }
+                qvi::check_decision_deadline()?;
+                let source = self.joint_point(branch, i, positive_product(branch.mass, pi)?)?;
+                let scale = law.intensity_scales.get(i).copied().unwrap_or(1.0);
+                let intensity = nonnegative_joint(field.at(&source.state.coordinates)?)?;
+                let rate = nonnegative_joint((mark * scale) * intensity)?;
+                if rate == 0.0 {
+                    continue;
+                }
+                let positions = source.resting_positions(law, params, side, i)?;
+                let thresholds: Vec<_> = positions.iter().map(|p| (p.ahead, p.remaining)).collect();
+                let mut allocation = None;
+                super::market::visit_fifo_allocations(&thresholds, q, Some(q), params.maximum_outcomes.max(1), marks,
+                    |lower, upper, fills| {
+                        if lower != q || upper != Some(q) || allocation.is_some() {
+                            return Err("observed sweep has no single FIFO allocation".into());
+                        }
+                        allocation = Some(fills);
+                        Ok(())
+                    })?;
+                let fills = allocation.ok_or("observed sweep has no FIFO allocation")?;
+                let mut lots = Vec::new();
+                let mut legs = Vec::new();
+                for (order, quantity) in positions.iter().zip(fills) {
+                    if quantity == 0 { continue; }
+                    lots.push((order.slot, quantity, order.command));
+                    legs.push(NotificationLeg { slot: order.slot, command: order.command,
+                        quantity_atoms: quantity.checked_mul(law.lot_atoms).ok_or("FIFO quantity overflow")?,
+                        price_offset_atoms: 0 });
+                }
+                let mut transport = source.execution_transport(law)?;
+                transport.apply_sweep(side, &lots)?;
+                let mode = if lots.is_empty() {
+                    source.state.mode
+                } else {
+                    law.transport_destinations(&transport.state).next().ok_or("FIFO destination absent")?
+                };
+                let mut reset = transport.price_reset(law, source.state.mode, mode, self.dimension)?;
+                for (&axis, &beta) in memory_axes[channel].iter().zip(&parameters.beta) {
+                    reset.shift[axis] = beta * strength;
+                }
+                if !legs.is_empty() {
+                    reset.shift[params.loss_axis] = -(transport.state.inventory_lots.unsigned_abs() as f64) * params.reserve_per_lot;
+                }
+                let binding = PhysicalEventBinding { mode: source.state.mode, flow: params.flow.clone(),
+                    label: label.to_owned(), public_label: None, sweep: Some(SweepQuantity {
+                        channel, side: -side, lower: q, upper: Some(q)
+                    }), completion: None, fill_legs: legs, destination_slots: transport.destination_slots,
+                    destination_commands: transport.destination_commands, effect_guard: vec![],
+                    priority_guard: vec![], price_guard: vec![] };
+                for destination in self.joint_physical_path(law, &source, &binding, Some(transport.state),
+                    || law.sweep_reference(&binding), &reset, field, field, i, prior.time,
+                    positive_product(source.mass, rate)?)? {
+                    emit(destination)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn joint_public_emission(
         &self,
         law: &JointLaw,
@@ -6561,7 +6690,10 @@ impl Model {
                         if identity.receive_ns != trade.receive_ns {
                             return Err("aggregate trade and receipt clock differ".into());
                         }
-                        self.joint_public_emission(law, posterior, label, trade, emit)?;
+                        match law.fifo.as_ref() {
+                            Some(params) => self.observed_public_sweep(law, params, posterior, label, trade, emit)?,
+                            None => self.joint_public_emission(law, posterior, label, trade, emit)?,
+                        }
                     } else if let JointObservation::Other { label, .. } = observation {
                         for branch in &posterior.branches {
                             self.immediate_emissions(
@@ -10487,6 +10619,7 @@ impl Model {
         let mut measure = JointBranchMeasure::new(law.maximum_branches)
             .retain_bounded()
             .with_pooled_sweeps()
+            .with_observed_public()
             .at_stage("gap", end);
         self.accumulate_joint_point_row(law, prior, flow, dt, end, false, tail, &mut measure)?;
         let escaped = measure.escaped();
