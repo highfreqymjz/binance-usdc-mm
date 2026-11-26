@@ -1789,6 +1789,66 @@ fn scaled(rate: &Affine, factor: f64) -> Affine {
 
 /// The live orders of `side` in `mode`, by rank: (slot position in
 /// `mode.sides`, state).
+/// The execution states a public FIFO sweep reaches from `mode`. The
+/// sweep is parametric (`Model::live_sweep_jumps` allocates its quantity
+/// over the resting orders at run time), so its destinations are not
+/// compiled transitions; without them a fill reaches no catalog state
+/// ("FIFO destination absent") and every Post that can fill is omitted
+/// from valuation. A sweep consumes some of one side's orders completely
+/// and at most one more partly; every such outcome is visited, whatever
+/// the run-time queue order, so each reachable fill state is in the catalog
+/// (compiled, or a frontier row extended on demand).
+fn visit_fifo_fill_targets(
+    mode: &CatalogMode,
+    mut visit: impl FnMut(CatalogState) -> Result<()>,
+) -> Result<()> {
+    for side in [1i8, -1] {
+        let orders: Vec<(usize, i64)> = live(mode, side)
+            .into_iter()
+            .filter_map(|(slot, state)| match state {
+                SideState::Order { total_lots, filled_lots, .. } if total_lots > filled_lots => {
+                    Some((slot, total_lots - filled_lots))
+                }
+                _ => None,
+            })
+            .collect();
+        if orders.len() >= usize::BITS as usize {
+            return Err("FIFO fill closure exceeds construction capacity".into());
+        }
+        for full in 0u64..(1u64 << orders.len()) {
+            let mut fills: Vec<(usize, i64, Option<usize>)> = orders.iter().enumerate()
+                .filter(|(i, _)| full & (1 << i) != 0)
+                .map(|(_, &(slot, remaining))| (slot, remaining, None))
+                .collect();
+            let mut partials: Vec<Option<(usize, i64)>> = vec![None];
+            for (i, &(slot, remaining)) in orders.iter().enumerate() {
+                if full & (1 << i) == 0 {
+                    partials.extend((1..remaining).map(|lots| Some((slot, lots))));
+                }
+            }
+            for partial in partials {
+                if fills.is_empty() && partial.is_none() {
+                    continue;
+                }
+                let mut all = fills.clone();
+                if let Some((slot, lots)) = partial {
+                    all.push((slot, lots, None));
+                }
+                // Fill in slot order: apply_sweep's state does not depend on it.
+                all.sort_unstable();
+                let mut transport = CatalogTransport::from_mode(mode);
+                // An order whose remaining volume is not executable in this
+                // state (an unconfirmed placement) cannot fill: skip it.
+                if transport.apply_sweep(side, &all).is_ok() {
+                    visit(transport.state)?;
+                }
+            }
+            fills.clear();
+        }
+    }
+    Ok(())
+}
+
 fn live(mode: &CatalogMode, side: i8) -> Vec<(usize, SideState)> {
     mode.sides
         .iter()
@@ -3519,6 +3579,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
             ModeDrafts { actions: vec![], progress: vec![], physical: vec![], local: vec![] }
         } else {
             visit_terminal_targets(g, &mode, |state| addresses.intern(&state).map(|_| ()))?;
+            visit_fifo_fill_targets(&mode, |state| addresses.intern(&state).map(|_| ()))?;
             let drafts = operator.drafts(&mode)?;
             transitions += drafts.actions.len() + drafts.progress.len()
                 + drafts.physical.len() + drafts.local.len();
