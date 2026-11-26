@@ -193,6 +193,12 @@ pub struct Program {
     pub identity: Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract: Option<crate::contracts::Contract>,
+    /// Declared fee assumption of a no-account public Shadow
+    /// (`Generator::declared_fee_schedule`): the model values fills at it
+    /// only when `contract` has no account schedule. Not part of the
+    /// contract or of `contract_hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_fee_schedule: Option<crate::contracts::FeeSchedule>,
     pub feature_version: String,
     pub observation_version: String,
     pub calibration_version: String,
@@ -481,17 +487,15 @@ pub fn truncated_axes(model: &Model, domain: &qvi::Domain) -> Vec<usize> {
 /// so is any fill without a fee schedule: the model's fees must be the
 /// contract's. The schedule (with its version) is inside the contract
 /// fingerprint, so the artifact identity changes with it.
+/// Fill legs priced at the model's valuation fees (`Program::valuation_fees`).
 fn contract_fills(
-    contract: &crate::contracts::Contract,
+    fees: Option<&crate::contracts::FeeSchedule>,
     fills: &[super::wealth::FillLeg],
 ) -> Result<Vec<super::wealth::FillLeg>> {
     if fills.is_empty() {
         return Ok(Vec::new());
     }
-    let schedule = contract
-        .fee_schedule
-        .as_ref()
-        .ok_or("model fills require the contract fee schedule")?;
+    let schedule = fees.ok_or("model fills require an account fee schedule or a declared Shadow assumption")?;
     fills
         .iter()
         .map(|fill| {
@@ -516,6 +520,7 @@ fn contract_fills(
         })
         .collect()
 }
+
 fn flow_mut<'a>(model: &'a mut Model, mode: usize, id: &str) -> Result<&'a mut FlowSpec> {
     model
         .modes
@@ -525,6 +530,25 @@ fn flow_mut<'a>(model: &'a mut Model, mode: usize, id: &str) -> Result<&'a mut F
 }
 type EdgeDisplacements<'a> = std::collections::BTreeMap<(usize, &'a str, &'a str), (i8, f64)>;
 impl Program {
+    /// Fees the model values fills and exits at: the contract's account
+    /// schedule, or else the declared Shadow assumption, validated.
+    pub fn valuation_fees(&self) -> Result<&crate::contracts::FeeSchedule> {
+        let contract = self.contract.as_ref().ok_or("model fees require the contract")?;
+        match (&contract.fee_schedule, &self.declared_fee_schedule) {
+            (Some(account), None) => Ok(account),
+            (None, Some(declared)) => {
+                declared.validate()?;
+                if declared.instrument != contract.identity.instrument
+                    || declared.account != contract.identity.account
+                {
+                    return Err("declared Shadow fee assumption names another contract".into());
+                }
+                Ok(declared)
+            }
+            (Some(_), Some(_)) => Err("an account fee schedule leaves no room for a declared assumption".into()),
+            (None, None) => Err("model fees need an account schedule or a declared Shadow assumption".into()),
+        }
+    }
     pub fn model(&self) -> Result<Model> {
         self.model_on(&self.domain)
     }
@@ -659,8 +683,9 @@ impl Program {
                 .map(|state: &super::parametric::CatalogMode| state.inventory_lots)
                 .ok_or_else(|| "local wealth path outside joint execution catalog".into())
         };
+        let fees = self.valuation_fees().ok();
         for (mode, rows) in model.modes.iter_mut().zip(attachments) {
-            compiler.compile(mode, self.contract.as_ref(), rows, &inventory)?;
+            compiler.compile(mode, self.contract.as_ref(), fees, rows, &inventory)?;
         }
         for &axis in &self.edge_taper {
             let values = domain
@@ -732,10 +757,7 @@ impl Program {
             .contract
             .as_ref()
             .ok_or("edge wealth requires the contract")?;
-        let schedule = contract
-            .fee_schedule
-            .as_ref()
-            .ok_or("edge wealth requires the contract fee schedule")?;
+        let schedule = self.valuation_fees()?;
         let rate = |liquidity: super::wealth::Liquidity| {
             let millibp = match liquidity {
                 super::wealth::Liquidity::Maker => schedule.maker_fee_millibp,
@@ -929,14 +951,7 @@ impl Program {
             .edge_accounting
             .as_ref()
             .ok_or("edge wealth requires edge_accounting")?;
-        let contract = self
-            .contract
-            .as_ref()
-            .ok_or("edge wealth requires the contract")?;
-        let schedule = contract
-            .fee_schedule
-            .as_ref()
-            .ok_or("edge wealth requires the contract fee schedule")?;
+        let schedule = self.valuation_fees()?;
         let taker = (schedule.taker_fee_millibp as f64
             / crate::contracts::FEE_RATE_DENOMINATOR as f64)
             .max(0.0);
