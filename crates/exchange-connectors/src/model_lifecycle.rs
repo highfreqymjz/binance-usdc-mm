@@ -1452,7 +1452,7 @@ pub(crate) fn return_freed_memory() {
         libc::malloc_trim(0);
     }
 }
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     // Fitting and assembly never compete with the single writer for a core
     // at equal priority. Linux applies the nice value to the calling thread.
     #[cfg(target_os = "linux")]
