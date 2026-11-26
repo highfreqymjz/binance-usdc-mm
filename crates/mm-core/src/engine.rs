@@ -1892,18 +1892,47 @@ impl State {
             free_margin: marked.free_margin,
         })
     }
+    /// Whether this Core values a public Shadow against the conditional
+    /// account: no execution capability exists in its contract (it cannot
+    /// send anything) and no account health was ever observed. Its ledger
+    /// then holds no account cash, so its trading wealth is the change from
+    /// the conditional equity E_ref the valuation anchors on
+    /// (`conditional_public_reference`), not the equity itself.
+    pub fn conditional_public_account(&self) -> bool {
+        let caps = &self.config.contract.capabilities;
+        !(caps.post_only || caps.cancel || caps.amend_loses_priority
+            || caps.reduce_only_limit || caps.reduce_only_market)
+            && self.health.is_none()
+            && self.safety.health.is_none()
+    }
+    /// Wealth the loss limits compare with E_ref: the account's trading
+    /// wealth, or for a conditional public account E_ref plus its change.
+    /// A Core that can send, or has seen its account, is never anchored.
+    fn loss_wealth(&self, trading_wealth: i128) -> Result<i128> {
+        if self.conditional_public_account() {
+            self.config
+                .mandate
+                .utility
+                .reference_equity_product_atoms
+                .checked_add(trading_wealth)
+                .ok_or_else(|| "conditional wealth overflow".into())
+        } else {
+            Ok(trading_wealth)
+        }
+    }
     /// Loss already consumed at `mark`: it ratchets up and is never
     /// replenished (`Safety::consumed_loss`).
     fn consume_loss_at(&mut self, mark: i64) -> Result<()> {
+        let wealth = self.loss_wealth(
+            self.ledger
+                .trading_wealth(mark, self.config.contract.money_decimals)?,
+        )?;
         let loss = self
             .config
             .mandate
             .utility
             .reference_equity_product_atoms
-            .checked_sub(
-                self.ledger
-                    .trading_wealth(mark, self.config.contract.money_decimals)?,
-            )
+            .checked_sub(wealth)
             .ok_or("loss overflow")?
             .max(0);
         self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
@@ -3562,7 +3591,7 @@ impl State {
             let price = mark.price_atoms;
             let contract = &self.config.contract;
             let liquidation_loss = (|| -> Result<i128> {
-                let wealth = self.ledger.trading_wealth(price, contract.money_decimals)?;
+                let wealth = self.loss_wealth(self.ledger.trading_wealth(price, contract.money_decimals)?)?;
                 let loss = self
                     .config
                     .mandate
@@ -4584,9 +4613,10 @@ impl State {
                         self.safety.health = None;
                     }
                 }
-                let wealth = self
-                    .ledger
-                    .trading_wealth(mark.price_atoms, self.config.contract.money_decimals)?;
+                let wealth = self.loss_wealth(
+                    self.ledger
+                        .trading_wealth(mark.price_atoms, self.config.contract.money_decimals)?,
+                )?;
                 let loss = self
                     .config
                     .mandate
