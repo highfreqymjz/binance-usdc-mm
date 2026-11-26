@@ -198,6 +198,14 @@ enum Mode {
         #[arg(long)]
         note: String,
     },
+    /// Diagnostic, offline: replay a core WAL and time the filter stages
+    /// from model install for `frames` evidence frames.
+    WalProfile {
+        #[arg(long)]
+        wal: PathBuf,
+        #[arg(long, default_value_t = 50)]
+        frames: u64,
+    },
     /// Check retained WAL frame hashes and stored checkpoint anchors.
     WalVerify {
         #[arg(long)]
@@ -781,6 +789,61 @@ fn run_cli(cli: Cli) -> Result<()> {
                 note,
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)
+        }
+        Mode::WalProfile { wal, frames } => {
+            const DONE: &str = "profile frames reached";
+            let mut started: Option<std::time::Instant> = None;
+            let mut last = std::time::Instant::now();
+            let mut seen = 0u64;
+            let mut install_seq = 0u64;
+            let mut rows = Vec::new();
+            let result = mm_core::engine::Engine::inspect_history(
+                wal, cli.maximum_bytes, mm_core::journal::TailPolicy::Strict,
+                |sequence, before, event, after| {
+                    if started.is_none() && after.continuous_state.is_some() && before.continuous_state.is_none() {
+                        mm_core::joint::qvi::profile::reset_stages();
+                        started = Some(std::time::Instant::now());
+                        last = std::time::Instant::now();
+                        install_seq = sequence;
+                        eprintln!("model installed at record {sequence}");
+                    }
+                    if started.is_some() {
+                        let b = before.joint_frame_coverage.as_ref().map(|c| c.routes.values().sum::<u64>()).unwrap_or(0);
+                        let a = after.joint_frame_coverage.as_ref().map(|c| c.routes.values().sum::<u64>()).unwrap_or(0);
+                        if a > b {
+                            seen += 1;
+                            let l = after.continuous_likelihood.as_ref();
+                            rows.push(serde_json::json!({
+                                "record": sequence,
+                                "seconds": last.elapsed().as_secs_f64(),
+                                "log_likelihood": l.map(|l| l.log_likelihood),
+                                "escaped_tail": l.and_then(|l| l.operator_error.escaped_tail),
+                                "transition": l.and_then(|l| l.operator_error.transition),
+                                "upper_odds": l.and_then(|l| l.support_projection.as_ref().and_then(|p| p.upper_odds)),
+                            }));
+                            last = std::time::Instant::now();
+                            if seen % 5 == 0 {
+                                eprintln!("frames {seen} at record {sequence}, {:.1} s", started.unwrap().elapsed().as_secs_f64());
+                            }
+                            if seen >= *frames { return Err(DONE.into()); }
+                        }
+                        if std::env::var_os("MM_DIAG_EVENTS").is_some() {
+                            let kind = serde_json::to_value(event).ok().and_then(|v| v.as_object().and_then(|o| o.keys().next().cloned())).unwrap_or_default();
+                            let t = after.continuous_likelihood.as_ref().map(|l| l.time);
+                            eprintln!("rec {sequence} {kind} t={t:?} frame={}", a > b);
+                        }
+                        if after.model_fault.is_some() && before.model_fault.is_none() {
+                            eprintln!("model fault at record {sequence}: {:?}", after.model_fault);
+                        }
+                    }
+                    Ok(())
+                });
+            if let Err(reason) = &result && reason.to_string() != DONE { eprintln!("replay stopped: {reason}"); }
+            let elapsed = started.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+            let stages: Vec<_> = mm_core::joint::qvi::profile::take_stages().into_iter()
+                .map(|(s, t)| serde_json::json!([format!("{s:?}"), t.calls, t.nanoseconds as f64 / 1e9])).collect();
+            write_json(&mut std::io::stdout().lock(), &serde_json::json!({
+                "install_record": install_seq, "frames": seen, "seconds": elapsed, "stages": stages, "rows": rows}))
         }
         Mode::WalVerify { wal } => {
             let report = mm_core::engine::Engine::verify_offline(wal, cli.maximum_bytes)?;
