@@ -204,6 +204,11 @@ impl JointPosterior {
 pub(super) struct JointBranchMeasure {
     contexts: BTreeMap<Vec<u8>, ConditionalGroup>,
     context_key: Vec<u8>,
+    /// The execution context `context_key` currently serializes. Successive
+    /// inserts mostly come from one source branch and share it; an equal
+    /// context reuses the key instead of serializing it again (JSON keys
+    /// were a large share of the live filter's CPU on shadow-b1).
+    keyed: Option<ExecutionContext>,
     physical_key: PhysicalKey,
     len: usize,
     maximum: usize,
@@ -220,6 +225,7 @@ impl JointBranchMeasure {
         Self {
             contexts: BTreeMap::new(),
             context_key: Vec::new(),
+            keyed: None,
             physical_key: PhysicalKey::default(),
             len: 0,
             maximum,
@@ -383,21 +389,43 @@ impl JointBranchMeasure {
                 .covariance
                 .extend(covariance.values.iter().map(|v| v.to_bits()));
         }
-        self.context_key.clear();
-        serde_json::to_writer(
-            &mut self.context_key,
-            &ExecutionKey {
-                execution,
-                path_risk,
-                pending: PendingKey(pending),
-                order_keys,
-                commands,
-                command_effects,
-                order_priority,
+        let same = self.keyed.as_ref().is_some_and(|k| {
+            k.next_priority == *next_priority
+                && k.execution == *execution
+                && k.path_risk == *path_risk
+                && k.pending == *pending
+                && k.order_keys == *order_keys
+                && k.commands == *commands
+                && k.command_effects == *command_effects
+                && k.order_priority == *order_priority
+        });
+        if !same {
+            self.context_key.clear();
+            serde_json::to_writer(
+                &mut self.context_key,
+                &ExecutionKey {
+                    execution,
+                    path_risk,
+                    pending: PendingKey(pending),
+                    order_keys,
+                    commands,
+                    command_effects,
+                    order_priority,
+                    next_priority: *next_priority,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            self.keyed = Some(ExecutionContext {
+                execution: execution.clone(),
+                path_risk: path_risk.clone(),
+                pending: pending.clone(),
+                order_keys: order_keys.clone(),
+                commands: commands.clone(),
+                command_effects: command_effects.clone(),
+                order_priority: order_priority.clone(),
                 next_priority: *next_priority,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+            });
+        }
 
         if let Some(group) = self.contexts.get_mut(&self.context_key) {
             // The key is lossless on validated path resources. JSON maps
