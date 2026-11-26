@@ -564,6 +564,7 @@ impl JointKernel<'_> {
             Some(JointSupportProjection {
                 upper_odds: Some(Interval::point(escaped).div_positive(retained_mass)?.upper),
                 public_count_ceiling: None,
+                approximation_odds: 0.0,
             })
         } else {
             None

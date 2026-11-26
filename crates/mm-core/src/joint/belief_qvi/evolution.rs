@@ -299,6 +299,7 @@ impl JointKernel<'_> {
                         None if omitted_support => Some(JointSupportProjection {
                             upper_odds: None,
                             public_count_ceiling: None,
+                            approximation_odds: 0.0,
                         }),
                         None => None,
                     };
@@ -636,7 +637,7 @@ impl JointKernel<'_> {
                 DiffusionMode::Gaussian => used_gaussian = true,
                 DiffusionMode::Cubature => used_cubature = true,
             }
-            let (mut next, point_escape) = if support.is_some() {
+            let (mut next, point_escape, approximation) = if support.is_some() {
                 self.model.bounded_joint_point_step(
                     self.law,
                     &endpoint,
@@ -647,14 +648,13 @@ impl JointKernel<'_> {
                     self.propagation.tolerance,
                 )?
             } else {
-                let (next, escaped) = if unobserved {
+                if unobserved {
                     self.model
                         .joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time, self.propagation.tolerance)?
                 } else {
                     self.model
                         .joint_silent_step_with(self.law, &endpoint, flow, dt, next_time, self.propagation.tolerance)?
-                };
-                (next, escaped)
+                }
             };
             let retained = represented_mass(&next.branches)?;
             // The missing continuous paths see a stochastic or killed point
@@ -670,10 +670,10 @@ impl JointKernel<'_> {
             let escaped = point_escape.add(continuous_escape)?;
             let mass_interval = retained.add(escaped)?;
             if let Some(projection) = &mut support {
-                projection.advance(escaped, retained)?;
-            } else if escaped.upper > 0.0 {
+                projection.advance(escaped, retained, approximation)?;
+            } else if escaped.upper > 0.0 || approximation > 0.0 {
                 let mut projection = JointSupportProjection::start(&posterior)?;
-                projection.advance(escaped, retained)?;
+                projection.advance(escaped, retained, approximation)?;
                 support = Some(projection);
             }
             // The escape terms are valid but loose upper bounds (the birth

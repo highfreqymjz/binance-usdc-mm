@@ -3362,6 +3362,7 @@ impl Artifact {
             let unknown_support = super::belief_qvi::JointSupportProjection {
                 upper_odds: None,
                 public_count_ceiling: None,
+                approximation_odds: 0.0,
             };
             transition.support_projection = Some(unknown_support);
             let mut error = super::belief_qvi::JointOperatorError::from_projection(Some(unknown_support));

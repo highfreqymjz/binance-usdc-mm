@@ -1124,6 +1124,18 @@ pub struct JointSupportProjection {
     /// count, as can arise after continuous-time births outside an FSP domain.
     #[serde(deserialize_with = "required_joint_option")]
     pub public_count_ceiling: Option<u64>,
+    /// Upper bound on the L1 mass of the signed difference between the
+    /// represented and the exact measure from pooled approximations
+    /// (`JointBranchMeasure::approximate`), relative to the represented
+    /// retained mass. Unlike `upper_odds` the represented mass is not a
+    /// lower bound of the exact one; `probability_upper` treats it on both
+    /// sides. Zero without an approximation.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub approximation_odds: f64,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 #[derive(Clone, Copy)]
@@ -1149,17 +1161,20 @@ impl JointSupportProjection {
         Ok(Self {
             upper_odds: Some(0.0),
             public_count_ceiling: Some(ceiling),
+            approximation_odds: 0.0,
         })
     }
 
     pub(super) fn is_complete(self) -> bool {
-        self.upper_odds == Some(0.0)
+        self.upper_odds == Some(0.0) && self.approximation_odds == 0.0
     }
 
     pub(crate) fn validate(self) -> Result<()> {
         if self
             .upper_odds
             .is_some_and(|odds| !odds.is_finite() || odds < 0.0)
+            || !self.approximation_odds.is_finite()
+            || self.approximation_odds < 0.0
         {
             return Err("invalid escaped-support odds".into());
         }
@@ -1173,6 +1188,18 @@ impl JointSupportProjection {
         let Some(odds) = self.upper_odds else {
             return Ok(1.0);
         };
+        let a = self.approximation_odds;
+        if a > 0.0 {
+            // Exact measure mu, represented nu (mass Z_hat): ||mu - nu||_1 <=
+            // e + d (omitted e, approximation d), and for nonnegative
+            // measures TV(mu/Z, nu/Z_hat) <= ||mu - nu||_1 / max(Z, Z_hat),
+            // with Z >= Z_hat + e - d. In odds of Z_hat: (o + a) / max(1, 1 + o - a).
+            let one = Interval::point(1.0);
+            let numerator = Interval::point(odds).add(Interval::point(a))?;
+            let floor = one.add(Interval::point(odds))?.sub(Interval::point(a))?;
+            let denominator = Interval { lower: floor.lower.max(1.0), upper: floor.upper.max(1.0) };
+            return Ok(numerator.div_positive(denominator)?.upper.clamp(0.0, 1.0));
+        }
         if odds == 0.0 {
             return Ok(0.0);
         }
@@ -1189,12 +1216,12 @@ impl JointSupportProjection {
         Ok(upper.clamp(0.0, 1.0))
     }
 
-    pub(super) fn advance(&mut self, escaped: Interval, retained: Interval) -> Result<()> {
+    pub(super) fn advance(&mut self, escaped: Interval, retained: Interval, approximation: f64) -> Result<()> {
         // Each finite point row permits at most one new public notification.
         self.public_count_ceiling = self
             .public_count_ceiling
             .and_then(|count| count.checked_add(1));
-        self.reweight(Some(1.0), escaped, retained)
+        self.reweight(Some(1.0), escaped, retained, approximation)
     }
 
     pub(super) fn reweight(
@@ -1202,15 +1229,45 @@ impl JointSupportProjection {
         likelihood_upper: Option<f64>,
         escaped: Interval,
         retained: Interval,
+        approximation: f64,
     ) -> Result<()> {
         self.validate()?;
         escaped.validate()?;
         retained.validate()?;
         if escaped.lower < 0.0
             || retained.lower < 0.0
+            || !approximation.is_finite()
+            || approximation < 0.0
             || likelihood_upper.is_some_and(|bound| !bound.is_finite() || bound < 0.0)
         {
             return Err("invalid projection mass or likelihood bound".into());
+        }
+        // The signed approximation is carried like omitted mass through the
+        // likelihood (|L * delta| <= L_upper |delta|), but kept apart: it is
+        // two-sided at `probability_upper`.
+        if self.approximation_odds > 0.0 || approximation > 0.0 {
+            let carried = match likelihood_upper {
+                Some(bound) => Some(Interval::point(self.approximation_odds).mul(Interval::point(bound))?
+                    .add(Interval::point(approximation))?),
+                None if self.approximation_odds == 0.0 => Some(Interval::point(approximation)),
+                None => None,
+            };
+            match carried {
+                Some(mass) if retained.lower > 0.0 => {
+                    self.approximation_odds = mass.div_positive(Interval::point(retained.lower))?.upper;
+                    if !self.approximation_odds.is_finite() {
+                        self.upper_odds = None;
+                        self.approximation_odds = 0.0;
+                        return Ok(());
+                    }
+                }
+                _ => {
+                    // No bound: the whole posterior is unqualified.
+                    self.upper_odds = None;
+                    self.approximation_odds = 0.0;
+                    return Ok(());
+                }
+            }
         }
         let omitted = match (self.upper_odds, likelihood_upper) {
             (Some(0.0), _) | (_, Some(0.0)) => Some(escaped),
