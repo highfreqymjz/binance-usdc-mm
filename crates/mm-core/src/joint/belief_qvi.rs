@@ -9200,6 +9200,17 @@ impl JointKernel<'_> {
                 *escaped_mass += sub_escaped;
                 survivor = silent;
                 inner = inner_next;
+                // Once the silent mass is below the release's numerical
+                // tolerance, the rest of the interval carries no more than
+                // that mass: it is omitted (a true submeasure cut, one-sided,
+                // charged to the escaped mass) instead of being propagated
+                // to the review time. Under the observation-driven public
+                // law silence decays at the public trade rate, so this ends
+                // the integration within milliseconds, not at the review.
+                if survival_mass <= self.propagation.tolerance {
+                    *escaped_mass = super::numeric::nonnegative_add_upper(*escaped_mass, survival_mass)?;
+                    return Ok(outcomes);
+                }
             }
             // The count of outcomes is the Bellman solver's resource
             // (`SparseOptions::maximum_outcomes`, a budget leaf when it is
