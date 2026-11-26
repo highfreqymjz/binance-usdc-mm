@@ -186,6 +186,14 @@ pub struct Channel {
     pub marks: MarkLaw,
 }
 impl Channel {
+    pub(super) fn baseline(&self, features: &[f64]) -> Result<f64> {
+        let predictor: f64 = self.weights.iter().zip(features).map(|(w, x)| w * x).sum();
+        if !predictor.is_finite() {
+            return Err("baseline linear predictor overflow".into());
+        }
+        Ok(self.cap * sigmoid(predictor))
+    }
+
     pub fn excitation_strength(&self, lots: i64) -> Result<f64> {
         if lots < 1 || !self.mark_scale.is_finite() || self.mark_scale <= 0.0 {
             return Err("invalid excitation quantity or scale".into());
@@ -626,13 +634,7 @@ impl Parameters {
         }
         self.channels
             .iter()
-            .map(|c| {
-                let x: f64 = c.weights.iter().zip(features).map(|(w, x)| w * x).sum();
-                if !x.is_finite() {
-                    return Err("baseline linear predictor overflow".into());
-                }
-                Ok(c.cap * sigmoid(x))
-            })
+            .map(|channel| channel.baseline(features))
             .collect()
     }
 }
@@ -787,13 +789,18 @@ impl Memory {
         if !time.is_finite() || time < self.time {
             return Err("invalid memory/time or kernel version".into());
         }
-        for row in &mut self.h {
-            for (h, b) in row.iter_mut().zip(&p.beta) {
-                *h *= (-b * (time - self.time)).exp();
+        let dt = time - self.time;
+        self.apply_decay(time, p.beta.iter().map(|beta| (-beta * dt).exp()));
+        Ok(())
+    }
+
+    fn apply_decay(&mut self, end: f64, decay: impl Iterator<Item = f64>) {
+        for (basis, factor) in decay.enumerate() {
+            for channel in &mut self.h {
+                channel[basis] *= factor;
             }
         }
-        self.time = time;
-        Ok(())
+        self.time = end;
     }
     /// Bound the effect of a declared initial memory error after the same
     /// subsequent observed events under the same basis. This is an intensity
@@ -1054,7 +1061,7 @@ impl Memory {
         let integrals: Vec<_> = p.beta.iter().map(|beta| -(-beta * dt).exp_m1()).collect();
         for (row, on) in p.excitation.iter().zip(enabled) {
             if *on {
-                v = self.integrate_excitation(p, row, &integrals, v);
+                v = self.integrate_excitation(p, row, |basis| integrals[basis], v);
             }
         }
         if !v.is_finite() {
@@ -1062,10 +1069,16 @@ impl Memory {
         }
         Ok(v)
     }
-    fn integrate_excitation(&self, p: &Parameters, row: &[Vec<f64>], integrals: &[f64], mut value: f64) -> f64 {
+    fn integrate_excitation(
+        &self,
+        p: &Parameters,
+        row: &[Vec<f64>],
+        integral: impl Fn(usize) -> f64,
+        mut value: f64,
+    ) -> f64 {
         for (j, a) in row.iter().enumerate() {
             for (k, x) in a.iter().enumerate() {
-                value += x * self.h[j][k] * integrals[k] / p.beta[k];
+                value += x * self.h[j][k] * integral(k) / p.beta[k];
             }
         }
         value
@@ -1073,19 +1086,60 @@ impl Memory {
 
     /// Integrate each channel over the same interval using one baseline and decay basis.
     pub fn channel_compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
+        let mut values = p.baseline(features)?;
+        self.channel_compensators_into(p, end, &mut values)?;
+        Ok(values)
+    }
+
+    /// Reuse a baseline evaluated under the same law and left-limit features.
+    fn channel_compensators_into(
+        &self,
+        p: &Parameters,
+        end: f64,
+        values: &mut [f64],
+    ) -> Result<()> {
         self.validate(p)?;
         if !end.is_finite() || end < self.time {
             return Err("invalid exposure interval".into());
         }
         let dt = end - self.time;
         let integrals: Vec<_> = p.beta.iter().map(|beta| -(-beta * dt).exp_m1()).collect();
-        let mut values = p.baseline(features)?;
         for (value, row) in values.iter_mut().zip(&p.excitation) {
-            *value = self.integrate_excitation(p, row, &integrals, *value * dt);
-            if !value.is_finite() { return Err("integrated intensity overflow".into()); }
+            *value = self.integrate_excitation(p, row, |basis| integrals[basis], *value * dt);
+            if !value.is_finite() {
+                return Err("integrated intensity overflow".into());
+            }
         }
-        Ok(values)
+        Ok(())
     }
+
+    /// Use the same interval for the left-state compensator and the
+    /// endpoint memory. Compute exp and expm1 once per decay basis.
+    pub(super) fn compensate_and_advance(
+        &mut self,
+        p: &Parameters,
+        end: f64,
+        baseline: &mut [f64],
+    ) -> Result<()> {
+        self.validate(p)?;
+        if !end.is_finite() || end < self.time || baseline.len() != p.channels.len() {
+            return Err("invalid exposure interval".into());
+        }
+        let dt = end - self.time;
+        let factors: Vec<_> = p.beta.iter().map(|beta| {
+            let exponent = -beta * dt;
+            (exponent.exp(), -exponent.exp_m1())
+        }).collect();
+        for (value, row) in baseline.iter_mut().zip(&p.excitation) {
+            *value = self.integrate_excitation(p, row, |basis| factors[basis].1, *value * dt);
+            if !value.is_finite() {
+                return Err("integrated intensity overflow".into());
+            }
+        }
+        self.apply_decay(end, factors.into_iter().map(|(decay, _)| decay));
+        Ok(())
+    }
+
     pub fn excite(&mut self, p: &Parameters, event: usize, mark: &Mark) -> Result<()> {
         self.validate(p)?;
         let c = p.channels.get(event).ok_or("unknown event channel")?;
@@ -1409,5 +1463,181 @@ impl MarkContext {
             Some(b) => c.marks.bounded_log_probability(mark, b),
             None => Ok(c.marks.log_probability(mark)),
         }
+    }
+}
+
+#[cfg(test)]
+mod conditional_mark_tests {
+    use super::*;
+
+    #[test]
+    fn joint_decay_preserves_compensator_and_endpoint() {
+        let channel = Channel {
+            kind: EventKind::ConsumeAsk,
+            cap: 2.0,
+            weights: vec![0.1],
+            mark_scale: 10.0,
+            marks: MarkLaw {
+                bins: vec![],
+                tail_start: 1,
+                tail_probability: 1.0,
+                tail_success: 0.5,
+                tail_offset: 0,
+            },
+        };
+        let law = Parameters {
+            beta: vec![0.5, 500.0],
+            excitation: vec![
+                vec![vec![0.1, 0.2], vec![0.1, 0.0]],
+                vec![vec![0.0, 0.3], vec![0.2, 0.1]],
+            ],
+            channels: vec![channel.clone(), Channel { kind: EventKind::ConsumeBid, ..channel }],
+        };
+        let memory = Memory::from_state(&law, 0.0, vec![vec![3.0, 4.0], vec![1.0, 2.0]]).unwrap();
+        for end in [0.0, 1e-9, 0.4, 60.0] {
+            let mut reference = memory.clone();
+            let expected = reference.channel_compensators(&law, &[1.0], end).unwrap();
+            reference.advance(&law, end).unwrap();
+
+            let mut combined = memory.clone();
+            let mut baseline = law.baseline(&[1.0]).unwrap();
+            combined.compensate_and_advance(&law, end, &mut baseline).unwrap();
+            assert_eq!(baseline, expected);
+            assert_eq!(combined.h, reference.h);
+            assert_eq!(combined.time, reference.time);
+        }
+    }
+
+    #[test]
+    fn fixed_mark_mean_certificate_and_finite_root_horizon() {
+        let mut law = Parameters {
+            beta: vec![1.0],
+            excitation: vec![vec![vec![1.5]]],
+            channels: vec![Channel {
+                kind: EventKind::ConsumeAsk,
+                cap: 2.0,
+                weights: vec![0.0],
+                mark_scale: 10.0,
+                marks: MarkLaw {
+                    bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 1.0 }],
+                    tail_start: 2,
+                    tail_probability: 0.0,
+                    tail_success: 0.5,
+                    tail_offset: 0,
+                },
+            }],
+        };
+        assert!(law.validate(0.0, 100).is_err());
+        let rho = law.fixed_observed_mark_stability(0.0, 100).unwrap();
+        assert!(rho >= 1.5 / 11.0 && rho < 0.14);
+
+        law.excitation[0][0][0] = 0.5;
+        let memory = Memory::from_state(&law, 0.0, vec![vec![4.0]]).unwrap();
+        assert_eq!(memory.root_counts_upper(&law, 0.0).unwrap(), vec![0.0]);
+        let roots = memory.root_counts_upper(&law, 0.01).unwrap()[0];
+        let exact_upper = 2.0 * 0.01 + 2.0 * -(-0.01_f64).exp_m1();
+        assert!(roots >= exact_upper && roots < 0.041);
+        assert_eq!(memory.expected_events_upper(&law, 0.0).unwrap(), vec![0.0]);
+    }
+
+    #[test]
+    fn wide_uniform_mark_mean_encloses_direct_sum() {
+        let channel = Channel {
+            kind: EventKind::ConsumeAsk,
+            cap: 1.0,
+            weights: vec![0.0],
+            mark_scale: 70.0,
+            marks: MarkLaw {
+                bins: vec![],
+                tail_start: 1,
+                tail_probability: 1.0,
+                tail_success: 0.5,
+                tail_offset: 0,
+            },
+        };
+        let (lo, hi) = (1, 4096);
+        let reference = (lo..=hi)
+            .map(|qty| channel.excitation_strength(qty).unwrap())
+            .sum::<f64>()
+            / (hi - lo + 1) as f64;
+        let interval = channel.uniform_strength_enclosure(lo, hi).unwrap();
+        assert!(interval.lower <= reference && reference <= interval.upper);
+        assert!(interval.upper - interval.lower < 0.002);
+
+        let huge = channel.uniform_strength_enclosure(1, i64::MAX).unwrap();
+        assert!(huge.lower > 0.98 && huge.upper <= 1.0);
+    }
+
+    #[test]
+    fn laplace_cell_normalizes_and_encloses_geometric_tail() {
+        let channel = Channel {
+            kind: EventKind::ConsumeAsk,
+            cap: 1.0,
+            weights: vec![0.0],
+            mark_scale: 12.0,
+            marks: MarkLaw {
+                bins: vec![MarkBin {
+                    lower: 1,
+                    upper: 128,
+                    offset: 0,
+                    probability: 0.5,
+                }],
+                tail_start: 129,
+                tail_probability: 0.5,
+                tail_success: 0.1,
+                tail_offset: 0,
+            },
+        };
+        let z = 2.0;
+        let lower = 33;
+        let (transform, moment) = channel.mark_laplace_enclosure(lower, None, z).unwrap();
+        let mut mass = 0.0;
+        let mut reference = 0.0;
+        let mut reference_moment = 0.0;
+        for q in lower..=1024 {
+            let weight = if q < 129 {
+                0.5 / 128.0
+            } else {
+                0.05 * 0.9_f64.powi((q - 129) as i32)
+            };
+            let g = channel.excitation_strength(q).unwrap();
+            let tilted_weight = weight * (-z * g).exp();
+            mass += weight;
+            reference += tilted_weight;
+            reference_moment += tilted_weight * g;
+        }
+        assert!(transform.lower <= reference / mass && reference / mass <= transform.upper);
+        assert!(moment.lower <= reference_moment / mass && reference_moment / mass <= moment.upper);
+        assert!(transform.upper - transform.lower < 0.01);
+        assert_eq!(channel.mark_laplace_transform(lower, None, 0.0).unwrap(), 1.0);
+        assert!(channel.mark_laplace_enclosure(0, None, z).is_err());
+    }
+
+    #[test]
+    fn singleton_inside_bin_uses_its_actual_quantity() {
+        let channel = Channel {
+            kind: EventKind::ConsumeAsk,
+            cap: 1.0,
+            weights: vec![0.0],
+            mark_scale: 4.0,
+            marks: MarkLaw {
+                bins: vec![MarkBin { lower: 1, upper: 8, offset: 0, probability: 0.5 }],
+                tail_start: 9,
+                tail_probability: 0.5,
+                tail_success: 0.5,
+                tail_offset: 0,
+            },
+        };
+        let strength = channel.excitation_strength(4).unwrap();
+        assert_eq!(channel.conditional_excitation(4, Some(4)).unwrap(), strength);
+        assert_eq!(channel.tilted_strength_mean(4, Some(4), 2.0).unwrap(), strength);
+
+        let expected = (0..100)
+            .map(|i| 0.5_f64.powi(i + 1) * channel.excitation_strength(9 + i64::from(i)).unwrap())
+            .sum::<f64>();
+        assert!((channel.conditional_excitation(9, None).unwrap() - expected).abs() < 1e-14);
+        let exact = (channel.excitation_strength(9).unwrap() * 2.0
+            + channel.excitation_strength(10).unwrap()) / 3.0;
+        assert!((channel.conditional_excitation(9, Some(10)).unwrap() - exact).abs() < 1e-14);
     }
 }
