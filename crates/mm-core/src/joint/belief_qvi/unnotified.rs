@@ -56,8 +56,8 @@ impl JointBranch {
     /// observed silence. Conditional on theta and the physical atom these
     /// transformations preserve independent Bernoulli cohorts. Each cohort is
     /// advanced by the shared interval `dt`; `birth_time` (recorded when the
-    /// cohort was created in `add_count`) is retained on the cohort so that a
-    /// later true-quantity notification can decay the memory jump back to the
+    /// cohort was created in `add_count`) is retained so that a later
+    /// true-quantity notification can decay the memory jump back to the
     /// event's own time (#328 item 2.3).
     pub(super) fn advance_public_counts(
         &mut self,
