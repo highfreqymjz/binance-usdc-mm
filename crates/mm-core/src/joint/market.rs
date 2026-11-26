@@ -152,6 +152,11 @@ pub struct FifoParameters {
     pub touch_axes: [usize; 2],
     pub depth_ahead: Vec<i64>,
     pub queues: Vec<Vec<i64>>,
+    /// Per-channel mark_scale (dimensionless excitation g(q) = q/(q+scale)).
+    /// Stored so delivery correction can compute tilted posteriors without
+    /// re-deriving the Hawkes parameters (#328 item 4.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mark_scale: Vec<f64>,
 }
 
 fn queue_positions(

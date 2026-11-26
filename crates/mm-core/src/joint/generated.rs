@@ -3702,6 +3702,11 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                         .maker_fee_millibp as f64
                         / crate::contracts::FEE_RATE_DENOMINATOR as f64,
                     maker_fee_declared: g.contract.fee_schedule.is_none(),
+                    mark_scale: physical_hawkes
+                        .channels
+                        .iter()
+                        .map(|ch| ch.mark_scale)
+                        .collect(),
                     wealth: LinearWealth { tick_lot_value: tick_lot, mark_axis: g.mark_axis() },
                     touch_axes: [g.best_price_axis(-1), g.best_price_axis(1)],
                     depth_ahead: g.depth_ahead_lots.clone(),
