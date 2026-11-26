@@ -365,7 +365,9 @@ impl LearnerState {
                         prior: event.clone(),
                     }));
                 }
-                Event::InstallContinuous { .. } | Event::RetireContinuous { .. } => {
+                Event::InstallContinuous { .. }
+                | Event::RetireContinuous { .. }
+                | Event::RestartContinuousPosterior { .. } => {
                     self.prior = None
                 }
                 _ => {}

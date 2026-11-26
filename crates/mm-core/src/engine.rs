@@ -482,6 +482,19 @@ pub enum Event {
         reason: String,
         now_ns: u64,
     },
+    /// Final design §12 (a gap is re-identified online, the rest kept):
+    /// after an observation interruption the retained posterior cannot be
+    /// reactivated (its causal history is incomplete), but the installed
+    /// model and its parameters stay valid. The interrupted posterior is
+    /// dropped, every public source takes a new history origin, and the
+    /// next observed prior is formed from current facts under the same
+    /// artifact; no model is refitted. Refused unless the retained posterior
+    /// was interrupted, no posterior is active, and every order and command
+    /// is resolved (the joint prior is built from the real execution state).
+    RestartContinuousPosterior {
+        reason: String,
+        now_ns: u64,
+    },
     /// Without an installed model there is no posterior a hole could
     /// invalidate: every public source whose stream resumed after a gap takes
     /// a new history origin (`PublicCursor::rebase_origin`), so the next
@@ -5031,6 +5044,45 @@ impl State {
                     source.rebase_origin();
                 }
             }
+            Event::RestartContinuousPosterior { reason, now_ns } => {
+                self.clock(*now_ns)?;
+                if reason.is_empty()
+                    || self.continuous.is_none()
+                    || self.continuous_state.is_some()
+                    || !self.retained_continuous.as_ref().is_some_and(|r| r.observation_interrupted)
+                {
+                    return Err("posterior restart needs an installed model and an interrupted retained posterior".into());
+                }
+                if self.orders.values().any(|o| !o.order.terminal)
+                    || self.commands.values().any(|c| {
+                        matches!(
+                            c.status,
+                            CommandStatus::Waiting
+                                | CommandStatus::Prepared
+                                | CommandStatus::Attempted
+                                | CommandStatus::Unknown
+                        )
+                    })
+                {
+                    return Err("posterior restart requires every order and command resolved".into());
+                }
+                self.continuous_joint = None;
+                self.continuous_time = None;
+                self.continuous_flow = None;
+                self.continuous_batch_time = None;
+                self.continuous_since_ns = None;
+                self.continuous_sources = None;
+                self.continuous_likelihood = None;
+                self.retained_continuous = None;
+                self.last_continuous = None;
+                self.last_continuous_execution_signature = None;
+                self.last_continuous_dispatch_watermark_hash = None;
+                self.model_fault = None;
+                self.model_unavailable = None;
+                for source in self.public_sources.values_mut() {
+                    source.rebase_origin();
+                }
+            }
             Event::RetireContinuous { reason, now_ns } => {
                 self.clock(*now_ns)?;
                 if reason.is_empty() || self.continuous.is_none() {
@@ -8382,7 +8434,7 @@ impl Engine {
             | Event::ReplaceObservedModel { .. }
             | Event::ObservedPrior { .. } => Class::Risk,
             // Removes model state only: it must commit when risk is refused.
-            Event::RetireContinuous { .. } => Class::Safety,
+            Event::RetireContinuous { .. } | Event::RestartContinuousPosterior { .. } => Class::Safety,
             Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
             Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
                 Class::Routine
