@@ -161,19 +161,44 @@ pub(super) fn evaluate(
         result.omitted_transition_mass |= row
             .first_arrival_numerical_error
             .is_some_and(|error| error > 0.0);
-        states = states.saturating_add(row.outcomes.len());
-        if row.outcomes.len() > options.maximum_outcomes
-            || (states > options.maximum_states && time >= policy.business_end())
-        {
+        // Outcomes stream into the expectation by probability mass: the
+        // heaviest `maximum_outcomes` are expanded, every other one enters
+        // at its own capital value and is accounted as approximated mass
+        // (the same account as a depth cut), never dropped and never a
+        // refusal of the whole row. In the disposal phase, where a resource
+        // cut cannot stand in for the liquidation, the state budget still
+        // refuses.
+        let mut outcomes: Vec<_> = row
+            .outcomes
+            .into_iter()
+            .filter(|outcome| outcome.probability != 0.0)
+            .collect();
+        if outcomes.iter().any(|outcome| outcome.state.time <= time) {
+            return Err("utility reference failed to advance".into());
+        }
+        outcomes.sort_by(|a, b| b.probability.total_cmp(&a.probability));
+        let expanded = outcomes.len().min(options.maximum_outcomes);
+        states = states.saturating_add(expanded);
+        if states > options.maximum_states && time >= policy.business_end() {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
-        for outcome in row.outcomes {
-            if outcome.probability == 0.0 {
-                continue;
+        let folded = outcomes.split_off(expanded);
+        if !folded.is_empty() && time >= policy.business_end() {
+            return Err(qvi::COMPUTE_DEADLINE.into());
+        }
+        for outcome in folded {
+            qvi::check_decision_deadline()?;
+            let probability = weight.mul(Interval::point(outcome.probability).div_positive(total)?)?;
+            result.value = result.value.add(probability.mul(capital.value(&outcome.state)?)?)?;
+            result.wealth = result
+                .wealth
+                .add(probability.mul(represented_wealth(outcome.state.branches.iter())?)?)?;
+            result.approximated_mass = result.approximated_mass.add(probability)?;
+            if result.risk.is_some() {
+                result.risk = Some(Interval { lower: 0.0, upper: 1.0 });
             }
-            if outcome.state.time <= time {
-                return Err("utility reference failed to advance".into());
-            }
+        }
+        for outcome in outcomes {
             let probability = Interval::point(outcome.probability).div_positive(total)?;
             pending.push((outcome.state, weight.mul(probability)?, None, depth + 1));
         }
