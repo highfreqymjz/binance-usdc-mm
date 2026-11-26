@@ -5514,6 +5514,12 @@ impl Model {
             };
             let positions = branch.resting_positions(law, params, side, theta)?;
             let thresholds: Vec<_> = positions.iter().map(|p| (p.ahead, p.remaining)).collect();
+            // A sweep that fills none of our orders leaves the execution
+            // state and its mode unchanged: its transport and price reset
+            // are the same for every quantity cell of this branch and
+            // channel, so they are built once (before, once per cell and
+            // allocation: the bulk of a no-order public Shadow's filter).
+            let mut unfilled: Option<(super::parametric::CatalogTransport, Reset)> = None;
             for (bin, cells) in params.cells[channel].iter().enumerate() {
                 let label = format!("{prefix}:v{bin}");
                 for cell in cells {
@@ -5541,12 +5547,22 @@ impl Model {
                                     quantity_atoms: quantity.checked_mul(law.lot_atoms).ok_or("FIFO quantity overflow")?,
                                     price_offset_atoms: 0 });
                             }
-                            let mut transport = branch.execution_transport(law)?;
-                            transport.apply_sweep(side, &lots)?;
-                            let mode = if lots.is_empty() { branch.state.mode } else {
-                                law.transport_destinations(&transport.state).next().ok_or("FIFO destination absent")?
+                            let (transport, mut reset) = if lots.is_empty() {
+                                if unfilled.is_none() {
+                                    let mut transport = branch.execution_transport(law)?;
+                                    transport.apply_sweep(side, &lots)?;
+                                    let reset = transport.price_reset(law, branch.state.mode, branch.state.mode, self.dimension)?;
+                                    unfilled = Some((transport, reset));
+                                }
+                                let (transport, reset) = unfilled.as_ref().ok_or("unfilled sweep transport absent")?;
+                                (transport.clone(), reset.clone())
+                            } else {
+                                let mut transport = branch.execution_transport(law)?;
+                                transport.apply_sweep(side, &lots)?;
+                                let mode = law.transport_destinations(&transport.state).next().ok_or("FIFO destination absent")?;
+                                let reset = transport.price_reset(law, branch.state.mode, mode, self.dimension)?;
+                                (transport, reset)
                             };
-                            let mut reset = transport.price_reset(law, branch.state.mode, mode, self.dimension)?;
                             for (&axis, &beta) in memory_axes[channel].iter().zip(&parameters.beta) {
                                 reset.shift[axis] = beta * memory;
                             }
