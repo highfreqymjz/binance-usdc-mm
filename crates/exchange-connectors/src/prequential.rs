@@ -115,6 +115,7 @@ fn append_score(record: &Value, out: &mut Vec<Scored>, seen: &mut BTreeSet<Strin
         JointObservation::NoMessage { .. } => "covered_no_message",
         JointObservation::Side { .. } => "received_side_evidence",
         JointObservation::Reconciliation { .. } => "exogenous_reconciliation",
+        JointObservation::Funding { .. } => "funding_settlement",
     };
     if record["observation_kind"] != kind {
         return Err("scored observation kind does not match its payload".into());
