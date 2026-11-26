@@ -27,6 +27,39 @@ impl UnnotifiedPublic {
     pub(super) fn birth_time(&self) -> f64 {
         f64::from_bits(self.birth_time_bits)
     }
+    /// Tilt the Bernoulli presence parameter by `e^{-z * g}` (the conditional
+    /// mark excitation), normalizing by the Laplace transform `M(z)`:
+    ///   p_r^{post} = p_r * e^{-z * g} / M(z).
+    ///
+    /// This is Section 4.3's tilted posterior: on receipt of the true
+    /// quantity, the cohort's presence is reweighted by the likelihood of
+    /// survival under the corrected jump width rather than kept at the prior.
+    pub(super) fn tilt_presence(&mut self, g_bar: f64, z: f64, m_b: f64) -> Result<()> {
+        if !z.is_finite() || z < 0.0 {
+            return Err("invalid tilt argument".into());
+        }
+        if !m_b.is_finite() || m_b <= 0.0 {
+            return Err("invalid Laplace normalization".into());
+        }
+        let p = self.presence();
+        let tilt = (-z * g_bar).exp();
+        // p^{post} = p * e^{-z*g} / M(z), then renormalize to [0,1]:
+        //   p' = p * tilt / m_b
+        //   p'' = p' / (1 - p + p')  (Bernoulli odds form)
+        let p_tilted = p * tilt / m_b;
+        let updated = if p_tilted <= 0.0 {
+            0.0
+        } else if p_tilted >= 1.0 {
+            1.0
+        } else {
+            p_tilted / (1.0 - p + p_tilted)
+        };
+        if !(updated > 0.0 && updated <= 1.0) {
+            return Err("tilted presence loses positive support".into());
+        }
+        self.presence_bits = updated.to_bits();
+        Ok(())
+    }
 }
 
 pub(super) fn merge_public_cohorts(items: &mut Vec<UnnotifiedPublic>) -> Result<()> {
