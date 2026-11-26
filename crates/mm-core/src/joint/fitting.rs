@@ -829,6 +829,13 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
                 .collect(),
         };
         p.validate(0.0, 10000)?;
+        // The likelihood is maximized over the stable laws only: a candidate
+        // whose integrated kernel has no Collatz–Wielandt certificate of
+        // spectral radius < 1 - 1e-6 is infeasible (`minimize` rejects it).
+        // This is the certificate the release requires of the fit; without
+        // it an unconstrained optimum could leave the stable region and the
+        // whole build was refused ('kernel stability not certified').
+        super::numeric::stability_certificate(&p.integrated()?, 1e-6, 10_000)?;
         Ok(p)
     };
     // Negative log-likelihood of (imputed) events on (origin, end] from the
