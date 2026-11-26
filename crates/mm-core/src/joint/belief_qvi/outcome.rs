@@ -287,7 +287,7 @@ impl JointKernel<'_> {
                         // Forecast rows keep a one-sided omitted account:
                         // every quantity cell stays its own successor.
                         let (projected, _) = self.model.visit_joint_point_row_memo(
-                            self.law, posterior, flow, uniform, end, false, false, &memo,
+                            self.law, posterior, flow, uniform, end, false, false, false, &memo,
                             |source, branch| {
                                 if branch.pending.len() > self.law.maximum_pending {
                                     let total = numeric::nonnegative_add_upper(

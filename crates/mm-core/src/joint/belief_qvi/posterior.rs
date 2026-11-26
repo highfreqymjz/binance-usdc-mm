@@ -223,6 +223,10 @@ pub(super) struct JointBranchMeasure {
     /// `escaped`, the represented measure is not a submeasure of the exact
     /// one: the difference has both signs.
     approximation: f64,
+    /// Observation-driven public market (final design §3): every public
+    /// trade is an observed event, so a covered interval has no hidden
+    /// public sweep and an uncovered one births no anonymous receipt.
+    observed_public: bool,
 }
 struct ProjectionAccumulator {
     escaped: Interval,
@@ -242,7 +246,18 @@ impl JointBranchMeasure {
             stage: None,
             pool: false,
             approximation: 0.0,
+            observed_public: false,
         }
+    }
+
+    /// Treat public trades as observed events (see `observed_public`).
+    pub(super) fn with_observed_public(mut self) -> Self {
+        self.observed_public = true;
+        self
+    }
+
+    pub(super) fn observes_public(&self) -> bool {
+        self.observed_public
     }
 
     /// Permit pooled unfilled sweeps; see `approximation`.

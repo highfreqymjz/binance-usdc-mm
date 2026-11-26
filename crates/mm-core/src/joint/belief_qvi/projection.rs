@@ -1297,6 +1297,11 @@ impl JointSupportProjection {
         observation: &JointObservation,
     ) -> Result<Option<f64>> {
         match observation {
+            // Observation-driven FIFO law: the trade is the sweep, with
+            // density scale * lambda_c(x) * P(q); lambda has no state-free
+            // upper bound (the Hawkes memory is unbounded), so the escaped
+            // paths' evidence is unbounded.
+            JointObservation::Public { .. } if law.fifo.is_some() => Ok(None),
             JointObservation::Public { .. } => {
                 // Cast only integers exactly representable by binary64.
                 let Some(ceiling) = self.public_count_ceiling.filter(|&count| count <= 1 << 53)

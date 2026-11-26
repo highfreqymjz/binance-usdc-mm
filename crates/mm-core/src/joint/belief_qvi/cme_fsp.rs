@@ -1726,6 +1726,7 @@ impl JointKernel<'_> {
             // does not carry: every quantity cell stays its own state.
             let (fifo_escape, _) = self.model.joint_hidden_jumps(
                 self.law, flow, &source, &source.state.coordinates, None, theta, 1.0, prior.time, false,
+                super::PublicSweeps::Hidden,
                 |next, _, rate, phase| add_edge(next, Interval::point(rate).mul(Interval::point(phase))?),
             )?;
             let mut arrival = [Interval::point(0.0); 3];
