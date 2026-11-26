@@ -1531,16 +1531,12 @@ struct Collection {
     /// arrives (`joint::online`): the artifact it belongs to, the filter,
     /// and the sequence the last observation was in.
     online: Option<Online>,
-    /// Statistics a previous run of this instance left in its status file,
-    /// continued if the installed model is still the same law.
-    saved_online: Option<mm_core::joint::online::OnlineStats>,
 }
 #[derive(Serialize, Deserialize)]
 struct Online {
     #[serde(skip)]
     law: Option<mm_core::joint::shared::Shared<mm_core::joint::hawkes::Parameters>>,
-    #[serde(skip)]
-    learner_law: Option<mm_core::joint::shared::Shared<mm_core::joint::hawkes::Parameters>>,
+    learner_law: mm_core::joint::shared::Shared<mm_core::joint::hawkes::Parameters>,
     // The artifact pointer is rebound from the authenticated Core cut.
     #[serde(skip)]
     artifact: Option<Arc<mm_core::joint::qvi_runtime::Artifact>>,
@@ -1569,24 +1565,13 @@ impl Collection {
             .is_some_and(|online| online.artifact.as_ref().is_some_and(|old| Arc::ptr_eq(old, artifact)))
         {
             self.online = artifact.model.physical_hawkes_shared().and_then(|law| {
-                let saved = self.saved_online.take();
-                let filter = match saved {
-                    Some(saved) => mm_core::joint::online::OnlineFilter::resume(law, ONLINE_CLOCK, saved)
-                        .ok()
-                        .flatten(),
-                    None => None,
-                };
-                let filter = match filter {
-                    Some(filter) => filter,
-                    None => mm_core::joint::online::OnlineFilter::new(law, ONLINE_CLOCK).ok()?,
-                };
-                let mut filter = filter;
+                let mut filter = mm_core::joint::online::OnlineFilter::new(law, ONLINE_CLOCK).ok()?;
                 if filter.stats.estimator.is_none() {
                     filter.enable_learning(law);
                 }
                 Some(Online {
                     law: Some(law.clone()),
-                    learner_law: Some(law.clone()),
+                    learner_law: law.clone(),
                     artifact: Some(Arc::clone(artifact)),
                     artifact_sha256: artifact.identity().ok()?.0,
                     filter,
@@ -1600,12 +1585,15 @@ impl Collection {
             return;
         }
         let Some(law) = online.law.as_ref().cloned() else { return };
-        if online.ordinal != Some(record.ordinal) {
+        if online.ordinal != Some(record.ordinal) || record.exchange_time.is_none() {
+            if let Err(reason) = online.filter.finish_learning_interval(&mut online.learner_law) {
+                online.failure = Some(reason);
+                return;
+            }
             online.filter.interrupt();
             online.ordinal = Some(record.ordinal);
         }
         let Some(time) = record.exchange_time else {
-            online.filter.interrupt();
             return;
         };
         // Channels by what they consume: a buy aggressor takes the ask.
@@ -1614,40 +1602,21 @@ impl Collection {
             (0, mm_core::joint::hawkes::EventKind::ConsumeAsk),
             (1, mm_core::joint::hawkes::EventKind::ConsumeBid),
         ] {
-            if let Some(lots) = record.trades[side]
-                && let Some(channel) = law.channels.iter().position(|c| c.kind == kind)
-            {
+            if let Some(lots) = record.trades[side] {
+                let Some(channel) = law.channels.iter().position(|c| c.kind == kind) else {
+                    online.failure = Some(format!("online Hawkes law lacks observed trade channel {kind:?}"));
+                    return;
+                };
                 events.push((channel, lots));
             }
         }
         let covariates = record.imbalance.map(|x| [x]);
-        let previous_time = online.filter.stats.time;
-        let learning_memory = online.filter.current_memory().cloned();
-        let learning_dt = previous_time
-            .filter(|previous| time > *previous)
-            .map(|previous| time - previous)
-            .unwrap_or(0.0);
-        let scoring_parameters = law.clone();
-        if let (Some(memory), Some(features)) = (
-            learning_memory.as_ref(),
-            online.filter.current_features().map(ToOwned::to_owned),
-        ) {
-            if let Err(reason) = online.filter.learn_step_with_memory(
-                &mut *online
-                    .learner_law
-                    .as_mut()
-                    .expect("online learner law bound"),
-                memory,
-                &features,
-                learning_dt,
-                &events,
-            ) {
-                online.failure = Some(reason);
-                return;
-            }
+        if let Err(reason) = online.filter.collect_learning_events(&mut online.learner_law, time, &events) {
+            online.failure = Some(reason);
+            return;
         }
         if let Err(reason) = online.filter.observe(
-            &scoring_parameters,
+            &law,
             time,
             &events,
             covariates.as_ref().map(|values| values.as_slice()),
@@ -1659,18 +1628,12 @@ impl Collection {
 }
 impl Collection {
     /// Takes one committed batch, with the Core state it left, into the
-    /// window. Records received while an own order is live, and private
-    /// records, are conditioned on flows only the Core WAL's decisions name:
-    /// they end the sequence and are not part of the public window (as in
-    /// the offline export).
+    /// window. Public observations remain observable while orders are live.
+    /// Private reports are consumed by the own-order evidence path and do
+    /// not interrupt the public observation interval.
     fn consume(&mut self, policy: &Policy, binding: &Binding, batch: &TappedBatch, raw: Option<&[u8]>) {
         let state = &batch.applied_state;
-        if state.orders.values().any(|o| !o.order.terminal)
-            || batch.frame.source.starts_with("private/")
-        {
-            if let Some(current) = &mut self.window.current {
-                current.end("own_order_flow");
-            }
+        if batch.frame.source.starts_with("private/") {
             return;
         }
         if self.window.current.is_none() {
@@ -1823,7 +1786,6 @@ fn recover_batches(
 fn collect(
     policy: Policy,
     binding: Binding,
-    saved_online: Option<mm_core::joint::online::OnlineStats>,
     directory: PathBuf,
     core_wal: PathBuf,
     maximum_record_bytes: usize,
@@ -1842,7 +1804,6 @@ fn collect(
         collected: 0,
         last_receive_ns: 0,
         online: None,
-        saved_online,
     };
     // Where the committed journal continues from the last batch seen, and
     // the observation schema a batch rebuilt from it is read under.
@@ -2242,18 +2203,12 @@ impl Lifecycle {
         {
             let (policy, binding) = (policy.clone(), binding.clone());
             let directory = directory.clone();
-            // What a previous run of this instance last wrote: continued
-            // only for the same law (`OnlineFilter::resume`).
-            let saved_online = std::fs::read(state_dir.join("model_lifecycle.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok())
-                .and_then(|status| status.online_statistics);
             let core_wal = core_wal.to_path_buf();
             let pending_observations = Arc::clone(&pending_observations);
             std::thread::Builder::new()
                 .name("model-collector".into())
                 .spawn(move || {
-                    collect(policy, binding, saved_online, directory, core_wal, maximum_record_bytes, shadow, queue, sender, pending_observations)
+                    collect(policy, binding, directory, core_wal, maximum_record_bytes, shadow, queue, sender, pending_observations)
                 })
                 .map_err(|e| e.to_string())?;
         }

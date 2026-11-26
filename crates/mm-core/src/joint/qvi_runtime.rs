@@ -619,7 +619,7 @@ pub struct FlatContinuationV1 {
     rates: Option<Interval>,
     growth_axes: Option<std::collections::BTreeSet<usize>>,
     covers_live_wait: bool,
-    pathwise_constant: bool,
+    zero_jump_wealth: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1509,6 +1509,11 @@ impl JointExitPolicy<'_> {
         }
         for branch in &posterior.branches {
             if !self.flat_mode(branch.state.mode)?
+                || branch.physical_quantity(self.kernel.law)? != 0
+                || branch.execution.as_ref().is_some_and(|state| {
+                    state.inventory_lots != 0 || !state.commands.is_empty()
+                        || state.sides.iter().any(|(_, side)| !matches!(side, super::parametric::SideState::Empty))
+                })
                 || branch.order_keys.iter().any(Option::is_some)
                 || !branch.commands.is_empty()
                 || branch.pending.iter().any(|pending| {
@@ -2287,6 +2292,15 @@ impl Artifact {
     }
     pub fn value_terminal_time(&self) -> Result<f64> {
         Ok(self.joint.options.end)
+    }
+    /// End of the rooted decision window at the given model time.
+    pub fn decision_window_end(&self, time: f64) -> Result<f64> {
+        let seconds = self.joint.rooted_window.seconds;
+        let end = (time + seconds).min(self.joint.options.end);
+        if !time.is_finite() || !seconds.is_finite() || end <= time {
+            return Err("invalid rooted decision window".into());
+        }
+        Ok(end)
     }
     pub fn value_start(&self) -> Result<f64> {
         let joint = &self.joint;
@@ -4072,9 +4086,8 @@ impl Artifact {
         self.propose_inner(state, delivered, now_ns, false, true)
     }
     /// Compute the exact live-account candidate and its action certificate
-    /// without authorizing or applying it. Callers may journal a refused
-    /// assessment for status/runlog, but must use [`Artifact::propose`]
-    /// before committing any command.
+    /// without applying it. Core binds the result to the assessed ledger
+    /// snapshot before admitting it through the journal.
     pub fn assess(
         &self,
         state: &EngineState,

@@ -545,7 +545,36 @@ fn run_cli(cli: Cli) -> Result<()> {
             // Three kinds of evidence, one learner: public market learning
             // needs no economic lifecycle; the joint lifecycle and the
             // own-order evidence checkpoint keep their own requirements.
-            if config.public_learning.is_some() {
+            if config.public_learning.is_some()
+                && config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some())
+            {
+                let config = std::sync::Arc::new(config);
+                let (finished, receiver) = std::sync::mpsc::channel();
+                let public_config = config.clone();
+                let public_finished = finished.clone();
+                let poll = Duration::from_secs(*poll_seconds);
+                std::thread::Builder::new()
+                    .name("public-market-learner".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            exchange_connectors::model_lifecycle::public_learner::serve(&public_config, poll)
+                        }))
+                        .unwrap_or_else(|_| Err("public market learner panicked".into()));
+                        let _ = public_finished.send(result);
+                    })
+                    .map_err(|e| e.to_string())?;
+                std::thread::Builder::new()
+                    .name("model-lifecycle-learner".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            exchange_connectors::model_lifecycle::learner::serve(&config, poll)
+                        }))
+                        .unwrap_or_else(|_| Err("model lifecycle learner panicked".into()));
+                        let _ = finished.send(result);
+                    })
+                    .map_err(|e| e.to_string())?;
+                receiver.recv().map_err(|e| e.to_string())?
+            } else if config.public_learning.is_some() {
                 exchange_connectors::model_lifecycle::public_learner::serve(
                     &config,
                     Duration::from_secs(*poll_seconds),

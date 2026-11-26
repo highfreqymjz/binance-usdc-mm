@@ -283,7 +283,7 @@ impl JointKernel<'_> {
                     return Ok(transition);
                 }
                 if matches!(coordinate_law, ReceivedCoordinateLaw::Anchored) {
-                    let log_likelihood =
+                    let (log_likelihood, omitted_support) =
                         self.anchor_visible(&mut transition.posterior, flow, observed)?;
                     transition.log_likelihood += log_likelihood;
                     self.refresh_known_quote_edges(&mut transition.posterior)?;
@@ -291,10 +291,20 @@ impl JointKernel<'_> {
                     transition.operator_error = transition.operator_error.clone().with_unknown_reason(
                         "visible coordinates: Gaussian moment law of the endpoint atoms, tick-cell and density likelihood",
                     );
-                    transition.support_projection = transition.support_projection.map(|mut projection| {
-                        projection.upper_odds = None;
-                        projection
-                    });
+                    transition.support_projection = match transition.support_projection {
+                        Some(mut projection) => {
+                            projection.upper_odds = None;
+                            Some(projection)
+                        }
+                        None if omitted_support => Some(JointSupportProjection {
+                            upper_odds: None,
+                            public_count_ceiling: None,
+                        }),
+                        None => None,
+                    };
+                    if transition.support_projection.is_some() {
+                        transition.operator_error.escaped_tail = Some(1.0);
+                    }
                     return Ok(transition);
                 }
                 if matches!(coordinate_law, ReceivedCoordinateLaw::PointReset(_)) {

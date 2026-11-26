@@ -173,7 +173,7 @@ pub fn forecast_order_action(
             .is_none_or(|r| r.time != prior.time)
             || core.check_exact_joint_support().is_err())
     {
-        value.incremental_bound = None;
+        value.incremental_utility_bound = None;
         value.unsupported_reasons.push("value and risk describe the represented root posterior; filtering error not transported".into());
     }
     let outcome = if held_commands.is_empty() {

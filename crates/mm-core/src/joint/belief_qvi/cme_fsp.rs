@@ -1465,6 +1465,7 @@ impl JointKernel<'_> {
         let mut frontier_abs = Some(0.0_f64);
         let mut frontier_slots = Some(0_usize);
         let mut has_frontier = false;
+        let mut projected_fifo = false;
         let mut note_escape = |atom: &JointBranch| {
             has_frontier = true;
             frontier_slots = frontier_slots
@@ -1720,7 +1721,7 @@ impl JointKernel<'_> {
                     }
                     Ok(())
             };
-            self.model.joint_hidden_jumps(
+            let fifo_escape = self.model.joint_hidden_jumps(
                 self.law, flow, &source, &source.state.coordinates, None, theta, 1.0, prior.time,
                 |next, _, rate, phase| add_edge(next, Interval::point(rate).mul(Interval::point(phase))?),
             )?;
@@ -1785,6 +1786,9 @@ impl JointKernel<'_> {
                     )?))?;
                 }
             }
+            escape = escape.add(fifo_escape)?;
+            escape.lower = escape.lower.max(0.0);
+            projected_fifo |= fifo_escape.upper > 0.0;
             let mut total = escape;
             for &source_rate in &arrival {
                 total = total.add(source_rate)?;
@@ -1799,6 +1803,11 @@ impl JointKernel<'_> {
                 total,
             });
             index += 1;
+        }
+        if projected_fifo {
+            has_frontier = true;
+            frontier_abs = None;
+            frontier_slots = None;
         }
         let tail_scope = std::cell::OnceCell::new();
         let tail_modes = || {

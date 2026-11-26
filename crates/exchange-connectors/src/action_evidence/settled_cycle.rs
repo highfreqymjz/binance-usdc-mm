@@ -127,11 +127,15 @@ fn freeze_pair(before: &State, proposal: &Proposal) -> Result<Option<FrozenPair>
     ) else {
         return Ok(None);
     };
+    let terminal = before.continuous.as_ref()
+        .ok_or("paired evidence lacks its continuous artifact")?
+        .decision_window_end(proposal.decision.time)?;
     let Some(selected) = comparison.candidates.iter().find(|row| {
         row.action == *chosen
             && row.action == action
             && row.plan == proposal.plan
-            && proposal.decision.time + row.review_seconds == proposal.decision.next_review
+            && (proposal.decision.time + row.review_seconds).min(terminal)
+                == proposal.decision.next_review
             && row.prefix_risk_refusal.is_none()
     }) else {
         return Ok(None);

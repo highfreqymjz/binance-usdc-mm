@@ -20,6 +20,40 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// Resolve existing path components before comparing independently written
+/// learner directories. The final directories need not exist at validation.
+fn resolved_state_path(path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|error| error.to_string())?.join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => { resolved.pop(); }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match std::fs::canonicalize(&resolved) {
+                    Ok(path) => resolved = path,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if std::fs::symlink_metadata(&resolved).is_ok() {
+                            return Err(format!("state path has an unresolved symlink: {}", resolved.display()));
+                        }
+                    }
+                    Err(error) => return Err(format!("state path {}: {error}", resolved.display())),
+                }
+            }
+            Component::Prefix(_) => return Err("unsupported state path prefix".into()),
+        }
+    }
+    Ok(resolved)
+}
 /// Every Shadow QVI evaluation, whole and untruncated, one JSON line each,
 /// in daily files beside the run log. The run log keeps a short debug
 /// window; this record is kept for review of every no-send decision.
@@ -69,12 +103,13 @@ fn emit_shadow_evaluations(
     session: &mut Session,
     release: Option<&mm_core::contracts::ModelRelease>,
     exit_identity: Option<&str>,
-    source: Option<&Record>,
 ) {
     use crate::runlog::{Category, Event as Log, Reason, diagnostic_fits};
     use serde_json::{Value, json};
 
     for evaluation in session.take_shadow_evaluations() {
+        let release = release.filter(|r| r.artifact_hash == evaluation.artifact_hash);
+        let source = evaluation.frame.as_ref();
         let mut diagnostic = json!({
             "engine_sequence": evaluation.sequence,
             "evaluation_kind": "public_shadow_qvi",
@@ -93,11 +128,13 @@ fn emit_shadow_evaluations(
             } else {
                 None
             },
-            "trigger": source.map_or("timer", |record| record.kind.as_str()),
-            "source_epoch": source.map(|record| record.connection),
-            "source_receive_ns": source.map(|record| record.receive_ns),
+            "trigger": source.map_or("timer", |frame| frame.source.as_str()),
+            "source_epoch": source.map(|frame| frame.epoch),
+            "source_sequence": source.map(|frame| frame.sequence),
+            "source_receive_ns": source.map(|frame| frame.receive_ns),
+            "source_evidence_hash": source.map(|frame| &frame.evidence_hash),
             "send_authorized": false,
-            "artifact_hash": release.map(|release| &release.artifact_hash),
+            "artifact_hash": evaluation.artifact_hash,
         });
         let log = |reason| Log::new(Category::Model, reason).wal_seq(evaluation.sequence);
         let proposal = match evaluation.proposal {
@@ -222,7 +259,7 @@ pub struct ConfigFile {
     /// Public market learning by the independent learner process
     /// (`learner-evidence`): it reads this instance's committed Core WAL and
     /// keeps a market model candidate. It needs and grants no economic
-    /// scope, installs no model and is exclusive with `model_lifecycle`,
+    /// scope and installs no model independently of `model_lifecycle`,
     /// whose own learner covers the same evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
@@ -1478,6 +1515,9 @@ pub struct Report {
     pub decision_shadow_no_send: bool,
     pub account_observation: bool,
     pub compute_deadlines: u64,
+    pub decision_opportunities: u64,
+    pub decisions_started: u64,
+    pub superseded_snapshots: u64,
     /// Maximum receive-to-apply lag sampled on admitted ingress.
     pub maximum_ingress_lag_ns: u64,
     pub peak_rss_bytes: Option<u64>,
@@ -1730,11 +1770,24 @@ impl ConfigFile {
         }
         if let Some(public) = &self.public_learning {
             public.validate()?;
-            if self.model_lifecycle.is_some() {
-                return Err("public_learning and model_lifecycle are exclusive: the lifecycle's own learner reads the same evidence".into());
-            }
-            if public.directory == state_dir(self) {
+            let public_directory = resolved_state_path(&public.directory)?;
+            if public_directory == resolved_state_path(&state_dir(self))? {
                 return Err("public learner directory must not be the instance directory itself".into());
+            }
+            if let Some(lifecycle) = &self.model_lifecycle {
+                let learner = lifecycle.learner_directory.as_ref().ok_or(
+                    "public learning with model lifecycle requires learner_directory",
+                )?;
+                let model_directory = lifecycle.directory.clone()
+                    .unwrap_or_else(|| state_dir(self).join("model"));
+                if public_directory == resolved_state_path(learner)?
+                    || public_directory == resolved_state_path(&model_directory)?
+                    || lifecycle.own_orders.as_ref().and_then(|own| own.checkpoint_directory.as_ref())
+                        .map(|path| resolved_state_path(path).map(|path| path == public_directory))
+                        .transpose()?.unwrap_or(false)
+                {
+                    return Err("public learner directory must be separate from lifecycle state".into());
+                }
             }
         }
         if let Some(policy) = &self.model_lifecycle {
@@ -3295,13 +3348,13 @@ pub(crate) fn run_stoppable(
                                 latency.record(Stage::of_mark(mark), ns);
                             }
                         }
+                        session.poll_shadow(&mut engine)?;
                         emit_shadow_evaluations(
                             &runlog,
                             decisions.as_ref(),
                             &mut session,
                             active_release.as_ref().filter(|_| decision_shadow),
                             shadow_exit_identity(&active_release, decision_shadow).as_deref(),
-                            Some(&record),
                         );
                         if let Some(lifecycle) = &mut lifecycle
                             && applied.is_ok()
@@ -3386,6 +3439,8 @@ pub(crate) fn run_stoppable(
                 let (decisions, proposals) = session.decisions();
                 let now_counts = crate::runlog::Rates {
                     events: drained as u64,
+                    decision_opportunities: session.decision_opportunities(),
+                    superseded_snapshots: session.superseded_snapshots(),
                     decisions,
                     proposals,
                     compute_deadlines: session.compute_deadlines(),
@@ -3394,6 +3449,8 @@ pub(crate) fn run_stoppable(
                 };
                 latency.record_rates(crate::runlog::Rates {
                     events: now_counts.events,
+                    decision_opportunities: now_counts.decision_opportunities.saturating_sub(last_counts.decision_opportunities),
+                    superseded_snapshots: now_counts.superseded_snapshots.saturating_sub(last_counts.superseded_snapshots),
                     decisions: now_counts.decisions.saturating_sub(last_counts.decisions),
                     proposals: now_counts.proposals.saturating_sub(last_counts.proposals),
                     compute_deadlines: now_counts
@@ -3635,13 +3692,13 @@ pub(crate) fn run_stoppable(
             }
             if let Some(ceiling) = quiet {
                 let reviewed = session.tick_model(&mut engine, ceiling);
+                session.poll_shadow(&mut engine)?;
                 emit_shadow_evaluations(
                     &runlog,
                     decisions.as_ref(),
                     &mut session,
                     active_release.as_ref().filter(|_| decision_shadow),
                     shadow_exit_identity(&active_release, decision_shadow).as_deref(),
-                    None,
                 );
                 reviewed?;
             }
@@ -3871,6 +3928,9 @@ pub(crate) fn run_stoppable(
             decision_shadow_no_send: decision_shadow,
             account_observation,
             compute_deadlines: session.compute_deadlines(),
+            decision_opportunities: session.decision_opportunities(),
+            decisions_started: session.decisions().0,
+            superseded_snapshots: session.superseded_snapshots(),
             maximum_ingress_lag_ns,
             peak_rss_bytes: crate::runlog::peak_rss_bytes(),
             records,

@@ -56,15 +56,34 @@ pub(super) fn fifo_positions(
 
 /// Visit maximal constant-allocation intervals inside one public mark cell.
 /// FIFO positions are sorted and disjoint by construction in fifo_positions.
+/// Returns the omitted interval. Allocate the last slot to the fully
+/// served tail when its probability provably exceeds the next interval's.
 pub(super) fn visit_fifo_allocations(
     positions: &[(i64, i64)],
     mut lower: i64,
     upper: Option<i64>,
     limit: usize,
+    marks: &super::hawkes::MarkLaw,
     mut visit: impl FnMut(i64, Option<i64>, Vec<i64>) -> Result<()>,
-) -> Result<()> {
+) -> Result<Option<(i64, Option<i64>)>> {
     let mut next_order = 0;
-    for _ in 0..limit {
+    let mut supported_through = 0;
+    for index in 0..limit {
+        if next_order < positions.len() && lower > supported_through {
+            let tail = (marks.tail_offset == 0 && marks.tail_probability > 0.0)
+                .then_some((marks.tail_start.max(lower), i64::MAX));
+            let next = marks.bins.iter()
+                .filter(|bin| bin.offset == 0 && bin.probability > 0.0 && bin.upper >= lower)
+                .map(|bin| (bin.lower.max(lower), bin.upper))
+                .chain(tail)
+                .min_by_key(|&(start, _)| start);
+            let Some((start, through)) = next else { return Ok(None) };
+            if upper.is_some_and(|hi| start > hi) {
+                return Ok(None);
+            }
+            lower = start;
+            supported_through = through;
+        }
         let mut end = upper;
         while let Some(&(ahead, remaining)) = positions.get(next_order) {
             // An order changes its allocation at ahead+1 through ahead+remaining.
@@ -76,19 +95,29 @@ pub(super) fn visit_fifo_allocations(
             end = Some(upper.map_or(unchanged_through, |hi| hi.min(unchanged_through)));
             break;
         }
+        if index + 1 == limit && end != upper
+            && let Some(&(ahead, remaining)) = positions.iter().rev().find(|p| p.1 > 0)
+            && let Some(full) = ahead.checked_add(remaining)
+            && full > lower && upper.is_none_or(|hi| full <= hi)
+            && marks.quantity_mass_enclosure(0, full, upper)?.lower
+                > marks.quantity_mass_enclosure(0, lower, end)?.upper
+        {
+            visit(full, upper, positions.iter().map(|p| p.1).collect())?;
+            return Ok(Some((lower, Some(full - 1))));
+        }
         let fills = positions
             .iter()
             .map(|&(ahead, remaining)| fifo_fill_lots(lower, ahead, remaining))
             .collect();
         visit(lower, end, fills)?;
         if end == upper {
-            return Ok(());
+            return Ok(None);
         }
         lower = end
             .and_then(|hi| hi.checked_add(1))
             .ok_or("sweep threshold overflow")?;
     }
-    Err("physical sweep regions exceed construction capacity".into())
+    Ok(Some((lower, upper)))
 }
 
 /// Remaining lots and observable price distance of one effective order,

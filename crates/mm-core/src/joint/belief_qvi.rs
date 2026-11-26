@@ -690,6 +690,30 @@ impl Model {
                 _ => None,
             })
     }
+    /// Identity of the Hawkes parameters in all physical observation kernels.
+    /// A single component qualification cannot cover different parameter sets.
+    pub fn physical_hawkes_identity(&self) -> Result<Option<String>> {
+        let mut bindings = HawkesBindings::default();
+        for mode in &self.modes {
+            for flow in &mode.flows {
+                for observation in flow.observations.iter()
+                    .chain(flow.scheduled.iter().flat_map(|scheduled| &scheduled.observations))
+                {
+                    for field in observation.kernel.iter().flatten() {
+                        validate_hawkes(field, &mut bindings)?;
+                    }
+                }
+            }
+        }
+        if bindings.seen.len() > 1 {
+            return Err("physical observation kernels use multiple Hawkes parameter sets".into());
+        }
+        bindings.seen.into_iter().next().map(|encoded| {
+            let parameters: super::hawkes::Parameters =
+                serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
+            super::controller::fingerprint(&parameters)
+        }).transpose()
+    }
     /// Holds every distinct observation kernel, and every distinct Hawkes
     /// parameter set inside them, once. A compiled model repeats a few
     /// kernels over thousands of observations; after this they are one
@@ -4422,7 +4446,7 @@ pub(super) struct SourceRow {
 pub(super) struct SourceRowMemo {
     rows: std::cell::RefCell<std::collections::HashMap<Vec<u8>, std::rc::Rc<SourceRow>>>,
     // Scoped to one law, flow, endpoint and observation regime.
-    successors: std::cell::RefCell<std::collections::HashMap<Vec<u8>, Vec<JointBranch>>>,
+    successors: std::cell::RefCell<std::collections::HashMap<Vec<u8>, (Vec<JointBranch>, qvi::cell_enclosure::Interval)>>,
 }
 impl SourceRowMemo {
     fn key(b: &JointBranch, i: usize) -> Result<Vec<u8>> {
@@ -5276,13 +5300,13 @@ impl Model {
             Ok(())
         }, |measure, current, uniform, departure_upper| {
             let mut next = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
-            self.visit_joint_point_row_memo(law, &current, flow, uniform, end, observed_silence, &memo, |_, branch| {
+            let projected = self.visit_joint_point_row_memo(law, &current, flow, uniform, end, observed_silence, &memo, |_, branch| {
                 if branch.pending.len() > law.maximum_pending {
                     return next.escape(qvi::cell_enclosure::Interval::point(branch.mass));
                 }
                 next.insert(branch)
             })?;
-            let omitted = next.escaped().upper;
+            let omitted = next.escaped().add(projected)?.upper;
             if omitted > 0.0 {
                 measure.escape(qvi::cell_enclosure::Interval { lower: 0.0, upper: super::numeric::nonnegative_product_upper(omitted, departure_upper)? })?;
             }
@@ -5314,7 +5338,9 @@ impl Model {
         observed_silence: bool,
         memo: &SourceRowMemo,
         mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<qvi::cell_enclosure::Interval> {
+        use qvi::cell_enclosure::Interval;
+        let mut escaped = Interval::point(0.0);
         let _timer = qvi::profile::stage(qvi::profile::Stage::PointRowVisit);
         for branch in &prior.branches {
             qvi::check_decision_deadline()?;
@@ -5354,28 +5380,33 @@ impl Model {
                     next.mass = positive_product(source.mass, probability)?;
                     visit(&source, next)
                 };
-                if let Some(destinations) = memo.successors.borrow().get(&key) {
+                let weighted_escape = |rate: Interval| {
+                    rate.div_positive(Interval::point(uniform))?.mul(Interval::point(source.mass))
+                };
+                if let Some((destinations, rate)) = memo.successors.borrow().get(&key) {
                     qvi::profile::tally(qvi::profile::Stage::PhysicalRowReused);
                     for next in destinations {
                         apply(next.clone())?;
                     }
+                    escaped = escaped.add(weighted_escape(*rate)?)?;
                     continue;
                 }
                 let cache = memo.successors.borrow().len() < law.maximum_branches;
                 qvi::profile::tally(qvi::profile::Stage::PhysicalRowGenerated);
                 let mut destinations = Vec::new();
-                self.visit_off_diagonal(law, flow, &unit, i, 1.0, end, observed_silence, rows, |next| {
+                let rate = self.visit_off_diagonal(law, flow, &unit, i, 1.0, end, observed_silence, rows, |next| {
                     if cache {
                         destinations.push(next.clone());
                     }
                     apply(next)
                 })?;
                 if cache {
-                    memo.successors.borrow_mut().insert(key, destinations);
+                    memo.successors.borrow_mut().insert(key, (destinations, rate));
                 }
+                escaped = escaped.add(weighted_escape(rate)?)?;
             }
         }
-        Ok(())
+        Ok(escaped)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5383,16 +5414,16 @@ impl Model {
         &self, law: &JointLaw, flow: &str, source: &JointBranch, i: usize, dt: f64,
         end: f64, observed_silence: bool, rows: &SourceRates,
         mut emit: impl FnMut(JointBranch) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<qvi::cell_enclosure::Interval> {
         let f = self.joint_flow(&source.state, flow)?;
         let rates_at = &source.state.coordinates;
-        self.joint_hidden_jumps(law, flow, source, rates_at, Some(rows), i, dt, end, |next, _, _, _| {
+        let escaped = self.joint_hidden_jumps(law, flow, source, rates_at, Some(rows), i, dt, end, |next, _, _, _| {
             emit(next)
         })?;
         // No source coverage: emissions do not kill mass. Use the same
         // already-advanced physical branch, not a second propagation.
         if observed_silence {
-            return Ok(());
+            return Ok(escaped);
         }
         for (k, pending) in source.pending.iter().enumerate() {
             let phases = &law.delivery.hypotheses[i];
@@ -5431,14 +5462,16 @@ impl Model {
                 emit(next)
             })?;
         }
-        Ok(())
+        Ok(escaped)
     }
 
     fn live_sweep_jumps(
         &self, law: &JointLaw, params: &super::market::FifoParameters, branch: &JointBranch,
         rates_at: &[f64], theta: usize, dt: f64, end: f64,
         mut emit: impl FnMut(JointBranch, Option<(&str, Option<SweepQuantity>)>, f64, f64) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<qvi::cell_enclosure::Interval> {
+        use qvi::cell_enclosure::Interval;
+        let mut escaped = Interval::point(0.0);
         let scale = law.intensity_scales.get(theta).copied().unwrap_or(1.0);
         for (channel, side, prefix) in [(0, -1, "tb"), (1, 1, "ts")] {
             let field = &params.rates[channel];
@@ -5453,14 +5486,20 @@ impl Model {
                 let label = format!("{prefix}:v{bin}");
                 for cell in cells {
                     let memory = parameters.channels[channel].excitation_strength(cell.lower)?;
-                    super::market::visit_fifo_allocations(&thresholds, cell.lower, cell.upper, params.maximum_outcomes,
+                    let marks = &law.sweep_marks[channel];
+                    let mut project = |lower, upper| -> Result<()> {
+                        let mass = marks.quantity_mass_enclosure(0, lower, upper)?;
+                        let rate = mass.mul(Interval::point(scale))?.mul(Interval::point(intensity))?;
+                        escaped = escaped.add(rate)?;
+                        Ok(())
+                    };
+                    let remainder = super::market::visit_fifo_allocations(&thresholds, cell.lower, cell.upper, params.maximum_outcomes, marks,
                         |lower, upper, fills| {
                             let probability = if lower == cell.lower && upper == cell.upper { cell.probability } else {
                                 law.sweep_marks[channel].quantity_interval_mass_below_range(0, lower, upper)?
                             };
-                            if probability == 0.0 { return Ok(()); }
                             let rate = nonnegative_joint((probability * scale) * intensity)?;
-                            if rate == 0.0 { return Ok(()); }
+                            if rate == 0.0 { return project(lower, upper); }
                             let mut lots = Vec::new();
                             let mut legs = Vec::new();
                             for (order, quantity) in positions.iter().zip(fills) {
@@ -5496,10 +5535,14 @@ impl Model {
                             }
                             Ok(())
                         })?;
+                    if let Some((lower, upper)) = remainder {
+                        project(lower, upper)?;
+                    }
                 }
             }
         }
-        Ok(())
+        escaped.lower = escaped.lower.max(0.0);
+        Ok(escaped)
     }
 
     /// Shared latent transitions. `rate` and `phase_weight` are emitted
@@ -5521,7 +5564,7 @@ impl Model {
             f64,
             f64,
         ) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<qvi::cell_enclosure::Interval> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::HiddenJumps);
         let f = self.joint_flow(&source.state, flow)?;
         if rows.is_some_and(|rows| {
@@ -5547,9 +5590,10 @@ impl Model {
             }
         }
         let fifo = law.fifo.as_ref().filter(|params| params.flow == flow);
-        if let Some(params) = fifo {
-            self.live_sweep_jumps(law, params, source, rates_at, i, dt, end, &mut emit)?;
-        }
+        let escaped = match fifo {
+            Some(params) => self.live_sweep_jumps(law, params, source, rates_at, i, dt, end, &mut emit)?,
+            None => qvi::cell_enclosure::Interval::point(0.0),
+        };
         let mut enabled = Vec::new();
         let physical = if let Some(rows) = rows {
             &rows.physical
@@ -5634,7 +5678,7 @@ impl Model {
                 emit(next, None, *rate, 1.0)?;
             }
         }
-        Ok(())
+        Ok(escaped)
     }
 }
 
@@ -9449,7 +9493,7 @@ impl JointKernel<'_> {
             "joint-normalization-neumaier-v1",
             "joint-complete-execution-support-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v53-shared-quantity-partition",
+            "joint-source-theta-receipt-law-v56-fifo-mark-support",
             "coupled-one-way-clock-envelope-v1",
             "physical-risk-sweep-decay-tube-v2",
             first_arrival::WAIT_PROOF_VERSION,

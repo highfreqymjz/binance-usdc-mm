@@ -19,13 +19,13 @@ impl CapitalUtility {
         &self, account: crate::risk::PathInterval,
         posterior: &super::belief_qvi::JointPosterior, money_decimals: u8,
     ) -> Result<super::qvi::cell_enclosure::Interval> {
-        self.expected_with_inventory(account, posterior, money_decimals, |_| Ok(0.0))
+        self.expected_with_gain(account, posterior, money_decimals, crate::risk::PathInterval::point(0.0))
     }
 
-    pub(super) fn expected_with_inventory(
+    pub(super) fn expected_with_gain(
         &self, account: crate::risk::PathInterval,
         posterior: &super::belief_qvi::JointPosterior, money_decimals: u8,
-        adjustment_atoms: impl Fn(&super::belief_qvi::JointBranch) -> Result<f64>,
+        future_gain: crate::risk::PathInterval,
     ) -> Result<super::qvi::cell_enclosure::Interval> {
         use super::qvi::cell_enclosure::Interval;
         let scale = crate::risk::integer_interval(10_i128.checked_pow(u32::from(money_decimals))
@@ -36,9 +36,8 @@ impl CapitalUtility {
             if branch.wealth_is_mean || !branch.mass.is_finite() || branch.mass <= 0.0 {
                 return Err("utility outside support: unresolved conditional wealth distribution".into());
             }
-            let accrued = branch.accrued_wealth_bounds;
-            let equity = account.add(accrued.mul(scale)?)?
-                .add(Interval::point(adjustment_atoms(branch)?))?;
+            let accrued = branch.accrued_wealth_bounds.add(future_gain)?;
+            let equity = account.add(accrued.mul(scale)?)?;
             let payoff = self.terminal_bounds(equity)?;
             let weight = Interval::point(branch.mass);
             value = value.add(weight.mul(Interval { lower: payoff.lower, upper: payoff.upper })?)?;
@@ -585,11 +584,10 @@ pub struct ForecastBoundaryRisk {
 pub struct ForecastEndpointValue {
     pub stage: ForecastStage,
     /// Incremental modeled policy value after the observation cut.
-    pub incremental_estimate: f64,
-    pub incremental_bound: Option<super::qvi::cell_enclosure::Interval>,
-    /// Arithmetic on the selected observable graph, including its numerical leaves.
-    /// Post-reset accrued wealth plus incremental_estimate, on the represented law.
-    pub modeled_final_estimate: f64,
+    pub incremental_utility_estimate: f64,
+    pub incremental_utility_bound: Option<super::qvi::cell_enclosure::Interval>,
+    /// Expected terminal capital utility under the selected policy.
+    pub modeled_final_utility_estimate: f64,
     /// Selected-policy leaf enclosure on the represented law. Unknown when a
     /// reachable leaf lacks a wealth bound; not a filtered-law certificate.
     pub modeled_final_wealth: Option<super::qvi::cell_enclosure::Interval>,

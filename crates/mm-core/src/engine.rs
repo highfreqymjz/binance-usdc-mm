@@ -1727,6 +1727,19 @@ impl State {
         }
         self.reconciled(now)
     }
+    /// Evaluate a diagnostic proposal on this immutable observation snapshot.
+    pub fn observe_continuous(
+        &self,
+        delivered: &Delivered,
+        now_ns: u64,
+    ) -> Result<crate::joint::qvi_runtime::Proposal> {
+        self.check_delivered(delivered, now_ns)?;
+        self.continuous
+            .as_ref()
+            .ok_or("continuous value artifact missing")?
+            .propose_observation(self, delivered, now_ns)
+    }
+
     fn check_delivered(&self, delivered: &Delivered, now: u64) -> Result<()> {
         let artifact = self
             .continuous
@@ -3478,6 +3491,9 @@ impl State {
         Ok(())
     }
     fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
+        self.apply_scoped_assessment(event, joint_frame, false)
+    }
+    fn apply_scoped_assessment(&mut self, event: &Event, joint_frame: bool, preassessed: bool) -> Result<()> {
         // A transport ACK/query is not a private-stream observation. Retain
         // the causal posterior before changing the authoritative order FSM.
         // Framed facts are consumed atomically by their actual JointFrame.
@@ -3494,7 +3510,7 @@ impl State {
         }
         let before_clock = self.clock_ns;
         let before_position = self.ledger.position;
-        self.apply_event_scoped(event, joint_frame)?;
+        self.apply_event_scoped(event, joint_frame, preassessed)?;
         if self.ledger.position == 0 {
             self.position_since_ns = None;
         } else if self.position_since_ns.is_none() {
@@ -3729,9 +3745,9 @@ impl State {
         Ok(())
     }
     fn apply_event(&mut self, event: &Event) -> Result<()> {
-        self.apply_event_scoped(event, false)
+        self.apply_event_scoped(event, false, false)
     }
-    fn apply_event_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
+    fn apply_event_scoped(&mut self, event: &Event, joint_frame: bool, preassessed: bool) -> Result<()> {
         match event {
             Event::Initialize(_) => return Err("duplicate core initialization".into()),
             Event::RequestExclusiveWindows {
@@ -5242,16 +5258,17 @@ impl State {
                 if proposal.engine_sequence != self.sequence {
                     return Err("parallel controller or stale continuous proposal".into());
                 }
-                let state_snapshot = self.clone();
                 let artifact = self
                     .continuous
-                    .as_mut()
+                    .as_ref()
                     .ok_or("continuous value artifact missing")?;
-                let expected = artifact.propose(&state_snapshot, delivered, proposal.now_ns)?;
-                if crate::joint::controller::fingerprint(&expected)?
-                    != crate::joint::controller::fingerprint(proposal.as_ref())?
-                {
-                    return Err("continuous plan/value certificate mismatch".into());
+                if !preassessed {
+                    let expected = artifact.propose(self, delivered, proposal.now_ns)?;
+                    if crate::joint::controller::fingerprint(&expected)?
+                        != crate::joint::controller::fingerprint(proposal.as_ref())?
+                    {
+                        return Err("continuous plan/value certificate mismatch".into());
+                    }
                 }
                 if self
                     .last_continuous
@@ -5265,11 +5282,8 @@ impl State {
                 // An identification order is funded by the experiment budget
                 // at its worst-case exit cost before it can be prepared.
                 if proposal.readiness.identification {
-                    let reserve = state_snapshot
-                        .continuous
-                        .as_ref()
-                        .ok_or("continuous value artifact missing")?
-                        .identification_order(&state_snapshot, &proposal.plan, proposal.now_ns)?
+                    let reserve = artifact
+                        .identification_order(self, &proposal.plan, proposal.now_ns)?
                         .ok_or("identification order outside its authorization")?;
                     let command = proposal
                         .plan
@@ -5360,16 +5374,17 @@ impl State {
                 if proposal.engine_sequence != self.sequence {
                     return Err("parallel controller or stale readiness assessment".into());
                 }
-                let state_snapshot = self.clone();
                 let artifact = self
                     .continuous
-                    .as_mut()
+                    .as_ref()
                     .ok_or("continuous value artifact missing")?;
-                let expected = artifact.assess(&state_snapshot, delivered, proposal.now_ns)?;
-                if crate::joint::controller::fingerprint(&expected)?
-                    != crate::joint::controller::fingerprint(proposal.as_ref())?
-                {
-                    return Err("continuous readiness certificate mismatch".into());
+                if !preassessed {
+                    let expected = artifact.assess(self, delivered, proposal.now_ns)?;
+                    if crate::joint::controller::fingerprint(&expected)?
+                        != crate::joint::controller::fingerprint(proposal.as_ref())?
+                    {
+                        return Err("continuous readiness certificate mismatch".into());
+                    }
                 }
                 if proposal.readiness.admits_send() {
                     return Err("authorized proposal cannot be recorded as a refusal".into());
@@ -6288,7 +6303,7 @@ impl State {
 }
 
 pub struct Engine {
-    state: State,
+    state: Arc<State>,
     journal: Journal,
     /// Group commit for observation records (see `Engine::deferrable`).
     group: bool,
@@ -6315,7 +6330,34 @@ pub struct Engine {
     history_tap: Option<HistoryTap>,
 }
 /// A record the engine committed, with the state before and after it.
-pub type HistoryRecord = (u64, State, Event, State);
+pub type HistoryRecord = (u64, Arc<State>, Event, Arc<State>);
+/// An in-process computation on one immutable ledger version.
+pub struct AssessedDecision {
+    snapshot: Arc<State>,
+    event: Event,
+}
+impl AssessedDecision {
+    pub fn admits_send(&self) -> bool { matches!(self.event, Event::ContinuousDecision { .. }) }
+    pub fn compute_deadline(&self) -> bool { matches!(self.event, Event::ContinuousComputeDeadline { .. }) }
+}
+
+impl State {
+    /// Evaluate an immutable snapshot. Only the single writer can consume
+    /// the resulting decision, refusal, or deadline at the matching state.
+    pub fn assess_continuous(self: Arc<Self>, delivered: Delivered, now_ns: u64) -> Result<AssessedDecision> {
+        self.check_delivered(&delivered, now_ns)?;
+        let artifact = self.continuous.as_ref().ok_or("continuous value artifact missing")?;
+        let event = match artifact.assess(&self, &delivered, now_ns) {
+            Ok(proposal) if proposal.readiness.admits_send() =>
+                Event::ContinuousDecision { proposal: Box::new(proposal), delivered },
+            Ok(proposal) => Event::ContinuousAssessment { proposal: Box::new(proposal), delivered },
+            Err(reason) if crate::joint::qvi::compute_deadline(&reason) =>
+                Event::ContinuousComputeDeadline { delivered, now_ns },
+            Err(reason) => return Err(reason),
+        };
+        Ok(AssessedDecision { snapshot: self, event })
+    }
+}
 struct HistoryTap {
     capacity: usize,
     records: Vec<HistoryRecord>,
@@ -6857,7 +6899,7 @@ pub struct CheckpointReport {
 /// The state of a checkpoint the single writer has begun
 /// (`Engine::checkpoint_begin`), to be encoded and written off it.
 pub struct CheckpointWork {
-    state: State,
+    state: Arc<State>,
     sequence: u64,
     hash: [u8; 32],
     journal: PathBuf,
@@ -7271,7 +7313,7 @@ impl Engine {
     fn assemble(state: State, journal: Journal, path: &Path) -> Self {
         let since = (journal.head().0, journal.appended_bytes());
         Self {
-            state,
+            state: Arc::new(state),
             journal,
             group: false,
             path: path.to_path_buf(),
@@ -7637,8 +7679,8 @@ impl Engine {
         }
     }
     /// The single writer's part of starting a checkpoint: every accepted
-    /// record is made durable and the state at the chain head is taken (a
-    /// structural copy). Encoding and writing it (`CheckpointWork::write`)
+    /// record is made durable and the state at the chain head is shared.
+    /// Encoding and writing it (`CheckpointWork::write`)
     /// can then run on another thread while the writer goes on; the writer
     /// completes it with `checkpoint_finish`, or `checkpoint_failed`. One
     /// checkpoint at a time: the caller begins the next only after it has
@@ -7806,6 +7848,9 @@ impl Engine {
     pub fn state(&self) -> &State {
         &self.state
     }
+    pub fn state_snapshot(&self) -> Arc<State> {
+        Arc::clone(&self.state)
+    }
     /// Durably read and deterministically replay the Core journal, visiting
     /// every event after `sequence` with the exact state immediately before
     /// and after it. Statistical recovery uses this instead of treating the
@@ -7969,7 +8014,7 @@ impl Engine {
             support,
             maximum_market_age_ns,
         )?;
-        let mut context = self.state.clone();
+        let mut context = self.state.as_ref().clone();
         context.continuous = filter.continuous.clone();
         context.continuous_state = filter.continuous_state.clone();
         context.continuous_joint = filter.continuous_joint.clone();
@@ -8323,6 +8368,9 @@ impl Engine {
         }
     }
     pub fn apply(&mut self, event: Event) -> Result<u64> {
+        self.apply_from(event, None)
+    }
+    fn apply_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
         if matches!(&event, Event::ReplaceObservedModel { .. }) {
             return Err("model replacement must be computed by replace_model_refiltered".into());
         }
@@ -8333,12 +8381,23 @@ impl Engine {
                 reason: WAL_BUDGET_HALT.into(),
             })?;
         }
-        self.commit(event)
+        self.commit_from(event, assessed)
     }
     fn commit(&mut self, event: Event) -> Result<u64> {
+        self.commit_from(event, None)
+    }
+    fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
         check_refilter_boundary(&event, self.journal.head().0)?;
-        let mut next = self.state.clone();
-        next.apply_inner(&event)?;
+        let mut next = self.state.as_ref().clone();
+        if let Some(snapshot) = assessed {
+            if !Arc::ptr_eq(snapshot, &self.state) {
+                return Err("continuous assessment belongs to a superseded ledger snapshot".into());
+            }
+            next.apply_scoped_assessment(&event, false, true)?;
+            next.settle_identification()?;
+        } else {
+            next.apply_inner(&event)?;
+        }
         let class = self.journal_class(&event);
         let payload = wire(Some(&self.state), &event)?;
         let sequence = if self.deferrable(&event) {
@@ -8362,17 +8421,16 @@ impl Engine {
             records.len() > capacity || records.iter().any(|r| r["kind"] == "learning_gap");
         self.learning_complete &= !evidence_gap;
         self.learning.extend(records.into_iter().take(capacity));
+        let before = std::mem::replace(&mut self.state, Arc::new(next));
         if let Some(tap) = self.history_tap.as_mut()
             && !tap.overflowed
             && tap.records.len() < tap.capacity
         {
-            let before = std::mem::replace(&mut self.state, next.clone());
-            tap.records.push((sequence, before, event, next));
+            tap.records.push((sequence, before, event, Arc::clone(&self.state)));
         } else {
             if let Some(tap) = self.history_tap.as_mut() {
                 tap.overflowed = true;
             }
-            self.state = next;
         }
         if evidence_gap && !self.state.halted.contains(LEARNING_EVIDENCE_HALT) {
             self.commit(Event::Trip {
@@ -8417,58 +8475,6 @@ impl Engine {
             now_ns,
         })
     }
-    pub fn decide_continuous(
-        &mut self,
-        delivered: Delivered,
-        now_ns: u64,
-    ) -> Result<crate::joint::qvi_runtime::Proposal> {
-        let result = (|| -> Result<crate::joint::qvi_runtime::Proposal> {
-            let state = self.state.clone();
-            let proposal = self
-                .state
-                .continuous
-                .as_ref()
-                .ok_or("continuous value artifact missing")?
-                .propose(&state, &delivered, now_ns)?;
-            self.apply(Event::ContinuousDecision {
-                proposal: Box::new(proposal.clone()),
-                delivered: delivered.clone(),
-            })?;
-            Ok(proposal)
-        })();
-        if let Err(reason) = &result
-            && crate::joint::qvi::compute_deadline(reason)
-        {
-            self.apply(Event::ContinuousComputeDeadline { delivered, now_ns })?;
-        }
-        result
-    }
-    /// Evaluate the live-account candidate. Budget exhaustion durably revokes
-    /// dispatch authorization and requests protective cancellation. A computed
-    /// refusal is recorded with [`Engine::record_continuous_assessment`].
-    pub fn assess_continuous(
-        &mut self,
-        delivered: &Delivered,
-        now_ns: u64,
-    ) -> Result<crate::joint::qvi_runtime::Proposal> {
-        self.state.check_delivered(delivered, now_ns)?;
-        let state = self.state.clone();
-        let result = self
-            .state
-            .continuous
-            .as_ref()
-            .ok_or("continuous value artifact missing")?
-            .assess(&state, delivered, now_ns);
-        if let Err(reason) = &result
-            && crate::joint::qvi::compute_deadline(reason)
-        {
-            self.apply(Event::ContinuousComputeDeadline {
-                delivered: delivered.clone(),
-                now_ns,
-            })?;
-        }
-        result
-    }
     /// Persist the configured fallback before any proposal can bind to it.
     pub fn configure_feedback_protection(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
         if self.state.feedback_cancel_ttl_ns != cancel_ttl_ns {
@@ -8509,64 +8515,8 @@ impl Engine {
         }
         Ok(())
     }
-    /// Commit an admitted assessment through the normal WAL decision checks.
-    pub fn commit_assessed_decision(
-        &mut self,
-        proposal: crate::joint::qvi_runtime::Proposal,
-        delivered: Delivered,
-    ) -> Result<()> {
-        let now_ns = proposal.now_ns;
-        if !proposal.readiness.admits_send() {
-            return Err("refused assessment cannot prepare a decision".into());
-        }
-        if proposal.engine_sequence != self.state.sequence {
-            return Err("continuous proposal is stale and must be replaced by the latest learner snapshot".into());
-        }
-        let result = self.apply(Event::ContinuousDecision {
-            proposal: Box::new(proposal),
-            delivered: delivered.clone(),
-        });
-        if let Err(reason) = &result
-            && crate::joint::qvi::compute_deadline(reason)
-        {
-            self.apply(Event::ContinuousComputeDeadline { delivered, now_ns })?;
-        }
-        result.map(|_| ())
-    }
-    pub fn record_continuous_assessment(
-        &mut self,
-        proposal: crate::joint::qvi_runtime::Proposal,
-        delivered: Delivered,
-    ) -> Result<u64> {
-        let now_ns = proposal.now_ns;
-        let result = self.apply(Event::ContinuousAssessment {
-            proposal: Box::new(proposal),
-            delivered: delivered.clone(),
-        });
-        if let Err(reason) = &result
-            && crate::joint::qvi::compute_deadline(reason)
-        {
-            self.apply(Event::ContinuousComputeDeadline { delivered, now_ns })?;
-        }
-        result
-    }
-    /// Compute a released-policy proposal from the current public information
-    /// state without applying an action or touching command/order state.
-    /// The returned plan is diagnostic only and is never journaled as a send.
-    /// Frontier states the solve reaches are compiled and journaled first
-    /// (`Event::ExtendContinuous`), so the proposal is solved on the
-    /// release's whole kernel as far as it reaches.
-    pub fn observe_continuous(
-        &mut self,
-        delivered: Delivered,
-        now_ns: u64,
-    ) -> Result<crate::joint::qvi_runtime::Proposal> {
-        self.state.check_delivered(&delivered, now_ns)?;
-        self.state
-            .continuous
-            .as_ref()
-            .ok_or("continuous value artifact missing")?
-            .propose_observation(&self.state, &delivered, now_ns)
+    pub fn commit_assessment(&mut self, assessment: AssessedDecision) -> Result<u64> {
+        self.apply_from(assessment.event, Some(&assessment.snapshot))
     }
     /// The command part of [`State::exit_plan`] at the kernel clock; empty
     /// when no emergency is latched or nothing can be sent yet.

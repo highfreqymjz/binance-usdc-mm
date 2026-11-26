@@ -28,7 +28,13 @@ pub(super) struct Evaluation {
     pub at_terminal: Interval,
     pub risk: Option<Interval>,
     pub approximated_mass: Interval,
-    pub omitted_transition_mass: bool,
+    pub transition_error_unresolved: bool,
+}
+
+impl Evaluation {
+    pub(super) fn has_value_bounds(&self) -> bool {
+        self.approximated_mass.upper == 0.0 && !self.transition_error_unresolved
+    }
 }
 
 fn midpoint(value: Interval) -> f64 {
@@ -55,7 +61,7 @@ fn baseline(
     policy: &WindowPolicy<'_>,
     capital: &Capital<'_>,
     state: &JointPosterior,
-) -> Result<(Interval, qvi::SparseAction<JointPosterior>)> {
+) -> Result<qvi::SparseAction<JointPosterior>> {
     let remaining = policy.business_end() - state.time;
     let mut best = None;
     for id in policy.paired_menu(state, false)? {
@@ -81,7 +87,7 @@ fn baseline(
             best = Some((score, row));
         }
     }
-    best.ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
+    best.map(|(_, row)| row).ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
 }
 
 /// Propagate only the selected observable policy. All observation outcomes
@@ -100,28 +106,36 @@ pub(super) fn evaluate(
         at_terminal: zero,
         risk: policy.runtime.law.path_risk.as_ref().map(|_| zero),
         approximated_mass: zero,
-        omitted_transition_mass: false,
+        transition_error_unresolved: false,
     };
-    let mut pending = vec![(state.clone(), Interval::point(1.0), first, 0usize)];
+    let mut pending = vec![(state.clone(), Interval::point(1.0), first, 0usize, false)];
     let mut states = 1usize;
     let options = &policy.contract.options;
-    while let Some((state, weight, first, depth)) = pending.pop() {
+    while let Some((state, weight, first, depth, last_review)) = pending.pop() {
         qvi::check_decision_deadline()?;
         let time = state.time;
         let at_end = time >= policy.contract.dispose_until;
         let resolved = time >= policy.business_end() && policy.exit().resolved(&state)?;
-        let flat = first.is_none()
-            && time < policy.business_end()
-            && continuation_bound::paired_flat_leaf(&policy.exit(), &state)?.is_some();
-        let wealth = represented_wealth(state.branches.iter())?;
-        if flat || time == policy.business_end() {
+        let flat_gain = if first.is_none() && time < policy.business_end() {
+            continuation_bound::flat_flow_envelope(&policy.exit(), &state, None, false)?
+                .filter(|bound| bound.covers_live_wait)
+                .and_then(|bound| bound.pathwise_wealth)
+        } else {
+            None
+        };
+        let gain = flat_gain.unwrap_or(zero);
+        let wealth = represented_wealth(state.branches.iter())?.add(gain)?;
+        if flat_gain.is_some() || time == policy.business_end() {
             result.at_terminal = result.at_terminal.add(weight.mul(wealth)?)?;
         }
-        if flat || resolved || at_end {
-            if at_end && !resolved && policy.contract.tail.is_some() {
-                return Err("utility outside support: unresolved disposal tail".into());
-            }
-            result.value = result.value.add(weight.mul(capital.value(&state)?)?)?;
+        if at_end && !resolved {
+            // An additive expected disposal value cannot close an
+            // exponential payoff on the remaining financial claims.
+            return Err("utility outside support: unresolved disposal tail".into());
+        }
+        if flat_gain.is_some() || resolved {
+            let value = capital.utility.expected_with_gain(capital.equity, &state, capital.decimals, gain)?;
+            result.value = result.value.add(weight.mul(value)?)?;
             result.wealth = result.wealth.add(weight.mul(wealth)?)?;
             if let Some(acc) = result.risk {
                 result.risk =
@@ -131,23 +145,17 @@ pub(super) fn evaluate(
             }
             continue;
         }
-        if first.is_none()
-            && time < policy.business_end()
-            && (depth >= options.maximum_depth
-                || states >= options.maximum_states
-                || time >= policy.end)
-        {
-            let (continuation, _) = baseline(policy, capital, &state)?;
-            result.value = result.value.add(weight.mul(continuation)?)?;
+        if last_review {
+            result.value = result.value.add(weight.mul(capital.value(&state)?)?)?;
             result.approximated_mass = result.approximated_mass.add(weight)?;
-            if result.risk.is_some() {
-                // The unexpanded suffix carries unknown path-risk mass. Keep a
-                // conservative enclosure instead of dropping the certificate.
-                result.risk = Some(Interval { lower: 0.0, upper: 1.0 });
+            if let Some(acc) = result.risk {
+                result.risk = Some(acc.add(Interval { lower: 0.0, upper: weight.upper })?);
             }
             continue;
         }
-        if depth >= options.maximum_depth {
+        let final_baseline_review = first.is_none() && time < policy.business_end()
+            && (depth >= options.maximum_depth || states >= options.maximum_states || time >= policy.end);
+        if depth >= options.maximum_depth && !final_baseline_review {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
         let row = match first {
@@ -155,12 +163,10 @@ pub(super) fn evaluate(
             None if time >= policy.business_end() => {
                 policy.modeled_disposal_row(time, policy.contract.dispose_until - time, &state)?
             }
-            None => baseline(policy, capital, &state)?.1,
+            None => baseline(policy, capital, &state)?,
         };
         let total = mass(&row)?;
-        result.omitted_transition_mass |= row
-            .first_arrival_numerical_error
-            .is_some_and(|error| error > 0.0);
+        result.transition_error_unresolved |= row.first_arrival_numerical_error != Some(0.0);
         states = states.saturating_add(row.outcomes.len());
         if row.outcomes.len() > options.maximum_outcomes
             || (states > options.maximum_states && time >= policy.business_end())
@@ -175,8 +181,11 @@ pub(super) fn evaluate(
                 return Err("utility reference failed to advance".into());
             }
             let probability = Interval::point(outcome.probability).div_positive(total)?;
-            pending.push((outcome.state, weight.mul(probability)?, None, depth + 1));
+            pending.push((outcome.state, weight.mul(probability)?, None, depth.saturating_add(1), final_baseline_review));
         }
+    }
+    if result.transition_error_unresolved {
+        result.risk = None;
     }
     Ok(result)
 }

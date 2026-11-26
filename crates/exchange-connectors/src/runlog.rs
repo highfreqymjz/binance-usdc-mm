@@ -1794,6 +1794,8 @@ pub struct Latency {
 #[derive(Default, Clone, Copy)]
 pub struct Rates {
     pub events: u64,
+    pub decision_opportunities: u64,
+    pub superseded_snapshots: u64,
     pub decisions: u64,
     pub proposals: u64,
     pub compute_deadlines: u64,
@@ -1816,6 +1818,8 @@ impl Latency {
     pub fn record_rates(&mut self, delta: Rates) {
         let r = &mut self.rates;
         r.events = r.events.saturating_add(delta.events);
+        r.decision_opportunities = r.decision_opportunities.saturating_add(delta.decision_opportunities);
+        r.superseded_snapshots = r.superseded_snapshots.saturating_add(delta.superseded_snapshots);
         r.decisions = r.decisions.saturating_add(delta.decisions);
         r.proposals = r.proposals.saturating_add(delta.proposals);
         r.compute_deadlines = r.compute_deadlines.saturating_add(delta.compute_deadlines);
@@ -1896,6 +1900,8 @@ impl Latency {
             Event::new(Category::Latency, Reason::OperationalRates)
                 .value("window_ms", (seconds * 1e3) as u64)
                 .value("events", r.events)
+                .value("decision_opportunities", r.decision_opportunities)
+                .value("superseded_snapshots", r.superseded_snapshots)
                 .value("decisions", r.decisions)
                 .value("proposals", r.proposals)
                 .value("compute_deadlines", r.compute_deadlines)

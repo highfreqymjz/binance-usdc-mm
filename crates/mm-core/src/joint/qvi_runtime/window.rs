@@ -8,7 +8,7 @@ mod utility;
 use super::*;
 use std::collections::BTreeMap;
 
-pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-capital-utility-v1";
+pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-capital-utility-v5-transition-risk";
 pub(super) const ONLINE_POLICY_VERSION: &str = "local-utility-qvi-v1";
 
 /// Counterfactual dispatch at the review boundary. The release's venue
@@ -998,7 +998,7 @@ fn check_root_prefixes(
                     return Some(reason.clone());
                 }
                 let capabilities = &core.config.contract.capabilities;
-                if !observation_only
+                if !conditional_public_reference
                     && plan.commands.iter().any(|command| match command.action {
                         Action::Post { .. } => !capabilities.post_only,
                         Action::Amend { .. } => !capabilities.amend_loses_priority,
@@ -1029,7 +1029,7 @@ fn check_root_prefixes(
                     let Some(side @ (-1 | 1)) = side else {
                         return Some("Maker command lacks a valid quote side".into());
                     };
-                    if !observation_only && !core.config.mandate.allows_side(side) {
+                    if !conditional_public_reference && !core.config.mandate.allows_side(side) {
                         return Some("Maker side is outside the current mandate".into());
                     }
                     if let Err(reason) = core.passive_quote_eligibility(&command.action, now_ns) {
@@ -1339,7 +1339,7 @@ fn root_comparison(
                         return None;
                     }
                     let lower = candidate.qualified_delta?.lower;
-                    Some((&row.id, lower))
+                    (lower > 0.0).then_some((&row.id, lower))
                 })
                 .max_by(|(a, av), (b, bv)| av.total_cmp(bv).then_with(|| b.cmp(a)))
                 .map(|(id, _)| id.clone())
@@ -1438,10 +1438,10 @@ fn paired_decision(
                     risks.insert(id.clone(), risk);
                 }
                 let mut row = qvi::utility_action_value(id.clone(), result.value)?;
-                if result.approximated_mass.upper > 0.0 || result.omitted_transition_mass {
+                if !result.has_value_bounds() {
                     policy.root_omissions.borrow_mut().diagnostics.push(format!(
-                        "{id}: local inventory approximation mass {:?}, omitted transition mass {}; utility error unknown",
-                        result.approximated_mass, result.omitted_transition_mass));
+                        "{id}: unresolved continuation mass {:?}, unbounded utility effect of transition error {}; utility error unknown",
+                        result.approximated_mass, result.transition_error_unresolved));
                     row.lower = None;
                     row.upper = None;
                     row.error = None;
@@ -1648,10 +1648,7 @@ pub(super) fn decision(
         return Err("joint Bellman state violates fixed absolute T".into());
     }
     let contract = artifact.validate_joint_exit_contract(runtime)?;
-    let end = (time + window.seconds).min(runtime.options.end);
-    if !window.seconds.is_finite() || end <= time {
-        return Err("invalid rooted decision window".into());
-    }
+    let end = artifact.decision_window_end(time)?;
     let request_time = server_accounting_time_range(state, now_ns);
     let rooted = artifact.rooted_execution_posterior(state, posterior, request_time)?;
     let mut incremental = rooted.clone();
@@ -1788,7 +1785,7 @@ impl Artifact {
     /// Evaluate one observation-conditioned endpoint shared by all hidden
     /// branches. Model-local no-new-risk feedback through absolute T, then g.
     /// Unknown suffixes/capacity return an error. A numeric mesh estimate
-    /// survives a missing local error only with incremental_bound = None.
+    /// survives a missing local error only with incremental_utility_bound = None.
     pub fn forecast_endpoint_value(
         &self,
         value_hash: &str,
@@ -1801,8 +1798,8 @@ impl Artifact {
     /// Q conditional on the Core-bound successor already incorporating this action's
     /// reset and assumed local attempts. The root flow is held until its first
     /// observable event, requested review, or T. Physical fills alone cannot stop it.
-    /// `incremental_estimate` starts *after* the reset. Compare final wealth (or
-    /// subtract the common pre-action accrued wealth) across distinct successors.
+    /// Incremental utility starts after the reset. Compare final utility at
+    /// the same account anchor across distinct successors.
     pub fn forecast_action_value(
         &self,
         value_hash: &str,
@@ -1923,22 +1920,25 @@ impl Artifact {
             .transpose()?;
         let result = utility::evaluate(&policy, &capital, state, first)?;
         let incremental = result.value.sub(capital.value(state)?)?;
+        let mut unsupported_reasons = vec!["future boundary-specific path risk unverified".into()];
+        if result.approximated_mass.upper > 0.0 {
+            unsupported_reasons.push(format!("unresolved policy continuation mass {:?}", result.approximated_mass));
+        }
+        if result.transition_error_unresolved {
+            unsupported_reasons.push("first-arrival propagation has no certified zero error; wealth, utility and path-risk bounds unavailable".into());
+        }
         Ok(ForecastEndpointValue {
             stage,
-            incremental_estimate: 0.5 * incremental.lower + 0.5 * incremental.upper,
-            incremental_bound: (result.approximated_mass.upper == 0.0
-                && !result.omitted_transition_mass)
-                .then_some(incremental),
-            modeled_final_estimate: 0.5 * result.value.lower + 0.5 * result.value.upper,
+            incremental_utility_estimate: 0.5 * incremental.lower + 0.5 * incremental.upper,
+            incremental_utility_bound: result.has_value_bounds().then_some(incremental),
+            modeled_final_utility_estimate: 0.5 * result.value.lower + 0.5 * result.value.upper,
             modeled_boundary_risk: Vec::new(),
-            unsupported_reasons: vec![
-                "represented policy utility; future boundary-specific path risk unverified".into(),
-            ],
-            modeled_final_wealth: (result.approximated_mass.upper == 0.0).then_some(result.wealth),
-            modeled_wealth_at_terminal: (result.approximated_mass.upper == 0.0)
+            unsupported_reasons,
+            modeled_final_wealth: result.has_value_bounds().then_some(result.wealth),
+            modeled_wealth_at_terminal: result.has_value_bounds()
                 .then_some(result.at_terminal),
-            modeled_disposal_increment: (result.approximated_mass.upper == 0.0)
-                .then_some(result.wealth.sub(result.at_terminal)?),
+            modeled_disposal_increment: result.has_value_bounds()
+                .then(|| result.wealth.sub(result.at_terminal)).transpose()?,
             modeled_path_risk: result.risk,
         })
     }

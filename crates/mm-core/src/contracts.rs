@@ -579,6 +579,8 @@ pub fn batch_signature(facts: &[Fact]) -> String {
 #[serde(deny_unknown_fields)]
 pub struct ComponentQualification {
     pub component: String,
+    /// Fingerprint of the scored Hawkes parameters for market:hawkes.
+    pub hawkes_parameters_sha256: Option<String>,
     /// The evidence chain the score came from: the exported real dataset,
     /// the calibration plan and the fit report (`calibrate-release`).
     /// `verify-release --dataset --plan` recomputes the calibration and
@@ -645,6 +647,9 @@ impl ComponentQualification {
             ));
         }
         if what == "market:hawkes" {
+            if !self.hawkes_parameters_sha256.as_deref().is_some_and(hex64) {
+                return Err("component qualification market:hawkes: missing parameter identity".into());
+            }
             match self.holdout_rescaled_mean {
                 Some((mean, se)) if mean.is_finite() && se.is_finite() && se > 0.0 => {
                     if (mean - 1.0).abs() > 2.0 * se {
@@ -944,14 +949,14 @@ impl ModelRelease {
             );
         }
         // The components the released model depends on must each be
-        // qualified: a Hawkes memory with received marks needs the Hawkes
-        // fit's qualification; one passing component does not qualify the
-        // rest of the kernel.
+        // qualified: received-mark memory and the physical observation
+        // kernel both require Hawkes evidence.
         let uses_hawkes = self
             .program
             .memory
             .iter()
-            .any(|memory| !memory.received_marks.is_empty());
+            .any(|memory| !memory.received_marks.is_empty())
+            || model.physical_hawkes().is_some();
         if uses_hawkes
             && !self
                 .qualifications
@@ -959,8 +964,32 @@ impl ModelRelease {
                 .any(|q| q.component == "market:hawkes")
         {
             return Err(
-                "release admission: the model uses a Hawkes memory but has no market:hawkes qualification".into(),
+                "release admission: the model uses Hawkes dynamics but has no market:hawkes qualification".into(),
             );
+        }
+        if let Some(physical_identity) = model.physical_hawkes_identity()? {
+            let qualification = self.qualifications.iter()
+                .find(|q| q.component == "market:hawkes")
+                .ok_or("release admission: physical Hawkes has no qualification")?;
+            if qualification.hawkes_parameters_sha256.as_deref() != Some(&physical_identity) {
+                return Err("release admission: Hawkes qualification does not identify the physical parameters".into());
+            }
+        }
+        if let Some(fifo) = &self.artifact.joint.law.fifo {
+            let qualification = self.qualifications.iter()
+                .find(|q| q.component == "market:hawkes")
+                .ok_or("release admission: FIFO Hawkes has no qualification")?;
+            for rate in &fifo.rates {
+                let [crate::joint::belief_qvi::Nonlinear::HawkesMark { parameters, .. }] = rate.nonlinear.as_slice() else {
+                    return Err("release admission: FIFO rate has no Hawkes parameters".into());
+                };
+                let identity = crate::joint::controller::fingerprint(&**parameters)?;
+                if qualification.hawkes_parameters_sha256.as_deref() != Some(&identity)
+                    || self.artifact.joint.law.delivery.physical_calibration_sha256 != identity
+                {
+                    return Err("release admission: FIFO Hawkes parameters differ from the qualified physical law".into());
+                }
+            }
         }
         let mut components = std::collections::BTreeSet::new();
         for qualification in &self.qualifications {

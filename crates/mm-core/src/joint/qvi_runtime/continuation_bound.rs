@@ -101,6 +101,7 @@ pub(super) fn core_has_no_exit_targets(core: &EngineState, now_ns: u64) -> bool 
 
 pub(super) struct FlatFlowEnvelope {
     pub(super) value: Interval,
+    pub(super) pathwise_wealth: Option<Interval>,
     /// Every reachable mode is command-free and every held flow remains
     /// defined after any observation, even before the scheduler can react.
     pub(super) covers_live_wait: bool,
@@ -263,7 +264,7 @@ fn flow_reward_rate(
 /// Bounded compensators of wealth-bearing transitions on an invariant flat
 /// component. Integrating the extrema covers adaptive, observation-dependent
 /// flow changes through fixed T. This is an expectation bound, not path risk.
-fn flat_flow_envelope(
+pub(super) fn flat_flow_envelope(
     policy: &JointExitPolicy<'_>,
     state: &JointPosterior,
     filtered_support: Option<&JointPosterior>,
@@ -320,11 +321,13 @@ fn flat_flow_envelope(
         };
         value
     };
+    let pathwise_wealth = (coefficients.zero_jump_wealth && coefficients.rates.is_some()).then_some(value);
     Ok(Some(FlatFlowEnvelope {
         value,
+        pathwise_wealth,
         covers_live_wait: coefficients.covers_live_wait,
         filtered_bellman: None,
-        wealth_is_pathwise_constant: coefficients.pathwise_constant,
+        wealth_is_pathwise_constant: pathwise_wealth == Some(Interval::point(0.0)),
     }))
 }
 
@@ -350,7 +353,7 @@ fn flat_coefficients(policy: &JointExitPolicy<'_>) -> Result<Option<super::FlatC
     // Include a stopped/no-accrual interval conservatively.
     let mut rates = Interval::point(0.0);
     let mut bounded_rewards = true;
-    let mut wealth_is_pathwise_constant = true;
+    let mut zero_jump_wealth = true;
     let mut work = Vec::new();
     // Reconciliation can rebind the known catalog mode without a modeled
     // physical jump, so include all flat modes in the command-free scope.
@@ -395,7 +398,7 @@ fn flat_coefficients(policy: &JointExitPolicy<'_>) -> Result<Option<super::FlatC
             return Ok(None);
         }
         for flow in &spec.flows {
-            wealth_is_pathwise_constant &= pathwise_zero_wealth(flow, &points, &axes)?;
+            zero_jump_wealth &= pathwise_zero_jump_wealth(flow, &points, &axes)?;
             for hidden in 0..kernel.model.hidden_states {
                 if let Some(row) = flow_reward_rate(flow, hidden, &points, &axes)? {
                     rates.lower = rates.lower.min(row.lower);
@@ -414,16 +417,13 @@ fn flat_coefficients(policy: &JointExitPolicy<'_>) -> Result<Option<super::FlatC
         }
     }
     let growth_axes = kernel.compile_nonexplosive_axes(&visited)?;
-    Ok(Some(super::FlatContinuationV1 { growth_axes, modes: visited, rates: bounded_rewards.then_some(rates), covers_live_wait, pathwise_constant: wealth_is_pathwise_constant }))
+    Ok(Some(super::FlatContinuationV1 { growth_axes, modes: visited, rates: bounded_rewards.then_some(rates), covers_live_wait, zero_jump_wealth }))
 }
 
-/// Zero expected drift alone cannot establish pathwise wealth invariance.
-/// Check every continuous and jump reward separately over all coordinates.
-fn pathwise_zero_wealth(flow: &FlowSpec, points: &[Interval], axes: &[usize]) -> Result<bool> {
+/// With no jump rewards the global drift enclosure integrates pathwise.
+fn pathwise_zero_jump_wealth(flow: &FlowSpec, points: &[Interval], axes: &[usize]) -> Result<bool> {
     let rewards = flow
-        .wealth_rate
-        .iter()
-        .chain(flow.hidden_wealth.iter().flatten())
+        .hidden_wealth.iter().flatten()
         .chain(
             flow.observations
                 .iter()

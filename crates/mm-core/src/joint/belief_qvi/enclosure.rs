@@ -180,7 +180,7 @@ fn geometric(success: f64, mut count: u64) -> Result<(Interval, Interval)> {
 
 impl super::super::hawkes::MarkLaw {
     /// Enclose bin mass plus the open geometric tail, without a tail cutoff.
-    pub(super) fn quantity_mass_enclosure(
+    pub(in crate::joint) fn quantity_mass_enclosure(
         &self,
         offset: i64,
         lower: i64,

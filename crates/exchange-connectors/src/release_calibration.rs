@@ -1351,6 +1351,10 @@ pub fn qualifications(
     } else {
         report.physical_hawkes.as_ref().or(report.hawkes.as_ref())
     };
+    let hawkes_parameters_sha256 = released_hawkes
+        .and_then(|fit| fit.parameters.as_ref())
+        .map(mm_core::joint::controller::fingerprint)
+        .transpose()?;
     let rescaled = released_hawkes
         .and_then(|fit| fit.holdout_calibration.as_ref())
         .map(|c| (c.mean, c.standard_error));
@@ -1376,8 +1380,14 @@ pub fn qualifications(
             } else {
                 None
             };
+            let parameter_identity = if component == "market:hawkes" {
+                hawkes_parameters_sha256.clone()
+            } else {
+                None
+            };
             out.push(ComponentQualification {
                 component,
+                hawkes_parameters_sha256: parameter_identity,
                 dataset_sha256: report.dataset_sha256.clone(),
                 plan_sha256: report.plan_sha256.clone(),
                 report_sha256: report_sha256.to_string(),

@@ -124,8 +124,8 @@ pub(crate) fn archive_limit(config: &ConfigFile) -> Result<u64> {
     // The public market learner reads the same journal: nothing it has not
     // acknowledged is archived, and before its first acknowledgement
     // nothing is.
-    if let Some(public) = &config.public_learning {
-        let Some((contract, Some((sequence, hash, pos)), _)) = read::<(
+    let public_limit = if let Some(public) = &config.public_learning {
+        let Some((contract, Some((sequence, hash, pos)), floor)) = read::<(
             String,
             Option<Bookmark>,
             Option<u64>,
@@ -142,17 +142,21 @@ pub(crate) fn archive_limit(config: &ConfigFile) -> Result<u64> {
             pos,
             (sequence, hash),
         )?;
-        return Ok(sequence);
-    }
+        // The archive cut is inclusive. Retain the segment containing the
+        // earliest evidence cut needed to verify the public candidate.
+        floor.map_or(0, |floor| sequence.min(floor.saturating_sub(1)))
+    } else {
+        u64::MAX
+    };
     let Some(policy) = &config.model_lifecycle else {
-        return Ok(u64::MAX);
+        return Ok(public_limit);
     };
     let Some(dir) = policy
         .learner_directory
         .as_ref()
         .or_else(|| policy.own_orders.as_ref()?.checkpoint_directory.as_ref())
     else {
-        return Ok(u64::MAX);
+        return Ok(public_limit);
     };
     let Some((contract, Some((sequence, hash, pos)), refilter_floor)) =
         read::<(String, Option<Bookmark>, Option<u64>)>(&dir.join(RETENTION))?
@@ -168,7 +172,7 @@ pub(crate) fn archive_limit(config: &ConfigFile) -> Result<u64> {
         pos,
         (sequence, hash),
     )?;
-    Ok(refilter_floor.map_or(sequence, |floor| sequence.min(floor)))
+    Ok(public_limit.min(refilter_floor.map_or(sequence, |floor| sequence.min(floor))))
 }
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
     mm_core::joint::controller::fingerprint(&("wal-learner-v1", policy, binding))
@@ -274,6 +278,16 @@ impl LearnerState {
             {
                 let law = artifact.model.physical_hawkes_shared().ok_or("missing saved Hawkes law")?;
                 online.filter.validate_checkpoint(law, ONLINE_CLOCK, *cut)?;
+                let learned = &online.learner_law;
+                learned.validate(0.0, 10000)?;
+                if learned.beta != law.beta || learned.channels.len() != law.channels.len()
+                    || learned.channels.iter().zip(&law.channels).any(|(a, b)| {
+                        a.kind != b.kind || a.cap != b.cap || a.mark_scale != b.mark_scale
+                            || a.marks != b.marks || a.weights.len() != b.weights.len()
+                    })
+                {
+                    return Err("checkpoint learner law differs from released Hawkes structure".into());
+                }
                 online.law = Some(law.clone());
                 online.artifact = Some(Arc::clone(artifact));
                 current.collection.online = Some(online);

@@ -47,6 +47,8 @@ pub struct Session {
     /// Drained by the daemon after each ingress record or timer review.
     #[serde(skip)]
     shadow_evaluations: RefCell<Vec<ShadowEvaluation>>,
+    #[serde(skip)]
+    shadow_jobs: RefCell<ShadowJobs>,
     /// The next timer review on the local receive clock. New causal frames
     /// still trigger a decision irrespective of this deadline.
     #[serde(skip)]
@@ -58,6 +60,8 @@ pub struct Session {
     compute_deadlines: std::cell::Cell<u64>,
     /// Decision evaluations attempted, and those that produced a proposal.
     decisions: std::cell::Cell<u64>,
+    decision_opportunities: std::cell::Cell<u64>,
+    superseded_snapshots: std::cell::Cell<u64>,
     proposals: std::cell::Cell<u64>,
     /// Let the kernel refresh derived health from each public frame, so
     /// `HealthSystem` is logged only when the derivation here differs.
@@ -85,7 +89,17 @@ pub struct Session {
     tap: Option<ObservationTap>,
 }
 #[derive(Clone)]
+pub(crate) struct ShadowFrame {
+    pub source: String,
+    pub epoch: u64,
+    pub sequence: u64,
+    pub receive_ns: u64,
+    pub evidence_hash: String,
+}
+#[derive(Clone)]
 pub(crate) struct ShadowEvaluation {
+    pub artifact_hash: String,
+    pub frame: Option<ShadowFrame>,
     pub input_cut: (u64, [u8; 32]),
     pub model_epoch: u64,
     pub sequence: u64,
@@ -98,6 +112,85 @@ pub(crate) struct ShadowEvaluation {
     pub prior_review_ns: Option<u64>,
     pub scheduled_review_ns: Option<u64>,
     pub proposal: Result<mm_core::joint::qvi_runtime::Proposal>,
+}
+
+struct ShadowJob {
+    state: std::sync::Arc<mm_core::engine::State>,
+    delivered: mm_core::joint::control::Delivered,
+    frame: Option<ShadowFrame>,
+    input_cut: (u64, [u8; 32]),
+    now_ns: u64,
+    prior_review_ns: Option<u64>,
+}
+
+impl ShadowJob {
+    fn evaluate(self) -> Result<ShadowEvaluation> {
+        let artifact = self.state.continuous.as_ref().ok_or("Shadow job lacks a release")?;
+        let (artifact_hash, _) = artifact.identity()?;
+        mm_core::joint::qvi::profile::reset();
+        mm_core::joint::qvi::profile::reset_stages();
+        let started = std::time::Instant::now();
+        let proposal = self.state.observe_continuous(&self.delivered, self.now_ns);
+        let elapsed = started.elapsed();
+        let scheduled_review_ns = proposal.as_ref().ok()
+            .map(|p| artifact.model_deadline_ns(p.decision.next_review)).transpose()?;
+        Ok(ShadowEvaluation {
+            artifact_hash,
+            frame: self.frame,
+            input_cut: self.input_cut,
+            model_epoch: self.state.model_epoch,
+            sequence: self.state.sequence,
+            evaluated_ns: self.now_ns,
+            decision_elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
+            work: mm_core::joint::qvi::profile::take(),
+            stages: mm_core::joint::qvi::profile::take_stages(),
+            prior_review_ns: self.prior_review_ns,
+            scheduled_review_ns,
+            proposal,
+        })
+    }
+}
+
+#[derive(Default)]
+struct ShadowJobs {
+    worker: Option<ShadowWorker>,
+    busy: bool,
+    latest: Option<ShadowJob>,
+}
+
+struct ShadowWorker {
+    input: Option<std::sync::mpsc::SyncSender<ShadowJob>>,
+    results: std::sync::mpsc::Receiver<Result<ShadowEvaluation>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ShadowWorker {
+    fn start() -> Result<Self> {
+        let (input, jobs) = std::sync::mpsc::sync_channel::<ShadowJob>(1);
+        let (output, results) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new().name("shadow-qvi".into())
+            .spawn(move || {
+                while let Ok(job) = jobs.recv() {
+                    if output.send(job.evaluate()).is_err() {
+                        break;
+                    }
+                }
+            }).map_err(|e| e.to_string())?;
+        Ok(Self { input: Some(input), results, thread: Some(thread) })
+    }
+}
+
+impl Clone for ShadowJobs {
+    fn clone(&self) -> Self { Self::default() }
+}
+
+impl Drop for ShadowWorker {
+    fn drop(&mut self) {
+        self.input.take();
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// Signature and content of each batch the session committed, in order, as
@@ -479,10 +572,13 @@ impl Session {
             decision_shadow: false,
             account_observation: false,
             shadow_evaluations: RefCell::new(Vec::new()),
+            shadow_jobs: RefCell::default(),
             shadow_review_ns: std::cell::Cell::new(None),
             reactivation_attempt_ns: std::cell::Cell::new(0),
             compute_deadlines: std::cell::Cell::new(0),
             decisions: std::cell::Cell::new(0),
+            decision_opportunities: std::cell::Cell::new(0),
+            superseded_snapshots: std::cell::Cell::new(0),
             proposals: std::cell::Cell::new(0),
             kernel_health: true,
             clear_shutdown_on_reconcile: false,
@@ -501,6 +597,53 @@ impl Session {
     }
     pub(crate) fn take_shadow_evaluations(&mut self) -> impl Iterator<Item = ShadowEvaluation> + '_ {
         self.shadow_evaluations.get_mut().drain(..)
+    }
+
+    pub(crate) fn poll_shadow(&mut self, engine: &mut Engine) -> Result<()> {
+        let jobs = self.shadow_jobs.get_mut();
+        if jobs.busy {
+            let worker = jobs.worker.as_ref().ok_or("missing active Shadow worker")?;
+            let result = match worker.results.try_recv() {
+                Ok(result) => result?,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("Shadow evaluation worker exited without a result".into()),
+            };
+            jobs.busy = false;
+            let current = engine.state().model_epoch == result.model_epoch
+                && engine.state().sequence == result.sequence && self.model.is_some();
+            if current {
+                self.shadow_review_ns.set(result.scheduled_review_ns);
+            }
+            match &result.proposal {
+                Ok(_) => self.proposals.set(self.proposals.get() + 1),
+                Err(reason) if mm_core::joint::qvi::compute_deadline(reason) => {
+                    self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+                }
+                Err(reason) if current => {
+                    if mm_core::joint::qvi::outside_value_support(reason) {
+                        engine.apply(Event::ModelUnavailable { reason: reason.clone(), now_ns: engine.state().clock_ns })?;
+                    } else {
+                        engine.apply(Event::ModelFault { reason: reason.clone() })?;
+                    }
+                }
+                Err(_) => {}
+            }
+            self.shadow_evaluations.get_mut().push(result);
+        }
+        if let Some(job) = jobs.latest.take()
+            && job.state.model_epoch == engine.state().model_epoch && self.model.is_some()
+            && engine.state().model_fault.is_none() && engine.state().model_unavailable.is_none()
+        {
+            let worker = match &mut jobs.worker {
+                Some(worker) => worker,
+                None => jobs.worker.insert(ShadowWorker::start()?),
+            };
+            worker.input.as_ref().ok_or("Shadow worker input closed")?.try_send(job)
+                .map_err(|e| format!("Shadow worker could not accept job: {e}"))?;
+            jobs.busy = true;
+            self.decisions.set(self.decisions.get() + 1);
+        }
+        Ok(())
     }
 
     /// Load only a precomputed release. No compile/fit/solve call is reachable here.
@@ -735,7 +878,7 @@ impl Session {
     }
     pub fn tick_model(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         self.refresh_health(engine, now_ns)?;
-        self.observe_model(engine, None, now_ns)?;
+        self.observe_model(engine, None, None, now_ns)?;
         self.refresh_health(engine, now_ns)
     }
     /// Filtering is atomic with Canonical facts. Timers supply verified
@@ -744,6 +887,7 @@ impl Session {
         &self,
         engine: &mut Engine,
         signature: Option<&str>,
+        shadow_frame: Option<ShadowFrame>,
         now_ns: u64,
     ) -> Result<()> {
         let Some(config) = &self.model else {
@@ -981,75 +1125,35 @@ impl Session {
                     ))
             {
                 use crate::stage_marks::{Mark, stamp};
-                self.decisions.set(self.decisions.get() + 1);
+                self.decision_opportunities.set(self.decision_opportunities.get().saturating_add(1));
                 if self.decision_shadow {
-                    let sequence = engine.state().sequence;
                     let (next, chain_hash) = engine.chain_head();
-                    let input_cut = (next.checked_sub(1).ok_or("missing Shadow input WAL cut")?, chain_hash);
-                    let prior_review_ns = self.shadow_review_ns.get();
-                    let started = std::time::Instant::now();
-                    mm_core::joint::qvi::profile::reset();
-                    mm_core::joint::qvi::profile::reset_stages();
-                    let proposal = engine.observe_continuous(received, now_ns);
-                    let decision_elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let work = mm_core::joint::qvi::profile::take();
-                    let stages = mm_core::joint::qvi::profile::take_stages();
-                    stamp(Mark::Qvi);
-                    let outcome = match &proposal {
-                        Ok(proposal) => {
-                            let artifact = engine.state().continuous.as_ref()
-                                .ok_or("Shadow proposal lost its model")?;
-                            self.shadow_review_ns.set(Some(
-                                artifact.model_deadline_ns(proposal.decision.next_review)?,
-                            ));
-                            self.proposals.set(self.proposals.get() + 1);
-                            stamp(Mark::Proposal);
-                            Ok(())
-                        }
-                        Err(reason) if mm_core::joint::qvi::compute_deadline(reason) => {
-                            self.compute_deadlines.set(self.compute_deadlines.get() + 1);
-                            self.shadow_review_ns.set(None);
-                            Ok(())
-                        }
-                        Err(reason) => {
-                            self.shadow_review_ns.set(None);
-                            Err(reason.clone())
-                        }
-                    };
-                    self.shadow_evaluations.borrow_mut().push(ShadowEvaluation {
-                        input_cut,
-                        model_epoch: engine.state().model_epoch,
-                        sequence,
-                        evaluated_ns: now_ns,
-                        decision_elapsed_ns,
-                        work,
-                        stages,
-                        prior_review_ns,
-                        scheduled_review_ns: self.shadow_review_ns.get(),
-                        proposal,
+                    let replaced = self.shadow_jobs.borrow_mut().latest.replace(ShadowJob {
+                        state: engine.state_snapshot(),
+                        delivered: received,
+                        frame: shadow_frame,
+                        input_cut: (next.checked_sub(1).ok_or("missing Shadow input WAL cut")?, chain_hash),
+                        now_ns,
+                        prior_review_ns: self.shadow_review_ns.get(),
                     });
-                    outcome?;
+                    if replaced.is_some() {
+                        self.superseded_snapshots.set(self.superseded_snapshots.get().saturating_add(1));
+                    }
                 } else {
-                    let assessment = match engine.assess_continuous(&received, now_ns) {
-                        Ok(assessment) => assessment,
-                        Err(reason) if mm_core::joint::qvi::compute_deadline(&reason) => {
-                            self.compute_deadlines.set(self.compute_deadlines.get() + 1);
-                            engine.prepare_protective_cancels(
-                                Self::cancel_ttl_ns(engine, config)?,
-                                now_ns,
-                            )?;
-                            return Ok(());
-                        }
-                        Err(reason) => return Err(reason),
-                    };
+                    self.decisions.set(self.decisions.get() + 1);
+                    let assessment = engine.state_snapshot().assess_continuous(received, now_ns)?;
                     stamp(Mark::Qvi);
-                    if assessment.readiness.admits_send() {
-                        engine.commit_assessed_decision(assessment, received)?;
+                    let admits_send = assessment.admits_send();
+                    let deadline = assessment.compute_deadline();
+                    engine.commit_assessment(assessment)?;
+                    if deadline {
+                        self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+                    }
+                    if admits_send {
                         self.proposals.set(self.proposals.get() + 1);
                         stamp(Mark::Proposal);
                         stamp(Mark::Admit);
                     } else {
-                        engine.record_continuous_assessment(assessment, received)?;
                         engine.prepare_protective_cancels(
                             Self::cancel_ttl_ns(engine, config)?,
                             now_ns,
@@ -1086,6 +1190,8 @@ impl Session {
     pub fn decisions(&self) -> (u64, u64) {
         (self.decisions.get(), self.proposals.get())
     }
+    pub fn decision_opportunities(&self) -> u64 { self.decision_opportunities.get() }
+    pub fn superseded_snapshots(&self) -> u64 { self.superseded_snapshots.get() }
     fn cancel_ttl_ns(engine: &Engine, config: &ModelIngress) -> Result<u64> {
         match &config.recovery {
             Some(policy) => Ok(policy.cancel_ttl_ns),
@@ -1400,6 +1506,14 @@ impl Session {
             None
         };
         let tapped_frame = self.tap.as_ref().map(|_| frame.clone());
+        let shadow_frame = (self.decision_shadow && self.model.is_some() && !metadata_only && !unsupported_query)
+            .then(|| ShadowFrame {
+                source: frame.source.clone(),
+                epoch: frame.epoch,
+                sequence: frame.sequence,
+                receive_ns: frame.receive_ns,
+                evidence_hash: frame.evidence_hash.clone(),
+            });
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
@@ -1431,7 +1545,7 @@ impl Session {
             return Ok(sequence);
         }
         self.refresh_health(engine, apply_ns)?;
-        self.observe_model(engine, signature.as_deref(), apply_ns)?;
+        self.observe_model(engine, signature.as_deref(), shadow_frame, apply_ns)?;
         self.refresh_health(engine, apply_ns)?;
         Ok(sequence)
     }

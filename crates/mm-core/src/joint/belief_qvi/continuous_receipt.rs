@@ -440,123 +440,119 @@ impl JointKernel<'_> {
         let n = self.model.dimension;
         let prefix = self.model.hidden_states - 1;
         let constant = |field: &Affine| constant_field(field, n).ok_or_else(unsupported);
-        let mut weighted = Vec::new();
-        for branch in &prior.branches {
-            // endpoint_log_density integrates process noise from a point. A
-            // prior Gaussian has a distinct predictive and conditional law.
-            if branch.covariance.is_some()
-                || !branch.pending.is_empty()
-                || !branch.unnotified.is_empty()
-                || !branch.commands.is_empty()
-                || branch.order_keys.iter().any(Option::is_some)
-                || observed.iter().any(|&(axis, _)| {
-                    branch.state.coordinates[axis] != prior.known_coordinates[axis]
-                })
-            {
-                return Err(unsupported());
-            }
-            let mode = branch.state.mode;
-            let f = self.model.joint_flow(&branch.state, flow)?;
-            if self.law.fifo.as_ref().is_some_and(|p| p.flow == flow)
-                || f.scheduled.is_some() || self.law.activations_of(mode).next().is_some() {
-                return Err(unsupported());
-            }
-            let mut advanced = branch.clone();
-            for (i, field) in f.drift.iter().enumerate().skip(prefix) {
-                if !field.nonlinear.is_empty()
-                    || field
-                        .coefficients
-                        .iter()
-                        .enumerate()
-                        .any(|(j, c)| j != i && *c != 0.0)
+        // Determine a common log scale before retaining atoms. The second
+        // pass accumulates directly into the bounded measure, so the temporary
+        // support does not grow with every prior-parameter combination.
+        let mut scale = f64::NEG_INFINITY;
+        let mut retained = JointBranchMeasure::new(self.law.maximum_branches).retain_bounded();
+        for pass in 0..2 {
+            for branch in &prior.branches {
+                // endpoint_log_density integrates process noise from a point. A
+                // prior Gaussian has a distinct predictive and conditional law.
+                if branch.covariance.is_some()
+                    || !branch.pending.is_empty()
+                    || !branch.unnotified.is_empty()
+                    || !branch.commands.is_empty()
+                    || branch.order_keys.iter().any(Option::is_some)
+                    || observed.iter().any(|&(axis, _)| {
+                        branch.state.coordinates[axis] != prior.known_coordinates[axis]
+                    })
                 {
                     return Err(unsupported());
                 }
-                advanced.state.coordinates[i] +=
-                    field.flow_increment(i, &branch.state.coordinates, dt)?;
-            }
-            if advanced.state.coordinates.iter().any(|x| !x.is_finite()) {
-                return Err(unsupported());
-            }
-            let log_density =
-                endpoint_log_density(f, observed, n, &advanced.state.coordinates, dt)?;
-            for &(axis, value) in observed {
-                advanced.state.coordinates[axis] = value;
-            }
-            for (i, theta) in branch.theta.probabilities()?.into_iter().enumerate() {
-                if theta == 0.0 {
-                    continue;
-                }
-                if f.hidden_rates[i]
-                    .iter()
-                    .enumerate()
-                    .any(|(j, r)| i != j && constant_field(r, n) != Some(0.0))
-                {
+                let mode = branch.state.mode;
+                let f = self.model.joint_flow(&branch.state, flow)?;
+                if self.law.fifo.as_ref().is_some_and(|p| p.flow == flow)
+                    || f.scheduled.is_some() || self.law.activations_of(mode).next().is_some() {
                     return Err(unsupported());
                 }
-                let mut hazard = 0.0;
-                for mark in &f.observations {
-                    // No pre-receipt physical jumps. Other marks can only kill,
-                    // and their lack of price/effect dependence is structural.
-                    let physical = self
-                        .law
-                        .events
-                        .iter()
-                        .any(|e| e.mode == mode && e.flow == flow && e.label == mark.label);
-                    if observed_joint_label(&mark.label) == label
-                        && observed
+                let mut advanced = branch.clone();
+                for (i, field) in f.drift.iter().enumerate().skip(prefix) {
+                    if !field.nonlinear.is_empty()
+                        || field
+                            .coefficients
                             .iter()
-                            .any(|&(axis, _)| !reset_axis_is(&mark.reset, axis, 1.0, 0.0))
+                            .enumerate()
+                            .any(|(j, c)| j != i && *c != 0.0)
                     {
                         return Err(unsupported());
                     }
-                    let enabled = !physical
-                        && self
-                            .model
-                            .joint_mark_enabled(self.law, branch, flow, &mark.label)?;
-                    for r in &mark.kernel[i] {
-                        let rate = constant(r)?;
-                        if rate < 0.0 || (physical && rate != 0.0) {
+                    advanced.state.coordinates[i] +=
+                        field.flow_increment(i, &branch.state.coordinates, dt)?;
+                }
+                if advanced.state.coordinates.iter().any(|x| !x.is_finite()) {
+                    return Err(unsupported());
+                }
+                let log_density =
+                    endpoint_log_density(f, observed, n, &advanced.state.coordinates, dt)?;
+                for &(axis, value) in observed {
+                    advanced.state.coordinates[axis] = value;
+                }
+                for (i, theta) in branch.theta.probabilities()?.into_iter().enumerate() {
+                    if theta == 0.0 {
+                        continue;
+                    }
+                    if f.hidden_rates[i]
+                        .iter()
+                        .enumerate()
+                        .any(|(j, r)| i != j && constant_field(r, n) != Some(0.0))
+                    {
+                        return Err(unsupported());
+                    }
+                    let mut hazard = 0.0;
+                    for mark in &f.observations {
+                        // No pre-receipt physical jumps. Other marks can only kill,
+                        // and their lack of price/effect dependence is structural.
+                        let physical = self
+                            .law
+                            .events
+                            .iter()
+                            .any(|e| e.mode == mode && e.flow == flow && e.label == mark.label);
+                        if observed_joint_label(&mark.label) == label
+                            && observed
+                                .iter()
+                                .any(|&(axis, _)| !reset_axis_is(&mark.reset, axis, 1.0, 0.0))
+                        {
                             return Err(unsupported());
                         }
-                        if enabled {
-                            hazard += rate;
+                        let enabled = !physical
+                            && self
+                                .model
+                                .joint_mark_enabled(self.law, branch, flow, &mark.label)?;
+                        for r in &mark.kernel[i] {
+                            let rate = constant(r)?;
+                            if rate < 0.0 || (physical && rate != 0.0) {
+                                return Err(unsupported());
+                            }
+                            if enabled {
+                                hazard += rate;
+                            }
                         }
                     }
+                    // No-event likelihood is exp(-hazard*dt), independent of
+                    // the Brownian bridge. The existing Other operator will
+                    // multiply by the endpoint mark intensity and book its jump once.
+                    let log_mass = branch.mass.ln() + theta.ln() + log_density - dt * hazard;
+                    if !log_mass.is_finite() {
+                        return Err(unsupported());
+                    }
+                    if pass == 0 {
+                        scale = scale.max(log_mass);
+                    } else {
+                        let mass = (log_mass - scale).exp();
+                        if mass == 0.0 {
+                            // The positive scaled weight rounded below the smallest
+                            // representable float. Account for it as omitted mass
+                            // using the smallest positive float as an upper bound.
+                            retained.escape(Interval { lower: 0.0, upper: f64::from_bits(1) })?;
+                            continue;
+                        }
+                        let mut next = self.model.joint_point(&advanced, i, mass)?;
+                        next.add_accrued_wealth(dt * constant(&f.wealth_rate[i])?)?;
+                        retained.insert(next)?;
+                    }
                 }
-                // No-event likelihood is exp(-hazard*dt), independent of
-                // the Brownian bridge. The existing Other operator will
-                // multiply by the endpoint mark intensity and book its jump once.
-                let log_mass = branch.mass.ln() + theta.ln() + log_density - dt * hazard;
-                if !log_mass.is_finite() {
-                    return Err(unsupported());
-                }
-                let mut next = self.model.joint_point(&advanced, i, 1.0)?;
-                next.add_accrued_wealth(dt * constant(&f.wealth_rate[i])?)?;
-                weighted.push((log_mass, next));
             }
-        }
-        let scale = weighted
-            .iter()
-            .map(|(log, _)| *log)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let branches = weighted
-            .into_iter()
-            .map(|(log, mut b)| {
-                b.mass = (log - scale).exp();
-                if b.mass == 0.0 {
-                    return Err(unsupported());
-                }
-                Ok(b)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // Endpoint conditioning may create more atoms than the retained
-        // posterior budget. Apply the same explicit finite projection used by
-        // the other physical operators instead of treating that budget as a
-        // support theorem.
-        let mut retained = JointBranchMeasure::new(self.law.maximum_branches).retain_bounded();
-        for branch in branches {
-            retained.insert(branch)?;
         }
         let escaped = retained.escaped().upper;
         let mut posterior = prior.with_branches(retained.into_belief());
@@ -683,7 +679,7 @@ impl JointKernel<'_> {
         posterior: &mut JointPosterior,
         flow: &str,
         observed: &[(usize, f64)],
-    ) -> Result<f64> {
+    ) -> Result<(f64, bool)> {
         if posterior.branches.iter().any(|b| b.covariance.is_some()) {
             return Err(unsupported_at("visible receipt on a Gaussian-covariance branch"));
         }
@@ -868,10 +864,14 @@ impl JointKernel<'_> {
                 first_failure.as_deref().unwrap_or("no positive-mass context")
             )));
         }
-        let mut branches = Vec::new();
+        let mut measure = JointBranchMeasure::new(self.law.maximum_branches)
+            .retain_bounded()
+            .at_stage("visible", posterior.time);
         let mut relative = 0.0_f64;
+        let mut underflowed = false;
         for (mass, atoms, points, steps, log_likelihood) in conditioned {
             let likelihood = (log_likelihood - top).exp();
+            underflowed |= likelihood == 0.0;
             relative += mass / prior_mass * likelihood;
             for (mut atom, mut point) in atoms.into_iter().zip(points) {
                 for (i, y, mu, conditional_mean, alpha, gain) in &steps {
@@ -893,20 +893,15 @@ impl JointKernel<'_> {
                     .add(qvi::cell_enclosure::Interval::point(moved))?;
                 if likelihood > 0.0 {
                     atom.mass = positive_product(atom.mass, likelihood)?;
-                    branches.push(atom);
+                    measure.insert(atom)?;
                 }
             }
         }
         let evidence_log = top + relative.ln();
-        if branches.is_empty() || !(relative > 0.0) || !evidence_log.is_finite() {
-            return Err(unsupported_at(format!("visible receipt evidence {evidence_log} on {} atoms", branches.len())));
+        if measure.len() == 0 || !(relative > 0.0) || !evidence_log.is_finite() {
+            return Err(unsupported_at(format!("visible receipt evidence {evidence_log} on {} atoms", measure.len())));
         }
-        let mut measure = JointBranchMeasure::new(self.law.maximum_branches)
-            .retain_bounded()
-            .at_stage("visible", posterior.time);
-        for branch in branches {
-            measure.insert(branch)?;
-        }
+        let omitted_support = underflowed || measure.escaped().upper > 0.0;
         posterior.branches = measure.into_belief();
         for &(axis, value) in observed {
             posterior.known_coordinates[axis] = value;
@@ -917,6 +912,6 @@ impl JointKernel<'_> {
         for branch in &mut posterior.branches {
             branch.mass = positive_product(branch.mass, prior_mass)?;
         }
-        Ok(evidence_log)
+        Ok((evidence_log, omitted_support))
     }
 }
