@@ -1,5 +1,7 @@
 # 实时系统部署
 
+本页为当前安装工具与操作接口说明，不是新的数学或授权合同。最终发布、账户 Shadow/Real 隔离、兼容恢复和验收以[最终设计](../docs/FINAL_SYSTEM_DESIGN.md) §11–13 为准；命令可运行不代表新模型已经实现。下文公共 Shadow 安装路径不具备真实账户资格。
+
 公共 Shadow 首装使用 `mm-mkconfig.py --policy` 指定经营和资源策略，`--out` 指定空实例目录。策略的顶层字段为 `deployment`、`account`、`account_policy`、`exit_reserve_numerator`、`exit_reserve_denominator`、`money_decimals`、`core` 和 `runtime`。`core` 提供经营授权、请求预算和安全策略，`runtime` 提供进程与存储预算。WebSocket 使用经营方显式声明的本地限流窗。
 
 生成器通过同目录下的 `exchange-connectors query instruments` 获取实际交易规则和 REST 请求窗，记录响应 SHA-256，再用 `shadow --validate-only` 校验临时配置。校验通过后才原子发布。公共手续费为 null，保证金档位为空；涉及账户保证金的计算需要真实档位。已有实例在核对 WAL 绑定后使用 `--replace`。源码目录运行时可用 `--bin` 指定二进制。
