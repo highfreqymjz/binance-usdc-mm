@@ -676,13 +676,20 @@ impl JointKernel<'_> {
                 projection.advance(escaped, retained)?;
                 support = Some(projection);
             }
+            // The escape terms are valid but loose upper bounds (the birth
+            // clock charges omitted mass with h^(n+1) prod(rate)/(n+1)!,
+            // which ignores survival), so retained + escaped may exceed the
+            // start mass without any inconsistency: the true step mass lies
+            // in [retained.lower, min(1, retained.upper + escaped.upper)].
+            // Only retained mass above the start mass is a contradiction
+            // (shadow-a8 halted on retained 0.99148 + escape <= 0.02092).
             if unobserved {
-                if mass_interval.lower < 1.0 - 1e-10 || mass_interval.upper > 1.0 + 1e-10 {
+                if mass_interval.lower < 1.0 - 1e-10 || retained.lower > 1.0 + 1e-10 {
                     return Err(
                         "unobserved hybrid mass not enclosed within conservation tolerance".into(),
                     );
                 }
-            } else if mass_interval.upper > 1.0 + 1e-10 {
+            } else if retained.lower > 1.0 + 1e-10 {
                 return Err(format!(
                     "joint hybrid survival mass not enclosed within tolerance: retained [{:e}, {:e}] point escape <= {:e} continuous escape <= {:e} step {dt:e} s of {duration:e} s, {} branches before, {} after",
                     retained.lower, retained.upper, point_escape.upper, continuous_escape.upper,
