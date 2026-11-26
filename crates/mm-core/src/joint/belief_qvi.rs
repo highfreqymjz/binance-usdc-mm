@@ -672,6 +672,51 @@ fn validate_hawkes(value: &Affine, bindings: &mut HawkesBindings) -> Result<()> 
     Ok(())
 }
 impl Model {
+    /// Every flow decays each Hawkes memory coordinate under the beta of
+    /// the intensity basis that reads it, with no other drift or noise.
+    fn check_memory_dynamics(
+        &self,
+        axes: &std::collections::BTreeMap<usize, (usize, f64, super::hawkes::EventKind, f64)>,
+    ) -> Result<()> {
+        for mode in &self.modes {
+            for flow in &mode.flows {
+                for (axis, (_, beta, _, _)) in axes {
+                    let drift = flow
+                        .drift
+                        .get(*axis)
+                        .ok_or("Hawkes memory axis outside flow")?;
+                    let variance = flow
+                        .variance
+                        .get(*axis)
+                        .ok_or("Hawkes memory variance absent")?;
+                    let zero = |f: &Affine| {
+                        f.intercept == 0.0
+                            && f.coefficients.iter().all(|v| *v == 0.0)
+                            && f.nonlinear.is_empty()
+                    };
+                    if *axis < self.hidden_states - 1
+                        || drift.intercept != 0.0
+                        || !drift.nonlinear.is_empty()
+                        || drift.coefficients.len() != self.dimension
+                        || drift
+                            .coefficients
+                            .iter()
+                            .enumerate()
+                            .any(|(i, v)| *v != if i == *axis { -*beta } else { 0.0 })
+                        || !zero(variance)
+                        || flow.factors.iter().any(|f| {
+                            f.loadings.get(*axis).is_none_or(|v| *v != 0.0) && !zero(&f.variance)
+                        })
+                    {
+                        return Err(
+                            "Hawkes memory dynamics differ from the intensity kernel basis".into(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     /// The Hawkes law of the model's physical rows: the parameter set of
     /// the first Hawkes term of any observation kernel. The release builder
     /// puts one physical law in every such row.
@@ -805,9 +850,16 @@ impl Model {
                 if !ids.insert(&hypothesis.id) {
                     return Err("duplicate joint hidden/parameter hypothesis".into());
                 }
+                // Rows of this model that read the hypothesis' memory
+                // coordinates must use its basis. A model whose physical
+                // intensities live in its law's parametric FIFO
+                // (`JointLaw::fifo`) has no such row: the law checks the
+                // basis against those rates (`JointLaw::validate_scoped`).
                 if !hypothesis.memory_axes.is_empty()
-                    && bindings.bases.get(&hypothesis.memory_axes)
-                        != Some(&hypothesis.memory_basis_sha256)
+                    && bindings
+                        .bases
+                        .get(&hypothesis.memory_axes)
+                        .is_some_and(|basis| basis != &hypothesis.memory_basis_sha256)
                 {
                     return Err(
                         "joint hypothesis Hawkes memory basis does not match its intensity law"
@@ -819,43 +871,7 @@ impl Model {
         // The same H^(θ) coordinates used by intensities must decay under
         // their own β in every action. Equal dimensions or an arbitrary hash
         // cannot justify reusing old-β memory after a model change.
-        for mode in &self.modes {
-            for flow in &mode.flows {
-                for (axis, (_, beta, _, _)) in &bindings.axes {
-                    let drift = flow
-                        .drift
-                        .get(*axis)
-                        .ok_or("Hawkes memory axis outside flow")?;
-                    let variance = flow
-                        .variance
-                        .get(*axis)
-                        .ok_or("Hawkes memory variance absent")?;
-                    let zero = |f: &Affine| {
-                        f.intercept == 0.0
-                            && f.coefficients.iter().all(|v| *v == 0.0)
-                            && f.nonlinear.is_empty()
-                    };
-                    if *axis < self.hidden_states - 1
-                        || drift.intercept != 0.0
-                        || !drift.nonlinear.is_empty()
-                        || drift.coefficients.len() != self.dimension
-                        || drift
-                            .coefficients
-                            .iter()
-                            .enumerate()
-                            .any(|(i, v)| *v != if i == *axis { -*beta } else { 0.0 })
-                        || !zero(variance)
-                        || flow.factors.iter().any(|f| {
-                            f.loadings.get(*axis).is_none_or(|v| *v != 0.0) && !zero(&f.variance)
-                        })
-                    {
-                        return Err(
-                            "Hawkes memory dynamics differ from the intensity kernel basis".into(),
-                        );
-                    }
-                }
-            }
-        }
+        self.check_memory_dynamics(&bindings.axes)?;
         let mut risk_axes = std::collections::BTreeSet::new();
         for budget in &self.risk_budgets {
             if budget.axis < self.hidden_states - 1
@@ -2894,6 +2910,22 @@ impl JointLaw {
         scope: Option<&std::collections::BTreeSet<usize>>,
     ) -> Result<()> {
         if let Some(fifo) = &self.fifo {
+            // The FIFO rates are the physical intensities: every hypothesis
+            // memory basis must be theirs, and a hypothesis that reads
+            // memory needs a row or rate that binds it.
+            let mut bindings = HawkesBindings::default();
+            for rate in &fifo.rates {
+                validate_hawkes(rate, &mut bindings)?;
+            }
+            for hypothesis in &model.hypotheses {
+                if !hypothesis.memory_axes.is_empty()
+                    && bindings.bases.get(&hypothesis.memory_axes)
+                        != Some(&hypothesis.memory_basis_sha256)
+                {
+                    return Err("joint hypothesis Hawkes memory basis does not match the FIFO intensity law".into());
+                }
+            }
+            model.check_memory_dynamics(&bindings.axes)?;
             if !self.intensity_scales.is_empty() && (self.intensity_scales.len() != model.hidden_states
                 || self.intensity_scales.iter().any(|s| !s.is_finite() || *s <= 0.0)) {
                 return Err("invalid hypothesis intensity scales".into());
