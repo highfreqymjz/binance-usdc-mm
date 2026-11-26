@@ -751,6 +751,7 @@ impl ConditionalCmeFsp {
                 Ok::<_, String>(JointSupportProjection {
                     upper_odds: Some(omitted.div_positive(survival)?.upper),
                     public_count_ceiling: None,
+                    approximation_odds: 0.0,
                 })
             })
             .transpose()?;
@@ -1721,8 +1722,10 @@ impl JointKernel<'_> {
                     }
                     Ok(())
             };
-            let fifo_escape = self.model.joint_hidden_jumps(
-                self.law, flow, &source, &source.state.coordinates, None, theta, 1.0, prior.time, true,
+            // Pooled sweeps need a two-sided account the FSP enclosure
+            // does not carry: every quantity cell stays its own state.
+            let (fifo_escape, _) = self.model.joint_hidden_jumps(
+                self.law, flow, &source, &source.state.coordinates, None, theta, 1.0, prior.time, false,
                 |next, _, rate, phase| add_edge(next, Interval::point(rate).mul(Interval::point(phase))?),
             )?;
             let mut arrival = [Interval::point(0.0); 3];

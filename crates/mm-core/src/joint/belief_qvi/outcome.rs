@@ -284,8 +284,10 @@ impl JointKernel<'_> {
                     let mut next = BTreeMap::<Vec<OrderPath>, JointBranchMeasure>::new();
                     let mut next_count = 0;
                     for (path, posterior) in &current {
-                        let projected = self.model.visit_joint_point_row_memo(
-                            self.law, posterior, flow, uniform, end, false, true, &memo,
+                        // Forecast rows keep a one-sided omitted account:
+                        // every quantity cell stays its own successor.
+                        let (projected, _) = self.model.visit_joint_point_row_memo(
+                            self.law, posterior, flow, uniform, end, false, false, &memo,
                             |source, branch| {
                                 if branch.pending.len() > self.law.maximum_pending {
                                     let total = numeric::nonnegative_add_upper(
@@ -306,8 +308,8 @@ impl JointKernel<'_> {
                             },
                         )?;
                         // Successor rate outside the rows (a projected mark
-                        // piece or a pooled sweep's error), on reaching the
-                        // next term: the same account as the filter's.
+                        // piece), on reaching the next term: the same
+                        // account as the filter's.
                         if projected.upper > 0.0 {
                             omitted.set(numeric::nonnegative_add_upper(
                                 omitted.get(),

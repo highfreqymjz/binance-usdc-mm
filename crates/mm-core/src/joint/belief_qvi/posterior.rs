@@ -214,6 +214,15 @@ pub(super) struct JointBranchMeasure {
     maximum: usize,
     projection: Option<ProjectionAccumulator>,
     stage: Option<(&'static str, f64)>,
+    /// Whether successors into this measure may pool a receipt bin's
+    /// unfilled public sweeps (`Model::live_sweep_jumps`). Only a caller
+    /// that carries `approximation` into its error account opts in.
+    pool: bool,
+    /// Upper bound on the L1 mass of the signed difference between this
+    /// measure and the exact one caused by pooled approximations. Unlike
+    /// `escaped`, the represented measure is not a submeasure of the exact
+    /// one: the difference has both signs.
+    approximation: f64,
 }
 struct ProjectionAccumulator {
     escaped: Interval,
@@ -231,7 +240,36 @@ impl JointBranchMeasure {
             maximum,
             projection: None,
             stage: None,
+            pool: false,
+            approximation: 0.0,
         }
+    }
+
+    /// Permit pooled unfilled sweeps; see `approximation`.
+    pub(super) fn with_pooled_sweeps(mut self) -> Self {
+        self.pool = true;
+        self
+    }
+
+    /// Whether pooled sweeps are permitted (and accounted).
+    pub(super) fn pools(&self) -> bool {
+        self.pool && self.projection.is_some()
+    }
+
+    /// Add an approximation error bound (L1 mass of a signed difference).
+    pub(super) fn approximate(&mut self, mass: f64) -> Result<()> {
+        if !self.pools() {
+            return Err("approximation outside a pooled measure's account".into());
+        }
+        if !mass.is_finite() || mass < 0.0 {
+            return Err("invalid joint approximation mass".into());
+        }
+        self.approximation = super::super::numeric::nonnegative_add_upper(self.approximation, mass)?;
+        Ok(())
+    }
+
+    pub(super) fn approximated(&self) -> f64 {
+        self.approximation
     }
 
     pub(super) fn retain_bounded(mut self) -> Self {
