@@ -912,6 +912,27 @@ impl Session {
         // (`reactivate_retained`). Public Shadow can attempt it on the
         // public stream. Account-observing and execution runs first reconcile
         // the private history through `recover`.
+        // An interrupted retained posterior can never be reactivated (its
+        // causal history is incomplete). Public Shadow keeps the installed
+        // model and forms a new prior from current facts (final design §12:
+        // the gap is re-identified online, the rest kept), instead of
+        // staying unavailable until a new model is fitted.
+        if self.public_shadow()
+            && engine.state().continuous_state.is_none()
+            && engine.state().retained_continuous.as_ref().is_some_and(|r| r.observation_interrupted)
+            && engine.state().authority_faults.is_empty()
+        {
+            let reason = engine.state().model_unavailable.clone()
+                .unwrap_or_else(|| "observation interrupted".into());
+            if let Err(error) = engine.apply(Event::RestartContinuousPosterior { reason, now_ns }) {
+                if engine.state().model_unavailable.is_none() {
+                    engine.apply(Event::ModelUnavailable {
+                        reason: format!("interrupted posterior cannot restart: {error}"),
+                        now_ns,
+                    })?;
+                }
+            }
+        }
         if engine.state().retained_continuous.is_some() && engine.state().continuous_state.is_none()
         {
             // The refilter walks the journal after the retained watermark:
