@@ -170,6 +170,10 @@ impl ShadowWorker {
         let (output, results) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("shadow-qvi".into())
             .spawn(move || {
+                // Background refinement ranks below the single writer, its
+                // ingress and the real-time filter (final design §12): at
+                // nice 19 and on the last processor, as the model fits.
+                crate::model_lifecycle::lower_priority();
                 while let Ok(job) = jobs.recv() {
                     if output.send(job.evaluate()).is_err() {
                         break;
