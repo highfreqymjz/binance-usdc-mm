@@ -307,69 +307,11 @@ impl OnlineStats {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct BaselineCache {
-    features: Vec<f64>,
-    channels: Vec<CachedBaseline>,
-}
-
-#[derive(Debug, Clone)]
-struct CachedBaseline {
-    cap: f64,
-    weights: Vec<f64>,
-    value: f64,
-}
-
-impl BaselineCache {
-    fn evaluate(&mut self, law: &Parameters, features: &[f64]) -> Result<Vec<f64>> {
-        // The first evaluation (or a schema change) uses the full validator.
-        if self.channels.len() != law.channels.len() || self.features.len() != features.len() {
-            let baseline = law.baseline(features)?;
-            self.channels = law.channels.iter().zip(&baseline).map(|(channel, &value)| {
-                CachedBaseline { cap: channel.cap, weights: channel.weights.clone(), value }
-            }).collect();
-            self.features = features.to_vec();
-            return Ok(baseline);
-        }
-        if features.iter().any(|value| !value.is_finite())
-            || law.channels.first().is_none_or(|channel| channel.weights.len() != features.len())
-        {
-            return Err("feature schema mismatch".into());
-        }
-
-        let changed = self.features != features;
-        for (cache, channel) in self.channels.iter_mut().zip(&law.channels) {
-            let new_parameters = cache.cap != channel.cap || cache.weights != channel.weights;
-            let new_predictor = changed && channel.weights.iter()
-                .zip(self.features.iter().zip(features))
-                .any(|(&weight, (previous, next))| weight != 0.0 && previous != next);
-            if new_parameters || new_predictor {
-                let value = match channel.baseline(features) {
-                    Ok(value) => value,
-                    Err(reason) => {
-                        self.channels.clear();
-                        return Err(reason);
-                    }
-                };
-                cache.value = value;
-                cache.cap = channel.cap;
-                cache.weights.clone_from(&channel.weights);
-            }
-        }
-        if changed {
-            self.features.copy_from_slice(features);
-        }
-        Ok(self.channels.iter().map(|channel| channel.value).collect())
-    }
-}
-
 /// `OnlineStats` with the live memory it is advanced through.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnlineFilter {
     pub stats: OnlineStats,
     pending_learning: Option<LearningInterval>,
-    #[serde(skip)]
-    baseline: BaselineCache,
     memory: Option<Memory>,
     /// Baseline features in force (constant and covariates); empty until
     /// the first covariate observation, before which nothing is covered.
@@ -435,7 +377,6 @@ impl OnlineFilter {
                 estimator: None,
             },
             pending_learning: None,
-            baseline: BaselineCache::default(),
             memory: None,
             features: Vec::new(),
             left_rates: Vec::new(),
@@ -677,7 +618,7 @@ impl OnlineFilter {
                 features.push(1.0);
                 features.extend_from_slice(values);
                 // The law decides whether these are its covariates.
-                self.baseline.evaluate(parameters, &features)?;
+                parameters.baseline(&features)?;
                 let mut memory = Memory::empty(parameters, time)?;
                 for &(channel, quantity) in events {
                     memory.excite(
@@ -703,20 +644,7 @@ impl OnlineFilter {
             .as_mut()
             .ok_or("online statistics: covered interval without memory")?;
         if time > memory.time {
-<<<<<<< HEAD
             let compensators = memory.channel_compensators(parameters, &self.features, time)?;
-=======
-            let baseline = self.baseline.evaluate(parameters, &self.features)?;
-            let mut compensators = if needs_left_rates {
-                let values = baseline.clone();
-                shared_baseline = Some(baseline);
-                values
-            } else {
-                baseline
-            };
-            let elapsed = time - memory.time;
-            memory.compensate_and_advance(parameters, time, &mut compensators)?;
->>>>>>> 296b6605 (feat(joint): cache public baseline and share compensator/advance computation (#328))
             self.stats.rescaling.pending_compensator += compensators.iter().sum::<f64>();
             if !self.stats.rescaling.pending_compensator.is_finite() {
                 return Err("online rescaling compensator overflow".into());
@@ -724,7 +652,8 @@ impl OnlineFilter {
             for (channel, increment) in self.stats.channels.iter_mut().zip(compensators) {
                 channel.compensator += increment;
             }
-            self.stats.exposure_seconds += elapsed;
+            self.stats.exposure_seconds += time - memory.time;
+            memory.advance(parameters, time)?;
             self.at_initial_boundary = false;
             self.left_rates.clear();
             self.stats.time = Some(time);
@@ -733,17 +662,7 @@ impl OnlineFilter {
             && self.left_rates.is_empty()
             && (!events.is_empty() || covariates.is_some())
         {
-<<<<<<< HEAD
             self.left_rates = memory.rates(parameters, &self.features)?;
-=======
-            self.left_rates = match shared_baseline {
-                Some(baseline) => memory.rates_from_baseline(parameters, baseline)?,
-                None => memory.rates_from_baseline(
-                    parameters,
-                    self.baseline.evaluate(parameters, &self.features)?,
-                )?,
-            };
->>>>>>> 296b6605 (feat(joint): cache public baseline and share compensator/advance computation (#328))
         }
         if !events.is_empty() {
             if !self.at_initial_boundary {
@@ -799,121 +718,3 @@ impl OnlineFilter {
         Ok(())
     }
 }
-<<<<<<< HEAD
-=======
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
-
-    #[test]
-    fn online_mark_score_requires_complete_unambiguous_coverage() {
-        let law = Parameters {
-            beta: vec![1.0],
-            excitation: vec![vec![vec![0.0]]],
-            channels: vec![Channel {
-                kind: EventKind::ConsumeAsk,
-                cap: 2.0,
-                weights: vec![0.0],
-                mark_scale: 1.0,
-                marks: MarkLaw {
-                    bins: vec![],
-                    tail_start: 2,
-                    tail_probability: 1.0,
-                    tail_success: 0.5,
-                    tail_offset: 0,
-                },
-            }],
-        };
-        let mut cached = BaselineCache::default();
-        let mut covariate_law = law.clone();
-        covariate_law.channels[0].weights = vec![1.0, 0.0];
-        for sample in [[1.0, 0.2], [1.0, -0.2], [2.0, 0.5]] {
-            assert_eq!(
-                cached.evaluate(&covariate_law, &sample).unwrap(),
-                covariate_law.baseline(&sample).unwrap(),
-            );
-        }
-        covariate_law.channels[0].cap *= 2.0;
-        assert_eq!(
-            cached.evaluate(&covariate_law, &[2.0, 0.5]).unwrap(),
-            covariate_law.baseline(&[2.0, 0.5]).unwrap(),
-        );
-
-        let memory = Memory::empty(&law, 0.0).unwrap();
-        let mut legacy = ProjectedNaturalGradient::new(&law);
-        legacy.information_factors[0] = vec![2.0, 0.5, 0.0, 3.0];
-        let old_cap = law.channels[0].cap;
-        let mut updated = law.clone();
-        legacy.step(&mut updated, &memory, &[1.0], 0.25, &[0]).unwrap();
-        assert!(updated.channels[0].cap > 0.0 && updated.channels[0].cap < old_cap);
-        assert_eq!(
-            legacy.information_factors[0],
-            vec![1.0, 0.0, 0.0, 0.0, 2.0, 0.5, 0.0, 0.0, 3.0],
-        );
-
-        let mut trainer = OnlineFilter::new(&law, "test").unwrap();
-        trainer.enable_learning(&law);
-        let mut candidate = law.clone();
-        trainer.observe(&law, 0.0, &[], Some(&[]), 1).unwrap();
-        for (time, quantity, cut) in [(1.0, 2, 2), (1.0, 3, 3), (2.0, 4, 4)] {
-            let event = [(0, quantity)];
-            trainer.collect_learning_events(&mut candidate, time, &event).unwrap();
-            trainer.observe(&law, time, &event, None, cut).unwrap();
-        }
-        let estimator = trainer.stats.estimator.as_ref().unwrap();
-        assert_eq!(estimator.updates, 0);
-        assert_eq!(estimator.ambiguous_intervals, 1);
-        assert_eq!(estimator.training_exposure_seconds, 0.0);
-        assert_eq!(estimator.training_events, vec![0]);
-        trainer.finish_learning_interval(&mut candidate).unwrap();
-        let estimator = trainer.stats.estimator.as_ref().unwrap();
-        assert_eq!(estimator.updates, 1);
-        assert_eq!(estimator.training_exposure_seconds, 1.0);
-        assert_eq!(estimator.training_events, vec![1]);
-        assert_eq!(trainer.stats.marked_log_likelihood(), None);
-
-        let mut filter = OnlineFilter::new(&law, "test").unwrap();
-        filter.observe(&law, 0.0, &[(0, 1)], Some(&[]), 1).unwrap();
-        assert_eq!(filter.stats.marked_log_likelihood(), None);
-        filter.observe(&law, 2.0, &[(0, 3)], None, 2).unwrap();
-        assert_eq!(filter.stats.log_likelihood(), -2.0);
-        assert_eq!(
-            filter.stats.marked_log_likelihood(),
-            Some(-2.0 + 0.25_f64.ln())
-        );
-        filter.validate_checkpoint(&law, "test", 2).unwrap();
-
-        let mut legacy = serde_json::to_value(&filter.stats).unwrap();
-        let channel = legacy["channels"][0].as_object_mut().unwrap();
-        channel.remove("scored_marks");
-        channel.remove("log_mark_probability");
-        let legacy: OnlineStats = serde_json::from_value(legacy).unwrap();
-        assert_eq!(legacy.marked_log_likelihood(), None);
-
-        let mut unsupported = filter.clone();
-        unsupported.observe(&law, 3.0, &[(0, 1)], None, 3).unwrap();
-        assert_eq!(unsupported.stats.marked_log_likelihood(), None);
-
-        filter.observe(&law, 2.0, &[(0, 1)], None, 3).unwrap();
-        assert_eq!(filter.stats.marked_log_likelihood(), None);
-
-        // A covariate update and a separately delivered event at the same
-        // endpoint both use the old baseline for scoring.
-        let mut law = law;
-        law.channels[0].weights.push(1.0);
-        let mut filter = OnlineFilter::new(&law, "test").unwrap();
-        filter.observe(&law, 0.0, &[], Some(&[0.0]), 1).unwrap();
-        filter.observe(&law, 1.0, &[], Some(&[1.0]), 2).unwrap();
-        filter.observe(&law, 1.0, &[(0, 2)], None, 3).unwrap();
-        assert_eq!(filter.stats.log_likelihood(), -1.0);
-
-        // The next interval evaluates the new law and feature vector.
-        law.channels[0].cap = 4.0;
-        let next_rate = law.baseline(&[1.0, 1.0]).unwrap()[0];
-        filter.observe(&law, 2.0, &[(0, 2)], None, 4).unwrap();
-        assert_eq!(filter.stats.log_likelihood(), next_rate.ln() - (1.0 + next_rate));
-    }
-}
->>>>>>> 296b6605 (feat(joint): cache public baseline and share compensator/advance computation (#328))
