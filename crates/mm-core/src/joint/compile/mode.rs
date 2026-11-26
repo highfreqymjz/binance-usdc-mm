@@ -60,12 +60,13 @@ impl Compiler<'_> {
         &self,
         mode: &mut Mode,
         contract: Option<&Contract>,
+        fees: Option<&crate::contracts::FeeSchedule>,
         rows: Attachments<'_>,
         inventory: impl Fn(usize) -> Result<i64>,
     ) -> Result<()> {
         for (attachment, displacement) in rows.wealth {
             let contract = contract.ok_or("local economics requires explicit contract units")?;
-            self.attach_wealth(mode, contract, attachment, displacement, &inventory)?;
+            self.attach_wealth(mode, contract, fees, attachment, displacement, &inventory)?;
         }
         for attachment in rows.memory {
             attach_memory(mode, attachment)?;
@@ -78,6 +79,7 @@ impl Compiler<'_> {
         &self,
         mode: &mut Mode,
         contract: &Contract,
+        fees: Option<&crate::contracts::FeeSchedule>,
         attachment: &JointWealthAttachment,
         displacement: Option<f64>,
         inventory: impl Fn(usize) -> Result<i64>,
@@ -149,7 +151,7 @@ impl Compiler<'_> {
         }
         let inventory = (inventory(attachment.mode)?, inventory(mark.reset.mode)?);
         for path in &attachment.paths {
-            let fills = contract_fills(contract, &path.fills)?;
+            let fills = contract_fills(fees, &path.fills)?;
             let reward = attachment.wealth.transition_at_inventory(
                 self.dimension,
                 inventory,

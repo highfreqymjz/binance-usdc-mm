@@ -109,6 +109,10 @@ pub struct FifoParameters {
     pub loss_axis: usize,
     pub reserve_per_lot: f64,
     pub maker_fee_rate: f64,
+    /// The Maker rate is the generator's declared Shadow assumption, not an
+    /// account fee schedule (`Generator::declared_maker_fee_millibp`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maker_fee_declared: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick_atoms: Option<i64>,
     pub wealth: super::wealth::LinearWealth,
