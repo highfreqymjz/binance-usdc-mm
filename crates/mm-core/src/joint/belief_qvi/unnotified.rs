@@ -106,10 +106,12 @@ impl JointBranch {
                 if sweep.channel != channel || sweep.lower < 1 || sweep.upper.is_some_and(|hi| hi < sweep.lower) {
                     return false;
                 }
+                // One cell, or a pooled run of unfilled cells inside the bin.
                 return u.label.strip_prefix(prefix).and_then(|bin| bin.parse::<usize>().ok())
                     .and_then(|bin| params.cells[channel].get(bin))
-                    .is_some_and(|cells| cells.iter().any(|cell| cell.lower <= sweep.lower
-                        && cell.upper.is_none_or(|end| sweep.upper.is_some_and(|hi| hi <= end))));
+                    .is_some_and(|cells| cells.first().is_some_and(|first| first.lower <= sweep.lower)
+                        && cells.last().is_some_and(|last| last.upper
+                            .is_none_or(|end| sweep.upper.is_some_and(|hi| hi <= end))));
             }
             law.cache.anonymous_public_labels.get_or_init(|| {
                 law.events

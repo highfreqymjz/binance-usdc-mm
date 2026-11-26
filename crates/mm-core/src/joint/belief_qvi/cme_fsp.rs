@@ -1722,7 +1722,7 @@ impl JointKernel<'_> {
                     Ok(())
             };
             let fifo_escape = self.model.joint_hidden_jumps(
-                self.law, flow, &source, &source.state.coordinates, None, theta, 1.0, prior.time,
+                self.law, flow, &source, &source.state.coordinates, None, theta, 1.0, prior.time, true,
                 |next, _, rate, phase| add_edge(next, Interval::point(rate).mul(Interval::point(phase))?),
             )?;
             let mut arrival = [Interval::point(0.0); 3];

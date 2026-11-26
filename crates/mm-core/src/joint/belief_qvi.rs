@@ -5303,6 +5303,8 @@ impl Model {
             return Err("invalid joint point step".into());
         }
         let memo = SourceRowMemo::default();
+        // Unfilled sweeps are pooled only where their error has an account.
+        let pooled = measure.bounded();
         let (start, rate, start_escaped) =
             self.uniformization_start(law, prior, flow, dt, observed_silence, &memo)?;
         if start_escaped.upper > 0.0 {
@@ -5332,7 +5334,7 @@ impl Model {
             Ok(())
         }, |measure, current, uniform, departure_upper| {
             let mut next = JointBranchMeasure::new(law.maximum_branches).retain_bounded();
-            let projected = self.visit_joint_point_row_memo(law, &current, flow, uniform, end, observed_silence, &memo, |_, branch| {
+            let projected = self.visit_joint_point_row_memo(law, &current, flow, uniform, end, observed_silence, pooled, &memo, |_, branch| {
                 if branch.pending.len() > law.maximum_pending {
                     return next.escape(qvi::cell_enclosure::Interval::point(branch.mass));
                 }
@@ -5368,6 +5370,7 @@ impl Model {
     fn visit_joint_point_row_memo(
         &self, law: &JointLaw, prior: &JointPosterior, flow: &str, uniform: f64, end: f64,
         observed_silence: bool,
+        pool_unfilled: bool,
         memo: &SourceRowMemo,
         mut visit: impl FnMut(&JointBranch, JointBranch) -> Result<()>,
     ) -> Result<qvi::cell_enclosure::Interval> {
@@ -5426,7 +5429,7 @@ impl Model {
                 let cache = memo.successors.borrow().len() < law.maximum_branches;
                 qvi::profile::tally(qvi::profile::Stage::PhysicalRowGenerated);
                 let mut destinations = Vec::new();
-                let rate = self.visit_off_diagonal(law, flow, &unit, i, 1.0, end, observed_silence, rows, |next| {
+                let rate = self.visit_off_diagonal(law, flow, &unit, i, 1.0, end, observed_silence, pool_unfilled, rows, |next| {
                     if cache {
                         destinations.push(next.clone());
                     }
@@ -5444,12 +5447,12 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     fn visit_off_diagonal(
         &self, law: &JointLaw, flow: &str, source: &JointBranch, i: usize, dt: f64,
-        end: f64, observed_silence: bool, rows: &SourceRates,
+        end: f64, observed_silence: bool, pool_unfilled: bool, rows: &SourceRates,
         mut emit: impl FnMut(JointBranch) -> Result<()>,
     ) -> Result<qvi::cell_enclosure::Interval> {
         let f = self.joint_flow(&source.state, flow)?;
         let rates_at = &source.state.coordinates;
-        let escaped = self.joint_hidden_jumps(law, flow, source, rates_at, Some(rows), i, dt, end, |next, _, _, _| {
+        let escaped = self.joint_hidden_jumps(law, flow, source, rates_at, Some(rows), i, dt, end, pool_unfilled, |next, _, _, _| {
             emit(next)
         })?;
         // No source coverage: emissions do not kill mass. Use the same
@@ -5497,14 +5500,32 @@ impl Model {
         Ok(escaped)
     }
 
+    /// Public FIFO sweeps out of one source. With `pool_unfilled` (the
+    /// caller keeps an escape account), the sweeps of one receipt bin that
+    /// fill none of our orders are one successor: they leave the execution
+    /// state, the mode and the price reset unchanged and differ only in the
+    /// memory jump `beta * g(q)`, so the successor jumps by the conditional
+    /// mean of `g` over the pooled quantities (Rao-Blackwellised over the
+    /// mark) and its cohort carries the pooled interval, whose exact
+    /// quantity the receipt still conditions on. The intensity is linear in
+    /// the memory with nonnegative kernels, so on every path the pooled
+    /// intensity is at least `s * sum_k A_eck * beta_k * g_bar * e^(-beta_k t)`
+    /// and the future path law of a jump `g` against the pooled `g_bar`
+    /// satisfies KL <= s (g - g_bar)^2 sum_ek A_eck / g_bar. By Pinsker and
+    /// convexity the pooled successor's total-variation error is at most
+    /// `E|g - g_bar| sqrt(s sum A / (2 g_bar))`, s the largest intensity
+    /// scale; that mass is charged to the escape account. Without an escape
+    /// account every quantity cell stays its own successor.
+    #[allow(clippy::too_many_arguments)]
     fn live_sweep_jumps(
         &self, law: &JointLaw, params: &super::market::FifoParameters, branch: &JointBranch,
-        rates_at: &[f64], theta: usize, dt: f64, end: f64,
+        rates_at: &[f64], theta: usize, dt: f64, end: f64, pool_unfilled: bool,
         mut emit: impl FnMut(JointBranch, Option<(&str, Option<SweepQuantity>)>, f64, f64) -> Result<()>,
     ) -> Result<qvi::cell_enclosure::Interval> {
         use qvi::cell_enclosure::Interval;
         let mut escaped = Interval::point(0.0);
         let scale = law.intensity_scales.get(theta).copied().unwrap_or(1.0);
+        let largest_scale = law.intensity_scales.iter().fold(1.0_f64, |m, s| m.max(*s));
         for (channel, side, prefix) in [(0, -1, "tb"), (1, 1, "ts")] {
             let field = &params.rates[channel];
             let intensity = nonnegative_joint(field.at(rates_at)?)?;
@@ -5520,8 +5541,15 @@ impl Model {
             // channel, so they are built once (before, once per cell and
             // allocation: the bulk of a no-order public Shadow's filter).
             let mut unfilled: Option<(super::parametric::CatalogTransport, Reset)> = None;
+            let source_law = parameters.channels.get(channel).ok_or("FIFO source absent")?;
+            // sum_e sum_k A_eck: every Hawkes channel this channel's memory excites.
+            let excitation_sum = parameters.excitation.iter()
+                .map(|row| row.get(channel).map_or(0.0, |a| a.iter().sum::<f64>()))
+                .sum::<f64>();
             for (bin, cells) in params.cells[channel].iter().enumerate() {
                 let label = format!("{prefix}:v{bin}");
+                // (lower, upper, probability, rate) of the unfilled pieces, in order.
+                let mut pooled: Vec<(i64, Option<i64>, f64, f64)> = Vec::new();
                 for cell in cells {
                     let memory = parameters.channels[channel].excitation_strength(cell.lower)?;
                     let marks = &law.sweep_marks[channel];
@@ -5538,6 +5566,10 @@ impl Model {
                             };
                             let rate = nonnegative_joint((probability * scale) * intensity)?;
                             if rate == 0.0 { return project(lower, upper); }
+                            if pool_unfilled && fills.iter().all(|quantity| *quantity == 0) {
+                                pooled.push((lower, upper, probability, rate));
+                                return Ok(());
+                            }
                             let mut lots = Vec::new();
                             let mut legs = Vec::new();
                             for (order, quantity) in positions.iter().zip(fills) {
@@ -5587,6 +5619,72 @@ impl Model {
                         project(lower, upper)?;
                     }
                 }
+                // Contiguous runs of unfilled pieces become one successor each.
+                let mut start = 0;
+                while start < pooled.len() {
+                    let mut stop = start + 1;
+                    while stop < pooled.len()
+                        && pooled[stop - 1].1.and_then(|hi| hi.checked_add(1)) == Some(pooled[stop].0)
+                    {
+                        stop += 1;
+                    }
+                    let run = &pooled[start..stop];
+                    start = stop;
+                    let (lower, upper) = (run[0].0, run[run.len() - 1].1);
+                    let mut weight = 0.0;
+                    let mut rate = 0.0;
+                    let mut low = 0.0;
+                    let mut high = 0.0;
+                    let mut pieces = Vec::with_capacity(run.len());
+                    for &(lo, hi, probability, piece_rate) in run {
+                        let g = source_law.excitation_interval(lo, hi, 1.0)?;
+                        weight += probability;
+                        rate += piece_rate;
+                        low += probability * g.lower;
+                        high += probability * g.upper;
+                        pieces.push((probability, g));
+                    }
+                    if !(weight > 0.0) || !rate.is_finite() || rate <= 0.0 {
+                        return Err("pooled public sweep has no mass".into());
+                    }
+                    let g_bar = 0.5 * (low / weight + high / weight);
+                    if !(g_bar > 0.0 && g_bar <= 1.0) {
+                        return Err("pooled public sweep mean excitation outside (0, 1]".into());
+                    }
+                    let deviation = pieces.iter()
+                        .map(|(p, g)| p * (g_bar - g.lower).abs().max((g.upper - g_bar).abs()))
+                        .sum::<f64>() / weight;
+                    let error = (deviation * (largest_scale * excitation_sum / (2.0 * g_bar)).sqrt()
+                        * (1.0 + 16.0 * f64::EPSILON)).min(1.0);
+                    if !error.is_finite() || error < 0.0 {
+                        return Err("invalid pooled public sweep error bound".into());
+                    }
+                    escaped = escaped.add(Interval { lower: 0.0,
+                        upper: super::numeric::nonnegative_product_upper(rate, error)? })?;
+                    if unfilled.is_none() {
+                        let mut transport = branch.execution_transport(law)?;
+                        transport.apply_sweep(side, &[])?;
+                        let reset = transport.price_reset(law, branch.state.mode, branch.state.mode, self.dimension)?;
+                        unfilled = Some((transport, reset));
+                    }
+                    let (transport, reset) = unfilled.as_ref().ok_or("unfilled sweep transport absent")?;
+                    let (transport, mut reset) = (transport.clone(), reset.clone());
+                    for (&axis, &beta) in memory_axes[channel].iter().zip(&parameters.beta) {
+                        reset.shift[axis] = beta * g_bar;
+                    }
+                    let binding = PhysicalEventBinding { mode: branch.state.mode, flow: params.flow.clone(),
+                        label: label.clone(), public_label: Some(label.clone()), sweep: Some(SweepQuantity {
+                            channel, side: -side, lower, upper
+                        }), completion: None, fill_legs: vec![], destination_slots: transport.destination_slots,
+                        destination_commands: transport.destination_commands, effect_guard: vec![],
+                        priority_guard: vec![], price_guard: vec![] };
+                    for destination in self.joint_physical_path(law, branch, &binding, Some(transport.state),
+                        || law.sweep_reference(&binding), &reset, field, field, theta, end,
+                        positive_product(positive_product(branch.mass, dt)?, rate)?)? {
+                        let phase = destination.pending.get(branch.pending.len()).map_or(1.0, |p| law.delivery.hypotheses[theta].initial[p.phase]);
+                        emit(destination, unnotified::anonymous_label(law, &binding), rate, phase)?;
+                    }
+                }
             }
         }
         escaped.lower = escaped.lower.max(0.0);
@@ -5606,6 +5704,7 @@ impl Model {
         i: usize,
         dt: f64,
         end: f64,
+        pool_unfilled: bool,
         mut emit: impl FnMut(
             JointBranch,
             Option<(&str, Option<SweepQuantity>)>,
@@ -5639,7 +5738,7 @@ impl Model {
         }
         let fifo = law.fifo.as_ref().filter(|params| params.flow == flow);
         let escaped = match fifo {
-            Some(params) => self.live_sweep_jumps(law, params, source, rates_at, i, dt, end, &mut emit)?,
+            Some(params) => self.live_sweep_jumps(law, params, source, rates_at, i, dt, end, pool_unfilled, &mut emit)?,
             None => qvi::cell_enclosure::Interval::point(0.0),
         };
         let mut enabled = Vec::new();
