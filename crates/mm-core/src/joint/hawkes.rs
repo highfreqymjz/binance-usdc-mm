@@ -198,6 +198,230 @@ impl Channel {
         Ok(value)
     }
 
+    /// Laplace transform of the conditional mark law over one cell:
+    ///   M(z) = sum_r p_r exp(-z * g(q_r)),
+    /// where g(q) = q / (q + mark_scale) is the dimensionless excitation strength.
+    ///
+    /// For an interval [lower, upper] with uniform conditional mass inside each
+    /// MarkBin, the transform is a finite sum over bins whose support overlaps
+    /// the interval, plus the geometric-tail contribution when upper is None
+    /// or reaches into the tail.
+    pub fn mark_laplace_transform(
+        &self,
+        lower: i64,
+        upper: Option<i64>,
+        z: f64,
+    ) -> Result<f64> {
+        if !z.is_finite() || z < 0.0 {
+            return Err("invalid Laplace argument".into());
+        }
+        let mut value: f64 = 0.0;
+        for b in self.marks.bins.iter().filter(|b| b.offset == 0 && b.probability > 0.0) {
+            let lo = lower.max(b.lower);
+            let hi = upper.map_or(b.upper, |hi| b.upper.min(hi));
+            if hi < lo {
+                continue;
+            }
+            let count = hi - lo + 1;
+            let total = b.upper - b.lower + 1;
+            let part = b.probability * (count as f64 / total as f64);
+            if part == 0.0 {
+                return Err("positive finite mark mass underflows".into());
+            }
+            // Conditional uniform inside the bin: average exp(-z g(q)) over q.
+            let avg = if count == 1 {
+                let g = b.lower as f64 / (b.lower as f64 + self.mark_scale);
+                (-z * g).exp()
+            } else {
+                let mut sum = 0.0;
+                for q in lo..=hi {
+                    let g = q as f64 / (q as f64 + self.mark_scale);
+                    sum += (-z * g).exp();
+                }
+                sum / count as f64
+            };
+            value += part * avg;
+        }
+        // Geometric tail contribution.
+        let lo = lower.max(self.marks.tail_start);
+        if self.marks.tail_offset == 0
+            && self.marks.tail_probability > 0.0
+            && upper.is_none_or(|hi| lo <= hi)
+        {
+            let log_q = (-self.marks.tail_success).ln_1p();
+            let mass = self.marks.tail_probability
+                * (((lo - self.marks.tail_start) as f64) * log_q).exp();
+            let interval = upper.map_or(1.0, |hi| {
+                -(((hi - lo + 1) as f64) * log_q).exp_m1()
+            });
+            let part = mass * interval;
+            if part > 0.0 {
+                // Tail g(q) -> 1 as q -> infinity; approximate with a point mass
+                // at the lower end of the integrated tail interval.
+                let g_lo = lo as f64 / (lo as f64 + self.mark_scale);
+                let avg = (-z * g_lo).exp();
+                value += part * avg;
+            }
+        }
+        if !value.is_finite() || value > 1.0 {
+            return Err("mark Laplace transform out of range".into());
+        }
+        Ok(value)
+    }
+
+    /// First conditional moment of the excitation strength under the mark law
+    /// over [lower, upper]: E[g(Q) | lower <= Q <= upper].
+    pub fn mark_strength_mean(
+        &self,
+        lower: i64,
+        upper: Option<i64>,
+    ) -> Result<f64> {
+        if lower < 1 || upper.is_some_and(|hi| hi < lower) {
+            return Err("invalid physical quantity interval".into());
+        }
+        let mut mass = 0.0;
+        let mut weighted = 0.0;
+        for b in self.marks.bins.iter().filter(|b| b.offset == 0 && b.probability > 0.0) {
+            let lo = lower.max(b.lower);
+            let hi = upper.map_or(b.upper, |hi| b.upper.min(hi));
+            if hi < lo {
+                continue;
+            }
+            let count = hi - lo + 1;
+            let total = b.upper - b.lower + 1;
+            let part = b.probability * (count as f64 / total as f64);
+            if part == 0.0 {
+                return Err("positive finite mark mass underflows".into());
+            }
+            if count == 1 {
+                let g = b.lower as f64 / (b.lower as f64 + self.mark_scale);
+                mass += part;
+                weighted += part * g;
+            } else {
+                let mut sum = 0.0;
+                for q in lo..=hi {
+                    let g = q as f64 / (q as f64 + self.mark_scale);
+                    sum += g;
+                }
+                let avg = sum / count as f64;
+                mass += part;
+                weighted += part * avg;
+            }
+        }
+        let lo = lower.max(self.marks.tail_start);
+        if self.marks.tail_offset == 0
+            && self.marks.tail_probability > 0.0
+            && upper.is_none_or(|hi| lo <= hi)
+        {
+            let log_q = (-self.marks.tail_success).ln_1p();
+            let mass_tail = self.marks.tail_probability
+                * (((lo - self.marks.tail_start) as f64) * log_q).exp();
+            let interval = upper.map_or(1.0, |hi| {
+                -(((hi - lo + 1) as f64) * log_q).exp_m1()
+            });
+            let part = mass_tail * interval;
+            if part > 0.0 {
+                let g_lo = lo as f64 / (lo as f64 + self.mark_scale);
+                mass += part;
+                weighted += part * g_lo;
+            }
+        }
+        if mass == 0.0 {
+            return Err("no mark mass in interval".into());
+        }
+        Ok(weighted / mass)
+    }
+
+    /// Gradient of the conditional mark Laplace transform:
+    ///   ∇M(z) = sum_r p_r * (-g(q_r)) * exp(-z * g(q_r)).
+    ///
+    /// Used together with `mark_laplace_transform` to obtain the tilted
+    /// conditional moments E[J e^{-⟨c,J⟩}] = -∇M(c) and the tilted posterior
+    /// p_r^{post} = p_r e^{-⟨c,J_r⟩} / M(c) (#328 item 4.3).
+    pub fn mark_laplace_gradient(
+        &self,
+        lower: i64,
+        upper: Option<i64>,
+        z: f64,
+    ) -> Result<f64> {
+        if !z.is_finite() || z < 0.0 {
+            return Err("invalid Laplace argument".into());
+        }
+        let mut grad: f64 = 0.0;
+        for b in self.marks.bins.iter().filter(|b| b.offset == 0 && b.probability > 0.0) {
+            let lo = lower.max(b.lower);
+            let hi = upper.map_or(b.upper, |hi| b.upper.min(hi));
+            if hi < lo {
+                continue;
+            }
+            let count = hi - lo + 1;
+            let total = b.upper - b.lower + 1;
+            let part = b.probability * (count as f64 / total as f64);
+            if part == 0.0 {
+                return Err("positive finite mark mass underflows".into());
+            }
+            // Conditional uniform inside the bin: average (-g(q)) e^{-z g(q)}.
+            let avg = if count == 1 {
+                let g = b.lower as f64 / (b.lower as f64 + self.mark_scale);
+                -g * (-z * g).exp()
+            } else {
+                let mut sum = 0.0;
+                for q in lo..=hi {
+                    let g = q as f64 / (q as f64 + self.mark_scale);
+                    sum += -g * (-z * g).exp();
+                }
+                sum / count as f64
+            };
+            grad += part * avg;
+        }
+        let lo = lower.max(self.marks.tail_start);
+        if self.marks.tail_offset == 0
+            && self.marks.tail_probability > 0.0
+            && upper.is_none_or(|hi| lo <= hi)
+        {
+            let log_q = (-self.marks.tail_success).ln_1p();
+            let mass = self.marks.tail_probability
+                * (((lo - self.marks.tail_start) as f64) * log_q).exp();
+            let interval = upper.map_or(1.0, |hi| {
+                -(((hi - lo + 1) as f64) * log_q).exp_m1()
+            });
+            let part = mass * interval;
+            if part > 0.0 {
+                let g_lo = lo as f64 / (lo as f64 + self.mark_scale);
+                grad += part * (-g_lo * (-z * g_lo).exp());
+            }
+        }
+        if !grad.is_finite() {
+            return Err("mark Laplace gradient out of range".into());
+        }
+        Ok(grad)
+    }
+
+    /// Conditional expectation of the excitation strength under the tilted
+    /// posterior p_r^{post} ∝ p_r e^{-z g(q_r)}:
+    ///   E_tilted[g(Q)] = -∇M(z) / M(z).
+    pub fn tilted_strength_mean(
+        &self,
+        lower: i64,
+        upper: Option<i64>,
+        z: f64,
+    ) -> Result<f64> {
+        let m = self.mark_laplace_transform(lower, upper, z)?;
+        if m == 0.0 {
+            return Err("mark Laplace transform is zero".into());
+        }
+        let grad = self.mark_laplace_gradient(lower, upper, z)?;
+        Ok(-grad / m)
+    }
+
+    /// Conditional expectation of the excitation strength g(Q) under the mark
+    /// law restricted to [lower, upper]. Replaces a point evaluation at
+    /// cell.lower so the jump width is averaged over the cell's conditional
+    /// mark distribution rather than taken at its lower edge (#328).
+    pub fn conditional_excitation(&self, lower: i64, upper: Option<i64>) -> Result<f64> {
+        self.mark_strength_mean(lower, upper)
+    }
+
     /// Bound |beta*g(q) - compiled_shift| for *every* q in the integer
     /// interval. None includes the limit at infinity, not a sample cutoff.
     pub fn excitation_error(

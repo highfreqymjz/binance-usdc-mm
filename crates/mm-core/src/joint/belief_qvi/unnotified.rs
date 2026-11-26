@@ -12,11 +12,20 @@ pub struct UnnotifiedPublic {
     pub count: u32,
     /// Binary64 parameter of (1-p+p*z)^count, conditional on this atom/theta.
     pub presence_bits: u64,
+    /// Physical time at which the underlying jump occurred, stored as bits so
+    /// the struct keeps deriving `Eq`/`Ord`. Age at a later time `t` is
+    /// `f64::from_bits(birth_time_bits) - ...` decayed back to the event time
+    /// before applying a delayed quantity correction (#328 item 2.3).
+    pub birth_time_bits: u64,
 }
 
 impl UnnotifiedPublic {
     pub(super) fn presence(&self) -> f64 {
         f64::from_bits(self.presence_bits)
+    }
+    /// Physical time at which the underlying jump occurred.
+    pub(super) fn birth_time(&self) -> f64 {
+        f64::from_bits(self.birth_time_bits)
     }
 }
 
@@ -27,9 +36,12 @@ pub(super) fn merge_public_cohorts(items: &mut Vec<UnnotifiedPublic>) -> Result<
             && items[write - 1].label == items[read].label
             && items[write - 1].sweep == items[read].sweep
             && items[write - 1].presence_bits == items[read].presence_bits
+            && items[write - 1].birth_time_bits == items[read].birth_time_bits
         {
-            items[write - 1].count = items[write - 1].count
-                .checked_add(items[read].count).ok_or("public count overflow")?;
+            items[write - 1].count = items[write - 1]
+                .count
+                .checked_add(items[read].count)
+                .ok_or("public count overflow")?;
         } else {
             items.swap(write, read);
             write += 1;
@@ -42,7 +54,11 @@ pub(super) fn merge_public_cohorts(items: &mut Vec<UnnotifiedPublic>) -> Result<
 impl JointBranch {
     /// Apply thinning during an uncovered interval or PGF tilting during
     /// observed silence. Conditional on theta and the physical atom these
-    /// transformations preserve independent Bernoulli cohorts.
+    /// transformations preserve independent Bernoulli cohorts. Each cohort is
+    /// advanced by the shared interval `dt`; `birth_time` (recorded when the
+    /// cohort was created in `add_count`) is retained on the cohort so that a
+    /// later true-quantity notification can decay the memory jump back to the
+    /// event's own time (#328 item 2.3).
     pub(super) fn advance_public_counts(
         &mut self,
         rate: f64,
@@ -124,11 +140,12 @@ impl JointBranch {
             }).contains(&(u.label.clone(), u.sweep))
         };
         if self.unnotified.windows(2).any(|w| {
-            (&w[0].label, w[0].sweep, w[0].presence_bits)
-                >= (&w[1].label, w[1].sweep, w[1].presence_bits)
+            (&w[0].label, w[0].sweep, w[0].presence_bits, w[0].birth_time_bits)
+                >= (&w[1].label, w[1].sweep, w[1].presence_bits, w[1].birth_time_bits)
         }) || self.unnotified.iter().any(|u| {
             u.count == 0
                 || !(u.presence() > 0.0 && u.presence() <= 1.0)
+                || !u.birth_time().is_finite()
                 || !supported(u)
         }) {
             return Err("invalid anonymous public receipt counts".into());
@@ -302,9 +319,17 @@ pub(super) fn anonymous_label<'a>(
 pub(super) fn add_count(
     counts: &mut Vec<UnnotifiedPublic>,
     (label, sweep): (&str, Option<SweepQuantity>),
+    birth_time: f64,
 ) -> Result<()> {
+    let birth_time_bits = birth_time.to_bits();
     match counts.binary_search_by(|u| {
-        (u.label.as_str(), u.sweep, u.presence_bits).cmp(&(label, sweep, 1.0f64.to_bits()))
+        (
+            u.label.as_str(),
+            u.sweep,
+            u.presence_bits,
+            u.birth_time_bits,
+        )
+            .cmp(&(label, sweep, 1.0f64.to_bits(), birth_time_bits))
     }) {
         Ok(index) => {
             counts[index].count = counts[index]
@@ -319,6 +344,7 @@ pub(super) fn add_count(
                 sweep,
                 count: 1,
                 presence_bits: 1.0f64.to_bits(),
+                birth_time_bits,
             },
         ),
     }

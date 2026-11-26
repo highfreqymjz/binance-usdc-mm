@@ -4285,7 +4285,7 @@ impl Model {
         }
         base.transport_priority(b, slots)?;
         if let Some(label) = unnotified::anonymous_label(law, e) {
-            unnotified::add_count(&mut base.unnotified, label)?;
+            unnotified::add_count(&mut base.unnotified, label, time)?;
             return Ok(vec![base]);
         }
         if e.public_label.is_none() && fills.is_empty() && e.completion.is_none() {
@@ -5654,7 +5654,8 @@ impl Model {
                 // (lower, upper, probability, rate) of the unfilled pieces, in order.
                 let mut pooled: Vec<(i64, Option<i64>, f64, f64)> = Vec::new();
                 for cell in cells {
-                    let memory = parameters.channels[channel].excitation_strength(cell.lower)?;
+                    let memory = parameters.channels[channel]
+                        .conditional_excitation(cell.lower, cell.upper)?;
                     let marks = &law.sweep_marks[channel];
                     let mut project = |lower, upper| -> Result<()> {
                         let mass = marks.quantity_mass_enclosure(0, lower, upper)?;
