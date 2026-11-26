@@ -98,8 +98,20 @@ pub(super) fn receipt_channel(
             .map(|(_, e)| e)
             .filter(|e| e.flow == flow.id)
     };
+    // The parametric FIFO generates the public sweeps at run time
+    // (`Model::live_sweep_jumps`), labelled `tb:v{bin}` (channel 0) and
+    // `ts:v{bin}` (channel 1) over its own quantity bins, in its flow.
+    let fifo_label = law.fifo.as_ref().is_some_and(|fifo| {
+        fifo.flow == flow.id
+            && [("tb:v", 0usize), ("ts:v", 1usize)].iter().any(|(prefix, channel)| {
+                label
+                    .strip_prefix(prefix)
+                    .and_then(|bin| bin.parse::<usize>().ok())
+                    .is_some_and(|bin| fifo.cells.get(*channel).is_some_and(|cells| bin < cells.len()))
+            })
+    });
     match kinds.split('+').filter(|k| *k == "trade").count() {
-        1 if events().any(|e| e.public_label.as_deref() == Some(label)) => {
+        1 if fifo_label || events().any(|e| e.public_label.as_deref() == Some(label)) => {
             ReceiptChannel::PublicDelivery
         }
         0 => {
