@@ -867,6 +867,7 @@ impl PredictionReport {
                     }
                     JointObservation::Side { .. } => "received_side_evidence",
                     JointObservation::Reconciliation { .. } => "exogenous_reconciliation",
+                    JointObservation::Funding { .. } => "funding_settlement",
                 };
                 let from = required_f64(record, "from_model_time")?;
                 let to = required_f64(record, "to_model_time")?;

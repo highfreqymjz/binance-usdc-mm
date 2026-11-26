@@ -662,6 +662,10 @@ impl JointKernel<'_> {
 
     /// Condition the endpoint posterior on directly visible coordinates.
     ///
+    /// A best quote no flow diffuses lies on the tick grid in every atom; its
+    /// report is an exact observation and the update keeps the atoms at the
+    /// reported tick (exact Bayes, no moment closure). The remaining axes:
+    ///
     /// Branches that agree on everything except their diffusing coordinates
     /// and accrued wealth are one context: their atoms are the context's
     /// predictive law of those coordinates, with its first two moments. Each
@@ -669,8 +673,10 @@ impl JointKernel<'_> {
     /// of the reported tick cell, another axis by its density, both under
     /// the context's Gaussian moment law. Every atom then moves by the
     /// Gaussian gain, x' = x + K (y − x_O) with K = C_·O C_OO⁻¹: the
-    /// context's mean and covariance become exactly the conditional ones,
-    /// the observed axes become the reported values, and an axis without
+    /// context's mean and covariance become exactly the conditional ones.
+    /// An exactly observed axis becomes the reported value; a diffusing tick
+    /// axis is a latent price and keeps its truncated conditional mean and
+    /// variance in the cell (the report is its known coordinate). An axis without
     /// covariance with the observed ones does not move. Returns the log
     /// likelihood of the packet. Moment matching of a non-Gaussian
     /// predictive is an approximation without a certified error.
@@ -716,6 +722,63 @@ impl JointKernel<'_> {
                         }
                     }
                 }
+            }
+        }
+        // A tick axis no flow diffuses (the best quotes: only discrete
+        // source updates move them, by whole ticks) has every atom on the
+        // tick grid. Its report y is then an exact observation of the atom,
+        // P(y | x) = 1{x = y}, and the exact Bayes update keeps the atoms at
+        // y: the other coordinates' conditional law is what those atoms
+        // carry, with no moment closure, gain or variance collapse. The
+        // grid is checked, not assumed; an atom off the grid refuses.
+        let endpoint_total: f64 = posterior.branches.iter().map(|b| b.mass).sum();
+        let (exact, observed): (Vec<(usize, f64)>, Vec<(usize, f64)>) = observed
+            .iter()
+            .partition(|(axis, _)| {
+                self.observation.tick_axes.contains(axis) && !diffusing.contains(axis)
+            });
+        let observed = observed.as_slice();
+        let mut exact_log = 0.0;
+        if !exact.is_empty() {
+            let mut kept = 0.0_f64;
+            let mut retained = Vec::with_capacity(posterior.branches.len());
+            for mut branch in std::mem::take(&mut posterior.branches) {
+                let mut hit = true;
+                for &(axis, y) in &exact {
+                    let x = branch.state.coordinates[axis];
+                    if (x - x.round()).abs() > 1e-9 * x.abs().max(1.0) {
+                        return Err(unsupported_at(format!(
+                            "visible tick axis {axis} has an atom off the tick grid ({x})"
+                        )));
+                    }
+                    hit &= x.round() == y.round();
+                }
+                if hit {
+                    for &(axis, y) in &exact {
+                        branch.state.coordinates[axis] = y;
+                    }
+                    kept += branch.mass;
+                    retained.push(branch);
+                }
+            }
+            if !(kept > 0.0) || !(endpoint_total > 0.0) {
+                return Err(unsupported_at(format!(
+                    "no posterior atom at the reported ticks {exact:?}"
+                )));
+            }
+            exact_log = (kept / endpoint_total).ln();
+            posterior.branches = retained.into();
+            for &(axis, y) in &exact {
+                posterior.known_coordinates[axis] = y;
+            }
+            if observed.is_empty() {
+                // Keep the endpoint's own total; only the relative
+                // evidence of the packet reweights it.
+                normalize_joint(posterior)?;
+                for branch in &mut posterior.branches {
+                    branch.mass = positive_product(branch.mass, endpoint_total)?;
+                }
+                return Ok((exact_log, false));
             }
         }
         for &(axis, _) in observed {
@@ -793,7 +856,7 @@ impl JointKernel<'_> {
             //   K = C_.X / sigma^2, alpha = sqrt(v_t / sigma^2),
             // after which the atoms have mean mu + K (m_t - mu) and
             // covariance C - K C_X. + K v_t K^T, the conditional moments.
-            let mut steps: Vec<(usize, f64, f64, f64, f64, Vec<f64>)> = Vec::new();
+            let mut steps: Vec<(usize, f64, f64, f64, f64, Vec<f64>, bool)> = Vec::new();
             let mut log_likelihood = 0.0;
             let mut current = mean.clone();
             for &(i, y, tick) in &observed_at {
@@ -829,7 +892,13 @@ impl JointKernel<'_> {
                 for j in 0..k {
                     current[j] += gain[j] * (conditional_mean - mu);
                 }
-                current[i] = y;
+                // A diffusing tick axis is a latent continuous price: it keeps
+                // its truncated conditional mean and variance inside the
+                // reported cell; the report itself is the known coordinate.
+                // An exactly observed axis becomes the reported value.
+                if !tick {
+                    current[i] = y;
+                }
                 if sd > 0.0 {
                     let shrink = 1.0 - alpha * alpha;
                     let row: Vec<f64> = (0..k).map(|j| cov[i * k + j]).collect();
@@ -839,12 +908,14 @@ impl JointKernel<'_> {
                         }
                     }
                 }
-                // The visible coordinate is the reported fact.
-                for j in 0..k {
-                    cov[i * k + j] = 0.0;
-                    cov[j * k + i] = 0.0;
+                // An exactly observed coordinate is the reported fact.
+                if !tick {
+                    for j in 0..k {
+                        cov[i * k + j] = 0.0;
+                        cov[j * k + i] = 0.0;
+                    }
                 }
-                steps.push((i, y, mu, conditional_mean, alpha, gain));
+                steps.push((i, y, mu, conditional_mean, alpha, gain, tick));
             }
             if !log_likelihood.is_finite() {
                 continue;
@@ -874,18 +945,22 @@ impl JointKernel<'_> {
             underflowed |= likelihood == 0.0;
             relative += mass / prior_mass * likelihood;
             for (mut atom, mut point) in atoms.into_iter().zip(points) {
-                for (i, y, mu, conditional_mean, alpha, gain) in &steps {
+                for (i, y, mu, conditional_mean, alpha, gain, tick) in &steps {
                     let shift = (conditional_mean - mu) + (alpha - 1.0) * (point[*i] - mu);
                     for j in 0..k {
                         point[j] += gain[j] * shift;
                     }
-                    point[*i] = *y;
+                    if !*tick {
+                        point[*i] = *y;
+                    }
                 }
                 for (slot, &axis) in axes.iter().enumerate() {
                     atom.state.coordinates[axis] = point[slot];
                 }
                 for &(axis, value) in observed {
-                    atom.state.coordinates[axis] = value;
+                    if !self.observation.tick_axes.contains(&axis) {
+                        atom.state.coordinates[axis] = value;
+                    }
                 }
                 let moved = point[k - 1] - atom.accrued_wealth;
                 atom.accrued_wealth = point[k - 1];
@@ -897,7 +972,7 @@ impl JointKernel<'_> {
                 }
             }
         }
-        let evidence_log = top + relative.ln();
+        let evidence_log = top + relative.ln() + exact_log;
         if measure.len() == 0 || !(relative > 0.0) || !evidence_log.is_finite() {
             return Err(unsupported_at(format!("visible receipt evidence {evidence_log} on {} atoms", measure.len())));
         }
@@ -910,7 +985,7 @@ impl JointKernel<'_> {
         // transition): only the packet's relative evidence reweights it.
         normalize_joint(posterior)?;
         for branch in &mut posterior.branches {
-            branch.mass = positive_product(branch.mass, prior_mass)?;
+            branch.mass = positive_product(branch.mass, endpoint_total)?;
         }
         Ok((evidence_log, omitted_support))
     }

@@ -2129,8 +2129,14 @@ fn validate_joint_prices(program: &Program) -> Result<()> {
         .units();
     if let Some(fifo) = &law.fifo {
         let contract = program.contract.as_ref().ok_or("FIFO contract absent")?;
-        let schedule = contract.fee_schedule.as_ref().ok_or("FIFO maker fee schedule absent")?;
-        let fee = schedule.maker_fee_millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
+        // An account schedule binds the rate exactly. Without one the rate
+        // is a declared Shadow assumption, marked as such, within the
+        // contract's fee range.
+        if fifo.maker_fee_declared != contract.fee_schedule.is_none() {
+            return Err("FIFO maker fee provenance differs from the contract".into());
+        }
+        let fee = program.valuation_fees()?.maker_fee_millibp as f64
+            / crate::contracts::FEE_RATE_DENOMINATOR as f64;
         let value = contract.notional(units.tick, units.lot)? as f64
             / 10_f64.powi(i32::from(contract.money_decimals));
         if fifo.tick_atoms.is_some_and(|tick| tick <= 0 || tick != units.tick)

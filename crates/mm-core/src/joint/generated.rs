@@ -1075,6 +1075,15 @@ pub struct Generator {
     pub joint: Option<JointGeneration>,
     /// The service contract (venue rules, units, fee schedule).
     pub contract: Contract,
+    /// Fee schedule the model values fills, edge wealth and exits at when
+    /// the contract carries no account fee schedule: a public no-account
+    /// Shadow, whose contract must not claim an account rate. It is a
+    /// declared modelling assumption carried by the release
+    /// (`Program::declared_fee_schedule`, `FifoParameters::maker_fee_declared`)
+    /// and never enters the contract or its hash; an account schedule always
+    /// takes precedence, and Real requires one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_fee_schedule: Option<crate::contracts::FeeSchedule>,
     /// Absolute authorization end T (ns); the value window is
     /// `[T - window_seconds, T]`, earlier decisions use the far-horizon
     /// bounds.
@@ -2986,6 +2995,7 @@ impl<'a> GeneratedOperator<'a> {
         compiler.compile(
             &mut kernel,
             Some(&g.contract),
+            g.contract.fee_schedule.as_ref().or(g.declared_fee_schedule.as_ref()),
             Attachments {
                 wealth: row
                     .joint_wealth
@@ -3361,6 +3371,7 @@ impl GeneratedOperator<'_> {
         compiler.compile(
             &mut kernel,
             Some(&g.contract),
+            g.contract.fee_schedule.as_ref().or(g.declared_fee_schedule.as_ref()),
             Attachments {
                 wealth: vec![],
                 memory: vec![&row.memory],
@@ -3686,8 +3697,11 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
                     activation_rates: g.hypotheses.iter().map(|theta| 1.0 / (g.activation_seconds * theta.delay_multiplier)).collect(),
                     amend_activation_rates: joint.amend_cancellation.as_ref()
                         .map(|amend| amend.activation_rates_per_theta.clone()).unwrap_or_default(),
-                    maker_fee_rate: g.contract.fee_schedule.as_ref().ok_or("FIFO maker fee schedule absent")?.maker_fee_millibp as f64
+                    maker_fee_rate: g.contract.fee_schedule.as_ref().or(g.declared_fee_schedule.as_ref())
+                        .ok_or("FIFO maker fee: neither an account fee schedule nor a declared Shadow assumption")?
+                        .maker_fee_millibp as f64
                         / crate::contracts::FEE_RATE_DENOMINATOR as f64,
+                    maker_fee_declared: g.contract.fee_schedule.is_none(),
                     wealth: LinearWealth { tick_lot_value: tick_lot, mark_axis: g.mark_axis() },
                     touch_axes: [g.best_price_axis(-1), g.best_price_axis(1)],
                     depth_ahead: g.depth_ahead_lots.clone(),
@@ -3774,6 +3788,12 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         }),
         identity: g.contract.identity.clone(),
         contract: Some(g.contract.clone()),
+        declared_fee_schedule: g
+            .contract
+            .fee_schedule
+            .is_none()
+            .then(|| g.declared_fee_schedule.clone())
+            .flatten(),
         feature_version: format!(
             "builder-v17:independent-order-prices{}+command-prices{}+hawkes-memory+depth-imbalance{}+mark+bbo",
             2 * g.levels,

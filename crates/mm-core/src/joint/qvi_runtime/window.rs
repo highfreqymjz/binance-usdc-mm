@@ -355,10 +355,10 @@ impl<'a> WindowPolicy<'a> {
         let review = self
             .kernel()
             .review_duration(state, remaining, review_flow)?;
+        // The outcome count is the evaluation's resource, not a refusal of
+        // the row: `utility::evaluate` expands the heaviest outcomes within
+        // `maximum_outcomes` and accounts for the rest (`approximated_mass`).
         let mut row = self.paired_row(time, remaining, state, id, flow, root, review)?;
-        if row.outcomes.len() > self.window.options.maximum_outcomes {
-            return Err(qvi::COMPUTE_DEADLINE.into());
-        }
         row.id = key.to_owned();
         Ok(row)
     }
