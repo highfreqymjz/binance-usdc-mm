@@ -5630,10 +5630,20 @@ impl Model {
     fn live_sweep_jumps(
         &self, law: &JointLaw, params: &super::market::FifoParameters, branch: &JointBranch,
         rates_at: &[f64], theta: usize, dt: f64, end: f64, pool_unfilled: bool, unreported: bool,
+        observed_arrival: bool,
         mut emit: impl FnMut(JointBranch, Option<(&str, Option<SweepQuantity>)>, f64, f64) -> Result<()>,
     ) -> Result<(qvi::cell_enclosure::Interval, f64)> {
-        // An unreported sweep (uncovered interval) has no later public receipt.
-        let public_label = |label: &String| (!unreported).then(|| label.clone());
+        // An unreported sweep (uncovered interval) has no later public
+        // receipt; an observed arrival (first arrival under the
+        // observation-driven law) is its own report, emitted with its mark.
+        let public_label = |label: &String| (!unreported && !observed_arrival).then(|| label.clone());
+        let mark_of = |binding: &PhysicalEventBinding| -> Option<(String, Option<SweepQuantity>)> {
+            if observed_arrival {
+                Some((binding.label.clone(), binding.sweep))
+            } else {
+                unnotified::anonymous_label(law, binding).map(|(l, s)| (l.to_owned(), s))
+            }
+        };
         use qvi::cell_enclosure::Interval;
         let mut escaped = Interval::point(0.0);
         // Rate of the L1 mass by which pooled successors may differ from the
@@ -5741,7 +5751,8 @@ impl Model {
                                 || law.sweep_reference(&binding), &reset, field, field, theta, end,
                                 positive_product(positive_product(branch.mass, dt)?, rate)?)? {
                                 let phase = destination.pending.get(branch.pending.len()).map_or(1.0, |p| law.delivery.hypotheses[theta].initial[p.phase]);
-                                emit(destination, unnotified::anonymous_label(law, &binding), rate, phase)?;
+                                let mark = mark_of(&binding);
+                        emit(destination, mark.as_ref().map(|(l, s)| (l.as_str(), *s)), rate, phase)?;
                             }
                             Ok(())
                         })?;
@@ -5800,7 +5811,8 @@ impl Model {
                         || law.sweep_reference(&binding), &reset, field, field, theta, end,
                         positive_product(positive_product(branch.mass, dt)?, rate)?)? {
                         let phase = destination.pending.get(branch.pending.len()).map_or(1.0, |p| law.delivery.hypotheses[theta].initial[p.phase]);
-                        emit(destination, unnotified::anonymous_label(law, &binding), rate, phase)?;
+                        let mark = mark_of(&binding);
+                        emit(destination, mark.as_ref().map(|(l, s)| (l.as_str(), *s)), rate, phase)?;
                     }
                 }
             }
@@ -5859,7 +5871,7 @@ impl Model {
         let (escaped, approximation) = match fifo {
             Some(_) if public == PublicSweeps::Observed => (qvi::cell_enclosure::Interval::point(0.0), 0.0),
             Some(params) => self.live_sweep_jumps(law, params, source, rates_at, i, dt, end, pool_unfilled,
-                public == PublicSweeps::Unreported, &mut emit)?,
+                public == PublicSweeps::Unreported, false, &mut emit)?,
             None => (qvi::cell_enclosure::Interval::point(0.0), 0.0),
         };
         let mut enabled = Vec::new();
@@ -7965,6 +7977,40 @@ impl JointKernel<'_> {
     }
     /// The observable partition must span all contributing hidden stages.
     /// Within each cell the common mark PMF cancels on conditioning.
+    /// Public sweeps out of a unit-mass branch as observed first arrivals
+    /// (observation-driven law): pooled per receipt bin, grouped by their
+    /// mark, with mass = rate. Returns the escaped and the L1 approximation
+    /// rates of the pooling, per unit mass.
+    fn observed_sweep_arrivals(
+        &self,
+        unit: &JointBranch,
+        flow: &str,
+        time: f64,
+        rows: &mut MarkedArrivals,
+    ) -> Result<(f64, f64)> {
+        let Some(params) = self.law.fifo.as_ref().filter(|params| params.flow == flow) else {
+            return Ok((0.0, 0.0));
+        };
+        let mut escape = 0.0_f64;
+        let mut approximation = 0.0_f64;
+        for (i, pi) in unit.theta.probabilities()?.into_iter().enumerate() {
+            if pi == 0.0 {
+                continue;
+            }
+            let source = self.model.joint_point(unit, i, pi)?;
+            let (escaped, approximated) = self.model.live_sweep_jumps(self.law, params, &source,
+                &source.state.coordinates, i, 1.0, time, true, false, true, |next, mark, _, _| {
+                    let (label, sweep) = mark.ok_or("observed sweep arrival lacks its mark")?;
+                    let sweep = sweep.ok_or("observed sweep arrival lacks its quantity")?;
+                    rows.entry(ArrivalMark::Public(label.to_owned(), sweep)).or_default().push(next);
+                    Ok(())
+                })?;
+            escape = super::numeric::nonnegative_add_upper(escape, escaped.upper)?;
+            approximation = super::numeric::nonnegative_add_upper(approximation, approximated)?;
+        }
+        Ok((escape, approximation))
+    }
+
     fn partition_arrivals(
         &self,
         absorbed: MarkedArrivals,
@@ -8417,7 +8463,7 @@ impl JointKernel<'_> {
     ) -> Result<qvi::SparseAction<JointPosterior>> {
         let before = joint_wealth(state);
         let mut outcomes = Vec::new();
-        let (raw, escaped) = self.wait_action_raw(state, flow, dt)?;
+        let (raw, escaped, approximation) = self.wait_action_raw(state, flow, dt)?;
         for (_, mut posterior) in raw {
             let probability = normalize_joint(&mut posterior)?;
             self.model.validate_joint(self.law, &posterior)?;
@@ -8444,11 +8490,13 @@ impl JointKernel<'_> {
         {
             return Err("joint observable transition does not conserve probability".into());
         }
-        if escaped > 0.0 {
+        if escaped > 0.0 || approximation > 0.0 {
             // The retained rows are the projection of the first-arrival law
             // on the represented states. Twice the omitted-mass upper bound
-            // encloses the L1 cost of renormalizing. No value range is
-            // proved for the omitted mass, so the local error is Unknown.
+            // encloses the L1 cost of renormalizing; pooled sweeps add the
+            // L1 mass of their signed difference (two-sided, already L1).
+            // No value range is proved for either, so the local error is
+            // Unknown.
             for outcome in &mut outcomes {
                 outcome.probability /= total;
             }
@@ -8456,7 +8504,7 @@ impl JointKernel<'_> {
                 id: flow.into(),
                 outcomes,
                 local_error: None,
-                first_arrival_numerical_error: Some(2.0 * escaped.min(1.0)),
+                first_arrival_numerical_error: Some((2.0 * escaped.min(1.0) + approximation).min(2.0)),
             });
         }
         // The mesh remains the production transition. An unsupported or
@@ -8486,7 +8534,7 @@ impl JointKernel<'_> {
         state: &JointPosterior,
         flow: &str,
         dt: f64,
-    ) -> Result<(Vec<(String, JointPosterior)>, f64)> {
+    ) -> Result<(Vec<(String, JointPosterior)>, f64, f64)> {
         // The outcome grid is the released mesh; positivity is kept by the
         // adaptive substeps inside each of its steps.
         let mesh = self.propagation_mesh_with(
@@ -8496,8 +8544,9 @@ impl JointKernel<'_> {
             self.propagation.maximum_step,
         )?;
         let mut escaped = 0.0;
-        let outcomes = self.wait_action_raw_on_mesh(state, flow, dt, &mut escaped, &mesh)?;
-        Ok((outcomes, escaped))
+        let mut approximation = 0.0;
+        let outcomes = self.wait_action_raw_on_mesh(state, flow, dt, &mut escaped, &mut approximation, &mesh)?;
+        Ok((outcomes, escaped, approximation))
     }
     /// Moment-preserving compression of the cubature atoms of each context.
     ///
@@ -8950,6 +8999,7 @@ impl JointKernel<'_> {
         flow: &str,
         dt: f64,
         escaped_mass: &mut f64,
+        approximation_mass: &mut f64,
         mesh: &[f64],
     ) -> Result<Vec<(String, JointPosterior)>> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::FirstArrival);
@@ -9042,7 +9092,19 @@ impl JointKernel<'_> {
                 // mass that transform removes, placed by the same PGF.
                 let before = survival_mass;
                 let mut absorbed = MarkedArrivals::new();
-                let mut measure = JointBranchMeasure::new(self.law.maximum_branches).retain_bounded();
+                // Pooled unfilled sweeps: their L1 approximation joins the
+                // first-arrival numerical error (two-sided), not the escape.
+                // Observation-driven public market (final design §3): a public
+                // sweep is an observed arrival, killed in the silent row and
+                // absorbed with its pooled mark below. Pooled unfilled sweeps'
+                // L1 approximation joins the first-arrival numerical error
+                // (two-sided), not the escape.
+                let mut measure = JointBranchMeasure::new(self.law.maximum_branches)
+                    .retain_bounded()
+                    .with_pooled_sweeps()
+                    .with_observed_public();
+                let sweep_escape = std::cell::Cell::new(0.0_f64);
+                let sweep_approximation = std::cell::Cell::new(0.0_f64);
                 {
                     let mut notification_rows = std::collections::HashMap::new();
                     let mut sink = |current: &JointPosterior, weight: f64| -> Result<()> {
@@ -9054,13 +9116,20 @@ impl JointKernel<'_> {
                             let key = serde_json::to_vec(&unit).map_err(|e| e.to_string())?;
                             let cache_room = notification_rows.len() < self.law.maximum_branches;
                             let generated;
-                            let marks = match notification_rows.entry(key) {
+                            let (marks, escape_rate, approximation_rate) = match notification_rows.entry(key) {
                                 std::collections::hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
                                 std::collections::hash_map::Entry::Vacant(entry) => {
-                                    generated = self.predicted_emissions(std::iter::once(&unit), flow, None, Emitted::Notifications)?;
+                                    let mut rows = self.predicted_emissions(std::iter::once(&unit), flow, None, Emitted::Notifications)?;
+                                    let (escape, approximation) = self.observed_sweep_arrivals(&unit, flow, current.time, &mut rows)?;
+                                    generated = (rows, escape, approximation);
                                     if cache_room { &*entry.insert(generated) } else { &generated }
                                 }
                             };
+                            let scale = positive_product(branch.mass, weight)?;
+                            sweep_escape.set(super::numeric::nonnegative_add_upper(sweep_escape.get(),
+                                super::numeric::nonnegative_product_upper(*escape_rate, scale)?)?);
+                            sweep_approximation.set(super::numeric::nonnegative_add_upper(sweep_approximation.get(),
+                                super::numeric::nonnegative_product_upper(*approximation_rate, scale)?)?);
                             for (label, rows) in marks {
                                 let entry = absorbed.entry(label.clone()).or_default();
                                 for row in rows {
@@ -9084,12 +9153,15 @@ impl JointKernel<'_> {
                         Some(&mut sink),
                     )?;
                 }
-                let escaped = measure.escaped();
+                let escaped = measure.escaped().add(qvi::cell_enclosure::Interval { lower: 0.0, upper: sweep_escape.get() })?;
+                let approximated = super::numeric::nonnegative_add_upper(measure.approximated(), sweep_approximation.get())?;
                 let mut silent = endpoint.with_branches(measure.into_belief());
                 silent.time = endpoint.time;
                 if !escaped.upper.is_finite() || escaped.lower < 0.0 {
                     return Err("first-arrival projection mass is invalid".into());
                 }
+                *approximation_mass = super::numeric::nonnegative_add_upper(*approximation_mass,
+                    super::numeric::nonnegative_product_upper(approximated, before)?)?;
                 // Count rows carry the label-specific, time-averaged first
                 // receipt density of the PGF split over this interval.
                 if endpoint.branches.iter().any(|branch| !branch.unnotified.is_empty()) {
