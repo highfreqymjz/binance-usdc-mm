@@ -2693,6 +2693,7 @@ pub(crate) fn run_stoppable(
             eprintln!("emergency exit before stop incomplete: {outcome:?}; venue deadman remains");
         }
     };
+    let mut last_status: Option<Instant> = None;
     let result = (|| -> Result<()> {
         loop {
             if let Some(driver) = &mut driver { driver.begin_mutation_turn(); }
@@ -2978,9 +2979,15 @@ pub(crate) fn run_stoppable(
             // publish unit; it never touches Engine, so it cannot block the hot
             // path. The control socket read timeout was shortened to 10 ms so
             // a local status viewer cannot hold up market processing.
-            crate::status_server::publish(&status_shared, now, || {
-                mm_core::status::snapshot(&engine.state(), now)
-            });
+            // At most every STATUS_INTERVAL: the snapshot is a diagnostic
+            // copy of committed state, and rebuilding it on every turn was a
+            // large share of the loop's CPU.
+            if last_status.is_none_or(|at: Instant| at.elapsed() >= STATUS_INTERVAL) {
+                crate::status_server::publish(&status_shared, now, || {
+                    mm_core::status::snapshot(&engine.state(), now)
+                });
+                last_status = Some(Instant::now());
+            }
             // Drain a bounded batch of ingress records per turn. The batch is
             // bounded by maximum_batch_records so a continuously full queue cannot starve
             // the safety/lease driver tick: the driver runs every loop iteration,
@@ -3806,9 +3813,15 @@ pub(crate) fn run_stoppable(
                 if driver.unsent_dispatch() { std::thread::yield_now(); }
             }
             if drained == 0 && buffered.is_none() {
-                // A short bounded park avoids an unbounded idle spin while
-                // preserving deadline turns and waking immediately on evidence.
-                match rx.recv_timeout(Duration::from_micros(100)) {
+                // A bounded park avoids an idle spin while preserving
+                // deadline turns; evidence wakes it at once. At 100 us the
+                // idle loop ran ~10^4 turns/s, each rebuilding the status
+                // snapshot and statting the stop file: 0.31 vCPU with no
+                // model on the Tokyo host (perf, 2026-11-26), more than its
+                // sustained CPU baseline. Every deadline the loop serves
+                // (reviews >= 0.25 s, health and lease TTLs in seconds) is
+                // far coarser than IDLE_PARK.
+                match rx.recv_timeout(IDLE_PARK) {
                     Ok(record) => buffered = Some(record),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -3937,6 +3950,10 @@ pub(crate) fn run_stoppable(
 /// Longest one turn drains ingress before it serves the clock, the driver and
 /// the deadlines again.
 const MAXIMUM_DRAIN: Duration = Duration::from_millis(50);
+/// Longest idle park of the service loop between turns without evidence.
+const IDLE_PARK: Duration = Duration::from_millis(5);
+/// Shortest interval between two published status snapshots.
+const STATUS_INTERVAL: Duration = Duration::from_millis(50);
 /// Longest time learning records wait in the Core outbox before publication.
 const LEARNING_GROUP_COMMIT: Duration = Duration::from_millis(250);
 /// Publish a complete committed WAL interval or latch an explicit gap.
