@@ -27,6 +27,12 @@ impl UnnotifiedPublic {
     pub(super) fn birth_time(&self) -> f64 {
         f64::from_bits(self.birth_time_bits)
     }
+    /// Age of the cohort at `current_time`: `current_time - birth_time`.
+    /// Used when a true-quantity notification arrives to decay the memory jump
+    /// back to the event's own time (#328 item 2.3).
+    pub(super) fn age_at(&self, current_time: f64) -> f64 {
+        current_time - self.birth_time()
+    }
     /// Tilt the Bernoulli presence parameter by `e^{-z * g}` (the conditional
     /// mark excitation), normalizing by the Laplace transform `M(z)`:
     ///   p_r^{post} = p_r * e^{-z * g} / M(z).
