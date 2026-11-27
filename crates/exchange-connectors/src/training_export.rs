@@ -583,12 +583,10 @@ impl Assembler {
         frame: &mm_core::input::Frame,
         lot: i64,
     ) -> Result<Vec<PublicPiece>> {
-        let mut complete = self.sequences.drain(..)
-            .map(|sequence| (sequence.start, sequence.received, None))
-            .collect::<Vec<_>>();
         self.annotations.clear();
-        if let Some((sequence, notes)) = &mut self.current {
-            let boundary = (!self.continued && sequence.initial_receipt.run_id == frame.run_id
+        let continued = self.continued;
+        let current = self.current.as_mut().map(|(sequence, notes)| {
+            let boundary = (!continued && sequence.initial_receipt.run_id == frame.run_id
                 && sequence.initial_receipt.source == frame.source
                 && sequence.initial_receipt.epoch == frame.epoch
                 && sequence.initial_receipt.sequence == frame.sequence
@@ -597,16 +595,14 @@ impl Assembler {
                     let features = &sequence.initial_snapshot.canonical_values;
                     (Arc::clone(&sequence.initial_receipt), features.get(imbalance_axis).copied().flatten())
                 });
-            complete.push((
-                sequence.start,
-                std::mem::replace(&mut sequence.received, Arc::new(vec![])),
-                boundary,
-            ));
             notes.clear();
-        }
-        let mut pieces = Vec::with_capacity(complete.len());
+            (sequence.start, std::mem::take(&mut sequence.received), boundary)
+        });
+        let mut pieces = Vec::with_capacity(self.sequences.len() + usize::from(current.is_some()));
         let mut accepted = false;
-        for (start, records, boundary) in complete {
+        let completed = self.sequences.drain(..)
+            .map(|sequence| (sequence.start, sequence.received, None));
+        for (start, records, boundary) in completed.chain(current) {
             let observation = boundary.iter()
                 .map(|(receipt, imbalance)| (receipt.as_ref(), start, *imbalance))
                 .chain(records.iter().map(|record| (
