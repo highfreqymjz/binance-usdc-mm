@@ -9,7 +9,7 @@ use super::*;
 use super::super::action_domain::{PortfolioLeg, portfolio_distance, portfolio_legs};
 use std::collections::BTreeMap;
 
-pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v8";
+pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v9";
 pub(super) const ONLINE_POLICY_VERSION: &str = "local-maker-notional-v1";
 
 /// Counterfactual dispatch at the review boundary. The release's venue
