@@ -9443,7 +9443,7 @@ impl JointKernel<'_> {
                         branch.mass = positive_product(branch.mass, before)?;
                     }
                 }
-                outcomes.extend(self.project_first_arrival(&silent, flow, absorbed.into_iter().collect())?);
+                outcomes.extend(self.project_first_arrival(&silent, flow, absorbed.into_iter().collect(), escaped_mass)?);
                 *escaped_mass += sub_escaped;
                 survivor = silent;
                 inner = inner_next;
@@ -9471,14 +9471,18 @@ impl JointKernel<'_> {
             branch.mass = positive_product(branch.mass, survival_mass)?;
         }
         let silent = vec![("silent".to_string(), std::mem::take(&mut survivor.branches))];
-        outcomes.extend(self.project_first_arrival(&survivor, flow, silent)?);
+        outcomes.extend(self.project_first_arrival(&survivor, flow, silent, escaped_mass)?);
         Ok(outcomes)
     }
+    /// Each observable stratum keeps at most the law's branch capacity; mass
+    /// beyond it is omitted (a true submeasure cut, in absolute probability)
+    /// and added to `escaped_mass`.
     fn project_first_arrival<B: Into<JointBelief>>(
         &self,
         endpoint: &JointPosterior,
         flow: &str,
         raw: Vec<(String, B)>,
+        escaped_mass: &mut f64,
     ) -> Result<Vec<(String, JointPosterior)>> {
         let mut outcomes = Vec::new();
         for (observation, cells) in raw {
@@ -9593,10 +9597,20 @@ impl JointKernel<'_> {
                 let axes = self
                     .observation
                     .axes_for_source(self.model, &destination, &source)?;
-                for (coordinates, mut posterior) in self
-                    .diffusion_raw_for_axes(&destination, flow, 0.0, &axes, &[])?
-                    .0
-                {
+                let mut omitted = qvi::cell_enclosure::Interval::point(0.0);
+                let (strata, _) = self.diffusion_raw_with_capacity(
+                    &destination, flow, 0.0, &axes, &[], Some(&mut omitted),
+                )?;
+                if !omitted.upper.is_finite() || omitted.upper < 0.0 {
+                    return Err("first-arrival stratum omission is invalid".into());
+                }
+                *escaped_mass = super::numeric::nonnegative_add_upper(*escaped_mass, omitted.upper)?;
+                for (coordinates, mut posterior) in strata {
+                    // A stratum whose every branch was omitted carries no
+                    // represented mass; its mass is already in `escaped_mass`.
+                    if posterior.branches.is_empty() {
+                        continue;
+                    }
                     // Receipt time belongs to the observable sigma-field. Keep
                     // different first-arrival times distinct in the observable successor law.
                     posterior.time = endpoint.time;
@@ -9759,7 +9773,10 @@ impl JointKernel<'_> {
         mode: DiffusionMode,
     ) -> Result<(Vec<(Vec<u64>, JointPosterior)>, Option<(Vec<usize>, f64)>)> {
         let bounded = escaped.is_some();
-        if bounded && (!axes.is_empty() || !receipt.is_empty()) {
+        // A bounded measure may stratify by observable axes only at zero
+        // duration and without a receipt: its escaped mass then belongs to
+        // no stratum and is charged once against all of them.
+        if bounded && (!receipt.is_empty() || (!axes.is_empty() && dt != 0.0)) {
             return Err("bounded latent diffusion cannot select an observation stratum".into());
         }
         if !dt.is_finite() || dt < 0.0 {
@@ -10745,7 +10762,9 @@ fn update_predicted_known_fill(
     let mode = law
         .catalog
         .iter()
-        .position(|m| m.inventory_lots == inventory && m.sides == sides)
+        .position(|m| {
+            m.inventory_lots == inventory && m.sides == sides && m.commands == current.commands
+        })
         .ok_or("known private notification leaves released catalog")?;
     posterior.known_mode = mode;
     posterior.known_order_keys = transported;
@@ -10895,7 +10914,11 @@ fn update_predicted_known_completion(
     posterior.known_mode = law
         .catalog
         .iter()
-        .position(|mode| mode.inventory_lots == current.inventory_lots && mode.sides == sides)
+        .position(|mode| {
+            mode.inventory_lots == current.inventory_lots
+                && mode.sides == sides
+                && mode.commands == current.commands
+        })
         .ok_or("completion leaves released known catalog")?;
     posterior.known_order_keys = keys;
     Ok(())
