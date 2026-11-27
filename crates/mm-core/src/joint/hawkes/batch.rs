@@ -139,56 +139,80 @@ impl Memory {
     }
 }
 
-/// Score contiguous certified intervals on a common observation path. Each law
-/// evolves its own memory. Marks and covariates at the right endpoint are
-/// applied only after scoring the interval.
+pub(in crate::joint) struct PreparedBatch {
+    pub end: f64,
+    counts: MarkCounts,
+    features_after: Option<Vec<f64>>,
+}
+
+/// Prepare model-independent counts and covariate boundaries once per window.
+pub(in crate::joint) fn prepare(
+    model_start: f64,
+    events: &[ExactEvent],
+    endpoints: &[f64],
+    covariates: Vec<(f64, Vec<f64>)>,
+) -> Result<Vec<PreparedBatch>> {
+    let mut remaining_events = &events[events.partition_point(|event| event.time == model_start)..];
+    let mut remaining_covariates = covariates.into_iter().peekable();
+    let mut batches = Vec::with_capacity(endpoints.len());
+    for &end in endpoints {
+        let mark_end = remaining_events.partition_point(|event| event.time <= end);
+        let (marks, rest) = remaining_events.split_at(mark_end);
+        if marks.iter().any(|event| event.time != end) {
+            return Err("trade mark does not belong to an explicit batch endpoint".into());
+        }
+        remaining_events = rest;
+        let mut features_after = None;
+        while remaining_covariates.peek().is_some_and(|(time, _)| *time <= end) {
+            features_after = remaining_covariates.next().map(|(_, features)| features);
+        }
+        batches.push(PreparedBatch {
+            end,
+            counts: mark_counts(marks.iter().map(|event| (event.channel, &event.mark))),
+            features_after,
+        });
+    }
+    if !remaining_events.is_empty() {
+        return Err("batch fit did not cover its event sequence".into());
+    }
+    Ok(batches)
+}
+
+/// Each law evolves its own memory over the shared observation path.
+/// Apply right-endpoint marks and covariates after scoring the interval.
 pub(in crate::joint) fn nll<const N: usize>(
     laws: [&Parameters; N],
     model_start: f64,
     score_after: f64,
     initial_features: &[f64],
     warmup: &[ExactEvent],
-    events: &[ExactEvent],
-    endpoints: &[f64],
-    covariates: &[(f64, Vec<f64>)],
+    origin_events: &[ExactEvent],
+    batches: &[PreparedBatch],
 ) -> Result<[f64; N]> {
     let mut states = Vec::with_capacity(N);
-    let mut event_index = events.partition_point(|event| event.time == model_start);
     for law in laws {
         let mut memory = warmed_memory(law, model_start, warmup)?;
-        for event in &events[..event_index] {
+        for event in origin_events {
             memory.excite(law, event.channel, &event.mark)?;
         }
         let context = MarkContext { bounds: vec![None; law.channels.len()] };
         states.push((law, memory, context));
     }
     let mut features = initial_features;
-    let mut next_covariate = 0;
     let mut nll = [0.0; N];
-    for &end in endpoints {
-        let after = event_index + events[event_index..].partition_point(|event| event.time <= end);
-        let batch = &events[event_index..after];
-        if batch.iter().any(|event| event.time != end) {
-            return Err("trade mark does not belong to an explicit batch endpoint".into());
-        }
-        let counts = mark_counts(batch.iter().map(|event| (event.channel, &event.mark)));
+    for batch in batches {
         for ((law, memory, context), total) in states.iter_mut().zip(&mut nll) {
-            let ll = memory.observe_batch_counts(law, features, context, end, &counts)?;
-            if end > score_after {
+            let ll = memory.observe_batch_counts(law, features, context, batch.end, &batch.counts)?;
+            if batch.end > score_after {
                 *total -= ll;
             }
         }
-        event_index = after;
-        while let Some((time, next)) = covariates.get(next_covariate) {
-            if *time > end {
-                break;
-            }
+        if let Some(next) = batch.features_after.as_deref() {
             features = next;
-            next_covariate += 1;
         }
     }
-    if event_index != events.len() || nll.iter().any(|total| !total.is_finite()) {
-        return Err("batch fit did not cover its event sequence".into());
+    if nll.iter().any(|total| !total.is_finite()) {
+        return Err("batch fit likelihood overflow".into());
     }
     Ok(nll)
 }

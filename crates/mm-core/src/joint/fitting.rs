@@ -402,22 +402,43 @@ fn fit_hawkes_observations(
         training_end: usize,
         initial_features: Vec<f64>,
         training_changes: Vec<(f64, Vec<f64>)>,
-        batch_endpoints: Option<&'a [f64]>,
+        batches: Option<Vec<super::hawkes::batch::PreparedBatch>>,
+        origin_event_count: usize,
+        training_batch_count: usize,
     }
     let parts: Vec<_> = request.windows.iter().enumerate().map(|(index, window)| {
         let split = request.split_time.clamp(window.start, window.end);
         let training_end = window.events.partition_point(|event| event.0 <= split);
-        Part {
+        let events = exact_events(&window.events);
+        let batches = batch_endpoints.map(|rows| {
+            super::hawkes::batch::prepare(
+                window.start,
+                &events,
+                &rows[index],
+                window.changes(window.start, window.end),
+            )
+        }).transpose()?;
+        let training_batch_count = batches.as_ref().map_or(0, |batches| {
+            batches.partition_point(|batch| batch.end <= split)
+        });
+        let origin_event_count = events.partition_point(|event| event.time == window.start);
+        Ok(Part {
             window,
             split,
             warmup: exact_events(&window.warmup),
-            events: exact_events(&window.events),
+            events,
             training_end,
             initial_features: window.features_at(window.start),
-            training_changes: window.changes(window.start, split),
-            batch_endpoints: batch_endpoints.map(|rows| rows[index].as_slice()),
-        }
-    }).collect();
+            training_changes: if batches.is_none() {
+                window.changes(window.start, split)
+            } else {
+                Vec::new()
+            },
+            batches,
+            origin_event_count,
+            training_batch_count,
+        })
+    }).collect::<Result<_>>()?;
     let train = || parts.iter().filter(|part| part.split > part.window.start);
     let holdout = || parts.iter().filter(|part| part.window.end > part.split);
     let exposure: f64 = train().map(|part| part.split - part.window.start).sum();
@@ -484,11 +505,11 @@ fn fit_hawkes_observations(
     let train_nll = |p: &Parameters| -> Result<f64> {
         train().try_fold(0.0, |acc, part| {
             let training_events = &part.events[..part.training_end];
-            let nll = if let Some(ends) = part.batch_endpoints {
-                let split = ends.partition_point(|end| *end <= part.split);
+            let nll = if let Some(batches) = &part.batches {
                 super::hawkes::batch::nll(
                     [p], part.window.start, part.window.start, &part.initial_features,
-                    &part.warmup, training_events, &ends[..split], &part.training_changes,
+                    &part.warmup, &part.events[..part.origin_event_count],
+                    &batches[..part.training_batch_count],
                 )?[0]
             } else {
                 super::hawkes::exact_nll_covariates(
@@ -530,11 +551,10 @@ fn fit_hawkes_observations(
         let mut fitted_ll = 0.0;
         let mut reference_ll = 0.0;
         for h in holdout() {
-            if let Some(ends) = h.batch_endpoints {
-                let changes = h.window.changes(h.window.start, h.window.end);
+            if let Some(batches) = &h.batches {
                 let [fitted_nll, reference_nll] = super::hawkes::batch::nll(
                     [&parameters, &poisson], h.window.start, h.split, &h.initial_features,
-                    &h.warmup, &h.events, ends, &changes,
+                    &h.warmup, &h.events[..h.origin_event_count], batches,
                 )?;
                 fitted_ll -= fitted_nll;
                 reference_ll -= reference_nll;
