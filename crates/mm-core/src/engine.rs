@@ -1723,12 +1723,14 @@ impl State {
         observation_only: bool,
     ) -> Result<()> {
         let artifact = self.continuous.as_ref().ok_or("economic result lacks an installed release")?;
+        let posterior = self.continuous_joint.as_ref().ok_or("economic result lacks an installed posterior")?;
         self.check_delivered(delivered, proposal.now_ns)?;
         self.check_assessment_scope(artifact, proposal, true)?;
         if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION
             || proposal.engine_sequence != self.sequence
             || proposal.now_ns != delivered.received_ns
             || proposal.decision.time != delivered.time
+            || proposal.readiness.posterior_hash != crate::joint::controller::fingerprint(posterior)?
             || proposal.readiness.fact_watermark_hash != self.feedback_fact_watermark_hash()?
             || artifact.model_deadline_ns(proposal.decision.next_review)? <= proposal.now_ns
             || observation_only && (!proposal.decision.unidentified
@@ -6151,16 +6153,19 @@ impl State {
         result: Result<crate::joint::qvi_runtime::Proposal>,
     ) -> Result<AssessedDecision> {
         let now_ns = delivered.received_ns;
-        self.check_delivered(&delivered, now_ns)?;
-        if let Ok(proposal) = &result {
-            self.check_economic_proposal(proposal, &delivered, false)?;
-        }
         let event = match result {
-            Ok(proposal) if proposal.readiness.admits_send() =>
-                Event::ContinuousDecision { proposal: Box::new(proposal), delivered },
-            Ok(proposal) => Event::ContinuousAssessment { proposal: Box::new(proposal), delivered },
-            Err(reason) if crate::joint::qvi::compute_deadline(&reason) =>
-                Event::ContinuousComputeDeadline { delivered, now_ns },
+            Ok(proposal) => {
+                self.check_economic_proposal(&proposal, &delivered, false)?;
+                if proposal.readiness.admits_send() {
+                    Event::ContinuousDecision { proposal: Box::new(proposal), delivered }
+                } else {
+                    Event::ContinuousAssessment { proposal: Box::new(proposal), delivered }
+                }
+            }
+            Err(reason) if crate::joint::qvi::compute_deadline(&reason) => {
+                self.check_delivered(&delivered, now_ns)?;
+                Event::ContinuousComputeDeadline { delivered, now_ns }
+            }
             Err(reason) => return Err(reason),
         };
         Ok(AssessedDecision { snapshot: self, event })

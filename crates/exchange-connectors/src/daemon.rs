@@ -114,7 +114,6 @@ fn emit_shadow_evaluations(
             "engine_sequence": evaluation.sequence,
             "evaluation_kind": if evaluation.account_observation { "account_shadow_qvi" } else { "public_shadow_qvi" },
             "first_blocker": evaluation.first_blocker,
-            "learner_evaluation": true,
             "account_observation": evaluation.account_observation,
             "input_wal_sequence": evaluation.input_cut.0,
             "input_wal_chain_sha256": mm_core::journal::hex(&evaluation.input_cut.1),
@@ -1617,9 +1616,13 @@ impl ConfigFile {
         if self.private != self.account_observation.is_some() {
             return Err("Shadow private evidence requires an explicit account_observation policy".into());
         }
-        for caps in [&self.core.contract.capabilities, &self.binding.contract.capabilities] {
-            if caps.post_only || caps.cancel || caps.amend_loses_priority || caps.reduce_only_limit || caps.reduce_only_market {
-                return Err("Decision Shadow requires disabled transport capabilities".into());
+        if !self.private {
+            for caps in [&self.core.contract.capabilities, &self.binding.contract.capabilities] {
+                if caps.post_only || caps.cancel || caps.amend_loses_priority
+                    || caps.reduce_only_limit || caps.reduce_only_market
+                {
+                    return Err("public Shadow requires disabled execution capabilities".into());
+                }
             }
         }
         if self.runlog.is_none() {

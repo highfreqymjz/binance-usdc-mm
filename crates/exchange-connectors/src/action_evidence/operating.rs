@@ -26,6 +26,9 @@ pub struct Report {
     pub continuous_clock_coverage: bool,
     pub money_decimals: u8,
     pub distinct_booked_fills: usize,
+    /// Trades booked between the cuts without a proved execution time
+    /// between the opening and closing reconciliation.
+    pub fills_without_proved_operating_time: usize,
     /// Fees on these fills in 10^-18 settlement units, net of rebates.
     pub booked_trade_fees_18: i128,
     pub observed_maker_notional_atoms: i128,
@@ -149,10 +152,6 @@ pub fn run(
                             && cut.trading_cash_18 == cash_18
                             && cut.wal_anchor.as_ref().is_some_and(|anchor| {
                                 anchor.sequence == sequence
-                                    && anchor.chain_sha256 == mm_core::journal::hex(&chain_hash)
-                            })
-                            && cut.wal_anchor.as_ref().is_some_and(|anchor| {
-                                anchor.sequence == sequence
                                     && mm_core::journal::parse_hex(&anchor.chain_sha256)
                                         == Some(chain_hash)
                             })
@@ -245,6 +244,9 @@ pub fn run(
     let closing_reconciliation_sha256 = controller::fingerprint(&close)?;
     let verified_window = continuous_clock_coverage.then_some((open.start, open.end));
     let (observed, possible) = booked_maker_notional(&final_state, &fills, verified_window)?;
+    let fills_without_proved_operating_time = fills.values().filter(|time| {
+        !continuous_clock_coverage || !time.inside(open.start, close.completed_ns)
+    }).count();
     let (cash_18, units_per_atom) = final_state.ledger.exact_trading_cash_ratio(open.decimals)?;
     let mut booked_trade_fees_18: i128 = 0;
     for id in fills.keys() {
@@ -267,6 +269,9 @@ pub fn run(
     }
     if !continuous_clock_coverage {
         unresolved_evidence.push("continuous_operating_clock");
+    }
+    if fills_without_proved_operating_time != 0 {
+        unresolved_evidence.push("execution_time_attribution_for_booked_profit");
     }
     if disposal_scope_changed {
         unresolved_evidence.push("operating_disposal_scope_changed");
@@ -307,6 +312,7 @@ pub fn run(
         continuous_clock_coverage,
         money_decimals: open.decimals,
         distinct_booked_fills: fills.len(),
+        fills_without_proved_operating_time,
         booked_trade_fees_18,
         observed_maker_notional_atoms: observed,
         possible_external_maker_notional_atoms: possible,

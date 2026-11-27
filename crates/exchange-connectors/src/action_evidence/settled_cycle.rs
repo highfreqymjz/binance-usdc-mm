@@ -179,7 +179,7 @@ impl FillTime {
             || self.lower_ns.is_some_and(|time| time > end_ns))
     }
 
-    fn inside(self, start_ns: u64, end_ns: u64) -> bool {
+    pub(super) fn inside(self, start_ns: u64, end_ns: u64) -> bool {
         self.valid() && self.lower_ns.is_some_and(|time| time >= start_ns)
             && self.upper_ns.is_some_and(|time| time <= end_ns)
     }

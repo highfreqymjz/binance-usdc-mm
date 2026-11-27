@@ -1097,6 +1097,9 @@ impl Session {
             {
                 return Ok(());
             }
+            // Publish derived health before capturing the evaluation cut.
+            // A timer observation can change the model's health watermark.
+            self.refresh_health(engine, now_ns)?;
             if now_ns >= engine.state().risk_send_deadline_ns()? {
                 return Ok(());
             }

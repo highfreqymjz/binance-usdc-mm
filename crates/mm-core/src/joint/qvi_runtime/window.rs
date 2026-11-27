@@ -1236,6 +1236,7 @@ fn paired_decision(
         (chosen.is_none_or(|candidate| candidate.action != baseline.action)).then_some(baseline)
     );
     let mut refused = None;
+    let policy_version = policy.version()?;
     let posterior_hash = controller::fingerprint(current)?;
     for candidate in candidates {
         let advantage = comparison.eligible_improvement(candidate, operating_limits);
@@ -1299,7 +1300,7 @@ fn paired_decision(
         };
         let hash = controller::fingerprint(&(
             ONLINE_POLICY_VERSION,
-            policy.version()?,
+            &policy_version,
             core.sequence,
             &policy.root,
             &decision,
@@ -1368,8 +1369,7 @@ pub(super) fn decision(
     let contract = artifact.validate_joint_exit_contract(runtime)?;
     let end = artifact.decision_window_end(time)?;
     let request_time = server_accounting_time_range(state, now_ns);
-    let rooted = artifact.rooted_execution_posterior(state, posterior, request_time)?;
-    let mut incremental = rooted.clone();
+    let mut incremental = artifact.rooted_execution_posterior(state, posterior, request_time)?;
     incremental.branches.begin_economic_forecast(runtime.options.end);
     let scope = artifact.build_action_scope(state, information, &incremental, now_ns)?;
     if scope.bindings.is_empty() {
