@@ -190,15 +190,25 @@ def main():
         manifest = (release / "manifest.json").read_bytes()
         if hashlib.sha256(manifest).hexdigest() != release.name:
             raise ValueError("selected release manifest digest mismatch")
-        report.update(release=release.name, source_commit=json.loads(manifest)["source_commit"])
+        manifest_data = json.loads(manifest)
+        report.update(release=release.name, source_commit=manifest_data["source_commit"])
         if args.expected_release and release.name != args.expected_release:
             raise ValueError("selected release differs from deployment")
+        binary_name = "bin/exchange-connectors"
+        binary = release / binary_name
+        binary_digest = hashlib.sha256()
+        with binary.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                binary_digest.update(block)
+        binary_sha256 = binary_digest.hexdigest()
+        if binary_sha256 != manifest_data["files"][binary_name]:
+            raise ValueError("selected Shadow executable digest differs from release manifest")
+        report["binary_sha256"] = binary_sha256
         group = subprocess.check_output(["systemctl", "show", unit, "-p", "ControlGroup", "--value"],
                                         text=True, timeout=5).strip()
         if not group.startswith("/") or group == "/":
             raise ValueError("Shadow unit has no running cgroup")
         path = Path("/var/lib/mm") / args.instance / "status.sock"
-        binary = release / "bin/exchange-connectors"
         deadline = time.monotonic() + args.seconds
         first = None
         lags = []
