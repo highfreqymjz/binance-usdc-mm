@@ -54,52 +54,8 @@ fn resolved_state_path(path: &Path) -> Result<PathBuf> {
     }
     Ok(resolved)
 }
-/// Every Shadow QVI evaluation, whole and untruncated, one JSON line each,
-/// in daily files beside the run log. The run log keeps a short debug
-/// window; this record is kept for review of every no-send decision.
-pub(crate) struct DecisionLog {
-    directory: std::path::PathBuf,
-    file: std::cell::RefCell<Option<(u64, std::io::BufWriter<std::fs::File>)>>,
-}
-
-impl DecisionLog {
-    pub(crate) fn open(runlog: Option<&crate::runlog::Config>) -> Option<Self> {
-        let directory = runlog?.directory.parent()?.join("decisions");
-        if let Err(error) = std::fs::create_dir_all(&directory) {
-            eprintln!("decision log disabled: {error}");
-            return None;
-        }
-        Some(Self { directory, file: std::cell::RefCell::new(None) })
-    }
-
-    fn write(&self, evaluated_ns: u64, record: &serde_json::Value) {
-        use std::io::Write;
-        let day = evaluated_ns / 86_400_000_000_000;
-        let mut file = self.file.borrow_mut();
-        if file.as_ref().is_none_or(|(open, _)| *open != day) {
-            let path = self.directory.join(format!("decisions-{day}.ndjson"));
-            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                Ok(handle) => *file = Some((day, std::io::BufWriter::new(handle))),
-                Err(error) => {
-                    eprintln!("decision log write failed: {error}");
-                    *file = None;
-                    return;
-                }
-            }
-        }
-        if let Some((_, writer)) = file.as_mut() {
-            let line = serde_json::to_vec(record).unwrap_or_default();
-            if writer.write_all(&line).and_then(|_| writer.write_all(b"\n")).and_then(|_| writer.flush()).is_err() {
-                eprintln!("decision log write failed");
-                *file = None;
-            }
-        }
-    }
-}
-
 fn emit_shadow_evaluations(
     runlog: &crate::runlog::RunLog,
-    decisions: Option<&DecisionLog>,
     session: &mut Session,
     release: Option<&mm_core::contracts::ModelRelease>,
     exit_identity: Option<&str>,
@@ -149,11 +105,6 @@ fn emit_shadow_evaluations(
                     Reason::DecisionShadowFault
                 };
                 diagnostic["outcome"] = json!("refused");
-                if let Some(decisions) = decisions {
-                    let mut record = diagnostic.clone();
-                    record["reason"] = json!(reason);
-                    decisions.write(evaluation.evaluated_ns, &record);
-                }
                 runlog.emit(log(event).detail(&reason).diagnostic(diagnostic));
                 continue;
             }
@@ -179,12 +130,8 @@ fn emit_shadow_evaluations(
         diagnostic["candidate_plan"] = json!(proposal.plan);
         diagnostic["unidentified"] = json!(decision.unidentified);
         diagnostic["readiness"] = json!(proposal.readiness);
-        if let Some(decisions) = decisions {
-            diagnostic["error_report"] = json!(decision.error_report);
-            decisions.write(evaluation.evaluated_ns, &diagnostic);
-        }
-        // Keep candidate summaries and graph identities in the bounded run
-        // log. The decision sink above holds the complete selected graph.
+        // The economic response carries the selected graph. The run log
+        // records the candidate summaries and graph identities.
         if let Some(comparison) = &mut decision.error_report.root_comparison {
             for candidate in &mut comparison.candidates {
                 candidate.modeled_continuation = None;
@@ -225,6 +172,7 @@ fn emit_shadow_evaluations(
                     "joint_solution_hash": proposal.joint_solution_hash,
                     "information_sequence": proposal.information_sequence,
                     "decision_elapsed_ns": evaluation.decision_elapsed_ns,
+                    "first_blocker": evaluation.first_blocker,
                     "send_authorized": false,
                 })));
         }
@@ -2239,7 +2187,6 @@ pub(crate) fn run_stoppable(
         }
         (None, None) => "ModelUnavailable: no ModelRelease configured".to_string(),
     };
-    let decisions = DecisionLog::open(config.runlog.as_ref());
     let (runlog, runlog_guard) = crate::runlog::open(
         config.runlog.as_ref(),
         origin,
@@ -3002,6 +2949,7 @@ pub(crate) fn run_stoppable(
                 let runtime = crate::status_server::RuntimeStatus {
                     ingress_records: records,
                     shed_records: dropped,
+                    runlog_dropped_records: runlog.dropped(),
                     last_ingress_lag_ns,
                     maximum_ingress_lag_ns,
                     decision_opportunities: session.decision_opportunities(),
@@ -3333,7 +3281,6 @@ pub(crate) fn run_stoppable(
                         session.poll_decisions(&mut engine, None)?;
                         emit_shadow_evaluations(
                             &runlog,
-                            decisions.as_ref(),
                             &mut session,
                             active_release.as_ref().filter(|_| decision_shadow),
                             shadow_exit_identity(&active_release, decision_shadow).as_deref(),
@@ -3724,7 +3671,6 @@ pub(crate) fn run_stoppable(
                 session.poll_decisions(&mut engine, Some(ceiling))?;
                 emit_shadow_evaluations(
                     &runlog,
-                    decisions.as_ref(),
                     &mut session,
                     active_release.as_ref().filter(|_| decision_shadow),
                     shadow_exit_identity(&active_release, decision_shadow).as_deref(),

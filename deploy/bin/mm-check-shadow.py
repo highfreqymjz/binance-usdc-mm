@@ -48,7 +48,7 @@ def ratio(count, total):
 
 def window_metrics(first, last, elapsed_ns, lags):
     counters = ("ingress_records", "shed_records", "decision_opportunities",
-                "started_evaluations", "superseded_snapshots")
+                "started_evaluations", "superseded_snapshots", "runlog_dropped_records")
     runtime = counter_delta({key: first[key] for key in counters},
                             {key: last[key] for key in counters})
     start_shadow, end_shadow = first["shadow"], last["shadow"]
@@ -103,7 +103,7 @@ def compare_windows(previous, report):
         raise ValueError("comparison requires the same measurement schema")
     old, new = previous.get("metrics", {}), report.get("metrics", {})
     keys = ("ingress_per_second", "completed_evaluations_per_second",
-            "shed_records", "superseded_snapshots",
+            "shed_records", "superseded_snapshots", "runlog_dropped_records",
             "represented_comparison_ratio", "conditional_represented_comparison_ratio",
             "conditioned_maker_comparison_ratio", "calibrated_profit_comparison_ratio",
             "loss_limit_comparison_ratio",

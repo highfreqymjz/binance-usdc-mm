@@ -43,6 +43,7 @@ pub struct PublishedSnapshot {
 pub(crate) struct RuntimeStatus {
     pub ingress_records: u64,
     pub shed_records: u64,
+    pub runlog_dropped_records: u64,
     pub last_ingress_lag_ns: Option<u64>,
     pub maximum_ingress_lag_ns: u64,
     pub decision_opportunities: u64,
