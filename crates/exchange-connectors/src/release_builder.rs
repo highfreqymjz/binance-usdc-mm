@@ -17,6 +17,7 @@ use crate::{
 use mm_core::{
     contracts::{ReleaseBuild, SupportDomain},
     joint::{
+        controller::fingerprint,
         fitting::{self, DiffusionRequest},
         generated::program,
         hawkes::EventKind,
@@ -26,7 +27,6 @@ use mm_core::{
     },
     observation::Schema,
 };
-use serde::Serialize;
 use std::collections::BTreeMap;
 
 pub use mm_core::joint::generated::{
@@ -35,12 +35,6 @@ pub use mm_core::joint::generated::{
     ReduceScope, SeedJoint, SeedLaw, SeedRequest, TerminalTargetReceipts,
     joint_seed_from_state, resolve_sizing,
 };
-
-fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
-    serde_json::to_vec(value)
-        .map(|bytes| crate::hash(&bytes))
-        .map_err(|e| e.to_string())
-}
 
 /// Export binds the same coordinates and causal seed as generation.
 /// An old flat synthetic prior cannot silently replace pending own orders.

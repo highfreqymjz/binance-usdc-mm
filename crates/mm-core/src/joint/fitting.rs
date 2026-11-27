@@ -77,7 +77,7 @@ pub fn fit_diffusion(request: &DiffusionRequest) -> Result<DiffusionFit> {
     if increments.len() < 3 {
         return Ok(empty);
     }
-    let (train, holdout): (Vec<_>, Vec<_>) =
+    let (train, holdout): (Vec<&(f64, f64, f64)>, Vec<_>) =
         increments.iter().partition(|i| i.0 <= request.split_time);
     let total_dt: f64 = train.iter().map(|i| i.1).sum();
     let drift = train.iter().map(|i| i.2).sum::<f64>() / total_dt;
@@ -341,6 +341,40 @@ fn superposed_residuals(
 ///
 /// Chain rule: ln L(split, end | F_split) = ln L(start, end) - ln L(start, split).
 pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
+    fit_hawkes_observations(request, None)
+}
+
+/// Fit on explicitly covered intervals. Endpoints are parallel to windows
+/// and include every covered empty interval. The cut must coincide with a
+/// boundary, and events carry their actual batch endpoint.
+pub fn fit_hawkes_batches(
+    request: &HawkesRequest,
+    endpoints: &[Vec<f64>],
+) -> Result<HawkesFit> {
+    if endpoints.len() != request.windows.len() {
+        return Err("batch endpoints do not match observation windows".into());
+    }
+    for (window, ends) in request.windows.iter().zip(endpoints) {
+        let split = request.split_time.max(window.start).min(window.end);
+        if ends.first().is_none_or(|end| *end <= window.start)
+            || ends.last().copied() != Some(window.end)
+            || ends.iter().any(|end| !end.is_finite())
+            || ends.windows(2).any(|pair| pair[0] >= pair[1])
+            || split > window.start && !ends.contains(&split)
+            || window.events.iter().any(|event| {
+                event.0 != window.start && ends.binary_search_by(|end| end.total_cmp(&event.0)).is_err()
+            })
+        {
+            return Err("invalid covered batch endpoints or fit cutoff".into());
+        }
+    }
+    fit_hawkes_observations(request, Some(endpoints))
+}
+
+fn fit_hawkes_observations(
+    request: &HawkesRequest,
+    batch_endpoints: Option<&[Vec<f64>]>,
+) -> Result<HawkesFit> {
     if !request.split_time.is_finite() {
         return Err("invalid Hawkes calibration time cutoff".into());
     }
@@ -396,7 +430,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         holdout_calibration: None,
         note: note.into(),
     };
-    if request.windows.iter().any(|window| {
+    if batch_endpoints.is_none() && request.windows.iter().any(|window| {
         window.events.windows(2).any(|events| {
             events[0].0 > window.start && events[0].0 == events[1].0
         })
@@ -414,8 +448,9 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         after: Vec<ExactEvent>,
         initial_features: Vec<f64>,
         training_changes: Vec<(f64, Vec<f64>)>,
+        batch_endpoints: Option<&'a [f64]>,
     }
-    let parts: Vec<_> = request.windows.iter().map(|window| {
+    let parts: Vec<_> = request.windows.iter().enumerate().map(|(index, window)| {
         let split = request.split_time.clamp(window.start, window.end);
         let at_split = window.events.partition_point(|event| event.0 <= split);
         let (before, after) = window.events.split_at(at_split);
@@ -427,6 +462,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
             after: window.with_features(exact_events(after)),
             initial_features: window.features_at(window.start),
             training_changes: window.changes(window.start, split),
+            batch_endpoints: batch_endpoints.map(|rows| rows[index].as_slice()),
         }
     }).collect();
     let train = || parts.iter().filter(|part| part.split > part.window.start);
@@ -494,10 +530,18 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     };
     let train_nll = |p: &Parameters| -> Result<f64> {
         train().try_fold(0.0, |acc, part| {
-            let nll = super::hawkes::exact_nll_covariates(
-                p, &part.initial_features, part.window.start, part.split,
-                &part.warmup, &part.before, &part.training_changes, None,
-            )?;
+            let nll = if let Some(ends) = part.batch_endpoints {
+                let split = ends.partition_point(|end| *end <= part.split);
+                super::hawkes::batch::nll(
+                    p, part.window.start, part.window.start, &part.initial_features,
+                    &part.warmup, &part.before, &ends[..split], &part.training_changes,
+                )?
+            } else {
+                super::hawkes::exact_nll_covariates(
+                    p, &part.initial_features, part.window.start, part.split,
+                    &part.warmup, &part.before, &part.training_changes, None,
+                )?
+            };
             Ok(acc + nll)
         })
     };
@@ -512,7 +556,9 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     let fit = minimize(&start, &request.options, |x| train_nll(&decode(x)?))?;
     let parameters = decode(&fit.parameters)?;
     let holdout_events: usize = holdout().map(|h| h.after.len()).sum();
-    let (holdout_ll, poisson_ll, calibration) = if holdout_events == 0 {
+    let (holdout_ll, poisson_ll, calibration) = if holdout_events == 0
+        && (batch_endpoints.is_none() || holdout().next().is_none())
+    {
         (None, None, None)
     } else {
         let mut poisson = parameters.clone();
@@ -529,6 +575,19 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         let mut fitted_ll = 0.0;
         let mut reference_ll = 0.0;
         for h in holdout() {
+            if let Some(ends) = h.batch_endpoints {
+                let events: Vec<_> = h.before.iter().chain(&h.after).cloned().collect();
+                let changes = h.window.changes(h.window.start, h.window.end);
+                let nll = |parameters: &Parameters| {
+                    super::hawkes::batch::nll(
+                        parameters, h.window.start, h.split, &h.initial_features,
+                        &h.warmup, &events, ends, &changes,
+                    )
+                };
+                fitted_ll -= nll(&parameters)?;
+                reference_ll -= nll(&poisson)?;
+                continue;
+            }
             // Events exactly at the cutoff update memory as unscored origin events.
             let at_cut = h.before.partition_point(|event| event.time < h.split);
             let prefix: Vec<_> = h.warmup.iter().chain(&h.before[..at_cut]).cloned().collect();
@@ -555,7 +614,11 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         (
             Some(fitted_ll),
             Some(reference_ll),
-            super::statistics::time_rescaling(&residuals).ok(),
+            if batch_endpoints.is_some() {
+                None
+            } else {
+                super::statistics::time_rescaling(&residuals).ok()
+            },
         )
     };
     Ok(HawkesFit {
@@ -566,8 +629,11 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         holdout_log_likelihood: holdout_ll,
         holdout_poisson_log_likelihood: poisson_ll,
         holdout_calibration: calibration,
-        note: "one shared decay capped by observation resolution and execution latency; held-out windows condition on their observed prefix"
-            .into(),
+        note: if batch_endpoints.is_some() {
+            "common-left marked Poisson batch likelihood on explicit covered boundaries"
+        } else {
+            "one shared decay capped by observation resolution and execution latency; held-out windows condition on their observed prefix"
+        }.into(),
         parameters: Some(parameters),
     })
 }

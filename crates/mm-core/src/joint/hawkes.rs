@@ -1,3 +1,5 @@
+pub mod batch;
+
 use super::numeric::{
     nonnegative_add_upper, positive_mass, sigmoid, stability_certificate,
 };

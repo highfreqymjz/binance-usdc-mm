@@ -14,7 +14,7 @@ bash deploy/bin/mm-deploy.sh "$TARGET_HOST" "$BUILD_OUTPUT" \
 
 3. 脚本核验远端发布身份，使用现有构建缓存、差量上传和不可变安装。随后通过只读状态 socket 观察指定实例约 20 秒。SSH 用户需要读取该 socket 及其进程的 /proc 身份。脚本比对清单摘要、运行 ELF 与 Shadow 单元的 cgroup，在本地 BUILD_OUTPUT/checks/HOST/INSTANCE 下逐次保存 JSON。运行文件和工具链均相同时跳过重新安装，仍执行观察。未启用或已停止的实例需按正常流程启动。
 4. 先读 result、reason 和 first_sequence/last_sequence。水位停滞或输入不完整时查本次 Shadow journal。模型未就绪时查 model_fault、model_unavailable 和 Learner 的 journal、消费水位。候选为空时区分 candidate_count 为 0 与 null，后者表示当前快照未提供候选列表。chosen_candidate、readiness 和 halt_reasons 用于定位动作资格及保护原因。observed_progress 表示同一运行进程的事实水位推进、末次盘口有效且模型可用。安装成功后观察失败会返回非零，当前版本仍可继续诊断。
-5. 读取同一状态发布窗口的 `metrics`，其中包含处理及丢弃的记录数、决策机会、开始和完成的求值、接收积压延迟采样以及首个阻断原因。以各自通过 Post 前缀检查的决策为分母，公共条件 Shadow 查看 `conditional_represented_comparison_ratio`，真实账户 Shadow 查看 `represented_comparison_ratio` 和 `qualified_comparison_ratio`。合格的相对比较要求两臂具备条件 Maker 成交额界、经校准的利润差比较和零上界的同续策路径风险。`qualified_operating_strategy_ratio` 还要求所选 Post 具备经营期利润、执行和风险资格。目前经营期利润资格为 Unknown。零分母显示为 JSON null。用 `--compare` 传入同一实例、同一窗口长度和相同指标口径的上一份 JSON。用 `--require-qualified-comparison` 要求窗口内至少出现一对合格的真实账户相对比较。逐次决策日志保留证据切面及 `first_blocker`。
+5. 读取同一状态发布窗口的 `metrics`，其中包含处理及丢弃的记录数、决策机会、开始和完成的求值、接收积压延迟采样以及首个阻断原因。以各自通过 Post 前缀检查的决策为分母，公共条件 Shadow 查看 `conditional_represented_comparison_ratio`，真实账户 Shadow 查看 `represented_comparison_ratio` 和 `qualified_comparison_ratio`。合格的相对比较要求两臂具备条件 Maker 成交额界和经校准的利润差。最大损失触及概率上界按授权限额检查。硬性账户与执行约束另查同一续策的违反概率上界是否为零。`qualified_operating_strategy_ratio` 还要求所选 Post 具备经营期利润、执行和风险资格。目前经营期利润资格为 Unknown。零分母显示为 JSON null。用 `--compare` 传入同一实例、同一窗口长度和相同指标口径的上一份 JSON。用 `--require-qualified-comparison` 要求窗口内至少出现一对合格的真实账户相对比较。逐次决策日志保留证据切面及 `first_blocker`。
 
 ```sh
 # 在构建机执行，实例名按实际值替换。目标机无需源码 checkout。
@@ -47,7 +47,7 @@ bash deploy/bin/mm-deploy.sh "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_V
 
 脚本从目标机读取当前发布清单，核验摘要后比较源码提交。工作树须干净。仅文档变化时，构建、上传和安装均跳过。有运行文件变化时，默认将验证后的代码包并排安装，当前服务继续使用原版本。交叉编译时，在同一命令后追加下文的目标和 glibc 参数。
 
-若本次安装需要同时激活，先完成旧发送者隔离、未决命令核账并停止相关服务，然后将 `--switch` 放在输出目录与 `--toolchain` 之间。安装器会再次核对服务状态。安装器执行 daemon-reload 并启动已启用的 Shadow 实例，逐个核对 active。启用独立 Learner 的实例需另行恢复 Learner 服务。若已经并排安装，直接通过安装器切换到已核验的版本目录即可。
+若本次安装需要同时激活，先完成旧发送者隔离、未决命令核账并停止相关服务，然后将 `--switch` 放在输出目录与 `--toolchain` 之间。安装器会再次核对服务状态。安装器执行 daemon-reload，先启动已启用的 Shadow 实例，再启动与这些实例同名且已启用的 Learner，并逐个核对 active。自动生命周期实例应启用同名 Shadow 和 Learner 单元。若已经并排安装，直接通过安装器切换到已核验的版本目录即可。
 
 代码包不携带模型。模型就绪由实时 Learner 发布的版本及 Trader 对当前域的核验确定。
 

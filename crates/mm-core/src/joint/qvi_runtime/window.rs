@@ -771,12 +771,13 @@ fn strictly_above(value: Interval, other: Interval) -> bool {
 /// overlapping intervals leave the comparison unresolved.
 fn ranked_maker_action<'a>(
     candidates: &[(&'a qvi::RootActionComparison, Interval)],
+    volume_bound: impl Fn(&qvi::RootActionComparison) -> Option<Interval>,
 ) -> Option<&'a qvi::RootActionComparison> {
     // A strict winner must have the greatest lower endpoint, with the
     // profit lower endpoint breaking a tie between identical point volumes.
     let mut leader = None::<(&qvi::RootActionComparison, Interval, Interval)>;
     for &(row, profit) in candidates {
-        let volume = row.represented_maker_notional?;
+        let volume = volume_bound(row)?;
         if leader.is_none_or(|(_, best_volume, best_profit)| {
             volume.lower > best_volume.lower
                 || (volume.lower == best_volume.lower && profit.lower > best_profit.lower)
@@ -786,7 +787,7 @@ fn ranked_maker_action<'a>(
     }
     let (candidate, volume, profit) = leader?;
     candidates.iter().all(|&(other, other_profit)| {
-        other.action == candidate.action || other.represented_maker_notional.is_some_and(|other_volume| {
+        other.action == candidate.action || volume_bound(other).is_some_and(|other_volume| {
             strictly_above(volume, other_volume)
                 || (volume.lower == volume.upper && volume == other_volume
                     && strictly_above(profit, other_profit))
@@ -874,6 +875,12 @@ fn root_comparison(
     } else {
         None
     };
+    let exact_root = budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
+    let command_free_maker_is_zero = budget.is_some()
+        && continuation_bound::core_has_no_exit_targets(core, now_ns)
+        && continuation_bound::flat_wait_wealth(&policy.exit(), rooted).is_ok_and(|bound| {
+            bound.is_some()
+        });
     let mut candidates = Vec::new();
     let mut action_ids = std::collections::BTreeSet::new();
     for row in rows {
@@ -912,6 +919,13 @@ fn root_comparison(
             .zip(operating_profit_floor)
             .map(|(wealth, floor)| wealth.sub(floor))
             .transpose()?;
+        let conditioned_maker_notional = if command_free_maker_is_zero && plan.commands.is_empty() {
+            Some(Interval::point(0.0))
+        } else if exact_root {
+            row.represented_maker_notional
+        } else {
+            None
+        };
         candidates.push((row, adds_risk, qvi::RootActionComparison {
             action: row.id.clone(),
             plan,
@@ -922,6 +936,7 @@ fn root_comparison(
             represented_operating_wealth_change,
             represented_operating_profit_margin,
             represented_maker_notional: row.represented_maker_notional,
+            conditioned_maker_notional,
             represented_delta: None,
             numerical_delta: None,
             qualified_delta: None,
@@ -1087,7 +1102,7 @@ fn root_comparison(
             if operating_limits.is_none() || reference.meets_modeled_loss_limit(operating_limits) {
                 shadow.push((reference, Interval::point(0.0)));
             }
-            ranked_maker_action(&shadow)
+            ranked_maker_action(&shadow, |row| row.represented_maker_notional)
                 .filter(|row| row.action != reference.action)
                 .map(|row| row.action.clone())
         } else {
@@ -1213,16 +1228,16 @@ fn paired_decision(
     }
     let selectable = ranked.iter().map(|(candidate, _)| candidate.action.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    // The current volume interval encloses only the represented posterior.
-    // A nonzero filtering budget needs a complete turnover range before it
-    // can qualify an ordering against the executable reference.
-    let exact_root = comparison.posterior_budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
-    let winner = if observation_only || exact_root {
-        ranked_maker_action(&ranked)
-    } else {
-        None
-    };
-    if !observation_only && !exact_root && ranked.len() > 1 {
+    let winner = ranked_maker_action(&ranked, |row| {
+        if observation_only {
+            row.represented_maker_notional
+        } else {
+            row.conditioned_maker_notional
+        }
+    });
+    if !observation_only && ranked.len() > 1
+        && ranked.iter().any(|(row, _)| row.conditioned_maker_notional.is_none())
+    {
         policy.root_omissions.borrow_mut().diagnostics
             .push("Maker notional ranking has no bound at the conditioned root".into());
     } else if winner.is_none() && ranked.len() > 1 {

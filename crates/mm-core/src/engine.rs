@@ -7475,10 +7475,6 @@ impl Engine {
         self.journal.set_companion_bytes(bytes);
         Ok(())
     }
-    /// (Journal bytes, checkpoint bytes) the core byte budget counts.
-    pub fn journal_budget_bytes(&self) -> (u64, u64) {
-        (self.journal.bytes_written(), self.journal.companion_bytes())
-    }
     /// See `Journal::set_segment_bytes`.
     #[cfg(unix)]
     pub fn allow_journal_reader_group(&mut self) -> Result<()> {
@@ -7936,19 +7932,6 @@ impl Engine {
         self.commit_assessment(assessment)?;
         Ok(true)
     }
-    /// The command part of [`State::exit_plan`] at the kernel clock; empty
-    /// when no emergency is latched or nothing can be sent yet.
-    pub fn emergency_plan(&self, first_command_id: u64) -> Result<Plan> {
-        Ok(self
-            .state
-            .exit_plan(self.state.clock_ns, first_command_id)?
-            .map_or_else(
-                || Plan {
-                    commands: Vec::new(),
-                },
-                |(_, plan)| plan,
-            ))
-    }
     /// Reconstruct the last verified state without taking a writer lock or
     /// changing the journal, checkpoints, or temporary files. Startup callers
     /// use this to check persisted identity before recovery is allowed to
@@ -8038,6 +8021,63 @@ impl Engine {
             }
         }
         Err("causal history cut is not retained in the Core WAL".into())
+    }
+    /// Inspect the required range, offering earlier retained frames as context.
+    /// An archived prefix can be replaced by a usable checkpoint strictly
+    /// before the first required frame.
+    pub fn inspect_retained_history<F>(
+        path: &Path,
+        max_record: usize,
+        first: u64,
+        last: u64,
+        mut visit: F,
+    ) -> Result<State>
+    where
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
+    {
+        if first < 2 || first > last {
+            return Err("invalid retained Core WAL range".into());
+        }
+        let Some(gap) = crate::journal::gap(path)? else {
+            return Self::inspect_history_through_bookmarks(
+                path, max_record, last, None, &mut None, visit,
+            );
+        };
+        for (sequence, checkpoint_path) in crate::checkpoint::list(path)? {
+            if sequence >= first {
+                continue;
+            }
+            let Ok(checkpoint) = crate::checkpoint::load(&checkpoint_path) else {
+                continue;
+            };
+            if checkpoint.header.sequence != sequence {
+                continue;
+            }
+            let Ok(mut replay) = Replay::from(checkpoint) else {
+                continue;
+            };
+            let mut reader = Journal::reader(path, max_record)?;
+            let Some(start) = reader.by_ref().find(|row| {
+                row.as_ref().map_or(true, |row| row.sequence > sequence)
+            }) else {
+                continue;
+            };
+            let mut record = start?;
+            if replay.validate_next(&record).is_err() {
+                continue;
+            }
+            loop {
+                replay.visit_observed(&record, &reader, &mut visit)?;
+                if record.sequence == last {
+                    return replay.finish(reader.head()).map(|(state, _)| state);
+                }
+                record = reader.next().ok_or("closing Core WAL frame is not retained")??;
+            }
+        }
+        Err(format!(
+            "no retained checkpoint anchors the requested Core WAL range: {}",
+            gap.describe(path)
+        ))
     }
     /// Resume from a verified cut and expose each successor's physical boundary.
     pub fn inspect_history_after_bookmarks<F>(

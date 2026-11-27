@@ -92,7 +92,10 @@ The public learner retains the segment containing the earliest live candidate
 or training seed cut and every later segment to support WAL ancestry checks.
 Before the first candidate it retains the journal from the beginning. An
 older retention record without this boundary stops public WAL archival until
-the learner publishes a new checkpoint. This can increase retained disk usage.
+the learner publishes a new checkpoint. A stalled training or scoring cut currently retains the whole suffix.
+Track the retained segment count, bytes, oldest required cut and the owning
+worker or request. The checkpoint-based advancement in the final design is
+still pending. Capacity limits can stop progress if that cut remains pinned.
 
 The public learner writes `public-committed.json` after its checkpoint is durable.
 It records the checkpoint identity, learner contract, checkpoint WAL cut, and
@@ -124,12 +127,12 @@ WAL 序号、链哈希和观测时钟均一致时安装 Learner 的候选。落�
 
 `operating-report` 可按同一账户、合约及经营授权下的两条已提交平仓核账记录读取 Core WAL。起点须早于 T，终点核账须在 T 或之后发起。为两处切面选用实际 WAL 序号。以 `authorized_opening` 核对所选起点是否匹配 Core 首次固定经营起点的核账切面。如果模型在开账后安装，报表可从 T 前的提交记录取得获批处置期限。处置范围改变时，报表保留账面结果并标记对应的期限证据。`fills_without_proved_operating_time` 统计无法用当前时钟证据证明在起止核账之间发生的已入账成交。该计数非零时，未决证据中列出 `execution_time_attribution_for_booked_profit`。价值准备度检查授权起点和完整利润界。普通 Post 和 Amend 的发送复检仍返回 `net profit from the authorization start through disposal has no qualified lower bound`。
 
-`fills_without_proved_operating_time` 统计在两次核账之间入账、但执行时点无法证实位于两次核账之间的成交。报表保留完整账面差额，并在 `unresolved_evidence` 标记这些成交的利润时间归属。
-
 ```sh
 exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
   operating-report --wal "$CORE_WAL" \
   --opening-sequence "$OPENING_SEQUENCE" --closing-sequence "$CLOSING_SEQUENCE"
 ```
+
+前段 WAL 已归档时，报告可从经营起点之前的可验证检查点开始读取。检查点之后至关账的记录须连续保留，报告还须找到与该账户绑定的实盘私有观测。
 
 报告列出两处 WAL 链与核账身份、期间去重成交、交易所标记且时间可归属的 Maker 名义额、可能符合资格的名义额上界、10⁻¹⁸ 结算单位的精确账面利润及其 atoms 区间、已入账成交费用与 Funding、授权利润和损失参数，以及两个切面的已消耗亏损。起点匹配授权且授权设定利润下限时，`booked_profit_margin_18` 给出账面利润相对下限的差额，单位为 10⁻¹⁸ 结算单位。已消耗亏损可能包含起点前的损失。经营授权起点绑定、外部对手方资格、未入账成本和奖励以及截止前结清证据按报告中的 `unresolved_evidence` 核对。跨重启或时钟不连续时，报告保留按 WAL 切面核对的现金流，记录时钟与处置时限的证据缺口。此时 Maker 名义额上界涵盖期间所有可能为 Maker 的已入账成交。账户、授权或结算单位变更会拒绝归集。

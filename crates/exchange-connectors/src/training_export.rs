@@ -550,9 +550,6 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
 }
 
 impl Assembler {
-    pub fn new(spec: Spec) -> Result<Self> {
-        Self::with_capacity(spec, MAXIMUM_DATASET_WIRE_BYTES)
-    }
     /// `maximum_wire_bytes` bounds the retained original payloads; reaching
     /// it is an error of the push, never a silent truncation.
     pub fn with_capacity(spec: Spec, maximum_wire_bytes: usize) -> Result<Self> {
@@ -688,10 +685,6 @@ impl Assembler {
     /// Sequence breaks and notes so far, by reason.
     pub fn breaks(&self) -> &BTreeMap<String, u64> {
         &self.breaks
-    }
-    /// Model time of the last accepted record or prior.
-    pub fn last_time(&self) -> Option<f64> {
-        self.last_time
     }
     pub fn note(&mut self, reason: &str) {
         count(&mut self.breaks, reason);

@@ -2958,20 +2958,6 @@ impl Artifact {
             .unwrap_or(initial_flow)
             .to_owned()
     }
-    /// Required explicit observation rules for every bound feature.
-    pub fn observation_rules(&self) -> &[FeatureObservation] {
-        &self.binding.observation
-    }
-    /// Current canonical value of every bound feature; None for latent resources.
-    /// The exporter retains this context separately and masks each packet's
-    /// actual measurements so cached source values are not scored again.
-    pub fn observed_features(
-        &self,
-        state: &EngineState,
-        delivered: &Delivered,
-    ) -> Result<Vec<Option<f64>>> {
-        self.observed(state, delivered)
-    }
     fn observed(&self, state: &EngineState, delivered: &Delivered) -> Result<Vec<Option<f64>>> {
         observed_values(&self.binding.features, state, delivered)
     }
@@ -2984,7 +2970,7 @@ impl Artifact {
         let information = self.model.known_projection(&self.joint.rooted_window.seed)?;
         condition_values(
             &self.model,
-            self.observation_rules(),
+            &self.binding.observation,
             &information,
             &self.observed(state, delivered)?,
         )
@@ -3808,9 +3794,8 @@ impl Artifact {
         let paired_economics = paired_row.is_some_and(|(pair, row)| {
             pair.qualified_improvement(row).is_some()
         });
-        let conditioned_maker_bound = paired_row.is_some_and(|(pair, row)| {
-            row.represented_maker_notional.is_some()
-                && pair.posterior_budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0)
+        let conditioned_maker_bound = paired_row.is_some_and(|(_, row)| {
+            row.conditioned_maker_notional.is_some()
         });
         let operating_limits = state.config.mandate.economic_limits;
         let modeled_loss_limit_met = paired_row

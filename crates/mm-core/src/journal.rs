@@ -77,21 +77,6 @@ pub enum TailPolicy {
     /// never acknowledged as durable, so no external effect depended on it.
     RepairTorn,
 }
-/// Read-only classification of a journal's tail.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Tail {
-    Clean,
-    /// `bytes` after `offset` are a strict prefix of the next frame.
-    Torn {
-        offset: u64,
-        bytes: u64,
-    },
-    /// Validation failed in the frame starting at `offset`.
-    Corrupt {
-        offset: u64,
-        reason: String,
-    },
-}
 /// An incomplete final frame that was skipped (reader) or removed (writer).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TornTail {
@@ -1267,17 +1252,10 @@ impl Journal {
     pub fn appended_bytes(&self) -> u64 {
         self.appended
     }
-    /// Bytes counted against the budget: retained segments plus pending frames.
-    pub fn bytes_written(&self) -> u64 {
-        self.bytes_written
-    }
     /// Bytes kept beside the journal on its behalf (checkpoint files), also
     /// counted against the byte budget. Set by the owner after each change.
     pub fn set_companion_bytes(&mut self, bytes: u64) {
         self.companion_bytes = bytes;
-    }
-    pub fn companion_bytes(&self) -> u64 {
-        self.companion_bytes
     }
     /// Everything the byte budget counts.
     fn used(&self) -> u64 {
@@ -1843,29 +1821,6 @@ impl Journal {
     }
     pub fn read(path: &Path, max_record: usize) -> Result<Vec<Record>> {
         Self::reader(path, max_record)?.collect()
-    }
-    /// Classify the tail without locking or modifying the file.
-    pub fn inspect_tail(path: &Path, max_record: usize) -> Result<Tail> {
-        check_capacity(max_record)?;
-        let mut scan = Scan::open(path, max_record, false)?;
-        loop {
-            match scan.step() {
-                Ok(Step::Record(_)) => {}
-                Ok(Step::End) => return Ok(Tail::Clean),
-                Ok(Step::Torn) => {
-                    return Ok(Tail::Torn {
-                        offset: scan.offset,
-                        bytes: scan.end - scan.offset,
-                    });
-                }
-                Err(reason) => {
-                    return Ok(Tail::Corrupt {
-                        offset: scan.offset,
-                        reason,
-                    });
-                }
-            }
-        }
     }
 }
 /// Best effort: records already accepted reach the disk when the writer goes

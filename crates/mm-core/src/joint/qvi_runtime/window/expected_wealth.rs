@@ -56,7 +56,7 @@ fn mass(row: &qvi::SparseAction<JointPosterior>) -> Result<Interval> {
 fn baseline(
     policy: &WindowPolicy<'_>,
     state: &JointPosterior,
-) -> Result<qvi::SparseAction<JointPosterior>> {
+) -> Result<(qvi::SparseAction<JointPosterior>, Interval)> {
     struct ClosedValue {
         wealth: Interval,
         maker: Interval,
@@ -65,7 +65,7 @@ fn baseline(
 
     let end = policy.business_end();
     let remaining = end - state.time;
-    let mut best: Option<(Option<ClosedValue>, qvi::SparseAction<JointPosterior>)> = None;
+    let mut best = None::<(ClosedValue, qvi::SparseAction<JointPosterior>, Interval)>;
     let zero = Interval::point(0.0);
     for id in policy.paired_menu(state, false)? {
         qvi::check_decision_cancellation()?;
@@ -115,8 +115,8 @@ fn baseline(
             }
             Ok(Some(value))
         })()?;
-        let improve = best.as_ref().is_none_or(|(incumbent, _)| {
-            closed.as_ref().zip(incumbent.as_ref()).is_some_and(|(value, old)| {
+        let improve = best.as_ref().is_none_or(|(old, _, _)| {
+            closed.as_ref().is_some_and(|value| {
                 value.wealth.lower >= old.wealth.upper
                     && value.loss.upper <= old.loss.lower
                     && (strictly_above(value.maker, old.maker)
@@ -126,13 +126,13 @@ fn baseline(
             })
         });
         if improve {
-            if closed.is_none() {
-                return Ok(row);
-            }
-            best = Some((closed, row));
+            let Some(closed) = closed else {
+                return Ok((row, total));
+            };
+            best = Some((closed, row, total));
         }
     }
-    best.map(|(_, row)| row).ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
+    best.map(|(_, row, total)| (row, total)).ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
 }
 
 /// Add all three values from the same successor under the same weight.
@@ -151,14 +151,16 @@ impl Evaluation {
         }
     }
 
-    fn add_weighted(&mut self, other: &Self, weight: Interval) -> Result<()> {
+    fn add_weighted(&mut self, other: &Self, weight: Interval, include_risk: bool) -> Result<()> {
         let risk = |value: Option<Interval>, other: Option<Interval>| {
             value.zip(other).map(|(value, other)| value.add(weight.mul(other)?)).transpose()
         };
         self.wealth = self.wealth.add(weight.mul(other.wealth)?)?;
         self.maker_notional = self.maker_notional.add(weight.mul(other.maker_notional)?)?;
-        self.risk = risk(self.risk, other.risk)?;
-        self.loss_touch = risk(self.loss_touch, other.loss_touch)?;
+        if include_risk {
+            self.risk = risk(self.risk, other.risk)?;
+            self.loss_touch = risk(self.loss_touch, other.loss_touch)?;
+        }
         self.approximated_mass = self.approximated_mass.add(weight.mul(other.approximated_mass)?)?;
         self.transition_error_unresolved |= other.transition_error_unresolved;
         self.maker_bound_unresolved |= other.maker_bound_unresolved;
@@ -167,22 +169,26 @@ impl Evaluation {
 }
 
 struct Node {
-    state: Option<JointPosterior>,
     depth: usize,
     review_cut: bool,
     value: Evaluation,
+    risk_uses_prefix_only: bool,
     predecessors: Vec<(usize, Interval)>,
 }
 
 impl Node {
-    fn new(policy: &WindowPolicy<'_>, state: JointPosterior, depth: usize, review_cut: bool) -> Self {
+    fn new(policy: &WindowPolicy<'_>, depth: usize, review_cut: bool) -> Self {
         Self {
-            state: Some(state),
             depth,
             review_cut,
             value: Evaluation::zero(policy),
+            risk_uses_prefix_only: false,
             predecessors: Vec::new(),
         }
+    }
+
+    fn add_successor(&mut self, value: &Evaluation, probability: Interval) -> Result<()> {
+        self.value.add_weighted(value, probability, !self.risk_uses_prefix_only)
     }
 }
 
@@ -227,14 +233,13 @@ pub(super) fn evaluate(
 ) -> Result<Evaluation> {
     let business_end = policy.business_end();
     let options = &policy.contract.options;
-    let mut nodes = vec![Node::new(policy, state.clone(), 0, false)];
-    let mut successors = BTreeMap::new();
+    let mut nodes = vec![Node::new(policy, 0, false)];
+    let mut successors = BTreeMap::<(usize, bool, String), usize>::new();
+    let mut pending = vec![(0, state.clone())];
     let mut first = Some(first);
-    let mut index = 0;
-    while index < nodes.len() {
+    while let Some((index, state)) = pending.pop() {
         qvi::check_decision_cancellation()?;
         let node = &mut nodes[index];
-        let state = node.state.take().ok_or("missing unexpanded continuation state")?;
         let depth = node.depth;
         let time = state.time;
         let operating = time < business_end;
@@ -248,35 +253,50 @@ pub(super) fn evaluate(
             && (time >= policy.contract.dispose_until || depth >= options.maximum_depth);
         if flat_gain.is_some() || settled || node.review_cut || disposal_cut {
             node.value = leaf(policy, &state, settled, flat_gain)?;
-            index += 1;
             continue;
         }
 
         let last_review = index > 0 && operating
             && (depth >= options.maximum_depth || nodes.len() >= options.maximum_states);
         let continuation = match first.take() {
-            Some(row) => Ok(row),
+            Some(row) => {
+                let total = mass(&row)?;
+                Ok((row, total))
+            }
             None if operating => baseline(policy, &state),
-            None => policy.modeled_disposal_row(time, policy.contract.dispose_until - time, &state),
+            None => policy.modeled_disposal_row(time, policy.contract.dispose_until - time, &state)
+                .and_then(|row| mass(&row).map(|total| (row, total))),
         };
-        let row = match continuation {
+        let (row, total) = match continuation {
             Ok(row) => row,
             Err(reason) if qvi::outside_value_support(&reason) || qvi::compute_deadline(&reason) => {
                 qvi::check_decision_cancellation()?;
                 nodes[index].value = leaf(policy, &state, false, None)?;
-                index += 1;
                 continue;
             }
             Err(reason) => return Err(reason),
         };
-        let total = mass(&row)?;
         let unresolved_transition = row.first_arrival_numerical_error != Some(0.0);
         nodes[index].value.transition_error_unresolved = unresolved_transition;
         nodes[index].value.maker_bound_unresolved = operating && unresolved_transition;
+        if unresolved_transition {
+            // This row's outcome weights cannot certify a suffix event.
+            // A hit already present in its input posterior remains absorbing.
+            let risks = continuation_bound::represented_boundary_risks(
+                &policy.runtime.law,
+                &state,
+                false,
+                [None, Some(crate::risk::PathRiskBoundary::MaximumLoss)],
+            )?;
+            nodes[index].risk_uses_prefix_only = true;
+            nodes[index].value.risk = risks.map(|[breach, _]| breach);
+            nodes[index].value.loss_touch = risks.map(|[_, loss]| loss);
+        }
         let mut outcomes = row.outcomes;
         outcomes.retain(|outcome| outcome.probability > 0.0);
         outcomes.sort_by(|a, b| b.probability.total_cmp(&a.probability));
         let next_depth = depth.checked_add(1).ok_or("continuation depth overflow")?;
+        let first_pending = pending.len();
         for (ordinal, outcome) in outcomes.into_iter().enumerate() {
             qvi::check_decision_cancellation()?;
             let state = outcome.state;
@@ -292,18 +312,17 @@ pub(super) fn evaluate(
 
             if ordinal < options.maximum_outcomes {
                 let key = (next_depth, last_review, controller::fingerprint(&state)?);
-                let child = match successors.get(&key).copied() {
-                    Some(child) => Some(child),
-                    None if nodes.len() < options.maximum_states => {
-                        let child = nodes.len();
-                        successors.insert(key, child);
-                        nodes.push(Node::new(policy, state.clone(), next_depth, last_review));
-                        Some(child)
-                    }
-                    None => None,
-                };
-                if let Some(child) = child {
+                if let Some(&child) = successors.get(&key) {
                     nodes[child].predecessors.push((index, probability));
+                    continue;
+                }
+                if nodes.len() < options.maximum_states {
+                    let child = nodes.len();
+                    successors.insert(key, child);
+                    let mut node = Node::new(policy, next_depth, last_review);
+                    node.predecessors.push((index, probability));
+                    nodes.push(node);
+                    pending.push((child, state));
                     continue;
                 }
             }
@@ -314,32 +333,31 @@ pub(super) fn evaluate(
             } else {
                 None
             };
-            nodes[index].value.add_weighted(&leaf(policy, &state, settled, flat_gain)?, probability)?;
+            nodes[index].add_successor(&leaf(policy, &state, settled, flat_gain)?, probability)?;
         }
-        index += 1;
+        pending[first_pending..].reverse();
     }
 
-    // States enter the work list in increasing depth. Every contribution to
-    // a child has arrived before that child's vector is backed up.
-    while nodes.len() > 1 {
-        let child = nodes.pop().ok_or("missing expanded continuation state")?;
+    // Depth is part of the key. Backing up in descending depth sends the
+    // complete successor vector exactly once to every incoming edge.
+    let mut backup: Vec<_> = (1..nodes.len()).collect();
+    backup.sort_unstable_by_key(|&child| (std::cmp::Reverse(nodes[child].depth), child));
+    for child in backup {
+        qvi::check_decision_cancellation()?;
+        let child = std::mem::replace(&mut nodes[child], Node::new(policy, 0, false));
         for (parent, probability) in child.predecessors {
-            nodes[parent].value.add_weighted(&child.value, probability)?;
+            nodes[parent].add_successor(&child.value, probability)?;
         }
     }
+    nodes.truncate(1);
     let mut result = nodes.pop().ok_or("missing continuation root")?.value;
     if state.time >= business_end {
         result.maker_notional = represented_maker_notional(state)?;
     }
-    if result.transition_error_unresolved {
-        result.risk = None;
-        result.loss_touch = None;
-    } else {
-        for probability in [&mut result.risk, &mut result.loss_touch].into_iter().flatten() {
-            probability.lower = probability.lower.max(0.0);
-            probability.upper = probability.upper.min(1.0);
-            probability.validate()?;
-        }
+    for probability in [&mut result.risk, &mut result.loss_touch].into_iter().flatten() {
+        probability.lower = probability.lower.max(0.0);
+        probability.upper = probability.upper.min(1.0);
+        probability.validate()?;
     }
     result.maker_notional.lower = result.maker_notional.lower.max(0.0);
     result.maker_notional.validate()?;

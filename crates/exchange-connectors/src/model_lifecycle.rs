@@ -696,7 +696,7 @@ struct BuildJobRef<'a> {
     #[serde(skip)]
     own_orders: Option<crate::action_evidence::Dataset>,
     /// SHA-256 of the dataset's full encoding, taken where it was assembled
-    /// and checked (`prepare_live_window`).
+    /// and validated before handing it to the build process.
     dataset_sha256: String,
     public_market: public_learner::MarketCandidate,
 }
@@ -970,7 +970,7 @@ fn load_candidate(directory: &Path, outcome: BuildOutcome, expected_dataset: &st
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&outcome.staged).map_err(|e| format!("{}: {e}", outcome.staged.display()))?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
-    let limit = crate::daemon::MAXIMUM_RELEASE_FILE_BYTES;
+    let limit = MAXIMUM_RELEASE_FILE_BYTES;
     if !metadata.is_file() || metadata.len() > limit {
         return Err("built release must be a bounded regular file".into());
     }
@@ -1066,7 +1066,7 @@ fn fit_frozen_window(policy: &Policy, binding: &Binding, state: &State, generati
     // here, once; the build process gets
     // it without the raw payloads.
     let mut dataset = dataset;
-    let window_sha256 = crate::release_calibration::prepare_live_window(&dataset)?;
+    let window_sha256 = mm_core::joint::controller::fingerprint(&dataset)?;
     let own_cut = own_orders.as_ref().map(|own| {
         (&own.format, &own.wal_sha256, own.last_wal_sequence, own.maturity_ns,
             policy.own_orders.as_ref().map(OwnOrderPolicy::command_capacity))
@@ -1535,6 +1535,7 @@ fn release_path(directory: &Path, epoch: u64, artifact_hash: &str) -> PathBuf {
 }
 
 const STAGED_PREFIX: &str = "candidate-";
+const MAXIMUM_RELEASE_FILE_BYTES: u64 = 256 << 20;
 
 fn sync_directory(directory: &Path) -> Result<()> {
     std::fs::File::open(directory)

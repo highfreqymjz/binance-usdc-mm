@@ -735,46 +735,6 @@ impl RequestBudget {
             Ok(())
         })
     }
-    pub fn abandon_unsent(&mut self, id: &str, serial: u64) -> Result<()> {
-        self.transact(|next| {
-            let reservation = next
-                .reservations
-                .get(id)
-                .ok_or("missing request reservation")?
-                .clone();
-            if reservation.serial != serial || reservation.state != AttemptState::Prepared {
-                return Err("cannot refund possibly sent request".into());
-            }
-            for (dimension, starts) in &reservation.windows {
-                for start in starts {
-                    if let Some(bucket) =
-                        next.usage.get_mut(dimension).and_then(|w| w.get_mut(start))
-                    {
-                        bucket.reserved = bucket
-                            .reserved
-                            .checked_sub(reservation.costs[dimension])
-                            .ok_or("reservation underflow")?;
-                    }
-                }
-            }
-            for (key, cost) in &reservation.costs {
-                if let (Some(rule), Some(state)) =
-                    (next.token_buckets.get(key), next.token_states.get_mut(key))
-                {
-                    let cap = u128::from(rule.capacity) * u128::from(rule.refill_period_ms);
-                    state.credit_units = state
-                        .credit_units
-                        .saturating_add(u128::from(*cost) * u128::from(rule.refill_period_ms))
-                        .min(cap);
-                }
-            }
-            next.reservations
-                .get_mut(id)
-                .ok_or("missing request")?
-                .state = AttemptState::Abandoned;
-            Ok(())
-        })
-    }
     pub fn mark_unknown(&mut self, id: &str, serial: u64) -> Result<()> {
         self.validate_accounting()?;
         let request = self.reservations.get_mut(id).ok_or("missing request")?;

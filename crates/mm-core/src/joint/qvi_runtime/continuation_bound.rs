@@ -19,8 +19,9 @@ pub(super) fn remaining_seconds(artifact: &super::Artifact, time: f64) -> Result
         .expires_ns
         .checked_sub(artifact.time_origin_ns)
         .ok_or("authorization T precedes the model origin")?;
-    let exact_end =
-        Interval::point(offset as f64).div_positive(Interval::point(1_000_000_000.0))?;
+    let nanos = crate::risk::integer_interval(i128::from(offset));
+    let exact_end = Interval { lower: nanos.lower, upper: nanos.upper }
+        .div_positive(Interval::point(1_000_000_000.0))?;
     let horizon = Interval {
         lower: exact_end.lower.min(artifact.joint.options.end),
         upper: exact_end.upper.max(artifact.joint.options.end),

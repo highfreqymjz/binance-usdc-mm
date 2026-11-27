@@ -213,8 +213,8 @@ pub struct Received {
     pub flow: String,
     /// None is an observed timer/censoring boundary with no received event.
     pub label: Option<String>,
-    /// Received value of every bound feature at `end`, as the live session
-    /// read it (`Artifact::observed_features`); None for an unobserved one.
+    /// Received value of every bound feature at `end`, with None for an
+    /// unobserved feature.
     /// Always present and sized to every bound feature. Only a model with
     /// no bound features may use an explicit empty vector.
     pub features: Vec<Option<f64>>,
@@ -231,7 +231,7 @@ pub struct Sequence {
     /// Shared: a closed sequence is immutable, and a dataset cut from the
     /// live window under another prior reads the same records.
     pub received: std::sync::Arc<Vec<Received>>,
-    /// Observation rule of every bound feature (`Artifact::observation_rules`).
+    /// Observation rule of every bound feature.
     /// Always present, including an explicit empty vector for zero features.
     pub observation: Vec<FeatureObservation>,
     /// Features received at `start`, conditioning `initial` as the live

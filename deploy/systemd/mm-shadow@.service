@@ -10,7 +10,6 @@
 # See deploy/README.md.
 [Unit]
 Description=Shadow Run %i (public data, no account, no orders)
-Documentation=file:///opt/mm/share/deploy/README.md
 Wants=network-online.target time-sync.target
 After=network-online.target time-sync.target
 # At most 5 starts in 30 minutes, then the unit stays failed until

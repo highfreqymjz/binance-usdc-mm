@@ -17,8 +17,11 @@ pub fn fingerprint(value: &impl Serialize) -> Result<String> {
         }
     }
     let mut hashing = Hashing(Sha256::new());
-    serde_json::to_writer(std::io::BufWriter::with_capacity(1 << 16, &mut hashing), value)
-        .map_err(|e| e.to_string())?;
+    use std::io::Write;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 16, &mut hashing);
+    serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+    drop(writer);
     Ok(format!("{:x}", hashing.0.finalize()))
 }
 

@@ -52,6 +52,28 @@ def require_stopped():
     if result.stdout.strip():
         raise ValueError('stop/reconcile all mm units before switching: ' + result.stdout.strip())
 
+def enabled_instances(template):
+    prefix = template + '@'
+    rows = subprocess.run([
+        'systemctl', 'list-unit-files', prefix + '*.service',
+        '--state=enabled', '--no-legend', '--plain', '--no-pager',
+    ], check=True, capture_output=True, text=True).stdout.splitlines()
+    instances = set()
+    for row in rows:
+        fields = row.split()
+        if fields and fields[0].startswith(prefix) and fields[0].endswith('.service'):
+            instance = fields[0][len(prefix):-len('.service')]
+            if instance:
+                instances.add(instance)
+    return instances
+
+def start_instances(template, instances):
+    names = [f'{template}@{instance}.service' for instance in sorted(instances)]
+    if names:
+        subprocess.run(['systemctl', 'start', *names], check=True)
+        for name in names:
+            subprocess.run(['systemctl', 'is-active', '--quiet', name], check=True)
+
 try:
     if platform.system() != 'Linux':
         raise ValueError('installation requires the target Linux host')
@@ -119,15 +141,10 @@ try:
                     link.unlink()
             sync_dir(prefix)
             subprocess.run(['systemctl', 'daemon-reload'], check=True)
-            enabled = subprocess.run([
-                'systemctl', 'list-unit-files', 'mm-shadow@*.service',
-                '--state=enabled', '--no-legend', '--plain', '--no-pager',
-            ], check=True, capture_output=True, text=True).stdout.splitlines()
-            instances = [line.split()[0] for line in enabled if line.split() and '@' in line and not line.split()[0].endswith('@.service')]
-            if instances:
-                subprocess.run(['systemctl', 'start', *instances], check=True)
-                for instance in instances:
-                    subprocess.run(['systemctl', 'is-active', '--quiet', instance], check=True)
+            shadow = enabled_instances('mm-shadow')
+            learners = enabled_instances('mm-learner') & shadow
+            start_instances('mm-shadow', shadow)
+            start_instances('mm-learner', learners)
             print(f'current -> releases/{identity}; daemon-reload complete; shadow instances resumed and verified: {len(instances)}')
 except (OSError, ValueError, subprocess.SubprocessError) as error:
     sys.exit(f'mm-release-install: {error}')

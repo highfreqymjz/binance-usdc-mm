@@ -251,39 +251,6 @@ impl RiskMandate {
     }
 }
 
-/// Weighted empirical ES; alpha is a risk preference, not a learned threshold.
-pub fn expected_shortfall(losses: &[(f64, f64)], alpha: f64) -> Result<f64> {
-    if losses.is_empty()
-        || !alpha.is_finite()
-        || !(0.0..1.0).contains(&alpha)
-        || losses
-            .iter()
-            .any(|(l, w)| !l.is_finite() || !w.is_finite() || *w < 0.)
-    {
-        return Err("invalid tail distribution".into());
-    }
-    let sum: f64 = losses.iter().map(|x| x.1).sum();
-    if !sum.is_finite() || sum <= 0. {
-        return Err("zero/invalid mass".into());
-    }
-    let mut xs = losses.to_vec();
-    xs.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut left = 1. - alpha;
-    let mut tail = 0.;
-    for (l, w) in xs {
-        let take = (w / sum).min(left);
-        tail += take * l;
-        left -= take;
-        if left <= 0. {
-            break;
-        }
-    }
-    let es = tail / (1. - alpha);
-    if !es.is_finite() {
-        return Err("tail overflow".into());
-    }
-    Ok(es)
-}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bracket {
     pub floor: i128,

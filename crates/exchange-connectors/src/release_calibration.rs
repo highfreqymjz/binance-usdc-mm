@@ -5,6 +5,7 @@ use crate::training_export::Dataset;
 use mm_core::{
     contracts::ReleaseBuild,
     joint::{
+        controller::fingerprint,
         fitting::DiffusionFit,
         hawkes::EventKind,
         numeric::FitOptions,
@@ -63,21 +64,6 @@ pub struct CalibrationReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paired_wealth_coverage: Vec<crate::action_evidence::paired_coverage::Group>,
 }
-fn check_dataset_clock(dataset: &Dataset) -> Result<()> {
-    use mm_core::joint::belief_qvi::model_instant_ns;
-    for sequence in &dataset.sequences {
-        let mut previous = model_instant_ns(dataset.spec.time_origin_ns, sequence.start)?;
-        for record in sequence.received.iter() {
-            let current = model_instant_ns(dataset.spec.time_origin_ns, record.end)?;
-            if current < previous {
-                return Err("dataset receipt precedes prior integer timestamp".into());
-            }
-            previous = current;
-        }
-    }
-    Ok(())
-}
-
 /// Infer the source clock grid from exact absolute receipt timestamps.
 /// Relative model coordinates must be inverted first so an arbitrary release
 /// origin cannot change the grid and thereby change the Hawkes decay cap.
@@ -116,9 +102,9 @@ pub fn split_of(mut times: Vec<f64>, holdout_fraction: f64) -> Result<Option<f64
     if times.is_empty() {
         return Ok(None);
     }
-    times.sort_by(f64::total_cmp);
-    let k = ((times.len() as f64) * (1.0 - holdout_fraction)) as usize;
-    Ok(Some(times[k.saturating_sub(1)]))
+    let rank = ((times.len() as f64) * (1.0 - holdout_fraction)) as usize;
+    let (_, split, _) = times.select_nth_unstable_by(rank.saturating_sub(1), f64::total_cmp);
+    Ok(Some(*split))
 }
 
 pub(crate) fn finalize_report(
@@ -128,14 +114,14 @@ pub(crate) fn finalize_report(
 ) -> Result<(CalibrationReport, String)> {
     match (&plan.qualification, action_evidence) {
         (Some(qualification_plan), Some(evidence)) => {
-            report.action_evidence_sha256 = Some(serialized_sha256(evidence)?);
+            report.action_evidence_sha256 = Some(fingerprint(evidence)?);
             let (scores, coverage, paired) = crate::action_evidence::score_release(
                 evidence,
                 plan.generate.holdout_fraction,
                 qualification_plan,
             )?;
             let contract_sha256 =
-                mm_core::joint::controller::fingerprint(&plan.generate.contract)?;
+                fingerprint(&plan.generate.contract)?;
             if paired.iter().any(|group| group.key.contract_sha256 != contract_sha256) {
                 return Err("paired wealth evidence belongs to another contract identity".into());
             }
@@ -177,7 +163,7 @@ pub(crate) fn finalize_report(
         (None, None) => {}
     }
 
-    let digest = serialized_sha256(&report)?;
+    let digest = fingerprint(&report)?;
     report.calibration_version = format!(
         "builder-v23:dataset={}:plan={}:report={}",
         &report.dataset_sha256[..16],
@@ -186,39 +172,8 @@ pub(crate) fn finalize_report(
     );
     Ok((report, digest))
 }
-/// Checks the clock of a dataset the service's window has just assembled
-/// and validated (`Assembler::snapshot`, the window's merge) and returns the
-/// SHA-256 of its normal JSON encoding, computed without holding that
-/// encoding. This is the identity
-/// `calibrate_prepared_window` is then given.
-pub(crate) fn prepare_live_window(dataset: &Dataset) -> Result<String> {
-    if dataset.format != crate::training_export::FORMAT {
-        return Err("unknown training dataset format".into());
-    }
-    check_dataset_clock(dataset)?;
-    serialized_sha256(dataset)
-}
-
-fn serialized_sha256(dataset: &impl serde::Serialize) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    struct HashWriter(Sha256);
-    impl std::io::Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = std::io::BufWriter::with_capacity(1 << 16, HashWriter(Sha256::new()));
-    serde_json::to_writer(&mut writer, dataset).map_err(|e| e.to_string())?;
-    let writer = writer.into_inner().map_err(|e| e.to_string())?;
-    Ok(format!("{:x}", writer.0.finalize()))
-}
-
-/// Generated calibration of a live window that `prepare_live_window` has
-/// checked and identified where it was assembled. The dataset may come
+/// Generated calibration of a live window checked and identified where it
+/// was assembled. The dataset may come
 /// without its retained wire payloads (no fit reads them; they belong to
 /// the identity already taken), so it is not validated again here.
 pub(crate) fn calibrate_prepared_window(
@@ -236,7 +191,7 @@ pub(crate) fn calibrate_prepared_window(
     }
     let (mut build, report, report_sha256) =
         crate::release_builder::calibrate(plan, dataset, dataset_sha256, evidence, public_market)?;
-    let source_sha256 = mm_core::joint::controller::fingerprint(&(&dataset.inputs, public_market))?;
+    let source_sha256 = fingerprint(&(&dataset.inputs, public_market))?;
     build.qualifications = qualifications(
         &report,
         &report_sha256,

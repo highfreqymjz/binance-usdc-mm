@@ -288,6 +288,10 @@ pub struct RootActionComparison {
     pub represented_operating_profit_margin: Option<cell_enclosure::Interval>,
     /// Complete enclosure on the represented continuation.
     pub represented_maker_notional: Option<cell_enclosure::Interval>,
+    /// Maker notional through T on the same modeled policy under the
+    /// conditioned root, after accounting for root filtering error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditioned_maker_notional: Option<cell_enclosure::Interval>,
     /// Bellman and arithmetic error at the represented posterior, before
     /// transporting the root filtering error or applying calibration.
     #[serde(default, skip_serializing_if = "Option::is_none")]

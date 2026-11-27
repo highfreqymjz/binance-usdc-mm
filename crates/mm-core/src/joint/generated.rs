@@ -8,6 +8,7 @@ use super::{
         EdgeAccounting, JointWealthAttachment, LocalPath,
         ModeSpec, Program,
     },
+    controller::fingerprint,
     hawkes::{EventKind, MarkContext, Parameters},
     parametric::{
         Catalog, CatalogCommand, CatalogCommandAction, CatalogMode, CatalogOrderRef, CatalogState,
@@ -25,7 +26,6 @@ use crate::{
     observation::Schema,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
 fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -605,12 +605,12 @@ fn seed_mode_dynamics_identity(
         for mark in &mut flow.observations {
             destinations.push(
                 law.catalog
-                    .get(observation.reset.mode)
+                    .get(mark.reset.mode)
                     .ok_or("seed dynamics destination absent")?
                     .signature
                     .clone(),
             );
-            observation.reset.mode = 0;
+            mark.reset.mode = 0;
         }
     }
     let mut physical = law
@@ -1365,18 +1365,6 @@ fn identity(mode: usize, dimension: usize) -> Reset {
         shift: vec![0.0; dimension],
     }
 }
-fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
-    Ok(sha256(
-        &serde_json::to_vec(value).map_err(|e| e.to_string())?,
-    ))
-}
-
 /// The generator and fitted market law used to compile execution states.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

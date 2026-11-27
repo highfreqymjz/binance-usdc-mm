@@ -118,12 +118,11 @@ pub fn run(
     let mut live_binding = None;
     let mut continuous_clock_coverage = true;
     let mut disposal_scope_changed = false;
-    let final_state = Engine::inspect_history_through_bookmarks(
+    let final_state = Engine::inspect_retained_history(
         wal,
         maximum_record_bytes,
+        opening_sequence,
         closing_sequence,
-        None,
-        &mut None,
         |sequence, chain_hash, _, before, event, after| {
             let frame = super::evidence_frame(event).filter(|frame| {
                 before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)

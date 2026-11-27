@@ -196,26 +196,6 @@ impl Ledger {
             capital_residual_total: 0,
         }
     }
-    /// Construct an exact ledger whose cash and fees use the declared money scale.
-    /// Cash and fees use money atoms; notionals use the exact scale multiplier.
-    pub fn with_money_scale(
-        symbol: String,
-        cash: i128,
-        units: &crate::CoreUnits,
-        money_scale: u8,
-    ) -> Result<Self> {
-        units.validate()?;
-        let product_scale = units
-            .price_decimals
-            .checked_add(units.quantity_decimals)
-            .ok_or("scale overflow")?;
-        if money_scale > 18 || money_scale < product_scale {
-            return Err("money scale cannot exactly represent notionals".into());
-        }
-        let mut ledger = Self::new(symbol, cash);
-        ledger.notional_multiplier = 10_i128.pow(u32::from(money_scale - product_scale));
-        Ok(ledger)
-    }
     /// Exact linear contract multiplier, expressed in this ledger's money atoms.
     pub fn with_contract(contract: &crate::contracts::Contract, cash: i128) -> Result<Self> {
         contract.validate()?;

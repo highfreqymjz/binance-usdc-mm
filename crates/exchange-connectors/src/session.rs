@@ -2,17 +2,15 @@
 //! is returned to the shared controller; the adapter never invents proposals.
 use crate::{
     Result,
-    auth::Credentials,
-    execution::{Binding, DispatchOptions},
+    execution::Binding,
     market::MarketAdapter,
     model_lifecycle::learner::economic_value::DeliveryScope,
     private::{self, FillRegistry},
-    rest::Client,
 };
 use mm_core::{
     contracts::{self, ModelRecovery, SupportDomain},
     engine::{Engine, Event, Receipt, ReceiptOutcome, Work},
-    handoff::{MonotonicClock, Outcome},
+    handoff::Outcome,
     input::Frame,
     joint::control::Action,
     observation,
@@ -193,7 +191,10 @@ impl ShadowCoverage {
         if keep.prefix_risk_refusal.is_some() {
             return Some("keep_prefix_refused");
         }
-        if !root.posterior_budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0) {
+        let posts: Vec<_> = posts.into_iter().filter(|post| {
+            post.conditioned_maker_notional.is_some()
+        }).collect();
+        if keep.conditioned_maker_notional.is_none() || posts.is_empty() {
             return Some("conditioned_maker_notional_unavailable");
         }
         let calibrated: Vec<_> = posts.into_iter().filter(|post| {
@@ -2362,241 +2363,6 @@ impl Session {
             }
         }
         Ok(report)
-    }
-    /// Confirm an order from a query begun after the durable attempt. The
-    /// query-start time proves causal freshness; the separate receive time is
-    /// when the returned evidence actually became available to Core.
-    pub fn confirm_order(
-        &mut self,
-        engine: &mut Engine,
-        command_id: u64,
-        raw_status: &[u8],
-        query_started_ns: u64,
-        receive_ns: u64,
-    ) -> Result<()> {
-        self.binding.check_state(engine.state())?;
-        // Reject impossible response timing before applying the receipt. The
-        // query start proves freshness relative to the attempted command;
-        // receipt arrival must also be causal and monotone relative to Core.
-        if receive_ns < query_started_ns || receive_ns < engine.state().clock_ns {
-            return Err("order status receipt has backward or impossible time".into());
-        }
-        self.binding.bind_engine(engine)?;
-        // Preserve exact query bytes durably before parsing or deriving any
-        // order facts, including responses that cannot resolve the command.
-        engine.apply(Event::OrderQueryResponse {
-            command_id,
-            receive_ns,
-            payload: raw_status.to_vec(),
-        })?;
-        let orders = crate::reconcile::order_status(&self.binding, raw_status)?;
-        let mut receipt = None;
-        for order in &orders {
-            if let Ok(r) = crate::reconcile::receipt(
-                &self.binding,
-                engine.state(),
-                command_id,
-                order,
-                query_started_ns,
-            ) {
-                if receipt.is_some() {
-                    return Err("ambiguous duplicate order evidence".into());
-                }
-                receipt = Some(r);
-            }
-        }
-        let receipt = receipt.ok_or("status does not prove command; UNKNOWN retained")?;
-        let facts = if receipt.terminal {
-            let intent = &engine.state().commands[&command_id];
-            let id = match &intent.command.action {
-                Action::Post { key, .. } | Action::Amend { key, .. } | Action::Cancel { key } => {
-                    key.id
-                }
-                Action::Reduce { .. } => command_id,
-            };
-            let managed = engine
-                .state()
-                .orders
-                .get(&id)
-                .ok_or("queried order is not managed")?;
-            let status: serde_json::Value =
-                serde_json::from_slice(raw_status).map_err(|e| e.to_string())?;
-            vec![mm_core::input::Fact::OrderTerminal {
-                order: mm_core::joint::market::OrderKey {
-                    id,
-                    generation: managed.generation,
-                },
-                total: receipt.total,
-                filled: receipt.filled,
-                status: status["status"]
-                    .as_str()
-                    .ok_or("terminal query has no status")?
-                    .into(),
-                receipt: Some(receipt),
-            }]
-        } else {
-            vec![mm_core::input::Fact::Receipt(receipt)]
-        };
-        let source = "private/order-query";
-        let sequence = engine
-            .state()
-            .source_sequences
-            .get(source)
-            .map_or(Ok(1), |s| {
-                s.0.checked_add(1).ok_or("order query sequence overflow")
-            })?;
-        self.apply_frame(
-            engine,
-            Frame {
-                epoch: 1,
-                run_id: self.binding.deployment.clone(),
-                identity: self.binding.contract.identity.clone(),
-                source: source.into(),
-                sequence,
-                receive_ns,
-                wall_time_ns: 0,
-                exchange_time_ns: None,
-                evidence_hash: crate::hash(raw_status),
-                facts,
-                delivered: None,
-            },
-            receive_ns,
-            false,
-        )?;
-        self.refresh_health(engine, receive_ns)?;
-        Ok(())
-    }
-    /// Executes at most one already-authorized core task. Caller refreshes
-    /// account/model evidence for returned Reconcile/Refresh/Decide work.
-    pub fn step(
-        &self,
-        engine: &mut Engine,
-        client: &Client,
-        credentials: &Credentials,
-        options: DispatchOptions<'_>,
-        clock: &mut impl MonotonicClock,
-    ) -> Result<Step> {
-        self.binding.bind_engine(engine)?;
-        let now = clock.now_ns()?;
-        let next_id = engine
-            .state()
-            .commands
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("command id overflow")?;
-        let safety_command = engine
-            .state()
-            .commands
-            .keys()
-            .copied()
-            .find(|id| engine.state().safety_sendable(*id, now));
-        let work = if let Some(command_id) = safety_command {
-            Work::Submit { command_id }
-        } else {
-            engine.next_work(now, next_id)?
-        };
-        match work {
-            Work::Submit { command_id } => {
-                let mut receipt_observed = false;
-                let outcome = crate::execution::dispatch_with_observer(
-                    engine,
-                    &self.binding,
-                    command_id,
-                    client,
-                    credentials,
-                    options,
-                    clock,
-                    |_| {
-                        receipt_observed = true;
-                    },
-                )?;
-                if receipt_observed {
-                    Self::suspend_query_model(
-                        engine,
-                        "order response lacks a durable joint receipt observation",
-                    )?;
-                }
-                Ok(Step::Sent(outcome))
-            }
-            Work::RenewDeadman => {
-                let id = engine
-                    .state()
-                    .last_service_id
-                    .checked_add(1)
-                    .ok_or("service id overflow")?;
-                crate::service::renew_deadman(
-                    engine,
-                    &self.binding,
-                    id,
-                    client,
-                    credentials,
-                    options,
-                    clock,
-                )?;
-                Ok(Step::Progress)
-            }
-            Work::CancelAllVenue { algo } => {
-                let id = engine
-                    .state()
-                    .last_service_id
-                    .checked_add(1)
-                    .ok_or("service id overflow")?;
-                crate::service::sweep_venue(
-                    engine,
-                    &self.binding,
-                    id,
-                    algo,
-                    client,
-                    credentials,
-                    options,
-                    clock,
-                )?;
-                Ok(Step::Progress)
-            }
-            Work::ProtectiveCancel { plan, expires_ns } => {
-                engine.apply(Event::Prepare {
-                    plan,
-                    now_ns: now,
-                    expires_ns,
-                })?;
-                Ok(Step::Progress)
-            }
-            Work::ExpireUnsent { at_ns } => {
-                engine.apply(Event::ExpireUnsent { now_ns: at_ns })?;
-                Ok(Step::Progress)
-            }
-            Work::Withdraw { command_id } => {
-                engine.apply(Event::WithdrawUnsent {
-                    command_id,
-                    now_ns: now,
-                })?;
-                Ok(Step::Progress)
-            }
-            Work::Emergency { ref plan, ref exit }
-                if !plan.commands.is_empty() || exit.disposal.is_some() => {
-                let lifetime = options
-                    .maximum_admission_ns
-                    .checked_mul(3)
-                    .ok_or("emergency lifetime overflow")?;
-                engine.apply(Event::SafeExit {
-                    exit: exit.clone(),
-                    plan: plan.clone(),
-                    now_ns: now,
-                    expires_ns: now
-                        .checked_add(lifetime)
-                        .ok_or("emergency deadline overflow")?,
-                })?;
-                Ok(Step::Progress)
-            }
-            Work::FinishSession => {
-                engine.apply(Event::CompleteSession)?;
-                Ok(Step::Progress)
-            }
-            other => Ok(Step::NeedsEvidence(other)),
-        }
     }
 }
 
