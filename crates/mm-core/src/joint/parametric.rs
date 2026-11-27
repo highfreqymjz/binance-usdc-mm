@@ -2641,9 +2641,9 @@ impl Execution {
         let mut next = state
             .commands
             .keys()
-            .chain(state.orders.keys())
+            .next_back()
+            .max(state.orders.keys().next_back())
             .copied()
-            .max()
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("template identity exhausted")?;

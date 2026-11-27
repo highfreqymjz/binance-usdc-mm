@@ -2021,10 +2021,9 @@ impl State {
                 order.pending,
                 Pending::Amend { .. } | Pending::UnknownAmend { .. }
             ) {
-                let intent = self
-                    .commands
-                    .values()
-                    .find(|intent| {
+                let (_, intent) = self
+                    .pending_commands_for_order(id)
+                    .find(|(_, intent)| {
                         matches!(
                             intent.status,
                             CommandStatus::Prepared

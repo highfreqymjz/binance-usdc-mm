@@ -1410,15 +1410,8 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
         })
         .collect();
     let commands: Vec<_> = state
-        .commands
-        .iter()
-        .filter(|(_, c)| {
-            !matches!(
-                c.status,
-                CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
-            )
-        })
-        .map(|(id, c)| (*id, c.status))
+        .pending_commands()
+        .map(|(id, intent)| (id, intent.status))
         .collect();
     controller::fingerprint(&(
         state.ledger.position,
