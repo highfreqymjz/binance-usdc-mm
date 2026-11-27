@@ -194,7 +194,7 @@ impl PendingIndex {
         if file.metadata().map_err(|e| e.to_string())?.len() > MAXIMUM_INDEX_BYTES {
             return Err("learning pending index exceeds capacity".into());
         }
-        let c: Checkpoint = serde_json::from_reader(file).map_err(|e| {
+        let c: Checkpoint = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| {
             format!(
                 "{}: unsupported or invalid learning checkpoint: {e}",
                 path.display()

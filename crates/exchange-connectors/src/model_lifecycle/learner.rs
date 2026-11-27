@@ -79,7 +79,8 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         return Err("invalid learner control file".into());
     }
     let mut input = file.take(MAX_CONTROL_BYTES + 1);
-    let value = serde_json::from_reader(&mut input).map_err(|e| e.to_string())?;
+    let value = serde_json::from_reader(std::io::BufReader::new(&mut input))
+        .map_err(|e| e.to_string())?;
     if input.limit() == 0 {
         return Err("learner control file exceeds bound".into());
     }

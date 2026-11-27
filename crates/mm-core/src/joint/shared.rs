@@ -82,8 +82,9 @@ impl<T: Serialize> Interner<T> {
                 Ok(())
             }
         }
-        let mut hashing = Hashing(Sha256::new());
+        let mut hashing = std::io::BufWriter::with_capacity(1 << 16, Hashing(Sha256::new()));
         serde_json::to_writer(&mut hashing, value).map_err(|e| e.to_string())?;
+        let hashing = hashing.into_inner().map_err(|e| e.to_string())?;
         Ok(hashing.0.finalize().into())
     }
     /// The first value registered under `key`.
