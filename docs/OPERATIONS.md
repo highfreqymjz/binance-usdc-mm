@@ -98,8 +98,10 @@ smallest inclusive consumer watermark. A configured worker without a usable
 cut reports zero. `archive_through` includes the oldest retained Core
 checkpoint and appears when the required number of checkpoints is ready.
 A verification failure logs the reason in `core_checkpoint_failed` and uses
-zero as the consumer limit for that checkpoint. Use these sequences with the
-segment count and retained bytes to track a pinned suffix. Authenticated
+zero as the consumer limit for that checkpoint. The same record shows
+`first_retained_sequence`, `retained_sealed_segments` and
+`wal_budget_used_bytes` to track the retained suffix and its effect on the
+Core budget. The byte count includes Core checkpoint files. Authenticated
 advancement of a candidate's original evidence cut remains pending.
 
 The public learner writes `public-committed.json` after its checkpoint is durable.

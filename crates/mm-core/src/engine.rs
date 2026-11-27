@@ -6742,6 +6742,9 @@ pub struct CheckpointReport {
     pub removed: Vec<PathBuf>,
     /// Inclusive sequence permitted by Core recovery and the consumers.
     pub archive_through: Option<u64>,
+    pub first_retained_sequence: u64,
+    pub retained_sealed_segments: usize,
+    pub wal_budget_used_bytes: u64,
     /// Core journal segments moved to `archive/`.
     pub archived: Vec<PathBuf>,
     /// Segments whose name was already taken in `archive/`.
@@ -7434,6 +7437,9 @@ impl Engine {
                 bytes,
                 removed: Vec::new(),
                 archive_through: None,
+                first_retained_sequence: self.journal.first_retained_sequence(),
+                retained_sealed_segments: self.journal.sealed_segments(),
+                wal_budget_used_bytes: self.journal.used(),
                 archived: Vec::new(),
                 archive_notes: Vec::new(),
                 removed_temporaries,
@@ -7464,6 +7470,9 @@ impl Engine {
             bytes,
             removed,
             archive_through,
+            first_retained_sequence: self.journal.first_retained_sequence(),
+            retained_sealed_segments: self.journal.sealed_segments(),
+            wal_budget_used_bytes: self.journal.used(),
             archived,
             archive_notes,
             removed_temporaries,

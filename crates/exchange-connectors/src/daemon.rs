@@ -3547,6 +3547,9 @@ pub(crate) fn run_stoppable(
                             .value("bytes", report.bytes)
                             .value("archived", report.archived.len() as u64)
                             .value("removed", report.removed.len() as u64)
+                            .value("first_retained_sequence", report.first_retained_sequence)
+                            .value("retained_sealed_segments", report.retained_sealed_segments as u64)
+                            .value("wal_budget_used_bytes", report.wal_budget_used_bytes)
                             .value(
                                 "elapsed_us",
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),

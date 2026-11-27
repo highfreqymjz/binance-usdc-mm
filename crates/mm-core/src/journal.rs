@@ -1239,7 +1239,7 @@ impl Journal {
         self.companion_bytes = bytes;
     }
     /// Everything the byte budget counts.
-    fn used(&self) -> u64 {
+    pub(crate) fn used(&self) -> u64 {
         self.bytes_written.saturating_add(self.companion_bytes)
     }
     /// Archive outcomes other than a plain move since the last call.
