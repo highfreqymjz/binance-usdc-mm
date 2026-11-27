@@ -222,69 +222,69 @@ fn pathwise_zero_jump_wealth(flow: &FlowSpec, points: &[Interval], axes: &[usize
     Ok(true)
 }
 
-/// Full-horizon probability of hard invariant breaches for the actual
+/// Full-horizon hard breach and maximum-loss probabilities for the actual
 /// command-free feedback class. Its flow menu, reconciliation modes, stopped
 /// accrual and terminal policy are the same ones used by the live value bound.
 /// This requires invariant physical resources, independently of expected PnL.
 /// Unknown history cannot acquire a clear prefix from a flat account snapshot.
 /// The caller must establish that Core has no exit targets.
-pub(super) fn flat_path_risk_bound(
+pub(super) fn flat_path_risk_bounds(
     policy: &JointExitPolicy<'_>,
     core: &EngineState,
     state: &JointPosterior,
-) -> Result<Option<Interval>> {
+) -> Result<[Option<Interval>; 2]> {
     use crate::risk::{PathRiskEvent, PathRiskStatus};
-    let Some(contract) = &policy.kernel.law.path_risk else {
-        return Ok(None);
-    };
-    // With q = 0 and no financial leg, the isolated margin buffer is
-    // constant, as are wealth, zero holding age and accumulated exposure.
-    if contract.isolated_margin.is_none() {
-        return Ok(None);
+    if !flat_resources_invariant(policy.kernel.law) {
+        return Ok([None; 2]);
     }
-    let branch_risk = |branch: &super::super::belief_qvi::JointBranch| -> Result<Option<Interval>> {
+    let Some(contract) = &policy.kernel.law.path_risk else {
+        return Ok([None; 2]);
+    };
+    if core.check_exact_joint_support().is_err()
+        || flat_wait_wealth(policy, state)? != Some(Interval::point(0.0))
+    {
+        return Ok([None; 2]);
+    }
+    let mut mass = Interval::point(0.0);
+    let mut hits = [Some(mass); 2];
+    let events = [PathRiskEvent::HardInvariantBreach, PathRiskEvent::MaximumLossTouch];
+    for branch in &state.branches {
+        if branch.mass == 0.0 {
+            continue;
+        }
         let Some(risk) = &branch.path_risk else {
-            return Ok(None);
+            return Ok([None; 2]);
         };
         risk.validate(contract)?;
         if risk.at_seconds != state.time || risk.quantity_atoms != 0 {
-            return Ok(None);
+            return Ok([None; 2]);
         }
-        Ok(match risk.status_for(PathRiskEvent::HardInvariantBreach) {
-            PathRiskStatus::Clear => Some(Interval::point(0.0)),
-            PathRiskStatus::Hit => Some(Interval::point(1.0)),
-            PathRiskStatus::Unknown => None,
-        })
-    };
-    if core.check_exact_joint_support().is_ok() {
-        if flat_wait_wealth(policy, state)? != Some(Interval::point(0.0)) {
-            return Ok(None);
-        }
-        let mut mass = Interval::point(0.0);
-        let mut event = mass;
-        for branch in &state.branches {
-            if branch.mass == 0.0 {
-                continue;
-            }
-            let Some(probability) = branch_risk(branch)? else {
-                return Ok(None);
+        let weight = Interval::point(branch.mass);
+        mass = mass.add(weight)?;
+        for (sum, event) in hits.iter_mut().zip(events) {
+            *sum = match (*sum, risk.status_for(event)) {
+                (Some(sum), PathRiskStatus::Hit) => Some(sum.add(weight)?),
+                (Some(sum), PathRiskStatus::Clear) => Some(sum),
+                _ => None,
             };
-            let weight = Interval::point(branch.mass);
-            mass = mass.add(weight)?;
-            event = event.add(weight.mul(probability)?)?;
         }
-        if mass.lower <= 0.0 {
-            return Ok(None);
-        }
-        let probability = event.div_positive(mass)?;
-        let probability = Interval {
-            lower: probability.lower.max(0.0),
-            upper: probability.upper.min(1.0),
-        };
-        probability.validate()?;
-        return Ok(Some(probability));
     }
-    Ok(None)
+    if mass.lower <= 0.0 {
+        return Ok([None; 2]);
+    }
+    for probability in hits.iter_mut().flatten() {
+        *probability = probability.div_positive(mass)?;
+        probability.lower = probability.lower.max(0.0);
+        probability.upper = probability.upper.min(1.0);
+        probability.validate()?;
+    }
+    Ok(hits)
+}
+
+/// With zero inventory and no cash leg, isolated margin, wealth, holding
+/// age and accumulated exposure stay fixed.
+pub(super) fn flat_resources_invariant(law: &super::super::belief_qvi::JointLaw) -> bool {
+    law.path_risk.as_ref().is_some_and(|contract| contract.isolated_margin.is_some())
 }
 
 /// Bound already incurred physical breaches at the causal posterior. A

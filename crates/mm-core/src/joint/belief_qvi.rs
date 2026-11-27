@@ -3040,7 +3040,7 @@ impl Model {
         next.physical_path_jump(law, wealth_delta)?;
         Ok(next)
     }
-    fn joint_physical_path(
+    fn visit_joint_physical_path(
         &self,
         law: &JointLaw,
         b: &JointBranch,
@@ -3054,7 +3054,8 @@ impl Model {
         j: usize,
         time: f64,
         mass: f64,
-    ) -> Result<Vec<JointBranch>> {
+        mut visit: impl FnMut(JointBranch) -> Result<()>,
+    ) -> Result<()> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::PhysicalPath);
         let mut base = b.clone();
         base.mass = mass;
@@ -3191,7 +3192,7 @@ impl Model {
         }
         base.transport_priority(b, slots)?;
         if fills.is_empty() && e.completion.is_none() {
-            return Ok(vec![base]);
+            return visit(base);
         }
         let event_reference = reference()?;
         let facts = event_reference.execution_facts();
@@ -3223,7 +3224,6 @@ impl Model {
                 })
             })
             .transpose()?;
-        let mut result = vec![];
         for (phase, weight) in law.delivery.hypotheses[j].initial.iter().enumerate() {
             if *weight == 0.0 {
                 continue;
@@ -3238,9 +3238,9 @@ impl Model {
                 completion: completion.clone(),
                 fills: fills.clone(),
             });
-            result.push(next);
+            visit(next)?;
         }
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -4535,13 +4535,12 @@ impl Model {
                                     label: label.clone(), completion: None, fill_legs: legs, destination_slots: transport.destination_slots,
                                     destination_commands: transport.destination_commands, effect_guard: vec![],
                                     price_guard: vec![] };
-                                for mut destination in self.joint_physical_path(law, branch, &binding, Some(sweep), Some(transport.state),
+                                self.visit_joint_physical_path(law, branch, &binding, Some(sweep), Some(transport.state),
                                     || law.sweep_reference(&binding, sweep), &reset, field, field, theta, end,
-                                    positive_product(branch.mass, rate)?)? {
-                                    destination.advance_fifo_queue(side, &positions, lower, upper);
-                                    emit(destination, &binding.label, sweep)?;
-                                }
-                                Ok(())
+                                    positive_product(branch.mass, rate)?, |mut destination| {
+                                        destination.advance_fifo_queue(side, &positions, lower, upper);
+                                        emit(destination, &binding.label, sweep)
+                                    })
                             })?;
                     }
                 }
@@ -4579,12 +4578,12 @@ impl Model {
                         label: label.clone(), completion: None, fill_legs: vec![], destination_slots: transport.destination_slots,
                         destination_commands: transport.destination_commands, effect_guard: vec![],
                         price_guard: vec![] };
-                    for mut destination in self.joint_physical_path(law, branch, &binding, Some(sweep), Some(transport.state),
+                    self.visit_joint_physical_path(law, branch, &binding, Some(sweep), Some(transport.state),
                         || law.sweep_reference(&binding, sweep), &reset, field, field, theta, end,
-                        positive_product(branch.mass, rate)?)? {
-                        destination.advance_fifo_queue(side, &positions, lower, upper);
-                        emit(destination, &binding.label, sweep)?;
-                    }
+                        positive_product(branch.mass, rate)?, |mut destination| {
+                            destination.advance_fifo_queue(side, &positions, lower, upper);
+                            emit(destination, &binding.label, sweep)
+                        })?;
                 }
             }
         }
@@ -4628,7 +4627,7 @@ impl Model {
             for j in 0..self.hidden_states {
                 let rate = *rates.get(j).ok_or("source row rates dimension")?;
                 if rate > 0.0 {
-                    for destination in self.joint_physical_path(
+                    self.visit_joint_physical_path(
                         law,
                         source,
                         binding,
@@ -4641,9 +4640,8 @@ impl Model {
                         j,
                         end,
                         positive_product(source.mass, rate)?,
-                    )? {
-                        emit(destination)?;
-                    }
+                        &mut emit,
+                    )?;
                 }
             }
         }
@@ -4713,8 +4711,8 @@ impl Model {
         }
         let range = trade.native_range()?;
         let q = trade.quantity / law.lot_atoms;
-        // Channel 0 ("tb") consumes bids and reports side +1; channel 1
-        // ("ts") consumes asks and reports side -1 (`live_sweep_jumps`).
+        // Buy aggressors consume asks on channel 0; sell aggressors consume
+        // bids on channel 1. Predicted sweeps use the same mapping.
         let (channel, side) = match trade.side {
             1 => (0usize, -1i8),
             -1 => (1usize, 1i8),
@@ -4772,15 +4770,15 @@ impl Model {
                     label: label.to_owned(), completion: None, fill_legs: legs, destination_slots: transport.destination_slots,
                     destination_commands: transport.destination_commands, effect_guard: vec![],
                     price_guard: vec![] };
-                for mut destination in self.joint_physical_path(law, &source, &binding, Some(sweep), Some(transport.state),
+                self.visit_joint_physical_path(law, &source, &binding, Some(sweep), Some(transport.state),
                     || law.sweep_reference(&binding, sweep), &reset, field, field, i, prior.time,
-                    positive_product(source.mass, rate)?)? {
-                    destination.advance_fifo_queue(side, &positions, q, Some(q));
-                    if let Some(pending) = destination.pending.get_mut(source.pending.len()) {
-                        pending.public_range = Some(range);
-                    }
-                    emit(destination)?;
-                }
+                    positive_product(source.mass, rate)?, |mut destination| {
+                        destination.advance_fifo_queue(side, &positions, q, Some(q));
+                        if let Some(pending) = destination.pending.get_mut(source.pending.len()) {
+                            pending.public_range = Some(range);
+                        }
+                        emit(destination)
+                    })?;
             }
         }
         Ok(())

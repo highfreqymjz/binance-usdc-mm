@@ -60,39 +60,47 @@ pub(super) fn fifo_fill_lots(sweep: i64, ahead: i64, remaining: i64) -> i64 {
     sweep.saturating_sub(ahead).clamp(0, remaining)
 }
 
-/// Assign absolute sweep thresholds in price-time order. Each input contains
-/// external lots ahead, own remaining lots and the venue reduce-only flag.
-/// A later order can only execute after all earlier executable lots.
-pub(super) fn fifo_positions(
-    side: i8,
-    inventory: i64,
-    orders: impl IntoIterator<Item = Result<(i64, i64, bool)>>,
-) -> Result<Vec<(i64, i64)>> {
-    let mut reducible = (-i128::from(side) * i128::from(inventory)).max(0);
-    let mut own_ahead = 0i64;
-    let mut external_ahead = 0;
-    let mut positions = Vec::new();
-    for order in orders {
-        let (external, remaining, reduce_only) = order?;
+/// Assign absolute sweep thresholds in price-time order. A later order
+/// can only execute after all earlier executable lots.
+pub(super) struct FifoPositions {
+    reducible: i128,
+    own_ahead: i64,
+    external_ahead: i64,
+}
+
+impl FifoPositions {
+    pub(super) fn new(side: i8, inventory: i64) -> Self {
+        Self {
+            reducible: (-i128::from(side) * i128::from(inventory)).max(0),
+            own_ahead: 0,
+            external_ahead: 0,
+        }
+    }
+
+    pub(super) fn append(
+        &mut self,
+        external: i64,
+        remaining: i64,
+        reduce_only: bool,
+    ) -> Result<(i64, i64)> {
         if external < 0 || remaining < 0 {
             return Err("negative FIFO queue volume".into());
         }
-        external_ahead = external_ahead.max(external);
-        let ahead = own_ahead
-            .checked_add(external_ahead)
+        self.external_ahead = self.external_ahead.max(external);
+        let ahead = self.own_ahead
+            .checked_add(self.external_ahead)
             .ok_or("queue volume overflow")?;
         let quantity = if reduce_only {
-            i128::from(remaining).min(reducible) as i64
+            i128::from(remaining).min(self.reducible) as i64
         } else {
             remaining
         };
-        reducible = (reducible - i128::from(quantity)).max(0);
-        own_ahead = own_ahead
+        self.reducible = (self.reducible - i128::from(quantity)).max(0);
+        self.own_ahead = self.own_ahead
             .checked_add(quantity)
             .ok_or("own sweep volume overflow")?;
-        positions.push((ahead, quantity));
+        Ok((ahead, quantity))
     }
-    Ok(positions)
 }
 
 /// Positive zero-offset quantity regions, in support order. Finite regions

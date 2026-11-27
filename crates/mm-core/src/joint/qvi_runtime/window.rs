@@ -9,7 +9,7 @@ use super::*;
 use super::super::action_domain::{PortfolioLeg, portfolio_distance, portfolio_legs};
 use std::collections::BTreeMap;
 
-pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v9";
+pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v10";
 pub(super) const ONLINE_POLICY_VERSION: &str = "local-maker-notional-v1";
 
 /// Counterfactual dispatch at the review boundary. The release's venue
@@ -1036,8 +1036,13 @@ fn root_comparison(
     };
     let core_has_no_exit_targets = continuation_bound::core_has_no_exit_targets(core, now_ns);
     let exact_root = budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
+    let flat_wealth = if budget.is_some() && core_has_no_exit_targets {
+        continuation_bound::flat_wait_wealth(&policy.exit(), rooted).ok().flatten()
+    } else {
+        None
+    };
     let (represented_operating_prefix, represented_operating_support) = match booked_operating_wealth_change_18 {
-        Some(booked) if exact_root && rows.iter().any(|row| row.bounds.is_some()) => {
+        Some(booked) if exact_root && (flat_wealth.is_some() || rows.iter().any(|row| row.bounds.is_some())) => {
             match represented_execution_adjustment(policy, core, rooted, now_ns) {
                 Ok(Some(adjustment)) => {
                     let integer = crate::risk::integer_interval(booked);
@@ -1087,11 +1092,11 @@ fn root_comparison(
     let off_ledger_delta = off_ledger_cash
         .map(|cash| cash.sub(cash))
         .transpose()?;
-    let flat_path_risk = if core_has_no_exit_targets
+    let [flat_path_risk, flat_loss_touch] = if core_has_no_exit_targets
         && current.known_mode == rooted.known_mode
         && current.known_coordinates == rooted.known_coordinates
     {
-        match continuation_bound::flat_path_risk_bound(&policy.exit(), core, current) {
+        match continuation_bound::flat_path_risk_bounds(&policy.exit(), core, current) {
             Ok(risk) => risk,
             Err(reason) => {
                 policy
@@ -1099,17 +1104,12 @@ fn root_comparison(
                     .borrow_mut()
                     .diagnostics
                     .push(format!("command-free path risk: {reason}"));
-                None
+                [None; 2]
             }
         }
     } else {
-        None
+        [None; 2]
     };
-    let command_free_maker_is_zero = budget.is_some()
-        && core_has_no_exit_targets
-        && continuation_bound::flat_wait_wealth(&policy.exit(), rooted).is_ok_and(|bound| {
-            bound.is_some()
-        });
     // Without a prospective settlement law, the time and exposure
     // certificates must establish that every funding cash flow is zero
     // through the end of this continuation.
@@ -1127,7 +1127,7 @@ fn root_comparison(
     let funding_excluded = ends_before_funding(disposal_deadline_ns);
     let funding_covered = |row: &RootActionValue, plan: &Plan| {
         funding_excluded
-            || (command_free_maker_is_zero && plan.commands.is_empty())
+            || (flat_wealth.is_some() && plan.commands.is_empty())
             || (exact_root
                 && row.latest_flat_time.is_some_and(|time| {
                     artifact.model_deadline_ns(time.next_up()).is_ok_and(ends_before_funding)
@@ -1164,7 +1164,10 @@ fn root_comparison(
                         upper: 1.0,
                     })
             });
-        let flat_wait = command_free_maker_is_zero && plan.commands.is_empty();
+        let flat_bound = if plan.commands.is_empty() { flat_wealth } else { None };
+        // The command-free closure encloses every represented path, even when
+        // the first-arrival mesh cannot qualify a particular receipt time.
+        let represented_wealth_change = row.bounds.or(flat_bound);
         let funding_covered_for_plan = funding_covered(row, &plan);
         if !funding_covered_for_plan {
             policy.root_omissions.borrow_mut().diagnostics.push(format!(
@@ -1172,16 +1175,16 @@ fn root_comparison(
                 row.id,
             ));
         }
-        let conditioned_loss_touch = if funding_covered_for_plan {
-            row.represented_loss_touch
+        let conditioned_loss_touch = match (flat_bound, flat_loss_touch) {
+            (Some(_), Some(loss_touch)) => Some(loss_touch),
+            _ if funding_covered_for_plan => row.represented_loss_touch
                 .zip(budget)
                 .map(|(loss, budget)| budget.transport_probability(loss))
-                .transpose()?
-        } else {
-            None
+                .transpose()?,
+            _ => None,
         };
         let represented_operating_wealth_change = if funding_covered_for_plan {
-            represented_operating_prefix.zip(row.bounds)
+            represented_operating_prefix.zip(represented_wealth_change)
                 .map(|(booked, continuation)| booked.add(continuation))
                 .transpose()?
         } else {
@@ -1196,7 +1199,7 @@ fn root_comparison(
             .map(|(margin, cash)| margin.add(cash))
             .transpose()?;
         let conditioned_maker_notional = match budget {
-            Some(budget) if flat_wait => {
+            Some(budget) if flat_bound.is_some() => {
                 let zero = Interval::point(0.0);
                 Some(budget.transport_value(zero, zero)?)
             }
@@ -1216,7 +1219,7 @@ fn root_comparison(
             review_seconds: row.review_seconds,
             model_value: row.estimate,
             modeled_maker_notional: row.modeled_maker_notional,
-            represented_wealth_change: row.bounds,
+            represented_wealth_change,
             represented_operating_wealth_change,
             represented_operating_profit_margin,
             represented_adjusted_profit_margin,
@@ -1253,7 +1256,7 @@ fn root_comparison(
         if !legal && protective {
             continue;
         }
-        let lower = row.bounds
+        let lower = candidate.represented_wealth_change
             .filter(|_| *funding_covered)
             .map(|bound| bound.lower);
         let key = (
@@ -1284,7 +1287,7 @@ fn root_comparison(
     let (baseline_row, _, baseline_funding_covered, baseline_comparison) = &candidates[baseline];
     let baseline_executable = baseline_comparison.prefix_risk_refusal.is_none();
     let baseline_id = baseline_row.id.clone();
-    let baseline_interval = baseline_row.bounds;
+    let baseline_interval = baseline_comparison.represented_wealth_change;
     let baseline_funding_covered = *baseline_funding_covered;
     for (index, (row, _, funding_covered, candidate)) in candidates.iter_mut().enumerate() {
         if index == baseline {
@@ -1292,8 +1295,8 @@ fn root_comparison(
             candidate.numerical_delta = Some(Interval::point(0.0));
             continue;
         }
-        candidate.represented_delta = row
-            .bounds
+        candidate.represented_delta = candidate
+            .represented_wealth_change
             .zip(baseline_interval)
             .map(|(value, reference)| value.sub(reference))
             .transpose()?;
@@ -1447,6 +1450,7 @@ fn paired_decision(
     let kernel = policy.kernel();
     let remaining = policy.end - rooted.time;
     let mut baseline_review = None;
+    let mut closed_outcomes = expected_wealth::ClosedOutcomes::default();
     while !menu.is_empty() && rows.len() < policy.window.options.maximum_actions {
         if qvi::check_decision_cancellation().is_err() {
             break;
@@ -1477,10 +1481,10 @@ fn paired_decision(
         } else {
             kernel.review_duration(rooted, remaining, held)?
         };
-        let evaluate = || -> Result<_> {
+        let mut evaluate = || -> Result<_> {
             let (row, review_seconds) =
                 policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, base)?;
-            let result = expected_wealth::evaluate(policy, rooted, &id, row)?;
+            let result = expected_wealth::evaluate(policy, rooted, &id, row, &mut closed_outcomes)?;
             Ok((result, review_seconds))
         };
         match evaluate() {

@@ -1626,7 +1626,18 @@ impl Session {
         // Connection transitions are transport evidence even when the first
         // packet on the new connection repeats an exchange event.
         let packet = crate::market::PublicPacket::new(raw);
-        let observation = self.market.observation(&packet);
+        let observation = self.market.observation(&packet).map(|mut observation| {
+            observation.connection = connection;
+            observation.sampled_receive_ns = sampled_receive_ns;
+            observation.environment = connection.map(|_| {
+                match self.binding.environment {
+                    crate::Environment::Live => "live",
+                    crate::Environment::Demo => "demo",
+                }
+                .into()
+            });
+            observation
+        });
         if let Ok(observation) = &observation {
             match engine
                 .state()
@@ -1661,14 +1672,6 @@ impl Session {
             // not only an identity hash.
             let historical_trade = self.market.decode_historical_trade(&packet, receive_ns)?;
             observation.historical = true;
-            observation.connection = connection;
-            observation.environment = connection.map(|_| {
-                match self.binding.environment {
-                    crate::Environment::Live => "live",
-                    crate::Environment::Demo => "demo",
-                }
-                .into()
-            });
             let source = observation.stream.source().to_owned();
             let sequence = engine
                 .state()
@@ -1739,19 +1742,6 @@ impl Session {
                 return Ok(None);
             };
             frame.wall_time_ns = wall_time_ns.unwrap_or(0);
-            for fact in &mut frame.facts {
-                if let mm_core::input::Fact::PublicObservation(observation) = fact {
-                    observation.connection = connection;
-                    observation.sampled_receive_ns = sampled_receive_ns;
-                    observation.environment = connection.map(|_| {
-                        match self.binding.environment {
-                            crate::Environment::Live => "live",
-                            crate::Environment::Demo => "demo",
-                        }
-                        .into()
-                    });
-                }
-            }
             // Canonical facts, including BookInvalid, must reach the durable
             // core even when the statistical observation is unsupported. A
             // frame without Delivered remains a canonical-only frame.

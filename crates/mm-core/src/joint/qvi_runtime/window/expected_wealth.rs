@@ -2,6 +2,7 @@ use super::*;
 use crate::joint::wealth::{RewardProjection, represented_rewards};
 use crate::risk::PathRiskEvent;
 
+#[derive(Clone, Copy)]
 pub(super) struct Evaluation {
     pub wealth: Interval,
     pub maker_notional: Interval,
@@ -256,12 +257,14 @@ fn leaf(
     if !settled && flat_gain.is_none() {
         value.approximated_mass = Interval::point(1.0);
     }
-    // The flat closure certifies wealth. Risk still needs a certified clear
-    // history and a closure of all the physical resource bounds.
+    // A flat wait with constant wealth and an isolated margin law preserves
+    // the financial resources. Unknown prefix history remains unknown.
+    let closes_risk = settled || flat_gain == Some(Interval::point(0.0))
+        && continuation_bound::flat_resources_invariant(&policy.runtime.law);
     let risk = continuation_bound::represented_boundary_risks(
         &policy.runtime.law,
         state,
-        settled,
+        closes_risk,
         [PathRiskEvent::HardInvariantBreach, PathRiskEvent::MaximumLossTouch],
     )?;
     value.risk = risk.map(|[breach, _]| breach);
@@ -278,6 +281,42 @@ fn certified_closure(
         Ok((false, continuation_bound::flat_wait_wealth(exit, state)?))
     } else {
         Ok((exit.resolved(state)?, None))
+    }
+}
+
+/// Closed outcome values shared by root alternatives in the same decision.
+#[derive(Default)]
+pub(super) struct ClosedOutcomes {
+    values: BTreeMap<(String, bool), (Evaluation, qvi::ContinuationBoundary)>,
+}
+
+impl ClosedOutcomes {
+    fn get(
+        &mut self,
+        policy: &WindowPolicy<'_>,
+        exit: &JointExitPolicy<'_>,
+        state: &JointPosterior,
+        fingerprint: &str,
+        capture_maker_at_end: bool,
+    ) -> Result<Option<(Evaluation, qvi::ContinuationBoundary)>> {
+        let key = (fingerprint.to_owned(), capture_maker_at_end);
+        if let Some(value) = self.values.get(&key) {
+            return Ok(Some(value.clone()));
+        }
+        let (settled, gain) = certified_closure(exit, state, policy.business_end())?;
+        let boundary = if settled {
+            Some(qvi::ContinuationBoundary::Settled)
+        } else {
+            gain.map(|wealth_increment| qvi::ContinuationBoundary::FlatWait { wealth_increment })
+        };
+        let Some(boundary) = boundary else {
+            return Ok(None);
+        };
+        let terminal = (leaf(policy, state, settled, gain, capture_maker_at_end)?, boundary);
+        if self.values.len() < policy.contract.options.maximum_states {
+            self.values.insert(key, terminal.clone());
+        }
+        Ok(Some(terminal))
     }
 }
 
@@ -307,6 +346,7 @@ pub(super) fn evaluate(
     state: &JointPosterior,
     action: &str,
     first: qvi::SparseAction<JointPosterior>,
+    closed_outcomes_cache: &mut ClosedOutcomes,
 ) -> Result<EvaluatedContinuation> {
     let business_end = policy.business_end();
     let exit = policy.exit();
@@ -398,24 +438,13 @@ pub(super) fn evaluate(
             }
             let probability = Interval::point(outcome.probability).div_positive(total)?;
             let capture_maker_at_end = operating && state.time >= business_end;
+            let fingerprint = controller::fingerprint(&state)?;
             let terminal = match terminal {
                 Some(terminal) => Some(terminal),
-                None => {
-                    let (settled, gain) = certified_closure(&exit, &state, business_end)?;
-                    let boundary = if settled {
-                        Some(qvi::ContinuationBoundary::Settled)
-                    } else {
-                        gain.map(|wealth_increment| qvi::ContinuationBoundary::FlatWait {
-                            wealth_increment,
-                        })
-                    };
-                    boundary.map(|boundary| {
-                        leaf(policy, &state, settled, gain, capture_maker_at_end)
-                            .map(|value| (value, boundary))
-                    }).transpose()?
-                }
+                None => closed_outcomes_cache.get(
+                    policy, &exit, &state, &fingerprint, capture_maker_at_end,
+                )?,
             };
-            let fingerprint = controller::fingerprint(&state)?;
             let child_graph;
             let mut frozen_maker_notional = None;
             if let Some((value, boundary)) = terminal {

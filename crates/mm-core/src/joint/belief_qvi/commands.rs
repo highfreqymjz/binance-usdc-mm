@@ -601,7 +601,7 @@ impl JointBranch {
         trade_price_ticks: Option<i64>,
     ) -> Result<Vec<SweepPosition>> {
         use super::super::{
-            market::{FifoQueue, fifo_positions},
+            market::{FifoPositions, FifoQueue},
             parametric::{OrderPending, SideState, physical_quantity},
         };
         let side_index = usize::from(side > 0);
@@ -610,8 +610,8 @@ impl JointBranch {
         let depth = &params.cumulative_depth_lots[side_index];
         let ordered = self.ordered_prices(law, side, descriptors)?;
         let isolated = ordered.len() == 1;
-        let mut orders = Vec::new();
-        let mut keys = Vec::new();
+        let mut fifo = FifoPositions::new(side, self.inventory_lots(law)?);
+        let mut positions = Vec::with_capacity(ordered.len());
         for (slot, price, priority) in ordered {
             if trade_price_ticks.is_some_and(|ticks| price.round() as i64 != ticks) {
                 continue;
@@ -656,15 +656,12 @@ impl JointBranch {
             }
             let ahead = point.map_or(prior_ahead, FifoQueue::ahead);
             let external = ahead.checked_add(better).ok_or("external queue volume overflow")?;
-            orders.push(Ok((external, remaining, reduce_only)));
-            keys.push((slot, command, better, point));
-        }
-        let positions = fifo_positions(side, self.inventory_lots(law)?, orders)?;
-        Ok(keys.into_iter().zip(positions).map(
-            |((slot, command, better, point), (ahead, remaining))| SweepPosition {
+            let (ahead, remaining) = fifo.append(external, remaining, reduce_only)?;
+            positions.push(SweepPosition {
                 slot, command, ahead, remaining, better, point,
-            }
-        ).collect())
+            });
+        }
+        Ok(positions)
     }
 
     pub(super) fn advance_fifo_queue(
