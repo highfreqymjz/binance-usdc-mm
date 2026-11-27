@@ -362,16 +362,26 @@ fn config_sha256(config: &std::sync::Arc<crate::engine::Config>) -> crate::Resul
 /// must obtain the state from the retained Core history before the outcome;
 /// this identity alone does not prove action-conditional component support.
 pub fn frozen_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
+    freeze_with_execution_identity(state, None)
+}
+
+fn freeze_with_execution_identity(
+    state: &State,
+    execution_identity: Option<&str>,
+) -> crate::Result<Option<FrozenPredictor>> {
     if state.model_unavailable.is_some()
         || state.model_fault.is_some()
         || state.check_exact_joint_support().is_err()
     {
         return Ok(None);
     }
-    snapshot_predictor(state)
+    snapshot_predictor(state, execution_identity)
 }
 
-fn snapshot_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
+fn snapshot_predictor(
+    state: &State,
+    execution_identity: Option<&str>,
+) -> crate::Result<Option<FrozenPredictor>> {
     use crate::joint::controller::fingerprint;
     let (Some(artifact), Some(posterior), Some(information), Some(flow)) = (
         state.continuous.as_ref(),
@@ -414,7 +424,10 @@ fn snapshot_predictor(state: &State) -> crate::Result<Option<FrozenPredictor>> {
             state.position_confirmed,
             &config_sha256,
         ))?,
-        execution_state_sha256: fingerprint(&(&state.orders, &state.commands, &state.venue_sweep))?,
+        execution_state_sha256: match execution_identity {
+            Some(identity) => identity.to_owned(),
+            None => fingerprint(&(&state.orders, &state.commands, &state.venue_sweep))?,
+        },
         observation_state_sha256: fingerprint(&(
             // The book by its header and the content digests of its sides.
             (
@@ -597,7 +610,7 @@ pub fn expand_attempted_action(
         return Ok(None);
     }
     let (Some(predictor), Some(artifact), Some(likelihood)) = (
-        snapshot_predictor(after)?,
+        snapshot_predictor(after, None)?,
         after.continuous.as_ref(),
         after.continuous_likelihood.as_ref(),
     ) else {
@@ -691,7 +704,12 @@ fn prediction_records(
                 (prior, hash)
             }
         };
-        let next = frozen_predictor(after)?;
+        let execution_identity = prior.as_ref()
+            .filter(|_| before.orders.ptr_eq(&after.orders)
+                && before.commands.ptr_eq(&after.commands)
+                && before.venue_sweep == after.venue_sweep)
+            .map(|predictor| predictor.execution_state_sha256.as_str());
+        let next = freeze_with_execution_identity(after, execution_identity)?;
         let next_hash = next.as_ref().map(FrozenPredictor::sha256).transpose()?;
         left = Some((next.clone(), next_hash.clone()));
         let artifact_changed = match (&before.continuous, &after.continuous) {
