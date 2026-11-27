@@ -1525,6 +1525,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         &instrument,
         policy.time_origin_ns,
     )?;
+    let mut recovered_candidate_lineage = false;
     if let Some((sequence, hash, _)) = &current.position {
         let checkpoint_cut = CoreWatermark {
             sequence: *sequence,
@@ -1569,12 +1570,19 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     return Err("public checkpoint WAL bookmark does not match the retained frame".into());
                 }
                 current.wal_position = Some(verified);
+                recovered_candidate_lineage = true;
             }
         }
     }
     // Repair a missing or stale publication after a crash between the durable
     // checkpoint and its publication, including an empty restored state.
-    current.publish_committed(directory, &checkpoint, &contract)?;
+    // Seal a verified handoff before publishing its candidate or advancing
+    // the archive floor, so a restart uses its committed cut.
+    if recovered_candidate_lineage {
+        current.save(directory, &checkpoint, &contract)?;
+    } else {
+        current.publish_committed(directory, &checkpoint, &contract)?;
+    }
     let mut running: Option<std::thread::JoinHandle<Result<Scored>>> = None;
     let mut saved_at = Instant::now();
     let mut status_at = Instant::now();
