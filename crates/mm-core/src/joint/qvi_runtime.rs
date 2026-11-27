@@ -1279,7 +1279,7 @@ fn feedback_candidate_hash(
 impl Proposal {
     /// Check the complete graph and its derived bounds on the asynchronous
     /// economic response path before forwarding an assessment to Trader.
-    pub(crate) fn check_modeled_continuation(&self) -> Result<()> {
+    pub(crate) fn check_modeled_continuation(&self, artifact: &Artifact) -> Result<()> {
         let Some(comparison) = &self.decision.error_report.root_comparison else {
             return Ok(());
         };
@@ -1304,6 +1304,7 @@ impl Proposal {
             let graph = candidate.modeled_continuation.as_ref()
                 .ok_or("selected action lacks its modeled continuation")?;
             let root = graph.nodes.first().ok_or("missing continuation root")?;
+            graph.check_observable_graph(|time| artifact.model_deadline_ns(time))?;
             if root.model_time != self.decision.time
                 || root.action.as_ref() != Some(selected)
                 || candidate.continuation_sha256.as_ref() != Some(&graph.fingerprint()?)

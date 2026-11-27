@@ -393,6 +393,61 @@ impl ModeledContinuation {
     pub(crate) fn fingerprint(&self) -> crate::Result<String> {
         super::controller::fingerprint(&("selected-observable-continuation-v1", self))
     }
+
+    pub(crate) fn check_observable_graph(
+        &self,
+        absolute_deadline: impl Fn(f64) -> crate::Result<u64>,
+    ) -> crate::Result<()> {
+        use cell_enclosure::Interval;
+        let mut incoming = vec![Vec::new(); self.nodes.len()];
+        for (parent, node) in self.nodes.iter().enumerate() {
+            check_decision_cancellation()?;
+            if absolute_deadline(node.model_time)? != node.at_ns {
+                return Err("continuation node has a mismatched absolute clock".into());
+            }
+            if node.successors.is_empty() {
+                if node.action.is_some() || node.first_arrival_law.is_some() || node.boundary.is_none() {
+                    return Err("continuation leaf lacks a terminal boundary".into());
+                }
+                continue;
+            }
+            if node.action.as_ref().is_none_or(String::is_empty)
+                || node.first_arrival_law.is_none() || node.boundary.is_some()
+            {
+                return Err("continuation transition lacks an action or arrival law".into());
+            }
+            if node.first_arrival_law == Some(FirstArrivalLaw::ExactTimer)
+                && !matches!(node.successors.as_slice(), [edge]
+                    if edge.observation.is_silent_timer() && edge.probability == Interval::point(1.0))
+            {
+                return Err("exact continuation timer has a non-timer outcome".into());
+            }
+            let mut mass = Interval::point(0.0);
+            for edge in &node.successors {
+                let child = self.nodes.get(edge.successor).ok_or("unknown continuation node")?;
+                if child.model_time <= node.model_time
+                    || !edge.duration.is_finite() || edge.duration <= 0.0
+                    || edge.probability.lower < 0.0
+                {
+                    return Err("invalid continuation edge clock or probability".into());
+                }
+                mass = mass.add(edge.probability)?;
+                incoming[edge.successor].push(parent);
+            }
+            if mass.lower > 1.0 || mass.upper < 1.0 {
+                return Err("continuation probabilities do not enclose unit mass".into());
+            }
+        }
+        for (index, (node, mut parents)) in self.nodes.iter().zip(incoming).enumerate() {
+            parents.sort_unstable();
+            let mut recorded = node.predecessors.clone();
+            recorded.sort_unstable();
+            if recorded != parents || parents.is_empty() != (index == 0) {
+                return Err("invalid continuation predecessors".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
