@@ -1132,6 +1132,14 @@ pub struct JointSupportProjection {
     /// sides. Zero without an approximation.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub approximation_odds: f64,
+    /// Whether the omitted mass may carry hidden public sweeps (an uncovered
+    /// interval's unreported sweeps, or a CME/FSP enclosure with hidden
+    /// sweeps). Without them the omitted paths share the represented Hawkes
+    /// memory (under the observation-driven law it is a function of the
+    /// observed history), so a public trade's evidence on them is bounded
+    /// by the represented states' (`observation_upper`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_public_escape: bool,
 }
 
 fn is_zero(value: &f64) -> bool {
@@ -1162,6 +1170,7 @@ impl JointSupportProjection {
             upper_odds: Some(0.0),
             public_count_ceiling: Some(ceiling),
             approximation_odds: 0.0,
+            hidden_public_escape: false,
         })
     }
 
@@ -1295,13 +1304,22 @@ impl JointSupportProjection {
         law: &JointLaw,
         flow: &str,
         observation: &JointObservation,
+        prior: &JointPosterior,
     ) -> Result<Option<f64>> {
         match observation {
             // Observation-driven FIFO law: the trade is the sweep, with
-            // density scale * lambda_c(x) * P(q); lambda has no state-free
-            // upper bound (the Hawkes memory is unbounded), so the escaped
-            // paths' evidence is unbounded.
-            JointObservation::Public { .. } if law.fifo.is_some() => Ok(None),
+            // density scale * lambda_c(x) * P(q). lambda has no state-free
+            // bound, but without hidden public sweeps in the omitted mass
+            // the omitted paths differ from the represented ones only in
+            // hidden hypothesis and execution phase, not in Hawkes memory
+            // or covariates: the largest density over every represented
+            // state and every hypothesis bounds them.
+            JointObservation::Public { trade, .. } if law.fifo.is_some() => {
+                if self.hidden_public_escape {
+                    return Ok(None);
+                }
+                model.observed_trade_density_upper(law, prior, trade).map(Some)
+            }
             JointObservation::Public { .. } => {
                 // Cast only integers exactly representable by binary64.
                 let Some(ceiling) = self.public_count_ceiling.filter(|&count| count <= 1 << 53)
