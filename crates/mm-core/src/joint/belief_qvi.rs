@@ -10501,6 +10501,12 @@ fn update_known_other(
         mode: posterior.known_mode,
         coordinates: posterior.known_coordinates.clone(),
     };
+    // A frontier stub has no compiled observation law: its row is compiled
+    // on demand (`Artifact::extend_frontier`), not read as an absent label.
+    if law.is_frontier(source.mode) {
+        law.record_frontier_demand(&[source.mode]);
+        return Err(format!("{}: {FRONTIER_SUPPORT} at {}", qvi::COMPUTE_DEADLINE, source.mode).into());
+    }
     let f = model.joint_flow(&source, flow)?;
     let mut mapped: Option<(
         State,
