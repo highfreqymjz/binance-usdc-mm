@@ -270,6 +270,8 @@ def main():
             raise ValueError("no observed fact sequence advancement")
         if report["first_book"] == report["last_book"]:
             raise ValueError("no observed public book update")
+        if metrics["shed_records"]:
+            raise ValueError("Shadow shed ingress records during observation")
         if not report["book_valid"] or report["missing_public_sources"]:
             raise ValueError("public book or source coverage incomplete")
         if report["model_fault"] or report["model_unavailable"] or report["model_version"] is None:
