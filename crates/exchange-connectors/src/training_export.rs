@@ -536,13 +536,11 @@ pub struct PublicRun {
     pub start_sampled_trade_ns: Option<u64>,
     pub events: Vec<PublicEvent>,
 }
-/// Accepted records leaving an assembler (`Assembler::take_public`).
-/// `continues`: they extend the sequence the previous piece ended in.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PublicPiece {
+/// A coverage segment seen while releasing one committed receipt.
+pub(crate) struct PublicPiece {
     pub start: f64,
     pub continues: bool,
-    pub events: Vec<PublicEvent>,
+    pub event: Option<PublicEvent>,
 }
 
 fn count(map: &mut BTreeMap<String, u64>, key: &str) {
@@ -579,7 +577,7 @@ impl Assembler {
     }
     /// Releases the single committed receipt immediately after its public
     /// gating step, retaining the sequence and source coverage for the next push.
-    pub fn take_public(
+    pub(crate) fn take_public(
         &mut self,
         imbalance_axis: usize,
         frame: &mm_core::input::Frame,
@@ -616,7 +614,7 @@ impl Assembler {
                     record.end,
                     record.features.get(imbalance_axis).copied().flatten(),
                 )));
-            let mut events = Vec::new();
+            let mut event = None;
             for (receipt, end, imbalance) in observation {
                 if accepted
                     || receipt.run_id != frame.run_id
@@ -645,7 +643,7 @@ impl Assembler {
                 } else {
                     None
                 };
-                events.push(PublicEvent {
+                event = Some(PublicEvent {
                     end,
                     receive_ns: frame.receive_ns,
                     sampled_receive_ns: receipt.public.as_ref().and_then(|public| public.sampled_receive_ns),
@@ -656,7 +654,7 @@ impl Assembler {
             pieces.push(PublicPiece {
                 start,
                 continues: pieces.is_empty() && self.continued,
-                events,
+                event,
             });
         }
         self.continued = self.current.is_some();
