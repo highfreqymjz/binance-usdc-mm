@@ -3329,7 +3329,7 @@ pub fn joint_seed_from_state(
     state: &crate::engine::State,
 ) -> Result<(crate::joint::belief_qvi::JointPosterior, Vec<CatalogState>)> {
     use crate::joint::belief_qvi::{JointBranch, JointPosterior, ThetaMeasure};
-    if state.orders.values().any(|o| !o.order.terminal)
+    if state.active_orders().next().is_some()
         || state.pending_commands().next().is_some()
     {
         return Err(

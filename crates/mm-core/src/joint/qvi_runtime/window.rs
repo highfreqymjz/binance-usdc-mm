@@ -600,7 +600,7 @@ fn check_root_prefixes(
         });
     let keep_refusal = core.check_risk(now_ns).err();
     let prefix_breach = prefix_risk.is_some_and(|risk| risk.lower > 0.0);
-    let live_orders = core.orders.values().any(|order| !order.order.terminal);
+    let live_orders = core.active_orders().next().is_some();
     let pending_maker = core.pending_commands().any(|(_, intent)| {
         matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
     });

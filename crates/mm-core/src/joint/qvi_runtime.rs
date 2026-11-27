@@ -327,10 +327,7 @@ fn depth_imbalance(state: &EngineState, levels: usize) -> Result<Option<f64>> {
     }
     // Match each order once. Only orders at counted levels are evidence for
     // this feature; invalid or uncertain quantities elsewhere are irrelevant.
-    for (id, managed) in &state.orders {
-        if managed.order.terminal {
-            continue;
-        }
+    for (id, managed) in state.active_orders() {
         let price = managed.price;
         let matched = match managed.order.side {
             1 => bids
@@ -3120,7 +3117,7 @@ impl Artifact {
         // prefix feasibility to the Core preview instead of pruning them here.
         let position = i128::from(state.ledger.position);
         let mandate = &state.config.mandate;
-        let active = state.orders.values().filter(|order| !order.order.terminal);
+        let active = state.active_orders().map(|(_, order)| order);
         let exposure = crate::orders::exposure_of(state.ledger.position, active.map(|o| &o.order));
         let unsent_maker = state.pending_commands().any(|(_, intent)| {
             matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)

@@ -1898,8 +1898,8 @@ pub(super) struct ActiveOrders<'a> {
 impl<'a> ActiveOrders<'a> {
     pub(super) fn from_state(state: &'a State) -> Result<Self> {
         let mut orders = Self { sides: [Vec::new(), Vec::new()] };
-        for (&id, order) in &state.orders {
-            if order.order.terminal || known_terminal(state, id, order) {
+        for (&id, order) in state.active_orders() {
+            if known_terminal(state, id, order) {
                 continue;
             }
             let index = match order.order.side {
@@ -2652,7 +2652,7 @@ impl Execution {
         for command in &template.commands {
             let action = match &command.action {
                 TemplateAction::Post { side, price, lots } => {
-                    let live = state.orders.values().filter(|o| !o.order.terminal).count();
+                    let live = state.active_orders().len();
                     let immediate = plan
                         .commands
                         .iter()

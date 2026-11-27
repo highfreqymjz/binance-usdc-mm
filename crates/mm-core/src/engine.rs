@@ -866,6 +866,8 @@ pub struct State {
     pub ledger: Ledger,
     pub book: crate::facts::Book,
     pub orders: imbl::OrdMap<u64, ManagedOrder>,
+    #[serde(skip)]
+    active_order_ids: OnceLock<imbl::OrdSet<u64>>,
     pub terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     pub commands: imbl::OrdMap<u64, Intent>,
     /// Derived from the durable command table. A decoded checkpoint rebuilds it once.
@@ -1203,6 +1205,7 @@ impl State {
 
     fn settle_terminal_after_fact(&mut self, id: u64, joint_frame: bool) -> Result<()> {
         if let Err(reason) = self.settle_terminal_report(id, joint_frame) {
+            self.refresh_active_order(id);
             // A delayed or ambiguous amendment can prevent matching a terminal
             // claim to the current generation. Keep authoritative executions
             // and receipts; reconciliation must resolve the conflict, never
@@ -1576,6 +1579,7 @@ impl State {
             ledger,
             book,
             orders: imbl::OrdMap::new(),
+            active_order_ids: OnceLock::from(imbl::OrdSet::new()),
             terminal_reports: imbl::OrdMap::new(),
             commands: imbl::OrdMap::new(),
             pending_command_index: OnceLock::from(PendingCommandIndex::default()),
@@ -2020,7 +2024,7 @@ impl State {
     /// can be visible at either price until the exchange confirms its effect.
     pub fn own_displayed_bounds(&self) -> Result<BTreeMap<(i64, i64), i128>> {
         let mut sizes = BTreeMap::new();
-        for (&id, managed) in self.orders.iter().filter(|(_, o)| !o.order.terminal) {
+        for (&id, managed) in self.active_orders() {
             let order = &managed.order;
             let mut prices = BTreeSet::from([managed.price]);
             if matches!(
@@ -2165,12 +2169,12 @@ impl State {
     /// They do not establish margin, reconciliation or whole-path safety.
     pub(crate) fn check_prefix_exposure(&self, mark: i64) -> Result<(i64, i64)> {
         let mandate = &self.config.mandate;
-        let active: Vec<_> = self.orders.values().filter(|o| !o.order.terminal).collect();
+        let active = self.active_orders();
         if active.len() > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
         }
         let (low, high) =
-            crate::orders::exposure_of(self.ledger.position, active.iter().map(|o| &o.order))?;
+            crate::orders::exposure_of(self.ledger.position, active.map(|(_, order)| &order.order))?;
         self.config.mandate.exposure(low, high)?;
         self.exit_depth_gate(low, high, mark)?;
         // Gross: |position| plus every remaining order on both sides.
@@ -2191,7 +2195,7 @@ impl State {
         let contract = &self.config.contract;
         let mut margin =
             AccountMargin::at_position(health, self.ledger.position, &self.config.mandate);
-        for (&id, managed) in self.orders.iter().filter(|(_, o)| !o.order.terminal) {
+        for (&id, managed) in self.active_orders() {
             // Passive fills take their resting price. A sell IOC may execute
             // above its limit, and a market order has no limit on either side.
             let price = if managed.reduce_only {
@@ -2225,11 +2229,8 @@ impl State {
         }
         let health = self.marked(self.reconciled(now)?)?;
         let margin = self.funded_margin(&health, now)?;
-        let worst_price = self
-            .orders
-            .values()
-            .filter(|order| !order.order.terminal)
-            .map(|order| order.price)
+        let worst_price = self.active_orders()
+            .map(|(_, order)| order.price)
             .fold(health.mark_price, i64::max);
         Ok(Some((margin, worst_price)))
     }
@@ -2238,7 +2239,7 @@ impl State {
         self.check_risk_horizon(now)?;
         let h = self.marked(self.healthy(now)?)?;
         let (low, high) = self.check_prefix_exposure(h.mark_price)?;
-        let active = self.orders.values().filter(|o| !o.order.terminal);
+        let active = self.active_orders().map(|(_, order)| order);
         let quantity = self
             .config
             .mandate
@@ -2794,8 +2795,8 @@ impl State {
         let requested = lots.checked_mul(units.lot).ok_or("quantity overflow")?;
         let mut total_own = 0_i128;
         let mut target_at_level = 0_i64;
-        for (&id, managed) in &self.orders {
-            if managed.order.terminal || managed.order.side != side {
+        for (&id, managed) in self.active_orders() {
+            if managed.order.side != side {
                 continue;
             }
             let mut reaches_level = managed.price == atoms;
@@ -2902,7 +2903,7 @@ impl State {
                 // Valuation uses the released execution law on a detached
                 // preview. Transport capabilities belong to live activation.
                 if (!hypothetical && !caps.post_only)
-                    || self.orders.values().filter(|o| !o.order.terminal).count()
+                    || self.active_orders().len()
                         >= self.config.maximum_orders
                     || self.orders.contains_key(&key.id)
                 {
@@ -2934,6 +2935,7 @@ impl State {
                         reduce_only: false,
                     },
                 );
+                self.refresh_active_order(key.id);
                 if !hypothetical {
                     self.check_risk(now)?;
                 }
@@ -3022,6 +3024,7 @@ impl State {
                         reduce_only: true,
                     },
                 );
+                self.refresh_active_order(intent.command.id);
             }
         }
         Ok(())
@@ -3040,8 +3043,8 @@ impl State {
             return Err("reduce does not oppose confirmed inventory".into());
         }
         let mut reserved = quantity;
-        for (id, managed) in &self.orders {
-            if *id == own_order || managed.order.terminal {
+        for (id, managed) in self.active_orders() {
+            if *id == own_order {
                 continue;
             }
             if managed.order.side != side {
@@ -3290,7 +3293,7 @@ impl State {
     /// Whether authoritative inventory, orders and command obligations are settled.
     pub fn session_settled(&self) -> bool {
         self.ledger.position == 0
-            && self.orders.values().all(|o| o.order.terminal)
+            && self.active_order_ids().is_empty()
             && !self.has_unsettled_terminal_reports()
             && self.pending_command_index().ids.is_empty()
     }
@@ -3380,7 +3383,7 @@ impl State {
         let position = self.ledger.position;
         let side = -position.signum();
         let mut available = position.checked_abs().ok_or("position_overflow")?;
-        for managed in self.orders.values().filter(|o| !o.order.terminal) {
+        for (_, managed) in self.active_orders() {
             if managed.order.side != side {
                 return Err("own_order_on_opposite_side");
             }
@@ -3468,8 +3471,8 @@ impl State {
             return Ok(commands);
         }
         let mut id = first_command_id;
-        for (order_id, managed) in &self.orders {
-            if managed.order.terminal || managed.order.pending != Pending::None {
+        for (order_id, managed) in self.active_orders() {
+            if managed.order.pending != Pending::None {
                 continue;
             }
             commands.push(Command {
@@ -3597,6 +3600,29 @@ impl State {
         }
         Ok(Some((exit, Plan { commands })))
     }
+    fn active_order_ids(&self) -> &imbl::OrdSet<u64> {
+        self.active_order_ids.get_or_init(|| {
+            self.orders.iter()
+                .filter_map(|(&id, order)| (!order.order.terminal).then_some(id))
+                .collect()
+        })
+    }
+
+    fn refresh_active_order(&mut self, id: u64) {
+        if let Some(active) = self.active_order_ids.get_mut() {
+            if self.orders.get(&id).is_some_and(|order| !order.order.terminal) {
+                active.insert(id);
+            } else {
+                active.remove(&id);
+            }
+        }
+    }
+
+    /// Managed orders that may still execute, in ascending order ID.
+    pub fn active_orders(&self) -> impl ExactSizeIterator<Item = (&u64, &ManagedOrder)> + '_ {
+        self.active_order_ids().iter().map(|id| (id, &self.orders[id]))
+    }
+
     fn pending_command_index(&self) -> &PendingCommandIndex {
         self.pending_command_index.get_or_init(|| {
             let mut index = PendingCommandIndex::default();
@@ -3691,7 +3717,7 @@ impl State {
     fn settle_identification(&mut self) -> Result<()> {
         if self.safety.identification_cycles.is_empty()
             || self.ledger.position != 0
-            || self.orders.values().any(|o| !o.order.terminal)
+            || !self.active_order_ids().is_empty()
         {
             return Ok(());
         }
@@ -4196,6 +4222,7 @@ impl State {
                         if let Some(price) = intent.previous_price {
                             order.price = price;
                         }
+                        self.refresh_active_order(target);
                     }
                     self.commands
                         .get_mut(&id)
@@ -4394,6 +4421,7 @@ impl State {
                         if let Some(price) = intent.previous_price {
                             order.price = price;
                         }
+                        self.refresh_active_order(target);
                     }
                     let item = self.commands.get_mut(&id).ok_or("missing unsent command")?;
                     item.status = CommandStatus::Abandoned;
@@ -5148,7 +5176,7 @@ impl State {
                     .identity
                     .same_market_rules(&self.config.contract.identity)
                     || self.continuous.is_some()
-                    || self.orders.values().any(|o| !o.order.terminal)
+                    || !self.active_order_ids().is_empty()
                 {
                     return Err("continuous artifact changes active session or account".into());
                 }
@@ -5669,6 +5697,7 @@ impl State {
                         if let Some(price) = intent.previous_price {
                             order.price = price;
                         }
+                        self.refresh_active_order(order_id);
                     }
                     self.commands
                         .get_mut(&id)
@@ -5707,6 +5736,7 @@ impl State {
                     if let Some(price) = intent.previous_price {
                         order.price = price;
                     }
+                    self.refresh_active_order(order_id);
                 }
                 let item = self
                     .commands
@@ -5935,6 +5965,7 @@ impl State {
                         order.order.reconcile(receipt.total, receipt.filled, true)?;
                     }
                 }
+                self.refresh_active_order(id);
                 let item = self
                     .commands
                     .get_mut(&receipt.command_id)
@@ -5992,6 +6023,7 @@ impl State {
                 }
                 // Same checks as a receipt: missing executions first.
                 managed.order.reconcile(*total, *filled, true)?;
+                self.refresh_active_order(*order_id);
                 self.health = None;
                 self.activate_ready(self.clock_ns)?;
             }
@@ -6028,6 +6060,7 @@ impl State {
                 }
                 let position_delta = order.order.fill(trade.id, trade.quantity)?;
                 order.order.close_if_filled();
+                self.refresh_active_order(*order_id);
                 if self.ledger.trade(trade.clone())? != position_delta {
                     return Err("ledger and order fill identity disagree".into());
                 }
@@ -6121,21 +6154,21 @@ impl State {
                         intent.status,
                         CommandStatus::Waiting | CommandStatus::Prepared
                     ) {
-                        if intent.status == CommandStatus::Prepared {
-                            let id = Self::target(&intent.command)?;
-                            self.orders
-                                .get_mut(&id)
-                                .ok_or("missing unsent order")?
-                                .order
-                                .reject_command()?;
+                        let target = if intent.status == CommandStatus::Prepared {
+                            let target = Self::target(&intent.command)?;
+                            let order = self.orders.get_mut(&target).ok_or("missing unsent order")?;
+                            order.order.reject_command()?;
                             if let Some(price) = intent.previous_price {
-                                self.orders
-                                    .get_mut(&id)
-                                    .ok_or("missing unsent order")?
-                                    .price = price;
+                                order.price = price;
                             }
-                        }
+                            Some(target)
+                        } else {
+                            None
+                        };
                         intent.status = CommandStatus::Abandoned;
+                        if let Some(target) = target {
+                            self.refresh_active_order(target);
+                        }
                         self.remove_pending_command(id);
                     } else if intent.status == CommandStatus::Attempted {
                         intent.status = CommandStatus::Unknown;
@@ -6560,6 +6593,7 @@ impl Refilter {
                     }
                     // Condition on the actual action, never re-optimize it.
                     context.orders = after.orders.clone();
+                    context.active_order_ids = after.active_order_ids.clone();
                     context.commands = after.commands.clone();
                     context.pending_command_index = after.pending_command_index.clone();
                     context.clock_ns = proposal.now_ns;
@@ -6959,6 +6993,7 @@ impl Replay {
         // Runtime lookup indexes are deliberately absent from serialization.
         // Rebuild and verify them once before any restored value is queried.
         checkpoint.state.pending_command_index();
+        checkpoint.state.active_order_ids();
         if let Some(artifact) = &checkpoint.state.continuous {
             artifact.validate()?;
             checkpoint.state.check_artifact_contract(artifact)?;

@@ -182,8 +182,8 @@ pub fn content(before: &State, facts: &[Fact]) -> Result<Content> {
     };
     let mut queue: [Option<Queue>; 2] = [None, None];
     let mut queue_unknown = [false; 2];
-    for (order_id, o) in &before.orders {
-        if o.order.terminal || o.order.total <= o.order.filled {
+    for (order_id, o) in before.active_orders() {
+        if o.order.total <= o.order.filled {
             continue;
         }
         let i = side_index(o.order.side)?;
