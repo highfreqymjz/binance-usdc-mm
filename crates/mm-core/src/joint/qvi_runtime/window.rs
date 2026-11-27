@@ -916,11 +916,7 @@ fn check_root_prefixes(
         && !outstanding
         && !prefix_breach
         && !protection_due
-        && core
-            .halted
-            .iter()
-            .all(|reason| reason == "reconciliation_required")
-        && core.safety.emergency_reason.is_none()
+        && core.public_shadow_halts_clear()
         && core.authority_faults.is_empty()
         && core.config.mandate.expires_ns == Some(artifact.expires_ns)
         && policy.exit().resolved(rooted)?;

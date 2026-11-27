@@ -1733,6 +1733,17 @@ impl State {
         }
         Ok(health)
     }
+    /// Whether a public-only Core may value a hypothetical action: no
+    /// emergency and no latched halt other than the reconciliation it can
+    /// never obtain. Any other halt (a public overload trip, say) stays
+    /// latched, and public Shadow has nothing to value until it clears.
+    pub fn public_shadow_halts_clear(&self) -> bool {
+        self.safety.emergency_reason.is_none()
+            && self
+                .halted
+                .iter()
+                .all(|reason| reason == "reconciliation_required")
+    }
     fn healthy(&self, now: u64) -> Result<&AccountHealth> {
         if !self.halted.is_empty() {
             return Err("core risk halt active".into());

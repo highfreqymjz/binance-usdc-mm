@@ -1151,6 +1151,12 @@ impl Session {
                 use crate::stage_marks::{Mark, stamp};
                 self.decision_opportunities.set(self.decision_opportunities.get().saturating_add(1));
                 if self.decision_shadow {
+                    // A latched halt or emergency leaves a public-only Core
+                    // nothing to value; a refused job would fault the model
+                    // and be retried on every event.
+                    if self.public_shadow() && !engine.state().public_shadow_halts_clear() {
+                        return Ok(());
+                    }
                     let (next, chain_hash) = engine.chain_head();
                     let replaced = self.shadow_jobs.borrow_mut().latest.replace(ShadowJob {
                         state: engine.state_snapshot(),
