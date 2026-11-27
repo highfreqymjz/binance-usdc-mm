@@ -6,6 +6,7 @@
 //! event-aware adaptive clock for each action.
 mod expected_wealth;
 use super::*;
+use super::super::action_domain::{PortfolioLeg, portfolio_distance, portfolio_legs};
 use std::collections::BTreeMap;
 
 pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v4";
@@ -430,6 +431,7 @@ impl WindowPolicy<'_> {
         &self,
         valued: &[RootActionValue],
         remaining: &mut [String],
+        portfolios: &BTreeMap<String, Vec<PortfolioLeg>>,
     ) -> Result<()> {
         let checks = self.prefix_checks.as_ref();
         let usable = |id: &str| checks.is_none_or(|checks| checks.search_first(id));
@@ -443,8 +445,8 @@ impl WindowPolicy<'_> {
         else {
             return Ok(());
         };
-        let incumbent = self.scope.plan(self.scope.source_mode, &best.id)?;
-        if incumbent.commands.is_empty() {
+        let incumbent = portfolios.get(&best.id).ok_or("valued root portfolio absent")?;
+        if incumbent.is_empty() {
             return Ok(());
         }
         let mut nearest = None;
@@ -452,8 +454,8 @@ impl WindowPolicy<'_> {
             if !usable(id) {
                 continue;
             }
-            let plan = self.scope.plan(self.scope.source_mode, id)?;
-            let distance = super::super::action_domain::portfolio_distance(incumbent, plan);
+            let candidate = portfolios.get(id).ok_or("candidate root portfolio absent")?;
+            let distance = portfolio_distance(incumbent, candidate);
             if nearest.is_none_or(|(prior, _)| distance < prior) {
                 nearest = Some((distance, index));
             }
@@ -1216,24 +1218,43 @@ fn paired_decision(
 ) -> Result<RootDecision> {
     let mut rows = Vec::new();
     let mut menu = policy.paired_menu(rooted, true)?;
+    let portfolios = menu.iter().map(|id| {
+        let plan = policy.scope.plan(rooted.known_mode, id)?;
+        Ok((id.clone(), portfolio_legs(plan)))
+    }).collect::<Result<BTreeMap<_, _>>>()?;
+    let kernel = policy.kernel();
+    let remaining = policy.end - rooted.time;
+    let mut baseline_review = None;
     while !menu.is_empty() && rows.len() < policy.window.options.maximum_actions {
         if qvi::check_decision_cancellation().is_err() {
             break;
         }
-        policy.refine_root_order(&rows, &mut menu)?;
+        policy.refine_root_order(&rows, &mut menu, &portfolios)?;
         let id = menu.remove(0);
         let flow = policy
             .scope
             .binding(rooted.known_mode, &id)?
             .successor
             .is_none();
-        let remaining = policy.end - rooted.time;
         let held = if flow {
             id.as_str()
         } else {
             &policy.artifact.baseline_action
         };
-        let base = policy.kernel().review_duration(rooted, remaining, held)?;
+        // Root commands use the same pre-command posterior and held flow
+        // for this timer. Their action rows still use separate successors.
+        let base = if held == policy.artifact.baseline_action.as_str() {
+            match baseline_review {
+                Some(duration) => duration,
+                None => {
+                    let duration = kernel.review_duration(rooted, remaining, held)?;
+                    baseline_review = Some(duration);
+                    duration
+                }
+            }
+        } else {
+            kernel.review_duration(rooted, remaining, held)?
+        };
         let evaluate = || {
             let row =
                 policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, base)?;
