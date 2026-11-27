@@ -1,4 +1,4 @@
-"""Read-only, run on the Linux target as a user with access to the Shadow socket."""
+"""Observe Shadow on Linux or compare two saved observation reports locally."""
 import argparse
 import datetime
 import hashlib
@@ -103,12 +103,14 @@ def compare_windows(previous, report):
         raise ValueError("comparison requires the same measurement schema")
     old, new = previous["metrics"], report["metrics"]
     keys = ("ingress_per_second", "completed_evaluations_per_second",
+            "shed_records", "superseded_snapshots",
             "represented_comparison_ratio", "conditional_represented_comparison_ratio",
             "conditioned_maker_comparison_ratio", "calibrated_profit_comparison_ratio",
             "loss_limit_comparison_ratio",
             "qualified_comparison_ratio", "qualified_operating_strategy_ratio")
     return {
         "previous_release": previous["release"],
+        "current_release": report["release"],
         "changes": {
             key: new[key] - old[key] if new[key] is not None and old[key] is not None else None
             for key in keys
@@ -170,19 +172,35 @@ def decision_evidence(status):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("instance")
+    parser.add_argument("instance", nargs="?")
     parser.add_argument("--expected-release")
     parser.add_argument("--compare", type=Path, help="previous JSON report from the same unit")
+    parser.add_argument(
+        "--compare-reports", nargs=2, type=Path, metavar=("PREVIOUS", "CURRENT"),
+        help="compare two saved reports without contacting the target",
+    )
     parser.add_argument("--require-qualified-comparison", action="store_true")
-    parser.add_argument("--seconds", type=int, default=20, help="observation window in seconds")
+    parser.add_argument("--seconds", type=int, help="observation window in seconds (default: 20)")
     args = parser.parse_args()
-    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", args.instance) or args.seconds < 1:
+    if args.compare_reports is not None:
+        if (args.instance or args.expected_release or args.compare
+                or args.require_qualified_comparison or args.seconds is not None):
+            parser.error("--compare-reports takes only the two report paths")
+        try:
+            previous, current = (json.loads(path.read_text()) for path in args.compare_reports)
+            comparison = compare_windows(previous, current)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.exit(1, f"cannot compare Shadow reports: {error}\n")
+        print(json.dumps(comparison, ensure_ascii=False))
+        return 0
+    seconds = 20 if args.seconds is None else args.seconds
+    if not args.instance or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", args.instance) or seconds < 1:
         parser.error("invalid instance or observation window")
     unit = "mm-shadow@" + args.instance + ".service"
     report = {
         "unit": unit,
         "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "window_seconds": args.seconds,
+        "window_seconds": seconds,
         "measurement_schema": "shadow-keep-post-v4",
     }
     try:
@@ -209,7 +227,7 @@ def main():
         if not group.startswith("/") or group == "/":
             raise ValueError("Shadow unit has no running cgroup")
         path = Path("/var/lib/mm") / args.instance / "status.sock"
-        deadline = time.monotonic() + args.seconds
+        deadline = time.monotonic() + seconds
         first = None
         lags = []
         last_publication = None
