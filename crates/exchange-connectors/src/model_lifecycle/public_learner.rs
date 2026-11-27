@@ -472,6 +472,9 @@ struct PublicState {
     requests_ready: Option<[bool; 2]>,
     #[serde(default)]
     wal_position: Option<mm_core::journal::ReadPosition>,
+    /// Binds the candidates verified at this checkpoint to its physical cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_lineage_sha256: Option<String>,
     /// The session's ingestion gates. It holds no records: each accepted
     /// one is taken out as a `PublicEvent` at once.
     gate: Option<Assembler>,
@@ -685,6 +688,24 @@ impl PublicState {
             }))
     }
 
+    fn candidate_lineage_digest(&self) -> Result<Option<String>> {
+        let candidates: Vec<_> = self
+            .checkpoint_candidates()
+            .map(|(candidate, _)| candidate)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let (sequence, hash, _) = self
+            .position
+            .as_ref()
+            .ok_or("public candidate state has no WAL cut")?;
+        let position = self
+            .wal_position
+            .ok_or("public candidate state has no WAL bookmark")?;
+        mm_core::joint::controller::fingerprint(&(sequence, hash, position, candidates)).map(Some)
+    }
+
     /// Takes one committed public batch through the gates, and what they
     /// accept into the window and the scores.
     fn consume(
@@ -712,7 +733,7 @@ impl PublicState {
             gate.end("receive_clock_regressed");
         }
         // The Core journal holds no original wire bytes: canonical identity.
-        if let Err(reason) = gate.push(state, batch, batch.apply_ns, None) {
+        if let Err(reason) = gate.push_public(state, batch) {
             gate.end(&format!("rejected batch: {reason}"));
         }
         let lot = state.config.contract.units().lot;
@@ -1156,6 +1177,7 @@ impl PublicState {
         } else if current.incumbent.is_some()
             || current.trainer.is_some()
             || current.challenger.is_some()
+            || current.candidate_lineage_sha256.is_some()
         {
             return Err("public learner checkpoint lacks WAL cut".into());
         }
@@ -1179,6 +1201,7 @@ impl PublicState {
             .position
             .as_ref()
             .map(|(_, _, state)| learner::replay_request_readiness(state));
+        self.candidate_lineage_sha256 = self.candidate_lineage_digest()?;
         evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
         self.publish_committed(directory, checkpoint, contract)?;
         // Keep the training cut and its successors available for a release
@@ -1488,19 +1511,38 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         {
             return Err("online incumbent lacks prospective scoring evidence".into());
         }
-        // All live learning branches can affect the next promotion. Authenticate
-        // their cuts before resuming any of them from the restored checkpoint.
-        let candidates: Vec<_> = current
-            .checkpoint_candidates()
-            .map(|(candidate, _)| candidate)
-            .collect();
-        if let Some(verified) = verify_candidate_lineage(
-            &config.core_wal, config.maximum_record_bytes, &candidates, &checkpoint_cut, None, None,
-        )? {
-            if current.wal_position.is_some_and(|saved| saved != verified.checkpoint) {
-                return Err("public checkpoint WAL bookmark does not match the retained frame".into());
+        if current.candidate_lineage_sha256.is_some() {
+            if current.candidate_lineage_digest()? != current.candidate_lineage_sha256 {
+                return Err("public checkpoint candidate lineage digest differs from its evidence".into());
             }
-            current.wal_position = Some(verified.checkpoint);
+            let bookmark = current
+                .wal_position
+                .ok_or("public checkpoint candidate lineage lacks a WAL bookmark")?;
+            mm_core::journal::Journal::reader_after_position(
+                &config.core_wal,
+                config.maximum_record_bytes,
+                bookmark,
+                (*sequence, *hash),
+            )?;
+        } else {
+            // The legacy checkpoint has no attestation for its live candidates.
+            let candidates: Vec<_> = current
+                .checkpoint_candidates()
+                .map(|(candidate, _)| candidate)
+                .collect();
+            if let Some(verified) = verify_candidate_lineage(
+                &config.core_wal,
+                config.maximum_record_bytes,
+                &candidates,
+                &checkpoint_cut,
+                None,
+                None,
+            )? {
+                if current.wal_position.is_some_and(|saved| saved != verified.checkpoint) {
+                    return Err("public checkpoint WAL bookmark does not match the retained frame".into());
+                }
+                current.wal_position = Some(verified.checkpoint);
+            }
         }
     }
     // Repair a missing or stale publication after a crash between the durable

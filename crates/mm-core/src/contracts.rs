@@ -1097,9 +1097,9 @@ pub fn delivered(
     delivered_from(state, time_origin_ns, now_ns, support, maximum_market_age_ns, true)
 }
 
-/// Scalars for the joint filter, which reads depth and order facts from Core.
+/// Scalars for consumers that read canonical depth and order facts from Core.
 /// The canonical units of every level are checked as in `delivered`.
-pub(crate) fn delivered_projection(
+pub fn delivered_projection(
     state: &State,
     time_origin_ns: u64,
     now_ns: u64,

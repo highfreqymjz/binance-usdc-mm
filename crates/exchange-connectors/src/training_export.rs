@@ -1,7 +1,7 @@
 //! Assemble observed training sequences from committed live evidence.
 use crate::Result;
 use mm_core::{
-    contracts::{SupportDomain, delivered},
+    contracts::{SupportDomain, delivered, delivered_projection},
     joint::{
         hawkes::EventKind,
         observed_training::{
@@ -669,6 +669,9 @@ impl Assembler {
         self.receipt_audit.clear();
         self.wire_payloads.clear();
         self.wire_bytes = 0;
+        self.signatures.clear();
+        self.records = 0;
+        self.aggressor_events = [0; 2];
         Ok(pieces)
     }
     pub fn spec(&self) -> &Spec {
@@ -863,7 +866,9 @@ impl Assembler {
     ) -> Result<()> {
         let mut owned = Some(self.receipt_evidence(state, batch, raw)?);
         let mut shared = None;
-        if let Err(reason) = self.accept(state, batch, now_ns, &mut owned, &mut shared, retain_dataset) {
+        if let Err(reason) =
+            self.accept(state, batch, now_ns, &mut owned, &mut shared, retain_dataset)
+        {
             self.end(&reason);
         }
         // A record took the receipt as a shared allocation; a refused batch
@@ -916,7 +921,8 @@ impl Assembler {
             self.end("market_inputs_unavailable");
             return Ok(());
         }
-        let mut received = delivered(
+        let project = if retain_dataset { delivered } else { delivered_projection };
+        let mut received = project(
             state,
             self.spec.time_origin_ns,
             batch.apply_ns,
