@@ -488,9 +488,10 @@ pub enum Event {
     /// model and its parameters stay valid. The interrupted posterior is
     /// dropped, every public source takes a new history origin, and the
     /// next observed prior is formed from current facts under the same
-    /// artifact; no model is refitted. Refused unless the retained posterior
-    /// was interrupted, no posterior is active, and every order and command
-    /// is resolved (the joint prior is built from the real execution state).
+    /// artifact; no model is refitted. Refused unless the model is in an
+    /// outage whose retained posterior was interrupted, and every order and
+    /// command is resolved (the joint prior is built from the real execution
+    /// state).
     RestartContinuousPosterior {
         reason: String,
         now_ns: u64,
@@ -5046,9 +5047,12 @@ impl State {
             }
             Event::RestartContinuousPosterior { reason, now_ns } => {
                 self.clock(*now_ns)?;
+                // An outage freezes the posterior (`continuous_state` stays)
+                // and retains it; once its observation was interrupted it is
+                // dropped with the retained copy.
                 if reason.is_empty()
                     || self.continuous.is_none()
-                    || self.continuous_state.is_some()
+                    || self.model_unavailable.is_none()
                     || !self.retained_continuous.as_ref().is_some_and(|r| r.observation_interrupted)
                 {
                     return Err("posterior restart needs an installed model and an interrupted retained posterior".into());
@@ -5066,6 +5070,7 @@ impl State {
                 {
                     return Err("posterior restart requires every order and command resolved".into());
                 }
+                self.continuous_state = None;
                 self.continuous_joint = None;
                 self.continuous_time = None;
                 self.continuous_flow = None;

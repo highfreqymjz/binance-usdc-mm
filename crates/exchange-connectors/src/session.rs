@@ -918,18 +918,17 @@ impl Session {
         // the gap is re-identified online, the rest kept), instead of
         // staying unavailable until a new model is fitted.
         if self.public_shadow()
-            && engine.state().continuous_state.is_none()
+            && engine.state().model_unavailable.is_some()
             && engine.state().retained_continuous.as_ref().is_some_and(|r| r.observation_interrupted)
             && engine.state().authority_faults.is_empty()
         {
             let reason = engine.state().model_unavailable.clone()
                 .unwrap_or_else(|| "observation interrupted".into());
             if let Err(error) = engine.apply(Event::RestartContinuousPosterior { reason, now_ns }) {
-                if engine.state().model_unavailable.is_none() {
-                    engine.apply(Event::ModelUnavailable {
-                        reason: format!("interrupted posterior cannot restart: {error}"),
-                        now_ns,
-                    })?;
+                // Kept visible: the outage reason names why it persists.
+                let reason = format!("interrupted posterior cannot restart: {error}");
+                if engine.state().model_unavailable.as_deref() != Some(reason.as_str()) {
+                    engine.apply(Event::ModelUnavailable { reason, now_ns })?;
                 }
             }
         }
