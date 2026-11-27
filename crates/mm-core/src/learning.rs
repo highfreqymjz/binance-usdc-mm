@@ -711,7 +711,7 @@ fn prediction_records(
             .map(|predictor| predictor.execution_state_sha256.as_str());
         let next = freeze_with_execution_identity(after, execution_identity)?;
         let next_hash = next.as_ref().map(FrozenPredictor::sha256).transpose()?;
-        left = Some((next.clone(), next_hash.clone()));
+        let (next, next_hash) = left.insert((next, next_hash));
         let artifact_changed = match (&before.continuous, &after.continuous) {
             (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
             (None, Some(_)) => true,
@@ -815,8 +815,8 @@ fn prediction_records(
                         .unwrap_or(if duplicate { "duplicate_or_empty_observation_not_another_sample" } else { "prior_unavailable_or_no_unique_likelihood_increment" })}));
             }
         }
-        if prior_hash != next_hash {
-            if let (Some(predictor), Some(hash)) = (next, next_hash) {
+        if prior_hash.as_ref() != next_hash.as_ref() {
+            if let (Some(predictor), Some(hash)) = (next.as_ref(), next_hash.as_ref()) {
                 out.push(json!({"kind":"prediction_frozen", "schema":1,
                     "seq":after.sequence, "clock_ns":after.clock_ns,
                     "predictor_sha256":hash, "predictor":predictor}));
