@@ -3007,7 +3007,7 @@ impl Execution {
                 return Err("terminal claim and canonical accounting/report differ".into());
             }
         }
-        for (id, report) in &state.terminal_reports {
+        for (id, report) in state.unsettled_terminal_reports() {
             let Some(managed) = state.orders.get(id) else {
                 continue;
             };

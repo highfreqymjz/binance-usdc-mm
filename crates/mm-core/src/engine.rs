@@ -869,6 +869,8 @@ pub struct State {
     #[serde(skip)]
     active_order_ids: OnceLock<imbl::OrdSet<u64>>,
     pub terminal_reports: imbl::OrdMap<u64, TerminalReport>,
+    #[serde(skip)]
+    unsettled_terminal_ids: OnceLock<imbl::OrdSet<u64>>,
     pub commands: imbl::OrdMap<u64, Intent>,
     /// Derived from the durable command table. A decoded checkpoint rebuilds it once.
     #[serde(skip)]
@@ -1179,6 +1181,7 @@ impl State {
             }
         } else {
             self.terminal_reports.insert(id, report);
+            self.refresh_order_indexes(id);
         }
         if has_missing_fills {
             self.position_confirmed = false;
@@ -1205,7 +1208,7 @@ impl State {
 
     fn settle_terminal_after_fact(&mut self, id: u64, joint_frame: bool) -> Result<()> {
         if let Err(reason) = self.settle_terminal_report(id, joint_frame) {
-            self.refresh_active_order(id);
+            self.refresh_order_indexes(id);
             // A delayed or ambiguous amendment can prevent matching a terminal
             // claim to the current generation. Keep authoritative executions
             // and receipts; reconciliation must resolve the conflict, never
@@ -1581,6 +1584,7 @@ impl State {
             orders: imbl::OrdMap::new(),
             active_order_ids: OnceLock::from(imbl::OrdSet::new()),
             terminal_reports: imbl::OrdMap::new(),
+            unsettled_terminal_ids: OnceLock::from(imbl::OrdSet::new()),
             commands: imbl::OrdMap::new(),
             pending_command_index: OnceLock::from(PendingCommandIndex::default()),
             health: None,
@@ -2935,7 +2939,7 @@ impl State {
                         reduce_only: false,
                     },
                 );
-                self.refresh_active_order(key.id);
+                self.refresh_order_indexes(key.id);
                 if !hypothetical {
                     self.check_risk(now)?;
                 }
@@ -3024,7 +3028,7 @@ impl State {
                         reduce_only: true,
                     },
                 );
-                self.refresh_active_order(intent.command.id);
+                self.refresh_order_indexes(intent.command.id);
             }
         }
         Ok(())
@@ -3277,17 +3281,31 @@ impl State {
         }
         Ok(now >= artifact.expires_ns || artifact.model_time(now)? >= end)
     }
-    pub(crate) fn has_unsettled_terminal_reports(&self) -> bool {
-        self.terminal_reports.iter().any(|(id, report)| {
-            self.orders.get(id).is_none_or(|managed| {
-                report.order.id != *id
-                    || managed.generation != report.order.generation
-                    || !managed.order.terminal
-                    || managed.order.pending != Pending::None
-                    || managed.order.total != report.total
-                    || managed.order.filled != report.filled
-            })
+    fn terminal_report_unsettled(&self, id: u64, report: &TerminalReport) -> bool {
+        self.orders.get(&id).is_none_or(|managed| {
+            report.order.id != id
+                || managed.generation != report.order.generation
+                || !managed.order.terminal
+                || managed.order.pending != Pending::None
+                || managed.order.total != report.total
+                || managed.order.filled != report.filled
         })
+    }
+
+    fn unsettled_terminal_ids(&self) -> &imbl::OrdSet<u64> {
+        self.unsettled_terminal_ids.get_or_init(|| {
+            self.terminal_reports.iter()
+                .filter_map(|(&id, report)| self.terminal_report_unsettled(id, report).then_some(id))
+                .collect()
+        })
+    }
+
+    pub(crate) fn unsettled_terminal_reports(&self) -> impl Iterator<Item = (&u64, &TerminalReport)> + '_ {
+        self.unsettled_terminal_ids().iter().map(|id| (id, &self.terminal_reports[id]))
+    }
+
+    pub(crate) fn has_unsettled_terminal_reports(&self) -> bool {
+        !self.unsettled_terminal_ids().is_empty()
     }
 
     /// Whether authoritative inventory, orders and command obligations are settled.
@@ -3608,12 +3626,23 @@ impl State {
         })
     }
 
-    fn refresh_active_order(&mut self, id: u64) {
+    fn refresh_order_indexes(&mut self, id: u64) {
         if let Some(active) = self.active_order_ids.get_mut() {
             if self.orders.get(&id).is_some_and(|order| !order.order.terminal) {
                 active.insert(id);
             } else {
                 active.remove(&id);
+            }
+        }
+        if self.unsettled_terminal_ids.get().is_some() {
+            let unsettled = self.terminal_reports.get(&id)
+                .is_some_and(|report| self.terminal_report_unsettled(id, report));
+            if let Some(ids) = self.unsettled_terminal_ids.get_mut() {
+                if unsettled {
+                    ids.insert(id);
+                } else {
+                    ids.remove(&id);
+                }
             }
         }
     }
@@ -4222,7 +4251,7 @@ impl State {
                         if let Some(price) = intent.previous_price {
                             order.price = price;
                         }
-                        self.refresh_active_order(target);
+                        self.refresh_order_indexes(target);
                     }
                     self.commands
                         .get_mut(&id)
@@ -4421,7 +4450,7 @@ impl State {
                         if let Some(price) = intent.previous_price {
                             order.price = price;
                         }
-                        self.refresh_active_order(target);
+                        self.refresh_order_indexes(target);
                     }
                     let item = self.commands.get_mut(&id).ok_or("missing unsent command")?;
                     item.status = CommandStatus::Abandoned;
@@ -5697,7 +5726,7 @@ impl State {
                         if let Some(price) = intent.previous_price {
                             order.price = price;
                         }
-                        self.refresh_active_order(order_id);
+                        self.refresh_order_indexes(order_id);
                     }
                     self.commands
                         .get_mut(&id)
@@ -5736,7 +5765,7 @@ impl State {
                     if let Some(price) = intent.previous_price {
                         order.price = price;
                     }
-                    self.refresh_active_order(order_id);
+                    self.refresh_order_indexes(order_id);
                 }
                 let item = self
                     .commands
@@ -5965,7 +5994,7 @@ impl State {
                         order.order.reconcile(receipt.total, receipt.filled, true)?;
                     }
                 }
-                self.refresh_active_order(id);
+                self.refresh_order_indexes(id);
                 let item = self
                     .commands
                     .get_mut(&receipt.command_id)
@@ -6023,7 +6052,7 @@ impl State {
                 }
                 // Same checks as a receipt: missing executions first.
                 managed.order.reconcile(*total, *filled, true)?;
-                self.refresh_active_order(*order_id);
+                self.refresh_order_indexes(*order_id);
                 self.health = None;
                 self.activate_ready(self.clock_ns)?;
             }
@@ -6060,7 +6089,7 @@ impl State {
                 }
                 let position_delta = order.order.fill(trade.id, trade.quantity)?;
                 order.order.close_if_filled();
-                self.refresh_active_order(*order_id);
+                self.refresh_order_indexes(*order_id);
                 if self.ledger.trade(trade.clone())? != position_delta {
                     return Err("ledger and order fill identity disagree".into());
                 }
@@ -6167,7 +6196,7 @@ impl State {
                         };
                         intent.status = CommandStatus::Abandoned;
                         if let Some(target) = target {
-                            self.refresh_active_order(target);
+                            self.refresh_order_indexes(target);
                         }
                         self.remove_pending_command(id);
                     } else if intent.status == CommandStatus::Attempted {
@@ -6594,6 +6623,8 @@ impl Refilter {
                     // Condition on the actual action, never re-optimize it.
                     context.orders = after.orders.clone();
                     context.active_order_ids = after.active_order_ids.clone();
+                    // Terminal evidence stays at the historical decision cut.
+                    context.unsettled_terminal_ids = OnceLock::new();
                     context.commands = after.commands.clone();
                     context.pending_command_index = after.pending_command_index.clone();
                     context.clock_ns = proposal.now_ns;
@@ -6994,6 +7025,7 @@ impl Replay {
         // Rebuild and verify them once before any restored value is queried.
         checkpoint.state.pending_command_index();
         checkpoint.state.active_order_ids();
+        checkpoint.state.unsettled_terminal_ids();
         if let Some(artifact) = &checkpoint.state.continuous {
             artifact.validate()?;
             checkpoint.state.check_artifact_contract(artifact)?;
