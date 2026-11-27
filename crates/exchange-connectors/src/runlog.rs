@@ -2231,7 +2231,6 @@ pub fn note_step(log: &RunLog, step: &crate::session::Step, state: &mm_core::eng
     };
     let reason = match intent.status {
         S::Rejected => Reason::CommandRejected,
-        S::DefinitivelyRejected => Reason::CommandDefinitivelyRejected,
         S::Unknown => Reason::CommandUnknown,
         _ => return,
     };

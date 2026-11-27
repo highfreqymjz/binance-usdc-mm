@@ -247,6 +247,15 @@ fn parse_state(header: &Header, body: &[u8]) -> std::result::Result<State, Refus
             .budget
             .ready,
     ] = header.requests_ready;
+    if let Some(opening) = &state.operating_opening
+        && let Some(anchor) = &opening.wal_anchor
+        && (anchor.sequence < 2
+            || anchor.sequence > header.sequence
+            || parse_hex(&anchor.chain_sha256).is_none()
+            || (anchor.sequence == header.sequence && anchor.chain_sha256 != header.chain_hash))
+    {
+        return Err(invalid("checkpoint operating opening disagrees with its WAL anchor"));
+    }
     // Anything the state does not deserialize faithfully shows up here.
     if serde_json::to_vec(&state).map_err(|e| invalid(&err(e)))? != body
         || state.sequence != header.state_sequence
@@ -289,44 +298,15 @@ pub fn load_checked(path: &Path) -> std::result::Result<Checkpoint, Refusal> {
     })
 }
 
-/// Durability steps of `write_with`, each reported after it is done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
-    /// Temporary file created, empty.
-    Created,
-    /// Half of the bytes written to the temporary file.
-    Partial,
-    /// Every byte written, not yet fsynced.
-    Written,
-    /// Temporary file fsynced.
-    Synced,
-    /// Renamed to its checkpoint name.
-    Renamed,
-    /// Directory fsynced: the checkpoint is durable.
-    DirectorySynced,
-    /// Older checkpoints removed (engine).
-    Pruned,
-    /// Covered journal segments archived (engine).
-    Archived,
-}
-
 fn temporary(target: &Path) -> PathBuf {
     let mut temporary = target.to_path_buf().into_os_string();
     temporary.push(".tmp");
     PathBuf::from(temporary)
 }
 
-/// Write `bytes` as the checkpoint of `journal` at `sequence`. `step` runs
-/// after each step; an error from it stops the write there, as a crash
-/// would. A stale temporary file from an earlier attempt is replaced. The
-/// temporary file is locked while it is written, so a concurrent offline
-/// writer and `remove_stale_temporaries` never take each other's file.
-pub fn write_with(
-    journal: &Path,
-    sequence: u64,
-    bytes: &[u8],
-    step: &mut dyn FnMut(Step) -> Result<()>,
-) -> Result<PathBuf> {
+/// Write the checkpoint of `journal` at `sequence` durably. Hold the temporary
+/// file lock through the rename and directory sync.
+pub(crate) fn write(journal: &Path, sequence: u64, bytes: &[u8]) -> Result<PathBuf> {
     let target = path(journal, sequence);
     let temporary = temporary(&target);
     let mut options = OpenOptions::new();
@@ -342,18 +322,10 @@ pub fn write_with(
     file.try_lock()
         .map_err(|e| format!("checkpoint temporary file held by another writer: {e}"))?;
     file.set_len(0).map_err(err)?;
-    step(Step::Created)?;
-    let half = bytes.len() / 2;
-    file.write_all(&bytes[..half]).map_err(err)?;
-    step(Step::Partial)?;
-    file.write_all(&bytes[half..]).map_err(err)?;
-    step(Step::Written)?;
+    file.write_all(bytes).map_err(err)?;
     file.sync_all().map_err(err)?;
-    step(Step::Synced)?;
     std::fs::rename(&temporary, &target).map_err(err)?;
-    step(Step::Renamed)?;
     sync_directory(directory(&target))?;
-    step(Step::DirectorySynced)?;
     Ok(target)
 }
 

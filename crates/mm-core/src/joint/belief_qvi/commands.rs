@@ -1,5 +1,5 @@
 //! Stable per-command physical effects and explicit transport across catalogs.
-use super::super::parametric::{CatalogCommandAction, CatalogOrderRef};
+use super::super::parametric::{CatalogCommand, CatalogCommandAction, CatalogOrderRef};
 use super::*;
 use std::collections::BTreeSet;
 
@@ -518,7 +518,7 @@ impl JointBranch {
         self.command_effects = effects;
         Ok(())
     }
-    pub(super) fn slot_price(&self, law: &JointLaw, slot: usize) -> Result<f64> {
+    fn slot_price(&self, law: &JointLaw, slot: usize) -> Result<f64> {
         if let Some(params) = &law.fifo
             && let Some(binding) = self.order_keys.get(slot).and_then(Option::as_ref)
             && let Some(ticks) = params.order_ticks(binding.price_atoms)?
@@ -550,8 +550,12 @@ impl JointBranch {
         }
         Ok(price)
     }
-    fn ordered_prices(&self, law: &JointLaw, side: i8) -> Result<Vec<(usize, f64, u64)>> {
-        let (_, commands) = self.orders_and_commands(law)?;
+    fn ordered_prices(
+        &self,
+        law: &JointLaw,
+        side: i8,
+        commands: &[CatalogCommand],
+    ) -> Result<Vec<(usize, f64, u64)>> {
         let mut orders = Vec::new();
         for (slot, binding) in self.order_keys.iter().enumerate() {
             let Some(binding) = binding else { continue };
@@ -574,65 +578,46 @@ impl JointBranch {
         Ok(orders)
     }
 
-    fn fifo_order(&self, law: &JointLaw, side: i8) -> Result<Vec<usize>> {
-        Ok(self.ordered_prices(law, side)?.into_iter().map(|(slot, _, _)| slot).collect())
-    }
-
     pub(super) fn resting_positions(
         &self, law: &JointLaw, params: &super::super::market::FifoParameters,
-        side: i8, theta: usize,
+        side: i8,
     ) -> Result<Vec<SweepPosition>> {
-        use super::super::{market::RestingSweepOrder, parametric::{SideState, physical_quantity}};
-        let (sides, _) = self.orders_and_commands(law)?;
-        let touch = self.state.coordinates[params.touch_axes[usize::from(side > 0)]];
-        let mut orders = Vec::new();
-        let mut keys = Vec::new();
-        for (slot, price, _) in self.ordered_prices(law, side)? {
-            let state = sides.get(slot).ok_or("FIFO order terms absent")?.1;
-            let SideState::Order { reduce_only, .. } = state else {
-                return Err("FIFO order has no physical quantity".into());
-            };
-            let effective = self.commands.iter().enumerate().position(|(index, command)| {
-                self.command_effects[index] == CommandEffect::Effective
-                    && command.result.is_some() && command.result == self.order_keys[slot]
-            });
-            let (remaining, command) = physical_quantity(state, effective, effective.is_some());
-            if remaining == 0 { continue; }
-            let distance = (f64::from(side) * (touch - price)).round().clamp(0.0, params.depth_ahead.len() as f64) as usize;
-            orders.push(RestingSweepOrder { distance, remaining, reduce_only });
-            keys.push((slot, command));
-        }
-        let positions = params.positions(side, self.inventory_lots(law)?, &orders, theta)?;
-        Ok(keys.into_iter().zip(positions).map(|((slot, command), (ahead, remaining))|
-            SweepPosition { slot, command, ahead, remaining }
-        ).collect())
+        self.sweep_positions(law, params, side, None)
     }
 
-    /// The FIFO positions an observed public aggregate trade can serve
-    /// (final design §4, §5.2). A Binance aggregate trade executes at one
-    /// price, so it is served only by this side's orders resting exactly at
-    /// that price; orders at any other price take nothing from it. Ahead of
-    /// them is that price level's own external queue (the released queue
-    /// hypothesis at the order's distance), not the depth of better levels:
-    /// better prices were consumed by earlier aggregate messages or are not
-    /// part of this one. Own orders at the price share the service in their
-    /// time priority.
+    /// An observed aggregate applies only to the orders at the reported price.
     pub(super) fn observed_trade_positions(
         &self, law: &JointLaw, params: &super::super::market::FifoParameters,
-        side: i8, theta: usize, price_ticks: i64,
+        side: i8, price_ticks: i64,
     ) -> Result<Vec<SweepPosition>> {
-        use super::super::parametric::{SideState, physical_quantity};
-        let (sides, _) = self.orders_and_commands(law)?;
-        let touch = self.state.coordinates[params.touch_axes[usize::from(side > 0)]];
-        let queue = params.queues.get(theta).ok_or("FIFO queue hypothesis absent")?;
+        self.sweep_positions(law, params, side, Some(price_ticks))
+    }
+
+    fn sweep_positions(
+        &self,
+        law: &JointLaw,
+        params: &super::super::market::FifoParameters,
+        side: i8,
+        trade_price_ticks: Option<i64>,
+    ) -> Result<Vec<SweepPosition>> {
+        use super::super::{
+            market::{FifoQueue, fifo_positions},
+            parametric::{OrderPending, SideState, physical_quantity},
+        };
+        let side_index = usize::from(side > 0);
+        let (sides, descriptors) = self.orders_and_commands(law)?;
+        let touch = self.state.coordinates[params.touch_axes[side_index]];
+        let depth = &params.cumulative_depth_lots[side_index];
+        let ordered = self.ordered_prices(law, side, descriptors)?;
+        let isolated = ordered.len() == 1;
         let mut orders = Vec::new();
         let mut keys = Vec::new();
-        for (slot, price, _) in self.ordered_prices(law, side)? {
-            if price.round() as i64 != price_ticks {
+        for (slot, price, priority) in ordered {
+            if trade_price_ticks.is_some_and(|ticks| price.round() as i64 != ticks) {
                 continue;
             }
             let state = sides.get(slot).ok_or("FIFO order terms absent")?.1;
-            let SideState::Order { reduce_only, .. } = state else {
+            let SideState::Order { total_lots, pending, reduce_only, .. } = state else {
                 return Err("FIFO order has no physical quantity".into());
             };
             let effective = self.commands.iter().enumerate().position(|(index, command)| {
@@ -640,27 +625,70 @@ impl JointBranch {
                     && command.result.is_some() && command.result == self.order_keys[slot]
             });
             let (remaining, command) = physical_quantity(state, effective, effective.is_some());
-            if remaining == 0 { continue; }
-            let distance = (f64::from(side) * (touch - price)).round().clamp(0.0, params.depth_ahead.len() as f64) as usize;
-            let external = *queue.get(distance).ok_or("FIFO queue hypothesis absent")?;
+            if remaining == 0 {
+                continue;
+            }
+            let distance = (f64::from(side) * (touch - price)).round()
+                .clamp(0.0, depth.len().saturating_sub(1) as f64) as usize;
+            let before_join = distance.checked_sub(1).map_or(0, |index| depth[index]);
+            let better = if trade_price_ticks.is_some() { 0 } else { before_join };
+            let prior_ahead = *depth.get(distance).ok_or("FIFO join depth absent")? - before_join;
+            let mut point = self.fifo_queue[side_index].filter(|point| {
+                isolated && !reduce_only && point.priority == priority
+                    && point.remaining() == remaining
+            });
+            if point.is_none() && isolated && !reduce_only {
+                let original = match pending {
+                    OrderPending::Resting => Some(total_lots),
+                    OrderPending::Place(_) | OrderPending::Amend { .. } if effective.is_some() => {
+                        Some(remaining)
+                    }
+                    _ => None,
+                };
+                if let Some(original) = original {
+                    let tail = if remaining < original {
+                        remaining
+                    } else {
+                        remaining.checked_add(prior_ahead).ok_or("FIFO distance overflow")?
+                    };
+                    point = Some(FifoQueue { priority, original, tail, tail_lower: None });
+                }
+            }
+            let ahead = point.map_or(prior_ahead, FifoQueue::ahead);
+            let external = ahead.checked_add(better).ok_or("external queue volume overflow")?;
             orders.push(Ok((external, remaining, reduce_only)));
-            keys.push((slot, command));
+            keys.push((slot, command, better, point));
         }
-        let positions = super::super::market::fifo_positions(side, self.inventory_lots(law)?, orders)?;
-        Ok(keys.into_iter().zip(positions).map(|((slot, command), (ahead, remaining))|
-            SweepPosition { slot, command, ahead, remaining }
+        let positions = fifo_positions(side, self.inventory_lots(law)?, orders)?;
+        Ok(keys.into_iter().zip(positions).map(
+            |((slot, command, better, point), (ahead, remaining))| SweepPosition {
+                slot, command, ahead, remaining, better, point,
+            }
         ).collect())
     }
 
-    fn matches_fifo(&self, law: &JointLaw, guard: &[usize], ordered: &mut [Option<Vec<usize>>; 2]) -> Result<bool> {
-        let Some(first) = guard.first() else { return Ok(true) };
-        let Some(order) = self.order_keys.get(*first).and_then(Option::as_ref) else { return Ok(false) };
-        let index = usize::from(order.side > 0);
-        if ordered[index].is_none() {
-            ordered[index] = Some(self.fifo_order(law, order.side)?);
+    pub(super) fn advance_fifo_queue(
+        &mut self,
+        side: i8,
+        positions: &[SweepPosition],
+        lower: i64,
+        upper: Option<i64>,
+    ) {
+        if positions.is_empty() {
+            return;
         }
-        Ok(ordered[index].as_deref() == Some(guard))
+        self.fifo_queue[usize::from(side > 0)] = match positions {
+            [position] => position.point
+                .map(|point| point.serve(
+                    lower.saturating_sub(position.better).max(0),
+                    upper.map(|quantity| quantity.saturating_sub(position.better).max(0)),
+                ))
+                .filter(|point| point.remaining() > 0
+                    && self.order_priority.contains(&Some(point.priority))),
+            _ => None,
+        };
     }
+
     pub(super) fn validate_commands(&self, law: &JointLaw) -> Result<()> {
         let (_, descriptors) = self.orders_and_commands(law)?;
         if self.commands.len() != descriptors.len()
@@ -681,6 +709,19 @@ impl JointBranch {
         for priority in self.order_priority.iter().flatten() {
             if *priority >= self.next_priority || !priorities.insert(*priority) {
                 return Err("invalid physical order priority".into());
+            }
+        }
+        for (side_index, point) in self.fifo_queue.iter().enumerate() {
+            let Some(point) = point else { continue };
+            let owns_priority = self.order_priority.iter().zip(&self.order_keys)
+                .any(|(priority, order)| {
+                    *priority == Some(point.priority)
+                        && order.as_ref().is_some_and(|order| usize::from(order.side > 0) == side_index)
+                });
+            if point.original <= 0 || point.tail <= 0 || !owns_priority
+                || point.tail_lower.is_some_and(|lower| lower < point.original || lower >= point.tail)
+            {
+                return Err("invalid isolated FIFO coordinate".into());
             }
         }
         let mut identities = BTreeSet::new();
@@ -739,11 +780,16 @@ impl JointBranch {
         }
         let (sides, commands) = self.orders_and_commands(law)?;
         let action = &commands.get(command).ok_or("activated command absent")?.action;
+        let maker_side = match action {
+            CatalogCommandAction::Post { side, .. } | CatalogCommandAction::Amend { side, .. } => Some(*side),
+            _ => None,
+        };
         if let Some(slot) = execution_slot(sides, action.order())? {
             match action {
-                CatalogCommandAction::Post { .. }
-                | CatalogCommandAction::Amend { .. }
-                | CatalogCommandAction::Reduce { .. } => {
+                CatalogCommandAction::Post { side, .. }
+                | CatalogCommandAction::Amend { side, .. }
+                | CatalogCommandAction::Reduce { side, .. } => {
+                    self.fifo_queue[usize::from(*side > 0)] = None;
                     self.order_priority[slot] = Some(self.next_priority);
                     self.next_priority = self
                         .next_priority
@@ -751,10 +797,19 @@ impl JointBranch {
                         .ok_or("physical order priority overflow")?;
                     self.order_keys[slot] = self.commands[command].result.clone();
                 }
-                CatalogCommandAction::Cancel { .. } => self.order_priority[slot] = None,
+                CatalogCommandAction::Cancel { side, .. } => {
+                    self.fifo_queue[usize::from(*side > 0)] = None;
+                    self.order_priority[slot] = None;
+                }
             }
         }
         self.command_effects[command] = CommandEffect::Effective;
+        if let (Some(side), Some(params)) = (maker_side, &law.fifo) {
+            let positions = self.resting_positions(law, params, side)?;
+            if let [position] = positions.as_slice() {
+                self.fifo_queue[usize::from(side > 0)] = position.point;
+            }
+        }
         if let (Some(contract), Some(risk)) = (&law.path_risk, &mut self.path_risk) {
             risk.apply_physical_jump(
                 contract,
@@ -814,6 +869,9 @@ impl JointBranch {
                     .ok_or_else(|| "priority transport index absent".into()),
             })
             .collect::<Result<_>>()?;
+        self.fifo_queue = source.fifo_queue.map(|queue| {
+            queue.filter(|queue| self.order_priority.contains(&Some(queue.priority)))
+        });
         self.next_priority = source.next_priority;
         Ok(())
     }
@@ -824,77 +882,17 @@ pub(super) struct SweepPosition {
     pub(super) command: Option<usize>,
     pub(super) ahead: i64,
     pub(super) remaining: i64,
+    better: i64,
+    point: Option<super::super::market::FifoQueue>,
 }
 
-/// Sparse lookup for point propagation. The branch determines the price/time
-/// ordering. Rows of all other orderings are unreachable at this point.
-#[derive(Debug, Default)]
-pub(super) struct FifoRows {
-    universal: Vec<usize>,
-    sides: [std::collections::HashMap<Vec<usize>, Vec<usize>>; 2],
-}
-
-impl FifoRows {
-    fn new(law: &JointLaw, mode: usize, flow: &FlowSpec) -> Self {
-        let mut rows = Self::default();
-        for (index, mark) in flow.observations.iter().enumerate() {
-            let physical = law.physical_event(mode, &flow.id, &mark.label);
-            if law.fifo.as_ref().is_some_and(|p| p.flow == flow.id) && physical.is_some_and(|(_, row)| row.sweep.is_some()) { continue; }
-            if let Some((_, binding)) = physical
-                && let Some(&first) = binding.priority_guard.first()
-            {
-                let side = law.catalog[mode].sides[first].0;
-                rows.sides[usize::from(side > 0)].entry(binding.priority_guard.clone())
-                    .or_default().push(index);
-            } else {
-                rows.universal.push(index);
-            }
-        }
-        rows
-    }
-}
-
-impl Model {
-    pub(super) fn point_mark_indices(&self, law: &JointLaw, branch: &JointBranch, flow: &FlowSpec) -> Result<Vec<usize>> {
-        let mode = branch.state.mode;
-        if law.cache.validated.get() != Some(&(self as *const Model as usize)) {
-            let mut fifo = [None, None];
-            let mut indices = Vec::new();
-            for (index, mark) in flow.observations.iter().enumerate() {
-                if law.fifo.as_ref().is_some_and(|p| p.flow == flow.id) && law.physical_event(mode, &flow.id, &mark.label).is_some_and(|(_, row)| row.sweep.is_some()) { continue; }
-                if self.mark_enabled_with_fifo(law, branch, &flow.id, &mark.label, &mut fifo)? {
-                    indices.push(index);
-                }
-            }
-            return Ok(indices);
-        }
-
-        let groups = {
-            let mut cache = law.cache.point_rows.lock().unwrap_or_else(|e| e.into_inner());
-            cache.entry((mode, flow.id.clone()))
-                .or_insert_with(|| std::sync::Arc::new(FifoRows::new(law, mode, flow))).clone()
-        };
-        let mut candidates = groups.universal.clone();
-        for (side, indexed) in [-1, 1].into_iter().zip(&groups.sides) {
-            if !indexed.is_empty() {
-                let order = branch.fifo_order(law, side)?;
-                if let Some(indices) = indexed.get(&order) {
-                    candidates.extend_from_slice(indices);
-                }
-            }
-        }
-        candidates.sort_unstable();
-        let mut enabled = Vec::with_capacity(candidates.len());
-        for index in candidates {
-            let label = &flow.observations[index].label;
-            let active = match law.physical_event(mode, &flow.id, label) {
-                Some((_, row)) => branch.effect_matches(&row.effect_guard)?
-                    && law.price_guards_match(mode, &branch.state.coordinates, &row.price_guard)?,
-                None => self.joint_mark_enabled(law, branch, &flow.id, label)?,
-            };
-            if active { enabled.push(index); }
-        }
-        Ok(enabled)
+impl SweepPosition {
+    pub(super) fn uncertain_fill(&self, lower: i64, upper: Option<i64>) -> bool {
+        self.point.is_some_and(|queue| {
+            let service = |quantity: i64| quantity.saturating_sub(self.better).max(0);
+            let (least, most) = queue.fill_bounds(service(lower), upper.map(service));
+            least != most
+        })
     }
 }
 
@@ -906,15 +904,9 @@ impl Model {
         flow: &str,
         label: &str,
     ) -> Result<bool> {
-        self.mark_enabled_with_fifo(law, branch, flow, label, &mut [None, None])
-    }
-
-    pub(super) fn mark_enabled_with_fifo(&self, law: &JointLaw, branch: &JointBranch,
-        flow: &str, label: &str, ordered: &mut [Option<Vec<usize>>; 2]) -> Result<bool> {
         if let Some((_, event)) = law.physical_event(branch.state.mode, flow, label)
         {
             return Ok(branch.effect_matches(&event.effect_guard)?
-                && branch.matches_fifo(law, &event.priority_guard, ordered)?
                 && law.price_guards_match(
                     branch.state.mode,
                     &branch.state.coordinates,
@@ -1217,7 +1209,7 @@ pub(super) fn common_command_transport(
     known_coordinates: &[f64],
     new_indices: &[usize],
 ) -> Result<(super::super::parametric::CatalogTransport, Reset)> {
-    use super::super::parametric::{CatalogCommand, SideState};
+    use super::super::parametric::SideState;
     use crate::engine::CommandStatus;
     let source_catalog = &transport.state;
     if source_catalog.sides.len() != source_orders.len() || source_catalog.commands.len() != source_commands.len() {

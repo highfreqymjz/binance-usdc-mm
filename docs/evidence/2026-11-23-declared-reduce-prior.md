@@ -1,6 +1,6 @@
 # 声明的 Reduce-only IOC 结果律（先验，无实证）
 
-> 历史归档。下文保留当时的版本、命令与实测结果。当前系统按[最终设计](../FINAL_SYSTEM_DESIGN.md)运行，历史流程不进入部署或验收。
+> 历史归档。下文保留当时的版本、命令与实测结果。当前目标见[最终设计](../FINAL_SYSTEM_DESIGN.md)，实现进度以[实现状态](../IMPLEMENTATION_STATUS.md)为准。
 
 用途：让完整生命周期（Hawkes → 联合后验 → QVI）能在**不发单的 Shadow** 中对带仓状态求值。`joint.reduce.evidence_sha256` 是本文件的 SHA-256，只表示「参数出自这份声明」，**不是统计证据，也不是任何下单或减仓资格**。
 

@@ -1,0 +1,227 @@
+"""Read-only, run on the Linux target as a user with access to the Shadow socket."""
+import argparse
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+
+def snapshot(path, binary, group):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(3)
+        client.connect(str(path))
+        pid, _, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        process = Path("/proc") / str(pid)
+        groups = (process / "cgroup").read_text().splitlines()
+        if not any(line.split(":", 2)[-1] == group for line in groups):
+            raise ValueError("status socket peer is outside the Shadow unit")
+        if not (process / "exe").samefile(binary):
+            raise ValueError("running Shadow executable differs from selected release")
+        client.sendall(b'{"kind":"get_status"}\n')
+        with client.makefile("rb") as reader:
+            raw = reader.readline(4 * 1024 * 1024)
+        if not raw.endswith(b"\n"):
+            raise ValueError("incomplete or oversized status reply")
+        reply = json.loads(raw)
+        if reply.get("ok") is not True:
+            raise ValueError(reply.get("error", "status unavailable"))
+        return pid, reply["published_ns"], reply["status"], reply["runtime"]
+
+
+def counter_delta(first, last):
+    keys = first.keys() | last.keys()
+    changes = {key: last.get(key, 0) - first.get(key, 0) for key in sorted(keys)}
+    if any(change < 0 for change in changes.values()):
+        raise ValueError("runtime counter went backwards during observation")
+    return changes
+
+
+def ratio(count, total):
+    return count / total if total else None
+
+
+def window_metrics(first, last, elapsed_ns, lags):
+    counters = ("ingress_records", "shed_records", "decision_opportunities",
+                "started_evaluations", "superseded_snapshots")
+    runtime = counter_delta({key: first[key] for key in counters},
+                            {key: last[key] for key in counters})
+    start_shadow, end_shadow = first["shadow"], last["shadow"]
+    if start_shadow is None or end_shadow is None:
+        raise ValueError("peer did not publish Shadow evaluation counters")
+    blockers = counter_delta(start_shadow["first_blockers"], end_shadow["first_blockers"])
+    shadow = counter_delta(
+        {key: value for key, value in start_shadow.items() if key != "first_blockers"},
+        {key: value for key, value in end_shadow.items() if key != "first_blockers"},
+    )
+    seconds = elapsed_ns / 1_000_000_000
+    lag_samples = [lag for lag in lags if lag is not None]
+    midpoint = len(lag_samples) // 2
+    lag_change = None
+    if midpoint:
+        early, late = lag_samples[:midpoint], lag_samples[-midpoint:]
+        lag_change = round(sum(late) / midpoint - sum(early) / midpoint)
+    return {
+        **runtime,
+        **shadow,
+        "elapsed_seconds": seconds,
+        "ingress_per_second": runtime["ingress_records"] / seconds,
+        "completed_evaluations_per_second": shadow["completed"] / seconds,
+        "sampled_ingress_lag_ns": {
+            "samples": len(lag_samples),
+            "maximum": max(lag_samples, default=None),
+            "late_minus_early_mean": lag_change,
+        },
+        "first_blockers": {key: count for key, count in blockers.items() if count},
+        "represented_comparison_ratio": ratio(
+            shadow["represented_comparisons"], shadow["checked_post_decisions"]),
+        "conditional_represented_comparison_ratio": ratio(
+            shadow["conditional_represented_comparisons"],
+            shadow["conditional_checked_post_decisions"]),
+        "qualified_comparison_ratio": ratio(
+            shadow["qualified_comparisons"], shadow["checked_post_decisions"]),
+        "qualified_operating_strategy_ratio": ratio(
+            shadow["qualified_operating_strategies"], shadow["checked_post_decisions"]),
+    }
+
+
+def compare_windows(previous, report):
+    if previous["unit"] != report["unit"] or previous["window_seconds"] != report["window_seconds"]:
+        raise ValueError("comparison requires the same unit and requested window length")
+    if previous["measurement_schema"] != report["measurement_schema"]:
+        raise ValueError("comparison requires the same measurement schema")
+    old, new = previous["metrics"], report["metrics"]
+    keys = ("ingress_per_second", "completed_evaluations_per_second",
+            "represented_comparison_ratio", "conditional_represented_comparison_ratio",
+            "qualified_comparison_ratio", "qualified_operating_strategy_ratio")
+    return {
+        "previous_release": previous["release"],
+        "changes": {
+            key: new[key] - old[key] if new[key] is not None and old[key] is not None else None
+            for key in keys
+        },
+        "first_blocker_count_changes": {
+            key: new["first_blockers"].get(key, 0) - old["first_blockers"].get(key, 0)
+            for key in sorted(old["first_blockers"].keys() | new["first_blockers"].keys())
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("instance")
+    parser.add_argument("--expected-release")
+    parser.add_argument("--compare", type=Path, help="previous JSON report from the same unit")
+    parser.add_argument("--require-qualified-comparison", action="store_true")
+    parser.add_argument("--seconds", type=int, default=20, help="observation window in seconds")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", args.instance) or args.seconds < 1:
+        parser.error("invalid instance or observation window")
+    unit = "mm-shadow@" + args.instance + ".service"
+    report = {
+        "unit": unit,
+        "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "window_seconds": args.seconds,
+        "measurement_schema": "shadow-keep-post-v2",
+    }
+    try:
+        release = Path("/opt/mm/current").resolve(strict=True)
+        manifest = (release / "manifest.json").read_bytes()
+        if hashlib.sha256(manifest).hexdigest() != release.name:
+            raise ValueError("selected release manifest digest mismatch")
+        report.update(release=release.name, source_commit=json.loads(manifest)["source_commit"])
+        if args.expected_release and release.name != args.expected_release:
+            raise ValueError("selected release differs from deployment")
+        group = subprocess.check_output(["systemctl", "show", unit, "-p", "ControlGroup", "--value"],
+                                        text=True, timeout=5).strip()
+        if not group.startswith("/") or group == "/":
+            raise ValueError("Shadow unit has no running cgroup")
+        path = Path("/var/lib/mm") / args.instance / "status.sock"
+        binary = release / "bin/exchange-connectors"
+        deadline = time.monotonic() + args.seconds
+        first = None
+        lags = []
+        last_publication = None
+        last_ingress_records = None
+        model_hashes = set()
+        while True:
+            try:
+                pid, published_ns, status, runtime = snapshot(path, binary, group)
+                if last_publication is not None and published_ns < last_publication:
+                    raise RuntimeError("status publication clock went backwards")
+                if runtime["ingress_records"] != last_ingress_records:
+                    lags.append(runtime["last_ingress_lag_ns"])
+                    last_ingress_records = runtime["ingress_records"]
+                last_publication = published_ns
+                seq = status["sequence"]
+                model_hash = status.get("continuous_model_hash")
+                if model_hash is not None:
+                    model_hashes.add(model_hash)
+                if first is None:
+                    first = (pid, seq, published_ns, runtime)
+                    report["first_sequence"] = seq
+                    report["first_book"] = [status["book_epoch"], status["book_sequence"]]
+                if pid != first[0] or seq < report.get("last_sequence", first[1]):
+                    raise RuntimeError("Shadow restarted or sequence went backwards during observation")
+                decision = status.get("last_decision_error_report") or {}
+                comparison = decision.get("root_comparison") or {}
+                candidates = comparison.get("candidates")
+                report.update(pid=pid, last_sequence=seq, book_valid=status["book_valid"],
+                              candidate_count=None if candidates is None else len(candidates),
+                              chosen_candidate=decision.get("chosen_candidate"),
+                              model_hash=status.get("continuous_model_hash"),
+                              model_version=status.get("model_version"), model_fault=status.get("model_fault"),
+                              model_unavailable=status.get("model_unavailable"),
+                              missing_public_sources=status.get("missing_public_sources"),
+                              halt_reasons=status.get("halt_reasons"),
+                              readiness=status.get("readiness_disposition"))
+                report["last_book"] = [status["book_epoch"], status["book_sequence"]]
+                report.pop("sample_error", None)
+            except (OSError, ValueError) as error:
+                report.setdefault("first_sample_error", str(error))
+                report["sample_error"] = str(error)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(1, remaining))
+        if Path("/opt/mm/current").resolve(strict=True) != release:
+            raise ValueError("selected release changed during observation")
+        if "sample_error" in report:
+            raise ValueError(report["sample_error"])
+        report["sampled_model_hashes"] = sorted(model_hashes)
+        if last_publication <= first[2]:
+            raise ValueError("no observed status publication advancement")
+        report["metrics"] = window_metrics(first[3], runtime, last_publication - first[2], lags)
+        metrics = report["metrics"]
+        if metrics["qualified_operating_strategies"]:
+            report["economic_result"] = "qualified_operating_strategy_observed"
+        elif metrics["qualified_comparisons"]:
+            report["economic_result"] = "qualified_comparison_observed"
+        else:
+            report["economic_result"] = "no_qualified_comparison_observed"
+        if args.compare:
+            report["comparison"] = compare_windows(json.loads(args.compare.read_text()), report)
+        if report["last_sequence"] <= report["first_sequence"]:
+            raise ValueError("no observed fact sequence advancement")
+        if report["first_book"] == report["last_book"]:
+            raise ValueError("no observed public book update")
+        if not report["book_valid"] or report["missing_public_sources"]:
+            raise ValueError("public book or source coverage incomplete")
+        if report["model_fault"] or report["model_unavailable"] or report["model_version"] is None:
+            raise ValueError("model unavailable; inspect model fields and Learner journal")
+        report["result"] = "observed_progress"
+        if args.require_qualified_comparison and not report["metrics"]["qualified_comparisons"]:
+            raise ValueError("no Keep/Post pair with qualified Maker, profit difference and path risk")
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        report.update(result="unverified", reason=str(error))
+    print(json.dumps(report, ensure_ascii=False))
+    return 0 if report["result"] == "observed_progress" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -7,13 +7,8 @@ rust-version = "1.94"
 [features]
 default = ["live-orders"]
 live-orders = []
-# Operator CLI entries, reports and benches. The model builder itself
-# (export, calibration, release construction) is part of the service: the
-# model lifecycle runs it in process (final design, adaptive lifecycle).
-offline-tools = []
-
 [dependencies]
-mm-core = { path = "../mm-core", default-features = false, features = ["offline-model-tools"] }
+mm-core = { path = "../mm-core" }
 hmac = "0.12"
 libc = "0.2"
 base64 = "0.22"

@@ -8,8 +8,6 @@ pub mod auth;
 pub mod execution;
 pub mod fees;
 pub mod instrument;
-#[cfg(feature = "offline-tools")]
-pub mod learning_report;
 pub mod learning_store;
 pub mod market;
 pub mod network;
@@ -181,13 +179,7 @@ pub mod evidence_report;
 /// Automatic model lifecycle: warm-up, activation, retirement and upgrade of
 /// the one joint model, run in process on committed real evidence.
 pub mod model_lifecycle;
-/// Out-of-time prequential diagnostic comparison of two model lineages on the
-/// same real observations.
-#[cfg(feature = "offline-tools")]
-pub mod prequential;
 pub mod release_builder;
 /// Fit of a `ReleaseBuild` from an exported dataset.
 pub mod release_calibration;
-/// Export of observed sequences from a real evidence WAL through the
-/// production Session (warm-up / release build).
 pub mod training_export;

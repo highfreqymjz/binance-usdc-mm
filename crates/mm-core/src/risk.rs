@@ -67,14 +67,21 @@ impl Serialize for GrossQuantityLimit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {
-    /// Normalized exponential utility and its authorization reference equity.
-    pub utility: crate::joint::wealth::CapitalUtility,
+    /// Authorization equity anchor for the persistent loss budget.
+    pub loss_reference_equity_product_atoms: i128,
     /// Selects whether operating capital follows reconciled account equity or
     /// is capped by a separately authorized dedicated amount.
     pub capital_authorization: CapitalAuthorization,
     pub protected_product_atoms: i128,
     pub maximum_loss_product_atoms: i128,
-    /// Optional additional net exposure limit on migrated utility mandates.
+    /// Initial operating commitments for ordinary risk-increasing decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub economic_limits: Option<EconomicLimits>,
+    /// Approves starting the operating period at the first complete flat
+    /// reconciliation begun on or after this time and completed before T.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operating_start_not_before_ns: Option<u64>,
+    /// Optional additional net exposure limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_absolute_quantity_atoms: Option<i64>,
     pub experiment_loss_product_atoms: i128,
@@ -106,6 +113,13 @@ pub struct RiskMandate {
     /// never economically qualified market making. Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identification: Option<IdentificationScope>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EconomicLimits {
+    pub minimum_net_profit_atoms: i128,
+    pub maximum_loss_touch_probability: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,14 +162,24 @@ pub struct QuoteSides {
 }
 impl RiskMandate {
     pub fn validate(&self) -> Result<()> {
-        self.utility.validate()?;
         if self.provenance.is_empty()
             || self
                 .capital_authorization
                 .dedicated_limit()
                 .is_some_and(|limit| limit <= 0)
+            || self.loss_reference_equity_product_atoms <= 0
             || self.protected_product_atoms < 0
             || self.maximum_loss_product_atoms <= 0
+            || self.economic_limits.is_some_and(|limits| {
+                limits.minimum_net_profit_atoms < 0
+                    || !(0.0..=1.0).contains(&limits.maximum_loss_touch_probability)
+            })
+            || self.operating_start_not_before_ns.is_some_and(|start| {
+                self.economic_limits.is_none() || self.expires_ns.is_none_or(|end| start >= end)
+            })
+            || self.loss_reference_equity_product_atoms
+                .checked_sub(self.protected_product_atoms)
+                .is_none_or(|available| available < self.maximum_loss_product_atoms)
             || self.max_absolute_quantity_atoms.is_some_and(|net| net <= 0)
             || self.experiment_loss_product_atoms < 0
             || self
@@ -453,12 +477,6 @@ impl PathRiskContract {
                 .mandate
                 .expires_ns
                 .is_none_or(|t| t <= self.time_origin_ns)
-            || self
-                .mandate
-                .utility
-                .reference_equity_product_atoms
-                .checked_sub(self.mandate.protected_product_atoms)
-                .is_none_or(|equity| equity < self.mandate.maximum_loss_product_atoms)
         {
             return Err("invalid physical path risk contract".into());
         }
@@ -819,8 +837,7 @@ impl PathRiskState {
             && (self.at_seconds == 0.0 || self.physical_coordinate_tube.is_some())
     }
     fn resources_clear(&self) -> bool {
-        self.first_hits.is_empty()
-            && !self.continuous_path_unknown
+        !self.continuous_path_unknown
             && !self.boundary_unknown
             && !self.wealth_unknown
             && self.wealth.is_some()
@@ -832,7 +849,15 @@ impl PathRiskState {
     /// `Clear` covers the branch prefix only. Terminal policy and support
     /// completeness are separate obligations of the same-kernel traversal.
     pub fn status(&self) -> PathRiskStatus {
-        if self.first_hits.iter().any(|hit| {
+        self.status_for(None)
+    }
+
+    pub(crate) fn status_for(&self, boundary: Option<PathRiskBoundary>) -> PathRiskStatus {
+        let mut hits = self.first_hits.iter().filter(|hit| {
+            boundary.as_ref().is_none_or(|boundary| &hit.boundary == boundary)
+        }).peekable();
+        let recorded = hits.peek().is_some();
+        if hits.any(|hit| {
             self.wealth_hit_history_verified
                 || !matches!(
                     hit.boundary,
@@ -840,7 +865,7 @@ impl PathRiskState {
                 )
         }) {
             PathRiskStatus::Hit
-        } else if !self.has_covered_clock() || !self.resources_clear() {
+        } else if recorded || !self.has_covered_clock() || !self.resources_clear() {
             PathRiskStatus::Unknown
         } else {
             PathRiskStatus::Clear
@@ -888,7 +913,7 @@ impl PathRiskState {
             };
         if let Some(wealth) = self.wealth.filter(|_| !self.wealth_unknown) {
             let loss = sub_interval(
-                contract.money(contract.mandate.utility.reference_equity_product_atoms)?,
+                contract.money(contract.mandate.loss_reference_equity_product_atoms)?,
                 wealth,
             )?;
             self.upper_boundary(
@@ -1030,7 +1055,7 @@ impl PathRiskState {
             let path_wealth = enclosure.whole_path_wealth();
             let floor = contract.money(contract.mandate.protected_product_atoms)?;
             let loss_floor = sub_interval(
-                contract.money(contract.mandate.utility.reference_equity_product_atoms)?,
+                contract.money(contract.mandate.loss_reference_equity_product_atoms)?,
                 contract.money(contract.mandate.maximum_loss_product_atoms)?,
             )?;
             // Check the whole verified tube, including excursions between safe
@@ -1040,7 +1065,10 @@ impl PathRiskState {
                 next.boundary_unknown = true;
             }
         }
-        if self.status() == PathRiskStatus::Clear && next.resources_clear() {
+        if self.status() == PathRiskStatus::Clear
+            && next.first_hits.is_empty()
+            && next.resources_clear()
+        {
             next.covered_through_seconds = Some(next.at_seconds);
         }
         next.validate(contract)?;

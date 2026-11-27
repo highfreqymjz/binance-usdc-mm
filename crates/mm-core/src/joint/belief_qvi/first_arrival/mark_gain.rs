@@ -64,9 +64,6 @@ impl Rates {
         let mut all = Self::zero();
         for mode in modes {
             let f = kernel.model.joint_mode_flow(mode, flow).ok()?;
-            if f.scheduled.is_some() {
-                return None;
-            }
             for theta in 0..kernel.model.hidden_states {
                 domain.select(theta);
                 let r = Self::for_flow(f, mark, kernel.law.catalog[mode].inventory_lots, |v| {

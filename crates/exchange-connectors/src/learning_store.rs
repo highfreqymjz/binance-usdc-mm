@@ -91,6 +91,7 @@ impl CoreBatch {
                             | "cash"
                             | "fill"
                             | "fill_fee"
+                            | "fill_metadata"
                             | "markout"
                             | "markout_unavailable"
                             | "learning_gap"
@@ -507,34 +508,24 @@ impl BatchReader {
 /// before any semantic record is exposed. No pending index is trusted as data.
 pub(crate) struct RecordReader {
     paths: std::vec::IntoIter<PathBuf>,
-    file_count: usize,
     current: Option<(PathBuf, segment::Reader, u64)>,
     records: std::vec::IntoIter<serde_json::Value>,
     batches: BatchReader,
-    hash: Sha256,
     total_bytes: u64,
 }
 impl RecordReader {
     pub(crate) fn open(directory: &Path) -> Result<Self> {
         let paths = files(directory)?;
         Ok(Self {
-            file_count: paths.len(),
             paths: paths.into_iter(),
             current: None,
             records: Vec::new().into_iter(),
             batches: BatchReader::default(),
-            hash: Sha256::new(),
             total_bytes: 0,
         })
     }
-    pub(crate) fn file_count(&self) -> usize {
-        self.file_count
-    }
     pub(crate) fn watermark(&self) -> Option<&CoreWatermark> {
         self.batches.watermark.as_ref()
-    }
-    pub(crate) fn sha256(&self) -> String {
-        format!("{:x}", self.hash.clone().finalize())
     }
     pub(crate) fn next_record(&mut self) -> Result<Option<serde_json::Value>> {
         loop {
@@ -577,7 +568,6 @@ impl RecordReader {
             }
             let batch = serde_json::from_slice(&line)
                 .map_err(|e| format!("{}: invalid learning evidence: {e}", path.display()))?;
-            self.hash.update(&line);
             self.records = self.batches.records(batch)?.into_iter();
         }
     }

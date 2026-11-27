@@ -1,44 +1,9 @@
-//! Offline export of recorded market evidence into observed training
-//! sequences (audit A2). Never connects, authenticates or sends.
-//!
-//! The recording is replayed through the same [`Session`] and kernel the
-//! live service runs (venue adapter, canonical book, health derivation),
-//! with an [`ObservationTap`] recording each committed batch's signature
-//! and content. After every batch the exporter applies the same gates, in
-//! the same order, as the session's model ingestion (`observe_model`):
-//! market inputs present and the book healthy; the release support;
-//! the `delivered` projection; a strictly later clock; the batch signature
-//! mapped by `batch_labels`. A batch that passes becomes one
-//! [`Received`] record carrying the feature values the live kernel would
-//! condition on ([`observed_values`]); the first one is the sequence's
-//! prior. Missing/rejected evidence ends the estimation sequence; the next
-//! sequence has an explicitly separate initial condition. This segmentation
-//! does not claim a live posterior can recover or that missing history is empty.
-//!
-//! What the replay cannot reproduce, stated rather than approximated:
-//! - Clock: the service hands the model its apply time (receive time plus
-//!   queueing); the evidence WAL and the L2 recordings keep only the
-//!   receive time, which the export uses for both.
-//! - Flows: a public recording has no decisions, so every record is
-//!   conditioned on the release's initial flow. That is the live flow only
-//!   while the model has never decided (shadow/public runs). Recordings
-//!   with private evidence are refused.
-//! - Timer ticks (`tick_model`) are not recorded and not exported.
-//! - Errors of the model's own likelihood (an unsupported label in a
-//!   mode) need the model; scoring reports them, the export cannot.
-//!
-//! Synthetic and replayed data are not production evidence: a dataset says
-//! what the recorded public feed looked like, not that any order would
-//! have been filled.
-use crate::{
-    Result,
-    execution::Binding,
-    session::{ObservationTap, Session},
-};
+//! Assemble observed training sequences from committed live evidence.
+use crate::Result;
 use mm_core::{
     contracts::{SupportDomain, delivered},
-    engine::{Config, Engine},
     joint::{
+        hawkes::EventKind,
         observed_training::{
             CoverageEvidence, InitialSnapshot, ReceiptEvidence, Received, Sequence, SourceEncoding,
             SourceStamp,
@@ -485,7 +450,7 @@ impl Dataset {
 
 /// Turns committed batches and the Core state each one left into the
 /// dataset's sequences, receipts and retained wire payloads. It holds no
-/// kernel: [`Exporter`] feeds it from a replay, the model lifecycle
+/// kernel: the model lifecycle
 /// (`model_lifecycle`) from the live session's own committed batches.
 #[derive(Serialize, Deserialize)]
 pub struct Assembler {
@@ -519,41 +484,56 @@ pub struct Assembler {
     coverage: Option<Arc<BTreeMap<Arc<str>, Arc<CoverageEvidence>>>>,
 }
 
-/// What the physical-time public fits read of one accepted record: its end
-/// on the model clock (receive time, s), its exchange event time, the
-/// aggressor trades it carries (lots; buy, sell) and the depth imbalance if
-/// this record observed it.
+/// One canonical aggregate trade message, in exchange lot units.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicTradeMark {
+    pub native_sequence: u64,
+    pub event_ms: Option<u64>,
+    pub transaction_ms: Option<u64>,
+    pub price_atoms: i64,
+    pub side: i8,
+    pub lots: i64,
+}
+impl PublicTradeMark {
+    pub(crate) fn hawkes_kind(self) -> Result<EventKind> {
+        match self.side {
+            1 => Ok(EventKind::ConsumeAsk),
+            -1 => Ok(EventKind::ConsumeBid),
+            _ => Err("public aggregate trade has an invalid aggressor side".into()),
+        }
+    }
+}
+
+/// A committed public receipt with its receive clock and native trade mark.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublicEvent {
     pub end: f64,
-    pub exchange_time_ns: Option<u64>,
-    pub trades: [Option<i64>; 2],
+    pub receive_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_receive_ns: Option<u64>,
+    pub trade: Option<PublicTradeMark>,
     pub imbalance: Option<f64>,
 }
 impl PublicEvent {
-    pub fn of(record: &Received, note: &Annotation, imbalance_axis: usize) -> Self {
-        Self {
-            end: record.end,
-            exchange_time_ns: record.receipt.exchange_time_ns,
-            trades: note.content.as_ref().map_or([None, None], |content| {
-                [
-                    content.trades[0].as_ref().map(|trade| trade.lots),
-                    content.trades[1].as_ref().map(|trade| trade.lots),
-                ]
-            }),
-            imbalance: record.features.get(imbalance_axis).copied().flatten(),
+    pub fn aggressor_counts(&self) -> [u64; 2] {
+        match self.trade.map(|trade| trade.side) {
+            Some(1) => [1, 0],
+            Some(-1) => [0, 1],
+            _ => [0, 0],
         }
-    }
-    /// Whether the physical-time fit reads an aggressor trade on each side.
-    pub fn aggressors(&self) -> [bool; 2] {
-        let timed = self.exchange_time_ns.is_some();
-        [timed && self.trades[0].is_some(), timed && self.trades[1].is_some()]
     }
 }
 /// One uninterrupted observed sequence as the public fits read it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PublicRun {
     pub start: f64,
+    /// Last observed covariate at the left edge after trimming.
+    pub start_imbalance: Option<f64>,
+    /// Largest known pre-sort trade time before the retained receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_sampled_trade_ns: Option<u64>,
     pub events: Vec<PublicEvent>,
 }
 /// Accepted records leaving an assembler (`Assembler::take_public`).
@@ -563,35 +543,6 @@ pub struct PublicPiece {
     pub start: f64,
     pub continues: bool,
     pub events: Vec<PublicEvent>,
-}
-
-/// `Assembler::last_accepted`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AcceptedRecord {
-    pub exchange_time: Option<f64>,
-    pub trades: [Option<i64>; 2],
-    pub imbalance: Option<f64>,
-    pub ordinal: u64,
-}
-
-pub struct Exporter {
-    _dir: tempfile_dir::Dir,
-    engine: Engine,
-    session: Session,
-    assembler: Assembler,
-    refused: BTreeMap<String, u64>,
-    replayed: u64,
-    last_receive_ns: u64,
-}
-
-/// A scratch directory for the replay kernel's own journal, removed on drop.
-mod tempfile_dir {
-    pub struct Dir(pub std::path::PathBuf);
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 }
 
 fn count(map: &mut BTreeMap<String, u64>, key: &str) {
@@ -629,43 +580,93 @@ impl Assembler {
             coverage: None,
         })
     }
-    /// Hands over every accepted record as the public fits read it and
-    /// stops holding them: the records, annotations, receipts and payloads
-    /// are dropped, while what the gates read of the past (the open
-    /// sequence, the last time, each source's newest receipt and epoch)
-    /// stays. A consumer that calls this after every push holds a stream,
-    /// not a dataset; the audit of what was taken is the journal it came
-    /// from.
-    pub fn take_public(&mut self, imbalance_axis: usize) -> Vec<PublicPiece> {
-        let piece = |sequence: &Sequence, notes: &[Annotation]| PublicPiece {
-            start: sequence.start,
-            continues: false,
-            events: sequence
-                .received
-                .iter()
-                .zip(notes)
-                .map(|(record, note)| PublicEvent::of(record, note, imbalance_axis))
-                .collect(),
-        };
-        let mut pieces: Vec<PublicPiece> = self
-            .sequences
-            .drain(..)
-            .zip(self.annotations.drain(..))
-            .map(|(sequence, notes)| piece(&sequence, &notes))
-            .collect();
+    /// Releases the single committed receipt immediately after its public
+    /// gating step, retaining the sequence and source coverage for the next push.
+    pub fn take_public(
+        &mut self,
+        imbalance_axis: usize,
+        frame: &mm_core::input::Frame,
+        lot: i64,
+    ) -> Result<Vec<PublicPiece>> {
+        let mut complete = self.sequences.drain(..)
+            .map(|sequence| (sequence.start, sequence.received, None))
+            .collect::<Vec<_>>();
+        self.annotations.clear();
         if let Some((sequence, notes)) = &mut self.current {
-            pieces.push(piece(sequence, notes));
-            Arc::make_mut(&mut sequence.received).clear();
+            let boundary = (!self.continued && sequence.initial_receipt.run_id == frame.run_id
+                && sequence.initial_receipt.source == frame.source
+                && sequence.initial_receipt.epoch == frame.epoch
+                && sequence.initial_receipt.sequence == frame.sequence
+                && sequence.initial_receipt.evidence_sha256 == frame.evidence_hash)
+                .then(|| {
+                    let features = &sequence.initial_snapshot.canonical_values;
+                    (Arc::clone(&sequence.initial_receipt), features.get(imbalance_axis).copied().flatten())
+                });
+            complete.push((
+                sequence.start,
+                std::mem::replace(&mut sequence.received, Arc::new(vec![])),
+                boundary,
+            ));
             notes.clear();
         }
-        if let Some(first) = pieces.first_mut() {
-            first.continues = self.continued;
+        let mut pieces = Vec::with_capacity(complete.len());
+        let mut accepted = false;
+        for (start, records, boundary) in complete {
+            let observation = boundary.iter()
+                .map(|(receipt, imbalance)| (receipt.as_ref(), start, *imbalance))
+                .chain(records.iter().map(|record| (
+                    record.receipt.as_ref(),
+                    record.end,
+                    record.features.get(imbalance_axis).copied().flatten(),
+                )));
+            let mut events = Vec::new();
+            for (receipt, end, imbalance) in observation {
+                if accepted
+                    || receipt.run_id != frame.run_id
+                    || receipt.source != frame.source
+                    || receipt.epoch != frame.epoch
+                    || receipt.sequence != frame.sequence
+                    || receipt.evidence_sha256 != frame.evidence_hash
+                {
+                    return Err("public window record differs from the committed receipt".into());
+                }
+                accepted = true;
+                let mark = if let Some(trade) = frame.joint_aggregate_trade()? {
+                    if lot <= 0 || trade.quantity % lot != 0 {
+                        return Err("invalid canonical trade mark in public window".into());
+                    }
+                    let identity = receipt.public.as_ref()
+                        .ok_or("accepted aggregate trade has no public source identity")?;
+                    Some(PublicTradeMark {
+                        native_sequence: trade.trade_id,
+                        event_ms: identity.event_ms,
+                        transaction_ms: identity.transaction_ms,
+                        price_atoms: trade.price,
+                        side: trade.side,
+                        lots: trade.quantity / lot,
+                    })
+                } else {
+                    None
+                };
+                events.push(PublicEvent {
+                    end,
+                    receive_ns: frame.receive_ns,
+                    sampled_receive_ns: receipt.public.as_ref().and_then(|public| public.sampled_receive_ns),
+                    trade: mark,
+                    imbalance,
+                });
+            }
+            pieces.push(PublicPiece {
+                start,
+                continues: pieces.is_empty() && self.continued,
+                events,
+            });
         }
         self.continued = self.current.is_some();
         self.receipt_audit.clear();
         self.wire_payloads.clear();
         self.wire_bytes = 0;
-        pieces
+        Ok(pieces)
     }
     pub fn spec(&self) -> &Spec {
         &self.spec
@@ -683,38 +684,6 @@ impl Assembler {
     /// Accepted records with an exchange-timed aggressor trade, buy and sell.
     pub fn aggressor_events(&self) -> [u64; 2] {
         self.aggressor_events
-    }
-    /// The record the last successful push appended to the open sequence,
-    /// as the physical-time fits read it: its exchange event time (model
-    /// clock), the aggressor trades it carries (lots; buy, sell) and the
-    /// depth imbalance if this record observed it. `ordinal` changes when a
-    /// new sequence has started since.
-    pub fn last_accepted(&self) -> Option<AcceptedRecord> {
-        let (sequence, notes) = self.current.as_ref()?;
-        let (record, note) = sequence.received.last().zip(notes.last())?;
-        let imbalance = self
-            .spec
-            .features
-            .iter()
-            .position(|feature| matches!(feature, Feature::DepthImbalance { .. }))
-            .and_then(|index| record.features.get(index).copied().flatten());
-        let trades = note.content.as_ref().map_or([None, None], |content| {
-            [
-                content.trades[0].as_ref().map(|trade| trade.lots),
-                content.trades[1].as_ref().map(|trade| trade.lots),
-            ]
-        });
-        Some(AcceptedRecord {
-            exchange_time: record
-                .receipt
-                .exchange_time_ns
-                .and_then(|at| {
-                    mm_core::joint::belief_qvi::model_time(self.spec.time_origin_ns, at).ok()
-                }),
-            trades,
-            imbalance,
-            ordinal: self.sequences.len() as u64,
-        })
     }
     /// Sequence breaks and notes so far, by reason.
     pub fn breaks(&self) -> &BTreeMap<String, u64> {
@@ -1016,19 +985,13 @@ impl Assembler {
                 .ok_or("received batch outside released observation schema")?
                 .clone(),
         };
-        // The same rule as the live filter (`belief_qvi::evidence_step`):
-        // an event at the previous model time is a zero-time conditional
-        // update; a zero interval without one carries nothing. Whether the
-        // flow is scheduled is the model's to check when it scores.
-        if let Some(last) = self.last_time
-            && !mm_core::joint::belief_qvi::evidence_step(
-                last,
-                received.time,
-                label.as_deref(),
-                false,
-            )?
-        {
-            return Ok(());
+        if let Some(last) = self.last_time {
+            if !last.is_finite() || !received.time.is_finite() || received.time < last {
+                return Err("duplicate or backward continuous evidence".into());
+            }
+            if received.time == last && label.is_none() {
+                return Ok(());
+            }
         }
         // The open sequence is the only holder: this appends in place.
         Arc::make_mut(&mut sequence.received).push(Received {
@@ -1050,36 +1013,6 @@ impl Assembler {
             }
         }
         Ok(())
-    }
-    fn dataset(
-        self,
-        source_kind: &str,
-        symbol: &str,
-        inputs: Vec<Input>,
-        replayed: u64,
-        refused: BTreeMap<String, u64>,
-        caveats: Vec<String>,
-    ) -> Result<Dataset> {
-        let spec_sha256 = crate::hash(&serde_json::to_vec(&self.spec).map_err(|e| e.to_string())?);
-        let dataset = Dataset {
-            format: FORMAT.into(),
-            receipt_audit: self.receipt_audit,
-            wire_payloads: self.wire_payloads,
-            source_kind: source_kind.into(),
-            symbol: symbol.into(),
-            inputs,
-            spec_sha256,
-            spec: self.spec,
-            sequences: self.sequences,
-            annotations: self.annotations,
-            signatures: self.signatures,
-            breaks: self.breaks,
-            replayed,
-            refused,
-            caveats,
-        };
-        dataset.validate()?;
-        Ok(dataset)
     }
     /// Merge sealed generations under the fit prior, then validate one continuous audit.
     pub(crate) fn window_dataset(
@@ -1135,319 +1068,6 @@ impl Assembler {
         data.validate()?;
         Ok(data)
     }
-}
-
-impl Exporter {
-    /// `scratch` must not exist; it holds the replay kernel's journal.
-    pub fn new(
-        binding: Binding,
-        core: Config,
-        spec: Spec,
-        scratch: &std::path::Path,
-    ) -> Result<Self> {
-        spec.validate()?;
-        std::fs::create_dir(scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
-        let dir = tempfile_dir::Dir(scratch.to_path_buf());
-        let mut engine = Engine::create(&scratch.join("replay.wal"), core, 64 << 20)?;
-        engine.set_journal_maximum_bytes(u64::MAX / 4)?;
-        engine.set_group_commit(Some(mm_core::journal::GroupCommit {
-            maximum_records: 65536,
-            maximum_bytes: 64 << 20,
-            maximum_age: std::time::Duration::from_secs(3600),
-        }))?;
-        let mut session = Session::new(binding, &engine)?;
-        session.set_observation_tap(Some(ObservationTap {
-            schema: spec.schema.clone(),
-            batches: vec![],
-        }));
-        Ok(Self {
-            _dir: dir,
-            engine,
-            session,
-            assembler: Assembler::new(spec)?,
-            refused: BTreeMap::new(),
-            replayed: 0,
-            last_receive_ns: 0,
-        })
-    }
-    fn clock(&mut self, receive_ns: u64) -> Result<()> {
-        if receive_ns < self.last_receive_ns {
-            return Err(format!(
-                "receive clock moved backwards ({receive_ns} after {}): export each run separately",
-                self.last_receive_ns
-            ));
-        }
-        self.last_receive_ns = receive_ns;
-        self.replayed += 1;
-        Ok(())
-    }
-    /// An official (rules/time/unavailable) record. Its response is read on
-    /// the request path and journaled after stream frames received later, so
-    /// its receive time may precede the replay clock; the live Session
-    /// applies it at `max(receive_ns, kernel clock)` in WAL order
-    /// (`Session::official_at_with_validity`), and so does the export.
-    fn official_clock(&mut self, receive_ns: u64) {
-        self.last_receive_ns = self.last_receive_ns.max(receive_ns);
-        self.replayed += 1;
-    }
-    fn public_provenance(
-        &mut self,
-        raw: &[u8],
-        receive_ns: u64,
-        connection: Option<u32>,
-        wall_time_ns: Option<u64>,
-    ) -> Result<()> {
-        self.clock(receive_ns)?;
-        if let Err(reason) = self.session.public_provenance_at(
-            &mut self.engine,
-            raw,
-            receive_ns,
-            receive_ns,
-            connection,
-            wall_time_ns,
-        ) {
-            count(&mut self.refused, &reason);
-            self.assembler
-                .end(&format!("rejected public evidence: {reason}"));
-        }
-        self.observe(receive_ns, Some(raw))
-    }
-    /// A public transport heartbeat.
-    pub fn heartbeat(&mut self, receive_ns: u64) -> Result<()> {
-        self.clock(receive_ns)?;
-        if let Err(reason) =
-            self.session
-                .transport_at(&mut self.engine, false, receive_ns, receive_ns)
-        {
-            count(&mut self.refused, &reason);
-        }
-        self.observe(receive_ns, None)
-    }
-    /// One canonical frame (a synthetic or canonical source).
-    pub fn canonical(&mut self, frame: mm_core::input::Frame) -> Result<()> {
-        let receive_ns = frame.receive_ns;
-        self.clock(receive_ns)?;
-        if let Err(reason) = self.session.canonical(&mut self.engine, frame, receive_ns) {
-            count(&mut self.refused, &reason);
-        }
-        self.observe(receive_ns, None)
-    }
-    /// The public connection ended: the book is invalid until a snapshot.
-    pub fn disconnect(&mut self) -> Result<()> {
-        self.session.disconnect(&mut self.engine, false)
-    }
-    /// A new recorded process/observation epoch; no missing interval is
-    /// exported as silence and no live recovery qualification is inferred.
-    pub fn restart(&mut self, reason: &str) -> Result<()> {
-        self.assembler.end(reason);
-        self.session.disconnect_public(&mut self.engine, reason)?;
-        let tap = self.session.set_observation_tap(None);
-        self.session = Session::new(self.session.binding.clone(), &self.engine)?;
-        self.session.set_observation_tap(tap);
-        Ok(())
-    }
-    fn observe(&mut self, now_ns: u64, raw: Option<&[u8]>) -> Result<()> {
-        for batch in self.session.take_tapped() {
-            let gap = batch.causal_gap.is_some();
-            self.assembler
-                .push(&batch.applied_state, &batch, now_ns, raw)?;
-            // The sequence ended at the hole. Sources whose stream resumed
-            // take a new history origin, as the live lifecycle gives them
-            // before its next model epoch, so the records after the hole form
-            // a sequence of their own instead of being excluded for the rest
-            // of the recording. The receipt above still names the gap.
-            if gap && self.engine.state().continuous.is_none() {
-                let now_ns = self.engine.state().clock_ns;
-                self.engine
-                    .apply(mm_core::engine::Event::PublicHistoryOrigin { now_ns })?;
-            }
-        }
-        Ok(())
-    }
-    pub fn finish(
-        mut self,
-        source_kind: &str,
-        symbol: &str,
-        inputs: Vec<Input>,
-    ) -> Result<Dataset> {
-        self.assembler.end("end_of_recording");
-        self.assembler.dataset(
-            source_kind,
-            symbol,
-            inputs,
-            self.replayed,
-            self.refused,
-            replay_caveats(),
-        )
-    }
-}
-
-fn replay_caveats() -> Vec<String> {
-    vec![
-        "replayed public recording; not verified against a live venue as an order outcome".into(),
-        "model clock is exact integer receive_ns minus the fixed spec.time_origin_ns, then converted to relative seconds; the export uses receive time for apply time".into(),
-        "every record is conditioned on the release's initial flow (no decisions in a public recording)".into(),
-    ]
-}
-
-/// Replays an evidence WAL of a public run (all segments in chain order,
-/// as `evidence-report` reads them). Private records are refused: their
-/// flows depend on decisions the evidence WAL does not hold.
-pub fn replay_evidence_wal(
-    exporter: &mut Exporter,
-    wal: &std::path::Path,
-    maximum_record_bytes: usize,
-    maximum_records: Option<u64>,
-) -> Result<Vec<Input>> {
-    let mut inputs = Vec::new();
-    let segments = crate::evidence_report::segments(wal)?;
-    let last = segments.len().saturating_sub(1);
-    let instrument = exporter
-        .session
-        .binding
-        .contract
-        .identity
-        .instrument
-        .clone();
-    for (index, path) in segments.into_iter().enumerate() {
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        inputs.push(Input {
-            path: path.display().to_string(),
-            bytes: bytes.len() as u64,
-            sha256: crate::hash(&bytes),
-        });
-        let mut reader = mm_core::journal::FileReader::open(&path, maximum_record_bytes)?;
-        for record in reader.by_ref() {
-            if maximum_records.is_some_and(|m| exporter.replayed >= m) {
-                exporter.assembler.note("maximum_records_reached");
-                return Ok(inputs);
-            }
-            let record = record?;
-            let payload = &record.payload;
-            if payload.get("Stopped").is_some() {
-                exporter.restart("service_stopped")?;
-                continue;
-            }
-            let Some(input) = payload.get("Input") else {
-                continue;
-            };
-            let input: crate::stream::Record =
-                serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
-            if input.symbol != instrument
-                || input.venue != exporter.session.binding.venue
-                || input.environment != exporter.session.binding.environment
-            {
-                return Err("evidence record of another instrument than the export binding".into());
-            }
-            match input.kind.as_str() {
-                "public" => {
-                    if let Some(raw) = &input.raw {
-                        exporter.public_provenance(
-                            raw.as_bytes(),
-                            input.receive_ns,
-                            Some(input.connection),
-                            input.wall_time_ns,
-                        )?;
-                    } else {
-                        exporter.public_provenance(
-                            &serde_json::to_vec(&input.payload).map_err(|e| e.to_string())?,
-                            input.receive_ns,
-                            Some(input.connection),
-                            input.wall_time_ns,
-                        )?;
-                    }
-                }
-                "exchange_rules" | "server_time" => {
-                    let body = input
-                        .raw
-                        .as_deref()
-                        .ok_or("official record missing raw evidence")?
-                        .as_bytes();
-                    let (endpoint, offset) = if input.kind == "exchange_rules" {
-                        ("/fapi/v1/exchangeInfo", None)
-                    } else {
-                        let sent = input.payload["sent_ms"]
-                            .as_u64()
-                            .ok_or("missing clock send time")?;
-                        let received = input.payload["received_ms"]
-                            .as_u64()
-                            .ok_or("missing clock receive time")?;
-                        (
-                            "/fapi/v1/time",
-                            Some(crate::rest::binance_clock_offset(sent, received, body)?),
-                        )
-                    };
-                    exporter.official_clock(input.receive_ns);
-                    if let Err(reason) = exporter.session.official_at_with_validity(
-                        &mut exporter.engine,
-                        endpoint,
-                        body,
-                        input.receive_ns,
-                        input.wall_time_ns,
-                        offset,
-                        input.validate_authority()?.valid_until_ns,
-                    ) {
-                        count(&mut exporter.refused, &reason);
-                    }
-                    // Its receipt is built now, against the coverage the
-                    // kernel had when it applied it, not after later frames.
-                    let applied = exporter.engine.state().clock_ns;
-                    let before = exporter.assembler.receipt_audit.len();
-                    exporter.observe(applied, None)?;
-                    // The clock query's receipt carries its offset bounds:
-                    // the evidence that turns receive − exchange time into
-                    // a delivery delay (#96).
-                    if let Some(offset) = offset {
-                        for receipt in &mut exporter.assembler.receipt_audit[before..] {
-                            if receipt.source == "official/fapi/v1/time" {
-                                Arc::make_mut(receipt).clock_offset_ms = Some(offset);
-                            }
-                        }
-                    }
-                }
-                "official_unavailable" => {
-                    exporter.official_clock(input.receive_ns);
-                    exporter
-                        .engine
-                        .apply(mm_core::engine::Event::AuthorityUnavailable {
-                            endpoint: match input.payload["source"].as_str() {
-                                Some("exchange_rules") => "/fapi/v1/exchangeInfo",
-                                _ => "/fapi/v1/time",
-                            }
-                            .into(),
-                            reason: input.payload["reason"]
-                                .as_str()
-                                .unwrap_or("official source unavailable")
-                                .into(),
-                            now_ns: input.receive_ns.max(exporter.engine.state().clock_ns),
-                        })?;
-                }
-                "public_heartbeat" => exporter.heartbeat(input.receive_ns)?,
-                "disconnect" => exporter.disconnect()?,
-                "canonical" => exporter.canonical(
-                    serde_json::from_value(input.payload.clone())
-                        .map_err(|_| "invalid canonical stream frame")?,
-                )?,
-                kind if kind.starts_with("private") => {
-                    return Err(
-                        "evidence WAL holds private records: their flows need the core WAL's decisions; export covers public runs only"
-                            .into(),
-                    );
-                }
-                _ => return Err("unknown stream record kind".into()),
-            }
-        }
-        if reader.torn().is_some() {
-            if index != last {
-                return Err(format!(
-                    "{}: incomplete frame inside a sealed segment",
-                    path.display()
-                ));
-            }
-            exporter.assembler.note("torn_final_record_ignored");
-        }
-    }
-    Ok(inputs)
 }
 
 pub(crate) mod handoff;

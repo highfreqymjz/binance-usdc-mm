@@ -1,14 +1,16 @@
-//! Read-only challenger replay at a Trader-issued cut. The response contains
-//! model statistics. Account state for installation is supplied by the Trader.
+//! Read-only challenger scoring from a durable observation anchor. The
+//! response is scoped to the exact Trader-issued cut.
 use super::*;
 use mm_core::engine::{Refilter, ScoredPosterior};
+use mm_core::journal::{Journal, ReadPosition};
 
-const RESUME: &str = "score-resume-v1.json.gz";
+const SCORE_VERSION: u32 = 4;
+const RESUME: &str = "score-resume-v4.json.gz";
 const RESUME_KEY: &str = "score-resume-key.json";
 
 const SCORE: &str = "score-request.json";
 const DONE: &str = "score-response.json";
-const POSTERIOR: &str = "score-posterior-v1.json.gz";
+const POSTERIOR: &str = "score-posterior-v4.json.gz";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ScoreRequest {
@@ -40,11 +42,11 @@ pub(in crate::model_lifecycle) fn request(
     contract: &str,
     shadow: bool,
     cut: (u64, [u8; 32]),
-    state: State,
+    state: Arc<State>,
     filter: &mut Refilter,
 ) -> Result<()> {
     let req = ScoreRequest {
-        score_version: 1,
+        score_version: SCORE_VERSION,
         contract: contract.into(),
         artifact: filter.artifact_hash()?,
         score_after: filter.score_after(),
@@ -63,7 +65,7 @@ pub(in crate::model_lifecycle) fn request(
             let posterior: ScoredPosterior =
                 evidence_checkpoint::read_state(directory, POSTERIOR, &id)?
                     .ok_or("missing scored posterior")?;
-            return filter.accept_scored(posterior, cut.0, state);
+            return filter.accept_scored(posterior, cut.0, state.as_ref().clone());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -74,7 +76,9 @@ pub(in crate::model_lifecycle) fn request(
 struct ResumePoint<S> {
     request: ScoreRequest,
     core: S,
-    position: Option<mm_core::journal::ReadPosition>,
+    position: ReadPosition,
+    #[serde(default)]
+    requests_ready: Option<[bool; 2]>,
 }
 
 pub(super) struct Scorer {
@@ -85,13 +89,7 @@ pub(super) struct Scorer {
 #[derive(Default)]
 struct ReplayState {
     // Reuse the exact replay state on another catch-up of the same challenger.
-    flight: Option<(
-        ScoreRequest,
-        Refilter,
-        State,
-        [u8; 32],
-        Option<mm_core::journal::ReadPosition>,
-    )>,
+    flight: Option<(Refilter, ResumePoint<State>)>,
 }
 impl Scorer {
     pub(super) fn busy(&self) -> bool {
@@ -125,7 +123,7 @@ impl Scorer {
         let Some(req) = read::<ScoreRequest>(&trader.join(SCORE))? else {
             return Ok(());
         };
-        if req.score_version != 1 || req.contract != contract {
+        if req.score_version != SCORE_VERSION || req.contract != contract {
             return Ok(());
         }
         let id = mm_core::joint::controller::fingerprint(&req)?;
@@ -168,7 +166,7 @@ impl ReplayState {
         directory: &Path,
         req: &ScoreRequest,
         filter: &mut Refilter,
-    ) -> Result<Option<(State, [u8; 32], Option<mm_core::journal::ReadPosition>)>> {
+    ) -> Result<Option<ResumePoint<State>>> {
         let Some(old) = read::<ScoreRequest>(&directory.join(RESUME_KEY))? else {
             return Ok(None);
         };
@@ -176,22 +174,26 @@ impl ReplayState {
             return Ok(None);
         }
         let key = mm_core::joint::controller::fingerprint(&old)?;
-        // An interrupted publication can leave the preceding key alongside a
-        // newer payload. The original prior remains the recovery source then.
+        // Both payloads are durable before the key, and the verdict follows
+        // the key. A key without its verdict cannot serve as a resume point.
         if read::<(String, Result<()>)>(&directory.join(DONE))? != Some((key.clone(), Ok(()))) {
             return Ok(None);
         }
-        let point: ResumePoint<State> = evidence_checkpoint::read_state(directory, RESUME, &key)?
+        let mut point: ResumePoint<State> = evidence_checkpoint::read_state(directory, RESUME, &key)?
             .ok_or("missing score resume state")?;
         if mm_core::joint::controller::fingerprint(&point.request)? != key
             || point.core.model_epoch != req.epoch
         {
             return Err("score resume identity mismatch".into());
         }
+        let Some(readiness) = point.requests_ready else {
+            return Ok(None);
+        };
+        restore_replay_request_readiness(&mut point.core, readiness);
         let posterior = evidence_checkpoint::read_state(directory, POSTERIOR, &key)?
             .ok_or("missing score resume posterior")?;
-        filter.accept_scored(posterior, old.cut.0, point.core.clone())?;
-        Ok(Some((point.core, old.cut.1, point.position)))
+        filter.accept_scored(posterior, point.request.cut.0, point.core.clone())?;
+        Ok(Some(point))
     }
     fn run(
         &mut self,
@@ -203,25 +205,9 @@ impl ReplayState {
         req: &ScoreRequest,
         id: &str,
     ) -> Result<()> {
-        let previous = self
-            .flight
-            .take()
-            .filter(|(previous, ..)| previous.precedes(req));
-        let (filter, core, position) = if let Some((_, mut f, core, hash, mut pos)) = previous {
-            let after = (f.last_sequence(), hash);
-            let (core, actual) = Engine::inspect_history_after_position(
-                wal,
-                maximum_record_bytes,
-                core,
-                after,
-                req.cut.0,
-                &mut pos,
-                |s, _, b, e, a| f.visit(s, b, e, a),
-            )?;
-            if actual != req.cut.1 {
-                return Err("challenger catch-up WAL hash mismatch".into());
-            }
-            (f, core, pos)
+        let previous = self.flight.take().filter(|(_, point)| point.request.precedes(req));
+        let (mut filter, core, cut, bookmark) = if let Some((filter, point)) = previous {
+            (filter, point.core, point.request.cut, point.position)
         } else {
             let build = read::<Answer>(&directory.join(RESPONSE))?
                 .ok_or("challenger release unavailable")?
@@ -233,62 +219,54 @@ impl ReplayState {
             let release = load_candidate(directory, build, &dataset, req.shadow, state)?.release;
             let mut f = Refilter::new(
                 release.artifact.clone(),
-                release.initial.clone(),
                 release.initial_flow.clone(),
                 release.support.clone(),
                 release.maximum_market_age_ns,
                 req.score_after,
             )?;
-            let mut position = None;
-            let core =
-                if let Ok(Some((core, hash, bookmark))) = Self::resume(directory, req, &mut f) {
-                    position = bookmark;
-                    let after = (f.last_sequence(), hash);
-                    let (core, actual) = Engine::inspect_history_after_position(
-                        wal,
-                        maximum_record_bytes,
-                        core,
-                        after,
-                        req.cut.0,
-                        &mut position,
-                        |s, _, b, e, a| f.visit(s, b, e, a),
-                    )?;
-                    if actual != req.cut.1 {
-                        return Err("restored challenger WAL hash mismatch".into());
-                    }
-                    core
-                } else if let Some(prior) = prior.filter(|anchor| anchor.sequence <= req.cut.0) {
-                    position = prior.position;
-                    f.visit(prior.sequence, &prior.state, &prior.prior, &prior.state)?;
-                    let (core, actual) = Engine::inspect_history_after_position(
-                        wal,
-                        maximum_record_bytes,
-                        (*prior.state).clone(),
-                        (prior.sequence, prior.hash),
-                        req.cut.0,
-                        &mut position,
-                        |s, _, b, e, a| f.visit(s, b, e, a),
-                    )?;
-                    if actual != req.cut.1 {
-                        return Err("original prior did not reach requested chain".into());
-                    }
-                    core
-                } else {
-                    Engine::inspect_history_through_position(
-                        wal,
-                        maximum_record_bytes,
-                        req.cut.0,
-                        req.cut.1,
-                        &mut position,
-                        |s, _, b, e, a| f.visit(s, b, e, a),
-                    )?
-                };
-            (f, core, position)
+            let (core, cut, bookmark) = if let Some(point) = Self::resume(directory, req, &mut f)? {
+                (point.core, point.request.cut, point.position)
+            } else if let Some(prior) = prior.filter(|anchor| anchor.sequence <= req.cut.0) {
+                let bookmark = prior.position.ok_or("challenger prior lacks its WAL position")?;
+                let mut core = (*prior.state).clone();
+                if let Some(readiness) = prior.requests_ready {
+                    restore_replay_request_readiness(&mut core, readiness);
+                }
+                f.visit(prior.sequence, &core, &prior.prior, &core)?;
+                (core, (prior.sequence, prior.hash), bookmark)
+            } else {
+                return Err("challenger requires a durable observed-prior anchor".into());
+            };
+            (f, core, cut, bookmark)
         };
+        // When the prior is already at the requested cut, replay will not
+        // read a successor that proves the link to this checkpoint.
+        let mut position = Some(if cut.0 == req.cut.0 {
+            Journal::reader_after_position(wal, maximum_record_bytes, bookmark, cut)?.position()
+        } else {
+            bookmark
+        });
+        let (core, actual) = Engine::inspect_history_after_bookmarks(
+            wal,
+            maximum_record_bytes,
+            core,
+            cut,
+            req.cut.0,
+            &mut position,
+            |sequence, _, _, before, event, after| filter.visit(sequence, before, event, after),
+        )?;
+        if actual != req.cut.1 {
+            return Err("challenger replay WAL hash mismatch".into());
+        }
         if core.model_epoch != req.epoch || filter.last_sequence() != req.cut.0 {
             return Err("challenger replay cut or epoch mismatch".into());
         }
-        evidence_checkpoint::publish_state(directory, POSTERIOR, id, &filter.scored_posterior()?)?;
+        let position = position.ok_or("challenger replay lacks its WAL position")?;
+        let requests_ready = Some(replay_request_readiness(&core));
+        let posterior = filter.scored_posterior()?;
+        let resume_key = directory.join(RESUME_KEY);
+        clear_control_file(&resume_key)?;
+        evidence_checkpoint::publish_state(directory, POSTERIOR, id, &posterior)?;
         evidence_checkpoint::publish_state(
             directory,
             RESUME,
@@ -297,10 +275,14 @@ impl ReplayState {
                 request: req.clone(),
                 core: &core,
                 position,
+                requests_ready,
             },
         )?;
-        publish(&directory.join(RESUME_KEY), req)?;
-        self.flight = Some((req.clone(), filter, core, req.cut.1, position));
+        publish(&resume_key, req)?;
+        self.flight = Some((
+            filter,
+            ResumePoint { request: req.clone(), core, position, requests_ready },
+        ));
         Ok(())
     }
 }

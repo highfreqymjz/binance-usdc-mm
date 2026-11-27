@@ -188,16 +188,19 @@ pub fn content(before: &State, facts: &[Fact]) -> Result<Content> {
             continue;
         }
         let i = side_index(o.order.side)?;
-        let intent = before
-            .commands
-            .values()
-            .rev()
-            .find(|intent| match &intent.command.action {
-                Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => {
-                    key.id == *order_id
-                }
-                Action::Reduce { .. } => intent.command.id == *order_id,
-            });
+        let intent = match o.order.pending {
+            Pending::Place | Pending::Cancel | Pending::Amend { .. } => before
+                .commands
+                .values()
+                .rev()
+                .find(|intent| match &intent.command.action {
+                    Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => {
+                        key.id == *order_id
+                    }
+                    Action::Reduce { .. } => intent.command.id == *order_id,
+                }),
+            _ => None,
+        };
         let status = intent.map(|intent| intent.status);
         let (price, uncertain) = match o.order.pending {
             Pending::Place => match status {

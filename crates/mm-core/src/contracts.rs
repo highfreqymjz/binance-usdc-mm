@@ -7,14 +7,14 @@ use crate::{
     input::Fact,
     joint::{
         belief_qvi::Propagation, compile::Program, control::Delivered, controller::Identity,
-        market::OrderKey, qvi, qvi_runtime::Artifact,
+        market::OrderKey, qvi_runtime::Artifact,
     },
     orders::Pending,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub mod joint_support;
+mod joint_support;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -568,8 +568,8 @@ pub fn batch_signature(facts: &[Fact]) -> String {
 
 /// Prediction-before-outcome evaluation of one fitted model component on
 /// real data (final design §6.4, §9.4: `ModelSupported(component, domain)`).
-/// The component was fitted on the records of `dataset_sha256` up to
-/// `split_time` and scored on the records after it. `baseline` names the
+/// The release evidence identity binds all component sources. Each component
+/// supplies its own prediction boundary and held-out coverage. `baseline` names the
 /// declared simpler law it is compared with (Poisson rates for Hawkes, the
 /// prior hazard for a delay, the template for the observed program) when
 /// the fit has one. Written by the calibration from its own fits, never by
@@ -581,17 +581,11 @@ pub struct ComponentQualification {
     pub component: String,
     /// Fingerprint of the scored Hawkes parameters for market:hawkes.
     pub hawkes_parameters_sha256: Option<String>,
-    /// The evidence chain the score came from: the exported real dataset,
-    /// the calibration plan and the fit report (`calibrate-release`).
-    /// `verify-release --dataset --plan` recomputes the calibration and
-    /// requires the same report and qualifications.
+    /// The real evidence cut, calibration plan and fit report used for the score.
     pub dataset_sha256: String,
     pub plan_sha256: String,
     pub report_sha256: String,
-    /// sha256 of the dataset's list of raw evidence inputs (path, bytes and
-    /// sha256 of each evidence WAL or recording it was exported from): the
-    /// immutable source the dataset says it came from. `export-training`
-    /// is deterministic, so re-exporting those inputs gives the dataset back.
+    /// Digest of the immutable evidence sources bound to the dataset.
     pub source_sha256: String,
     /// Model time span (s) of the held-out data.
     pub holdout_seconds: f64,
@@ -705,22 +699,14 @@ impl ComponentQualification {
 pub struct ModelRelease {
     /// [`RELEASE_SCHEMA_VERSION`].
     pub schema_version: u32,
-    /// The program the artifact was compiled from and the error inputs it
-    /// was released with. [`ModelRelease::validate`] checks that the
-    /// artifact's model, binding, execution, domain and the source of every
-    /// error term follow from them (no solve); [`ModelRelease::verify_rebuild`]
-    /// rebuilds the whole release from them and requires the same artifact
-    /// hash, so a value function or error term written by hand is refused.
+    /// Source program used to assemble the released artifact.
     pub program: crate::joint::compile::Program,
-    pub errors: crate::joint::compile::ErrorEstimation,
     pub artifact: Artifact,
     pub artifact_hash: String,
     /// Implementation and released-law identity of the joint observation,
     /// physical propagation and first-arrival operators.
     pub joint_kernel_version: String,
-    pub initial: qvi::State,
     pub prior_evidence_hash: String,
-    pub risk_resources: Vec<f64>,
     pub support: SupportDomain,
     /// Each supported complete batch signature maps to a label in the released
     /// observation law. None explicitly denotes deterministic side evidence.
@@ -748,87 +734,10 @@ pub struct ModelRecovery {
     /// Lifetime of cancel intents prepared while the model cannot decide.
     pub cancel_ttl_ns: u64,
 }
-/// Version of the [`ModelRelease`] format.
-///
-/// - 1: the artifact with its error budget, as built.
-/// - 2: the release carries the `program` and the error inputs (`errors`)
-///   it was built from; the source of every error term must follow from
-///   them (audit A: a computed term rewritten as declared is refused), and a
-///   release can be rebuilt and compared. Error inputs may be unknown.
-/// - 3: no elapsed/statistical rewarm admission; recovery policy carries
-///   protection only. Old reset/wait releases require explicit rebuilding.
-/// - 4: held-out real-data component qualifications; admission
-///   ([`ModelRelease::admit`]) no longer depends on the model's structure
-///   (hidden-state count, Hawkes or queue terms).
-/// - 5: required joint observation/seed contract, explicit Dense or Joint
-///   value representation, source epochs and fixed absolute T only.
-/// - 6: same-kernel terminal disposition, explicit official-mark wealth
-///   units, and action evidence summaries that confer no economic permission.
-/// - 7: atomic private completion/Fill, immutable disposal identity and finite
-///   absorbing tail contracts; explicit current observation and price units.
-pub const RELEASE_SCHEMA_VERSION: u32 = 35;
+/// Current [`ModelRelease`] format for the joint release and its source program.
+pub const RELEASE_SCHEMA_VERSION: u32 = 45;
 impl ModelRelease {
-    /// The build request this release says it came from.
-    pub fn build_request(&self) -> ReleaseBuild {
-        ReleaseBuild {
-            program: self.program.clone(),
-            initial: self.initial.clone(),
-            prior_evidence_hash: self.prior_evidence_hash.clone(),
-            risk_resources: self.risk_resources.clone(),
-            support: self.support.clone(),
-            batch_labels: self.batch_labels.clone(),
-            initial_flow: self.initial_flow.clone(),
-            maximum_market_age_ns: self.maximum_market_age_ns,
-            recovery: self.recovery.clone(),
-            errors: self.errors.clone(),
-            observation_schema: self.observation_schema.clone(),
-            qualifications: self.qualifications.clone(),
-        }
-    }
-    /// Rebuilds the release from its own program and error inputs (every
-    /// solve of the build, error re-solves included) and requires the same
-    /// artifact hash. Offline (`verify-release`): as costly as the build.
-    #[cfg(feature = "offline-model-tools")]
-    pub fn verify_rebuild(&self) -> Result<()> {
-        self.verify_rebuild_mode(false)
-    }
-    /// Recompute a diagnostic Joint release without claiming Real authority.
-    /// This still verifies its full structural/provenance identity.
-    #[cfg(feature = "offline-model-tools")]
-    pub fn verify_rebuild_diagnostic(&self) -> Result<()> {
-        self.verify_rebuild_mode(true)
-    }
-    #[cfg(feature = "offline-model-tools")]
-    fn verify_rebuild_mode(&self, diagnostic_only: bool) -> Result<()> {
-        self.validate()?;
-        let mut rebuilt = if diagnostic_only {
-            self.build_request().build_diagnostic()?
-        } else {
-            self.build_request().build()?
-        };
-        // Historical artifacts encode no released flat coefficients. Rebuild all
-        // model inputs, then compare the wire representation they actually used.
-        if self.artifact.flat_continuation_v1.is_none() && rebuilt.artifact.flat_continuation_v1.is_some() {
-            rebuilt.artifact.flat_continuation_v1 = None;
-            rebuilt.artifact_hash = rebuilt.artifact.identity()?.0;
-        }
-        if self.artifact.disposal_continuation_v1.is_none() && rebuilt.artifact.disposal_continuation_v1.is_some() {
-            rebuilt.artifact.disposal_continuation_v1 = None;
-            rebuilt.artifact_hash = rebuilt.artifact.identity()?.0;
-        }
-        if rebuilt.artifact_hash != self.artifact_hash {
-            return Err(
-                "release does not rebuild from its own program and error inputs (value function \
-                 or error terms differ)"
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-    /// The structural part of the provenance check (no solve): the artifact
-    /// is the program's, and each error term has the source its input
-    /// names. Numerical terms can only be the re-solve sources, on this
-    /// domain and this time step.
+    /// Verify that the released artifact agrees with the source program.
     fn validate_provenance(&self) -> Result<()> {
         use crate::joint::controller::fingerprint;
         let program = &self.program;
@@ -844,11 +753,6 @@ impl ModelRelease {
             || program.baseline_action != artifact.baseline_action
             || program.expires_ns != artifact.expires_ns
             || program.maximum_review_seconds != artifact.maximum_review_seconds
-            || program
-                .adverse_selection
-                .as_ref()
-                .map(|a| &a.estimate_sha256)
-                != artifact.adverse_selection_sha256.as_ref()
             || artifact.contract_hash.as_ref()
                 != program
                     .contract
@@ -859,24 +763,8 @@ impl ModelRelease {
         {
             return Err("release artifact is not the compilation of its program".into());
         }
-        match (&program.joint, &program.joint_seed) {
-            (Some(expected), Some(seed)) => {
-                let actual = &artifact.joint;
-                // The compiler copies this whole contract, including source
-                // observation axes and the rooted review window and its seed.
-                if fingerprint(expected)? != fingerprint(actual)? {
-                    return Err("joint kernel and numerical contract differ from program".into());
-                }
-                let initial = &actual.rooted_window.seed;
-                if initial.time != seed.time || fingerprint(initial)? != fingerprint(seed)? {
-                    return Err("joint release changes its causal posterior seed".into());
-                }
-            }
-            _ => {
-                return Err(
-                    "release program and artifact use different value representations".into(),
-                );
-            }
+        if fingerprint(&program.joint)? != fingerprint(&artifact.joint)? {
+            return Err("joint kernel, numerical contract or causal seed differ from program".into());
         }
         if let Some(accounting) = &program.edge_accounting {
             let tick = program
@@ -948,48 +836,14 @@ impl ModelRelease {
                 "release admission: component qualifications name different raw evidence".into(),
             );
         }
-        // The components the released model depends on must each be
-        // qualified: received-mark memory and the physical observation
-        // kernel both require Hawkes evidence.
-        let uses_hawkes = self
-            .program
-            .memory
-            .iter()
-            .any(|memory| !memory.received_marks.is_empty())
-            || model.physical_hawkes().is_some();
-        if uses_hawkes
-            && !self
-                .qualifications
-                .iter()
-                .any(|q| q.component == "market:hawkes")
-        {
-            return Err(
-                "release admission: the model uses Hawkes dynamics but has no market:hawkes qualification".into(),
-            );
-        }
-        if let Some(physical_identity) = model.physical_hawkes_identity()? {
-            let qualification = self.qualifications.iter()
-                .find(|q| q.component == "market:hawkes")
-                .ok_or("release admission: physical Hawkes has no qualification")?;
-            if qualification.hawkes_parameters_sha256.as_deref() != Some(&physical_identity) {
-                return Err("release admission: Hawkes qualification does not identify the physical parameters".into());
-            }
-        }
-        if let Some(fifo) = &self.artifact.joint.law.fifo {
-            let qualification = self.qualifications.iter()
-                .find(|q| q.component == "market:hawkes")
-                .ok_or("release admission: FIFO Hawkes has no qualification")?;
-            for rate in &fifo.rates {
-                let [crate::joint::belief_qvi::Nonlinear::HawkesMark { parameters, .. }] = rate.nonlinear.as_slice() else {
-                    return Err("release admission: FIFO rate has no Hawkes parameters".into());
-                };
-                let identity = crate::joint::controller::fingerprint(&**parameters)?;
-                if qualification.hawkes_parameters_sha256.as_deref() != Some(&identity)
-                    || self.artifact.joint.law.delivery.physical_calibration_sha256 != identity
-                {
-                    return Err("release admission: FIFO Hawkes parameters differ from the qualified physical law".into());
-                }
-            }
+        let fifo = self.artifact.joint.law.fifo.as_ref()
+            .ok_or("release admission: missing public FIFO law")?;
+        let qualification = self.qualifications.iter()
+            .find(|q| q.component == "market:hawkes")
+            .ok_or("release admission: FIFO Hawkes has no qualification")?;
+        let identity = crate::joint::controller::fingerprint(&**fifo.hawkes_parameters()?)?;
+        if qualification.hawkes_parameters_sha256.as_deref() != Some(identity.as_str()) {
+            return Err("release admission: FIFO Hawkes parameters differ from the qualified public law".into());
         }
         let mut components = std::collections::BTreeSet::new();
         for qualification in &self.qualifications {
@@ -1015,12 +869,6 @@ impl ModelRelease {
         if self.joint_kernel_version != self.artifact.current_joint_kernel_version()? {
             return Err("release joint kernel version differs from the current operators; rebuild the release".into());
         }
-        if self.program.joint_seed.is_none() {
-            return Err(
-                "production release requires a joint kernel, causal seed and joint continuation"
-                    .into(),
-            );
-        }
         self.support.validate_release(&self.artifact, None)?;
         if self.schema_version != RELEASE_SCHEMA_VERSION
             || self.artifact_hash != self.artifact.identity()?.0
@@ -1037,30 +885,9 @@ impl ModelRelease {
         {
             return Err("incomplete or incompatible fixed model release".into());
         }
-        if let Some(seed) = &self.program.joint_seed {
-            if crate::joint::controller::fingerprint(&self.artifact.model.known_projection(seed)?)?
-                != crate::joint::controller::fingerprint(&self.initial)?
-            {
-                return Err("release initial projection differs from causal joint seed".into());
-            }
-            self.artifact.check_joint_value_support(seed)?;
-        }
-        if self.risk_resources.len() != self.artifact.model.risk_budgets.len() {
-            return Err("release risk resource dimension mismatch".into());
-        }
-        for (resource, budget) in self
-            .risk_resources
-            .iter()
-            .zip(&self.artifact.model.risk_budgets)
-        {
-            if !resource.is_finite()
-                || *resource < budget.minimum
-                || *resource > budget.maximum
-                || self.initial.coordinates.get(budget.axis) != Some(resource)
-            {
-                return Err("release initial path-risk resource mismatch".into());
-            }
-        }
+        let seed = &self.program.joint.rooted_window.seed;
+        self.artifact.check_joint_value_support(seed)?;
+        self.artifact.initial_risk_resources()?;
         self.observation_schema.validate()?;
         // A public gap or a delayed historical trade needs no released law:
         // without one the session freezes the posterior and re-filters (gap
@@ -1080,13 +907,13 @@ impl ModelRelease {
                 continue;
             }
             for (signature, label) in &self.batch_labels {
-                if joint_support::receipt_channel(
+                if !joint_support::supports_receipt(
                     law,
                     mode_index,
                     flow,
                     signature,
                     label.as_deref(),
-                ) == joint_support::ReceiptChannel::Unsupported
+                )
                 {
                     return Err(format!(
                         "release batch {signature} label {label:?} lacks its receipt channel in mode {mode_index} flow {}",
@@ -1105,17 +932,13 @@ impl ModelRelease {
 #[serde(deny_unknown_fields)]
 pub struct ReleaseBuild {
     pub program: Program,
-    pub initial: qvi::State,
     pub prior_evidence_hash: String,
-    pub risk_resources: Vec<f64>,
     pub support: SupportDomain,
     pub batch_labels: BTreeMap<String, Option<String>>,
     pub initial_flow: String,
     pub maximum_market_age_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ModelRecovery>,
-    /// Error budget inputs; every term of the released budget must be known.
-    pub errors: crate::joint::compile::ErrorEstimation,
     /// Required observation quantization; no implicit default.
     pub observation_schema: crate::observation::Schema,
     /// Component qualifications written by the calibration.
@@ -1134,15 +957,13 @@ pub struct CheckedRelease {
 }
 impl CheckedRelease {
     /// Structurally valid: enough for a no-send Shadow.
-    pub fn validated(mut release: ModelRelease) -> Result<Self> {
-        release.program.share_repeated()?;
+    pub fn validated(release: ModelRelease) -> Result<Self> {
         release.validate()?;
         let admitted = release.admission_of_validated().is_ok();
         Ok(Self { release, admitted })
     }
     /// Production admission, required outside a no-send Shadow.
-    pub fn admitted(mut release: ModelRelease) -> Result<Self> {
-        release.program.share_repeated()?;
+    pub fn admitted(release: ModelRelease) -> Result<Self> {
         release.admit()?;
         Ok(Self {
             release,
@@ -1165,7 +986,6 @@ impl std::ops::Deref for CheckedRelease {
 impl ReleaseBuild {
     /// Builds and checks once: a diagnostic build is validated and reports
     /// whether it would also be admitted; a production build is admitted.
-    #[cfg(feature = "offline-model-tools")]
     pub fn build_checked(self, diagnostic_only: bool) -> Result<CheckedRelease> {
         let release = self.build_unchecked()?;
         if diagnostic_only {
@@ -1174,44 +994,20 @@ impl ReleaseBuild {
             CheckedRelease::admitted(release)
         }
     }
-    #[cfg(feature = "offline-model-tools")]
-    pub fn build(self) -> Result<ModelRelease> {
-        self.build_mode(false)
-    }
-    /// Compile the identical Joint kernel for no-send Shadow diagnostics.
-    /// Missing economic qualification remains visible and never authorizes Real.
-    #[cfg(feature = "offline-model-tools")]
-    pub fn build_diagnostic(self) -> Result<ModelRelease> {
-        self.build_mode(true)
-    }
-    #[cfg(feature = "offline-model-tools")]
-    fn build_mode(self, diagnostic_only: bool) -> Result<ModelRelease> {
-        let release = self.build_unchecked()?;
-        if diagnostic_only {
-            release.validate()?;
-        } else {
-            release.admit()?;
-        }
-        Ok(release)
-    }
-    #[cfg(feature = "offline-model-tools")]
     fn build_unchecked(self) -> Result<ModelRelease> {
         if self.program.contract.is_none() {
             return Err("release requires explicit contract and units".into());
         }
-        let artifact = self.program.compile_release(&self.errors)?.artifact;
+        let artifact = self.program.compile_release()?;
         self.support
             .validate_release(&artifact, self.program.contract.as_ref())?;
         let release = ModelRelease {
             schema_version: RELEASE_SCHEMA_VERSION,
             program: self.program,
-            errors: self.errors,
             artifact_hash: crate::joint::controller::fingerprint(&artifact)?,
             joint_kernel_version: artifact.current_joint_kernel_version()?,
             artifact,
-            initial: self.initial,
             prior_evidence_hash: self.prior_evidence_hash,
-            risk_resources: self.risk_resources,
             support: self.support,
             batch_labels: self.batch_labels,
             initial_flow: self.initial_flow,
@@ -1284,13 +1080,9 @@ pub fn delivered(
     delivered_from(state, time_origin_ns, now_ns, support, maximum_market_age_ns, true)
 }
 
-/// `delivered` without the copy of the public depth: `bids` and `asks` are
-/// empty. For a consumer that reads depth from the canonical book itself
-/// (the joint filter's observed coordinates and projection read
-/// `State::book`), so the per-frame step does not copy the whole book into
-/// a new map. The canonical units of every level are still checked, exactly
-/// as `delivered` checks them.
-pub fn delivered_without_depth(
+/// Scalars for the joint filter, which reads depth and order facts from Core.
+/// The canonical units of every level are checked as in `delivered`.
+pub(crate) fn delivered_projection(
     state: &State,
     time_origin_ns: u64,
     now_ns: u64,
@@ -1306,14 +1098,14 @@ fn delivered_from(
     now_ns: u64,
     support: &SupportDomain,
     maximum_market_age_ns: u64,
-    depth: bool,
+    full_snapshot: bool,
 ) -> Result<Delivered> {
     let units = state.config.contract.units();
     let reference = checked_reference(state, now_ns, support, maximum_market_age_ns)?;
     let tick = units.tick;
     let lot = units.lot;
     let levels = |book: &crate::facts::Levels| -> Result<BTreeMap<i64, i64>> {
-        if !depth {
+        if !full_snapshot {
             for (p, q) in book.iter() {
                 if p % tick != 0 || q % lot != 0 {
                     return Err("nonintegral canonical model units".into());
@@ -1359,6 +1151,9 @@ fn delivered_from(
             state.book.receive_ns,
         )?,
     };
+    if !full_snapshot {
+        return Ok(d);
+    }
     for (id, o) in &state.orders {
         let unacknowledged = matches!(o.order.pending, Pending::Place | Pending::UnknownPlace);
         d.remaining.insert(

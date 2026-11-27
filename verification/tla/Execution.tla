@@ -219,7 +219,7 @@ Reconcile == /\ cmd \in {"Unknown", "Confirmed"} /\ reportSeen # {}
                              admissible, release, releaseReady, preparedRelease, activeOrder,
                              exchangeOrder, fillApplied, reportSeen, cancelRequested>>
 
-ReleaseUpdateStart == /\ releaseReady /\ releaseUpdatePossible
+ReleaseUpdateStart == /\ releaseReady /\ release = R0
                      /\ releaseReady' = FALSE
                      /\ admissible' = FALSE
                      /\ UNCHANGED <<cmd, walDurable, alive, crashed, now, leaseOwner,
@@ -236,8 +236,6 @@ ReleaseUpdateFinish == /\ ~releaseReady
                                        sendViolation, preparedRelease, activeOrder,
                                        exchangeOrder, fillApplied, reportSeen, cancelRequested>>
 
-releaseUpdatePossible == release = R0
-
 Next == \E p \in Procs: AcquireGuard(p) \/ NewRiskSend(p)
        \/ Prepare \/ FsyncPrepared \/ FsyncAttempt \/ AdvanceTime \/ Takeover \/ ReleaseGuard
        \/ CrashBeforeFsync \/ CrashAfterPreparedFsync \/ CrashAfterFsync \/ Recover \/ TimeoutUnknown
@@ -248,7 +246,7 @@ Next == \E p \in Procs: AcquireGuard(p) \/ NewRiskSend(p)
 TypeOK == /\ cmd \in CmdStates
          /\ walDurable \in BOOLEAN /\ alive \in BOOLEAN /\ crashed \in BOOLEAN
          /\ now \in 0..2 /\ leaseOwner \in Procs /\ term \in Nat
-         /\ leaseUntil \in 0..3 /\ guardOwner \in Procs \/ {None}
+         /\ leaseUntil \in 0..3 /\ guardOwner \in (Procs \cup {None})
          /\ guardTerm \in Nat /\ sent \in BOOLEAN /\ sendViolation \in BOOLEAN
          /\ admissible \in BOOLEAN /\ release \in {R0, R1}
          /\ releaseReady \in BOOLEAN /\ preparedRelease \in {R0, R1}

@@ -1,33 +1,14 @@
-//! Fitting entries beyond the observed rate fields (audit A3): drift and
-//! variance of a feature, exponential Hawkes parameters of marked event
-//! channels, delay hazards, and the observed model fitted at the level of
-//! its compiler program. Every entry splits its data by time, fits on the
-//! earlier part only and reports the held-out (out-of-sample) log-likelihood
-//! and a calibration statistic on the later part. With no data an entry
-//! says so (`status = "no_data"`) and returns the prior it was given,
-//! unchanged: nothing is filled in.
-//!
-//! These are statistical fits of recorded data, not evidence of profit.
+//! Chronological fitting and holdout scoring for official-mark increments and
+//! the public marked Hawkes law.
 use super::{
-    compile::Program,
     hawkes::{Channel, EventKind, ExactEvent, Mark, MarkBin, MarkLaw, Memory, Parameters},
-    latency::{Hazard, Sample},
     numeric::{Fit, FitOptions, minimize},
-    observed_training::{RateField, Sequence, score},
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 pub const NO_DATA: &str = "no_data";
 pub const FITTED: &str = "fitted";
-
-fn check_fraction(f: f64) -> Result<()> {
-    if !(f > 0.0 && f < 1.0) {
-        return Err("holdout fraction must be in (0, 1)".into());
-    }
-    Ok(())
-}
 
 // ---------------------------------------------------------------- diffusion
 
@@ -36,12 +17,9 @@ fn check_fraction(f: f64) -> Result<()> {
 #[serde(deny_unknown_fields)]
 pub struct DiffusionRequest {
     pub series: Vec<Vec<(f64, f64)>>,
-    pub holdout_fraction: f64,
-    /// One time cutoff shared with the other fits of one calibration
-    /// (train: at or before it). Absent: the `holdout_fraction` quantile of
-    /// this request's own times.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub split_time: Option<f64>,
+    /// Shared calibration time cutoff. Only increments strictly after it
+    /// contribute to the held-out score.
+    pub split_time: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffusionFit {
@@ -69,7 +47,9 @@ fn gaussian_ll(dx: f64, dt: f64, drift: f64, variance: f64) -> f64 {
 /// Brownian increments dx ~ N(μ dt, σ² dt) between consecutive observations,
 /// fitted by maximum likelihood on the increments before the time cutoff.
 pub fn fit_diffusion(request: &DiffusionRequest) -> Result<DiffusionFit> {
-    check_fraction(request.holdout_fraction)?;
+    if !request.split_time.is_finite() {
+        return Err("invalid diffusion calibration time cutoff".into());
+    }
     let mut increments = Vec::new();
     for series in &request.series {
         for w in series.windows(2) {
@@ -97,13 +77,8 @@ pub fn fit_diffusion(request: &DiffusionRequest) -> Result<DiffusionFit> {
     if increments.len() < 3 {
         return Ok(empty);
     }
-    let mut times: Vec<f64> = increments.iter().map(|i| i.0).collect();
-    times.sort_by(f64::total_cmp);
-    let cutoff = request.split_time.unwrap_or_else(|| {
-        times[((times.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1]
-    });
-    let (train, holdout): (Vec<&(f64, f64, f64)>, Vec<_>) =
-        increments.iter().partition(|i| i.0 <= cutoff);
+    let (train, holdout): (Vec<_>, Vec<_>) =
+        increments.iter().partition(|i| i.0 <= request.split_time);
     let total_dt: f64 = train.iter().map(|i| i.1).sum();
     let drift = train.iter().map(|i| i.2).sum::<f64>() / total_dt;
     let variance = train
@@ -141,265 +116,6 @@ pub fn fit_diffusion(request: &DiffusionRequest) -> Result<DiffusionFit> {
         holdout_coverage_2sd: share(&|x| x.abs() <= 1.96),
         holdout_zero_share: (!holdout.is_empty())
             .then(|| holdout.iter().filter(|i| i.2 == 0.0).count() as f64 / holdout.len() as f64),
-    })
-}
-
-// -------------------------------------------------------- mean reversion
-
-/// Ornstein-Uhlenbeck fit of one feature: `dx = kappa (theta - x) dt +
-/// sigma dW`, by weighted least squares of `dx` on `(1, x) dt` (weights
-/// `1/dt`, the Euler likelihood) over the increments before the cutoff.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MeanRevertingFit {
-    pub status: String,
-    /// Per second.
-    pub kappa: f64,
-    pub theta: f64,
-    /// Per second, squared feature units.
-    pub variance: f64,
-    /// Standard errors of the least-squares estimates (theta by the delta
-    /// method), from the training increments treated as independent.
-    pub kappa_se: f64,
-    pub theta_se: f64,
-    pub train_increments: usize,
-    pub holdout_increments: usize,
-    /// Held-out standardized increments within 1 and 1.96 sd (0.683 and
-    /// 0.950 under the fitted law), and the share of held-out increments
-    /// exactly zero (a jump process a diffusion describes poorly).
-    pub holdout_coverage_1sd: Option<f64>,
-    pub holdout_coverage_2sd: Option<f64>,
-    pub holdout_zero_share: Option<f64>,
-    /// Train-part quantiles of the feature (5 %, 50 %, 95 %).
-    pub train_quantiles: Option<(f64, f64, f64)>,
-}
-pub fn fit_mean_reverting(request: &DiffusionRequest) -> Result<MeanRevertingFit> {
-    check_fraction(request.holdout_fraction)?;
-    let mut increments = Vec::new();
-    let mut levels = Vec::new();
-    for series in &request.series {
-        for w in series.windows(2) {
-            let ((t0, x0), (t1, x1)) = (w[0], w[1]);
-            if !(t0.is_finite() && t1.is_finite() && x0.is_finite() && x1.is_finite()) {
-                return Err("nonfinite mean-reverting observation".into());
-            }
-            if t1 > t0 {
-                increments.push((t1, t1 - t0, x0, x1 - x0));
-            }
-        }
-        levels.extend(series.iter().copied());
-    }
-    let empty = MeanRevertingFit {
-        status: NO_DATA.into(),
-        kappa: 0.0,
-        theta: 0.0,
-        variance: 0.0,
-        kappa_se: f64::INFINITY,
-        theta_se: f64::INFINITY,
-        train_increments: 0,
-        holdout_increments: 0,
-        holdout_coverage_1sd: None,
-        holdout_coverage_2sd: None,
-        holdout_zero_share: None,
-        train_quantiles: None,
-    };
-    if increments.len() < 10 {
-        return Ok(empty);
-    }
-    let mut times: Vec<f64> = increments.iter().map(|i| i.0).collect();
-    times.sort_by(f64::total_cmp);
-    let cutoff = request.split_time.unwrap_or_else(|| {
-        times[((times.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1]
-    });
-    let (train, holdout): (Vec<&(f64, f64, f64, f64)>, Vec<_>) =
-        increments.iter().partition(|i| i.0 <= cutoff);
-    // Normal equations of min Σ (dx - (a + b x) dt)^2 / dt.
-    let (mut s11, mut s1x, mut sxx, mut r1, mut rx) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    for (_, dt, x, dx) in &train {
-        s11 += dt;
-        s1x += dt * x;
-        sxx += dt * x * x;
-        r1 += dx;
-        rx += dx * x;
-    }
-    let det = s11 * sxx - s1x * s1x;
-    if train.len() < 10 || !(det > 0.0 && det.is_finite()) {
-        return Ok(MeanRevertingFit {
-            train_increments: train.len(),
-            ..empty
-        });
-    }
-    let a = (sxx * r1 - s1x * rx) / det;
-    let b = (s11 * rx - s1x * r1) / det;
-    let variance = train
-        .iter()
-        .map(|(_, dt, x, dx)| (dx - (a + b * x) * dt).powi(2) / dt)
-        .sum::<f64>()
-        / (train.len() - 2) as f64;
-    if b.is_nan() || b >= 0.0 || !(variance > 0.0 && variance.is_finite()) {
-        return Ok(MeanRevertingFit {
-            train_increments: train.len(),
-            ..empty
-        });
-    }
-    // Covariance of (a, b): variance * (X' W X)^-1.
-    let var_a = variance * sxx / det;
-    let var_b = variance * s11 / det;
-    let cov_ab = -variance * s1x / det;
-    let theta = -a / b;
-    // theta = -a/b: gradient (-1/b, a/b^2).
-    let (ga, gb) = (-1.0 / b, a / (b * b));
-    let theta_var = ga * ga * var_a + gb * gb * var_b + 2.0 * ga * gb * cov_ab;
-    let z: Vec<f64> = holdout
-        .iter()
-        .map(|(_, dt, x, dx)| (dx - (a + b * x) * dt) / (variance * dt).sqrt())
-        .collect();
-    let share = |f: &dyn Fn(f64) -> bool| {
-        (!z.is_empty()).then(|| z.iter().filter(|x| f(**x)).count() as f64 / z.len() as f64)
-    };
-    let mut train_levels: Vec<f64> = levels
-        .iter()
-        .filter(|(t, _)| *t <= cutoff)
-        .map(|(_, x)| *x)
-        .collect();
-    train_levels.sort_by(f64::total_cmp);
-    let q = |p: f64| train_levels[((train_levels.len() - 1) as f64 * p).round() as usize];
-    Ok(MeanRevertingFit {
-        status: FITTED.into(),
-        kappa: -b,
-        theta,
-        variance,
-        kappa_se: var_b.sqrt(),
-        theta_se: theta_var.max(0.0).sqrt(),
-        train_increments: train.len(),
-        holdout_increments: holdout.len(),
-        holdout_coverage_1sd: share(&|x| x.abs() <= 1.0),
-        holdout_coverage_2sd: share(&|x| x.abs() <= 1.96),
-        holdout_zero_share: (!holdout.is_empty())
-            .then(|| holdout.iter().filter(|i| i.3 == 0.0).count() as f64 / holdout.len() as f64),
-        train_quantiles: (!train_levels.is_empty()).then(|| (q(0.05), q(0.5), q(0.95))),
-    })
-}
-/// Each series sampled every `step` seconds (the last value at or before
-/// each grid time, from its first observation): what a fit at the time
-/// scale of an order's life reads, instead of the sub-second jumps of a
-/// mark updated once a second and a touch updated every 100 ms.
-pub fn resample(series: &[Vec<(f64, f64)>], step: f64) -> Result<Vec<Vec<(f64, f64)>>> {
-    if !(step.is_finite() && step > 0.0) {
-        return Err("invalid resampling step".into());
-    }
-    Ok(series
-        .iter()
-        .map(|s| {
-            let mut out = Vec::new();
-            let Some(&(start, _)) = s.first() else {
-                return out;
-            };
-            let end = s.last().map_or(start, |x| x.0);
-            let mut i = 0;
-            let mut t = start;
-            while t <= end {
-                while i + 1 < s.len() && s[i + 1].0 <= t {
-                    i += 1;
-                }
-                out.push((t, s[i].1));
-                t += step;
-            }
-            out
-        })
-        .collect())
-}
-/// Exact discrete Ornstein-Uhlenbeck fit of series sampled every `step`
-/// seconds ([`resample`]): `x' = a + b x + e` by least squares, then
-/// `kappa = -ln(b) / step`, `theta = a / (1 - b)`, `variance = var(e) * 2
-/// kappa / (1 - b^2)`; standard errors by the delta method. Held-out
-/// statistics as [`fit_mean_reverting`].
-pub fn fit_mean_reverting_sampled(
-    request: &DiffusionRequest,
-    step: f64,
-) -> Result<MeanRevertingFit> {
-    check_fraction(request.holdout_fraction)?;
-    let sampled = resample(&request.series, step)?;
-    let mut pairs = Vec::new();
-    let mut levels = Vec::new();
-    for s in &sampled {
-        for w in s.windows(2) {
-            pairs.push((w[1].0, w[0].1, w[1].1));
-        }
-        levels.extend(s.iter().copied());
-    }
-    let mut empty = fit_mean_reverting(&DiffusionRequest {
-        series: vec![],
-        holdout_fraction: request.holdout_fraction,
-        split_time: None,
-    })?;
-    if pairs.len() < 10 {
-        return Ok(empty);
-    }
-    let mut times: Vec<f64> = pairs.iter().map(|p| p.0).collect();
-    times.sort_by(f64::total_cmp);
-    let cutoff = request.split_time.unwrap_or_else(|| {
-        times[((times.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1]
-    });
-    let (train, holdout): (Vec<&(f64, f64, f64)>, Vec<_>) =
-        pairs.iter().partition(|p| p.0 <= cutoff);
-    let n = train.len() as f64;
-    let (mx, my) = (
-        train.iter().map(|p| p.1).sum::<f64>() / n,
-        train.iter().map(|p| p.2).sum::<f64>() / n,
-    );
-    let sxx: f64 = train.iter().map(|p| (p.1 - mx).powi(2)).sum();
-    let sxy: f64 = train.iter().map(|p| (p.1 - mx) * (p.2 - my)).sum();
-    empty.train_increments = train.len();
-    if train.len() < 10 || sxx.is_nan() || sxx <= 0.0 {
-        return Ok(empty);
-    }
-    let b = sxy / sxx;
-    let a = my - b * mx;
-    let residual = train
-        .iter()
-        .map(|p| (p.2 - a - b * p.1).powi(2))
-        .sum::<f64>()
-        / (n - 2.0);
-    if !(b > 0.0 && b < 1.0) || !(residual > 0.0 && residual.is_finite()) {
-        return Ok(empty);
-    }
-    let var_b = residual / sxx;
-    let var_a = residual * (1.0 / n + mx * mx / sxx);
-    let cov_ab = -residual * mx / sxx;
-    let kappa = -b.ln() / step;
-    let theta = a / (1.0 - b);
-    let variance = residual * 2.0 * kappa / (1.0 - b * b);
-    // theta = a / (1 - b): gradient (1/(1-b), a/(1-b)^2).
-    let (ga, gb) = (1.0 / (1.0 - b), a / (1.0 - b).powi(2));
-    let theta_var = ga * ga * var_a + gb * gb * var_b + 2.0 * ga * gb * cov_ab;
-    let z: Vec<f64> = holdout
-        .iter()
-        .map(|p| (p.2 - a - b * p.1) / residual.sqrt())
-        .collect();
-    let share = |f: &dyn Fn(f64) -> bool| {
-        (!z.is_empty()).then(|| z.iter().filter(|x| f(**x)).count() as f64 / z.len() as f64)
-    };
-    let mut train_levels: Vec<f64> = levels
-        .iter()
-        .filter(|(t, _)| *t <= cutoff)
-        .map(|(_, x)| *x)
-        .collect();
-    train_levels.sort_by(f64::total_cmp);
-    let q = |p: f64| train_levels[((train_levels.len() - 1) as f64 * p).round() as usize];
-    Ok(MeanRevertingFit {
-        status: FITTED.into(),
-        kappa,
-        theta,
-        variance,
-        kappa_se: var_b.sqrt() / (b * step),
-        theta_se: theta_var.max(0.0).sqrt(),
-        train_increments: train.len(),
-        holdout_increments: holdout.len(),
-        holdout_coverage_1sd: share(&|x| x.abs() <= 1.0),
-        holdout_coverage_2sd: share(&|x| x.abs() <= 1.96),
-        holdout_zero_share: (!holdout.is_empty())
-            .then(|| holdout.iter().filter(|p| p.2 == p.1).count() as f64 / holdout.len() as f64),
-        train_quantiles: (!train_levels.is_empty()).then(|| (q(0.05), q(0.5), q(0.95))),
     })
 }
 
@@ -447,14 +163,14 @@ impl EventWindow {
         let first = self.covariates.partition_point(|(at, _)| *at <= from);
         let rows = &self.covariates[first..];
         let end = rows.partition_point(|(at, _)| *at <= to);
-        let mut changes = Vec::with_capacity(end);
-        for group in rows[..end].chunk_by(|a, b| a.0 == b.0) {
-            // The old as-of lookup used the last observation at a tied time,
-            // but emitted one change for each observation (not one per tie).
-            let values = &group[group.len() - 1].1;
-            changes.extend(group.iter().map(|(at, _)| (*at, Self::baseline(values))));
-        }
-        changes
+        rows[..end]
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|group| {
+                // All updates at this timestamp share their left limit.
+                let (at, values) = &group[group.len() - 1];
+                (*at, Self::baseline(values))
+            })
+            .collect()
     }
     fn with_features(&self, mut events: Vec<ExactEvent>) -> Vec<ExactEvent> {
         for e in &mut events {
@@ -473,14 +189,10 @@ pub struct HawkesRequest {
     pub mark_edges: Vec<i64>,
     /// Baseline cap as a multiple of the highest empirical channel rate.
     pub cap_multiple: f64,
-    pub holdout_fraction: f64,
     pub options: FitOptions,
-    /// As [`DiffusionRequest::split_time`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub split_time: Option<f64>,
+    /// Shared calibration cutoff. Events at the cutoff warm the holdout.
+    pub split_time: f64,
     /// Recording time resolution delta in seconds (timestamp granularity).
-    /// Records sharing a timestamp are imputed inside their cell as in
-    /// `hawkes::spread_tied_times`.
     pub time_resolution: f64,
     /// Number of baseline covariates (queue-reactive baseline
     /// cap·sigmoid(w₀ + Σ w_k x_k), x from `EventWindow::covariates`); 0 is
@@ -506,31 +218,7 @@ pub struct HawkesFit {
     /// Time-rescaling of the held-out superposed process: compensator
     /// increments between events are Exp(1) under the fitted law.
     pub holdout_calibration: Option<super::statistics::Calibration>,
-    /// Within-cell imputation of tied records and its residual bias.
-    #[serde(default)]
-    pub tie_imputation: Option<TieImputation>,
     pub note: String,
-}
-/// What the fit did with records sharing a timestamp.
-///
-/// Tied records are placed at their expected within-cell positions
-/// (`hawkes::spread_tied_times`); this replaces latent lags by their
-/// expectations and is an approximation, not the interval-censored
-/// likelihood. No universal decay-bias estimate follows from timestamp
-/// resolution alone; its value and economic effect require actual evidence.
-/// The decay cap keeps beta delta <= 1 but does not certify that approximation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TieImputation {
-    pub time_resolution: f64,
-    pub execution_latency: f64,
-    /// 1 / max(time_resolution, execution_latency).
-    pub decay_cap: f64,
-    /// Fitted beta times time_resolution.
-    pub beta_times_resolution: f64,
-    /// Records (training and held-out) that share their timestamp with
-    /// another record of the same window.
-    pub tied_records: usize,
-    pub tied_share: f64,
 }
 fn logit(p: f64) -> f64 {
     (p / (1.0 - p)).ln()
@@ -578,11 +266,6 @@ fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
     law.validate()?;
     Ok(law)
 }
-/// `events` with tied times imputed inside their cells (`resolution`,
-/// window end `end`), as in the training fits.
-fn imputed(events: &[(f64, usize, i64)], resolution: f64, end: f64) -> Result<Vec<ExactEvent>> {
-    super::hawkes::spread_tied_events(&exact_events(events), resolution, end)
-}
 fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
     events
         .iter()
@@ -598,8 +281,8 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
         })
         .collect()
 }
-/// Time-rescaling residuals of the (imputed) held-out `events` from
-/// `split`, with the memory conditioned on `prior`: every (imputed) event of
+/// Time-rescaling residuals of the held-out `events` from
+/// `split`, with the memory conditioned on `prior`: every event of
 /// the same stream before `split`, warm-up included.
 fn superposed_residuals(
     p: &Parameters,
@@ -615,6 +298,8 @@ fn superposed_residuals(
     }
     memory.advance(p, split)?;
     let mut residuals = Vec::new();
+    let mut has_scored_left_event =
+        split > window.start && prior.last().is_some_and(|event| event.time == split);
     for e in events {
         // The compensator along the covariate path between events.
         let mut integral = 0.0;
@@ -628,27 +313,15 @@ fn superposed_residuals(
             features = next;
         }
         integral += memory.integrated_rate(p, &features, e.time)?;
-        residuals.push(integral);
+        // At a split between events, the first interval is only partially observed.
+        if has_scored_left_event {
+            residuals.push(integral);
+        }
+        has_scored_left_event = true;
         memory.advance(p, e.time)?;
         memory.excite(p, e.channel, &e.mark)?;
     }
     Ok(residuals)
-}
-/// Records of `events` sharing their time with another one.
-fn tied(events: &[(f64, usize, i64)]) -> usize {
-    let mut n = 0;
-    let mut i = 0;
-    while i < events.len() {
-        let mut j = i + 1;
-        while j < events.len() && events[j].0 == events[i].0 {
-            j += 1;
-        }
-        if j - i > 1 {
-            n += j - i;
-        }
-        i = j;
-    }
-    n
 }
 /// Exponential Hawkes with one decay rate shared by all channels, a
 /// constant baseline per channel (`cap · sigmoid(w)`, feature vector `[1]`),
@@ -657,24 +330,20 @@ fn tied(events: &[(f64, usize, i64)]) -> usize {
 ///
 /// * Decay: beta <= 1 / max(time_resolution, execution_latency); faster
 ///   candidates are rejected.
-/// * Ties: records sharing a timestamp are imputed at their expected
-///   within-cell positions exactly as in the training fits
-///   (`hawkes::spread_tied_times`, cells cut at the training split), for
-///   the training objective, the held-out likelihood and the residuals.
-///   This is an approximation; its residual decay bias (about -5% at
-///   beta delta = 0.5, -12% at beta delta = 1) is reported in
-///   `HawkesFit::tie_imputation`.
+/// * Ties in the scored interval require a batch observation likelihood.
+///   Tied observations used solely to seed memory are allowed.
 /// * Memory: every window starts from the memory warmed by its `warmup`
-///   records (`hawkes::exact_nll_conditional`), in training and held out;
+///   records, in training and held out;
 ///   a window without warm-up starts from rest.
 /// * Held out: a window that continues a recorded window after the cutoff
-///   is conditioned on that window's events before the cutoff by the chain
-///   rule of the point-process likelihood (below) instead of restarting
-///   from rest at the cutoff.
+///   conditions its initial memory on the observed prefix, including events
+///   exactly at the cutoff.
 ///
 /// Chain rule: ln L(split, end | F_split) = ln L(start, end) - ln L(start, split).
 pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
-    check_fraction(request.holdout_fraction)?;
+    if !request.split_time.is_finite() {
+        return Err("invalid Hawkes calibration time cutoff".into());
+    }
     let n = request.kinds.len();
     if n == 0 || request.cap_multiple.is_nan() || request.cap_multiple <= 1.0 {
         return Err("Hawkes fit needs channels and a cap multiple above 1".into());
@@ -687,7 +356,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     let m = request.covariates;
     // Weights per channel: the constant, then one per covariate.
     let k = 1 + m;
-    let mut all: Vec<f64> = Vec::new();
+    let mut event_count = 0usize;
     for w in &request.windows {
         if (m == 0) != w.covariates.is_empty()
             || w.covariates.windows(2).any(|c| c[1].0 < c[0].0)
@@ -698,15 +367,15 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         {
             return Err("invalid Hawkes covariate path".into());
         }
-        if w.end.is_nan()
-            || w.start.is_nan()
+        if !w.end.is_finite()
+            || !w.start.is_finite()
             || w.end <= w.start
             || w.events
                 .windows(2)
                 .any(|e| e[1].0 < e[0].0 || e[0].1 >= n || e[0].2 <= 0)
             || w.events
                 .iter()
-                .any(|e| e.0 < w.start || e.0 > w.end || e.1 >= n || e.2 <= 0)
+                .any(|e| !e.0.is_finite() || e.0 < w.start || e.0 > w.end || e.1 >= n || e.2 <= 0)
             || w.warmup.windows(2).any(|e| e[1].0 < e[0].0)
             || w.warmup
                 .iter()
@@ -714,7 +383,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         {
             return Err("invalid Hawkes event window".into());
         }
-        all.extend(w.events.iter().map(|e| e.0));
+        event_count += w.events.iter().filter(|event| event.0 > w.start).count();
     }
     let empty = |note: &str| HawkesFit {
         status: NO_DATA.into(),
@@ -725,67 +394,52 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         holdout_log_likelihood: None,
         holdout_poisson_log_likelihood: None,
         holdout_calibration: None,
-        tie_imputation: None,
         note: note.into(),
     };
-    if all.len() < 4 * n {
+    if request.windows.iter().any(|window| {
+        window.events.windows(2).any(|events| {
+            events[0].0 > window.start && events[0].0 == events[1].0
+        })
+    }) {
+        return Ok(empty("same-time observations require a batch likelihood"));
+    }
+    if event_count < 4 * n {
         return Ok(empty("fewer than four events per channel"));
     }
-    all.sort_by(f64::total_cmp);
-    let cutoff = request.split_time.unwrap_or_else(|| {
-        all[((all.len() as f64) * (1.0 - request.holdout_fraction)) as usize - 1]
-    });
-    // Imputed events per record: warm-up (cells cut at the record start),
-    // the part up to the split (cut at the split) and the rest (cut at the
-    // record end), so the prefix of the full record is the training window.
     struct Part<'a> {
         window: &'a EventWindow,
-        start: f64,
         split: f64,
-        end: f64,
         warmup: Vec<ExactEvent>,
         before: Vec<ExactEvent>,
         after: Vec<ExactEvent>,
+        initial_features: Vec<f64>,
+        training_changes: Vec<(f64, Vec<f64>)>,
     }
-    let (mut train, mut holdout) = (Vec::new(), Vec::new());
-    let mut tied_records = 0;
-    for w in &request.windows {
-        let split = cutoff.clamp(w.start, w.end);
-        let (a, b): (Vec<_>, Vec<_>) = w.events.iter().partition(|e| e.0 <= split);
-        tied_records += tied(&w.events);
-        let part = Part {
-            window: w,
-            start: w.start,
+    let parts: Vec<_> = request.windows.iter().map(|window| {
+        let split = request.split_time.clamp(window.start, window.end);
+        let at_split = window.events.partition_point(|event| event.0 <= split);
+        let (before, after) = window.events.split_at(at_split);
+        Part {
+            window,
             split,
-            end: w.end,
-            warmup: w.with_features(imputed(&w.warmup, resolution, w.start)?),
-            before: w.with_features(imputed(&a, resolution, split)?),
-            after: w.with_features(imputed(&b, resolution, w.end)?),
-        };
-        if split > w.start {
-            train.push((
-                EventWindow {
-                    start: w.start,
-                    end: split,
-                    events: a,
-                    warmup: Vec::new(),
-                    covariates: w.covariates.clone(),
-                },
-                part.warmup.clone(),
-                part.before.clone(),
-            ));
+            warmup: window.with_features(exact_events(&window.warmup)),
+            before: window.with_features(exact_events(before)),
+            after: window.with_features(exact_events(after)),
+            initial_features: window.features_at(window.start),
+            training_changes: window.changes(window.start, split),
         }
-        if w.end > split {
-            holdout.push(part);
-        }
-    }
-    let exposure: f64 = train.iter().map(|(w, _, _)| w.end - w.start).sum();
+    }).collect();
+    let train = || parts.iter().filter(|part| part.split > part.window.start);
+    let holdout = || parts.iter().filter(|part| part.window.end > part.split);
+    let exposure: f64 = train().map(|part| part.split - part.window.start).sum();
     let mut counts = vec![0usize; n];
     let mut quantities = vec![Vec::new(); n];
-    for (w, _, _) in &train {
-        for (_, c, q) in &w.events {
-            counts[*c] += 1;
-            quantities[*c].push(*q);
+    for part in train() {
+        for event in &part.before {
+            if event.time > part.window.start {
+                counts[event.channel] += 1;
+                quantities[event.channel].push(event.mark.quantity);
+            }
         }
     }
     if counts.iter().any(|c| *c < 2) || exposure <= 0.0 {
@@ -838,29 +492,13 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         super::numeric::stability_certificate(&p.integrated()?, 1e-6, 10_000)?;
         Ok(p)
     };
-    // Negative log-likelihood of (imputed) events on (origin, end] from the
-    // memory warmed by `warmup`.
-    let nll = |p: &Parameters,
-               window: &EventWindow,
-               origin: f64,
-               end: f64,
-               warmup: &[ExactEvent],
-               events: &[ExactEvent]|
-     -> Result<f64> {
-        super::hawkes::exact_nll_covariates(
-            p,
-            &window.features_at(origin),
-            origin,
-            end,
-            warmup,
-            events,
-            &window.changes(origin, end),
-            None,
-        )
-    };
     let train_nll = |p: &Parameters| -> Result<f64> {
-        train.iter().try_fold(0.0, |acc, (w, warmup, events)| {
-            Ok(acc + nll(p, w, w.start, w.end, warmup, events)?)
+        train().try_fold(0.0, |acc, part| {
+            let nll = super::hawkes::exact_nll_covariates(
+                p, &part.initial_features, part.window.start, part.split,
+                &part.warmup, &part.before, &part.training_changes, None,
+            )?;
+            Ok(acc + nll)
         })
     };
     let mut start: Vec<f64> = rates
@@ -873,19 +511,7 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
     start.extend(quantities.iter().map(|q| median(q).ln()));
     let fit = minimize(&start, &request.options, |x| train_nll(&decode(x)?))?;
     let parameters = decode(&fit.parameters)?;
-    let holdout_events: usize = holdout.iter().map(|h| h.after.len()).sum();
-    // Conditional held-out log-likelihood: full record minus its training part.
-    let conditional_ll = |p: &Parameters| -> Result<f64> {
-        let mut ll = 0.0;
-        for h in &holdout {
-            let full: Vec<ExactEvent> = h.before.iter().chain(&h.after).cloned().collect();
-            ll -= nll(p, h.window, h.start, h.end, &h.warmup, &full)?;
-            if h.split > h.start {
-                ll += nll(p, h.window, h.start, h.split, &h.warmup, &h.before)?;
-            }
-        }
-        Ok(ll)
-    };
+    let holdout_events: usize = holdout().map(|h| h.after.len()).sum();
     let (holdout_ll, poisson_ll, calibration) = if holdout_events == 0 {
         (None, None, None)
     } else {
@@ -900,7 +526,23 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
             c.weights[1..].iter_mut().for_each(|w| *w = 0.0);
         }
         let mut residuals = Vec::new();
-        for h in &holdout {
+        let mut fitted_ll = 0.0;
+        let mut reference_ll = 0.0;
+        for h in holdout() {
+            // Events exactly at the cutoff update memory as unscored origin events.
+            let at_cut = h.before.partition_point(|event| event.time < h.split);
+            let prefix: Vec<_> = h.warmup.iter().chain(&h.before[..at_cut]).cloned().collect();
+            let events: Vec<_> = h.before[at_cut..].iter().chain(&h.after).cloned().collect();
+            let features = h.window.features_at(h.split);
+            let changes = h.window.changes(h.split, h.window.end);
+            let nll = |parameters: &Parameters| {
+                super::hawkes::exact_nll_covariates(
+                    parameters, &features, h.split, h.window.end, &prefix, &events, &changes, None,
+                )
+            };
+            fitted_ll -= nll(&parameters)?;
+            reference_ll -= nll(&poisson)?;
+
             let prior: Vec<ExactEvent> = h.warmup.iter().chain(&h.before).cloned().collect();
             residuals.extend(superposed_residuals(
                 &parameters,
@@ -911,8 +553,8 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
             )?);
         }
         (
-            Some(conditional_ll(&parameters)?),
-            Some(conditional_ll(&poisson)?),
+            Some(fitted_ll),
+            Some(reference_ll),
             super::statistics::time_rescaling(&residuals).ok(),
         )
     };
@@ -924,730 +566,43 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
         holdout_log_likelihood: holdout_ll,
         holdout_poisson_log_likelihood: poisson_ll,
         holdout_calibration: calibration,
-        tie_imputation: Some(TieImputation {
-            time_resolution: resolution,
-            execution_latency: latency,
-            decay_cap,
-            beta_times_resolution: parameters.beta[0] * resolution,
-            tied_records,
-            tied_share: tied_records as f64 / all.len() as f64,
-        }),
-        note: "one shared decay capped at 1/max(resolution, latency); baselines cap*sigmoid(w0 + sum w_k x_k) on the request's covariates (constant without); tied records imputed inside their cells (approximate, see tie_imputation); windows start from their warm-up memory (from rest without warm-up); held-out windows conditioned on their record before the cutoff"
+        note: "one shared decay capped by observation resolution and execution latency; held-out windows condition on their observed prefix"
             .into(),
         parameters: Some(parameters),
     })
 }
 
-// ----------------------------------------------------------------- latency
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LatencyRequest {
-    /// Conservative prior, returned unchanged without samples.
-    pub prior: Hazard,
-    /// In time order; the last `holdout_fraction` are held out.
-    pub samples: Vec<Sample>,
-    pub ridge: f64,
-    pub holdout_fraction: f64,
-    pub options: FitOptions,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LatencyFit {
-    pub status: String,
-    pub hazard: Hazard,
-    pub fit: Option<Fit>,
-    pub train_samples: usize,
-    pub holdout_samples: usize,
-    pub holdout_log_likelihood: Option<f64>,
-    pub holdout_prior_log_likelihood: Option<f64>,
-    pub note: String,
-}
-/// Piecewise hazard of a delay (send→ack, match→private report, ...).
-/// Public market data holds no own-order delay: without samples the prior
-/// is returned with `status = "no_data"`, explicitly not an estimate.
-pub fn fit_latency(request: &LatencyRequest) -> Result<LatencyFit> {
-    check_fraction(request.holdout_fraction)?;
-    request.prior.validate()?;
-    let k = ((request.samples.len() as f64) * (1.0 - request.holdout_fraction)) as usize;
-    if k < 2 {
-        return Ok(LatencyFit {
-            status: NO_DATA.into(),
-            hazard: request.prior.clone(),
-            fit: None,
-            train_samples: k,
-            holdout_samples: request.samples.len() - k,
-            holdout_log_likelihood: None,
-            holdout_prior_log_likelihood: None,
-            note: "no own-order delay samples: conservative prior kept, not estimated".into(),
-        });
-    }
-    let (train, holdout) = request.samples.split_at(k);
-    let (hazard, fit) = request.prior.fit(train, request.ridge, &request.options)?;
-    let ll = |h: &Hazard| -> Result<Option<f64>> {
-        if holdout.is_empty() {
-            return Ok(None);
-        }
-        holdout
-            .iter()
-            .try_fold(0.0, |a, s| Ok(a + s.weight * h.log_likelihood(s)?))
-            .map(Some)
-    };
-    Ok(LatencyFit {
-        status: FITTED.into(),
-        holdout_log_likelihood: ll(&hazard)?,
-        holdout_prior_log_likelihood: ll(&request.prior)?,
-        hazard,
-        fit: Some(fit),
-        train_samples: train.len(),
-        holdout_samples: holdout.len(),
-        note: String::new(),
-    })
-}
-
-// ----------------------------------------------------------- observed model
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProgramFitRequest {
-    pub program: Program,
-    pub data: Vec<Sequence>,
-    /// Addressed in the program's flows, before its compiler attachments
-    /// (memory, joint wealth), which are re-applied for every candidate.
-    pub parameters: Vec<RateField>,
-    pub propagation: super::belief_qvi::Propagation,
-    pub maximum_intervals: usize,
-    pub options: FitOptions,
-    pub ridge: f64,
-    /// The last fraction of every sequence's records is held out.
-    pub holdout_fraction: f64,
-    /// When present, instead: every record ending after this time is held
-    /// out (one time split shared with the other fits of a calibration).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub split_time: Option<f64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LabelCount {
-    pub observed: u64,
-    /// Sum over held-out event records of the model's probability that the
-    /// event carries this label.
-    pub expected: f64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProgramFit {
-    pub status: String,
-    pub program: Program,
-    pub fit: Option<Fit>,
-    pub train_records: usize,
-    pub holdout_records: usize,
-    pub train_log_likelihood: f64,
-    /// Prequential: the posterior runs through all earlier records, the
-    /// parameters saw only the training part.
-    pub holdout_log_likelihood: Option<f64>,
-    pub holdout_template_log_likelihood: Option<f64>,
-    pub holdout_labels: BTreeMap<String, LabelCount>,
-    pub note: String,
-}
-fn set_parameters(program: &mut Program, fields: &[RateField], values: &[f64]) -> Result<()> {
-    for (p, v) in fields.iter().zip(values) {
-        let flows = &mut program
-            .modes
-            .get_mut(p.mode)
-            .ok_or("unknown fitted mode")?
-            .flows;
-        *p.field_in(flows)? = *v;
-    }
-    Ok(())
-}
-fn holdout_ll(scored: &[f64], data: &[Sequence], cut: &[usize]) -> f64 {
-    let mut i = 0;
-    let mut total = 0.0;
-    for (s, k) in data.iter().zip(cut) {
-        total += scored[i + k..i + s.received.len()].iter().sum::<f64>();
-        i += s.received.len();
-    }
-    total
-}
-/// Label calibration of held-out event records on event-driven flows: the
-/// model's categorical probability of each label given that an event
-/// arrived, summed, against the observed count.
-fn label_calibration(
-    model: &super::belief_qvi::Model,
-    data: &[Sequence],
-    cut: &[usize],
-    propagation: &super::belief_qvi::Propagation,
-) -> Result<BTreeMap<String, LabelCount>> {
-    let mut out: BTreeMap<String, LabelCount> = BTreeMap::new();
-    for (sequence, k) in data.iter().zip(cut) {
-        sequence.validate_observations(model)?;
-        let condition = |state: &super::qvi::State, f: &[Option<f64>]| {
-            super::qvi_runtime::condition_values(model, &sequence.observation, state, f)
+    #[test]
+    fn simultaneous_trades_do_not_qualify_for_continuous_time_fit() {
+        let request = HawkesRequest {
+            kinds: vec![EventKind::ConsumeAsk],
+            windows: vec![EventWindow {
+                start: 0.0,
+                end: 4.0,
+                events: vec![(1.0, 0, 1), (1.0, 0, 2), (2.0, 0, 1), (3.0, 0, 2)],
+                warmup: vec![],
+                covariates: vec![],
+            }],
+            mark_edges: vec![2],
+            cap_multiple: 2.0,
+            options: FitOptions {
+                iterations: 10,
+                initial_step: 0.25,
+                parameter_tolerance: 1e-6,
+                objective_tolerance: 1e-6,
+            },
+            split_time: 2.0,
+            time_resolution: 0.001,
+            covariates: 0,
+            execution_latency: 0.01,
         };
-        let mut state = condition(&sequence.initial, &sequence.initial_features)?;
-        let mut time = sequence.start;
-        for (i, r) in sequence.received.iter().enumerate() {
-            let flow = model
-                .modes
-                .get(state.mode)
-                .and_then(|m| m.flows.iter().find(|f| f.id == r.flow))
-                .ok_or("unknown flow in calibration")?;
-            if flow.scheduled.is_some() {
-                // Not computed for batch laws; their state follows `score`.
-                let (next, _) = if r.label.is_some() {
-                    model.receive(
-                        &state,
-                        &r.flow,
-                        time,
-                        r.end,
-                        r.label.as_deref(),
-                        propagation,
-                    )?
-                } else {
-                    (state.clone(), 0.0)
-                };
-                state = condition(&next, &r.features)?;
-                time = r.end;
-                continue;
-            }
-            let (survived, _) =
-                model.survive_with_log_likelihood(&state, &r.flow, time, r.end, propagation)?;
-            let mut next = survived.clone();
-            if let Some(label) = &r.label {
-                if i >= *k {
-                    let densities: Vec<(String, f64)> = flow
-                        .observations
-                        .iter()
-                        .map(|m| {
-                            let d = model
-                                .observe_with_log_likelihood(&survived, &r.flow, &m.label)
-                                .map_or(0.0, |(_, l)| l.exp());
-                            (m.label.clone(), d)
-                        })
-                        .collect();
-                    let total: f64 = densities.iter().map(|d| d.1).sum();
-                    if total > 0.0 {
-                        for (l, d) in densities {
-                            out.entry(l)
-                                .or_insert(LabelCount {
-                                    observed: 0,
-                                    expected: 0.0,
-                                })
-                                .expected += d / total;
-                        }
-                    }
-                    out.entry(label.clone())
-                        .or_insert(LabelCount {
-                            observed: 0,
-                            expected: 0.0,
-                        })
-                        .observed += 1;
-                }
-                next = model.observe(&survived, &r.flow, label)?;
-            }
-            state = condition(&next, &r.features)?;
-            time = r.end;
-        }
-    }
-    Ok(out)
-}
-/// Fits a Dense diagnostic program on the training part of each sequence.
-/// This scorer carries only `qvi::State`, including its posterior prefix;
-/// it cannot retain the physical branches, complete theta measure, delivery
-/// evidence or source-specific filtering of a Joint program. Its scores are
-/// diagnostics and cannot qualify the live Joint observation law.
-pub fn fit_program(request: &ProgramFitRequest) -> Result<ProgramFit> {
-    if request.program.joint.is_some() || request.program.joint_seed.is_some() {
-        return Err(
-            "observed program fitting supports Dense diagnostics only; Joint requires its complete prior and source-specific joint observation scorer"
-                .into(),
-        );
-    }
-    check_fraction(request.holdout_fraction)?;
-    if request.parameters.is_empty() || !request.ridge.is_finite() || request.ridge < 0.0 {
-        return Err("invalid program fitting parameters or regularizer".into());
-    }
-    let template = request.program.model()?;
-    // Scheduled batch weights are identified only up to a row scale (see
-    // `observed_training::scheduled_rows`): refuse an all-free row.
-    super::observed_training::scheduled_rows(&template, &request.parameters)?;
-    let cut: Vec<usize> = request
-        .data
-        .iter()
-        .map(|s| match request.split_time {
-            Some(t) => s.received.partition_point(|r| r.end <= t),
-            None => ((s.received.len() as f64) * (1.0 - request.holdout_fraction)).floor() as usize,
-        })
-        .collect();
-    let train: Vec<Sequence> = request
-        .data
-        .iter()
-        .zip(&cut)
-        .filter(|(_, k)| **k > 0)
-        .map(|(s, k)| Sequence {
-            received: std::sync::Arc::new(s.received[..*k].to_vec()),
-            ..s.clone()
-        })
-        .collect();
-    let train_records: usize = train.iter().map(|s| s.received.len()).sum();
-    let holdout_records: usize =
-        request.data.iter().map(|s| s.received.len()).sum::<usize>() - train_records;
-    if train.is_empty() {
-        return Ok(ProgramFit {
-            status: NO_DATA.into(),
-            program: request.program.clone(),
-            fit: None,
-            train_records,
-            holdout_records,
-            train_log_likelihood: 0.0,
-            holdout_log_likelihood: None,
-            holdout_template_log_likelihood: None,
-            holdout_labels: BTreeMap::new(),
-            note: "Dense diagnostic only; no training records: template parameters kept".into(),
-        });
-    }
-    let mut probe = request.program.clone();
-    let start = request
-        .parameters
-        .iter()
-        .map(|p| {
-            let flows = &mut probe
-                .modes
-                .get_mut(p.mode)
-                .ok_or("unknown fitted mode")?
-                .flows;
-            let v = *p.field_in(flows)?;
-            if !v.is_finite()
-                || (p.constraint == super::observed_training::Constraint::Nonnegative && v < 0.0)
-            {
-                return Err("invalid initial program parameter".to_string());
-            }
-            Ok(
-                if p.constraint == super::observed_training::Constraint::Nonnegative {
-                    v.sqrt()
-                } else {
-                    v
-                },
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let decode = |x: &[f64]| -> Result<(Program, super::belief_qvi::Model)> {
-        let values: Vec<f64> = request
-            .parameters
-            .iter()
-            .zip(x)
-            .map(|(p, v)| {
-                if p.constraint == super::observed_training::Constraint::Nonnegative {
-                    v * v
-                } else {
-                    *v
-                }
-            })
-            .collect();
-        let mut program = request.program.clone();
-        set_parameters(&mut program, &request.parameters, &values)?;
-        let model = program.model()?;
-        Ok((program, model))
-    };
-    let fit = minimize(&start, &request.options, |x| {
-        let (_, model) = decode(x)?;
-        let ll = score(
-            &model,
-            &train,
-            &request.propagation,
-            request.maximum_intervals,
-        )?
-        .log_likelihood;
-        // Ridge on rate fields only: a scheduled weight changes the
-        // likelihood only through P_e = W_e / sum W, so penalising it drives
-        // the row scale (and with a fixed reference weight the fitted label
-        // probabilities) toward zero instead of shrinking an identified rate.
-        let shrink: f64 = request
-            .parameters
-            .iter()
-            .zip(x)
-            .filter(|(p, _)| {
-                !matches!(
-                    p.transition,
-                    super::observed_training::Transition::Scheduled { .. }
-                )
-            })
-            .map(|(_, v)| v * v)
-            .sum();
-        Ok(-ll + request.ridge * shrink)
-    })?;
-    let (program, model) = decode(&fit.parameters)?;
-    let train_ll = score(
-        &model,
-        &train,
-        &request.propagation,
-        request.maximum_intervals,
-    )?
-    .log_likelihood;
-    let (holdout, template_holdout, labels) = if holdout_records == 0 {
-        (None, None, BTreeMap::new())
-    } else {
-        let full = score(
-            &model,
-            &request.data,
-            &request.propagation,
-            request.maximum_intervals,
-        )?;
-        let base = score(
-            &template,
-            &request.data,
-            &request.propagation,
-            request.maximum_intervals,
-        )?;
-        (
-            Some(holdout_ll(&full.per_interval, &request.data, &cut)),
-            Some(holdout_ll(&base.per_interval, &request.data, &cut)),
-            label_calibration(&model, &request.data, &cut, &request.propagation)?,
-        )
-    };
-    Ok(ProgramFit {
-        status: FITTED.into(),
-        program,
-        fit: Some(fit),
-        train_records,
-        holdout_records,
-        train_log_likelihood: train_ll,
-        holdout_log_likelihood: holdout,
-        holdout_template_log_likelihood: template_holdout,
-        holdout_labels: labels,
-        note: "Dense diagnostic only; not a Joint observation-law qualification".into(),
-    })
-}
-
-/// One step of a recorded event stream under a fitted Hawkes law: the time
-/// to the next event (or to the end of the record), the compensator of all
-/// channels over it (∫ Σ_c λ_c dt along the recorded covariate path, with
-/// the memory the earlier events left), and whether an event ends it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RegimeStep {
-    pub duration: f64,
-    pub compensator: f64,
-    pub event: bool,
-}
-
-/// The steps of `window` under `p`, with tied records imputed and the
-/// memory warmed exactly as in the Hawkes fit of the same window. The last
-/// step is the silent interval to the window's end.
-pub fn regime_steps(
-    p: &Parameters,
-    window: &EventWindow,
-    resolution: f64,
-) -> Result<Vec<RegimeStep>> {
-    let warmup = imputed(&window.warmup, resolution, window.start)?;
-    let events = imputed(&window.events, resolution, window.end)?;
-    let mut memory = super::hawkes::warmed_memory(p, window.start, &warmup)?;
-    let mut steps = Vec::with_capacity(events.len() + 1);
-    let mut step = |memory: &mut Memory, to: f64, event: bool| -> Result<()> {
-        let from = memory.time;
-        let mut compensator = 0.0;
-        let mut features = window.features_at(from);
-        for (at, next) in window.changes(from, to) {
-            if at >= to {
-                break;
-            }
-            compensator += memory.integrated_rate(p, &features, at)?;
-            memory.advance(p, at)?;
-            features = next;
-        }
-        compensator += memory.integrated_rate(p, &features, to)?;
-        memory.advance(p, to)?;
-        if !(compensator.is_finite() && compensator >= 0.0) {
-            return Err("regime step compensator is not a finite nonnegative number".into());
-        }
-        steps.push(RegimeStep {
-            duration: to - from,
-            compensator,
-            event,
-        });
-        Ok(())
-    };
-    for e in &events {
-        if e.time < memory.time || e.time > window.end {
-            return Err("regime steps: events are not time ordered inside the window".into());
-        }
-        step(&mut memory, e.time, true)?;
-        memory.excite(p, e.channel, &e.mark)?;
-    }
-    if window.end > memory.time {
-        step(&mut memory, window.end, false)?;
-    }
-    Ok(steps)
-}
-
-/// exp(A) of a small dense matrix by scaling and squaring with a Taylor
-/// series of the scaled matrix (norm at most 1/2, 18 terms: remainder below
-/// 1e-21 of the result's scale).
-fn small_matrix_exponential(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let n = a.len();
-    let norm = a
-        .iter()
-        .map(|row| row.iter().map(|v| v.abs()).sum::<f64>())
-        .fold(0.0, f64::max);
-    let squarings = if norm > 0.5 {
-        (norm / 0.5).log2().ceil() as i32
-    } else {
-        0
-    };
-    let scale = 0.5f64.powi(squarings);
-    let multiply = |x: &[Vec<f64>], y: &[Vec<f64>]| -> Vec<Vec<f64>> {
-        let mut out = vec![vec![0.0; n]; n];
-        for i in 0..n {
-            for k in 0..n {
-                let v = x[i][k];
-                if v != 0.0 {
-                    for j in 0..n {
-                        out[i][j] += v * y[k][j];
-                    }
-                }
-            }
-        }
-        out
-    };
-    let scaled: Vec<Vec<f64>> = a
-        .iter()
-        .map(|row| row.iter().map(|v| v * scale).collect())
-        .collect();
-    let mut result = vec![vec![0.0; n]; n];
-    let mut term = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        result[i][i] = 1.0;
-        term[i][i] = 1.0;
-    }
-    for k in 1..=18 {
-        term = multiply(&term, &scaled);
-        for row in &mut term {
-            for v in row.iter_mut() {
-                *v /= k as f64;
-            }
-        }
-        for i in 0..n {
-            for j in 0..n {
-                result[i][j] += term[i][j];
-            }
-        }
-    }
-    for _ in 0..squarings {
-        result = multiply(&result, &result);
-    }
-    result
-}
-
-/// Log-likelihood, up to a term that does not depend on `rates`, of a
-/// stream's steps when a hidden regime i multiplies the whole fitted
-/// intensity by `multipliers[i]` and moves between regimes at
-/// `rates[i][j]` (1/s). The forward weights start at `prior`. Over a step
-/// the weights move by exp(Q·Δ − diag(m)·Λ): the regime generator over the
-/// step's duration and each regime's own survival against the step's
-/// compensator. That is exact when the intensity is constant over the step
-/// and a first-order (Magnus) approximation otherwise, because the
-/// generator and the survival do not commute: an estimate, not a bound. An
-/// event multiplies regime i by m_i; the event's own intensity and mark
-/// probability are common to all regimes and left out.
-pub fn regime_log_likelihood(
-    steps: &[RegimeStep],
-    multipliers: &[f64],
-    rates: &[Vec<f64>],
-    prior: &[f64],
-) -> Result<f64> {
-    let n = multipliers.len();
-    if n == 0
-        || rates.len() != n
-        || rates.iter().any(|row| row.len() != n)
-        || prior.len() != n
-        || multipliers.iter().any(|m| !(m.is_finite() && *m > 0.0))
-        || rates
-            .iter()
-            .flatten()
-            .any(|q| !(q.is_finite() && *q >= 0.0))
-    {
-        return Err("regime likelihood: dimensions, multipliers or rates are invalid".into());
-    }
-    let total: f64 = prior.iter().sum();
-    if !(total.is_finite() && total > 0.0) || prior.iter().any(|w| !(*w >= 0.0)) {
-        return Err("regime likelihood: prior is not a distribution".into());
-    }
-    let mut weights: Vec<f64> = prior.iter().map(|w| w / total).collect();
-    let mut log_likelihood = 0.0;
-    let mut generator = vec![vec![0.0; n]; n];
-    for step in steps {
-        for i in 0..n {
-            let mut leaving = 0.0;
-            for j in 0..n {
-                if i != j {
-                    generator[i][j] = rates[i][j] * step.duration;
-                    leaving += rates[i][j];
-                }
-            }
-            generator[i][i] = -leaving * step.duration - multipliers[i] * step.compensator;
-        }
-        let transition = small_matrix_exponential(&generator);
-        let mut next = vec![0.0; n];
-        for i in 0..n {
-            if weights[i] != 0.0 {
-                for j in 0..n {
-                    next[j] += weights[i] * transition[i][j];
-                }
-            }
-        }
-        if step.event {
-            for (weight, m) in next.iter_mut().zip(multipliers) {
-                *weight *= m;
-            }
-        }
-        let mass: f64 = next.iter().sum();
-        if !(mass.is_finite() && mass > 0.0) {
-            return Err("regime likelihood: forward mass vanished or is not finite".into());
-        }
-        log_likelihood += mass.ln();
-        for (weight, value) in weights.iter_mut().zip(&next) {
-            *weight = value / mass;
-        }
-    }
-    Ok(log_likelihood)
-}
-
-/// Estimated regime transition rates and the evidence for them.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegimeRateFit {
-    /// The rates to use: the estimate when it is adopted, else `current`.
-    pub rates: Vec<Vec<f64>>,
-    pub adopted: bool,
-    /// Log-likelihood of the estimate minus that of `current`, on the
-    /// training part and on the held-out part of the record (nats).
-    pub train_gain: f64,
-    pub holdout_gain: f64,
-    pub train_steps: usize,
-    pub holdout_steps: usize,
-    pub evaluations: usize,
-}
-
-/// Maximum-likelihood regime rates inside declared bounds, from the steps
-/// of recorded streams (`regime_steps`), each with the index its held-out
-/// part starts at. Only the edges with a positive bound are free, each in
-/// (bound·1e-6, bound]; the search starts at `current` and is a cyclic
-/// golden-section search of one edge at a time in log rate (a local
-/// search: the likelihood is not known to be unimodal). The held-out
-/// log-likelihood of a stream is its whole log-likelihood minus its
-/// training part's (chain rule), so the held-out part is conditioned on
-/// the regime weights the training part leaves. The estimate is adopted
-/// only if it improves both parts; otherwise `current` is returned.
-pub fn fit_regime_rates(
-    streams: &[(Vec<RegimeStep>, usize)],
-    multipliers: &[f64],
-    prior: &[f64],
-    current: &[Vec<f64>],
-    bounds: &[Vec<f64>],
-) -> Result<RegimeRateFit> {
-    let n = multipliers.len();
-    if current.len() != n
-        || bounds.len() != n
-        || current.iter().chain(bounds).any(|row| row.len() != n)
-        || streams.iter().any(|(steps, split)| *split > steps.len())
-    {
-        return Err("regime rate fit: dimensions or split are invalid".into());
-    }
-    let edges: Vec<(usize, usize)> = (0..n)
-        .flat_map(|i| (0..n).map(move |j| (i, j)))
-        .filter(|(i, j)| i != j && bounds[*i][*j] > 0.0)
-        .collect();
-    for (i, row) in current.iter().enumerate() {
-        for (j, q) in row.iter().enumerate() {
-            if !(q.is_finite() && *q >= 0.0) || *q > bounds[i][j] {
-                return Err("regime rate fit: current rates are outside the declared bounds".into());
-            }
-        }
-    }
-    let train_steps: usize = streams.iter().map(|(_, split)| *split).sum();
-    let holdout_steps: usize = streams.iter().map(|(steps, split)| steps.len() - split).sum();
-    let mut evaluations = 0usize;
-    let mut train = |rates: &[Vec<f64>]| -> Result<f64> {
-        evaluations += 1;
-        streams.iter().try_fold(0.0, |sum, (steps, split)| {
-            Ok(sum + regime_log_likelihood(&steps[..*split], multipliers, rates, prior)?)
-        })
-    };
-    let unchanged = |rates: Vec<Vec<f64>>, evaluations: usize| RegimeRateFit {
-        rates,
-        adopted: false,
-        train_gain: 0.0,
-        holdout_gain: 0.0,
-        train_steps,
-        holdout_steps,
-        evaluations,
-    };
-    if edges.is_empty() || train_steps == 0 || holdout_steps == 0 {
-        return Ok(unchanged(current.to_vec(), 0));
-    }
-    let start = train(current)?;
-    let mut rates = current.to_vec();
-    let mut best = start;
-    const GOLDEN: f64 = 0.618_033_988_749_894_9;
-    for _sweep in 0..4 {
-        let before = best;
-        for &(i, j) in &edges {
-            let (mut low, mut high) = ((bounds[i][j] * 1e-6).ln(), bounds[i][j].ln());
-            let kept = rates[i][j];
-            let mut value = |x: f64, rates: &mut Vec<Vec<f64>>| -> Result<f64> {
-                rates[i][j] = x.exp().min(bounds[i][j]);
-                train(rates)
-            };
-            let mut a = high - GOLDEN * (high - low);
-            let mut b = low + GOLDEN * (high - low);
-            let mut fa = value(a, &mut rates)?;
-            let mut fb = value(b, &mut rates)?;
-            for _ in 0..24 {
-                if fa >= fb {
-                    high = b;
-                    b = a;
-                    fb = fa;
-                    a = high - GOLDEN * (high - low);
-                    fa = value(a, &mut rates)?;
-                } else {
-                    low = a;
-                    a = b;
-                    fa = fb;
-                    b = low + GOLDEN * (high - low);
-                    fb = value(b, &mut rates)?;
-                }
-            }
-            let (x, found) = if fa >= fb { (a, fa) } else { (b, fb) };
-            // Never worse than where this edge started.
-            if found > best {
-                rates[i][j] = x.exp().min(bounds[i][j]);
-                best = found;
-            } else {
-                rates[i][j] = kept;
-            }
-        }
-        if best - before <= 1e-9 * (1.0 + best.abs()) {
-            break;
-        }
-    }
-    let whole = |rates: &[Vec<f64>]| -> Result<f64> {
-        streams.iter().try_fold(0.0, |sum, (steps, _)| {
-            Ok(sum + regime_log_likelihood(steps, multipliers, rates, prior)?)
-        })
-    };
-    let train_gain = best - start;
-    let holdout_gain = (whole(&rates)? - best) - (whole(current)? - start);
-    if train_gain > 0.0 && holdout_gain > 0.0 {
-        Ok(RegimeRateFit {
-            rates,
-            adopted: true,
-            train_gain,
-            holdout_gain,
-            train_steps,
-            holdout_steps,
-            evaluations,
-        })
-    } else {
-        let mut kept = unchanged(current.to_vec(), evaluations);
-        kept.train_gain = train_gain;
-        kept.holdout_gain = holdout_gain;
-        Ok(kept)
+        let fit = fit_hawkes(&request).unwrap();
+        assert_eq!(fit.status, NO_DATA);
+        assert!(fit.parameters.is_none());
+        assert!(fit.note.contains("batch likelihood"));
     }
 }

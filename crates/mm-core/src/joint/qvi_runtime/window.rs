@@ -4,12 +4,12 @@
 //! All alternatives share the released no-new-risk continuation before T and
 //! the fixed disposal law g afterwards. Review timing comes from the kernel's
 //! event-aware adaptive clock for each action.
-mod utility;
+mod expected_wealth;
 use super::*;
 use std::collections::BTreeMap;
 
-pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-capital-utility-v5-transition-risk";
-pub(super) const ONLINE_POLICY_VERSION: &str = "local-utility-qvi-v1";
+pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v4";
+pub(super) const ONLINE_POLICY_VERSION: &str = "local-maker-notional-v1";
 
 /// Counterfactual dispatch at the review boundary. The release's venue
 /// activation and delivery laws run after this local phase change. The
@@ -128,15 +128,16 @@ struct WindowPolicy<'a> {
     scope: &'a ActionScope,
     root: ExitKey,
     /// A single first-arrival row at the post-attempt decision clock.
-    forced_review: Option<(&'a str, f64)>,
-    track_inventory: bool,
     prefix_checks: Option<RootPrefixChecks>,
     root_omissions: std::cell::RefCell<RootOmissions>,
+    public_forecast_cache: Option<std::sync::Arc<crate::joint::market::PublicForecastCache>>,
 }
 
 impl<'a> WindowPolicy<'a> {
     fn kernel(&self) -> JointKernel<'a> {
-        self.artifact.joint_kernel(self.runtime)
+        let mut kernel = self.artifact.joint_kernel(self.runtime);
+        kernel.public_forecast_cache = self.public_forecast_cache.clone();
+        kernel
     }
     fn exit(&self) -> JointExitPolicy<'a> {
         JointExitPolicy {
@@ -145,13 +146,6 @@ impl<'a> WindowPolicy<'a> {
             contract: self.contract,
         }
     }
-    fn at_root(&self, time: f64, state: &JointPosterior) -> Result<bool> {
-        Ok(!self.scope.bindings.is_empty()
-            && time.to_bits() == self.root.0
-            && state.known_mode == self.scope.source_mode
-            && self.kernel().state_key(time, state)? == self.root)
-    }
-
     fn paired_row(
         &self,
         time: f64,
@@ -165,28 +159,14 @@ impl<'a> WindowPolicy<'a> {
         let kernel = self.kernel();
         let next = if flow {
             state.clone()
+        } else if root {
+            self.scope
+                .binding(state.known_mode, id)?
+                .successor
+                .clone()
+                .ok_or("root command lacks Core successor")?
         } else {
-            let impulse = if root {
-                let bound = self
-                    .scope
-                    .binding(state.known_mode, id)?
-                    .successor
-                    .as_ref()
-                    .ok_or("root command lacks Core successor")?;
-                JointKernel::intervention_action(state, id, bound.clone())
-            } else {
-                kernel.selected_action(time, remaining, state, id)?
-            };
-            let [outcome]: [_; 1] = impulse
-                .outcomes
-                .try_into()
-                .map_err(|_| "forecast requires one command reset")?;
-            if outcome.duration != 0.0 || outcome.probability != 1.0 {
-                return Err(
-                    "forecast requires an instantaneous deterministic command reset".into(),
-                );
-            }
-            outcome.state
+            kernel.intervention_successor(state, id)?
         };
         let exit_policy = self.exit();
         let held = if flow {
@@ -204,7 +184,7 @@ impl<'a> WindowPolicy<'a> {
             self.runtime,
             next,
             |identity| {
-                root && !state
+                !state
                     .known_commands
                     .iter()
                     .any(|old| &old.identity == identity)
@@ -215,32 +195,7 @@ impl<'a> WindowPolicy<'a> {
         let duration = kernel.selected_review_duration(time, remaining, &next, held, review)?;
         // Rows are not memoized: a row holds every outcome posterior, and on
         // the b12 window a 256-row memo held 1.4 GB without saving time.
-        let mut row = kernel.wait_action(&next, held, duration)?;
-        row.id = id.into();
-        // The successor carries command, fill and mark wealth. Price it once
-        // at the leaves, including its arithmetic enclosure. Zero here refers
-        // only to the represented row's immediate Bellman reward. Mesh and
-        // live feedback discrepancies still need separate calibration.
-        Ok(Self::wealth_at_leaves(row))
-    }
-
-    fn wealth_at_leaves(
-        mut row: qvi::SparseAction<JointPosterior>,
-    ) -> qvi::SparseAction<JointPosterior> {
-        for outcome in &mut row.outcomes {
-            outcome.reward = 0.0;
-        }
-        row
-    }
-
-    fn review_remaining(&self, time: f64, remaining: f64) -> f64 {
-        // Keep the originally offered review at W on the extended graph.
-        let cut = if time < self.end {
-            self.end
-        } else {
-            self.business_end()
-        };
-        remaining.min(cut - time)
+        kernel.wait_action(&next, held, duration)
     }
 
     fn paired_menu(&self, state: &JointPosterior, root: bool) -> Result<Vec<String>> {
@@ -317,21 +272,12 @@ impl<'a> WindowPolicy<'a> {
         time: f64,
         remaining: f64,
         state: &JointPosterior,
-        root: bool,
-        key: &str,
+        id: &str,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
-        let id = key;
-        let flow = if root {
-            self.scope
-                .binding(state.known_mode, id)?
-                .successor
-                .is_none()
-        } else {
-            self.artifact.model.modes[state.known_mode]
-                .flows
-                .iter()
-                .any(|flow| flow.id == id)
-        };
+        let flow = self.artifact.model.modes[state.known_mode]
+            .flows
+            .iter()
+            .any(|flow| flow.id == id);
         let review_flow = if flow {
             id
         } else {
@@ -341,11 +287,9 @@ impl<'a> WindowPolicy<'a> {
             .kernel()
             .review_duration(state, remaining, review_flow)?;
         // The outcome count is the evaluation's resource, not a refusal of
-        // the row: `utility::evaluate` expands the heaviest outcomes within
+        // the row: `expected_wealth::evaluate` expands the heaviest outcomes within
         // `maximum_outcomes` and accounts for the rest (`approximated_mass`).
-        let mut row = self.paired_row(time, remaining, state, id, flow, root, review)?;
-        row.id = key.to_owned();
-        Ok(row)
+        self.paired_row(time, remaining, state, id, flow, false, review)
     }
 
     fn business_end(&self) -> f64 {
@@ -365,13 +309,10 @@ impl<'a> WindowPolicy<'a> {
             })
             .ok_or("reference intervention lacks an execution template")?;
         for branch in &state.branches {
-            let mode = self
-                .runtime
-                .law
-                .catalog
-                .get(branch.state.mode)
-                .ok_or(qvi::OUTSIDE_SUPPORT)?;
-            let exit_side = -mode.inventory_lots.signum() as i8;
+            let law = &self.runtime.law;
+            let inventory_lots = branch.inventory_lots(law)?;
+            let (orders, commands) = branch.orders_and_commands(law)?;
+            let exit_side = -inventory_lots.signum() as i8;
             let mut required = 0i128;
             for cmd in &template.commands {
                 let (side, lots) = match &cmd.action {
@@ -390,14 +331,19 @@ impl<'a> WindowPolicy<'a> {
             if required == 0 {
                 continue;
             }
-            for (side, order) in &mode.sides {
+            for (side, order) in orders {
                 if *side == exit_side {
                     required += i128::from(order.remaining_bound());
                 }
             }
-            for cmd in &mode.commands {
+            for cmd in commands {
+                // Active orders already cover amendments that have reached
+                // their pending slot. A dependency-blocked amendment has
+                // no slot reservation yet and may still add executable lots.
                 if cmd.action.side() == exit_side
-                    && matches!(cmd.action.order(), CatalogOrderRef::Absent { .. })
+                    && (matches!(cmd.action.order(), CatalogOrderRef::Absent { .. })
+                        || (cmd.status == CommandStatus::Waiting
+                            && matches!(cmd.action, CatalogCommandAction::Amend { .. })))
                 {
                     required += match cmd.action {
                         CatalogCommandAction::Post { lots, .. }
@@ -407,35 +353,11 @@ impl<'a> WindowPolicy<'a> {
                     };
                 }
             }
-            if required > i128::from(mode.inventory_lots).abs() {
+            if required > i128::from(inventory_lots).abs() {
                 return Ok(false);
             }
         }
         Ok(true)
-    }
-
-    fn value_leaf(
-        &self,
-        state: &JointPosterior,
-        suffix: qvi::SparseTerminal,
-    ) -> Result<qvi::SparseTerminal> {
-        let Some(error) = suffix.error else {
-            let value = super::super::belief_qvi::joint_wealth(state) + suffix.value;
-            return if value.is_finite() {
-                Ok(qvi::SparseTerminal { value, error: None })
-            } else {
-                Err("nonfinite represented liquidation wealth".into())
-            };
-        };
-        let accrued = super::super::wealth::represented_wealth(state.branches.iter())?;
-        let final_wealth = Interval::point(suffix.value)
-            .add(Interval {
-                lower: -error,
-                upper: error,
-            })?
-            .add(accrued)?;
-        enclosed_leaf(final_wealth.lower, final_wealth.upper)
-            .ok_or_else(|| "nonfinite represented liquidation wealth enclosure".into())
     }
 
     fn modeled_disposal_row(
@@ -474,11 +396,21 @@ impl<'a> WindowPolicy<'a> {
     }
 }
 
-impl qvi::SparseInformationModel for WindowPolicy<'_> {
-    type State = JointPosterior;
+struct RootActionValue {
+    id: String,
+    estimate: f64,
+    bounds: Option<Interval>,
+    modeled_maker_notional: Interval,
+    represented_maker_notional: Option<Interval>,
+    represented_risk: Option<Interval>,
+    represented_loss_touch: Option<Interval>,
+    review_seconds: f64,
+}
+
+impl WindowPolicy<'_> {
     fn version(&self) -> Result<String> {
-        let version = controller::fingerprint(&(
-            "joint-rooted-window-v18",
+        controller::fingerprint(&(
+            "joint-rooted-window-v19",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
@@ -489,155 +421,12 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
             &self.root,
             &self.scope.bindings,
             &self.scope.omissions,
-        ))?;
-        match self.forced_review {
-            Some((flow, duration)) => controller::fingerprint(&(
-                version,
-                "forced-first-arrival-v1",
-                flow,
-                duration.to_bits(),
-            )),
-            None => Ok(version),
-        }
-    }
-    fn state_key(&self, time: f64, state: &JointPosterior) -> Result<ExitKey> {
-        self.kernel().state_key(time, state)
-    }
-    fn validate_state(&self, time: f64, state: &JointPosterior) -> Result<()> {
-        self.kernel().validate_state(time, state)
-    }
-    fn intervention_rank(&self, state: &JointPosterior) -> Result<u64> {
-        self.kernel().intervention_rank(state)
-    }
-    fn stopped(&self, time: f64, state: &JointPosterior) -> Result<bool> {
-        Ok(time >= self.business_end() && self.exit().resolved(state)?)
-    }
-    fn enclosed_suffix(
-        &self,
-        time: f64,
-        state: &JointPosterior,
-    ) -> Result<Option<qvi::SparseTerminal>> {
-        // The root still needs an actual choice, including its first review.
-        // At a later flat endpoint the proof covers every released no-new-risk
-        // flow through the same T/g, so expanding those observations has no
-        // economic value. `stopped` remains false; the risk fold treats the
-        // suffix as unexpanded and keeps its possible breach mass.
-        if time > f64::from_bits(self.root.0) && time < self.business_end() {
-            continuation_bound::paired_flat_leaf(&self.exit(), state)?
-                .map(|leaf| self.value_leaf(state, leaf))
-                .transpose()
-        } else {
-            Ok(None)
-        }
-    }
-    fn terminal(&self, time: f64, state: &JointPosterior) -> Result<qvi::SparseTerminal> {
-        if time >= self.contract.dispose_until || self.stopped(time, state)? {
-            return self.value_leaf(state, self.exit().terminal(time, state)?);
-        }
-        if time >= self.business_end() || time != self.end {
-            return Err("rooted window terminal off its fixed window end".into());
-        }
-        self.budget_leaf(time, state)?.ok_or_else(|| {
-            format!(
-                "{}: fixed window cut has no verified continuation",
-                qvi::COMPUTE_DEADLINE
-            )
-            .into()
-        })
-    }
-    fn actions(
-        &self,
-        time: f64,
-        remaining: f64,
-        state: &JointPosterior,
-    ) -> Result<Vec<qvi::SparseAction<JointPosterior>>> {
-        if let Some((flow, duration)) = self.forced_review.filter(|_| time.to_bits() == self.root.0)
-        {
-            let row = self.kernel().selected_review(
-                time,
-                remaining.min(self.business_end() - time),
-                state,
-                flow,
-                duration,
-            )?;
-            return Ok(vec![Self::wealth_at_leaves(row)]);
-        }
-        if time >= self.business_end() {
-            return Ok(vec![self.modeled_disposal_row(time, remaining, state)?]);
-        }
-        let remaining = self.review_remaining(time, remaining);
-        let at_root = self.at_root(time, state)?;
-        let menu = self.paired_menu(state, at_root)?;
-        if menu.len() > self.window.options.maximum_actions {
-            return Err(qvi::COMPUTE_DEADLINE.into());
-        }
-        menu.iter()
-            .map(|id| self.paired_action(time, remaining, state, at_root, id))
-            .collect()
-    }
-
-    fn action_ids(
-        &self,
-        time: f64,
-        _remaining: f64,
-        state: &JointPosterior,
-    ) -> Result<Option<Vec<String>>> {
-        if time >= self.business_end()
-            || (self.forced_review.is_some() && time.to_bits() == self.root.0)
-        {
-            return Ok(None);
-        }
-        self.paired_menu(state, false).map(Some)
-    }
-
-    fn root_action_ids(
-        &self,
-        time: f64,
-        _remaining: f64,
-        state: &JointPosterior,
-    ) -> Result<Option<Vec<String>>> {
-        if time < self.business_end() && self.at_root(time, state)? {
-            self.paired_menu(state, true).map(Some)
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn expand_action(
-        &self,
-        time: f64,
-        remaining: f64,
-        state: &JointPosterior,
-        id: &str,
-    ) -> Result<qvi::SparseAction<JointPosterior>> {
-        self.paired_action(
-            time,
-            self.review_remaining(time, remaining),
-            state,
-            false,
-            id,
-        )
-    }
-
-    fn expand_root_action(
-        &self,
-        time: f64,
-        remaining: f64,
-        state: &JointPosterior,
-        id: &str,
-    ) -> Result<qvi::SparseAction<JointPosterior>> {
-        self.paired_action(
-            time,
-            self.review_remaining(time, remaining),
-            state,
-            true,
-            id,
-        )
+        ))
     }
 
     fn refine_root_order(
         &self,
-        valued: &[qvi::SparseActionValue],
+        valued: &[RootActionValue],
         remaining: &mut [String],
     ) -> Result<()> {
         let checks = self.prefix_checks.as_ref();
@@ -645,7 +434,10 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         let Some(best) = valued
             .iter()
             .filter(|row| usable(&row.id))
-            .max_by(|a, b| a.value.total_cmp(&b.value))
+            .max_by(|a, b| {
+                a.modeled_maker_notional.lower.total_cmp(&b.modeled_maker_notional.lower)
+                    .then_with(|| a.estimate.total_cmp(&b.estimate))
+            })
         else {
             return Ok(());
         };
@@ -669,80 +461,6 @@ impl qvi::SparseInformationModel for WindowPolicy<'_> {
         }
         Ok(())
     }
-
-    fn retain_edge_weights(&self) -> bool {
-        self.track_inventory
-    }
-
-    fn omit_root_action(&self, id: &str, reason: &str) -> bool {
-        if self.scope.bindings.is_empty() {
-            return false; // Offline forecasts must not drop their forced row.
-        }
-        self.root_omissions.borrow_mut().record_action(id, reason);
-        true
-    }
-
-    fn budget_leaf(
-        &self,
-        time: f64,
-        state: &JointPosterior,
-    ) -> Result<Option<qvi::SparseTerminal>> {
-        if self.forced_review.is_some() && time.to_bits() == self.root.0 {
-            return Err(format!(
-                "{}: forced first-arrival row exceeds graph budget",
-                qvi::COMPUTE_DEADLINE
-            ));
-        }
-        if self.at_root(time, state)? {
-            return Ok(None);
-        }
-        if time < self.business_end()
-            && let Some(leaf) = continuation_bound::paired_flat_leaf(&self.exit(), state)?
-        {
-            return self.value_leaf(state, leaf).map(Some);
-        }
-
-        // An unresolved inventory suffix before T cannot use g early.
-        continuation_bound::disposal_leaf(&self.exit(), time, state)?
-            .map(|leaf| self.value_leaf(state, leaf))
-            .transpose()
-    }
-
-    /// The no-new-risk policy on the same graph: before T every action that
-    /// adds no risk; at and after T the fixed disposal g.
-    fn restricted_allows(
-        &self,
-        time: f64,
-        state: &JointPosterior,
-        action: &str,
-    ) -> Result<Option<bool>> {
-        if self.forced_review.is_some() && time.to_bits() == self.root.0 {
-            return Ok(Some(true));
-        }
-        if time >= self.business_end() || self.at_root(time, state)? {
-            return Ok(Some(true));
-        }
-        let base = action;
-        Ok(Some(
-            !self.artifact.adds_risk_offline(state.known_mode, base)?,
-        ))
-    }
-}
-
-pub(super) fn enclosed_leaf(lower: f64, upper: f64) -> Option<qvi::SparseTerminal> {
-    if !lower.is_finite() || !upper.is_finite() || lower > upper {
-        return None;
-    }
-    let value = 0.5 * lower + 0.5 * upper;
-    let error = if lower == upper {
-        0.0
-    } else {
-        (value - lower).max(upper - value).next_up()
-    };
-    error.is_finite().then_some(qvi::SparseTerminal {
-        value: if lower == upper { lower } else { value },
-        error: Some(error),
-    })
 }
 
 /// Request axis: one scalar consumed by every command. Its unit is the
@@ -818,6 +536,7 @@ struct RootPrefixCheck {
     /// Public-market feasibility under the flat conditional Shadow scope.
     /// Never a substitute for the missing account prefix qualification.
     public_post: bool,
+    has_post: bool,
     command_free: bool,
 }
 
@@ -852,7 +571,6 @@ fn check_root_prefixes(
     use super::super::control::Action;
     let artifact = policy.artifact;
     let kernel_version = policy.kernel().version()?;
-    let endpoint = controller::fingerprint(current)?;
     let record = core
         .continuous_likelihood
         .as_ref()
@@ -864,7 +582,6 @@ fn check_root_prefixes(
                 current,
                 record,
                 &kernel_version,
-                &endpoint,
             ) {
                 Ok(risk) => risk,
                 Err(reason) => {
@@ -899,7 +616,7 @@ fn check_root_prefixes(
     let outstanding = core.ledger.position != 0
         || live_orders
         || core.commands.values().any(unresolved)
-        || !core.terminal_reports.is_empty()
+        || core.has_unsettled_terminal_reports()
         || !policy.exit().resolved(current)?;
     let protection_due = (core.protective_cancel_ttl_ns.is_some()
         && (live_orders || pending_maker))
@@ -1032,6 +749,7 @@ fn check_root_prefixes(
             RootPrefixCheck {
                 refusal,
                 public_post,
+                has_post: plan.commands.iter().any(|command| matches!(command.action, Action::Post { .. })),
                 command_free: plan.commands.is_empty(),
             },
         );
@@ -1044,6 +762,38 @@ fn check_root_prefixes(
     })
 }
 
+/// An interval proves strict order only if it lies above the other one.
+fn strictly_above(value: Interval, other: Interval) -> bool {
+    value.lower > other.upper
+}
+
+/// Equal point intervals allow the profit tie-break. Equal-width or
+/// overlapping intervals leave the comparison unresolved.
+fn ranked_maker_action<'a>(
+    candidates: &[(&'a qvi::RootActionComparison, Interval)],
+) -> Option<&'a qvi::RootActionComparison> {
+    // A strict winner must have the greatest lower endpoint, with the
+    // profit lower endpoint breaking a tie between identical point volumes.
+    let mut leader = None::<(&qvi::RootActionComparison, Interval, Interval)>;
+    for &(row, profit) in candidates {
+        let volume = row.represented_maker_notional?;
+        if leader.is_none_or(|(_, best_volume, best_profit)| {
+            volume.lower > best_volume.lower
+                || (volume.lower == best_volume.lower && profit.lower > best_profit.lower)
+        }) {
+            leader = Some((row, volume, profit));
+        }
+    }
+    let (candidate, volume, profit) = leader?;
+    candidates.iter().all(|&(other, other_profit)| {
+        other.action == candidate.action || other.represented_maker_notional.is_some_and(|other_volume| {
+            strictly_above(volume, other_volume)
+                || (volume.lower == volume.upper && volume == other_volume
+                    && strictly_above(profit, other_profit))
+        })
+    }).then_some(candidate)
+}
+
 /// Rank against an executable reference under the same continuation class,
 /// joint kernel, absolute T and disposal g.
 fn root_comparison(
@@ -1051,19 +801,11 @@ fn root_comparison(
     core: &EngineState,
     current: &JointPosterior,
     rooted: &JointPosterior,
-    rows: &[qvi::SparseActionValue],
-    represented_risk: &BTreeMap<String, Interval>,
-    reviews: &BTreeMap<String, f64>,
+    rows: &[RootActionValue],
     now_ns: u64,
 ) -> Result<qvi::RootComparison> {
     use super::super::control::Action;
     let artifact = policy.artifact;
-    let kernel_version = policy.kernel().version()?;
-    let endpoint = controller::fingerprint(current)?;
-    let record = core
-        .continuous_likelihood
-        .as_ref()
-        .filter(|r| r.time == current.time);
     let policy_sha256 = artifact.paired_policy_identity()?;
     let prefixes = policy
         .prefix_checks
@@ -1075,26 +817,46 @@ fn root_comparison(
         ..
     } = prefixes;
     let (prefix_risk, protection_due) = (*prefix_risk, *protection_due);
-    let budget = if let Some(record) = record {
-        match record.operator_error.control_value_budget(
-            &kernel_version,
-            &endpoint,
-            current,
-            record.support_projection.is_none(),
-        ) {
-            Ok(budget) => budget,
-            Err(reason) => {
-                policy
-                    .root_omissions
-                    .borrow_mut()
-                    .diagnostics
-                    .push(format!("root posterior budget: {reason}"));
-                None
-            }
+    let budget = match core.joint_control_budget() {
+        Ok(budget) => budget,
+        Err(reason) => {
+            policy
+                .root_omissions
+                .borrow_mut()
+                .diagnostics
+                .push(format!("root posterior budget: {reason}"));
+            None
         }
-    } else {
-        None
     };
+    let booked_operating_wealth_change_18 = match core.booked_operating_wealth_change_18(now_ns) {
+        Ok(wealth) => wealth,
+        Err(reason) => {
+            policy.root_omissions.borrow_mut().diagnostics.push(format!(
+                "booked operating wealth change unavailable: {reason}",
+            ));
+            None
+        }
+    };
+    let settled_prefix = match booked_operating_wealth_change_18 {
+        Some(booked) if continuation_bound::core_has_no_exit_targets(core, now_ns)
+            && policy.exit().resolved(rooted)?
+            && core.check_exact_joint_support().is_ok() =>
+        {
+            let integer = crate::risk::integer_interval(booked);
+            Some(Interval { lower: integer.lower, upper: integer.upper }
+                .div_positive(Interval::point(10_f64.powi(i32::from(crate::RESIDUAL_DECIMALS))))?)
+        }
+        _ => None,
+    };
+    let operating_profit_floor = core.config.mandate.economic_limits
+        .map(|limits| {
+            let atoms = crate::risk::integer_interval(limits.minimum_net_profit_atoms);
+            let atoms_per_unit = 10_i128.pow(u32::from(core.config.contract.money_decimals));
+            let scale = crate::risk::integer_interval(atoms_per_unit);
+            Interval { lower: atoms.lower, upper: atoms.upper }
+                .div_positive(Interval { lower: scale.lower, upper: scale.upper })
+        })
+        .transpose()?;
     let flat_path_risk = if current.known_mode == rooted.known_mode
         && current.known_coordinates == rooted.known_coordinates
     {
@@ -1113,8 +875,12 @@ fn root_comparison(
         None
     };
     let mut candidates = Vec::new();
+    let mut action_ids = std::collections::BTreeSet::new();
     for row in rows {
         let id = row.id.as_str();
+        if id.is_empty() || !action_ids.insert(id) || !row.estimate.is_finite() {
+            return Err("invalid decision candidate report".into());
+        }
         let binding = policy.scope.binding(rooted.known_mode, id)?;
         let plan = binding.plan.clone();
 
@@ -1139,11 +905,23 @@ fn root_comparison(
                         upper: 1.0,
                     })
             });
+        let represented_operating_wealth_change = settled_prefix.zip(row.bounds)
+            .map(|(booked, continuation)| booked.add(continuation))
+            .transpose()?;
+        let represented_operating_profit_margin = represented_operating_wealth_change
+            .zip(operating_profit_floor)
+            .map(|(wealth, floor)| wealth.sub(floor))
+            .transpose()?;
         candidates.push((row, adds_risk, qvi::RootActionComparison {
             action: row.id.clone(),
             plan,
-            review_seconds: *reviews.get(id).ok_or("utility candidate lacks review clock")?,
-            model_delta: None,
+            review_seconds: row.review_seconds,
+            model_value: row.estimate,
+            modeled_maker_notional: row.modeled_maker_notional,
+            represented_wealth_change: row.bounds,
+            represented_operating_wealth_change,
+            represented_operating_profit_margin,
+            represented_maker_notional: row.represented_maker_notional,
             represented_delta: None,
             numerical_delta: None,
             qualified_delta: None,
@@ -1151,10 +929,13 @@ fn root_comparison(
             calibration_error: None,
             paired_coordinates: None,
             paired_payoff_range: None,
-            represented_path_risk: represented_risk.get(&row.id).copied(),
+            represented_path_risk: row.represented_risk,
+            represented_loss_touch: row.represented_loss_touch,
+            conditioned_loss_touch: row.represented_loss_touch.zip(budget)
+                .map(|(loss, budget)| budget.transport_probability(loss))
+                .transpose()?,
             same_policy_path_risk,
             prefix_risk_refusal,
-            execution_assumption: Some("only newly selected Maker and eligible protective commands attempt at the modeled decision boundary; in-flight venue activation and receipts retain the released joint law".into()),
         }));
     }
     // Rank executable no-new-risk candidates first. Without one, a modeled
@@ -1162,9 +943,6 @@ fn root_comparison(
     let mut baseline = None;
     let mut baseline_key = None;
     for (index, (row, risk, candidate)) in candidates.iter().enumerate() {
-        let Some(value) = row.restricted.as_ref() else {
-            continue;
-        };
         if *risk {
             continue;
         }
@@ -1177,12 +955,12 @@ fn root_comparison(
         if !legal && protective {
             continue;
         }
-        let lower = value.bounds()?.map(|bound| bound.lower);
+        let lower = row.bounds.map(|bound| bound.lower);
         let key = (
             legal,
             protection_due && protective,
             lower.is_some(),
-            lower.unwrap_or(value.value),
+            lower.unwrap_or(row.estimate),
             row.id == artifact.baseline_action,
         );
         let improves =
@@ -1205,26 +983,13 @@ fn root_comparison(
     let baseline = baseline.ok_or_else(|| policy.root_omissions.borrow().missing_baseline())?;
     let baseline_executable = candidates[baseline].2.prefix_risk_refusal.is_none();
     let baseline_id = candidates[baseline].0.id.clone();
-    let baseline_value = candidates[baseline]
-        .0
-        .restricted
-        .as_ref()
-        .ok_or("baseline value missing")?;
-    let baseline_interval = baseline_value.bounds()?;
-    let mut economic_best = 0.0;
-    let mut economic_candidate = baseline_id.clone();
+    let baseline_interval = candidates[baseline].0.bounds;
     for (index, (row, _, candidate)) in candidates.iter_mut().enumerate() {
-        let Some(value) = row.restricted.as_ref() else {
-            continue;
-        };
         if index == baseline {
-            candidate.model_delta = Some(0.0);
             candidate.represented_delta = Some(Interval::point(0.0));
             candidate.numerical_delta = Some(Interval::point(0.0));
             continue;
         }
-        let delta = value.value - baseline_value.value;
-        candidate.model_delta = delta.is_finite().then_some(delta);
         let pair =
             artifact
                 .action_evidence_summaries
@@ -1264,8 +1029,8 @@ fn root_comparison(
                 ));
             }
         }
-        candidate.represented_delta = value
-            .bounds()?
+        candidate.represented_delta = row
+            .bounds
             .zip(baseline_interval)
             .map(|(value, reference)| value.sub(reference))
             .transpose()?;
@@ -1296,42 +1061,48 @@ fn root_comparison(
                 .diagnostics
                 .push(format!("{} vs {baseline_id}: {reason}", candidate.action));
         }
-        if let Some(qualified) = candidate.qualified_delta {
-            if qualified.lower > economic_best {
-                economic_candidate = row.id.clone();
-                economic_best = qualified.lower;
-            }
-        }
     }
     let public_shadow_candidate =
         if !baseline_executable && candidates[baseline].2.plan.commands.is_empty() {
-            candidates
-                .iter()
-                .filter_map(|(row, _, candidate)| {
-                    let id = row.id.as_str();
-                    if !prefixes
-                        .entries
-                        .get(id)
-                        .is_some_and(|checked| checked.public_post)
-                        || candidate
-                            .represented_path_risk
-                            .is_some_and(|risk| risk.lower > 0.0)
-                    {
-                        return None;
-                    }
-                    let lower = candidate.qualified_delta?.lower;
-                    (lower > 0.0).then_some((&row.id, lower))
-                })
-                .max_by(|(a, av), (b, bv)| av.total_cmp(bv).then_with(|| b.cmp(a)))
-                .map(|(id, _)| id.clone())
+            let operating_limits = core.config.mandate.economic_limits;
+            let reference = &candidates[baseline].2;
+            let mut shadow = candidates.iter().filter_map(|(_, _, candidate)| {
+                let profit = candidate.qualified_delta.filter(|delta| delta.lower >= 0.0)?;
+                let public_post = prefixes.entries.get(&candidate.action)
+                    .is_some_and(|checked| checked.public_post);
+                if !public_post
+                    || candidate.represented_path_risk.is_some_and(|risk| risk.lower > 0.0)
+                {
+                    return None;
+                }
+                if operating_limits.is_some() && !candidate.meets_modeled_loss_limit(operating_limits) {
+                    policy.root_omissions.borrow_mut().diagnostics.push(format!(
+                        "{}: conditional Shadow loss-touch bound does not establish the configured limit",
+                        candidate.action,
+                    ));
+                    return None;
+                }
+                Some((candidate, profit))
+            }).collect::<Vec<_>>();
+            if operating_limits.is_none() || reference.meets_modeled_loss_limit(operating_limits) {
+                shadow.push((reference, Interval::point(0.0)));
+            }
+            ranked_maker_action(&shadow)
+                .filter(|row| row.action != reference.action)
+                .map(|row| row.action.clone())
         } else {
             None
         };
     Ok(qvi::RootComparison {
         baseline: baseline_id,
-        economic_candidate,
+        booked_operating_wealth_change_18,
         public_shadow_candidate,
         posterior_budget: budget,
+        checked_post_actions: prefixes.entries.iter()
+            .filter(|(_, checked)| checked.has_post && (checked.refusal.is_none() || checked.public_post))
+            .map(|(id, _)| id.clone())
+            .collect(),
+        conditional_public_reference: prefixes.conditional_public_reference,
         protection_due,
         policy_sha256,
         candidates: candidates
@@ -1341,22 +1112,7 @@ fn root_comparison(
     })
 }
 
-type RootDecision = (qvi::Decision, Plan, String);
-
-pub(super) fn account_anchor(core: &EngineState, now_ns: u64) -> Result<Interval> {
-    let health = core.reconciled(now_ns)?;
-    let marked = core
-        .ledger
-        .wealth(health.mark_price)?
-        .checked_sub(core.ledger.cash_product_atoms)
-        .ok_or("marked inventory overflow")?;
-    let (cash, scale) = core
-        .ledger
-        .exact_cash_ratio(core.config.contract.money_decimals)?;
-    crate::risk::integer_interval(cash)
-        .div_positive(crate::risk::integer_interval(scale))?
-        .add(crate::risk::integer_interval(marked))
-}
+pub(super) type RootDecision = (qvi::Decision, Plan, String, ReadinessCertificate);
 
 fn paired_decision(
     policy: &WindowPolicy<'_>,
@@ -1366,31 +1122,12 @@ fn paired_decision(
     rooted: &JointPosterior,
     now_ns: u64,
     observation_only: bool,
+    artifact_hash: &str,
 ) -> Result<RootDecision> {
-    let capital = utility::Capital {
-        utility: &core.config.mandate.utility,
-        equity: account_anchor(core, now_ns).or_else(|err| {
-            if observation_only
-                && policy
-                    .prefix_checks
-                    .as_ref()
-                    .is_some_and(|p| p.conditional_public_reference)
-            {
-                Ok(crate::risk::integer_interval(
-                    core.config.mandate.utility.reference_equity_product_atoms,
-                ))
-            } else {
-                Err(err)
-            }
-        })?,
-        decimals: core.config.contract.money_decimals,
-    };
     let mut rows = Vec::new();
-    let mut risks = BTreeMap::new();
-    let mut reviews = BTreeMap::new();
     let mut menu = policy.paired_menu(rooted, true)?;
     while !menu.is_empty() && rows.len() < policy.window.options.maximum_actions {
-        if qvi::check_decision_deadline().is_err() {
+        if qvi::check_decision_cancellation().is_err() {
             break;
         }
         policy.refine_root_order(&rows, &mut menu)?;
@@ -1407,32 +1144,30 @@ fn paired_decision(
             &policy.artifact.baseline_action
         };
         let base = policy.kernel().review_duration(rooted, remaining, held)?;
-        let evaluate = |duration| {
+        let evaluate = || {
             let row =
-                policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, duration)?;
-            utility::evaluate(policy, &capital, rooted, Some(row))
+                policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, base)?;
+            expected_wealth::evaluate(policy, rooted, row)
         };
-        match evaluate(base) {
+        match evaluate() {
             Ok(result) => {
-                reviews.insert(id.clone(), base);
-                if let Some(risk) = result.risk {
-                    risks.insert(id.clone(), risk);
-                }
-                let mut row = qvi::utility_action_value(id.clone(), result.value)?;
-                if !result.has_value_bounds() {
+                result.wealth.validate()?;
+                let has_value_bounds = result.has_value_bounds();
+                if !has_value_bounds {
                     policy.root_omissions.borrow_mut().diagnostics.push(format!(
-                        "{id}: unresolved continuation mass {:?}, unbounded utility effect of transition error {}; utility error unknown",
+                        "{id}: unresolved continuation mass {:?}, wealth bounds unavailable with unresolved transition error {}",
                         result.approximated_mass, result.transition_error_unresolved));
-                    row.lower = None;
-                    row.upper = None;
-                    row.error = None;
-                    row.policy_error = None;
-                    if let Some(value) = &mut row.restricted {
-                        value.error = None;
-                        value.policy_error = None;
-                    }
                 }
-                rows.push(row);
+                rows.push(RootActionValue {
+                    id,
+                    estimate: result.wealth.lower * 0.5 + result.wealth.upper * 0.5,
+                    bounds: has_value_bounds.then_some(result.wealth),
+                    modeled_maker_notional: result.maker_notional,
+                    represented_maker_notional: result.maker_notional_bound(),
+                    represented_risk: result.risk,
+                    represented_loss_touch: result.loss_touch,
+                    review_seconds: base,
+                });
             }
             Err(reason) => policy
                 .root_omissions
@@ -1447,47 +1182,63 @@ fn paired_decision(
             .diagnostics
             .push(format!("unvalued root alternatives: {}", menu.join(", ")));
     }
-    let comparison = root_comparison(
-        policy, core, current, rooted, &rows, &risks, &reviews, now_ns,
-    )?;
+    let comparison = root_comparison(policy, core, current, rooted, &rows, now_ns)?;
     let artifact = policy.artifact;
-    let executable_baseline = comparison.candidates.iter().any(|candidate| {
-        candidate.action == comparison.baseline && candidate.prefix_risk_refusal.is_none()
-    });
-    let score = |candidate: &qvi::RootActionComparison| {
-        if candidate.action == comparison.baseline {
-            return executable_baseline.then_some(0.0);
+    let baseline = comparison.candidates.iter()
+        .find(|candidate| candidate.action == comparison.baseline)
+        .ok_or("root comparison lost its baseline")?;
+    let executable_baseline = baseline.prefix_risk_refusal.is_none();
+    let operating_limits = core.config.mandate.economic_limits;
+    let mut ranked = Vec::new();
+    if executable_baseline {
+        ranked.push((baseline, Interval::point(0.0)));
+    }
+    for candidate in &comparison.candidates {
+        if candidate.action == comparison.baseline
+            || observation_only && (!executable_baseline || comparison.protection_due)
+        {
+            continue;
         }
-        if observation_only && (!executable_baseline || comparison.protection_due) {
-            return None;
+        if Artifact::adds_risk(&candidate.plan) && !candidate.meets_modeled_loss_limit(operating_limits) {
+            policy.root_omissions.borrow_mut().diagnostics.push(format!(
+                "{}: modeled loss-touch bound does not establish the authorized limit",
+                candidate.action,
+            ));
         }
-        comparison.eligible_improvement(candidate)
-    };
-    let mut candidates = comparison
-        .candidates
-        .iter()
-        .filter_map(|candidate| score(candidate).map(|value| (candidate, value)))
-        .collect::<Vec<_>>();
-    let selectable = candidates
-        .iter()
-        .map(|(candidate, _)| candidate.action.as_str())
+        if comparison.eligible_improvement(candidate, operating_limits).is_some()
+            && let Some(profit) = candidate.qualified_delta
+        {
+            ranked.push((candidate, profit));
+        }
+    }
+    let selectable = ranked.iter().map(|(candidate, _)| candidate.action.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    candidates.sort_by(|(a, av), (b, bv)| bv.total_cmp(av).then_with(|| a.action.cmp(&b.action)));
-    if let Some(id) = &comparison.public_shadow_candidate
-        && let Some(candidate) = comparison.candidates.iter().find(|row| &row.action == id)
-    {
-        candidates.push((candidate, 0.0));
+    // The current volume interval encloses only the represented posterior.
+    // A nonzero filtering budget needs a complete turnover range before it
+    // can qualify an ordering against the executable reference.
+    let exact_root = comparison.posterior_budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
+    let winner = if observation_only || exact_root {
+        ranked_maker_action(&ranked)
+    } else {
+        None
+    };
+    if !observation_only && !exact_root && ranked.len() > 1 {
+        policy.root_omissions.borrow_mut().diagnostics
+            .push("Maker notional ranking has no bound at the conditioned root".into());
+    } else if winner.is_none() && ranked.len() > 1 {
+        policy.root_omissions.borrow_mut().diagnostics
+            .push("Maker notional or the profit tie-break is unresolved; retaining the baseline".into());
     }
-    if !executable_baseline
-        && let Some(baseline) = comparison
-            .candidates
-            .iter()
-            .find(|row| row.action == comparison.baseline)
-    {
-        candidates.push((baseline, 0.0));
-    }
+    let shadow = comparison.public_shadow_candidate.as_ref().filter(|_| observation_only)
+        .and_then(|id| comparison.candidates.iter().find(|row| &row.action == id));
+    let chosen = winner.or(shadow);
+    let candidates = chosen.into_iter().chain(
+        (chosen.is_none_or(|candidate| candidate.action != baseline.action)).then_some(baseline)
+    );
     let mut refused = None;
-    for (candidate, advantage) in candidates {
+    let posterior_hash = controller::fingerprint(current)?;
+    for candidate in candidates {
+        let advantage = comparison.eligible_improvement(candidate, operating_limits);
         let action = candidate.action.as_str();
         let choice = if policy
             .scope
@@ -1507,6 +1258,7 @@ fn paired_decision(
         let mut omissions = policy.root_omissions.borrow().diagnostics.clone();
         omissions.push(policy.scope.paired_scope_summary());
         omissions.extend(policy.scope.omissions.iter().cloned());
+        omissions.push("only newly selected Maker and eligible protective commands attempt at the modeled decision boundary; in-flight venue activation and receipts retain the released joint law".into());
         omissions.push("represented rows use the released activation and receipt law with conditional attempts; paired calibration must cover the numerical mesh and actual dispatch and feedback through fixed T/g".into());
         omissions.push(
             "unsearched legal prices, lots and review times have no verified value upper bound"
@@ -1527,37 +1279,20 @@ fn paired_decision(
                 catalog.reference_maker_lot_range, catalog.order_lots,
             ));
         }
-        let mut report = qvi::DecisionErrorReport::from_bounds(
-            qvi::DecisionContinuation::JointRootedWindow,
-            rows.iter()
-                .map(|row| qvi::DecisionCandidateBound {
-                    key: row.id.clone(),
-                    estimate: row.restricted.as_ref().map(|r| r.value),
-                    upper: None,
-                    selectable: selectable.contains(row.id.as_str()),
-                })
-                .collect(),
-            comparable.then(|| candidate.action.clone()),
-            None,
+        let report = qvi::DecisionErrorReport {
+            chosen_candidate: comparable.then(|| candidate.action.clone()),
+            full_horizon_path_risk: candidate.same_policy_path_risk,
+            root_comparison: Some(comparison.clone()),
             omissions,
-        )?;
-        report.full_horizon_path_risk = candidate.same_policy_path_risk;
-        report.root_comparison = Some(comparison.clone());
-        let plan = candidate.plan.clone();
-        let value = |id: &str| {
-            rows.iter()
-                .find(|row| row.id == id)
-                .and_then(|row| row.restricted.as_ref())
-                .map(|r| r.value)
         };
+        let plan = candidate.plan.clone();
         let decision = qvi::Decision {
             time: rooted.time,
             state: information.clone(),
             choice,
-            value: value(&candidate.action).ok_or("paired action lacks continuation")?,
-            continuation_value: value(&comparison.baseline)
-                .ok_or("paired baseline lacks continuation")?,
-            advantage: (advantage > 0.0).then_some(advantage),
+            value: candidate.model_value,
+            continuation_value: baseline.model_value,
+            advantage,
             next_review,
             error_report: report,
             unidentified: observation_only || !Artifact::adds_risk(&plan),
@@ -1570,23 +1305,20 @@ fn paired_decision(
             &decision,
             &plan,
         ))?;
-        if observation_only {
-            return Ok((decision, plan, hash));
-        }
         match artifact.readiness(
             core,
-            information,
+            &posterior_hash,
             &decision,
             &plan,
             &hash,
-            &artifact.identity()?.0,
+            artifact_hash,
             now_ns,
-            false,
+            observation_only,
         ) {
-            Ok(readiness) if readiness.admits_send() => {
-                return Ok((decision, plan, hash));
+            Ok(readiness) if observation_only || readiness.admits_send() => {
+                return Ok((decision, plan, hash, readiness));
             }
-            Ok(readiness) => {
+            Ok(mut readiness) => {
                 let reason = format!("{}: {}", candidate.action, readiness.refusal());
                 policy
                     .root_omissions
@@ -1597,9 +1329,13 @@ fn paired_decision(
                     let mut decision = decision;
                     decision.error_report.omissions.push(reason);
                     let hash = controller::fingerprint(&(hash, &decision.error_report))?;
-                    refused = Some((decision, plan, hash));
+                    readiness.candidate_hash = feedback_candidate_hash(
+                        &decision, &plan, &hash, core.feedback_cancel_ttl_ns,
+                    )?;
+                    refused = Some((decision, plan, hash, readiness));
                 }
             }
+            Err(reason) if observation_only => return Err(reason),
             Err(reason) => policy
                 .root_omissions
                 .borrow_mut()
@@ -1619,7 +1355,8 @@ pub(super) fn decision(
     time: f64,
     now_ns: u64,
     observation_only: bool,
-) -> Result<(qvi::Decision, Plan, String)> {
+    artifact_hash: &str,
+) -> Result<RootDecision> {
     let runtime = &artifact.joint;
     let window = &runtime.rooted_window;
     if runtime.options.end != artifact.model_time(artifact.expires_ns)?
@@ -1633,7 +1370,7 @@ pub(super) fn decision(
     let request_time = server_accounting_time_range(state, now_ns);
     let rooted = artifact.rooted_execution_posterior(state, posterior, request_time)?;
     let mut incremental = rooted.clone();
-    incremental.branches.reset_accrued_wealth();
+    incremental.branches.begin_economic_forecast(runtime.options.end);
     let scope = artifact.build_action_scope(state, information, &incremental, now_ns)?;
     if scope.bindings.is_empty() {
         return Err(format!(
@@ -1652,10 +1389,11 @@ pub(super) fn decision(
         root: artifact
             .joint_kernel(runtime)
             .state_key(time, &incremental)?,
-        forced_review: None,
-        track_inventory: runtime.law.path_risk.is_some(),
         prefix_checks: None,
         root_omissions: Default::default(),
+        public_forecast_cache: runtime.law.fifo.as_ref().and_then(|params| {
+            crate::joint::market::PublicForecastCache::new(params, contract.options.maximum_states)
+        }).map(std::sync::Arc::new),
     };
     policy.prefix_checks = Some(check_root_prefixes(
         &policy,
@@ -1674,6 +1412,7 @@ pub(super) fn decision(
         &incremental,
         now_ns,
         observation_only,
+        artifact_hash,
     ) {
         Ok(decision) => Ok(decision),
         Err(reason) => {
@@ -1682,14 +1421,8 @@ pub(super) fn decision(
             // Callers classify the refusal by its text: a support or compute
             // refusal is its constant, optionally followed by ": <where>".
             // Appended diagnostics must not turn either into a model fault.
-            let classified = [
-                qvi::COMPUTE_DEADLINE,
-                qvi::OUTSIDE_SUPPORT,
-                qvi::TIME_OUTSIDE_SUPPORT,
-                qvi::RISK_OUTSIDE_SUPPORT,
-                qvi::CROSSES_UNSUPPORTED,
-            ]
-            .contains(&reason.as_str());
+            let classified = qvi::compute_deadline(&reason)
+                || qvi::outside_value_support(&reason);
             if omissions.is_empty() {
                 Err(reason)
             } else if classified {
@@ -1698,227 +1431,5 @@ pub(super) fn decision(
                 Err(format!("{reason}; {}", omissions.join(" | ")))
             }
         }
-    }
-}
-
-
-fn intersect_probability(value: Interval) -> Result<Interval> {
-    value.validate()?;
-    let bound = Interval {
-        lower: value.lower.max(0.0),
-        upper: value.upper.min(1.0),
-    };
-    bound.validate()?;
-    Ok(bound)
-}
-
-
-impl Artifact {
-    /// Stage of an open-loop forecast, including the pre-decision accrued
-    /// component. Bundle cells share one mass across all order generations.
-    pub fn forecast_bundle_stage(
-        &self,
-        forecast: &super::action_outcome::ActionOrderForecast,
-    ) -> Result<crate::joint::wealth::ForecastStage> {
-        let bundle = &forecast.outcome;
-        self.check_forecast_identity(&forecast.value_hash, &bundle.kernel_version)?;
-        let end_ns = forecast
-            .clock_ns
-            .checked_add(forecast.horizon_ns)
-            .ok_or("forecast clock overflow")?;
-        let end = *bundle
-            .step_end_times
-            .last()
-            .ok_or("missing forecast endpoint")?;
-        let duration = crate::joint::belief_qvi::model_time(0, forecast.horizon_ns)?;
-        if forecast.horizon_ns == 0
-            || end_ns > self.expires_ns
-            || self.model_time(forecast.clock_ns)? != bundle.start
-            || !end.is_finite()
-            || (end - (bundle.start + duration)).abs()
-                > (bundle.start + duration).abs().max(1.0) * 1e-12
-        {
-            return Err("forecast horizon differs from release clock".into());
-        }
-        let branches = || bundle.cells.iter().map(|c| &c.branch);
-        Ok(crate::joint::wealth::ForecastStage {
-            accrued_wealth: crate::joint::wealth::represented_wealth(branches())?,
-            prefix_path_risk: continuation_bound::represented_risk(
-                &self.joint.law,
-                end,
-                branches(),
-                true,
-            )?,
-        })
-    }
-
-    fn check_forecast_identity(&self, value_hash: &str, kernel_version: &str) -> Result<()> {
-        if self.value_hash()? != value_hash
-            || self.current_joint_kernel_version()? != kernel_version
-            || self.model_time(self.expires_ns)? != self.joint.options.end
-        {
-            return Err("forecast differs from fixed K/T/g value contract".into());
-        }
-        Ok(())
-    }
-
-    /// Evaluate one observation-conditioned endpoint shared by all hidden
-    /// branches. Model-local no-new-risk feedback through absolute T, then g.
-    /// Unknown suffixes/capacity return an error. A numeric mesh estimate
-    /// survives a missing local error only with incremental_utility_bound = None.
-    pub fn forecast_endpoint_value(
-        &self,
-        value_hash: &str,
-        kernel_version: &str,
-        state: &JointPosterior,
-    ) -> Result<crate::joint::wealth::ForecastEndpointValue> {
-        self.forecast_policy_value(value_hash, kernel_version, state, None, None)
-    }
-
-    /// Q conditional on the Core-bound successor already incorporating this action's
-    /// reset and assumed local attempts. The root flow is held until its first
-    /// observable event, requested review, or T. Physical fills alone cannot stop it.
-    /// Incremental utility starts after the reset. Compare final utility at
-    /// the same account anchor across distinct successors.
-    pub fn forecast_action_value(
-        &self,
-        value_hash: &str,
-        kernel_version: &str,
-        action_successor: &JointPosterior,
-        flow: &str,
-        horizon_ns: u64,
-    ) -> Result<crate::joint::wealth::ForecastEndpointValue> {
-        let duration = crate::joint::belief_qvi::model_time(0, horizon_ns)?
-            .min(self.joint.options.end - action_successor.time);
-        self.forecast_review_value(value_hash, kernel_version, action_successor, flow, duration)
-    }
-
-    pub(super) fn forecast_review_value(
-        &self,
-        value_hash: &str,
-        kernel_version: &str,
-        action_successor: &JointPosterior,
-        flow: &str,
-        duration: f64,
-    ) -> Result<crate::joint::wealth::ForecastEndpointValue> {
-        if !duration.is_finite() || duration <= 0.0 || duration > self.maximum_review_seconds {
-            return Err(
-                "forced review must be positive and within the released maximum (clipped at T)"
-                    .into(),
-            );
-        }
-        if !self
-            .model
-            .modes
-            .get(action_successor.known_mode)
-            .is_some_and(|mode| mode.flows.iter().any(|f| f.id == flow))
-        {
-            return Err(format!("forced forecast flow unavailable: {flow}"));
-        }
-        self.forecast_policy_value(
-            value_hash,
-            kernel_version,
-            action_successor,
-            Some((flow, duration)),
-            None,
-        )
-    }
-
-    pub(super) fn forecast_policy_value(
-        &self,
-        value_hash: &str,
-        kernel_version: &str,
-        state: &JointPosterior,
-        forced_review: Option<(&str, f64)>,
-        account: Option<(&crate::risk::RiskMandate, Interval, u8)>,
-    ) -> Result<crate::joint::wealth::ForecastEndpointValue> {
-        use crate::joint::wealth::{ForecastEndpointValue, ForecastStage, represented_wealth};
-        self.check_forecast_identity(value_hash, kernel_version)?;
-        let runtime = &self.joint;
-        let contract = self.validate_joint_exit_contract(runtime)?;
-        if state.time < 0.0 || state.time > runtime.options.end {
-            return Err("forecast endpoint outside business clock".into());
-        }
-        let kernel = self.joint_kernel(runtime);
-        kernel.validate_state(state.time, state)?;
-        let stage = ForecastStage {
-            accrued_wealth: represented_wealth(state.branches.iter())?,
-            prefix_path_risk: continuation_bound::inventory_path_risk(&runtime.law, state, true)?,
-        };
-        let scope = ActionScope {
-            source_mode: state.known_mode,
-            bindings: Default::default(),
-            order: vec![],
-            omissions: vec![],
-        };
-        let window = &runtime.rooted_window;
-        let policy = WindowPolicy {
-            artifact: self,
-            runtime,
-            contract,
-            window,
-            end: (state.time + window.seconds).min(runtime.options.end),
-            scope: &scope,
-            root: kernel.state_key(state.time, state)?,
-            forced_review,
-            track_inventory: true,
-            prefix_checks: None,
-            root_omissions: Default::default(),
-        };
-        let capital = match account {
-            Some((mandate, equity, decimals)) => utility::Capital {
-                utility: &mandate.utility,
-                equity,
-                decimals,
-            },
-            None => {
-                let risk = runtime
-                    .law
-                    .path_risk
-                    .as_ref()
-                    .ok_or("forecast lacks capital utility mandate")?;
-                utility::Capital {
-                    utility: &risk.mandate.utility,
-                    equity: crate::risk::integer_interval(
-                        risk.mandate.utility.reference_equity_product_atoms,
-                    ),
-                    decimals: risk.money_decimals,
-                }
-            }
-        };
-        let first = forced_review
-            .map(|(flow, dt)| {
-                policy.kernel().selected_review(
-                    state.time,
-                    policy.business_end() - state.time,
-                    state,
-                    flow,
-                    dt,
-                )
-            })
-            .transpose()?;
-        let result = utility::evaluate(&policy, &capital, state, first)?;
-        let incremental = result.value.sub(capital.value(state)?)?;
-        let mut unsupported_reasons = vec!["future boundary-specific path risk unverified".into()];
-        if result.approximated_mass.upper > 0.0 {
-            unsupported_reasons.push(format!("unresolved policy continuation mass {:?}", result.approximated_mass));
-        }
-        if result.transition_error_unresolved {
-            unsupported_reasons.push("first-arrival propagation has no certified zero error; wealth, utility and path-risk bounds unavailable".into());
-        }
-        Ok(ForecastEndpointValue {
-            stage,
-            incremental_utility_estimate: 0.5 * incremental.lower + 0.5 * incremental.upper,
-            incremental_utility_bound: result.has_value_bounds().then_some(incremental),
-            modeled_final_utility_estimate: 0.5 * result.value.lower + 0.5 * result.value.upper,
-            modeled_boundary_risk: Vec::new(),
-            unsupported_reasons,
-            modeled_final_wealth: result.has_value_bounds().then_some(result.wealth),
-            modeled_wealth_at_terminal: result.has_value_bounds()
-                .then_some(result.at_terminal),
-            modeled_disposal_increment: result.has_value_bounds()
-                .then(|| result.wealth.sub(result.at_terminal)).transpose()?,
-            modeled_path_risk: result.risk,
-        })
     }
 }

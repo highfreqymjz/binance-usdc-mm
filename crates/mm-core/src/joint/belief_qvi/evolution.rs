@@ -8,7 +8,7 @@
 //! not as a renormalized subset of the available finite support.
 //! It nevertheless evolves continuous coordinates *between* point steps, so
 //! later physical/notification rates see the evolved prices, ages and memory.
-use super::projection::{ProjectionMode, PropagationRoute};
+use super::projection::PropagationRoute;
 use super::*;
 use crate::joint::qvi::cell_enclosure::Interval;
 
@@ -64,7 +64,6 @@ pub(super) fn independent_gaussian_generator(
         || !kernel.model.risk_budgets.is_empty()
         || kernel.mark_wealth.is_some()
         || !kernel.observation.clock_axes.is_empty()
-        || !kernel.law.command_activations.is_empty()
     {
         return Ok(false);
     }
@@ -109,8 +108,7 @@ pub(super) fn independent_gaussian_generator(
         {
             return Ok(false);
         }
-        if spec.scheduled.is_some()
-            || !constant_fields(spec.hidden_rates.iter().flatten())
+        if !constant_fields(spec.hidden_rates.iter().flatten())
             || !constant_fields(spec.hidden_wealth.iter().flatten())
             || spec
                 .hidden_wealth
@@ -156,32 +154,6 @@ pub(super) enum ReceivedCoordinateLaw {
 }
 
 impl JointKernel<'_> {
-    /// Consume one canonical source packet. On a fresh packet with coordinate
-    /// evidence, a stochastic cubature hit cannot stand in for a measurement
-    /// law. Without such evidence, the hybrid generator still gives a finite
-    /// approximation (not a certified likelihood bound).
-    pub fn condition_received(
-        &self,
-        prior: &JointPosterior,
-        flow: &str,
-        observation: &JointObservation,
-        time_origin_ns: u64,
-        known_mode: usize,
-        observed: &[(usize, f64)],
-    ) -> Result<JointTransition> {
-        self.condition_canonical_received_with_projection(
-            prior,
-            flow,
-            observation,
-            time_origin_ns,
-            known_mode,
-            observed,
-            ProjectionMode::Strict,
-            None,
-            |_| Ok(()),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn condition_received_with_coordinate_law<F>(
         &self,
@@ -192,8 +164,7 @@ impl JointKernel<'_> {
         known_mode: usize,
         observed: &[(usize, f64)],
         coordinate_law: ReceivedCoordinateLaw,
-        projection_mode: ProjectionMode,
-        fsp_seed: Option<&projection::FilteredFspEnclosure>,
+        prior_support: Option<JointSupportProjection>,
         project: F,
     ) -> Result<JointTransition>
     where
@@ -211,8 +182,7 @@ impl JointKernel<'_> {
             } else {
                 &[]
             },
-            projection_mode,
-            |end, duration_ns, unobserved| {
+            |end, duration_ns| {
                 // The shared receipt handler checks evidence identity and
                 // returns duplicates before this fresh-receipt check.
                 if let ReceivedCoordinateLaw::PointReset(Err(reason)) = &coordinate_law {
@@ -223,9 +193,7 @@ impl JointKernel<'_> {
                     flow,
                     end,
                     duration_ns,
-                    unobserved,
-                    projection_mode,
-                    fsp_seed,
+                    prior_support,
                     matches!(
                         observation,
                         JointObservation::NoMessage {
@@ -252,7 +220,7 @@ impl JointKernel<'_> {
             |mut transition| {
                 // The endpoint mapper transports or invalidates the evidence
                 // together with the nominal state. A local command reset can
-                // therefore retain its conditioned FSP measure.
+                // therefore retain the propagated support ledger.
                 project(&mut transition)?;
                 transition.operator_error.validate()?;
                 let source_label = match observation {
@@ -316,7 +284,7 @@ impl JointKernel<'_> {
                             Some(projection)
                         }
                         (None, _) if omitted_odds > 0.0 => {
-                            let mut projection = JointSupportProjection::start(&transition.posterior)?;
+                            let mut projection = JointSupportProjection::start();
                             projection.upper_odds = Some(omitted_odds);
                             Some(projection)
                         }
@@ -369,17 +337,6 @@ impl JointKernel<'_> {
         )
     }
 
-    pub(super) fn latent_continuous_endpoint(
-        &self,
-        prior: &JointPosterior,
-        flow: &str,
-        end: f64,
-        duration: f64,
-    ) -> Result<JointPosterior> {
-        self.latent_endpoint(prior, flow, end, duration, None)
-            .map(|v| v.0)
-    }
-
     pub(super) fn latent_endpoint(
         &self,
         prior: &JointPosterior,
@@ -425,9 +382,7 @@ impl JointKernel<'_> {
         flow: &str,
         end: f64,
         duration_ns: u64,
-        unobserved: bool,
-        projection_mode: ProjectionMode,
-        fsp_seed: Option<&projection::FilteredFspEnclosure>,
+        prior_support: Option<JointSupportProjection>,
         retain_silence: bool,
         receipt: Option<(&JointObservation, &[(usize, f64)])>,
     ) -> Result<JointTransition> {
@@ -459,165 +414,7 @@ impl JointKernel<'_> {
                 upper: duration.next_up(),
             }
         };
-        // Reconciliation without elapsed time maps the existing enclosure
-        // directly. Across a gap the finite generator advances lost packets.
-        // A finite FSP is an explicit multi-event input. Ordinary point
-        // posteriors, including strict projections, use the shared local
-        // BirthClock path below. Projection mode controls how that path
-        // records omitted mass and does not by itself justify a CME solve.
-        if (duration > 0.0 || !unobserved && fsp_seed.is_some()) && fsp_seed.is_some()
-        {
-            // A coupled-clock solve is reserved for an incoming finite FSP
-            // measure. Ordinary point posteriors use the shared local row
-            // and BirthClock path below, so the most expensive continuous
-            // coupling is never the default propagation route.
-            if exact_receipt_clock && duration > 0.0 && fsp_seed.is_some() && receipt.is_none()
-                && let Some(fsp) = self.coupled_clock_endpoint(prior, flow, duration)?
-                && let Some(mut transition) = fsp.into_transition(prior, end, unobserved || retain_silence,
-                    unobserved, false, true, receipt_time, crate::joint::controller::fingerprint(&(prior, fsp_seed))?, flow)?
-            {
-                transition.operator_error.propagation_route = Some(PropagationRoute::CoupledClockFsp);
-                // Pathwise hazard quadrature is charged to the omitted submeasure.
-                transition.operator_error.time_discretization = transition.operator_error.escaped_tail;
-                self.model.validate_joint(self.law, &transition.posterior)?;
-                return Ok(transition);
-            }
-            use cme_fsp::ContinuousLeg;
-            let factored_public_rate = cme_fsp::public_rate_range(self.law).filter(|rates| {
-                rates.upper > 0.0 && duration > 0.0 && (unobserved || match fsp_seed {
-                    Some(proof) => proof.retained.iter().any(|cell| cell.mass.upper > 0.0
-                        && cell.unnotified.iter().any(|cohort| cohort.presence() != 1.0)),
-                    None => prior.branches.iter().any(|branch| branch.mass > 0.0
-                        && branch.unnotified.iter().any(|cohort| cohort.presence() != 1.0)),
-                })
-            });
-            let independent_gaussian = !unobserved && independent_gaussian_generator(self, flow, prior)?;
-            let solve = |p: &JointPosterior, leg| {
-                self.conditional_cme_fsp_with_boundary(
-                    p,
-                    flow,
-                    receipt_time,
-                    self.law.maximum_branches,
-                    options.maximum_steps,
-                    None,
-                    leg,
-                    fsp_seed,
-                    unobserved,
-                    factored_public_rate.is_some(),
-                )
-            };
-            let exact = if independent_gaussian && exact_receipt_clock {
-                solve(prior, ContinuousLeg::ExactAdditive)?
-            } else {
-                None
-            };
-            let exact_additive = exact.is_some();
-            let rounded = independent_gaussian && !exact_additive;
-            if rounded && fsp_seed.is_some() {
-                return Err("incoming FSP measure has no exactly representable additive Gaussian endpoint on this leg".into());
-            }
-            let continuous_endpoint = if rounded {
-                Some(self.latent_continuous_endpoint(prior, flow, end, duration)?)
-            } else {
-                None
-            };
-            let fsp_prior = continuous_endpoint.as_ref().unwrap_or(prior);
-            let fsp = if exact_additive {
-                exact
-            } else {
-                solve(
-                    fsp_prior,
-                    if rounded {
-                        ContinuousLeg::RoundedEndpoint
-                    } else {
-                        ContinuousLeg::Stationary
-                    },
-                )?
-            };
-            if let Some(mut fsp) = fsp {
-                if factored_public_rate.is_some() {
-                    fsp.condition_public_endpoint(receipt_time, !unobserved)?;
-                }
-                let marked = receipt.filter(|_| !rounded).map(|(obs, payload)| {
-                    fsp.marked_receipt(self, flow, prior, obs, payload, exact_additive)
-                });
-                if let Some(mut transition) =
-                    fsp.into_transition(fsp_prior, end, unobserved || retain_silence && !rounded,
-                        unobserved, factored_public_rate.is_some(), false, receipt_time,
-                        crate::joint::controller::fingerprint(&(prior, fsp_seed))?, flow)?
-                {
-                    transition.operator_error.propagation_route = Some(if rounded {
-                        PropagationRoute::RoundedGaussianFsp
-                    } else if exact_additive {
-                        PropagationRoute::ExactGaussianFsp
-                    } else {
-                        PropagationRoute::StationaryFsp
-                    });
-                    match marked {
-                        Some(Ok(proof)) => transition.operator_error.filtered_fsp = Some(proof),
-                        Some(Err(reason)) => {
-                            transition.operator_error =
-                                transition.operator_error.with_unknown_reason(reason)
-                        }
-                        None => (),
-                    }
-                    if factored_public_rate.is_some() && !unobserved {
-                        transition.operator_error = transition.operator_error.with_unknown_reason(
-                            "factored public PGF leaves cause-specific first arrival unresolved",
-                        );
-                    }
-                    if rounded {
-                        // The interval CME encloses the discrete row on the
-                        // supplied floating-point endpoints, not Gaussian TV.
-                        transition.operator_error.transition = None;
-                        transition.operator_error.expected_wealth_error = None;
-                        if transition.operator_error.escaped_tail != Some(0.0) {
-                            transition.operator_error.wealth_tail = None;
-                        }
-                        transition.operator_error.continuous_spatial = None;
-                        transition.operator_error.observation_likelihood = None;
-                        transition.operator_error.first_arrival = None;
-                        transition.operator_error.any_receipt_by_end = None;
-                        transition.operator_error = transition.operator_error.with_unknown_reason(
-                            "Gaussian parameter and endpoint mixture rounding are not enclosed by discrete uniformization",
-                        );
-                    }
-                    self.model.validate_joint(self.law, &transition.posterior)?;
-                    return Ok(transition);
-                }
-            }
-        }
-        if fsp_seed.is_some() && unobserved && duration > 0.0 {
-            return Err("unobserved FSP continuation is outside stationary support; live anonymous PGF or coupled continuous/path dynamics require a joint gap enclosure".into());
-        }
-        if fsp_seed.is_some() && !unobserved {
-            let mut missing = Vec::new();
-            if self.law.path_risk.is_some() {
-                missing.push("joint path-risk absorption");
-            }
-            if !self.model.risk_budgets.is_empty() {
-                missing.push("joint risk-budget propagation");
-            }
-            if !self.observation.clock_axes.is_empty() {
-                missing.push("continuous observation-clock conditioning");
-            }
-            if self.mark_wealth.is_some() {
-                missing.push("mark-dependent path wealth");
-            }
-            let detail = if missing.is_empty() {
-                "the current generator or numerical support".to_owned()
-            } else {
-                missing.join(", ")
-            };
-            return Err(format!(
-                "no qualified killed transition from the marked posterior; missing enclosure for {detail}"
-            ).into());
-        }
-        let mut support = match projection_mode {
-            ProjectionMode::Strict => None,
-            ProjectionMode::Bounded(Some(support)) => Some(support),
-            ProjectionMode::Bounded(None) => Some(JointSupportProjection::start(prior)?),
-        };
+        let mut support = prior_support.unwrap_or_else(JointSupportProjection::start);
         let mut posterior = prior.clone();
         let (mut used_cubature, mut used_gaussian) = (false, false);
         let mut elapsed = 0.0;
@@ -628,6 +425,7 @@ impl JointKernel<'_> {
         // the interval can raise the hazard (Hawkes memory jumps).
         let mut steps = 0usize;
         while elapsed < duration {
+            qvi::check_decision_cancellation()?;
             steps += 1;
             if steps > options.maximum_steps {
                 return Err(format!(
@@ -650,78 +448,34 @@ impl JointKernel<'_> {
                 flow,
                 next_time,
                 dt,
-                support.is_some().then_some(&mut continuous_escape),
+                Some(&mut continuous_escape),
             )?;
             match mode {
                 DiffusionMode::Gaussian => used_gaussian = true,
                 DiffusionMode::Cubature => used_cubature = true,
             }
-            let (mut next, point_escape, approximation) = if support.is_some() {
-                self.model.bounded_joint_point_step(
-                    self.law,
-                    &endpoint,
-                    flow,
-                    dt,
-                    next_time,
-                    !unobserved,
-                    self.propagation.tolerance,
-                )?
-            } else {
-                if unobserved {
-                    self.model
-                        .joint_unobserved_step_with(self.law, &endpoint, flow, dt, next_time, self.propagation.tolerance)?
-                } else {
-                    self.model
-                        .joint_silent_step_with(self.law, &endpoint, flow, dt, next_time, self.propagation.tolerance)?
-                }
-            };
+            let (mut next, point_escape) = self.model.joint_point_step(
+                self.law,
+                &endpoint,
+                flow,
+                dt,
+                next_time,
+                self.propagation.tolerance,
+            )?;
             let retained = represented_mass(&next.branches)?;
-            // The missing continuous paths see a stochastic or killed point
-            // row. For silence, all their mass is an upper bound on survival.
-            let continuous_escape = if unobserved {
-                continuous_escape
-            } else {
-                Interval {
-                    lower: 0.0,
-                    upper: continuous_escape.upper,
-                }
-            };
-            let escaped = point_escape.add(continuous_escape)?;
-            let mass_interval = retained.add(escaped)?;
-            // Observed silence kills the omitted paths at least at the public
-            // trade rate their shared memory implies (no hidden public sweep
-            // in the omitted mass): a tighter bound on their survival than 1.
-            let survival_upper = if !unobserved && support.as_ref().is_none_or(|p| !p.hidden_public_escape) {
-                self.model.public_survival_upper(self.law, &next, flow, dt)?
-            } else {
+            // All escaped continuous mass is an upper bound on its survival.
+            let escaped = point_escape.add(Interval {
+                lower: 0.0,
+                upper: continuous_escape.upper,
+            })?;
+            // Older support evidence can lack a shared public history.
+            let survival_upper = if support.hidden_public_escape {
                 1.0
+            } else {
+                self.model.public_survival_upper(self.law, &next, flow, dt)?
             };
-            if let Some(projection) = &mut support {
-                projection.advance(escaped, retained, approximation, survival_upper)?;
-            } else if escaped.upper > 0.0 || approximation > 0.0 {
-                let mut projection = JointSupportProjection::start(&posterior)?;
-                projection.advance(escaped, retained, approximation, survival_upper)?;
-                support = Some(projection);
-            }
-            // An uncovered interval's sweeps are hidden: its omitted mass can
-            // carry a Hawkes memory the represented states do not.
-            if unobserved && escaped.upper > 0.0 && let Some(projection) = &mut support {
-                projection.hidden_public_escape = true;
-            }
-            // The escape terms are valid but loose upper bounds (the birth
-            // clock charges omitted mass with h^(n+1) prod(rate)/(n+1)!,
-            // which ignores survival), so retained + escaped may exceed the
-            // start mass without any inconsistency: the true step mass lies
-            // in [retained.lower, min(1, retained.upper + escaped.upper)].
-            // Only retained mass above the start mass is a contradiction
-            // (shadow-a8 halted on retained 0.99148 + escape <= 0.02092).
-            if unobserved {
-                if mass_interval.lower < 1.0 - 1e-10 || retained.lower > 1.0 + 1e-10 {
-                    return Err(
-                        "unobserved hybrid mass not enclosed within conservation tolerance".into(),
-                    );
-                }
-            } else if retained.lower > 1.0 + 1e-10 {
+            support.advance(escaped, retained, 0.0, survival_upper)?;
+            if retained.lower > 1.0 + 1e-10 {
                 return Err(format!(
                     "joint hybrid survival mass not enclosed within tolerance: retained [{:e}, {:e}] point escape <= {:e} continuous escape <= {:e} step {dt:e} s of {duration:e} s, {} branches before, {} after",
                     retained.lower, retained.upper, point_escape.upper, continuous_escape.upper,
@@ -729,19 +483,17 @@ impl JointKernel<'_> {
                 ));
             }
             let mass = normalize_joint(&mut next)?;
-            if !unobserved {
-                // Compensate the accumulation across propagation steps. The
-                // individual mass, logarithm and the correction are still
-                // rounded, so this is not a certified likelihood error bound.
-                let term = mass.min(1.0).ln();
-                let next_sum = log_likelihood + term;
-                likelihood_correction += if log_likelihood.abs() >= term.abs() {
-                    (log_likelihood - next_sum) + term
-                } else {
-                    (term - next_sum) + log_likelihood
-                };
-                log_likelihood = next_sum;
-            }
+            // Compensate the accumulation across propagation steps. The
+            // individual mass, logarithm and the correction are still
+            // rounded, so this is not a certified likelihood error bound.
+            let term = mass.min(1.0).ln();
+            let next_sum = log_likelihood + term;
+            likelihood_correction += if log_likelihood.abs() >= term.abs() {
+                (log_likelihood - next_sum) + term
+            } else {
+                (term - next_sum) + log_likelihood
+            };
+            log_likelihood = next_sum;
             self.model.validate_joint(self.law, &next)?;
             posterior = next;
             elapsed = next_elapsed;
@@ -749,9 +501,9 @@ impl JointKernel<'_> {
         if elapsed != duration || posterior.time != end {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
-        let support_projection = support.filter(|projection| !projection.is_complete());
+        let support_projection = (!support.is_complete()).then_some(support);
         let mut operator_error = JointOperatorError::from_projection(support_projection)
-            .with_kernel_version(qvi::SparseInformationModel::version(self)?);
+            .with_kernel_version(self.version()?);
         operator_error.propagation_route = Some(match (used_cubature, used_gaussian) {
             (true, true) => PropagationRoute::HybridMixed,
             (true, false) => PropagationRoute::HybridCubature,
@@ -759,33 +511,7 @@ impl JointKernel<'_> {
             (false, false) => PropagationRoute::ZeroDuration,
         });
         operator_error = operator_error.with_unknown_reason("hybrid endpoint propagation has no certified continuous posterior transition enclosure");
-        // The finite CME/FSP route explicitly excludes these coupled states.
-        // Report each missing premise on the existing operator error instead
-        // of leaving consumers with only the generic hybrid limitation.
-        if self.law.path_risk.is_some() {
-            operator_error = operator_error.with_unknown_reason(
-                "CME/FSP does not enclose the joint path-risk state and its absorption",
-            );
-        }
-        if !self.model.risk_budgets.is_empty() {
-            operator_error = operator_error.with_unknown_reason(
-                "CME/FSP does not propagate risk budgets jointly with hidden states",
-            );
-        }
-        if !self.observation.clock_axes.is_empty() {
-            operator_error = operator_error.with_unknown_reason(
-                "CME/FSP does not condition on continuous observation clock axes",
-            );
-        }
-        if self.mark_wealth.is_some() {
-            operator_error = operator_error.with_unknown_reason(
-                "CME/FSP does not enclose mark-dependent wealth along the continuous path",
-            );
-        }
-        if !unobserved
-            && duration > 0.0
-            && !matches!(projection_mode, ProjectionMode::Bounded(Some(_)))
-        {
+        if duration > 0.0 && prior_support.is_none() {
             let half = duration * 0.5;
             let offsets: &[f64] =
                 if half > 0.0 && half < duration && self.law.maximum_observations >= 3 {
@@ -918,7 +644,7 @@ impl JointKernel<'_> {
                 .0;
                 let difference = true_silence.sub(reported)?;
                 let likelihood_error = difference.lower.abs().max(difference.upper.abs()).min(1.0);
-                let receipt_probability = cme_fsp::probability(
+                let receipt_probability = execution_bounds::probability(
                     Interval::point(1.0).sub(true_silence)?,
                 )?;
                 Ok((likelihood_error, receipt_probability))
@@ -926,7 +652,7 @@ impl JointKernel<'_> {
                 Ok((bound, receipt_probability)) => {
                     operator_error.observation_likelihood = Some(bound);
                     operator_error.any_receipt_by_end = Some(first_arrival::ForwardReceiptProbability {
-                        prior_fingerprint: crate::joint::controller::fingerprint(&(prior, fsp_seed))?,
+                        prior_fingerprint: crate::joint::controller::fingerprint(prior)?,
                         flow: flow.to_owned(),
                         origin_seconds: prior.time,
                         duration_seconds: receipt_time,
@@ -940,14 +666,9 @@ impl JointKernel<'_> {
         // tolerance is not a bound for the first event time or for competing
         // receipt/boundary hazards. Keep First-Arrival unknown until the
         // stopped semigroup has supplied a bound tied to the same generator.
-        operator_error = operator_error.with_unknown_reason(if unobserved {
-            "first-arrival competing risks are not certified for this survival leg"
-        } else {
-            "pre-receipt boundary clocks do not enclose the joint marked endpoint and stopping time"
-        });
-        if unobserved && duration == 0.0 {
-            operator_error.filtered_fsp = fsp_seed.cloned();
-        }
+        operator_error = operator_error.with_unknown_reason(
+            "pre-receipt boundary clocks do not enclose the joint marked endpoint and stopping time",
+        );
         Ok(JointTransition {
             expected_wealth: joint_wealth(&posterior),
             posterior,

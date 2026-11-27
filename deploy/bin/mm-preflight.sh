@@ -137,9 +137,9 @@ bench=("$bin" --venue binance --symbol BTCUSDC wal-bench --dir "$state_root"
 if [[ ! -x $bin ]]; then
   fail wal-bench "benchmark binary $bin not found"
 elif [[ ! -d $state_root ]]; then
-  fail wal-bench "$state_root is missing; create it (mm-install.sh)"
+  fail wal-bench "$state_root is missing; provision the directory for the service user"
 elif ((EUID == 0)) && ! id -u "$user" >/dev/null 2>&1; then
-  fail wal-bench "service user '$user' does not exist (see mm-install.sh)"
+  fail wal-bench "service user '$user' does not exist; provision the service account"
 elif ((EUID != 0)) && [[ ! -w $state_root ]]; then
   fail wal-bench "$state_root is not writable by $(id -un); run this script through sudo"
 else

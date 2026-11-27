@@ -18,10 +18,7 @@ pub(super) fn propagate<S, Output>(
     if !tail_limit.is_finite() || tail_limit < 0.0 {
         return Err("invalid birth clock tail limit".into());
     }
-    if duration == 0.0 {
-        return collect(output, &state, 1.0, 0.0, true, 0.0);
-    }
-    if rate == 0.0 {
+    if duration == 0.0 || rate == 0.0 {
         return collect(output, &state, 1.0, 0.0, true, 0.0);
     }
     let mut clock = BirthClock::default();
@@ -51,45 +48,35 @@ pub(super) fn propagate<S, Output>(
 /// clock is uniformized at its largest rate. Increasing that rate replays
 /// scalar probabilities, never physical transitions.
 #[derive(Default)]
-pub(super) struct BirthClock {
+struct BirthClock {
     rates: Vec<f64>,
     poisson: Vec<f64>,
     tails: Vec<f64>,
     stage: Vec<f64>,
     maximum: f64,
-    adaptive: bool,
     integrated_rate_product: f64,
-    duration: Option<f64>,
 }
 
 impl BirthClock {
     /// Upper bound on departure from the last evaluated stage. Integrating
     /// the first n+1 jump densities over their ordered times and bounding
     /// each survival factor by one gives h^(n+1) prod(rate_i)/(n+1)!.
-    pub(super) fn departure_upper(&self) -> f64 {
+    fn departure_upper(&self) -> f64 {
         self.integrated_rate_product.min(1.0)
     }
 
     /// P(N(t)=n), P(N(t)>n) for stage n. Dividing the second by the
     /// stage rate gives its integrated occupation up to t.
-    pub(super) fn weights(&mut self, rate: f64, duration: f64) -> Result<(f64, f64)> {
-        qvi::check_decision_deadline()?;
+    fn weights(&mut self, rate: f64, duration: f64) -> Result<(f64, f64)> {
+        qvi::check_decision_cancellation()?;
         if !rate.is_finite() || rate <= 0.0 {
             return Err("invalid birth clock stage rate".into());
         }
-        if !duration.is_finite() || duration < 0.0 {
-            return Err("invalid birth clock duration".into());
-        }
-        if self.duration.is_some_and(|h| h != duration) {
-            return Err("birth clock duration changed between stages".into());
-        }
-        self.duration = Some(duration);
         let maximum = rate.max(self.maximum);
         let mean = maximum * duration;
         if !(0.0..=700.0).contains(&mean) || self.rates.len() > 4 * mean.ceil() as usize + 64 {
             return Err(qvi::COMPUTE_DEADLINE.into());
         }
-        self.adaptive |= !self.rates.is_empty() && rate != self.maximum;
         let previous = if self.rates.is_empty() { 1.0 } else { self.integrated_rate_product };
         let integrated = nonnegative_product_upper(rate, duration)?;
         let factor = (integrated / (self.rates.len() + 1) as f64).next_up();
@@ -120,7 +107,9 @@ impl BirthClock {
                 tail += p;
             }
         }
-        if !self.adaptive {
+        // Propagation supplies nondecreasing rates, so the first stage
+        // still equals the maximum exactly when every stage used one rate.
+        if self.rates.first() == Some(&self.maximum) {
             // At a constant rate, stage n is occupied exactly after n ticks.
             return Ok((
                 self.poisson.get(order).copied().unwrap_or(0.0),
@@ -136,7 +125,7 @@ impl BirthClock {
                 self.stage[k] = self.stage[k - 1] * stay;
             }
             for pair in self.rates.windows(2) {
-                qvi::check_decision_deadline()?;
+                qvi::check_decision_cancellation()?;
                 Self::advance(&mut self.stage, pair[0] / self.maximum, pair[1] / self.maximum);
             }
         } else {

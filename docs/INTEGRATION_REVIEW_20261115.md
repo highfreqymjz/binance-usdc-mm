@@ -1,8 +1,8 @@
 # 2026-11-15 历史更新集成记录
 
-> 历史归档。下文保留当时的版本、命令与实测结果。当前系统按[最终设计](FINAL_SYSTEM_DESIGN.md)运行，历史流程不进入部署或验收。
+> 历史归档。下文保留当时的版本、命令与实测结果。当前目标见[最终设计](FINAL_SYSTEM_DESIGN.md)，实现进度以[实现状态](IMPLEMENTATION_STATUS.md)为准。
 
-这份历史记录保留合并来源和当时的编译结果。PR #145 与目标 Linux 完整模型的验收进度见[当前实施状态](IMPLEMENTATION_STATUS.md)，后续交付见[实施路线](IMPLEMENTATION_ROADMAP.md)。
+这份历史记录保留合并来源和当时的编译结果。PR #145 与目标 Linux 完整模型的验收进度见[当前实施状态](IMPLEMENTATION_STATUS.md)，后续交付见[迁移清单](CLEANUP_AND_MIGRATION.md)。
 
 本记录覆盖 PR #132–#141、本地 main 的三个运维提交（02ab72d、ea96a95、012d190）及本地 feat/96-release-readiness-pipeline-20261115 的 b5d809f、bedd43b。#132 包括复查时获取的 8733e7d（每侧共享价格轴）。最终设计仍是唯一规范；本记录不代表模型或真实账户验收。
 

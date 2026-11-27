@@ -327,6 +327,7 @@ impl MarketAdapter {
             stream,
             epoch: self.ingress_epoch,
             connection: None,
+            sampled_receive_ns: None,
             environment: None,
             historical: false,
             event_id,

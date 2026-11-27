@@ -126,9 +126,8 @@ try:
             instances = [line.split()[0] for line in enabled if line.split() and '@' in line and not line.split()[0].endswith('@.service')]
             if instances:
                 subprocess.run(['systemctl', 'start', *instances], check=True)
-                subprocess.run([
-                    'systemctl', 'is-active', '--quiet', *instances,
-                ], check=True)
+                for instance in instances:
+                    subprocess.run(['systemctl', 'is-active', '--quiet', instance], check=True)
             print(f'current -> releases/{identity}; daemon-reload complete; shadow instances resumed and verified: {len(instances)}')
 except (OSError, ValueError, subprocess.SubprocessError) as error:
     sys.exit(f'mm-release-install: {error}')

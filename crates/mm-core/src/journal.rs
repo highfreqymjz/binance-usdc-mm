@@ -28,6 +28,9 @@ pub struct Record {
     #[serde(deserialize_with = "deserialize_hex_hash")]
     pub previous_hash: [u8; 32],
     pub payload: serde_json::Value,
+    /// The validated frame digest, assigned by the journal reader.
+    #[serde(skip)]
+    pub(crate) frame_hash: [u8; 32],
 }
 fn deserialize_hex_hash<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -178,8 +181,8 @@ fn check_torn(partial: &[u8], length: usize, sequence: u64, previous: [u8; 32]) 
         _ => Err("journal length prefix disagrees with record".into()),
     }
 }
-enum Step {
-    Record(Record),
+enum Step<T> {
+    Record(T),
     End,
     Torn,
 }
@@ -505,13 +508,14 @@ impl FileReader {
                 self.offset
             ));
         }
-        let record: Record = serde_json::from_slice(&bytes).map_err(err)?;
+        let mut record: Record = serde_json::from_slice(&bytes).map_err(err)?;
         if record.sequence != self.next || record.previous_hash != self.hash {
             return Err(format!("journal chain failure at offset {}", self.offset));
         }
         self.next = self.next.checked_add(1).ok_or("sequence overflow")?;
         self.hash = hash;
         self.offset += frame;
+        record.frame_hash = hash;
         Ok(Some(record))
     }
 }
@@ -539,8 +543,10 @@ struct Scan {
     writable: bool,
     file: File,
     max_record: usize,
+    frame_bytes: Vec<u8>,
     /// End of the last validated frame in the open segment.
     offset: u64,
+    frame_start: Option<u64>,
     end: u64,
     /// Validated sizes of the segments before the open one.
     sealed: Vec<Sealed>,
@@ -585,7 +591,9 @@ impl Scan {
             writable,
             file,
             max_record,
+            frame_bytes: Vec::new(),
             offset: SEGMENT_HEADER,
+            frame_start: None,
             end,
             sealed: Vec::new(),
             next,
@@ -636,14 +644,30 @@ impl Scan {
         self.current += 1;
         self.file = file;
         self.offset = SEGMENT_HEADER;
+        self.frame_start = None;
         self.end = end;
         self.next = start;
         self.hash = previous;
         Ok(())
     }
-    fn step(&mut self) -> Result<Step> {
+    fn step(&mut self) -> Result<Step<Record>> {
+        let mut step = self.step_with(|bytes| {
+            let record: Record = serde_json::from_slice(bytes).map_err(err)?;
+            let sequence = record.sequence;
+            let previous = record.previous_hash;
+            Ok((record, sequence, previous))
+        })?;
+        if let Step::Record(record) = &mut step {
+            record.frame_hash = self.hash;
+        }
+        Ok(step)
+    }
+    fn step_with<T>(
+        &mut self,
+        decode: impl Fn(&[u8]) -> Result<(T, u64, [u8; 32])>,
+    ) -> Result<Step<T>> {
         loop {
-            match self.step_segment()? {
+            match self.step_segment(&decode)? {
                 Step::End if !self.last() => self.advance()?,
                 Step::Torn if !self.last() => {
                     return Err("journal incomplete frame inside a sealed segment".into());
@@ -652,7 +676,10 @@ impl Scan {
             }
         }
     }
-    fn step_segment(&mut self) -> Result<Step> {
+    fn step_segment<T>(
+        &mut self,
+        decode: impl FnOnce(&[u8]) -> Result<(T, u64, [u8; 32])>,
+    ) -> Result<Step<T>> {
         let remaining = self.end - self.offset;
         if remaining == 0 {
             return Ok(Step::End);
@@ -673,20 +700,21 @@ impl Scan {
             check_torn(&partial, n, self.next, self.hash)?;
             return Ok(Step::Torn);
         }
-        let mut bytes = vec![0; n];
-        self.file.read_exact(&mut bytes).map_err(err)?;
+        self.frame_bytes.resize(n, 0);
+        self.file.read_exact(&mut self.frame_bytes).map_err(err)?;
         let mut hash = [0; 32];
         self.file.read_exact(&mut hash).map_err(err)?;
-        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+        let actual: [u8; 32] = Sha256::digest(&self.frame_bytes).into();
         if hash != actual {
             return Err("journal checksum failure".into());
         }
-        let record: Record = serde_json::from_slice(&bytes).map_err(err)?;
-        if record.sequence != self.next || record.previous_hash != self.hash {
+        let (record, sequence, previous) = decode(&self.frame_bytes)?;
+        if sequence != self.next || previous != self.hash {
             return Err("journal chain failure".into());
         }
         self.next = self.next.checked_add(1).ok_or("sequence overflow")?;
         self.hash = hash;
+        self.frame_start = Some(self.offset);
         self.offset += frame;
         Ok(Step::Record(record))
     }
@@ -773,7 +801,16 @@ impl Scan {
         Ok(tail)
     }
 }
-/// Streaming validated records: memory is bounded by max_record, not log age.
+#[derive(Deserialize)]
+struct FrameLink {
+    sequence: u64,
+    #[serde(deserialize_with = "deserialize_hex_hash")]
+    previous_hash: [u8; 32],
+    #[serde(rename = "payload")]
+    _payload: serde::de::IgnoredAny,
+}
+
+/// Streaming validated records with memory bounded by the maximum frame size.
 pub struct RecordReader {
     scan: Scan,
     policy: TailPolicy,
@@ -786,24 +823,46 @@ pub struct RecordReader {
 pub struct ReadPosition {
     segment: u64,
     offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame_start: Option<u64>,
 }
+
+impl ReadPosition {
+    /// Equality of physical cuts, including when an older checkpoint omitted
+    /// the redundant start offset.
+    pub fn same_cut(self, other: Self) -> bool {
+        self.segment == other.segment
+            && self.offset == other.offset
+            && match (self.frame_start, other.frame_start) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+}
+
 impl RecordReader {
-    pub(crate) fn position(&self) -> ReadPosition {
+    pub fn position(&self) -> ReadPosition {
         ReadPosition {
             segment: self.scan.segments[self.scan.current].0,
             offset: self.scan.offset,
+            frame_start: self.scan.frame_start,
         }
     }
 
     /// Seek using a saved position. The next frame must continue the saved
-    /// sequence and hash. An archived cursor segment uses normal replay,
-    /// which can link directly to the first retained successor.
-    pub(crate) fn seek_after(&mut self, pos: ReadPosition, cut: (u64, [u8; 32])) -> Result<()> {
+    /// sequence and hash. If the bookmark segment was archived, the caller
+    /// may still establish the chain through the first retained successor.
+    pub(crate) fn seek_after(&mut self, pos: ReadPosition, cut: (u64, [u8; 32])) -> Result<bool> {
+        self.seek_to_cut(pos, cut, false)
+    }
+
+    fn seek_to_cut(&mut self, pos: ReadPosition, cut: (u64, [u8; 32]), authenticate: bool) -> Result<bool> {
         let scan = &mut self.scan;
         let Ok(index) = scan.segments.binary_search_by_key(&pos.segment, |entry| entry.0) else {
-            return Ok(());
+            return Ok(false);
         };
-        let mut file = File::open(&scan.segments[index].1).map_err(err)?;
+        let path = &scan.segments[index].1;
+        let mut file = File::open(path).map_err(err)?;
         let end = file.metadata().map_err(err)?.len();
         if pos.offset < SEGMENT_HEADER + FRAMING || pos.offset > end {
             return Err("invalid checkpoint WAL offset".into());
@@ -815,20 +874,98 @@ impl RecordReader {
         if &header[..8] != magic || first == 0 || first > cut.0 {
             return Err("checkpoint WAL segment header mismatch".into());
         }
-        file.seek(SeekFrom::Start(pos.offset - 32)).map_err(err)?;
-        let mut hash = [0; 32];
-        file.read_exact(&mut hash).map_err(err)?;
-        if hash != cut.1 {
-            return Err("checkpoint WAL offset does not match committed hash".into());
-        }
+        let frame_start = match (authenticate, pos.frame_start) {
+            (false, start) => {
+                // Incremental replay already owns the predecessor state and
+                // authenticates the next frame against this expected cut.
+                file.seek(SeekFrom::Start(pos.offset - 32)).map_err(err)?;
+                let mut hash = [0; 32];
+                file.read_exact(&mut hash).map_err(err)?;
+                if hash != cut.1 {
+                    return Err("checkpoint WAL offset does not match committed hash".into());
+                }
+                start
+            }
+            (true, Some(start)) => {
+                let size = pos.offset.checked_sub(start)
+                    .and_then(|size| size.checked_sub(FRAMING))
+                    .filter(|&size| size > 0 && size <= scan.max_record as u64)
+                    .ok_or("invalid checkpoint WAL frame length")?;
+                if start < SEGMENT_HEADER || (start == SEGMENT_HEADER) != (cut.0 == first) {
+                    return Err("invalid checkpoint WAL frame start".into());
+                }
+                file.seek(SeekFrom::Start(start)).map_err(err)?;
+                let mut len = [0; 4];
+                file.read_exact(&mut len).map_err(err)?;
+                if u64::from(u32::from_le_bytes(len)) != size {
+                    return Err("checkpoint WAL frame length differs from its bookmark".into());
+                }
+                let mut bytes = vec![0; size as usize];
+                file.read_exact(&mut bytes).map_err(err)?;
+                let mut stored_hash = [0; 32];
+                file.read_exact(&mut stored_hash).map_err(err)?;
+                let hash: [u8; 32] = Sha256::digest(&bytes).into();
+                if hash != cut.1 || stored_hash != cut.1 {
+                    return Err("checkpoint WAL frame does not match committed hash".into());
+                }
+                let frame: FrameLink = serde_json::from_slice(&bytes).map_err(err)?;
+                if frame.sequence != cut.0 {
+                    return Err("checkpoint WAL frame sequence differs from its bookmark".into());
+                }
+                if start == SEGMENT_HEADER && frame.previous_hash != header[16..48] {
+                    return Err("checkpoint WAL frame does not extend its segment header".into());
+                }
+                Some(start)
+            }
+            (true, None) => {
+                // Upgrade an old end-only bookmark by locating its exact
+                // frame once, starting at this segment's header.
+                let mut segment = FileReader::open(path, scan.max_record)?;
+                let mut start = segment.offset;
+                while segment.offset < pos.offset {
+                    start = segment.offset;
+                    segment.step()?.ok_or("checkpoint WAL frame is incomplete")?;
+                }
+                let next = cut.0.checked_add(1).ok_or("journal sequence overflow")?;
+                if segment.offset != pos.offset || segment.head() != (next, cut.1) {
+                    return Err("checkpoint WAL frame does not match committed cut".into());
+                }
+                file.seek(SeekFrom::Start(pos.offset)).map_err(err)?;
+                Some(start)
+            }
+        };
         scan.current = index;
         scan.first = first;
         scan.file = file;
         scan.end = end;
         scan.offset = pos.offset;
+        scan.frame_start = frame_start;
         scan.next = cut.0.checked_add(1).ok_or("journal sequence overflow")?;
-        scan.hash = hash;
-        Ok(())
+        scan.hash = cut.1;
+        Ok(true)
+    }
+
+    /// Authenticate the next contiguous frame without allocating its event payload.
+    /// Callers use this for proof of lineage, when no state transition is needed.
+    pub fn verify_successor(&mut self) -> Result<bool> {
+        if self.done {
+            return Ok(false);
+        }
+        let expected = self.scan.next;
+        let outcome = self.scan.step_with(|bytes| {
+            let record: FrameLink = serde_json::from_slice(bytes).map_err(err)?;
+            Ok((record.sequence, record.sequence, record.previous_hash))
+        });
+        if matches!(&outcome, Ok(Step::Record(sequence)) if *sequence == expected) {
+            return Ok(true);
+        }
+        self.done = true;
+        match outcome {
+            Ok(Step::End) => Ok(false),
+            Ok(Step::Torn) => Err(self.scan.strict_refusal()),
+            Ok(Step::Record(_)) => Err("journal successor crosses an archived gap".into()),
+            Err(reason) => Err(reason),
+        }
     }
 
     /// The incomplete final frame skipped under `TailPolicy::RepairTorn`.
@@ -1567,6 +1704,7 @@ impl Journal {
                 sequence: record.sequence,
                 previous_hash: record.previous_hash,
                 payload: record.payload.clone(),
+                frame_hash: record.frame_hash,
             });
             Ok(())
         })?;
@@ -1625,24 +1763,31 @@ impl Journal {
             repaired,
         ))
     }
-    pub fn resume_streaming(path: &Path, max_record: usize) -> Result<Self> {
-        Self::resume_with(path, max_record, |_| Ok(()))
-    }
     pub fn reader(path: &Path, max_record: usize) -> Result<RecordReader> {
         Self::reader_with_policy(path, max_record, TailPolicy::Strict)
     }
-    /// Authenticate a durable consumer bookmark before using it for archival.
-    pub fn verify_read_position(path: &Path, max_record: usize, position: ReadPosition, cut: (u64, [u8; 32])) -> Result<()> {
+    /// Start at a retained bookmark and require subsequent records to extend its hash.
+    pub fn reader_after_position(
+        path: &Path,
+        max_record: usize,
+        position: ReadPosition,
+        cut: (u64, [u8; 32]),
+    ) -> Result<RecordReader> {
         let mut reader = Self::reader(path, max_record)?;
-        reader.seek_after(position, cut)?;
-        if reader.head() != (cut.0.checked_add(1).ok_or("journal sequence overflow")?, cut.1) {
+        if !reader.seek_to_cut(position, cut, true)?
+            || reader.head() != (cut.0.checked_add(1).ok_or("journal sequence overflow")?, cut.1)
+        {
             return Err("consumer bookmark no longer retained".into());
         }
-        // The offset authenticates the preceding checksum. The verified
-        // successor independently binds that checksum to its sequence.
-        let next = reader.next().ok_or("awaiting committed successor for archival")??;
-        if next.sequence != cut.0 + 1 || next.previous_hash != cut.1 {
-            return Err("consumer bookmark has no matching WAL successor".into());
+        Ok(reader)
+    }
+
+    /// Authenticate a durable consumer bookmark before using it for archival.
+    pub fn verify_read_position(path: &Path, max_record: usize, position: ReadPosition, cut: (u64, [u8; 32])) -> Result<()> {
+        let mut reader = Self::reader_after_position(path, max_record, position, cut)?;
+        // Archival also needs a retained successor that extends this frame.
+        if !reader.verify_successor()? {
+            return Err("awaiting committed successor for archival".into());
         }
         Ok(())
     }

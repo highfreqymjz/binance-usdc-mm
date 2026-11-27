@@ -5,8 +5,9 @@
 //! exactly as it arrives: each event adds the log of its channel's
 //! intensity, each covered interval adds each channel's compensator
 //! ∫λ dt. The optional projected estimator updates baseline and excitation
-//! parameters from the same predictable memory. Changes of decay, marks,
-//! covariates or structure still require retained events and a new calibration,
+//! parameters from the same predictable memory and updates mark probabilities
+//! on fixed support. Changes in decay, mark support, covariates or model
+//! structure require a new calibration,
 //! and statistics accumulated under another law are not carried over
 //! (`parameters_sha256`).
 //!
@@ -18,7 +19,7 @@ use super::hawkes::{Mark, Memory, Parameters};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 6;
+pub const ONLINE_STATS_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,8 +28,21 @@ pub struct ProjectedNaturalGradient {
     /// Per target, upper triangular R with RᵀR = identity + Σ n score scoreᵀ.
     /// Information accumulates over the covered stream without packet-rate decay.
     pub information_factors: Vec<Vec<f64>>,
+    /// Dirichlet sufficient masses for the mark categories, including the
+    /// geometric tail as the final category for each channel.
+    #[serde(default)]
+    pub mark_category_mass: Vec<Vec<f64>>,
+    /// Beta sufficient masses for the geometric-tail success probability.
+    #[serde(default)]
+    pub mark_tail_success_mass: Vec<f64>,
+    #[serde(default)]
+    pub mark_tail_failure_mass: Vec<f64>,
 }
 impl ProjectedNaturalGradient {
+    // The fitted mark law contributes one prior pseudo-observation. This
+    // preserves its supported categories while letting cumulative observed
+    // counts determine the asymptotic estimate.
+    const MARK_PRIOR_CONCENTRATION: f64 = 1.0;
     fn dimensions(parameters: &Parameters) -> impl Iterator<Item = usize> + '_ {
         parameters
             .channels
@@ -46,13 +60,40 @@ impl ProjectedNaturalGradient {
                 factor
             })
             .collect();
+        let mark_category_mass = parameters.channels.iter().map(|channel| {
+            channel.marks.bins.iter().map(|bin| {
+                Self::MARK_PRIOR_CONCENTRATION * bin.probability
+            }).chain(std::iter::once(
+                Self::MARK_PRIOR_CONCENTRATION * channel.marks.tail_probability,
+            )).collect()
+        }).collect();
+        let mark_tail_success_mass = parameters.channels.iter().map(|channel| {
+            Self::MARK_PRIOR_CONCENTRATION * channel.marks.tail_success
+        }).collect();
+        let mark_tail_failure_mass = parameters.channels.iter().map(|channel| {
+            Self::MARK_PRIOR_CONCENTRATION * (1.0 - channel.marks.tail_success)
+        }).collect();
         Self {
             updates: 0,
             information_factors,
+            mark_category_mass,
+            mark_tail_success_mass,
+            mark_tail_failure_mass,
         }
     }
     fn valid_for(&self, parameters: &Parameters) -> bool {
         self.information_factors.len() == parameters.channels.len()
+            && self.mark_category_mass.len() == parameters.channels.len()
+            && self.mark_tail_success_mass.len() == parameters.channels.len()
+            && self.mark_tail_failure_mass.len() == parameters.channels.len()
+            && self.mark_category_mass.iter().zip(&parameters.channels).all(|(mass, channel)| {
+                mass.len() == channel.marks.bins.len() + 1
+                    && mass.iter().all(|value| value.is_finite() && *value >= 0.0)
+                    && mass.iter().sum::<f64>().is_finite()
+                    && mass.iter().sum::<f64>() > 0.0
+            })
+            && self.mark_tail_success_mass.iter().all(|value| value.is_finite() && *value > 0.0)
+            && self.mark_tail_failure_mass.iter().all(|value| value.is_finite() && *value > 0.0)
             && self
                 .information_factors
                 .iter()
@@ -104,6 +145,8 @@ impl ProjectedNaturalGradient {
         features: &[f64],
         dt: f64,
         counts: &[u64],
+        mark_counts: &[Vec<u64>],
+        tail_excess: &[u64],
     ) -> Result<()> {
         if !dt.is_finite() || dt < 0.0 || !self.valid_for(parameters) {
             return Err("online estimator: invalid interval or information factor".into());
@@ -115,8 +158,47 @@ impl ProjectedNaturalGradient {
         let mut endpoint = memory.clone();
         endpoint.advance(&candidate, memory.time + dt)?;
         let rates = endpoint.rates(&candidate, features)?;
-        if counts.len() != rates.len() {
+        if counts.len() != rates.len()
+            || mark_counts.len() != rates.len()
+            || tail_excess.len() != rates.len()
+        {
             return Err("online estimator: invalid channel counts".into());
+        }
+        for (channel_index, channel) in candidate.channels.iter_mut().enumerate() {
+            if mark_counts[channel_index].len() != channel.marks.bins.len() + 1 {
+                return Err("online estimator: invalid mark category counts".into());
+            }
+            for (mass, observed) in self.mark_category_mass[channel_index]
+                .iter_mut().zip(&mark_counts[channel_index])
+            {
+                *mass += *observed as f64;
+            }
+            self.mark_tail_success_mass[channel_index] +=
+                mark_counts[channel_index].last().copied().unwrap_or(0) as f64;
+            self.mark_tail_failure_mass[channel_index] += tail_excess[channel_index] as f64;
+            let total = self.mark_category_mass[channel_index].iter().sum::<f64>();
+            if !total.is_finite() || total <= 0.0 {
+                return Err("online estimator: invalid mark category mass".into());
+            }
+            for (bin, mass) in channel.marks.bins.iter_mut().zip(&self.mark_category_mass[channel_index]) {
+                bin.probability = *mass / total;
+            }
+            channel.marks.tail_probability = *self.mark_category_mass[channel_index]
+                .last()
+                .ok_or("online estimator: missing mark tail category")? / total;
+            let success = self.mark_tail_success_mass[channel_index];
+            let tail_total = success + self.mark_tail_failure_mass[channel_index];
+            // Large sufficient masses can round an interior estimate to 1.
+            // Keep the represented geometric law on its open parameter domain.
+            channel.marks.tail_success = (success / tail_total).min(1.0_f64.next_down());
+            if !channel.marks.tail_probability.is_finite()
+                || !(0.0..=1.0).contains(&channel.marks.tail_probability)
+                || !channel.marks.tail_success.is_finite()
+                || channel.marks.tail_success <= 0.0
+                || channel.marks.tail_success >= 1.0
+            {
+                return Err("online estimator: invalid learned mark law".into());
+            }
         }
         let integrals: Vec<f64> = candidate
             .beta
@@ -193,6 +275,7 @@ impl ProjectedNaturalGradient {
             loop {
                 candidate = parameters.clone();
                 for (channel, target) in candidate.channels.iter_mut().zip(&proposed.channels) {
+                    channel.marks.clone_from(&target.marks);
                     for (weight, proposed_weight) in channel.weights.iter_mut().zip(&target.weights)
                     {
                         *weight = (1.0 - fraction) * *weight + fraction * *proposed_weight;
@@ -230,6 +313,9 @@ pub struct ChannelStats {
     pub events: u64,
     /// Σ ln λ_c at this channel's events (left limits).
     pub log_intensity: f64,
+    /// Σ ln f_c(mark | pre-event state) for supported events.
+    #[serde(default)]
+    pub log_mark_probability: f64,
     /// ∫ λ_c dt over the covered intervals.
     pub compensator: f64,
 }
@@ -278,8 +364,8 @@ pub struct OnlineStats {
     pub covered_intervals: u64,
     pub channels: Vec<ChannelStats>,
     pub rescaling: RescalingStats,
-    /// Events whose channel had no positive finite intensity (outside the
-    /// law's support): counted, not scored.
+    /// Events with no positive finite intensity or no supported mark mass:
+    /// counted, not scored.
     pub unsupported_events: u64,
     /// Observations whose time preceded the previous one's: taken at the
     /// previous time, with no exposure.
@@ -287,22 +373,24 @@ pub struct OnlineStats {
     /// Live Hawkes state required to continue the covered interval after restart.
     #[serde(default)]
     pub memory: Option<Memory>,
+    /// Baseline features in force, including the intercept.
     #[serde(default)]
     pub features: Vec<f64>,
+    /// Predictable rates before the first change at the current time.
     #[serde(default)]
     pub left_rates: Vec<f64>,
+    /// Events at the initial boundary seed memory without contributing a score.
     #[serde(default)]
     pub at_initial_boundary: bool,
     #[serde(default)]
     pub estimator: Option<ProjectedNaturalGradient>,
 }
 impl OnlineStats {
-    /// Log-likelihood of the covered stream under the law, up to the mark
-    /// probabilities.
+    /// Log-likelihood of the covered marked stream under the law.
     pub fn log_likelihood(&self) -> f64 {
         self.channels
             .iter()
-            .map(|c| c.log_intensity - c.compensator)
+            .map(|c| c.log_intensity + c.log_mark_probability - c.compensator)
             .sum()
     }
 }
@@ -363,23 +451,13 @@ impl BaselineCache {
     }
 }
 
-/// `OnlineStats` with the live memory it is advanced through.
+/// Incremental statistics, with an unfinished learning interval and a derived baseline cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnlineFilter {
     pub stats: OnlineStats,
     pending_learning: Option<LearningInterval>,
     #[serde(skip)]
     baseline: BaselineCache,
-    memory: Option<Memory>,
-    /// Baseline features in force (constant and covariates); empty until
-    /// the first covariate observation, before which nothing is covered.
-    features: Vec<f64>,
-    /// Predictable rates before the first change at memory.time, shared by tied packets.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    left_rates: Vec<f64>,
-    /// Events at the initial observation time seed history without a scored left limit.
-    #[serde(default)]
-    at_initial_boundary: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LearningInterval {
@@ -387,6 +465,10 @@ struct LearningInterval {
     start_memory: Memory,
     features: Vec<f64>,
     counts: Vec<u64>,
+    #[serde(default)]
+    mark_counts: Vec<Vec<u64>>,
+    #[serde(default)]
+    tail_excess: Vec<u64>,
 }
 impl OnlineFilter {
     /// Start a new prospective interval from sufficient state computed at
@@ -407,10 +489,9 @@ impl OnlineFilter {
         filter.stats.time = Some(memory.time);
         filter.stats.watermark = watermark;
         filter.stats.covered_intervals = 1;
-        filter.memory = Some(memory);
-        filter.features = features;
-        filter.at_initial_boundary = true;
-        filter.snapshot();
+        filter.stats.memory = Some(memory);
+        filter.stats.features = features;
+        filter.stats.at_initial_boundary = true;
         Ok(filter)
     }
     pub fn new(parameters: &Parameters, clock: &str) -> Result<Self> {
@@ -436,35 +517,24 @@ impl OnlineFilter {
             },
             pending_learning: None,
             baseline: BaselineCache::default(),
-            memory: None,
-            features: Vec::new(),
-            left_rates: Vec::new(),
-            at_initial_boundary: false,
         })
     }
     /// Begin a prospective score from the observed state at the frozen cut.
     /// The first event-to-event rescaling interval starts after this boundary.
     pub fn prospective_from(&self, parameters: &Parameters, clock: &str) -> Result<Self> {
         let mut score = Self::new(parameters, clock)?;
-        if let Some(memory) = &self.memory {
+        if let Some(memory) = &self.stats.memory {
             memory.validate(parameters)?;
-            parameters.baseline(&self.features)?;
-            score.memory = Some(memory.clone());
-            score.features = self.features.clone();
+            parameters.baseline(&self.stats.features)?;
+            score.stats.memory = Some(memory.clone());
+            score.stats.features = self.stats.features.clone();
             score.stats.time = Some(memory.time);
             score.stats.covered_intervals = 1;
             // A packet tied with the cut has no predictable left limit under
             // the new law. It seeds the boundary without contributing a score.
-            score.at_initial_boundary = true;
-            score.snapshot();
+            score.stats.at_initial_boundary = true;
         }
         Ok(score)
-    }
-    fn snapshot(&mut self) {
-        self.stats.memory = self.memory.clone();
-        self.stats.features.clone_from(&self.features);
-        self.stats.left_rates.clone_from(&self.left_rates);
-        self.stats.at_initial_boundary = self.at_initial_boundary;
     }
     /// Check the serialized live coordinates before attaching them to a WAL cut.
     pub fn validate_checkpoint(&self, law: &Parameters, clock: &str, cut: u64) -> Result<()> {
@@ -478,7 +548,10 @@ impl OnlineFilter {
             || stats.exposure_seconds < 0.0
             || stats.time.is_some_and(|t| !t.is_finite())
             || stats.channels.iter().any(|c| {
-                !c.log_intensity.is_finite() || !c.compensator.is_finite() || c.compensator < 0.0
+                !c.log_intensity.is_finite()
+                    || !c.log_mark_probability.is_finite()
+                    || !c.compensator.is_finite()
+                    || c.compensator < 0.0
             })
             || !stats.rescaling.mean.is_finite()
             || stats.rescaling.mean < 0.0
@@ -488,18 +561,14 @@ impl OnlineFilter {
             || stats.rescaling.pending_compensator < 0.0
             || stats.rescaling.last_event_time.is_some_and(|time| !time.is_finite())
             || stats.rescaling.last_event_time.is_some_and(|time| {
-                stats.time.is_none_or(|current| time > current) || self.memory.is_none()
+                stats.time.is_none_or(|current| time > current) || self.stats.memory.is_none()
             })
-            || (self.memory.is_none() && stats.rescaling.pending_compensator != 0.0)
+            || (self.stats.memory.is_none() && stats.rescaling.pending_compensator != 0.0)
             || (stats.rescaling.samples == 0
                 && (stats.rescaling.mean != 0.0 || stats.rescaling.squared_deviations != 0.0))
             || stats.rescaling.samples > stats.channels.iter().fold(stats.unsupported_events, |total, channel| {
                 total.saturating_add(channel.events)
             })
-            || stats.memory != self.memory
-            || stats.features != self.features
-            || stats.left_rates != self.left_rates
-            || stats.at_initial_boundary != self.at_initial_boundary
         {
             return Err(
                 "online statistics checkpoint incompatible with installed law, clock or WAL cut"
@@ -518,32 +587,37 @@ impl OnlineFilter {
             if stats.estimator.is_none()
                 || !group.end.is_finite()
                 || group.end <= group.start_memory.time
-                || self.memory.as_ref().map(|memory| memory.time) != Some(group.end)
+                || self.stats.memory.as_ref().map(|memory| memory.time) != Some(group.end)
                 || group.counts.len() != law.channels.len()
+                || group.mark_counts.len() != law.channels.len()
+                || group.tail_excess.len() != law.channels.len()
+                || group.mark_counts.iter().zip(&law.channels).any(|(counts, channel)| {
+                    counts.len() != channel.marks.bins.len() + 1
+                })
                 || group.features.first() != Some(&1.0)
             {
                 return Err("invalid pending learning interval".into());
             }
             law.baseline(&group.features)?;
         }
-        match &self.memory {
+        match &self.stats.memory {
             Some(memory) if stats.time == Some(memory.time) => {
                 memory.validate(law)?;
-                if !self.left_rates.is_empty()
-                    && (self.left_rates.len() != law.channels.len()
-                        || self
+                if !self.stats.left_rates.is_empty()
+                    && (self.stats.left_rates.len() != law.channels.len()
+                        || self.stats
                             .left_rates
                             .iter()
                             .any(|rate| !rate.is_finite() || *rate < 0.0))
                 {
                     return Err("invalid saved left-limit rates".into());
                 }
-                if self.features.first() != Some(&1.0) {
+                if self.stats.features.first() != Some(&1.0) {
                     return Err("invalid online intercept".into());
                 }
-                law.baseline(&self.features)?;
+                law.baseline(&self.stats.features)?;
             }
-            None if self.features.is_empty() && self.left_rates.is_empty() => {}
+            None if self.stats.features.is_empty() && self.stats.left_rates.is_empty() => {}
             _ => return Err("inconsistent online checkpoint memory".into()),
         }
         Ok(())
@@ -551,20 +625,49 @@ impl OnlineFilter {
     pub fn enable_learning(&mut self, parameters: &Parameters) {
         self.stats.estimator = Some(ProjectedNaturalGradient::new(parameters));
     }
+    /// Counts and exposure of the intervals already applied to the estimator.
+    /// The latest reception time can still accumulate more observations.
+    pub fn completed_learning_sample(&self) -> Option<(Vec<u64>, f64)> {
+        let estimator = self.stats.estimator.as_ref()?;
+        if estimator.updates == 0 || self.stats.unsupported_events != 0 {
+            return None;
+        }
+        let pending = self.pending_learning.as_ref();
+        let pending_exposure = pending.map_or(0.0, |group| group.end - group.start_memory.time);
+        let exposure = self.stats.exposure_seconds - pending_exposure;
+        if !exposure.is_finite() || exposure <= 0.0 {
+            return None;
+        }
+        let counts = self
+            .stats
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(index, channel)| {
+                let pending_count = match pending {
+                    Some(group) => *group.counts.get(index)?,
+                    None => 0,
+                };
+                channel.events.checked_sub(pending_count).filter(|count| *count > 0)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((counts, exposure))
+    }
     pub fn finish_learning_interval(&mut self, parameters: &mut Parameters) -> Result<()> {
         if let Some(group) = &self.pending_learning {
-            let estimator = self
-                .stats
-                .estimator
-                .as_mut()
-                .ok_or("missing online estimator")?;
+            let mut estimator = self.stats.estimator.clone().ok_or("missing online estimator")?;
+            let mut learned = parameters.clone();
             estimator.step(
-                parameters,
+                &mut learned,
                 &group.start_memory,
                 &group.features,
                 group.end - group.start_memory.time,
                 &group.counts,
+                &group.mark_counts,
+                &group.tail_excess,
             )?;
+            self.stats.estimator = Some(estimator);
+            *parameters = learned;
             self.pending_learning = None;
         }
         Ok(())
@@ -582,10 +685,10 @@ impl OnlineFilter {
         {
             return Err("invalid online learning observation".into());
         }
-        // The event's actual order is unknown after an exchange-clock
+        // The event's actual order is unknown after an observation-clock
         // regression. Finish the preceding valid interval and start a new
         // coverage segment instead of assigning the event a fabricated time.
-        if self.memory.as_ref().is_some_and(|memory| time < memory.time) {
+        if self.stats.memory.as_ref().is_some_and(|memory| time < memory.time) {
             self.finish_learning_interval(parameters)?;
             self.interrupt();
             self.stats.reordered = self.stats.reordered.saturating_add(1);
@@ -598,23 +701,45 @@ impl OnlineFilter {
         {
             self.finish_learning_interval(parameters)?;
         }
-        if let Some(memory) = &self.memory
+        if let Some(memory) = &self.stats.memory
             && time > memory.time
         {
             self.pending_learning = Some(LearningInterval {
                 end: time,
                 start_memory: memory.clone(),
-                features: self.features.clone(),
+                features: self.stats.features.clone(),
                 counts: vec![0; parameters.channels.len()],
+                mark_counts: parameters.channels.iter()
+                    .map(|channel| vec![0; channel.marks.bins.len() + 1])
+                    .collect(),
+                tail_excess: vec![0; parameters.channels.len()],
             });
         }
         if let Some(group) = &mut self.pending_learning {
-            for &(channel, _) in events {
+            for &(channel, lots) in events {
                 let count = group
                     .counts
                     .get_mut(channel)
                     .ok_or("learning channel mismatch")?;
                 *count = count.checked_add(1).ok_or("learning count overflow")?;
+                let marks = &parameters.channels[channel].marks;
+                let category = marks.bins.iter().position(|bin| {
+                    bin.offset == 0 && bin.lower <= lots && lots <= bin.upper
+                });
+                if let Some(category) = category {
+                    let count = group.mark_counts[channel]
+                        .get_mut(category)
+                        .ok_or("learning mark category mismatch")?;
+                    *count = count.checked_add(1).ok_or("learning mark count overflow")?;
+                } else if lots >= marks.tail_start && marks.tail_offset == 0 {
+                    let count = group.mark_counts[channel]
+                        .last_mut()
+                        .ok_or("learning mark tail category missing")?;
+                    *count = count.checked_add(1).ok_or("learning mark count overflow")?;
+                    group.tail_excess[channel] = group.tail_excess[channel]
+                        .checked_add((lots - marks.tail_start) as u64)
+                        .ok_or("learning mark tail excess overflow")?;
+                }
             }
         }
         Ok(())
@@ -622,13 +747,12 @@ impl OnlineFilter {
     /// Ends the covered interval: what follows a stream interruption is not
     /// silence, and the excitation before it is not known to still hold.
     pub fn interrupt(&mut self) {
-        self.memory = None;
+        self.stats.memory = None;
         self.stats.rescaling.pending_compensator = 0.0;
         self.stats.rescaling.last_event_time = None;
-        self.at_initial_boundary = false;
-        self.features.clear();
-        self.left_rates.clear();
-        self.snapshot();
+        self.stats.at_initial_boundary = false;
+        self.stats.features.clear();
+        self.stats.left_rates.clear();
     }
     /// One observation of the stream at model time `time`: the events at
     /// that instant as (channel, quantity in lots), and the baseline
@@ -664,13 +788,13 @@ impl OnlineFilter {
         {
             return Err("online statistics: invalid baseline covariates".into());
         }
-        if self.memory.as_ref().is_some_and(|memory| time < memory.time) {
+        if self.stats.memory.as_ref().is_some_and(|memory| time < memory.time) {
             self.interrupt();
             self.stats.reordered = self.stats.reordered.saturating_add(1);
             self.stats.rescaling.unresolved_times = true;
         }
         self.stats.watermark = self.stats.watermark.max(watermark);
-        if self.features.is_empty() {
+        if self.stats.features.is_empty() {
             // Not covered yet: the baseline needs its covariates.
             if let Some(values) = covariates {
                 let mut features = Vec::with_capacity(1 + values.len());
@@ -689,22 +813,20 @@ impl OnlineFilter {
                         },
                     )?;
                 }
-                self.features = features;
-                self.memory = Some(memory);
-                self.at_initial_boundary = true;
+                self.stats.features = features;
+                self.stats.memory = Some(memory);
+                self.stats.at_initial_boundary = true;
                 self.stats.covered_intervals += 1;
                 self.stats.time = Some(time);
-                self.snapshot();
             }
             return Ok(());
         }
-        let memory = self
+        let memory = self.stats
             .memory
             .as_mut()
             .ok_or("online statistics: covered interval without memory")?;
         if time > memory.time {
-            let baseline = self.baseline.evaluate(parameters, &self.features)?;
-            let mut compensators = baseline.clone();
+            let mut compensators = self.baseline.evaluate(parameters, &self.stats.features)?;
             let elapsed = time - memory.time;
             memory.compensate_and_advance(parameters, time, &mut compensators)?;
             self.stats.rescaling.pending_compensator += compensators.iter().sum::<f64>();
@@ -715,18 +837,19 @@ impl OnlineFilter {
                 channel.compensator += increment;
             }
             self.stats.exposure_seconds += elapsed;
-            self.at_initial_boundary = false;
-            self.left_rates.clear();
+            self.stats.at_initial_boundary = false;
+            self.stats.left_rates.clear();
             self.stats.time = Some(time);
         }
-        if !self.at_initial_boundary
-            && self.left_rates.is_empty()
+        if !self.stats.at_initial_boundary
+            && self.stats.left_rates.is_empty()
             && (!events.is_empty() || covariates.is_some())
         {
-            self.left_rates = memory.rates(parameters, &self.features)?;
+            let baseline = self.baseline.evaluate(parameters, &self.stats.features)?;
+            self.stats.left_rates = memory.rates_from_baseline(parameters, baseline)?;
         }
         if !events.is_empty() {
-            if !self.at_initial_boundary {
+            if !self.stats.at_initial_boundary {
                 let rescaling = &mut self.stats.rescaling;
                 if events.len() != 1 || rescaling.last_event_time == Some(memory.time) {
                     rescaling.unresolved_times = true;
@@ -748,14 +871,22 @@ impl OnlineFilter {
                     return Err("online rescaling statistics overflow".into());
                 }
             }
-            for (channel, _) in events {
-                if self.at_initial_boundary {
+            for (channel, quantity) in events {
+                if self.stats.at_initial_boundary {
                     break;
                 }
-                match self.left_rates.get(*channel) {
+                match self.stats.left_rates.get(*channel) {
                     Some(rate) if rate.is_finite() && *rate > 0.0 => {
-                        self.stats.channels[*channel].events += 1;
-                        self.stats.channels[*channel].log_intensity += rate.ln();
+                        let mark_log_probability = parameters.channels[*channel]
+                            .marks
+                            .log_probability(&Mark { quantity: *quantity, offset: 0 });
+                        if mark_log_probability.is_finite() {
+                            self.stats.channels[*channel].events += 1;
+                            self.stats.channels[*channel].log_intensity += rate.ln();
+                            self.stats.channels[*channel].log_mark_probability += mark_log_probability;
+                        } else {
+                            self.stats.unsupported_events = self.stats.unsupported_events.saturating_add(1);
+                        }
                     }
                     Some(_) => self.stats.unsupported_events += 1,
                     None => return Err("online statistics: unknown event channel".into()),
@@ -773,9 +904,8 @@ impl OnlineFilter {
             }
         }
         if let Some(values) = covariates {
-            self.features[1..].copy_from_slice(values);
+            self.stats.features[1..].copy_from_slice(values);
         }
-        self.snapshot();
         Ok(())
     }
 }
@@ -786,7 +916,7 @@ mod tests {
     use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
 
     #[test]
-    fn online_mark_score_requires_complete_unambiguous_coverage() {
+    fn online_scoring_retains_left_limit_intensity_across_tied_arrivals() {
         let law = Parameters {
             beta: vec![1.0],
             excitation: vec![vec![vec![0.0]]],
@@ -819,63 +949,13 @@ mod tests {
             covariate_law.baseline(&[2.0, 0.5]).unwrap(),
         );
 
-        let memory = Memory::empty(&law, 0.0).unwrap();
-        let mut legacy = ProjectedNaturalGradient::new(&law);
-        legacy.information_factors[0] = vec![2.0, 0.5, 0.0, 3.0];
-        let old_cap = law.channels[0].cap;
-        let mut updated = law.clone();
-        legacy.step(&mut updated, &memory, &[1.0], 0.25, &[0]).unwrap();
-        assert!(updated.channels[0].cap > 0.0 && updated.channels[0].cap < old_cap);
-        assert_eq!(
-            legacy.information_factors[0],
-            vec![1.0, 0.0, 0.0, 0.0, 2.0, 0.5, 0.0, 0.0, 3.0],
-        );
-
-        let mut trainer = OnlineFilter::new(&law, "test").unwrap();
-        trainer.enable_learning(&law);
-        let mut candidate = law.clone();
-        trainer.observe(&law, 0.0, &[], Some(&[]), 1).unwrap();
-        for (time, quantity, cut) in [(1.0, 2, 2), (1.0, 3, 3), (2.0, 4, 4)] {
-            let event = [(0, quantity)];
-            trainer.collect_learning_events(&mut candidate, time, &event).unwrap();
-            trainer.observe(&law, time, &event, None, cut).unwrap();
-        }
-        let estimator = trainer.stats.estimator.as_ref().unwrap();
-        assert_eq!(estimator.updates, 0);
-        assert_eq!(estimator.ambiguous_intervals, 1);
-        assert_eq!(estimator.training_exposure_seconds, 0.0);
-        assert_eq!(estimator.training_events, vec![0]);
-        trainer.finish_learning_interval(&mut candidate).unwrap();
-        let estimator = trainer.stats.estimator.as_ref().unwrap();
-        assert_eq!(estimator.updates, 1);
-        assert_eq!(estimator.training_exposure_seconds, 1.0);
-        assert_eq!(estimator.training_events, vec![1]);
-        assert_eq!(trainer.stats.marked_log_likelihood(), None);
-
         let mut filter = OnlineFilter::new(&law, "test").unwrap();
         filter.observe(&law, 0.0, &[(0, 1)], Some(&[]), 1).unwrap();
-        assert_eq!(filter.stats.marked_log_likelihood(), None);
         filter.observe(&law, 2.0, &[(0, 3)], None, 2).unwrap();
-        assert_eq!(filter.stats.log_likelihood(), -2.0);
-        assert_eq!(
-            filter.stats.marked_log_likelihood(),
-            Some(-2.0 + 0.25_f64.ln())
-        );
+        // Quantity 3 has geometric mark probability (1 - p) * p.
+        let expected = -2.0 + 0.25_f64.ln();
+        assert!((filter.stats.log_likelihood() - expected).abs() < 1e-12);
         filter.validate_checkpoint(&law, "test", 2).unwrap();
-
-        let mut legacy = serde_json::to_value(&filter.stats).unwrap();
-        let channel = legacy["channels"][0].as_object_mut().unwrap();
-        channel.remove("scored_marks");
-        channel.remove("log_mark_probability");
-        let legacy: OnlineStats = serde_json::from_value(legacy).unwrap();
-        assert_eq!(legacy.marked_log_likelihood(), None);
-
-        let mut unsupported = filter.clone();
-        unsupported.observe(&law, 3.0, &[(0, 1)], None, 3).unwrap();
-        assert_eq!(unsupported.stats.marked_log_likelihood(), None);
-
-        filter.observe(&law, 2.0, &[(0, 1)], None, 3).unwrap();
-        assert_eq!(filter.stats.marked_log_likelihood(), None);
 
         // A covariate update and a separately delivered event at the same
         // endpoint both use the old baseline for scoring.
@@ -885,12 +965,16 @@ mod tests {
         filter.observe(&law, 0.0, &[], Some(&[0.0]), 1).unwrap();
         filter.observe(&law, 1.0, &[], Some(&[1.0]), 2).unwrap();
         filter.observe(&law, 1.0, &[(0, 2)], None, 3).unwrap();
-        assert_eq!(filter.stats.log_likelihood(), -1.0);
+        // Quantity 2 is the first geometric mark and has probability p.
+        let mark_log_probability = 0.5_f64.ln();
+        let expected = -1.0 + mark_log_probability;
+        assert!((filter.stats.log_likelihood() - expected).abs() < 1e-12);
 
         // The next interval evaluates the new law and feature vector.
         law.channels[0].cap = 4.0;
         let next_rate = law.baseline(&[1.0, 1.0]).unwrap()[0];
         filter.observe(&law, 2.0, &[(0, 2)], None, 4).unwrap();
-        assert_eq!(filter.stats.log_likelihood(), next_rate.ln() - (1.0 + next_rate));
+        let expected = next_rate.ln() + 2.0 * mark_log_probability - (1.0 + next_rate);
+        assert!((filter.stats.log_likelihood() - expected).abs() < 1e-12);
     }
 }

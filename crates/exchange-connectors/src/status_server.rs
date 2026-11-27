@@ -28,13 +28,27 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 /// One publishable core status snapshot, immutable once written.
 #[derive(Debug, Clone)]
 pub struct PublishedSnapshot {
     pub published_ns: u64,
+    published_at: Instant,
     pub status: Status,
+    runtime: RuntimeStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RuntimeStatus {
+    pub ingress_records: u64,
+    pub shed_records: u64,
+    pub last_ingress_lag_ns: Option<u64>,
+    pub maximum_ingress_lag_ns: u64,
+    pub decision_opportunities: u64,
+    pub started_evaluations: u64,
+    pub superseded_snapshots: u64,
+    pub shadow: Option<crate::session::ShadowCoverage>,
 }
 
 /// A read-only status server. `snapshot` is the shared publish unit owned by
@@ -111,12 +125,18 @@ impl StatusServer {
             Request::GetStatus => {
                 let snapshot = self.snapshot.lock().unwrap().clone();
                 match snapshot {
-                    Some(s) => serde_json::json!({
-                        "ok": true,
-                        "published_ns": s.published_ns,
-                        "stale_ms": None::<u64>,
-                        "status": s.status,
-                    }),
+                    Some(mut s) => {
+                        let stale_ms = u64::try_from(s.published_at.elapsed().as_millis())
+                            .unwrap_or(u64::MAX);
+                        s.status.stale_ms = Some(stale_ms);
+                        serde_json::json!({
+                            "ok": true,
+                            "published_ns": s.published_ns,
+                            "stale_ms": stale_ms,
+                            "status": s.status,
+                            "runtime": s.runtime,
+                        })
+                    }
                     None => serde_json::json!({
                         "ok": false,
                         "error": "snapshot_not_ready",
@@ -139,16 +159,19 @@ pub enum Request {
     GetStatus,
 }
 /// Publish a freshly computed core status snapshot into the shared unit.
-pub fn publish(
+pub(crate) fn publish(
     snapshot: &Arc<Mutex<Option<PublishedSnapshot>>>,
     now_ns: u64,
+    runtime: RuntimeStatus,
     compute: impl FnOnce() -> CoreResult<Status>,
 ) {
     match compute() {
         Ok(status) => {
             let _ = snapshot.lock().unwrap().replace(PublishedSnapshot {
                 published_ns: now_ns,
+                published_at: Instant::now(),
                 status,
+                runtime,
             });
         }
         Err(reason) => {
@@ -210,7 +233,9 @@ pub fn publish(
             };
             let _ = snapshot.lock().unwrap().replace(PublishedSnapshot {
                 published_ns: now_ns,
+                published_at: Instant::now(),
                 status,
+                runtime,
             });
         }
     }

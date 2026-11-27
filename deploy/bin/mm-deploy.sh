@@ -2,7 +2,7 @@
 # Run on the build host. Install as the SSH user; activation requires stopped services.
 set -euo pipefail
 if (( $# < 3 )); then
-  echo 'usage: bash mm-deploy.sh HOST OUT_DIR [--switch] --toolchain VERSION [cross-build options]' >&2
+  echo 'usage: bash mm-deploy.sh HOST OUT_DIR [--switch] [--check-shadow INSTANCE] --toolchain VERSION [cross-build options]' >&2
   exit 64
 fi
 host=$1
@@ -11,6 +11,12 @@ shift 2
 [[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]] || exit 64
 activate=
 if [[ $1 == --switch ]]; then activate=--switch; shift; fi
+instance=
+if [[ ${1:-} == --check-shadow ]]; then
+  instance=${2:?expected Shadow instance name}
+  [[ $instance =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ && -n $activate ]] || { echo 'use --switch --check-shadow INSTANCE' >&2; exit 64; }
+  shift 2
+fi
 for arg in "$@"; do
   case $arg in --out|--deployed-commit|--deployed-build-key|-h|--help) echo "invalid build argument: $arg" >&2; exit 64;; esac
 done
@@ -43,17 +49,30 @@ if os.path.lexists(current):
         values = [data['rustc'], data['target_triple'], abi['glibc_ceiling'],
                   build['host_triple'], '1' if build['cross_zig'] else '0',
                   build['zig_version'] or '', build['cargo_zigbuild_version'] or '']
-        print(commit, hashlib.sha256('\n'.join(values).encode()).hexdigest())
+        print(release.name, commit, hashlib.sha256('\n'.join(values).encode()).hexdigest())
 PY
 )
 base=()
 if [[ -n $previous ]]; then
-  read -r previous_commit previous_key <<<"$previous"
+  read -r previous_release previous_commit previous_key <<<"$previous"
   [[ $previous_key =~ ^[0-9a-f]{64}$ ]] || exit 1
   base=(--deployed-commit "$previous_commit" --deployed-build-key "$previous_key")
 fi
 release=$(bash "$here/mm-release-build.sh" --out "$out" ${base[@]+"${base[@]}"} "$@")
-[[ -n $release ]] || exit 0
+check_shadow() {
+  [[ -n $instance ]] || return 0
+  local report_dir report_file
+  report_dir="$out/checks/$host/$instance"
+  mkdir -p "$report_dir"
+  report_file=$(mktemp "$report_dir/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
+  echo "Shadow observation: $report_file" >&2
+  ssh -o BatchMode=yes "$host" "python3 -I - '$instance' --expected-release '$1'" < "$here/mm-check-shadow.py" | tee "$report_file"
+}
+if [[ -z $release ]]; then
+  echo "unchanged release=$previous_release source=$previous_commit" >&2
+  check_shadow "$previous_release"
+  exit 0
+fi
 [[ $release =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid build result' >&2; exit 1; }
 dest=$(bash "$here/mm-release-upload.sh" "$out/$release" "$host")
 [[ $dest =~ ^/var/tmp/mm-upload\.[A-Za-z0-9]{10}/[0-9a-f]{64}$ && ${dest##*/} == "$release" ]] || exit 1
@@ -62,3 +81,6 @@ cleanup_upload() {
 }
 trap cleanup_upload EXIT
 ssh -o BatchMode=yes "$host" "bash '$dest/bin/mm-release-install.sh' --release '$dest' $activate"
+if [[ -n $activate ]]; then
+  check_shadow "$release"
+fi

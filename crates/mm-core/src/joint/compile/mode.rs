@@ -1,7 +1,7 @@
-//! Materialize the economic and Hawkes rows of one execution state.
+//! Materialize the economic rows of one execution state.
 //! Destination inventories are supplied by the caller's execution catalog.
 use super::{
-    JointWealthAttachment, MemoryAttachment, ModeSpec, contract_fills,
+    JointWealthAttachment, ModeSpec, contract_fills,
 };
 use crate::joint::{
     belief_qvi::{self, Affine, FlowSpec, MarkedObservation, Mode},
@@ -27,8 +27,7 @@ impl ModeSpec {
 
 #[derive(Default)]
 pub(in crate::joint) struct Attachments<'a> {
-    pub wealth: Vec<(&'a JointWealthAttachment, Option<f64>)>,
-    pub memory: Vec<&'a MemoryAttachment>,
+    pub wealth: Vec<&'a JointWealthAttachment>,
 }
 
 pub(in crate::joint) struct Compiler<'a> {
@@ -45,11 +44,7 @@ fn flow_mut<'a>(mode: &'a mut Mode, id: &str) -> Result<&'a mut FlowSpec> {
 }
 
 fn mark_mut<'a>(flow: &'a mut FlowSpec, label: &str) -> Result<&'a mut MarkedObservation> {
-    let marks = match &mut flow.scheduled {
-        Some(batch) => &mut batch.observations,
-        None => &mut flow.observations,
-    };
-    marks
+    flow.observations
         .iter_mut()
         .find(|mark| mark.label == label)
         .ok_or_else(|| "compiler attachment names an absent mark".into())
@@ -64,12 +59,9 @@ impl Compiler<'_> {
         rows: Attachments<'_>,
         inventory: impl Fn(usize) -> Result<i64>,
     ) -> Result<()> {
-        for (attachment, displacement) in rows.wealth {
+        for attachment in rows.wealth {
             let contract = contract.ok_or("local economics requires explicit contract units")?;
-            self.attach_wealth(mode, contract, fees, attachment, displacement, &inventory)?;
-        }
-        for attachment in rows.memory {
-            attach_memory(mode, attachment)?;
+            self.attach_wealth(mode, contract, fees, attachment, &inventory)?;
         }
         Ok(())
     }
@@ -81,7 +73,6 @@ impl Compiler<'_> {
         contract: &Contract,
         fees: Option<&crate::contracts::FeeSchedule>,
         attachment: &JointWealthAttachment,
-        displacement: Option<f64>,
         inventory: impl Fn(usize) -> Result<i64>,
     ) -> Result<()> {
         let tick_lot = contract.notional(contract.units().tick, contract.units().lot)? as f64
@@ -131,11 +122,13 @@ impl Compiler<'_> {
                 *v += a;
             }
         }
-        if let Some(factor) = displacement {
-            mark_after.intercept *= factor;
-            for coefficient in &mut mark_after.coefficients {
-                *coefficient *= factor;
-            }
+        if attachment.paths.iter().any(|path| !path.fills.is_empty())
+            && (mark_after.intercept != 0.0
+                || mark_after.coefficients.iter().enumerate().any(|(i, &coefficient)| {
+                    coefficient != if i == axis { 1.0 } else { 0.0 }
+                }))
+        {
+            return Err("own fill must preserve the external mark".into());
         }
         let zero = |f: &Affine| {
             f.intercept == 0.0 && f.coefficients.iter().all(|v| *v == 0.0) && f.nonlinear.is_empty()
@@ -175,13 +168,4 @@ impl Compiler<'_> {
     }
 
 
-}
-
-fn attach_memory(mode: &mut Mode, attachment: &MemoryAttachment) -> Result<()> {
-    belief_qvi::attach_hawkes_memory(
-        flow_mut(mode, &attachment.flow)?,
-        &attachment.parameters,
-        &attachment.axes,
-        &attachment.received_marks,
-    )
 }

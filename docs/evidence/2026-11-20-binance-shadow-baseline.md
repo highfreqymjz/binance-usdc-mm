@@ -1,6 +1,6 @@
 # Binance BTCUSDC 无发送 Shadow：真实基线验收
 
-> 历史归档。下文保留当时的版本、命令与实测结果。当前系统按[最终设计](../FINAL_SYSTEM_DESIGN.md)运行，历史流程不进入部署或验收。
+> 历史归档。下文保留当时的版本、命令与实测结果。当前目标见[最终设计](../FINAL_SYSTEM_DESIGN.md)，实现进度以[实现状态](../IMPLEMENTATION_STATUS.md)为准。
 
 **结论：`ShadowOperational = NotVerified`。** 现有系统的真实公共数据采集已有历史运行证据；尚无一趟同版、有真实来源且经完整验证的诊断 ModelRelease、从 Binance 行情推进到 Rooted QVI 决策日志的运行。此次现网检查止于公共 REST：2026 年 11 月 20 日 21:06:11 EST，官方 `GET https://fapi.binance.com/fapi/v1/exchangeInfo` 返回 **HTTP 451（restricted location）**。最初沙箱内请求未能解析 DNS，获准出网后得到该 HTTP 响应。没有换端点、代理或远程跳板继续采集，没有启动生产服务、访问私有接口或授予发送权限。451 是访问条件拒绝，不是模型缺失、数值失败或经济等待。
 
@@ -52,6 +52,6 @@
 
 ## 证据位置
 
-- 本次：[证据目录](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/data/local-archives/shadow-baseline-20261120>)、[公共 REST 探测](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/data/local-archives/shadow-baseline-20261120/public-rest.log>)、[启动器负例](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/data/local-archives/shadow-baseline-20261120/preflight-negative.jsonl>)、[Rust 门禁负例](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/data/local-archives/shadow-baseline-20261120/binary-gates.jsonl>)、[证据 SHA256SUMS](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/data/local-archives/shadow-baseline-20261120/SHA256SUMS>)。归档含源码快照、逐文件哈希、构建日志、二进制指纹及反例脚本，不含账户密钥或私有数据。
-- 历史（不计为本次运行）：[Evidence WAL 报告](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/data/workspace-archive/C-evidence/d04c4feb0b264ea05b2dc60288ff576213c7d40d/evidence-report.zJWMPF>)、[Core WAL 全重放](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/data/workspace-archive/C-evidence/d04c4feb0b264ea05b2dc60288ff576213c7d40d/target-wal-verify.log>)、[旧实例配置/丢弃摘要](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/data/workspace-archive/C-evidence/87ba63e6c9be323663ac96e44ad00e6808349c75/server-input-inventory.json>)。
-- 检查入口：[daemon.rs](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/crates/exchange-connectors/src/daemon.rs>)、[session.rs](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/crates/exchange-connectors/src/session.rs>)、[service.rs](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/crates/exchange-connectors/src/service.rs>)、[Core engine.rs](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/crates/mm-core/src/engine.rs>)、[qvi_runtime.rs](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/crates/mm-core/src/joint/qvi_runtime.rs>)、[mm-report.py](</Users/jackyzhang/Desktop/high freq/binance-usdc-mm/deploy/bin/mm-report.py>)。
+- 本次归档：[证据目录](../../data/local-archives/shadow-baseline-20261120/)、[公共 REST 探测](../../data/local-archives/shadow-baseline-20261120/public-rest.log)、[启动器负例](../../data/local-archives/shadow-baseline-20261120/preflight-negative.jsonl)、[Rust 门禁负例](../../data/local-archives/shadow-baseline-20261120/binary-gates.jsonl)、[证据 SHA256SUMS](../../data/local-archives/shadow-baseline-20261120/SHA256SUMS)。归档含源码快照、逐文件哈希、构建日志、二进制指纹及反例脚本，不含账户密钥或私有数据。
+- 历史（不计为本次运行）：当时保存的 Evidence WAL 报告、Core WAL 全重放及旧实例配置/丢弃摘要分别为 `evidence-report.zJWMPF`、`target-wal-verify.log` 和 `server-input-inventory.json`。这些文件位于旧的 `data/workspace-archive/C-evidence/` 本地归档中，目前不在仓库工作区，不能从当前文档链接打开。
+- 检查入口：[daemon.rs](../../crates/exchange-connectors/src/daemon.rs)、[session.rs](../../crates/exchange-connectors/src/session.rs)、[service.rs](../../crates/exchange-connectors/src/service.rs)、[Core engine.rs](../../crates/mm-core/src/engine.rs)、[qvi_runtime.rs](../../crates/mm-core/src/joint/qvi_runtime.rs)、[mm-report.py](../../deploy/bin/mm-report.py)。

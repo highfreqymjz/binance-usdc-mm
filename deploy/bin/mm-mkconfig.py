@@ -21,12 +21,12 @@ exactly from Binance rules, the same way the service checks them
            of the x-mbx-* budget dimensions.
 Refused: the contract is absent, listed twice, not trading, or a value is not an
 exact decimal on the grid. Refused as well, before and after: anything that is not a
-public shadow (private, execution, control_socket, inline model_release, or any
+public shadow (private, execution, control_socket, or any
 order capability). WAL, stop file, runlog and alerts paths are placed under DIR.
 The public generator leaves account fee_schedule null. Account-specific rates require an authenticated observation.
-The mandate must use the complete current schema. Its six nullable risk
-permission fields must be explicit null; this public generator never copies
-or creates an approval. Monetary values must already be explicit in the template.
+The public Shadow mandate can include economic limits for evaluation. Quote
+sides, gross exposure and exit authorization must be explicitly null. The clock
+may be bound to the lifecycle. Monetary values must be explicit in the template.
 The installed runtime performs the public API read.
 Rule freshness: the two required rule-age options are an operator policy, not
 a Binance validity promise. The accepted age must exceed refresh + 4 * HTTP
@@ -37,7 +37,6 @@ import decimal
 import re
 import subprocess
 import json
-import math
 import os
 import sys
 import tempfile
@@ -288,9 +287,11 @@ def percent_price(f):
 
 
 MANDATE_VALUES = {
-    "capital_authorization", "protected_product_atoms", "maximum_loss_product_atoms",
-    "max_absolute_quantity_atoms", "experiment_loss_product_atoms", "provenance",
+    "capital_authorization", "loss_reference_equity_product_atoms",
+    "protected_product_atoms", "maximum_loss_product_atoms",
+    "experiment_loss_product_atoms", "provenance",
 }
+MANDATE_OPTIONAL = {"max_absolute_quantity_atoms", "economic_limits"}
 MANDATE_AUTHORIZATION = {
     "expires_ns", "quote_sides", "max_gross_quantity_atoms", "exit_policy",
 }
@@ -308,19 +309,8 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
     # A net quantity ceiling is an optional additional authorization. Leaving
     # it out lets the account's live margin and the venue's quantity rules
     # determine the feasible inventory domain.
-    required = (MANDATE_VALUES - {"max_absolute_quantity_atoms"}) | MANDATE_AUTHORIZATION
-    utility = value.get("utility")
-    if utility is not None:
-        if not isinstance(utility, dict) or set(utility) != {"eta", "reference_equity_product_atoms"}:
-            raise Refused("utility needs eta and reference_equity_product_atoms")
-        eta = utility["eta"]
-        reference = utility["reference_equity_product_atoms"]
-        if (isinstance(eta, bool) or not isinstance(eta, (int, float))
-                or not 0 < eta <= sys.float_info.max or not math.isfinite(eta)
-                or type(reference) is not int or not 0 < reference < (1 << 127)):
-            raise Refused("invalid normalized account utility")
-        required -= {"max_absolute_quantity_atoms", "max_gross_quantity_atoms"}
-    if not required <= fields <= MANDATE_VALUES | MANDATE_AUTHORIZATION | {"utility"}:
+    required = MANDATE_VALUES | MANDATE_AUTHORIZATION
+    if not required <= fields <= required | MANDATE_OPTIONAL:
         raise Refused("Shadow mandate contains unknown fields or lacks required authorization fields")
     if any(value.get(key) is not None for key in MANDATE_AUTHORIZATION if key != "expires_ns"):
         raise Refused("public Shadow cannot copy or create order/exposure/exit authorization")
@@ -328,12 +318,26 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
         raise Refused("public Shadow evaluation T must equal the lifecycle T (or be null without lifecycle)")
     if not isinstance(value["provenance"], str) or not value["provenance"].strip():
         raise Refused("Shadow mandate requires explicit provenance")
-    for key in (MANDATE_VALUES & fields) - {"provenance", "capital_authorization"}:
+    integer_fields = (MANDATE_VALUES - {"provenance", "capital_authorization"}) | {"max_absolute_quantity_atoms"}
+    for key in integer_fields & fields:
         if isinstance(value[key], bool) or not isinstance(value[key], int):
             raise Refused("Shadow mandate requires an explicit integer for " + key)
+    economics = value.get("economic_limits")
+    if economics is not None:
+        if not isinstance(economics, dict) or set(economics) != {
+            "minimum_net_profit_atoms", "maximum_loss_touch_probability",
+        }:
+            raise Refused("economic_limits requires an explicit net profit floor and loss-touch probability")
+        profit_floor = economics["minimum_net_profit_atoms"]
+        loss_probability = economics["maximum_loss_touch_probability"]
+        if type(profit_floor) is not int or not 0 <= profit_floor < (1 << 127):
+            raise Refused("minimum_net_profit_atoms must be a nonnegative i128")
+        if type(loss_probability) not in (int, float) or not 0 <= loss_probability <= 1:
+            raise Refused("maximum_loss_touch_probability must be a number in [0, 1]")
     capital = value["capital_authorization"]
     protected = value["protected_product_atoms"]
     loss = value["maximum_loss_product_atoms"]
+    reference = value["loss_reference_equity_product_atoms"]
     if not isinstance(capital, dict) or set(capital) not in (
             {"basis"}, {"basis", "limit_product_atoms"}):
         raise Refused("capital_authorization needs an explicit account_equity or dedicated_amount basis")
@@ -351,6 +355,8 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
     if (protected < 0
             or (capital_limit is not None and (protected > capital_limit or loss > capital_limit - protected))
             or not 0 < loss
+            or not 0 < reference < (1 << 127)
+            or loss > reference - protected
             or ("max_absolute_quantity_atoms" in value and value["max_absolute_quantity_atoms"] <= 0)
             or not 0 <= value["experiment_loss_product_atoms"] <= loss):
         raise Refused("invalid explicit Shadow mandate bounds")
@@ -371,8 +377,7 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
     from the declared maximum loss, and the clock from the two explicit
     instants. A policy that fixes any of those, hand-enters the market volume
     in front of an order, supplies its own physical Hawkes law, or leaves out
-    the estimation-error grid or the replacement policy is refused: those are
-    the ways a model is made smaller than the instance it is for.
+    the replacement policy is refused.
     """
     if not isinstance(policy, dict) or not isinstance(policy.get("mandate"), dict):
         raise Refused("lifecycle policy must be an object with a mandate object")
@@ -382,22 +387,22 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
         raise Refused("lifecycle mandate must not give %s: they are derived from core.mandate and the explicit instants" % ", ".join(given))
     if "order_lots" in m:
         raise Refused("lifecycle mandate must omit order_lots: quantities are derived from capital")
-    if ("depth_ahead_lots" in m or "queue_level_lots" in m or "queue_ahead_lots" in m or "post_offsets" in m
+    if ("cumulative_depth_lots" in m or "depth_ahead_lots" in m or "queue_level_lots" in m or "queue_ahead_lots" in m or "post_offsets" in m
             or not (isinstance(m.get("depth_ahead_levels"), int) and m["depth_ahead_levels"] >= 1)):
-        raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and no hand-entered depth_ahead_lots, queue_level_lots, queue_ahead_lots or post_offsets")
+        raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and derives queue depth and post offsets")
     joint = m.get("joint")
     if not isinstance(joint, dict):
         raise Refused("lifecycle mandate needs its joint contract")
-    if joint.get("physical_hawkes") is not None:
-        raise Refused("lifecycle mandate joint.physical_hawkes must be null: the law is fitted from the instance's own evidence")
     if joint.get("exit") is not None or not isinstance(joint.get("generated_exit"), dict):
         raise Refused("lifecycle mandate needs joint.generated_exit and a null joint.exit")
     # A null joint.reduce is derived by the model lifecycle from the seed
     # displayed depth of the opposing book for each size (NotIdentified).
     hypotheses = m.get("hypotheses")
-    if (not isinstance(hypotheses, list) or len(hypotheses) < 2
-            or not any(h.get("intensity_standard_errors", 0) != 0 for h in hypotheses)):
-        raise Refused("lifecycle mandate needs at least two hypotheses, some on the fitted intensity scale's standard-error grid")
+    if not isinstance(hypotheses, list) or not hypotheses or any(
+        not isinstance(hypothesis, dict) or hypothesis.keys() != {"id", "delay_multiplier", "prior"}
+        for hypothesis in hypotheses
+    ):
+        raise Refused("lifecycle mandate hypotheses require id, delay_multiplier and prior")
     if not isinstance(policy.get("upgrade"), dict):
         raise Refused("lifecycle policy needs its upgrade (misfit monitoring and replacement) policy")
     for name, value in (("lifecycle-origin-ns", origin_ns), ("lifecycle-expires-ns", expires_ns)):
@@ -406,7 +411,7 @@ def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, exp
     if expires_ns <= origin_ns:
         raise Refused("lifecycle-expires-ns must follow lifecycle-origin-ns")
     lot = rules["units"]["lot"]
-    # This generator creates public no-send configurations. When the utility
+    # This generator creates public no-send configurations. When the
     # mandate omits a net limit, seed the model domain from the venue rules.
     # resolve_sizing narrows public Maker candidates to the smallest legal lot.
     inventory = core_mandate.get("max_absolute_quantity_atoms", rules["max_quantity"]) // lot
@@ -450,7 +455,7 @@ def public_only(c, where):
     problems = []
     if c.get("private") is not False:
         problems.append("private is not false")
-    for key in ("execution", "account_observation", "control_socket", "model_release"):
+    for key in ("execution", "account_observation", "control_socket"):
         if c.get(key) is not None:
             problems.append("%s is set" % key)
     for name in ("binding", "core"):
@@ -460,6 +465,29 @@ def public_only(c, where):
             problems.append("%s.contract.capabilities are not all false" % name)
     if problems:
         raise Refused("%s is not a public read-only shadow config: %s" % (where, "; ".join(problems)))
+
+
+def check_learning_contract(lifecycle, public):
+    """Check the observation fields shared by the two Learner workers."""
+    if lifecycle is None:
+        return
+    if public is None:
+        raise Refused("model lifecycle requires a public learning policy")
+    if not lifecycle.get("learner_directory"):
+        raise Refused("public learning with a model lifecycle requires learner_directory")
+    mandate = lifecycle["mandate"]
+    for field in ("time_origin_ns", "schema", "imbalance_levels", "maximum_market_age_ns"):
+        if field not in mandate or public.get(field) != mandate[field]:
+            raise Refused(f"public learning and lifecycle observation contracts differ in {field}")
+    if public.get("execution_latency_seconds") != lifecycle.get("execution_latency_seconds"):
+        raise Refused("public learning and lifecycle execution latency differ")
+    market_fields = (
+        "minimum_spread_ticks", "maximum_spread_ticks", "minimum_reference",
+        "maximum_reference", "minimum_official_mark", "maximum_official_mark",
+    )
+    for field in market_fields:
+        if field not in mandate["support"] or (public.get("support") or {}).get(field) != mandate["support"][field]:
+            raise Refused(f"public learning and lifecycle market support differ in {field}")
 
 
 def official_rules_policy(refresh_ms, valid_for_ms, timeout_ms):
@@ -614,7 +642,8 @@ def main(argv=None):
         if c["binding"]["contract"]["money_decimals"] != base:
             raise Refused("the instance's binding and core money_decimals differ")
         money = max(base, product)
-        if a.lifecycle is not None:
+        installed_lifecycle = c.get("model_lifecycle")
+        if a.lifecycle is not None or installed_lifecycle is not None:
             bound = c["core"]["mandate"]
             if "PLACEHOLDER" in bound["provenance"].upper():
                 raise Refused("lifecycle requires an explicitly reviewed capital/loss/inventory scope; the packaged PLACEHOLDER mandate is never a live model input")
@@ -626,13 +655,14 @@ def main(argv=None):
             raise Refused("price and quantity decimals together (%d) exceed the 18 money decimals the service supports" % product)
         scale = 10 ** (money - base)
         mandate = c["core"]["mandate"]
-        for field in ("protected_product_atoms", "maximum_loss_product_atoms",
+        for field in ("loss_reference_equity_product_atoms", "protected_product_atoms",
+                      "maximum_loss_product_atoms",
                       "experiment_loss_product_atoms"):
             mandate[field] *= scale
+        if mandate.get("economic_limits") is not None:
+            mandate["economic_limits"]["minimum_net_profit_atoms"] *= scale
         if mandate["capital_authorization"]["basis"] == "dedicated_amount":
             mandate["capital_authorization"]["limit_product_atoms"] *= scale
-        if mandate.get("utility") is not None:
-            mandate["utility"]["reference_equity_product_atoms"] *= scale
         for contract in (c["binding"]["contract"], c["core"]["contract"]):
             contract["identity"]["instrument"] = a.symbol
             version = contract["limits"].get("version", contract["identity"].get("rules_version", 1))
@@ -647,11 +677,12 @@ def main(argv=None):
         for contract in (c["binding"]["contract"], c["core"]["contract"]):
             contract["fee_schedule"] = None
             contract["maintenance"] = []
-        c["core"]["mandate"] = unapproved_shadow_mandate(c["core"]["mandate"])
+        evaluation_t = installed_lifecycle["mandate"]["expires_ns"] if installed_lifecycle is not None else None
+        c["core"]["mandate"] = unapproved_shadow_mandate(mandate, evaluation_t)
         c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
             a.venue, "/fapi/v1/exchangeInfo", digest)
         if a.lifecycle is not None:
-            if c.get("model_lifecycle") is not None or c.get("model_release_file") is not None:
+            if c.get("model_lifecycle") is not None:
                 raise Refused("the instance already names a model: a lifecycle is given with --lifecycle only")
             with open(a.lifecycle) as f:
                 policy = json.load(f)
@@ -671,8 +702,6 @@ def main(argv=None):
                     raise Refused(f"{field}: maximum bytes must be a positive u64 integer")
                 c[field] = {"maximum_bytes": limit, "maximum_segments": None}
         if a.public_learning is not None:
-            if a.lifecycle is not None or c.get("model_lifecycle") is not None:
-                raise Refused("public learning and a model lifecycle are exclusive")
             with open(a.public_learning) as f:
                 public = json.load(f)
             if not isinstance(public, dict):
@@ -682,10 +711,17 @@ def main(argv=None):
             if isinstance(a.public_learning_origin_ns, bool) or not 0 < a.public_learning_origin_ns <= U64:
                 raise Refused("public-learning-origin-ns must be a positive u64 integer")
             public["time_origin_ns"] = a.public_learning_origin_ns
-            public.setdefault("directory", os.path.join(out, "public-learner"))
+            lifecycle = c.get("model_lifecycle")
+            learner_dir = lifecycle.get("learner_directory") if lifecycle else None
+            default_directory = (
+                os.path.join(learner_dir, "public") if learner_dir
+                else os.path.join(out, "public-learner")
+            )
+            public.setdefault("directory", default_directory)
             if not os.path.isabs(public["directory"]):
                 raise Refused("public learning directory must be absolute")
             c["public_learning"] = public
+        check_learning_contract(c.get("model_lifecycle"), c.get("public_learning"))
         rebuild_request_limits(c["core"]["requests"], limits)
         c["public_requests"] = public_request_policy(
             c["core"]["requests"]["budget"]["limits"],

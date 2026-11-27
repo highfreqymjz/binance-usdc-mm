@@ -55,6 +55,9 @@ pub struct Record {
     pub symbol: String,
     pub connection: u32,
     pub receive_ns: u64,
+    /// Monotonic time sampled before the worker enforces record order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_receive_ns: Option<u64>,
     #[serde(default)]
     pub wall_time_ns: Option<u64>,
     pub kind: String,
@@ -486,6 +489,7 @@ pub fn run_official(options: OfficialOptions) -> Result<()> {
                 symbol: options.symbol.clone(),
                 connection: 0,
                 receive_ns,
+                sampled_receive_ns: None,
                 wall_time_ns,
                 kind: record_kind.into(),
                 payload: serde_json::json!({
@@ -669,6 +673,7 @@ pub fn run_with_clock(
     let started = options.origin;
     let cli = &options;
     let last_ns = Cell::new(0u64);
+    let sampled_receive_ns = Cell::new(None);
     let receive_wall_ns = Cell::new(None);
     // Strictly increasing so same-instant frames keep their wire order.
     let clock = || -> Result<u64> {
@@ -685,6 +690,7 @@ pub fn run_with_clock(
                 .checked_add(1)
                 .ok_or("stream clock overflow")?,
         );
+        sampled_receive_ns.set(Some(now));
         receive_wall_ns.set(time.wall_time_ns());
         last_ns.set(ns);
         Ok(ns)
@@ -701,6 +707,7 @@ pub fn run_with_clock(
             symbol: cli.symbol.clone(),
             connection,
             receive_ns,
+            sampled_receive_ns: sampled_receive_ns.get(),
             wall_time_ns: receive_wall_ns.get(),
             kind: if kind == "disconnect" && private {
                 "private_disconnect"

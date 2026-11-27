@@ -10,7 +10,10 @@ use crate::{
     learning_store::{CoreWatermark, PendingIndex},
     training_export::{PublicEvent, PublicRun},
 };
-use mm_core::joint::{hawkes::Parameters, online::OnlineFilter};
+use mm_core::{
+    joint::{hawkes::Parameters, online::OnlineFilter},
+    journal::ReadPosition,
+};
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::OpenOptionsExt,
@@ -18,82 +21,103 @@ use std::{
 };
 
 const SNAPSHOT: &str = "public-state-v6.json.gz";
-const WINDOW_FORMAT: &str = "public-runs-v1";
+const WINDOW_FORMAT: &str = "public-runs-v3";
 const STATUS: &str = "public-learner.json";
 const COMMITTED: &str = "public-committed.json";
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 10;
+const CANDIDATE_VERSION: u32 = 14;
+const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
-/// Verify that all of a promoted online law's cuts belong to one retained
-/// WAL chain. The reader checks every frame and segment link; sequence gaps
-/// after the first requested cut are rejected even across archived segments.
+struct VerifiedLineage {
+    release: Option<ReadPosition>,
+    checkpoint: ReadPosition,
+}
+
+/// Verify the evidence cuts against the chain from the earliest retained
+/// training bookmark through the requested checkpoint.
 fn verify_candidate_lineage(
-    config: &ConfigFile,
+    wal: &Path,
+    maximum_record_bytes: usize,
     candidates: &[&MarketCandidate],
-    checkpoint_cut: Option<&CoreWatermark>,
-) -> Result<()> {
+    checkpoint_cut: &CoreWatermark,
+    release_cut: Option<&CoreWatermark>,
+    verified_prefix: Option<(&CoreWatermark, ReadPosition)>,
+) -> Result<Option<VerifiedLineage>> {
     let mut evidence_cuts = Vec::new();
     for candidate in candidates {
-        evidence_cuts.push(&candidate.trained_through);
-        if let CandidateEvidence::Online { seed_cut, .. } = &candidate.evidence {
-            evidence_cuts.push(seed_cut);
+        evidence_cuts.push((&candidate.trained_through, Some(candidate.training_position)));
+        if let CandidateEvidence::Online { seed_cut, seed_position, .. } = &candidate.evidence {
+            evidence_cuts.push((seed_cut, Some(*seed_position)));
         }
         if let Some(prospective) = &candidate.prospective {
-            evidence_cuts.push(&prospective.scored_through);
+            evidence_cuts.push((&prospective.scored_through, None));
         }
     }
     if evidence_cuts.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    if let Some(cut) = checkpoint_cut {
-        if evidence_cuts
-            .iter()
-            .any(|evidence| evidence.sequence > cut.sequence)
-        {
-            return Err("candidate evidence is ahead of the checkpoint".into());
-        }
-        evidence_cuts.push(cut);
+    if evidence_cuts
+        .iter()
+        .any(|(cut, _)| cut.sequence > checkpoint_cut.sequence)
+    {
+        return Err("candidate evidence is ahead of the checkpoint".into());
     }
-    let mut cuts = evidence_cuts
-        .into_iter()
-        .map(|cut| {
-            let hash =
-                mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid candidate WAL hash")?;
-            Ok((cut.sequence, hash))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    cuts.sort_unstable_by_key(|cut| cut.0);
-    let mut reader =
-        mm_core::journal::Journal::reader(&config.core_wal, config.maximum_record_bytes)?;
-    let mut found = 0;
-    let mut previous = None;
-    while let Some(record) = reader.next() {
-        let record = record?;
-        if found > 0
-            && previous.and_then(|sequence: u64| sequence.checked_add(1)) != Some(record.sequence)
-        {
-            return Err("candidate WAL ancestry has an archived gap".into());
+    if let Some(cut) = release_cut {
+        if evidence_cuts.iter().any(|(evidence, _)| evidence.sequence > cut.sequence) {
+            return Err("public candidate evidence is ahead of the release cut".into());
         }
-        if record.sequence > cuts[found].0 {
-            return Err("candidate WAL cut is no longer retained".into());
-        }
-        if record.sequence == cuts[found].0 {
-            let hash = reader.head().1;
-            while found < cuts.len() && cuts[found].0 == record.sequence {
-                if cuts[found].1 != hash {
-                    return Err("candidate WAL cut does not match the retained chain".into());
-                }
-                found += 1;
+        evidence_cuts.push((cut, None));
+    }
+    evidence_cuts.push((checkpoint_cut, None));
+    if let Some((prefix, position)) = verified_prefix {
+        // Candidate evidence in this prefix was verified against the same
+        // candidate identity by a prior build. Recheck both requested cuts.
+        evidence_cuts.retain(|(cut, _)| cut.sequence >= prefix.sequence);
+        evidence_cuts.push((prefix, Some(position)));
+    }
+    evidence_cuts.sort_unstable_by_key(|(cut, position)| (cut.sequence, position.is_none()));
+    let mut cuts = evidence_cuts.into_iter();
+    let (anchor, position) = cuts.next().ok_or("candidate lineage has no training cut")?;
+    let anchor_hash = mm_core::journal::parse_hex(&anchor.chain_hash)
+        .ok_or("invalid candidate WAL hash")?;
+    let mut reader = mm_core::journal::Journal::reader_after_position(
+        wal,
+        maximum_record_bytes,
+        position.ok_or("candidate lineage lacks its training bookmark")?,
+        (anchor.sequence, anchor_hash),
+    )?;
+    let mut sequence = anchor.sequence;
+    let mut release_position = release_cut
+        .filter(|cut| *cut == anchor)
+        .map(|_| reader.position());
+    let mut checkpoint_position = (checkpoint_cut == anchor).then(|| reader.position());
+    for (cut, bookmark) in cuts {
+        let expected_hash = mm_core::journal::parse_hex(&cut.chain_hash)
+            .ok_or("invalid candidate WAL hash")?;
+        while sequence < cut.sequence {
+            if !reader.verify_successor()? {
+                return Err("candidate WAL ancestry ends before its evidence cut".into());
             }
-            if found == cuts.len() {
-                return Ok(());
-            }
+            sequence = reader.head().0 - 1;
         }
-        if found > 0 {
-            previous = Some(record.sequence);
+        if reader.head().1 != expected_hash {
+            return Err("candidate WAL cut does not match the retained chain".into());
+        }
+        let reached_position = reader.position();
+        if bookmark.is_some_and(|bookmark| !bookmark.same_cut(reached_position)) {
+            return Err("candidate WAL bookmark does not match the retained frame".into());
+        }
+        if release_cut == Some(cut) {
+            release_position = Some(reached_position);
+        }
+        if checkpoint_cut == cut {
+            checkpoint_position = Some(reached_position);
         }
     }
-    Err("candidate WAL ancestry ends before its scoring cut".into())
+    Ok(Some(VerifiedLineage {
+        release: release_position,
+        checkpoint: checkpoint_position.ok_or("candidate lineage did not reach its checkpoint")?,
+    }))
 }
 
 /// What public market learning observes and how much of it it keeps. Every
@@ -145,6 +169,31 @@ impl PublicLearning {
         }
         self.spec().map(|_| ())
     }
+    pub(crate) fn validate_lifecycle(&self, lifecycle: &Policy) -> Result<()> {
+        let seed: SeedRequest = serde_json::from_value(lifecycle.mandate.clone())
+            .map_err(|e| format!("lifecycle mandate (seed fields): {e}"))?;
+        let market_bounds = |support: &mm_core::contracts::SupportDomain| {
+            (
+                support.minimum_spread_ticks,
+                support.maximum_spread_ticks,
+                support.minimum_reference,
+                support.maximum_reference,
+                support.minimum_official_mark,
+                support.maximum_official_mark,
+            )
+        };
+        if seed.time_origin_ns != self.time_origin_ns
+            || lifecycle.schema()? != self.schema
+            || seed.imbalance_levels != self.imbalance_levels
+            || seed.maximum_market_age_ns != self.maximum_market_age_ns
+            || lifecycle.execution_latency_seconds != self.execution_latency_seconds
+            || market_bounds(&seed.support) != market_bounds(&self.support)
+        {
+            return Err("public learner and model lifecycle have different observation contracts".into());
+        }
+        Ok(())
+    }
+
     fn spec(&self) -> Result<crate::training_export::Spec> {
         crate::release_builder::public_market_spec(
             self.time_origin_ns,
@@ -164,7 +213,7 @@ pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<Str
 
 fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
     mm_core::joint::controller::fingerprint(&(
-        "public-market-checkpoint-v7",
+        "public-market-checkpoint-v11",
         binding,
         policy.time_origin_ns,
         &policy.schema,
@@ -190,6 +239,7 @@ pub struct MarketCandidate {
     pub parameters: Parameters,
     pub parameters_sha256: String,
     pub trained_through: CoreWatermark,
+    pub training_position: ReadPosition,
     pub evidence: CandidateEvidence,
     pub prospective: Option<ProspectiveEvidence>,
 }
@@ -202,6 +252,7 @@ pub struct ProspectiveEvidence {
     pub reference_parameters: Parameters,
     pub scored_through: CoreWatermark,
     pub last_observation_sequence: u64,
+    pub scoring_origin_time: f64,
     pub records: u64,
     pub events: u64,
     pub exposure_seconds: f64,
@@ -228,6 +279,7 @@ pub enum CandidateEvidence {
         window_records: u64,
         plan_sha256: String,
         split_time: f64,
+        holdout_exposure_seconds: f64,
         time_resolution: f64,
         train_events: usize,
         holdout_events: usize,
@@ -243,6 +295,7 @@ pub enum CandidateEvidence {
         /// Frozen law from which the incremental estimator started.
         seed_parameters: Parameters,
         seed_cut: CoreWatermark,
+        seed_position: ReadPosition,
         updates: u64,
         exposure_seconds: f64,
     },
@@ -255,6 +308,8 @@ struct Scored {
     candidate: MarketCandidate,
     filter: OnlineFilter,
     ordinal: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sampled_trade_ns: Option<u64>,
     failure: Option<String>,
 }
 impl Scored {
@@ -266,19 +321,21 @@ impl Scored {
             candidate,
             filter,
             ordinal: seed.ordinal,
+            last_sampled_trade_ns: seed.last_sampled_trade_ns,
             failure: None,
         })
     }
     fn observe(
         &mut self,
-        record: crate::training_export::AcceptedRecord,
+        record: &PublicEvent,
+        ordinal: u64,
         watermark: u64,
         mut learned: Option<&mut Parameters>,
     ) {
         if self.failure.is_some() {
             return;
         }
-        if self.ordinal != Some(record.ordinal) || record.exchange_time.is_none() {
+        if self.ordinal != Some(ordinal) {
             if let Some(parameters) = learned.as_deref_mut()
                 && let Err(reason) = self.filter.finish_learning_interval(parameters)
             {
@@ -286,32 +343,41 @@ impl Scored {
                 return;
             }
             self.filter.interrupt();
-            self.ordinal = Some(record.ordinal);
+            self.ordinal = Some(ordinal);
+            self.last_sampled_trade_ns = None;
         }
-        let Some(time) = record.exchange_time else {
-            return;
-        };
+        let time = record.end;
         let law = &self.candidate.parameters;
-        let mut events = Vec::with_capacity(2);
-        for (side, kind) in [
-            (0, mm_core::joint::hawkes::EventKind::ConsumeAsk),
-            (1, mm_core::joint::hawkes::EventKind::ConsumeBid),
-        ] {
-            if let Some(lots) = record.trades[side] {
-                let Some(channel) = law.channels.iter().position(|c| c.kind == kind) else {
-                    self.failure = Some(format!(
-                        "online Hawkes law lacks observed trade channel {kind:?}"
-                    ));
-                    return;
-                };
-                events.push((channel, lots));
+        let event = if let Some(trade) = record.trade {
+            if record.sampled_receive_ns.is_none_or(|sampled_ns| {
+                self.last_sampled_trade_ns.is_some_and(|previous| previous >= sampled_ns)
+            }) {
+                self.filter.stats.rescaling.unresolved_times = true;
             }
-        }
+            // Older WAL records can lack a pre-sort sample. Preserve the
+            // known clock bound across them within this coverage run.
+            self.last_sampled_trade_ns = self.last_sampled_trade_ns.max(record.sampled_receive_ns);
+            let kind = match trade.hawkes_kind() {
+                Ok(kind) => kind,
+                Err(reason) => {
+                    self.failure = Some(reason);
+                    return;
+                }
+            };
+            let Some(channel) = law.channels.iter().position(|c| c.kind == kind) else {
+                self.failure = Some(format!("online Hawkes law lacks observed trade channel {kind:?}"));
+                return;
+            };
+            Some((channel, trade.lots))
+        } else {
+            None
+        };
+        let events = event.as_slice();
         let covariates = record.imbalance.map(|x| [x]);
         if let Some(parameters) = learned
             && let Err(reason) = self
                 .filter
-                .collect_learning_events(parameters, time, &events)
+                .collect_learning_events(parameters, time, events)
         {
             self.failure = Some(reason);
             return;
@@ -319,7 +385,7 @@ impl Scored {
         if let Err(reason) = self.filter.observe(
             law,
             time,
-            &events,
+            events,
             covariates.as_ref().map(|values| values.as_slice()),
             watermark,
         ) {
@@ -340,6 +406,7 @@ struct Challenge {
     incumbent_reference: Scored,
     poisson_reference: Scored,
     collected_start: u64,
+    scoring_origin_time: f64,
     /// Training counts used to freeze the independent Poisson comparison.
     poisson_training_events: Vec<u64>,
     poisson_training_exposure: f64,
@@ -351,6 +418,10 @@ struct Challenge {
 struct Run {
     serial: u64,
     start: f64,
+    #[serde(default)]
+    start_imbalance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_sampled_trade_ns: Option<u64>,
     events: std::collections::VecDeque<PublicEvent>,
 }
 
@@ -404,12 +475,116 @@ struct Recovery {
 
 /// The incumbent named by a durable public learner checkpoint. Candidate
 /// files can also contain challengers and are not promotion records.
-#[derive(Serialize)]
-struct Committed<'a> {
-    checkpoint_identity: &'a str,
-    learner_contract: &'a str,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Committed {
+    checkpoint_identity: String,
+    learner_contract: String,
     checkpoint_cut: Option<CoreWatermark>,
-    incumbent: Option<&'a MarketCandidate>,
+    incumbent: Option<MarketCandidate>,
+}
+
+impl Committed {
+    pub(super) fn read(policy: &PublicLearning) -> Result<Self> {
+        learner::read(&policy.directory.join(COMMITTED))?
+            .ok_or_else(|| "awaiting a committed public learner publication".into())
+    }
+
+    pub(super) fn retention_floor(&self) -> Result<u64> {
+        let candidate = self.incumbent.as_ref()
+            .ok_or("awaiting a qualified public market candidate")?;
+        let trained = candidate.trained_through.sequence;
+        Ok(match &candidate.evidence {
+            CandidateEvidence::Warmup { .. } => trained,
+            CandidateEvidence::Online { seed_cut, .. } => trained.min(seed_cut.sequence),
+        })
+    }
+
+    pub(super) fn check_request(
+        &self,
+        policy: &PublicLearning,
+        binding: &Binding,
+        cut: &CoreWatermark,
+    ) -> Result<()> {
+        if self.checkpoint_identity != checkpoint_identity(policy, binding)?
+            || self.learner_contract != identity(policy, binding)?
+        {
+            return Err("public learner publication does not match the configured contract".into());
+        }
+        let candidate = self.incumbent.as_ref().ok_or("awaiting a qualified public market candidate")?;
+        let checkpoint = self.checkpoint_cut.as_ref().ok_or("public incumbent has no committed WAL cut")?;
+        let latest = candidate.prospective.as_ref().map_or(
+            candidate.trained_through.sequence,
+            |evidence| evidence.scored_through.sequence.max(candidate.trained_through.sequence),
+        );
+        if latest > cut.sequence || latest > checkpoint.sequence {
+            return Err("public candidate evidence is ahead of the release or checkpoint cut".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct VerifiedReleaseCut {
+    candidate_sha256: String,
+    release: (CoreWatermark, ReadPosition),
+    checkpoint: (CoreWatermark, ReadPosition),
+}
+
+/// Inputs frozen with a lifecycle build request.
+pub(super) struct ReleaseSource {
+    pub policy: PublicLearning,
+    pub wal: PathBuf,
+    pub maximum_record_bytes: usize,
+    pub cut: CoreWatermark,
+    pub published: Committed,
+    pub verified: Arc<std::sync::Mutex<Option<VerifiedReleaseCut>>>,
+}
+
+impl ReleaseSource {
+    pub(super) fn candidate(self, binding: &Binding) -> Result<MarketCandidate> {
+        let policy = &self.policy;
+        let published = self.published;
+        published.check_request(policy, binding, &self.cut)?;
+        let candidate = published.incumbent.ok_or("awaiting a qualified public market candidate")?;
+        let checkpoint = published.checkpoint_cut.ok_or("public incumbent has no committed WAL cut")?;
+        candidate.parameters.validate(0.0, 10000)?;
+        if candidate.version != CANDIDATE_VERSION
+            || candidate.learner_contract != published.learner_contract
+            || candidate.instrument != binding.contract.identity.instrument
+            || candidate.time_origin_ns != policy.time_origin_ns
+            || mm_core::joint::controller::fingerprint(&candidate.parameters)? != candidate.parameters_sha256
+            || matches!((&candidate.evidence, &candidate.prospective),
+                (CandidateEvidence::Online { .. }, None) | (CandidateEvidence::Warmup { .. }, Some(_)))
+        {
+            return Err("committed public market candidate has inconsistent identity or evidence".into());
+        }
+        let candidate_sha256 = mm_core::joint::controller::fingerprint(&candidate)?;
+        let mut verified = self.verified.lock().map_err(|_| "public release WAL verifier was poisoned")?;
+        let prefix = verified.as_ref()
+            .filter(|known| known.candidate_sha256 == candidate_sha256)
+            .and_then(|known| {
+                [&known.release, &known.checkpoint].into_iter()
+                    .filter(|(cut, _)| {
+                        cut.sequence <= self.cut.sequence && cut.sequence <= checkpoint.sequence
+                    })
+                    .max_by_key(|(cut, _)| cut.sequence)
+            })
+            .map(|(cut, position)| (cut, *position));
+        let lineage = verify_candidate_lineage(
+            &self.wal,
+            self.maximum_record_bytes,
+            &[&candidate],
+            &checkpoint,
+            Some(&self.cut),
+            prefix,
+        )?.ok_or("public release verification ended without its WAL lineage")?;
+        *verified = Some(VerifiedReleaseCut {
+            candidate_sha256,
+            release: (self.cut, lineage.release.ok_or("public release WAL bookmark is absent")?),
+            checkpoint: (checkpoint, lineage.checkpoint),
+        });
+        Ok(candidate)
+    }
 }
 
 #[derive(Serialize)]
@@ -492,7 +667,8 @@ impl PublicState {
         if let Err(reason) = gate.push(state, batch, batch.apply_ns, None) {
             gate.end(&format!("rejected batch: {reason}"));
         }
-        for piece in gate.take_public(imbalance_axis) {
+        let lot = state.config.contract.units().lot;
+        for piece in gate.take_public(imbalance_axis, &batch.frame, lot)? {
             if !(piece.continues && !self.runs.is_empty()) {
                 // A run that never held a record leaves nothing behind.
                 if self.runs.back().is_some_and(|run| run.events.is_empty()) {
@@ -502,6 +678,8 @@ impl PublicState {
                 self.runs.push_back(Run {
                     serial: self.run_serial,
                     start: piece.start,
+                    start_imbalance: None,
+                    start_sampled_trade_ns: None,
                     events: Default::default(),
                 });
             }
@@ -510,29 +688,21 @@ impl PublicState {
                 .back_mut()
                 .ok_or("public window has no open run")?;
             for event in piece.events {
-                run.events.push_back(event);
                 self.held += 1;
-                for (count, seen) in self.aggressors.iter_mut().zip(event.aggressors()) {
-                    *count += u64::from(seen);
+                for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
+                    *count += observed;
                 }
                 self.collected = self.collected.saturating_add(1);
-                let record = crate::training_export::AcceptedRecord {
-                    exchange_time: event.exchange_time_ns.and_then(|at| {
-                        mm_core::joint::belief_qvi::model_time(policy.time_origin_ns, at).ok()
-                    }),
-                    trades: event.trades,
-                    imbalance: event.imbalance,
-                    ordinal: run.serial,
-                };
+                let ordinal = run.serial;
                 for scored in self
                     .incumbent
                     .iter_mut()
                     .chain(self.challenger.iter_mut().map(|c| &mut c.scored))
                 {
-                    scored.observe(record, batch.record_sequence, None);
+                    scored.observe(&event, ordinal, batch.record_sequence, None);
                 }
                 if let Some((seed, learned)) = &mut self.trainer {
-                    seed.observe(record, batch.record_sequence, Some(learned));
+                    seed.observe(&event, ordinal, batch.record_sequence, Some(learned));
                     if let Some(reason) = &seed.failure {
                         return Err(reason.clone());
                     }
@@ -540,11 +710,12 @@ impl PublicState {
                 if let Some(challenge) = self.challenger.as_mut() {
                     challenge
                         .incumbent_reference
-                        .observe(record, batch.record_sequence, None);
+                        .observe(&event, ordinal, batch.record_sequence, None);
                     challenge
                         .poisson_reference
-                        .observe(record, batch.record_sequence, None);
+                        .observe(&event, ordinal, batch.record_sequence, None);
                 }
+                run.events.push_back(event);
             }
         }
         // The oldest records leave. What remains of their run begins where
@@ -561,9 +732,14 @@ impl PublicState {
             match oldest.events.pop_front() {
                 Some(event) => {
                     oldest.start = event.end;
+                    oldest.start_imbalance = event.imbalance.or(oldest.start_imbalance);
+                    if event.trade.is_some() {
+                        oldest.start_sampled_trade_ns =
+                            oldest.start_sampled_trade_ns.max(event.sampled_receive_ns);
+                    }
                     self.held -= 1;
-                    for (count, seen) in self.aggressors.iter_mut().zip(event.aggressors()) {
-                        *count -= u64::from(seen);
+                    for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
+                        *count -= observed;
                     }
                 }
                 None => {
@@ -594,6 +770,7 @@ impl PublicState {
         let state = {
             let mut visit = |sequence: u64,
                              chain_hash: [u8; 32],
+                             _,
                              before: &State,
                              event: &Event,
                              after: &State|
@@ -619,7 +796,7 @@ impl PublicState {
                 if sequence > cut.sequence {
                     return Err("public learner has already passed the published cut".into());
                 }
-                let (state, actual) = Engine::inspect_history_after_position(
+                let (state, actual) = Engine::inspect_history_after_bookmarks(
                     &config.core_wal,
                     config.maximum_record_bytes,
                     Arc::unwrap_or_clone(state),
@@ -633,11 +810,11 @@ impl PublicState {
                 }
                 Arc::new(state)
             } else {
-                Arc::new(Engine::inspect_history_through_position(
+                Arc::new(Engine::inspect_history_through_bookmarks(
                     &config.core_wal,
                     config.maximum_record_bytes,
                     cut.sequence,
-                    hash,
+                    Some(hash),
                     &mut wal_position,
                     &mut visit,
                 )?)
@@ -658,7 +835,9 @@ impl PublicState {
             .filter(|run| !run.events.is_empty())
             .map(|run| PublicRun {
                 start: run.start,
-                events: run.events.iter().copied().collect(),
+                start_imbalance: run.start_imbalance,
+                start_sampled_trade_ns: run.start_sampled_trade_ns,
+                events: run.events.iter().cloned().collect(),
             })
             .collect()
     }
@@ -675,17 +854,41 @@ impl PublicState {
         let checkpoint_loaded = saved.is_some();
         let mut current = saved.unwrap_or_default();
         if let Some((_, _, state)) = &mut current.position {
-            let [live, configured] = current.requests_ready.ok_or(
+            let readiness = current.requests_ready.ok_or(
                 "public learner checkpoint lacks the request budget readiness of its state",
             )?;
-            let state = Arc::make_mut(state);
-            state.requests.budget.ready = live;
-            Arc::make_mut(&mut state.config).requests.budget.ready = configured;
+            learner::restore_replay_request_readiness(Arc::make_mut(state), readiness);
         }
-        for event in current.runs.iter().flat_map(|run| &run.events) {
-            current.held += 1;
-            for (count, seen) in current.aggressors.iter_mut().zip(event.aggressors()) {
-                *count += u64::from(seen);
+        for run in &current.runs {
+            if !run.start.is_finite()
+                || run.start < 0.0
+                || run.start_imbalance.is_some_and(|value| !value.is_finite())
+                || run.start_sampled_trade_ns.is_some_and(|sample|
+                    mm_core::joint::belief_qvi::model_time(time_origin_ns, sample)
+                        .is_ok_and(|time| time > run.start))
+            {
+                return Err("invalid public checkpoint run boundary".into());
+            }
+            let mut previous = run.start;
+            for event in &run.events {
+                let time = mm_core::joint::belief_qvi::model_time(time_origin_ns, event.receive_ns)?;
+                if time != event.end
+                    || event.end < previous
+                    || event.imbalance.is_some_and(|value| !value.is_finite())
+                    || event.sampled_receive_ns.is_some_and(|sampled| sampled > event.receive_ns)
+                    || event.trade.is_some_and(|trade| {
+                        !matches!(trade.side, -1 | 1)
+                            || trade.price_atoms <= 0
+                            || trade.lots <= 0
+                    })
+                {
+                    return Err("public checkpoint window contains an invalid receipt or native mark".into());
+                }
+                previous = event.end;
+                current.held += 1;
+                for (count, observed) in current.aggressors.iter_mut().zip(event.aggressor_counts()) {
+                    *count += observed;
+                }
             }
         }
         if let Some((sequence, position_hash, _)) = &current.position {
@@ -725,6 +928,7 @@ impl PublicState {
                     window_records,
                     plan_sha256,
                     split_time,
+                    holdout_exposure_seconds,
                     time_resolution,
                     train_events,
                     holdout_events,
@@ -740,6 +944,8 @@ impl PublicState {
                         || mm_core::journal::parse_hex(plan_sha256).is_none()
                         || *window_records == 0
                         || !split_time.is_finite()
+                        || !holdout_exposure_seconds.is_finite()
+                        || *holdout_exposure_seconds <= 0.0
                         || !time_resolution.is_finite()
                         || *time_resolution <= 0.0
                         || *train_events == 0
@@ -761,6 +967,7 @@ impl PublicState {
                     seed_parameters_sha256,
                     seed_parameters,
                     seed_cut,
+                    seed_position: _,
                     updates,
                     exposure_seconds,
                 } = &scored.candidate.evidence
@@ -779,7 +986,7 @@ impl PublicState {
                                 seed.kind != candidate.kind
                                     || (!is_poisson_reference && seed.cap != candidate.cap)
                                     || seed.mark_scale != candidate.mark_scale
-                                    || seed.marks != candidate.marks
+                                    || !seed.marks.same_support(&candidate.marks)
                                     || seed.weights.len() != candidate.weights.len()
                             })
                         || mm_core::journal::parse_hex(&seed_cut.chain_hash).is_none()
@@ -853,6 +1060,7 @@ impl PublicState {
                             .reference_parameters_sha256
                             .bytes()
                             .all(|byte| byte.is_ascii_hexdigit())
+                        || !evidence.scoring_origin_time.is_finite()
                         || evidence.records == 0
                         || evidence.events == 0
                         || !evidence.exposure_seconds.is_finite()
@@ -894,6 +1102,7 @@ impl PublicState {
                 let candidate = &challenge.scored.candidate;
                 let poisson = &challenge.poisson_reference.candidate;
                 if challenge.collected_start > current.collected
+                    || !challenge.scoring_origin_time.is_finite()
                     || challenge.incumbent_reference.candidate.parameters_sha256
                         != incumbent.candidate.parameters_sha256
                     || poisson.trained_through.sequence != candidate.trained_through.sequence
@@ -949,7 +1158,7 @@ impl PublicState {
                         a.kind != b.kind
                             || a.cap != b.cap
                             || a.mark_scale != b.mark_scale
-                            || a.marks != b.marks
+                            || !a.marks.same_support(&b.marks)
                             || a.weights.len() != b.weights.len()
                     })
                 {
@@ -980,12 +1189,10 @@ impl PublicState {
         Ok((current, recovery))
     }
     fn save(&mut self, directory: &Path, checkpoint: &str, contract: &str) -> Result<()> {
-        self.requests_ready = self.position.as_ref().map(|(_, _, state)| {
-            [
-                state.requests.budget.ready,
-                state.config.requests.budget.ready,
-            ]
-        });
+        self.requests_ready = self
+            .position
+            .as_ref()
+            .map(|(_, _, state)| learner::replay_request_readiness(state));
         evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
         self.publish_committed(directory, checkpoint, contract)?;
         // Keep the training cut and its successors available for a release
@@ -1030,10 +1237,10 @@ impl PublicState {
         publish_json(
             &directory.join(COMMITTED),
             &Committed {
-                checkpoint_identity: checkpoint,
-                learner_contract: contract,
+                checkpoint_identity: checkpoint.into(),
+                learner_contract: contract.into(),
                 checkpoint_cut,
-                incumbent: self.incumbent.as_ref().map(|scored| &scored.candidate),
+                incumbent: self.incumbent.as_ref().map(|scored| scored.candidate.clone()),
             },
         )
     }
@@ -1089,6 +1296,7 @@ fn fit(
     instrument: &str,
     runs: Vec<PublicRun>,
     cut: CoreWatermark,
+    training_position: ReadPosition,
     last_run_serial: Option<u64>,
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
@@ -1098,7 +1306,6 @@ fn fit(
     );
     let fitted = crate::release_builder::fit_public_market(
         &runs,
-        policy.time_origin_ns,
         &policy.schema.trade_lots,
         policy.execution_latency_seconds,
         policy.holdout_fraction,
@@ -1128,6 +1335,8 @@ fn fit(
         || fit.train_events == 0
         || fit.holdout_events == 0
         || !fitted.split_time.is_finite()
+        || !fitted.holdout_exposure_seconds.is_finite()
+        || fitted.holdout_exposure_seconds <= 0.0
         || !fitted.time_resolution.is_finite()
         || fitted.time_resolution <= 0.0
         || calibration.count < 2
@@ -1149,12 +1358,14 @@ fn fit(
         parameters_sha256: mm_core::joint::controller::fingerprint(&parameters)?,
         parameters,
         trained_through: cut,
+        training_position,
         prospective: None,
         evidence: CandidateEvidence::Warmup {
             window_sha256,
             window_records,
             plan_sha256: fitted.plan_sha256,
             split_time: fitted.split_time,
+            holdout_exposure_seconds: fitted.holdout_exposure_seconds,
             time_resolution: fitted.time_resolution,
             train_events: fit.train_events,
             holdout_events: fit.holdout_events,
@@ -1171,19 +1382,17 @@ fn fit(
     // records to the Trader or its journal.
     let mut memory: Option<mm_core::joint::hawkes::Memory> = None;
     let mut imbalance = None;
+    let mut last_sampled_trade_ns = None;
     if last_run_serial.is_some() {
-        for event in &runs.last().ok_or("warmup run is missing")?.events {
-            let time = event.exchange_time_ns.and_then(|at| {
-                mm_core::joint::belief_qvi::model_time(policy.time_origin_ns, at).ok()
-            });
-            let Some(time) = time else {
-                memory = None;
-                imbalance = None;
-                continue;
-            };
+        let run = runs.last().ok_or("warmup run is missing")?;
+        imbalance = run.start_imbalance;
+        last_sampled_trade_ns = run.start_sampled_trade_ns;
+        for event in &run.events {
+            let time = event.end;
             if memory.as_ref().is_some_and(|state| time < state.time) {
                 memory = None;
                 imbalance = None;
+                last_sampled_trade_ns = None;
             }
             if memory.is_none() {
                 memory = Some(mm_core::joint::hawkes::Memory::empty(
@@ -1193,26 +1402,23 @@ fn fit(
             }
             let state = memory.as_mut().ok_or("warmup memory is missing")?;
             state.advance(&candidate.parameters, time)?;
-            for (side, kind) in [
-                (0, mm_core::joint::hawkes::EventKind::ConsumeAsk),
-                (1, mm_core::joint::hawkes::EventKind::ConsumeBid),
-            ] {
-                if let Some(quantity) = event.trades[side] {
-                    let channel = candidate
-                        .parameters
-                        .channels
-                        .iter()
-                        .position(|channel| channel.kind == kind)
-                        .ok_or("warmup Hawkes trade channel is missing")?;
-                    state.excite(
-                        &candidate.parameters,
-                        channel,
-                        &mm_core::joint::hawkes::Mark {
-                            quantity,
-                            offset: 0,
-                        },
-                    )?;
-                }
+            if let Some(trade) = event.trade {
+                last_sampled_trade_ns = last_sampled_trade_ns.max(event.sampled_receive_ns);
+                let kind = trade.hawkes_kind()?;
+                let channel = candidate
+                    .parameters
+                    .channels
+                    .iter()
+                    .position(|channel| channel.kind == kind)
+                    .ok_or("warmup Hawkes trade channel is missing")?;
+                state.excite(
+                    &candidate.parameters,
+                    channel,
+                    &mm_core::joint::hawkes::Mark {
+                        quantity: trade.lots,
+                        offset: 0,
+                    },
+                )?;
             }
             if let Some(value) = event.imbalance {
                 imbalance = Some(value);
@@ -1233,6 +1439,7 @@ fn fit(
         candidate,
         filter,
         ordinal: last_run_serial,
+        last_sampled_trade_ns,
         failure: None,
     })
 }
@@ -1319,7 +1526,14 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             }))
             .map(|scored| &scored.candidate)
             .collect();
-        verify_candidate_lineage(config, &candidates, Some(&checkpoint_cut))?;
+        if let Some(verified) = verify_candidate_lineage(
+            &config.core_wal, config.maximum_record_bytes, &candidates, &checkpoint_cut, None, None,
+        )? {
+            if current.wal_position.is_some_and(|saved| !saved.same_cut(verified.checkpoint)) {
+                return Err("public checkpoint WAL bookmark does not match the retained frame".into());
+            }
+            current.wal_position = Some(verified.checkpoint);
+        }
     }
     // Repair a missing or stale publication after a crash between the durable
     // checkpoint and its publication, including an empty restored state.
@@ -1417,40 +1631,30 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     .map(|c| c.events)
                     .sum();
                 let candidate_stats = &challenge.scored.filter.stats;
-                let same_observations = |other: &mm_core::joint::online::OnlineStats| {
-                    other.channels.len() == candidate_stats.channels.len()
-                        && other
-                            .channels
-                            .iter()
-                            .zip(&candidate_stats.channels)
+                let comparable = |other: &Scored| {
+                    let stats = &other.filter.stats;
+                    other.failure.is_none()
+                        && stats.unsupported_events == 0
+                        && stats.watermark == candidate_stats.watermark
+                        && stats.exposure_seconds == candidate_stats.exposure_seconds
+                        && stats.channels.len() == candidate_stats.channels.len()
+                        && stats.channels.iter().zip(&candidate_stats.channels)
                             .all(|(left, right)| left.events == right.events)
-                        && other.covered_intervals == candidate_stats.covered_intervals
-                        && other.reordered == candidate_stats.reordered
-                        && other.rescaling.samples == candidate_stats.rescaling.samples
+                        && stats.covered_intervals == candidate_stats.covered_intervals
+                        && stats.reordered == candidate_stats.reordered
+                        && stats.rescaling.samples == candidate_stats.rescaling.samples
                 };
                 let rescaling = candidate_stats.rescaling.mean_and_standard_error();
                 let calibrated = rescaling
                     .is_some_and(|(mean, error)| error > 0.0 && (mean - 1.0).abs() <= 2.0 * error);
                 let usable = challenge.scored.failure.is_none()
-                    && reference.failure.is_none()
-                    && same_observations(&reference.filter.stats)
-                    && same_observations(&poisson.filter.stats)
+                    && comparable(reference)
+                    && comparable(poisson)
                     && calibrated
-                    && poisson.failure.is_none()
-                    && poisson.filter.stats.unsupported_events == 0
-                    && poisson.filter.stats.watermark == challenge.scored.filter.stats.watermark
-                    && poisson.filter.stats.exposure_seconds
-                        == challenge.scored.filter.stats.exposure_seconds
-                    && poisson_gain.is_finite()
-                    && challenge.scored.filter.stats.exposure_seconds > 0.0
-                    && reference.filter.stats.unsupported_events == 0
-                    && reference.filter.stats.watermark == challenge.scored.filter.stats.watermark
-                    && reference.filter.stats.exposure_seconds
-                        == challenge.scored.filter.stats.exposure_seconds
-                    && incumbent_gain.is_finite()
+                    && candidate_stats.exposure_seconds > 0.0
+                    && candidate_stats.unsupported_events == 0
                     && scored_events > 0
-                    && challenge.scored.filter.stats.unsupported_events == 0
-                    && challenger_gain.is_finite();
+                    && [poisson_gain, incumbent_gain, challenger_gain].into_iter().all(f64::is_finite);
                 let verdict = format!(
                     "challenger {} against candidate {} on {} later scored events ({} unsupported): log-likelihood {challenger_gain:.3} against incumbent {incumbent_gain:.3} and Poisson {poisson_gain:.3}, time-rescaling {rescaling:?}",
                     challenge.scored.candidate.parameters_sha256,
@@ -1475,6 +1679,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                             chain_hash: mm_core::journal::hex(hash),
                         },
                         last_observation_sequence: scored.filter.stats.watermark,
+                        scoring_origin_time: challenge.scoring_origin_time,
                         records: current.collected - challenge.collected_start,
                         events: scored_events,
                         exposure_seconds: scored.filter.stats.exposure_seconds,
@@ -1488,7 +1693,8 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         poisson_training_exposure: challenge.poisson_training_exposure,
                         poisson_log_likelihood: poisson_gain,
                     });
-                    verify_candidate_lineage(config, &[&scored.candidate], None)?;
+                    // advance authenticated the scoring suffix before applying
+                    // it. Restored branches were verified before consuming new facts.
                     publish_json(
                         &candidate_path(directory, &scored.candidate),
                         &scored.candidate,
@@ -1516,6 +1722,8 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             && buys + sells >= 8
             && let Some((sequence, hash)) = current.position.as_ref().map(|p| (p.0, p.1))
         {
+            let training_position = current.wal_position
+                .ok_or("public warmup cut has no WAL bookmark")?;
             let runs = current.window();
             let last_run_serial = current
                 .runs
@@ -1533,7 +1741,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     .name("public-market-fit".into())
                     .spawn(move || {
                         lower_priority();
-                        fit(&policy, &contract, &instrument, runs, cut, last_run_serial)
+                        fit(&policy, &contract, &instrument, runs, cut, training_position, last_run_serial)
                     })
                     .map_err(|e| e.to_string())?,
             );
@@ -1548,15 +1756,10 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             && current.collected >= current.fitted_at.saturating_add(policy.minimum_records)
             && let (Some(incumbent), Some((seed, learned)), Some((sequence, hash, _))) =
                 (&current.incumbent, &current.trainer, &current.position)
+            && let Some(scoring_origin_time) = seed.filter.stats.time
             && let Some(estimator) = &seed.filter.stats.estimator
-            && estimator.updates > 0
-            && seed.filter.stats.exposure_seconds > 0.0
-            && seed
-                .filter
-                .stats
-                .channels
-                .iter()
-                .all(|channel| channel.events > 0)
+            && let Some((poisson_training_events, poisson_training_exposure)) =
+                seed.filter.completed_learning_sample()
         {
             let identity = mm_core::joint::controller::fingerprint(learned)?;
             if identity != incumbent.candidate.parameters_sha256 {
@@ -1566,8 +1769,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     seed_parameters_sha256: seed.candidate.parameters_sha256.clone(),
                     seed_parameters: seed.candidate.parameters.clone(),
                     seed_cut: seed.candidate.trained_through.clone(),
+                    seed_position: seed.candidate.training_position,
                     updates: estimator.updates,
-                    exposure_seconds: seed.filter.stats.exposure_seconds,
+                    exposure_seconds: poisson_training_exposure,
                 };
                 candidate.parameters = learned.clone();
                 candidate.parameters_sha256 = identity;
@@ -1575,6 +1779,8 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     sequence: *sequence,
                     chain_hash: mm_core::journal::hex(hash),
                 };
+                candidate.training_position = current.wal_position
+                    .ok_or("public challenger cut has no WAL bookmark")?;
                 publish_json(&candidate_path(directory, &candidate), &candidate)?;
                 // Freeze the training-count Poisson baseline before any scoring record.
                 let mut poisson = candidate.clone();
@@ -1583,13 +1789,13 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         coefficients.fill(0.0);
                     }
                 }
-                for (channel, stats) in poisson
+                for (channel, count) in poisson
                     .parameters
                     .channels
                     .iter_mut()
-                    .zip(&seed.filter.stats.channels)
+                    .zip(&poisson_training_events)
                 {
-                    let rate = stats.events as f64 / seed.filter.stats.exposure_seconds;
+                    let rate = *count as f64 / poisson_training_exposure;
                     channel.cap = 2.0 * rate;
                     channel.weights.fill(0.0);
                 }
@@ -1597,17 +1803,12 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 poisson.parameters_sha256 =
                     mm_core::joint::controller::fingerprint(&poisson.parameters)?;
                 current.challenger = Some(Challenge {
-                    poisson_training_events: seed
-                        .filter
-                        .stats
-                        .channels
-                        .iter()
-                        .map(|channel| channel.events)
-                        .collect(),
-                    poisson_training_exposure: seed.filter.stats.exposure_seconds,
+                    poisson_training_events,
+                    poisson_training_exposure,
                     poisson_reference: Scored::prospective(poisson, seed)?,
                     incumbent_reference: Scored::prospective(incumbent.candidate.clone(), seed)?,
                     collected_start: current.collected,
+                    scoring_origin_time,
                     scored: Scored::prospective(candidate, seed)?,
                 });
                 decided = true;

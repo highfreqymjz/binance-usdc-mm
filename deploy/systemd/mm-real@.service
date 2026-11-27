@@ -1,5 +1,5 @@
 # Real Run: real account and order execution, separately authorized.
-# The config must carry model_release_file and execution (private feed +
+# The config must carry model_lifecycle and execution (private feed +
 # durable-before-send). This unit can send orders; it is started only after
 # the user has explicitly authorized account, market, capital, risk mandate,
 # exit policy and deadman/watchdog on this host.

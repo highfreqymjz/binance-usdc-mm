@@ -4,96 +4,6 @@
 use super::belief_qvi::Affine;
 use crate::Result;
 use serde::{Deserialize, Serialize};
-/// Risk preference and reference equity fixed for the lifetime of one authorization.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CapitalUtility {
-    pub eta: f64,
-    pub reference_equity_product_atoms: i128,
-}
-
-impl CapitalUtility {
-    /// Conditional expected utility on the represented physical paths. The
-    /// account anchor and every subsequent cash/mark increment use product atoms.
-    pub(super) fn expected(
-        &self, account: crate::risk::PathInterval,
-        posterior: &super::belief_qvi::JointPosterior, money_decimals: u8,
-    ) -> Result<super::qvi::cell_enclosure::Interval> {
-        self.expected_with_gain(account, posterior, money_decimals, crate::risk::PathInterval::point(0.0))
-    }
-
-    pub(super) fn expected_with_gain(
-        &self, account: crate::risk::PathInterval,
-        posterior: &super::belief_qvi::JointPosterior, money_decimals: u8,
-        future_gain: crate::risk::PathInterval,
-    ) -> Result<super::qvi::cell_enclosure::Interval> {
-        use super::qvi::cell_enclosure::Interval;
-        let scale = crate::risk::integer_interval(10_i128.checked_pow(u32::from(money_decimals))
-            .ok_or("utility money scale overflow")?);
-        let mut value = Interval::point(0.0);
-        let mut mass = Interval::point(0.0);
-        for branch in posterior.branches.iter() {
-            if branch.wealth_is_mean || !branch.mass.is_finite() || branch.mass <= 0.0 {
-                return Err("utility outside support: unresolved conditional wealth distribution".into());
-            }
-            let accrued = branch.accrued_wealth_bounds.add(future_gain)?;
-            let equity = account.add(accrued.mul(scale)?)?;
-            let payoff = self.terminal_bounds(equity)?;
-            let weight = Interval::point(branch.mass);
-            value = value.add(weight.mul(Interval { lower: payoff.lower, upper: payoff.upper })?)?;
-            mass = mass.add(weight)?;
-        }
-        if mass.upper < 1.0 - 1e-10 || mass.lower > 1.0 + 1e-10 {
-            return Err("incomplete represented utility measure".into());
-        }
-        value.div_positive(mass)
-    }
-    pub fn validate(&self) -> Result<()> {
-        if self.reference_equity_product_atoms <= 0 || !self.eta.is_finite() || self.eta <= 0.0 {
-            return Err("utility needs positive reference equity and risk aversion".into());
-        }
-        Ok(())
-    }
-
-    /// Outward utility bounds for one path with net equity expressed in
-    /// reference-equity atoms. Apply before averaging over joint outcomes.
-    pub fn terminal_bounds(
-        &self, equity_atoms: crate::risk::PathInterval,
-    ) -> Result<crate::risk::PathInterval> {
-        use super::belief_qvi::enclosure::exp_endpoint;
-        use crate::risk::{PathInterval as I, integer_interval};
-        self.validate()?;
-        let reference = integer_interval(self.reference_equity_product_atoms);
-        let gain = equity_atoms.sub(reference)?.div_positive(reference)?;
-        let exponent = gain.mul(I::point(-self.eta))?;
-        let exponential = I {
-            lower: exp_endpoint(exponent.lower)?.lower,
-            upper: exp_endpoint(exponent.upper)?.upper,
-        };
-        I::point(1.0).sub(exponential)?.div_positive(I::point(self.eta))
-    }
-
-    /// Convert exact settlement cash to utility without dropping fee residuals.
-    pub fn settled_bounds(&self, cash: i128, denominator: i128) -> Result<crate::risk::PathInterval> {
-        use crate::risk::integer_interval;
-        let equity = integer_interval(cash).div_positive(integer_interval(denominator))?;
-        self.terminal_bounds(equity)
-    }
-
-    /// Terminal path payoff; callers integrate these values over joint outcomes.
-    pub fn terminal(&self, net_equity_product_atoms: i128) -> Result<f64> {
-        self.validate()?;
-        let reference = self.reference_equity_product_atoms as f64;
-        let normalized_equity = net_equity_product_atoms as f64 / reference;
-        if !normalized_equity.is_finite() {
-            return Err("terminal utility outside numeric range".into());
-        }
-        let exponent = -self.eta * (normalized_equity - 1.0);
-        let value = -exponent.exp_m1() / self.eta;
-        value.is_finite().then_some(value).ok_or_else(|| "terminal utility outside numeric range".into())
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinearWealth {
@@ -564,40 +474,6 @@ pub fn enclose_deterministic_path(
             })
             .collect::<Result<Vec<_>>>()?,
     }))
-}
-
-/// Arithmetic on the represented path law. Forecast mesh, missing support and
-/// statistical errors remain separate from these intervals.
-#[derive(Debug, Clone, Serialize)]
-pub struct ForecastStage {
-    pub accrued_wealth: super::qvi::cell_enclosure::Interval,
-    pub prefix_path_risk: Option<super::qvi::cell_enclosure::Interval>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ForecastBoundaryRisk {
-    pub boundary: crate::risk::PathRiskBoundary,
-    pub probability: Option<super::qvi::cell_enclosure::Interval>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ForecastEndpointValue {
-    pub stage: ForecastStage,
-    /// Incremental modeled policy value after the observation cut.
-    pub incremental_utility_estimate: f64,
-    pub incremental_utility_bound: Option<super::qvi::cell_enclosure::Interval>,
-    /// Expected terminal capital utility under the selected policy.
-    pub modeled_final_utility_estimate: f64,
-    /// Selected-policy leaf enclosure on the represented law. Unknown when a
-    /// reachable leaf lacks a wealth bound; not a filtered-law certificate.
-    pub modeled_final_wealth: Option<super::qvi::cell_enclosure::Interval>,
-    /// Account wealth on first arrival at the absolute economic terminal T.
-    pub modeled_wealth_at_terminal: Option<super::qvi::cell_enclosure::Interval>,
-    /// Final disposed wealth less wealth at T, on the same selected policy.
-    pub modeled_disposal_increment: Option<super::qvi::cell_enclosure::Interval>,
-    pub modeled_path_risk: Option<super::qvi::cell_enclosure::Interval>,
-    pub modeled_boundary_risk: Vec<ForecastBoundaryRisk>,
-    pub unsupported_reasons: Vec<String>,
 }
 
 pub(super) fn represented_wealth<'a>(

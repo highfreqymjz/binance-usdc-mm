@@ -1454,14 +1454,6 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn state_mode(&self, lot: i64, key: &ExecutionModeKey) -> Result<Option<(usize, String)>> {
-        let catalog = self.derived_catalog(lot)?;
-        Ok(catalog
-            .by_state
-            .get(key)
-            .map(|&index| (index, catalog.modes[index].name.clone())))
-    }
-
     /// Integer candidate seeds for a reference lot domain. The endpoints
     /// are inclusive. Midpoints split the widest remaining hole first, so
     /// producing k candidates never requires enumerating the domain width.
@@ -1978,149 +1970,10 @@ impl Slot {
 }
 /// A Reduce proof covers every competing physical IOC outcome, including
 /// zero execution, rather than demanding an invented full-fill witness.
-fn validate_reduce_execution(
-    program: &Program,
-    mode: usize,
-    command: &TemplateCommand,
-    side: i8,
-    lots: i64,
-    price: &Price,
-) -> Result<()> {
-    let joint = program
-        .joint
-        .as_ref()
-        .ok_or("IOC proof requires joint physical law")?;
-    let current = joint
-        .law
-        .catalog
-        .get(mode)
-        .ok_or("IOC source catalog absent")?;
-    if current
-        .sides
-        .iter()
-        .any(|(_, state)| *state != SideState::Empty)
-        || i128::from(current.inventory_lots) * i128::from(side) >= 0
-        || i128::from(lots) > i128::from(current.inventory_lots).abs()
-    {
-        return Err("IOC template outside empty-order branchwise reduction support".into());
-    }
-    let units = program
-        .contract
-        .as_ref()
-        .ok_or("IOC proof requires contract units")?
-        .units();
-    let mut expected = std::collections::BTreeSet::new();
-    let mut outcomes = 0usize;
-    for event in &joint.law.events {
-        let Some(completion) = &event.completion else {
-            continue;
-        };
-        let source = joint
-            .law
-            .catalog
-            .get(event.mode)
-            .ok_or("IOC physical source absent")?;
-        if source.inventory_lots != current.inventory_lots {
-            continue;
-        }
-        let Some((event_side, state)) = source.sides.get(completion.source_slot) else {
-            return Err("IOC completion slot absent".into());
-        };
-        if *event_side != side
-            || !matches!(state, SideState::Order { total_lots, filled_lots: 0,
-            pending: OrderPending::Reduce(CommandStatus::Attempted), reduce_only: true, .. } if *total_lots == lots)
-        {
-            continue;
-        }
-        if source
-            .sides
-            .iter()
-            .enumerate()
-            .any(|(slot, (_, state))| slot != completion.source_slot && *state != SideState::Empty)
-        {
-            continue;
-        }
-        outcomes += 1;
-        let attachment = program
-            .edge_wealth
-            .iter()
-            .find(|a| a.mode == event.mode && a.flow == event.flow && a.label == event.label);
-        if event.fill_legs.is_empty() {
-            if attachment.is_some() {
-                return Err("zero-execution IOC cannot book a fill reward".into());
-            }
-            continue;
-        }
-        if event.fill_legs.len() != 1 {
-            return Err("IOC scope requires one aggregate physical execution leg".into());
-        }
-        let leg = &event.fill_legs[0];
-        if leg.slot != completion.source_slot
-            || leg.quantity_atoms <= 0
-            || leg.quantity_atoms % units.lot != 0
-            || leg.quantity_atoms / units.lot > lots
-            || leg.price_offset_atoms % units.tick != 0
-        {
-            return Err("IOC physical leg contradicts submitted quantity or tick units".into());
-        }
-        let improvement = leg
-            .price_offset_atoms
-            .checked_div(units.tick)
-            .and_then(|n| n.checked_mul(-i64::from(side)))
-            .ok_or("IOC price proof overflow")?;
-        if improvement < 0 {
-            return Err("IOC execution worsens its limit price".into());
-        }
-        let attachment = attachment.ok_or("IOC physical fill lacks its taker wealth attachment")?;
-        if attachment.paths.is_empty() {
-            return Err("IOC fill has no hidden-state wealth paths".into());
-        }
-        for (index, path) in attachment.paths.iter().enumerate() {
-            if path.fills.len() != 1 {
-                return Err("IOC wealth path must match its one physical leg".into());
-            }
-            let fill = &path.fills[0];
-            if fill.liquidity != super::wealth::Liquidity::Taker
-                || fill.side != side
-                || fill.lots != leg.quantity_atoms / units.lot
-                || fill.edge_axis != price.axis
-                || fill.edge_offset_ticks != improvement
-            {
-                return Err("IOC template, execution price and taker wealth disagree".into());
-            }
-            expected.insert((
-                event.mode,
-                event.flow.clone(),
-                event.label.clone(),
-                index,
-                0usize,
-            ));
-        }
-    }
-    let actual: std::collections::BTreeSet<_> = command
-        .wealth_links
-        .iter()
-        .map(|link| {
-            (
-                link.mode,
-                link.flow.clone(),
-                link.label.clone(),
-                link.path,
-                link.fill,
-            )
-        })
-        .collect();
-    if outcomes == 0 || expected != actual || actual.len() != command.wealth_links.len() {
-        return Err("IOC proof must cover every supported physical fill exactly once".into());
-    }
-    Ok(())
-}
 /// Joint prices are frozen per command. Verify the template reset and the
 /// physical fill's self-financing attachment against the same declared field.
 fn validate_joint_prices(program: &Program) -> Result<()> {
-    let Some(runtime) = program.joint.as_ref() else {
-        return Ok(());
-    };
+    let runtime = &program.joint;
     let law = &runtime.law;
     let units = program
         .contract
@@ -2212,10 +2065,7 @@ fn validate_joint_command_price(
     index: usize,
     price: &Price,
 ) -> Result<()> {
-    let runtime = program
-        .joint
-        .as_ref()
-        .ok_or("joint command price law absent")?;
+    let runtime = &program.joint;
     let law = &runtime.law;
     let binding = law
         .interventions
@@ -2277,92 +2127,66 @@ impl Execution {
             return Err("missing finite execution template domain".into());
         }
         let templates = self.template_index();
-        if let Some(joint) = program.joint.as_ref() {
-            let offset = program
-                .hidden_states
-                .checked_sub(1)
-                .ok_or("joint theta domain empty")?;
-            let price_axes: std::collections::BTreeSet<_> = program
-                .binding
-                .features
-                .iter()
-                .enumerate()
-                .filter_map(|(index, feature)| {
-                    matches!(
-                        feature,
-                        Feature::SlotPrice { .. } | Feature::CommandPrice { .. }
-                    )
-                    .then_some(offset + index)
-                })
-                .collect();
-            // The request headroom resource (#187): a command impulse
-            // consumes exactly one unit per command of its exact bundle.
-            let request_axis = program
-                .binding
-                .features
-                .iter()
-                .position(|f| matches!(f, Feature::RemainingRequests))
-                .map(|index| offset + index);
-            if joint.law.request_headroom_axis != request_axis {
-                return Err(
-                    "joint request headroom axis differs from the Core feature binding".into(),
-                );
+        let joint = &program.joint;
+        let offset = program
+            .hidden_states
+            .checked_sub(1)
+            .ok_or("joint theta domain empty")?;
+        let price_axes: std::collections::BTreeSet<_> = program
+            .binding
+            .features
+            .iter()
+            .enumerate()
+            .filter_map(|(index, feature)| {
+                matches!(
+                    feature,
+                    Feature::SlotPrice { .. } | Feature::CommandPrice { .. }
+                )
+                .then_some(offset + index)
+            })
+            .collect();
+        // The request headroom resource (#187): a command impulse
+        // consumes exactly one unit per command of its exact bundle.
+        let request_axis = program
+            .binding
+            .features
+            .iter()
+            .position(|f| matches!(f, Feature::RemainingRequests))
+            .map(|index| offset + index);
+        if joint.law.request_headroom_axis != request_axis {
+            return Err(
+                "joint request headroom axis differs from the Core feature binding".into(),
+            );
+        }
+        if joint.law.catalog.len() != program.modes.len() {
+            return Err("joint catalog/model mode count mismatch".into());
+        }
+        for (index, mode) in program.modes.iter().enumerate() {
+            let commands = joint.law.catalog[index].commands.len();
+            let rank = self
+                .maximum_commands
+                .checked_sub(commands)
+                .ok_or("joint command capacity exceeded")? as u64;
+            if mode.resource_rank != rank {
+                return Err("joint resource rank must equal remaining command capacity".into());
             }
-            if joint.law.catalog.len() != program.modes.len() {
-                return Err("joint catalog/model mode count mismatch".into());
-            }
-            for (index, mode) in program.modes.iter().enumerate() {
-                let commands = joint.law.catalog[index].commands.len();
-                let rank = self
-                    .maximum_commands
-                    .checked_sub(commands)
-                    .ok_or("joint command capacity exceeded")? as u64;
-                if mode.resource_rank != rank {
-                    return Err("joint resource rank must equal remaining command capacity".into());
+            for action in &mode.interventions {
+                if action.wealth.intercept != 0.0
+                    || action.wealth.coefficients.iter().any(|v| *v != 0.0)
+                    || !action.wealth.nonlinear.is_empty()
+                {
+                    return Err("command intervention cannot create an economic reward".into());
                 }
-                for action in &mode.interventions {
-                    if action.wealth.intercept != 0.0
-                        || action.wealth.coefficients.iter().any(|v| *v != 0.0)
-                        || !action.wealth.nonlinear.is_empty()
-                    {
-                        return Err("command intervention cannot create an economic reward".into());
-                    }
-                    if action.reset.scale.len() != program.dimension
-                        || action.reset.shift.len() != program.dimension
-                    {
-                        return Err("command intervention reset dimension mismatch".into());
-                    }
-                    for axis in 0..program.dimension {
-                        if !price_axes.contains(&axis)
-                            && Some(axis) != request_axis
-                            && (action.reset.scale[axis] != 1.0
-                                || action.reset.shift[axis] != 0.0
-                                || action
-                                    .reset
-                                    .couplings
-                                    .get(axis)
-                                    .is_some_and(|row| row.iter().any(|v| *v != 0.0)))
-                        {
-                            return Err(
-                                "joint command impulse may change only fixed execution prices"
-                                    .into(),
-                            );
-                        }
-                    }
-                    let destination = joint
-                        .law
-                        .catalog
-                        .get(action.reset.mode)
-                        .ok_or("joint intervention destination absent")?;
-                    if destination.inventory_lots != joint.law.catalog[index].inventory_lots {
-                        return Err("local command impulse cannot change physical inventory".into());
-                    }
-                    let template = templates
-                        .get(&(index, action.id.as_str()))
-                        .ok_or("joint command impulse lacks exact template")?;
-                    if let Some(axis) = request_axis
+                if action.reset.scale.len() != program.dimension
+                    || action.reset.shift.len() != program.dimension
+                {
+                    return Err("command intervention reset dimension mismatch".into());
+                }
+                for axis in 0..program.dimension {
+                    if !price_axes.contains(&axis)
+                        && Some(axis) != request_axis
                         && (action.reset.scale[axis] != 1.0
-                            || action.reset.shift[axis] != -(template.commands.len() as f64)
+                            || action.reset.shift[axis] != 0.0
                             || action
                                 .reset
                                 .couplings
@@ -2370,18 +2194,43 @@ impl Execution {
                                 .is_some_and(|row| row.iter().any(|v| *v != 0.0)))
                     {
                         return Err(
-                            "joint command impulse must consume one request unit per command"
+                            "joint command impulse may change only fixed execution prices"
                                 .into(),
                         );
                     }
-                    if commands.checked_add(template.commands.len())
-                        != Some(destination.commands.len())
-                    {
-                        return Err(
-                            "command impulse resource consumption differs from its exact bundle"
-                                .into(),
-                        );
-                    }
+                }
+                let destination = joint
+                    .law
+                    .catalog
+                    .get(action.reset.mode)
+                    .ok_or("joint intervention destination absent")?;
+                if destination.inventory_lots != joint.law.catalog[index].inventory_lots {
+                    return Err("local command impulse cannot change physical inventory".into());
+                }
+                let template = templates
+                    .get(&(index, action.id.as_str()))
+                    .ok_or("joint command impulse lacks exact template")?;
+                if let Some(axis) = request_axis
+                    && (action.reset.scale[axis] != 1.0
+                        || action.reset.shift[axis] != -(template.commands.len() as f64)
+                        || action
+                            .reset
+                            .couplings
+                            .get(axis)
+                            .is_some_and(|row| row.iter().any(|v| *v != 0.0)))
+                {
+                    return Err(
+                        "joint command impulse must consume one request unit per command"
+                            .into(),
+                    );
+                }
+                if commands.checked_add(template.commands.len())
+                    != Some(destination.commands.len())
+                {
+                    return Err(
+                        "command impulse resource consumption differs from its exact bundle"
+                            .into(),
+                    );
                 }
             }
         }
@@ -2431,129 +2280,20 @@ impl Execution {
                     }
                 };
                 if let Some((side, price, lots)) = economic {
-                    let reduce = matches!(command.action, TemplateAction::Reduce { .. });
-                    let direct_joint = program.joint.is_some();
-                    if ![-1, 1].contains(&side)
-                        || lots <= 0
-                        || !direct_joint && !reduce && command.wealth_links.is_empty()
-                    {
-                        return Err("template lacks self-financing execution price proof".into());
+                    if ![-1, 1].contains(&side) || lots <= 0 {
+                        return Err("invalid execution side or quantity".into());
                     }
                     let feature = price
                         .axis
                         .checked_sub(program.hidden_states - 1)
                         .and_then(|i| program.binding.features.get(i));
-                    let edge =
-                        matches!(feature, Some(Feature::QuoteEdge { side: s, .. }) if *s == side);
-                    if !edge
-                        && !matches!(
-                            feature,
-                            Some(Feature::BestBid | Feature::BestAsk | Feature::SlotPrice { .. })
-                        )
-                    {
-                        return Err(
-                            "template price must use an authoritative integer tick coordinate"
-                                .into(),
-                        );
+                    if !matches!(
+                        feature,
+                        Some(Feature::BestBid | Feature::BestAsk | Feature::SlotPrice { .. })
+                    ) {
+                        return Err("joint command price requires an absolute tick source".into());
                     }
-                    if direct_joint {
-                        if !matches!(
-                            feature,
-                            Some(Feature::BestBid | Feature::BestAsk | Feature::SlotPrice { .. })
-                        ) {
-                            return Err(
-                                "joint command price requires an absolute tick source".into()
-                            );
-                        }
-                        validate_joint_command_price(program, template, command_index, price)?;
-                        continue;
-                    }
-                    if reduce && !edge {
-                        return Err(
-                            "IOC templates require the same physical quote-edge wealth law".into(),
-                        );
-                    }
-                    if edge {
-                        // The posted order's edge is the side's edge less the
-                        // offset: the intervention resets the coordinate by
-                        // exactly that, and every fill it links books the
-                        // order's own edge.
-                        let reset = &mode
-                            .interventions
-                            .iter()
-                            .find(|i| i.id == template.action_id)
-                            .ok_or("edge template must be an intervention")?
-                            .reset;
-                        let expected = -(f64::from(side) * price.offset_ticks as f64);
-                        let row = reset.couplings.get(price.axis);
-                        let coupled = row.is_some_and(|row| row.iter().any(|v| *v != 0.0));
-                        let valid = reset.scale.get(price.axis) == Some(&1.0)
-                            && reset.shift.get(price.axis) == Some(&expected)
-                            && !coupled;
-                        if !valid {
-                            return Err(
-                                "edge template's reset does not move the edge by its offset".into(),
-                            );
-                        }
-                        if reduce {
-                            validate_reduce_execution(
-                                program,
-                                template.mode,
-                                command,
-                                side,
-                                lots,
-                                price,
-                            )?;
-                            continue;
-                        }
-                        for link in &command.wealth_links {
-                            let fill = program
-                                .edge_wealth
-                                .iter()
-                                .find(|a| {
-                                    a.mode == link.mode
-                                        && a.flow == link.flow
-                                        && a.label == link.label
-                                })
-                                .and_then(|a| a.paths.get(link.path))
-                                .and_then(|p| p.fills.get(link.fill))
-                                .ok_or("template edge wealth fill missing")?;
-                            // Every live order has its own submitted price coordinate.
-                            if fill.side != side
-                                || fill.lots != lots
-                                || fill.edge_axis != price.axis
-                                || fill.edge_offset_ticks != 0
-                            {
-                                return Err(
-                                    "execution template and edge wealth kernel disagree".into()
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    for link in &command.wealth_links {
-                        let attachment = program
-                            .joint_wealth
-                            .iter()
-                            .find(|a| {
-                                a.mode == link.mode && a.flow == link.flow && a.label == link.label
-                            })
-                            .ok_or("template wealth attachment missing")?;
-                        let fill = attachment
-                            .paths
-                            .get(link.path)
-                            .and_then(|p| p.fills.get(link.fill))
-                            .ok_or("template wealth fill missing")?;
-                        if fill.side != side
-                            || fill.lots != lots
-                            || fill.price_axis != Some(price.axis)
-                            || fill.price_ticks != price.offset_ticks as f64
-                        {
-                            return Err(
-                                "execution template and joint wealth kernel disagree".into()
-                            );
-                        }
-                    }
+                    validate_joint_command_price(program, template, command_index, price)?;
                 } else if !command.wealth_links.is_empty() {
                     return Err("cancel template cannot invent a fill reward".into());
                 }
@@ -2573,16 +2313,6 @@ impl Execution {
                 .or_insert(template);
         }
         templates
-    }
-
-    /// The catalog's modes for `program`, checked against it: the binding
-    /// names exactly these modes in this order, every intervention is a
-    /// template that moves to the mode its commands prepare, and every
-    /// observation keeps its mode unless its label names the destination.
-    pub fn validate_catalog(&self, program: &Program) -> Result<Vec<CatalogMode>> {
-        Ok(self
-            .validate_catalog_with_templates(program, &self.template_index())?
-            .to_vec())
     }
 
     fn validate_catalog_with_templates(
@@ -2662,11 +2392,7 @@ impl Execution {
                 if templates.contains_key(&(m, flow.id.as_str())) {
                     return Err("a flow cannot carry an execution template".into());
                 }
-                for observation in flow
-                    .observations
-                    .iter()
-                    .chain(flow.scheduled.iter().flat_map(|s| &s.observations))
-                {
+                for observation in &flow.observations {
                     let destination = match observation.label.split_once(EXECUTION_LABEL_SEPARATOR)
                     {
                         Some((_, name)) => *by_name
@@ -2870,22 +2596,6 @@ impl Execution {
             slots,
             commands: commands.into_iter().map(|(_, command)| command).collect(),
         })
-    }
-    /// Index and name of the catalog mode of the authoritative execution
-    /// state, or None without a catalog.
-    pub fn catalog_mode(
-        &self,
-        state: &State,
-        features: &[Feature],
-    ) -> Result<Option<(usize, String)>> {
-        let Some(catalog) = &self.catalog else {
-            return Ok(None);
-        };
-        let key = self.state_key(state, features)?;
-        let mode = catalog
-            .state_mode(state.config.contract.units().lot, &key)?
-            .ok_or("authoritative execution state outside the execution catalog")?;
-        Ok(Some(mode))
     }
     /// The plan of action `id` in `mode`. A price on an axis bound to
     /// `Feature::QuoteEdge` (`features[axis - hidden_offset]`) is the

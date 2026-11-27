@@ -1,5 +1,5 @@
 //! Persistent blocks produced by sparse row accumulation. Traversal borrows
-//! the conditional cells directly, including their covariance and PGF.
+//! the conditional cells directly, including their covariance.
 use super::JointBranch;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -31,16 +31,14 @@ impl JointBelief {
         self.iter().next()
     }
 
-    pub(in crate::joint) fn reset_accrued_wealth(&mut self) {
+    pub(in crate::joint) fn begin_economic_forecast(&mut self, business_end: f64) {
         use crate::joint::qvi::cell_enclosure::Interval;
-        if self.iter().any(|branch| {
-            branch.accrued_wealth.to_bits() != 0
-                || branch.wealth_is_mean
-                || branch.accrued_wealth_bounds != Interval::point(0.0)
-        }) {
-            for branch in self {
-                branch.reset_accrued_wealth();
-            }
+        for branch in self {
+            branch.reset_accrued_wealth();
+            branch.maker_turnover = Some(super::MakerTurnover {
+                until: business_end,
+                notional: Interval::point(0.0),
+            });
         }
     }
 }

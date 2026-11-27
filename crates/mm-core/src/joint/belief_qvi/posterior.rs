@@ -3,11 +3,11 @@
 use super::*;
 use qvi::cell_enclosure::Interval;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use super::super::market::FifoQueue;
 
 // Atom iteration and the representative of proportional theta measures affect
 // numerical replay and persisted value artifacts, even with no wire change.
-pub(super) const KEY_VERSION: &str = "joint-posterior-key-v10-execution-state";
+pub(super) const KEY_VERSION: &str = "joint-posterior-key-v14-maker-conditional-mean";
 
 #[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PhysicalKey {
@@ -16,9 +16,9 @@ struct PhysicalKey {
     coordinates: Vec<u64>,
     theta: Vec<(u64, i32)>,
     wealth: Option<u64>,
+    maker_until: Option<u64>,
     /// Axes and exact bits of the conditional covariance; empty for a point.
     covariance: Vec<u64>,
-    unnotified: Vec<UnnotifiedPublic>,
 }
 
 /// Borrow the ordered execution/risk context, excluding only diagnostics.
@@ -34,6 +34,7 @@ struct ExecutionKey<'a> {
     commands: &'a [JointCommandBinding],
     command_effects: &'a [CommandEffect],
     order_priority: &'a [Option<u64>],
+    fifo_queue: &'a [Option<FifoQueue>; 2],
     next_priority: u64,
 }
 
@@ -49,8 +50,6 @@ impl Serialize for PendingKey<'_> {
                 phase,
                 occurred_at: _,
                 public_range,
-                public_received,
-                public_lost,
                 completion,
                 fills,
             } = pending;
@@ -58,8 +57,6 @@ impl Serialize for PendingKey<'_> {
                 event,
                 phase,
                 public_range,
-                public_received,
-                public_lost,
                 completion,
                 fills,
             )
@@ -133,6 +130,7 @@ struct ExecutionContext {
     commands: Vec<JointCommandBinding>,
     command_effects: Vec<CommandEffect>,
     order_priority: Vec<Option<u64>>,
+    fifo_queue: [Option<FifoQueue>; 2],
     next_priority: u64,
 }
 
@@ -145,8 +143,8 @@ struct PhysicalAtom {
     accrued_wealth: f64,
     wealth_is_mean: bool,
     accrued_wealth_bounds: Interval,
+    maker_turnover: Option<MakerTurnover>,
     covariance: Option<BranchCovariance>,
-    unnotified: Vec<UnnotifiedPublic>,
 }
 
 impl PhysicalAtom {
@@ -167,12 +165,13 @@ impl PhysicalAtom {
             commands: execution.commands.clone(),
             command_effects: execution.command_effects.clone(),
             order_priority: execution.order_priority.clone(),
+            fifo_queue: execution.fifo_queue,
             next_priority: execution.next_priority,
             accrued_wealth: self.accrued_wealth,
             wealth_is_mean: self.wealth_is_mean,
             accrued_wealth_bounds: self.accrued_wealth_bounds,
+            maker_turnover: self.maker_turnover,
             covariance: self.covariance,
-            unnotified: self.unnotified,
         }
     }
 }
@@ -214,19 +213,7 @@ pub(super) struct JointBranchMeasure {
     maximum: usize,
     projection: Option<ProjectionAccumulator>,
     stage: Option<(&'static str, f64)>,
-    /// Whether successors into this measure may pool a receipt bin's
-    /// unfilled public sweeps (`Model::live_sweep_jumps`). Only a caller
-    /// that carries `approximation` into its error account opts in.
-    pool: bool,
-    /// Upper bound on the L1 mass of the signed difference between this
-    /// measure and the exact one caused by pooled approximations. Unlike
-    /// `escaped`, the represented measure is not a submeasure of the exact
-    /// one: the difference has both signs.
-    approximation: f64,
-    /// Observation-driven public market (final design §3): every public
-    /// trade is an observed event, so a covered interval has no hidden
-    /// public sweep and an uncovered one births no anonymous receipt.
-    observed_public: bool,
+
 }
 struct ProjectionAccumulator {
     escaped: Interval,
@@ -244,47 +231,7 @@ impl JointBranchMeasure {
             maximum,
             projection: None,
             stage: None,
-            pool: false,
-            approximation: 0.0,
-            observed_public: false,
         }
-    }
-
-    /// Treat public trades as observed events (see `observed_public`).
-    pub(super) fn with_observed_public(mut self) -> Self {
-        self.observed_public = true;
-        self
-    }
-
-    pub(super) fn observes_public(&self) -> bool {
-        self.observed_public
-    }
-
-    /// Permit pooled unfilled sweeps; see `approximation`.
-    pub(super) fn with_pooled_sweeps(mut self) -> Self {
-        self.pool = true;
-        self
-    }
-
-    /// Whether pooled sweeps are permitted (and accounted).
-    pub(super) fn pools(&self) -> bool {
-        self.pool && self.projection.is_some()
-    }
-
-    /// Add an approximation error bound (L1 mass of a signed difference).
-    pub(super) fn approximate(&mut self, mass: f64) -> Result<()> {
-        if !self.pools() {
-            return Err("approximation outside a pooled measure's account".into());
-        }
-        if !mass.is_finite() || mass < 0.0 {
-            return Err("invalid joint approximation mass".into());
-        }
-        self.approximation = super::super::numeric::nonnegative_add_upper(self.approximation, mass)?;
-        Ok(())
-    }
-
-    pub(super) fn approximated(&self) -> f64 {
-        self.approximation
     }
 
     pub(super) fn retain_bounded(mut self) -> Self {
@@ -330,9 +277,7 @@ impl JointBranchMeasure {
         let mut thetas = BTreeSet::new();
         let mut covariances = BTreeSet::new();
         let mut wealth = BTreeSet::new();
-        let mut public_measures = BTreeSet::new();
         let mut pending_max = 0;
-        let mut public_labels: BTreeMap<&str, (usize, u32)> = BTreeMap::new();
         let has_context = self.contexts.contains_key(&self.context_key);
         let entries = self.contexts.values().flat_map(|group| {
             group
@@ -349,41 +294,24 @@ impl JointBranchMeasure {
             thetas.insert(key.theta.as_slice());
             covariances.insert(key.covariance.as_slice());
             wealth.insert(key.wealth);
-            public_measures.insert(key.unnotified.as_slice());
             pending_max = pending_max.max(pending);
-            for item in &key.unnotified {
-                let (atoms, maximum) = public_labels.entry(&item.label).or_default();
-                *atoms += 1;
-                *maximum = (*maximum).max(item.count);
-            }
         }
         let stage = match self.stage {
             Some((stage, time)) => format!("{stage}@{time:.6}s"),
             None => "compact".into(),
         };
         let contexts = self.contexts.len() + usize::from(!has_context);
-        let mut message = format!(
-            "{}: {stage} distinct posterior branches {} exceed limit {} ctx={contexts} x={} pub={} theta={} cov={} mode={} wealth={} pending_max={pending_max} labels={}",
+        format!(
+            "{}: {stage} distinct posterior branches {} exceed limit {} ctx={contexts} x={} theta={} cov={} mode={} wealth={} pending_max={pending_max}",
             qvi::COMPUTE_DEADLINE,
             self.len.saturating_add(1),
             self.maximum,
             coordinates.len(),
-            public_measures.len(),
             thetas.len(),
             covariances.len(),
             modes.len(),
             wealth.len(),
-            public_labels.len(),
-        );
-        // Bound the text independently of the atom limit. Ties use the
-        // ascending label order of the map.
-        let mut labels: Vec<_> = public_labels.into_iter().collect();
-        labels.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
-        for (label, (atoms, maximum)) in labels.into_iter().take(4) {
-            let label: String = label.chars().take(24).collect();
-            let _ = write!(message, " {label:?}[atoms={atoms},max_count={maximum}]");
-        }
-        message
+        )
     }
 
     pub(super) fn insert(&mut self, mut branch: JointBranch) -> Result<()> {
@@ -413,12 +341,13 @@ impl JointBranchMeasure {
             commands,
             command_effects,
             order_priority,
+            fifo_queue,
             next_priority,
             accrued_wealth,
             wealth_is_mean: _,
             accrued_wealth_bounds: _,
+            maker_turnover,
             covariance,
-            unnotified,
         } = &branch;
         if !accrued_wealth.is_finite() || coordinates.iter().any(|x| !x.is_finite()) {
             return Err("nonfinite physical coordinate or wealth in posterior key".into());
@@ -430,9 +359,9 @@ impl JointBranchMeasure {
             .coordinates
             .extend(coordinates.iter().map(|x| x.to_bits()));
         theta_ray(&theta.masses, &mut self.physical_key.theta)?;
-        // Equal future execution laws can have different terminal utility.
+        // Keep accrued wealth distinct until the states can be pooled with valid wealth bounds.
         self.physical_key.wealth = Some(accrued_wealth.to_bits());
-        self.physical_key.unnotified.clone_from(unnotified);
+        self.physical_key.maker_until = maker_turnover.map(|turnover| turnover.until.to_bits());
         self.physical_key.covariance.clear();
         if let Some(covariance) = covariance {
             self.physical_key
@@ -451,6 +380,7 @@ impl JointBranchMeasure {
                 && k.commands == *commands
                 && k.command_effects == *command_effects
                 && k.order_priority == *order_priority
+                && k.fifo_queue == *fifo_queue
         });
         if !same {
             self.context_key.clear();
@@ -464,6 +394,7 @@ impl JointBranchMeasure {
                     commands,
                     command_effects,
                     order_priority,
+                    fifo_queue,
                     next_priority: *next_priority,
                 },
             )
@@ -476,6 +407,7 @@ impl JointBranchMeasure {
                 commands: commands.clone(),
                 command_effects: command_effects.clone(),
                 order_priority: order_priority.clone(),
+                fifo_queue: *fifo_queue,
                 next_priority: *next_priority,
             });
         }
@@ -497,6 +429,26 @@ impl JointBranchMeasure {
                 let mass = existing.mass + branch.mass;
                 if !mass.is_finite() {
                     return Err("joint branch mass overflow".into());
+                }
+                // Past turnover does not change transitions or action selection.
+                // The key still fixes the accounting deadline, the physical
+                // state, the risk history and the conditional parameter law.
+                if let (Some(old), Some(new)) = (&mut existing.maker_turnover, branch.maker_turnover)
+                    && old.notional != new.notional
+                {
+                    let previous_mass = Interval::point(existing.mass)
+                        .add(Interval::point(*correction))?;
+                    let incoming_mass = Interval::point(branch.mass);
+                    let total_mass = previous_mass.add(incoming_mass)?;
+                    let mean = previous_mass.mul(old.notional)?
+                        .add(incoming_mass.mul(new.notional)?)?
+                        .div_positive(total_mass)?;
+                    // Every convex combination lies inside the input hull.
+                    old.notional = Interval {
+                        lower: mean.lower.max(old.notional.lower.min(new.notional.lower)),
+                        upper: mean.upper.min(old.notional.upper.max(new.notional.upper)),
+                    };
+                    old.notional.validate()?;
                 }
                 // Compensate low-order terms lost while combining equivalent histories.
                 // This is not an enclosure of the full propagation error.
@@ -570,8 +522,8 @@ impl JointBranchMeasure {
             accrued_wealth: branch.accrued_wealth,
             wealth_is_mean: branch.wealth_is_mean,
             accrued_wealth_bounds: branch.accrued_wealth_bounds,
+            maker_turnover: branch.maker_turnover,
             covariance: branch.covariance,
-            unnotified: branch.unnotified,
         };
         let group = self
             .contexts
@@ -585,6 +537,7 @@ impl JointBranchMeasure {
                     commands: branch.commands,
                     command_effects: branch.command_effects,
                     order_priority: branch.order_priority,
+                    fifo_queue: branch.fifo_queue,
                     next_priority: branch.next_priority,
                 },
                 atoms: BTreeMap::new(),

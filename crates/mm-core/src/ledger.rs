@@ -10,6 +10,10 @@ pub struct Trade {
     pub side: i64,
     pub quantity: i64,
     pub price: i64,
+    /// Exchange-reported liquidity side. Maker status alone does not identify the counterparty.
+    pub maker: Option<bool>,
+    /// Exchange execution clock in Unix milliseconds.
+    pub execution_ms: Option<u64>,
     /// Fee in money atoms: positive a cost, negative a rebate; `None` unknown.
     #[serde(deserialize_with = "required_fee")]
     pub fee: Option<i128>,
@@ -219,7 +223,7 @@ impl Ledger {
         ledger.notional_multiplier = contract.notional_multiplier()?;
         Ok(ledger)
     }
-    /// Lite first, full later: position is updated once and the fee is filled in once.
+    /// Reports can complete missing metadata and fees without rebooking position.
     pub fn trade(&mut self, t: Trade) -> Result<i64> {
         if t.symbol != self.symbol || ![-1, 1].contains(&t.side) || t.quantity <= 0 || t.price <= 0
         {
@@ -232,12 +236,22 @@ impl Ledger {
             if old.side != t.side || old.quantity != t.quantity || old.price != t.price {
                 return Err("conflicting trade ID".into());
             }
+            if matches!((old.maker, t.maker), (Some(a), Some(b)) if a != b) {
+                return Err("conflicting trade liquidity side".into());
+            }
+            if matches!((old.execution_ms, t.execution_ms), (Some(a), Some(b)) if a != b) {
+                return Err("conflicting trade execution time".into());
+            }
             if let (Some(a), Some(b)) = (old.fee, t.fee)
                 && (a != b || old.fee_residual != t.fee_residual)
             {
                 return Err("conflicting fee".into());
             }
-            if old.fee.is_none()
+            let mut merged = old.clone();
+            merged.maker = old.maker.or(t.maker);
+            merged.execution_ms = old.execution_ms.or(t.execution_ms);
+            let changed = merged.maker != old.maker || merged.execution_ms != old.execution_ms;
+            if merged.fee.is_none()
                 && let Some(fee) = t.fee
             {
                 let cash = self
@@ -258,7 +272,11 @@ impl Ledger {
                 self.cash_product_atoms = cash;
                 self.missing_fee_count = missing;
                 self.fee_residual_total = residual;
-                self.trades.insert(t.id, t);
+                merged.fee = Some(fee);
+                merged.fee_residual = t.fee_residual;
+                self.trades.insert(t.id, merged);
+            } else if changed {
+                self.trades.insert(t.id, merged);
             }
             return Ok(0);
         }
@@ -432,20 +450,34 @@ impl Ledger {
 
     /// Trading cash net of capital flows, rounded down to a money atom.
     pub fn trading_cash(&self, money_decimals: u8) -> Result<i128> {
+        let (exact, factor) = self.exact_trading_cash_ratio(money_decimals)?;
+        Ok(exact.div_euclid(factor))
+    }
+
+    /// Trading cash in 10^-18 settlement units and the count of those units
+    /// in one money atom. Both booked capital and its residual are excluded.
+    pub fn exact_trading_cash_ratio(&self, money_decimals: u8) -> Result<(i128, i128)> {
         let scale = crate::RESIDUAL_DECIMALS
             .checked_sub(money_decimals)
             .ok_or("money unit finer than the residual unit")?;
         let factor = 10i128.pow(u32::from(scale));
-        // Exact trading cash, in 10^-18 units: booked cash less the
-        // accumulated residual, less the exact capital (booked plus its
-        // residual).
         self.cash_product_atoms
             .checked_sub(self.capital_total)
             .and_then(|c| c.checked_mul(factor))
             .and_then(|c| c.checked_sub(self.fee_residual()))
             .and_then(|c| c.checked_sub(self.capital_residual_total))
-            .map(|exact| exact.div_euclid(factor))
+            .map(|exact| (exact, factor))
             .ok_or_else(|| "exact cash overflow".into())
+    }
+
+    /// Marked trading wealth in 10^-18 settlement units.
+    pub fn exact_trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
+        let (cash, factor) = self.exact_trading_cash_ratio(money_decimals)?;
+        self.wealth(price)?
+            .checked_sub(self.cash_product_atoms)
+            .and_then(|marked| marked.checked_mul(factor))
+            .and_then(|marked| cash.checked_add(marked))
+            .ok_or_else(|| "exact trading wealth overflow".into())
     }
     pub fn missing_fees(&self) -> usize {
         self.missing_fee_count

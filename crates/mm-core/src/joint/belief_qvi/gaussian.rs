@@ -30,58 +30,6 @@ pub(super) fn exact_product(a: f64, b: f64) -> Option<f64> {
         .then_some(p)
 }
 
-/// Push one cell, without changing its mass, by N(x+b*t, P+t*diag(v)).
-/// On success the stored parameters describe the whole Gaussian, not just a
-/// moment approximation. The caller separately checks commuting jump rows.
-pub(super) fn exact_additive_endpoint(
-    mut cell: JointBranch,
-    f: &FlowSpec,
-    prefix: usize,
-    dt: f64,
-) -> Option<JointBranch> {
-    let constant = |f: &Affine| f.nonlinear.is_empty() && f.coefficients.iter().all(|&c| c == 0.0);
-    if !f.drift.iter().all(constant)
-        || !f.variance.iter().all(constant)
-        || f.factors
-            .iter()
-            .any(|v| v.variance.intercept != 0.0 && v.loadings.iter().any(|&l| l != 0.0))
-    {
-        return None;
-    }
-    let mut axes = Vec::new();
-    let mut variances = Vec::new();
-    if let Some(p) = &cell.covariance {
-        let k = p.axes.len();
-        if p.values
-            .chunks_exact(k)
-            .enumerate()
-            .any(|(i, row)| row.iter().enumerate().any(|(j, &v)| i != j && v != 0.0))
-        {
-            return None;
-        }
-    }
-    for (axis, x) in cell.state.coordinates.iter_mut().enumerate().skip(prefix) {
-        *x = first_arrival::exact_sum(*x, exact_product(f.drift[axis].intercept, dt)?)?;
-        let old = cell.covariance.as_ref().map_or(0.0, |c| c.variance(axis));
-        let v = first_arrival::exact_sum(old, exact_product(f.variance[axis].intercept, dt)?)?;
-        if v > 0.0 {
-            axes.push(axis);
-            variances.push(v);
-        }
-    }
-    let k = axes.len();
-    cell.covariance = if k == 0 {
-        None
-    } else {
-        let mut values = vec![0.0; k.checked_mul(k)?];
-        for (i, v) in variances.into_iter().enumerate() {
-            values[i * k + i] = v;
-        }
-        Some(BranchCovariance { axes, values })
-    };
-    Some(cell)
-}
-
 pub(super) fn depends(field: &Affine, axes: &[usize]) -> bool {
     axes.iter()
         .any(|a| field.coefficients.get(*a).is_some_and(|v| *v != 0.0))
@@ -94,9 +42,6 @@ pub(super) fn depends(field: &Affine, axes: &[usize]) -> bool {
             Nonlinear::Exponential { field, .. } | Nonlinear::Logistic { field, .. } => {
                 depends(field, axes)
             }
-            Nonlinear::Hazard {
-                features, age_axis, ..
-            } => axes.contains(age_axis) || features.iter().any(|f| depends(f, axes)),
             Nonlinear::HawkesMark {
                 features,
                 memory_axes,
@@ -105,8 +50,6 @@ pub(super) fn depends(field: &Affine, axes: &[usize]) -> bool {
                 features.iter().any(|f| depends(f, axes))
                     || memory_axes.iter().flatten().any(|m| axes.contains(m))
             }
-            // A queue law reads coordinates this module cannot enumerate.
-            Nonlinear::Queue { .. } => true,
         })
 }
 

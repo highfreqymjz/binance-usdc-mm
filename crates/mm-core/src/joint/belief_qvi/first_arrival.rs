@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v8-resting-inventory";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v9-own-order-delivery";
 mod mark_gain;
 
 struct DeterministicTimer {
@@ -75,35 +75,6 @@ pub struct MarkedPacketDensity {
 }
 
 impl MarkedPacketDensity {
-    /// Probability of a union of destination strata after this same packet.
-    /// This is a marginal, not an endpoint measure for the next filter step.
-    pub fn destination_probability(
-        &self,
-        mut includes: impl FnMut(usize, usize) -> bool,
-    ) -> Result<Interval> {
-        self.validate()?;
-        if self.per_second.lower <= 0.0 {
-            return Err("packet posterior needs positive evidence".into());
-        }
-        let zero = Interval::point(0.0);
-        let mut yes = zero;
-        let mut no = zero;
-        for &(m, j, d) in &self.destinations {
-            let sum = if includes(m, j) { &mut yes } else { &mut no };
-            *sum = sum.add(d)?;
-        }
-        let tail = Interval {
-            lower: 0.0,
-            upper: self.unresolved_upper_per_second,
-        };
-        let event = conditional_subevent(yes.add(tail)?, self.per_second)?;
-        let complement = Interval::point(1.0).sub(conditional_subevent(no.add(tail)?, self.per_second)?)?;
-        intersect_probability(Interval {
-            lower: event.lower.max(complement.lower),
-            upper: event.upper.min(complement.upper),
-        })
-    }
-
     pub(super) fn validate(&self) -> Result<()> {
         self.duration_seconds.validate()?;
         self.per_second.validate()?;
@@ -277,7 +248,7 @@ impl MarkedBoundaryEvidence {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardReceiptProbability {
-    /// Fingerprint of the input posterior and any retained FSP enclosure.
+    /// Fingerprint of the input posterior.
     pub prior_fingerprint: String,
     pub flow: String,
     pub origin_seconds: f64,
@@ -331,15 +302,6 @@ impl FirstHitClock {
         }
         Ok(())
     }
-    /// Index zero denotes the atom at the origin; subsequent bins are (s,t].
-    pub fn bin_mass(&self, index: usize) -> Result<Interval> {
-        let &(_, p) = self.knots.get(index).ok_or("unknown first-hit time bin")?;
-        if index == 0 {
-            Ok(p)
-        } else {
-            intersect_probability(p.sub(self.knots[index - 1].1)?)
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -368,30 +330,6 @@ enum ReceiptWeight<'a> {
 }
 
 impl JointKernel<'_> {
-    /// CDF of the first receipt by this horizon, conditional on the supplied
-    /// represented prior. This is a marginal of the event clock, not a
-    /// boundary-before-receipt law or a certificate for the post-receipt state.
-    pub fn conditional_first_receipt_probability(
-        &self,
-        prior: &JointPosterior,
-        flow: &str,
-        duration: f64,
-    ) -> Result<Interval> {
-        self.law.validate(self.model)?;
-        self.model.validate_joint(self.law, prior)?;
-        if !duration.is_finite() || duration < 0.0 {
-            return Err("invalid first-receipt horizon".into());
-        }
-        if duration == 0.0 {
-            return Ok(Interval::point(0.0));
-        }
-        intersect_probability(Interval::point(1.0).sub(self.silent_pdmp_enclosure(
-            prior,
-            flow,
-            Interval::point(duration),
-        )?)?)
-    }
-
     /// Bracket silence without freezing Hawkes rates at the mesh endpoint.
     /// Before the first hidden jump, deterministic coordinates have path
     /// tubes; stochastic baseline features use uniform bounds on all paths.
@@ -405,44 +343,6 @@ impl JointKernel<'_> {
     ) -> Result<Interval> {
         self.pdmp_weighted_path(prior, flow, duration, None, None, &mut [])
             .map(|(_, silence)| silence)
-    }
-
-    /// Probability of crossing before the first receipt, by `duration`. With
-    /// an endpoint band, ask the stronger joint question: crossing, *no*
-    /// receipt through the horizon, and endpoint inside the closed band.
-    /// A later jump may change the state or the variance; its probability is
-    /// explicitly allowed, never treated as an independent Gaussian endpoint.
-    pub fn conditional_coordinate_first_hit(
-        &self,
-        prior: &JointPosterior,
-        flow: &str,
-        duration: f64,
-        barrier: CoordinateBarrier,
-        silent_endpoint: Option<Interval>,
-    ) -> Result<Interval> {
-        self.coordinate_hit_and_evidence(
-            prior,
-            flow,
-            Interval::point(duration),
-            barrier,
-            silent_endpoint,
-            silent_endpoint.is_some(),
-        )
-        .map(|(mass, _)| mass)
-    }
-
-    /// Posterior probability of crossing during a complete silence interval,
-    /// optionally restricted to a terminal coordinate band on that same path.
-    pub fn coordinate_hit_given_silence(
-        &self,
-        prior: &JointPosterior,
-        flow: &str,
-        duration: f64,
-        barrier: CoordinateBarrier,
-        endpoint: Option<Interval>,
-    ) -> Result<Interval> {
-        self.hit_given_silence_window(prior, flow, Interval::point(duration), barrier, endpoint)
-            .map(|(posterior, _)| posterior)
     }
 
     pub(super) fn hit_given_silence_window(
@@ -507,16 +407,6 @@ impl JointKernel<'_> {
     /// Each CDF is evaluated from the original joint prior, never by
     /// restarting a surviving Gaussian at a time-bin boundary. Monotonicity
     /// only tightens the resulting enclosures; bin masses are correlated.
-    pub fn coordinate_hit_clock(
-        &self,
-        prior: &JointPosterior,
-        flow: &str,
-        barrier: CoordinateBarrier,
-        offsets: &[f64],
-    ) -> Result<FirstHitClock> {
-        self.hit_clock_and_silence(prior, flow, barrier, offsets)
-            .map(|v| v.0)
-    }
     pub(super) fn hit_clock_and_silence(
         &self,
         prior: &JointPosterior,
@@ -813,16 +703,6 @@ impl JointKernel<'_> {
             return Err("negative path horizon".into());
         }
         let dt = duration.upper;
-        let survival = |r| -> Result<Interval> {
-            let p = stopped_clock(r, dt)?.0;
-            if duration.lower == dt {
-                return Ok(p);
-            }
-            Ok(Interval {
-                lower: p.lower,
-                upper: stopped_clock(r, duration.lower)?.0.upper,
-            })
-        };
         let zero = Interval::point(0.0);
         let one = Interval::point(1.0);
         let prior_mass = super::evolution::represented_mass(&prior.branches)?;
@@ -880,9 +760,6 @@ impl JointKernel<'_> {
                 }
             }
             let f = self.model.joint_flow(&branch.state, flow)?;
-            if f.scheduled.is_some() {
-                return Err("scheduled observation has no PDMP receipt clock".into());
-            }
             let gaussian_axes = super::gaussian::affine_uncertain_axes(
                 f,
                 self.model.hidden_states - 1,
@@ -970,21 +847,15 @@ impl JointKernel<'_> {
                     }
                     let fifo = self.law.fifo.as_ref().filter(|params| params.flow == flow);
                     if let Some(params) = fifo {
-                        let scale = Interval::point(self.law.intensity_scales.get(i).copied().unwrap_or(1.0));
                         for channel in &params.rates {
-                            hidden = hidden.add(rate(channel)?.mul(scale)?)?;
+                            receipt = receipt.add(rate(channel)?)?;
                         }
                     }
                     for mark in &f.observations {
                         let physical = self.law.physical_event(point.state.mode, flow, &mark.label);
-                        if fifo.is_some() && physical.is_some_and(|(_, row)| row.sweep.is_some()) {
-                            continue;
-                        }
                         // Moving price guards may change inside the tube; a
                         // disabled endpoint cannot exclude that physical jump.
-                        let variable_guard = physical.is_some_and(|(_, e)| {
-                            !e.price_guard.is_empty() || !e.priority_guard.is_empty()
-                        });
+                        let variable_guard = physical.is_some_and(|(_, e)| !e.price_guard.is_empty());
                         if !variable_guard
                             && !self.model.joint_mark_enabled(
                                 self.law,
@@ -1051,10 +922,6 @@ impl JointKernel<'_> {
                                 hidden = hidden.add(Interval::point(r))?;
                             }
                         }
-                        if !pending.public_received && !pending.public_lost {
-                            receipt =
-                                receipt.add(Interval::point(phases.public_rates[pending.phase]))?;
-                        }
                         receipt =
                             receipt.add(super::private_receipt_rate(self.law, pending, i)?)?;
                     }
@@ -1105,46 +972,22 @@ impl JointKernel<'_> {
                 } else {
                     zero
                 };
-                let mut quiet = stopped_clock(hidden_integral.add(receipt_integral)?, 1.0)?.0;
-                let z = if point.unnotified.is_empty() {
-                    one
-                } else {
-                    survival(Interval::point(
-                        self.law.delivery.hypotheses[i].public_rates[0],
-                    ))?
-                };
+                let quiet = stopped_clock(hidden_integral.add(receipt_integral)?, 1.0)?.0;
                 if let Some(ReceiptWeight::Delivery { packet, .. }) = mark_weight {
-                    packet.visit_rates(self.law, &point, i, z, |owner, r| {
+                    packet.visit_rates(self.law, &point, i, |owner, r| {
                         selected_rate = selected_rate.add(r)?;
                         if r.upper > 0.0 {
                             // Only a terminal private receipt can change the
-                            // catalog mode. Anonymous PGF roots need not be rebuilt.
-                            let mode = match owner {
-                                super::delivery_evidence::DeliveryOwner::Private(_, _, true) => {
-                                    owner.exact_destination(self.law, &point)?.state.mode
-                                }
-                                _ => point.state.mode,
+                            // catalog mode.
+                            let mode = if owner.is_terminal() {
+                                owner.exact_destination(self.law, &point)?.state.mode
+                            } else {
+                                point.state.mode
                             };
                             row.add((mode, i), r, self.law.maximum_branches)?;
                         }
                         Ok(())
                     })?;
-                }
-                if !point.unnotified.is_empty() {
-                    for cohort in &point.unnotified {
-                        let p = Interval::point(cohort.presence());
-                        let mut factor = intersect_probability(one.sub(p)?.add(p.mul(z)?)?)?;
-                        let mut n = cohort.count;
-                        while n != 0 {
-                            if n & 1 != 0 {
-                                quiet = intersect_probability(quiet.mul(factor)?)?;
-                            }
-                            n >>= 1;
-                            if n > 0 {
-                                factor = intersect_probability(factor.mul(factor)?)?;
-                            }
-                        }
-                    }
                 }
                 let hidden_chance = one.sub(stopped_clock(hidden_integral, 1.0)?.0)?;
                 let mass = Interval::point(branch.mass)
@@ -1286,7 +1129,7 @@ impl JointKernel<'_> {
                                 .nonexplosive_held_flow(Some(prior), modes, flow)
                                 .unwrap_or(false);
                             let amount = if regular {
-                                self.abs_reward_rate_on(flow, false, modes.iter().copied())
+                                self.abs_reward_rate_on(flow, modes.iter().copied())
                                     .and_then(|rate| rate.mul(duration).ok())
                             } else {
                                 None
@@ -1650,38 +1493,38 @@ impl JointKernel<'_> {
     /// agrees with the analytic law. Positive-rate rows have continuously
     /// distributed receipt times; exact mark mass or cash alone cannot bound
     /// the continuation at the mesh's representative time for every policy.
-    pub(super) fn stationary_wait_local_error(
+    pub(super) fn stationary_wait_matches_timer(
         &self,
         state: &JointPosterior,
         flow: &str,
         duration: f64,
         outcomes: &[SparseOutcome<JointPosterior>],
-    ) -> Result<Option<f64>> {
+    ) -> Result<bool> {
         let [outcome] = outcomes else {
-            return Ok(None);
+            return Ok(false);
         };
         if outcome.probability != 1.0 || outcome.duration != duration {
-            return Ok(None);
+            return Ok(false);
         }
         let Some(mut timer) = self.deterministic_timer(state, flow, duration)? else {
-            return Ok(None);
+            return Ok(false);
         };
         if timer.reward != Interval::point(outcome.reward) {
-            return Ok(None);
+            return Ok(false);
         }
         let Some(wealth) = exact_sum(timer.endpoint.branches[0].accrued_wealth, outcome.reward)
         else {
-            return Ok(None);
+            return Ok(false);
         };
         timer.endpoint.branches[0].add_accrued_wealth(outcome.reward)?;
         if timer.endpoint.branches[0].accrued_wealth != wealth {
-            return Ok(None);
+            return Ok(false);
         }
         // Match the entire successor (clock, physical coordinates, posterior,
         // and cash), not just its projection. This is valid for arbitrary
         // continuations, without a continuity or Lipschitz assumption on V.
         let encode = |state: &JointPosterior| serde_json::to_vec(state).map_err(|e| e.to_string());
-        Ok((encode(&timer.endpoint)? == encode(&outcome.state)?).then_some(0.0))
+        Ok(encode(&timer.endpoint)? == encode(&outcome.state)?)
     }
 
     /// Resting orders and inventory are constant if every transition rate vanishes.
@@ -1715,7 +1558,6 @@ impl JointKernel<'_> {
             || !state.known_commands.is_empty()
             || !state.terminal_claims.is_empty()
             || branch.covariance.is_some()
-            || !branch.unnotified.is_empty()
             || branch.mass != 1.0
             || !branch.pending.is_empty()
             || branch.state.mode != state.known_mode
@@ -1748,9 +1590,6 @@ impl JointKernel<'_> {
         self.model.validate_joint(self.law, state)?;
         self.observation.axes(self.model, state)?;
         let f = self.model.joint_flow(&branch.state, flow)?;
-        if f.scheduled.is_some() {
-            return Ok(None);
-        }
         let clocks = &self.observation.clock_axes;
         let mut tube: Vec<_> = branch
             .state

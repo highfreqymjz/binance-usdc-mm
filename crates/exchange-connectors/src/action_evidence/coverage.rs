@@ -144,12 +144,6 @@ impl Report {
     }
 }
 
-/// Verify the serialized summary against the command and maturity records.
-pub fn from_frozen(dataset: &Dataset) -> Result<Report> {
-    validated_groups(dataset)?;
-    checked(dataset)
-}
-
 pub(super) fn checked(dataset: &Dataset) -> Result<Report> {
     let report = derive(dataset)?;
     if dataset.format == FORMAT && dataset.p2_evidence.as_ref() != Some(&report) {
@@ -324,7 +318,3 @@ pub(super) fn derive(dataset: &Dataset) -> Result<Report> {
         groups,
     })
 }
-
-
-mod forecast;
-pub use forecast::{ForecastCoverage, ForecastHistory, for_order_forecast};

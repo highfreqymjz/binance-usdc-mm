@@ -23,6 +23,7 @@ pub struct Fill {
     #[serde(default)]
     pub fee_residual: i128,
     pub fee_currency: Option<String>,
+    pub maker: Option<bool>,
     pub event_ms: u64,
     pub evidence_hash: String,
 }
@@ -147,6 +148,7 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
                 fee: fee_atoms,
                 fee_residual,
                 fee_currency: currency,
+                maker: o["m"].as_bool(),
                 event_ms: o["T"].as_u64().ok_or("missing fill clock")?,
                 evidence_hash: h.clone(),
             });
@@ -179,6 +181,7 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
             fee: None,
             fee_residual: 0,
             fee_currency: None,
+            maker: v["m"].as_bool(),
             event_ms: v["T"].as_u64().ok_or("missing fill clock")?,
             evidence_hash: h.clone(),
         });
@@ -226,21 +229,25 @@ pub(crate) fn scoped_trade_identity(
 pub struct FillRegistry {
     ids: BTreeMap<u64, String>,
 }
+
+pub(crate) struct FillBatch {
+    pub(crate) facts: Vec<Fact>,
+    pub(crate) external: usize,
+    pub(crate) new_identities: BTreeMap<u64, String>,
+}
+
 impl FillRegistry {
-    /// Core facts for the fills of this system's orders, and how many fills
-    /// are provably of other orders: no client order id (a manual order;
-    /// id in this namespace (another deployment or tool). Those are not booked and not an evidence error, but the
-    /// caller must treat the position as unconfirmed until reconciled. A
-    /// fill with an id in this namespace for an order the kernel does not
-    /// know is an error: it may be this system's own order.
-    pub fn facts(
-        &mut self,
+    /// Classify the batch without changing the identity registry. External
+    /// executions require account reconciliation. An execution in the local
+    /// namespace for an unknown order is an evidence error.
+    pub(crate) fn stage(
+        &self,
         binding: &Binding,
         state: &State,
         evidence: &PrivateEvidence,
-    ) -> Result<(Vec<Fact>, usize)> {
+    ) -> Result<FillBatch> {
         binding.check_state(state)?;
-        let mut next = self.clone();
+        let mut new_identities = BTreeMap::new();
         let mut facts = Vec::new();
         let mut external = 0usize;
         for f in &evidence.fills {
@@ -258,10 +265,15 @@ impl FillRegistry {
                 return Err("unknown managed order; reconciliation required".into());
             }
             let (trade_id, identity) = trade_identity(binding, &f.symbol, &f.external_id)?;
-            if next.ids.get(&trade_id).is_some_and(|old| old != &identity) {
-                return Err("external fill identity collision".into());
+            match self.ids.get(&trade_id).or_else(|| new_identities.get(&trade_id)) {
+                Some(old) if old != &identity => {
+                    return Err("external fill identity collision".into());
+                }
+                Some(_) => {}
+                None => {
+                    new_identities.insert(trade_id, identity);
+                }
             }
-            next.ids.insert(trade_id, identity);
             facts.push(Fact::Fill {
                 order_id: id,
                 trade: Trade {
@@ -270,14 +282,23 @@ impl FillRegistry {
                     side: f.side,
                     quantity: f.quantity,
                     price: f.price,
+                    maker: f.maker,
+                    execution_ms: Some(f.event_ms),
                     fee: f.fee,
                     fee_residual: f.fee_residual,
                 },
             });
         }
-        // Receipts require command-specific account evidence. An open-order
-        // snapshot or transport ACK alone never resolves UNKNOWN.
-        *self = next;
-        Ok((facts, external))
+        Ok(FillBatch {
+            facts,
+            external,
+            new_identities,
+        })
+    }
+
+    pub(crate) fn commit(&mut self, new_identities: BTreeMap<u64, String>) {
+        for (id, identity) in new_identities {
+            self.ids.insert(id, identity);
+        }
     }
 }

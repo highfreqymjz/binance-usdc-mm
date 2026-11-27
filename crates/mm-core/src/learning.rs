@@ -42,7 +42,7 @@ pub struct PendingMarkout {
 /// clock's offset to the local wall clock. The notification's receive time
 /// is the upper end. Without a current clock proof, or with an exchange time
 /// that would follow the receipt, nothing is claimed.
-fn fill_instant_lower(
+pub fn fill_instant_lower(
     state: &State,
     exchange_time_ns: Option<u64>,
     receive_ns: u64,
@@ -52,7 +52,7 @@ fn fill_instant_lower(
         return None;
     }
     let proof = state.authority_sources.get(ENDPOINT)?;
-    if proof.valid_until_ns.is_none_or(|until| receive_ns >= until) {
+    if receive_ns < proof.receive_ns || proof.valid_until_ns.is_none_or(|until| receive_ns >= until) {
         return None;
     }
     // offset = exchange clock − local wall clock, within [lower, upper] ms.
@@ -183,7 +183,7 @@ fn records_with(
             "delivered": delivered,
         })),
         Event::Fill { order_id, trade } => {
-            fill_records(before, after, *order_id, trade.id, None, None, pending, &mut out)
+            fill_records(before, after, *order_id, trade.id, None, false, pending, &mut out)
         }
         Event::Cash { id, .. } => cash_record(before, after, id, None, &mut out),
         Event::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
@@ -202,7 +202,7 @@ fn records_with(
                             *order_id,
                             trade.id,
                             Some(frame.receive_ns),
-                            frame.exchange_time_ns,
+                            matches!(frame.source.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE"),
                             pending,
                             &mut out,
                         );
@@ -493,9 +493,8 @@ pub struct AttemptedActionForecast {
     pub review_time: f64,
     pub outcomes: Vec<ActionForecastOutcome>,
     pub first_arrival_numerical_error: Option<f64>,
-    /// Conditional QVI error for this selected action and continuation class.
-    /// This is separate from the filtering `JointOperatorError` persisted in
-    /// `LikelihoodRecord` and remains unknown when no local proof exists.
+    /// Zero when the complete stopped row matches the deterministic timer.
+    /// Kept in exported Attempt evidence for its existing readers.
     pub local_error: Option<f64>,
     pub coverage: String,
 }
@@ -564,7 +563,7 @@ pub fn expand_attempted_action(
 ) -> crate::Result<Option<AttemptedActionForecast>> {
     use crate::{
         engine::CommandStatus,
-        joint::{belief_qvi::JointCommandIdentity, qvi::SparseInformationModel},
+        joint::belief_qvi::JointCommandIdentity,
     };
     let (Some(prior_command), Some(attempted), Some(proposal)) = (
         before.commands.get(&command_id),
@@ -660,7 +659,7 @@ pub fn expand_attempted_action(
         review_time,
         outcomes,
         first_arrival_numerical_error: action.first_arrival_numerical_error,
-        local_error: action.local_error,
+        local_error: action.first_arrival_numerical_error.filter(|error| *error == 0.0),
         coverage: "Numerical next-observation/review law from the durable Attempt, conditional on no intervening local command or control change".into(),
     };
     forecast.validate(attempt_ns, command_id)?;
@@ -821,7 +820,7 @@ fn prediction_records(
     }
 }
 
-/// Compare authoritative ledger identities, including late fee completion.
+/// Compare authoritative ledger identities, including late metadata completion.
 /// A standalone Core fill has no receive timestamp in its event. Its Core
 /// clock is retained for audit, but cannot establish a physical markout label.
 fn fill_records(
@@ -830,7 +829,7 @@ fn fill_records(
     order_id: u64,
     trade_id: u64,
     receive_ns: Option<u64>,
-    exchange_time_ns: Option<u64>,
+    notification: bool,
     pending: &mut Vec<PendingMarkout>,
     out: &mut Vec<Value>,
 ) {
@@ -846,10 +845,16 @@ fn fill_records(
     // transaction time when a current clock proof places that time locally.
     // A markout counted from the arrival alone would book the notification's
     // delay as price impact; the interval states how much of it is unknown.
-    let filled_lower_ns =
-        receive_ns.and_then(|received| fill_instant_lower(after, exchange_time_ns, received));
+    let exchange_time_ns = confirmed.execution_ms.and_then(|ms| ms.checked_mul(1_000_000));
+    let filled_lower_ns = receive_ns.filter(|_| notification)
+        .and_then(|received| fill_instant_lower(after, exchange_time_ns, received));
+    let kind = match previous {
+        None => "fill",
+        Some(prior) if prior.fee != confirmed.fee => "fill_fee",
+        Some(_) => "fill_metadata",
+    };
     out.push(json!({
-        "kind": if previous.is_none() { "fill" } else { "fill_fee" },
+        "kind": kind,
         "seq": after.sequence,
         "receive_ns": receive_ns.unwrap_or(after.clock_ns),
         "receive_time_basis": if receive_ns.is_some() { "canonical_frame_receive_ns" }

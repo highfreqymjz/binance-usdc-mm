@@ -187,14 +187,6 @@ impl Plan {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Money {
-    /// One price tick times one quantity lot, expressed in settlement currency.
-    pub tick_lot_value: f64,
-    pub maker_fee: f64,
-    pub taker_fee: f64,
-    pub operating_cost_per_second: f64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delivered {
     /// Authoritative absolute receipt clock; numerical time uses the release origin.
     pub received_ns: u64,
@@ -211,18 +203,8 @@ pub struct Delivered {
     pub terminal_orders: BTreeSet<OrderKey>,
     pub market_source_time: f64,
 }
-impl Delivered {}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegerAxis {
     pub lower: i64,
     pub upper: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Reduction {
-    pub market: super::market::Market,
-    pub quantity: i64,
-    pub cash_delta: f64,
-    pub fills: Vec<super::wealth::FillLeg>,
 }

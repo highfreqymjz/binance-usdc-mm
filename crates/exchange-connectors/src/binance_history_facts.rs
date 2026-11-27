@@ -47,6 +47,7 @@ pub fn fills(
                 fee,
                 fee_residual,
                 fee_currency: row["commissionAsset"].as_str().map(str::to_owned),
+                maker: row["maker"].as_bool(),
                 event_ms: row["time"].as_u64().ok_or("missing trade time")?,
                 evidence_hash: evidence_hash.clone(),
             }

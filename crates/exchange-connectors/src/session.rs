@@ -5,6 +5,7 @@ use crate::{
     auth::Credentials,
     execution::{Binding, DispatchOptions},
     market::MarketAdapter,
+    model_lifecycle::learner::economic_value::DeliveryScope,
     private::{self, FillRegistry},
     rest::Client,
 };
@@ -43,19 +44,20 @@ pub struct Session {
     /// Set only by the dedicated daemon entry point, never by service JSON.
     #[serde(skip)]
     decision_shadow: bool,
+    #[serde(skip)]
+    economic_learner: Option<crate::model_lifecycle::learner::economic_value::Client>,
     account_observation: bool,
     /// Drained by the daemon after each ingress record or timer review.
     #[serde(skip)]
     shadow_evaluations: RefCell<Vec<ShadowEvaluation>>,
     #[serde(skip)]
-    shadow_jobs: RefCell<ShadowJobs>,
+    shadow_coverage: ShadowCoverage,
+    #[serde(skip)]
+    decision_jobs: RefCell<DecisionJobs>,
     /// The next timer review on the local receive clock. New causal frames
     /// still trigger a decision irrespective of this deadline.
     #[serde(skip)]
     shadow_review_ns: std::cell::Cell<Option<u64>>,
-    /// Kernel time of the last Shadow attempt to reactivate retained
-    /// statistics (`observe_model`).
-    reactivation_attempt_ns: std::cell::Cell<u64>,
     /// Decisions that ended in ComputeDeadline (no proposal, no new risk).
     compute_deadlines: std::cell::Cell<u64>,
     /// Decision evaluations attempted, and those that produced a proposal.
@@ -82,11 +84,6 @@ pub struct Session {
     /// (`expire_fee_schedule`): no quote is decided again until a restart.
     #[serde(skip)]
     fee_schedule_expired: Option<String>,
-    /// Offline training export only (`training_export`): records the
-    /// signature and content of every committed batch. Read-only: it never
-    /// changes what is applied or decided.
-    #[serde(skip)]
-    tap: Option<ObservationTap>,
 }
 #[derive(Clone)]
 pub(crate) struct ShadowFrame {
@@ -99,14 +96,15 @@ pub(crate) struct ShadowFrame {
 #[derive(Clone)]
 pub(crate) struct ShadowEvaluation {
     pub artifact_hash: String,
+    pub account_observation: bool,
+    economic_limits: Option<mm_core::risk::EconomicLimits>,
+    pub first_blocker: Option<&'static str>,
     pub frame: Option<ShadowFrame>,
     pub input_cut: (u64, [u8; 32]),
     pub model_epoch: u64,
     pub sequence: u64,
     pub evaluated_ns: u64,
     pub decision_elapsed_ns: u64,
-    /// What the decision's Bellman work consisted of (`qvi::profile`).
-    pub work: mm_core::joint::qvi::profile::Counters,
     /// Inclusive wall time by stage (`qvi::profile::Stage`).
     pub stages: Vec<(mm_core::joint::qvi::profile::Stage, mm_core::joint::qvi::profile::StageTime)>,
     pub prior_review_ns: Option<u64>,
@@ -114,97 +112,262 @@ pub(crate) struct ShadowEvaluation {
     pub proposal: Result<mm_core::joint::qvi_runtime::Proposal>,
 }
 
-struct ShadowJob {
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct ShadowCoverage {
+    completed: u64,
+    checked_post_decisions: u64,
+    conditional_checked_post_decisions: u64,
+    represented_comparisons: u64,
+    conditional_represented_comparisons: u64,
+    qualified_comparisons: u64,
+    qualified_operating_strategies: u64,
+    first_blockers: BTreeMap<&'static str, u64>,
+}
+
+impl ShadowCoverage {
+    fn record(&mut self, evaluation: &mut ShadowEvaluation) {
+        self.completed += 1;
+        evaluation.first_blocker = self.classify(evaluation);
+        if let Some(blocker) = evaluation.first_blocker {
+            *self.first_blockers.entry(blocker).or_default() += 1;
+        }
+    }
+
+    // When multiple posts were considered, use the furthest stage any post
+    // reached so an early failure for one action cannot mask a usable pair.
+    fn classify(&mut self, evaluation: &ShadowEvaluation) -> Option<&'static str> {
+        let proposal = match &evaluation.proposal {
+            Ok(proposal) => proposal,
+            Err(reason) if mm_core::joint::qvi::compute_deadline(reason) => {
+                return Some("compute_deadline");
+            }
+            Err(reason) if mm_core::joint::qvi::outside_value_support(reason) => {
+                return Some("outside_value_support");
+            }
+            Err(_) => return Some("evaluation_fault"),
+        };
+        let Some(root) = &proposal.decision.error_report.root_comparison else {
+            return Some("no_root_comparison");
+        };
+        if root.checked_post_actions.is_empty() {
+            return Some("no_checked_post");
+        }
+        let conditional = !evaluation.account_observation || root.conditional_public_reference;
+        if conditional {
+            self.conditional_checked_post_decisions += 1;
+        } else {
+            self.checked_post_decisions += 1;
+        }
+        let Some(keep) = root.candidates.iter().find(|row| row.action == root.baseline)
+            .filter(|row| row.plan.commands.is_empty())
+        else {
+            return Some("keep_baseline_unavailable");
+        };
+        let mut posts = root.candidates.iter().filter(|row| {
+            root.checked_post_actions.contains(&row.action)
+        }).peekable();
+        if posts.peek().is_none() {
+            return Some("post_value_unavailable");
+        }
+        if keep.represented_maker_notional.is_none() || keep.represented_wealth_change.is_none() {
+            return Some("keep_continuation_unbounded");
+        }
+        let posts: Vec<_> = posts.filter(|post| {
+            post.represented_maker_notional.is_some()
+                && post.represented_wealth_change.is_some()
+                && post.represented_delta.is_some()
+        }).collect();
+        if posts.is_empty() {
+            return Some("post_continuation_unbounded");
+        }
+        let represented = posts.iter().any(|post| {
+            [keep, *post].iter().all(|row| {
+                row.represented_path_risk.is_some() && row.represented_loss_touch.is_some()
+            })
+        });
+        if conditional {
+            self.conditional_represented_comparisons += u64::from(represented);
+            return Some(if represented { "conditional_public_scope" } else { "represented_risk_unavailable" });
+        }
+        self.represented_comparisons += u64::from(represented);
+        if keep.prefix_risk_refusal.is_some() {
+            return Some("keep_prefix_refused");
+        }
+        if !root.posterior_budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0) {
+            return Some("conditioned_maker_notional_unavailable");
+        }
+        let calibrated: Vec<_> = posts.into_iter().filter(|post| {
+            root.qualified_improvement(post).is_some()
+        }).collect();
+        if calibrated.is_empty() {
+            return Some("calibrated_profit_comparison_unavailable");
+        }
+        let loss_eligible = calibrated.into_iter().filter(|post| {
+            post.meets_modeled_loss_limit(evaluation.economic_limits)
+        }).collect::<Vec<_>>();
+        if loss_eligible.is_empty() {
+            return Some("conditioned_loss_touch_unqualified");
+        }
+        let mut path_eligible = loss_eligible.into_iter().filter(|post| {
+            [keep, *post].iter().all(|row| {
+                row.same_policy_path_risk.is_some_and(|risk| risk.upper == 0.0)
+            })
+        }).peekable();
+        if path_eligible.peek().is_none() {
+            return Some("same_policy_path_risk_unqualified");
+        }
+        self.qualified_comparisons += 1;
+        let readiness = &proposal.readiness;
+        if !(readiness.risk_increasing && !readiness.identification
+            && readiness.observation.ready() && readiness.belief.ready()
+            && readiness.value.ready() && readiness.action.ready() && readiness.path_risk.ready()
+            && path_eligible.any(|post| post.plan == proposal.plan))
+        {
+            return Some("operating_strategy_unqualified");
+        }
+        self.qualified_operating_strategies += 1;
+        None
+    }
+}
+
+struct DecisionJob {
+    learner: crate::model_lifecycle::learner::economic_value::Client,
     state: std::sync::Arc<mm_core::engine::State>,
-    delivered: mm_core::joint::control::Delivered,
-    frame: Option<ShadowFrame>,
+    delivery: DeliveryScope,
     input_cut: (u64, [u8; 32]),
-    now_ns: u64,
+    shadow: Option<ShadowJob>,
+}
+
+struct ShadowJob {
+    account_observation: bool,
+    frame: Option<ShadowFrame>,
     prior_review_ns: Option<u64>,
 }
 
-impl ShadowJob {
-    fn evaluate(self) -> Result<ShadowEvaluation> {
-        let artifact = self.state.continuous.as_ref().ok_or("Shadow job lacks a release")?;
-        let (artifact_hash, _) = artifact.identity()?;
-        mm_core::joint::qvi::profile::reset();
-        mm_core::joint::qvi::profile::reset_stages();
+enum DecisionResult {
+    Shadow(Result<ShadowEvaluation>),
+    Real {
+        sequence: u64,
+        result: Result<mm_core::engine::AssessedDecision>,
+    },
+}
+
+impl DecisionJob {
+    fn evaluate(self) -> DecisionResult {
+        let now_ns = self.delivery.now_ns;
         let started = std::time::Instant::now();
-        let proposal = self.state.observe_continuous(&self.delivered, self.now_ns);
-        let elapsed = started.elapsed();
-        let scheduled_review_ns = proposal.as_ref().ok()
-            .map(|p| artifact.model_deadline_ns(p.decision.next_review)).transpose()?;
-        Ok(ShadowEvaluation {
-            artifact_hash,
-            frame: self.frame,
-            input_cut: self.input_cut,
-            model_epoch: self.state.model_epoch,
-            sequence: self.state.sequence,
-            evaluated_ns: self.now_ns,
-            decision_elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
-            work: mm_core::joint::qvi::profile::take(),
-            stages: mm_core::joint::qvi::profile::take_stages(),
-            prior_review_ns: self.prior_review_ns,
-            scheduled_review_ns,
-            proposal,
-        })
+        let valuation = (|| {
+            let artifact = self.state.continuous.as_ref().ok_or("economic job lacks a release")?;
+            let (artifact_hash, _) = artifact.identity()?;
+            let observation_only = self.shadow.as_ref().is_some_and(|job| !job.account_observation);
+            let valuation = self.delivery.delivered(&self.state, artifact.time_origin_ns).map(|delivered| {
+                let sample = self.learner.evaluate(
+                    &self.state,
+                    self.input_cut,
+                    &artifact_hash,
+                    &self.delivery,
+                    &delivered,
+                    observation_only,
+                );
+                (delivered, sample)
+            });
+            Ok::<_, String>((artifact, artifact_hash, valuation))
+        })();
+        let Some(shadow) = self.shadow else {
+            let sequence = self.state.sequence;
+            let result = valuation
+                .and_then(|(_, _, valuation)| valuation)
+                .and_then(|(delivered, sample)| {
+                    self.state.clone().bind_economic_result(
+                        delivered,
+                        sample.and_then(|sample| sample.proposal),
+                    )
+                });
+            return DecisionResult::Real { sequence, result };
+        };
+        DecisionResult::Shadow(valuation.and_then(|(artifact, artifact_hash, valuation)| {
+            let (proposal, elapsed_ns, stages) = match valuation.and_then(|(_, sample)| sample) {
+                Ok(sample) => (sample.proposal, sample.elapsed_ns, sample.stages),
+                Err(reason) => (
+                    Err(reason),
+                    started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                    Vec::new(),
+                ),
+            };
+            let scheduled_review_ns = proposal.as_ref().ok()
+                .map(|p| artifact.model_deadline_ns(p.decision.next_review)).transpose()?;
+            Ok(ShadowEvaluation {
+                artifact_hash,
+                account_observation: shadow.account_observation,
+                economic_limits: self.state.config.mandate.economic_limits,
+                first_blocker: None,
+                frame: shadow.frame,
+                input_cut: self.input_cut,
+                model_epoch: self.state.model_epoch,
+                sequence: self.state.sequence,
+                evaluated_ns: now_ns,
+                decision_elapsed_ns: elapsed_ns,
+                stages,
+                prior_review_ns: shadow.prior_review_ns,
+                scheduled_review_ns,
+                proposal,
+            })
+        }))
     }
 }
 
 #[derive(Default)]
-struct ShadowJobs {
-    worker: Option<ShadowWorker>,
-    busy: bool,
-    latest: Option<ShadowJob>,
+struct DecisionJobs {
+    active: Option<ActiveDecision>,
+    worker: Option<DecisionWorker>,
+    latest: Option<DecisionJob>,
 }
 
-struct ShadowWorker {
-    input: Option<std::sync::mpsc::SyncSender<ShadowJob>>,
-    results: std::sync::mpsc::Receiver<Result<ShadowEvaluation>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+struct ActiveDecision {
+    model_epoch: u64,
+    sequence: u64,
+    wal_sequence: u64,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl ShadowWorker {
+impl Drop for ActiveDecision {
+    fn drop(&mut self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct DecisionWorker {
+    input: std::sync::mpsc::SyncSender<(DecisionJob, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    results: std::sync::mpsc::Receiver<DecisionResult>,
+}
+
+impl DecisionWorker {
     fn start() -> Result<Self> {
-        let (input, jobs) = std::sync::mpsc::sync_channel::<ShadowJob>(1);
+        let (input, jobs) = std::sync::mpsc::sync_channel::<(DecisionJob, _)>(1);
         let (output, results) = std::sync::mpsc::sync_channel(1);
-        let thread = std::thread::Builder::new().name("shadow-qvi".into())
+        // The worker owns only immutable snapshots. Closing its channels
+        // and cancelling its active task releases the session without joining.
+        let _worker = std::thread::Builder::new().name("economic-learner-client".into())
             .spawn(move || {
                 // Background refinement ranks below the single writer, its
                 // ingress and the real-time filter (final design §12): at
                 // nice 19 and on the last processor, as the model fits.
                 crate::model_lifecycle::lower_priority();
-                while let Ok(job) = jobs.recv() {
-                    if output.send(job.evaluate()).is_err() {
+                while let Ok((job, cancelled)) = jobs.recv() {
+                    let result = mm_core::joint::qvi::with_decision_cancellation(cancelled, || job.evaluate());
+                    if output.send(result).is_err() {
                         break;
                     }
                 }
             }).map_err(|e| e.to_string())?;
-        Ok(Self { input: Some(input), results, thread: Some(thread) })
+        Ok(Self { input, results })
     }
 }
 
-impl Clone for ShadowJobs {
+impl Clone for DecisionJobs {
     fn clone(&self) -> Self { Self::default() }
 }
 
-impl Drop for ShadowWorker {
-    fn drop(&mut self) {
-        self.input.take();
-        if let Some(worker) = self.thread.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-/// Signature and content of each batch the session committed, in order, as
-/// the model would have been handed them (audit A2). The schema is the one
-/// a release declares; a missing schema cannot become a fact-kind signature.
-#[derive(Clone, Debug)]
-pub struct ObservationTap {
-    pub schema: mm_core::observation::Schema,
-    pub batches: Vec<TappedBatch>,
-}
 #[derive(Clone, Debug)]
 pub struct TappedBatch {
     /// State immediately after this exact EvidenceApplied WAL record.
@@ -286,11 +449,7 @@ fn causal_gap(after: &mm_core::engine::State) -> Option<String> {
         .map(|(source, cursor)| format!("{source}: {:?}", cursor.gap))
 }
 impl TappedBatch {
-    /// The batch the observation tap recorded for one committed
-    /// `EvidenceApplied` record, rebuilt from the journal: the states around
-    /// the record, its frame and its application time. The same functions
-    /// the live session calls, on the same inputs. None for the session's
-    /// own transport markers, which it never taps.
+    /// Reconstruct a Learner observation from one committed EvidenceApplied record.
     pub(crate) fn from_history(
         schema: &mm_core::observation::Schema,
         before: &mm_core::engine::State,
@@ -359,7 +518,6 @@ fn enabled() -> bool {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ModelIngress {
-    initial: mm_core::joint::qvi::State,
     prior_evidence_hash: String,
     support: SupportDomain,
     batch_labels: BTreeMap<String, Option<String>>,
@@ -408,132 +566,6 @@ fn unsupported_query(state: &mm_core::engine::State, frame: &Frame) -> bool {
     }
 }
 
-/// Audit the entire suffix before calling the survival/event filter. A fresh
-/// snapshot or a cleared halt describes current health; neither fills an older
-/// interval in which the source was not observed. The current recovery path
-/// has no qualified observation law for those intervals.
-fn recovery_history_problem(
-    engine: &mut Engine,
-    base_state_sequence: u64,
-    joint_filter: bool,
-) -> Result<Option<String>> {
-    let mut problem = None;
-    engine.visit_state_history_after(base_state_sequence, |sequence, before, event, after| {
-        if problem.is_some() {
-            return Ok(());
-        }
-        let source_problem = match event {
-            Event::Restart => Some("process restart leaves an unobserved interval"),
-            Event::SafeExit { exit, .. } if exit.disposal.is_none() => {
-                Some("protective exit has no verified joint intervention")
-            }
-            Event::ClockDiscontinuity { .. } => Some("physical observation clock is discontinuous"),
-            Event::BookInvalid { .. } => {
-                Some("public observation transport or book was interrupted")
-            }
-            Event::Trip { reason } | Event::TripReduce { reason }
-                if matches!(
-                    reason.as_str(),
-                    "private_connection_lost"
-                        | "private_stream_gap"
-                        | "private_sequence_unanchored"
-                        | "private_evidence_invalid"
-                ) =>
-            {
-                Some("private observation history was interrupted")
-            }
-            _ if before.book.invalid.is_none() && after.book.invalid.is_some() => {
-                Some("canonical depth continuity was lost")
-            }
-            _ if before
-                .public_sources
-                .values()
-                .any(|source| source.identified_gap())
-                || after
-                    .public_sources
-                    .values()
-                    .any(|source| source.identified_gap()) =>
-            {
-                Some("public source history contains an identified gap")
-            }
-            _ if after.public_sources.iter().any(|(name, next)| {
-                before.public_sources.get(name).is_some_and(|previous| {
-                    previous.epoch != 0
-                        && next.epoch != previous.epoch
-                        && !(next.last.as_ref().is_some_and(|last| {
-                            last.stream == mm_core::input::PublicStream::AggregateTrade
-                        }) && previous
-                            .native_sequence
-                            .zip(next.native_sequence)
-                            .is_some_and(|(old, new)| old.checked_add(1) == Some(new)))
-                })
-            }) =>
-            {
-                Some("public source epoch changed without complete observation continuity")
-            }
-            _ => None,
-        };
-        let frame = match event {
-            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => Some(frame),
-            _ => None,
-        };
-        if frame.is_some_and(|frame| {
-            unsupported_query(before, frame)
-        }) {
-            problem = Some(format!(
-                "recovery event {sequence}: authoritative query lacks a complete joint query observation contract"
-            ));
-            return Ok(());
-        }
-        let frame_interrupted = frame.is_some_and(|frame| {
-            frame
-                .facts
-                .iter()
-                .any(|fact| matches!(fact, mm_core::input::Fact::BookInvalid(_)))
-        });
-        if let Some(reason) = source_problem.or(frame_interrupted
-            .then_some("canonical frame records an interrupted public observation source"))
-        {
-            problem = Some(format!("recovery event {sequence}: {reason}"));
-            return Ok(());
-        }
-        // Only canonical frames carry the batch and availability contract
-        // this refilter implements. Giving an ignored direct event the current
-        // watermark would silently turn its missing likelihood into silence.
-        let direct_kind = match event {
-            Event::FundingForecast(_) => Some("FundingForecast"),
-            Event::OfficialMark(_) => Some("OfficialMark"),
-            Event::ReferencePrice(_) => Some("ReferencePrice"),
-            Event::PublicTrade(_) => Some("PublicTrade"),
-            Event::HistoricalPublicTrade(_) => Some("HistoricalPublicTrade"),
-            Event::Ticker(_) => Some("Ticker"),
-            Event::BookSnapshot(_) => Some("BookSnapshot"),
-            Event::BookDelta(_) => Some("BookDelta"),
-            Event::Fill { .. } => Some("Fill"),
-            Event::Cash { .. } => Some("Cash"),
-            Event::Receipt(_) => Some("Receipt"),
-            Event::OrderClosed { .. } => Some("OrderClosed"),
-            _ => None,
-        };
-        if let Some(kind) = direct_kind {
-            problem = Some(format!(
-                "recovery event {sequence}: direct {kind} has no implemented canonical batch refilter"
-            ));
-            return Ok(());
-        }
-        if joint_filter && before.continuous.is_some() && let Some(frame) = frame
-            && !frame.facts.iter().all(|fact| matches!(fact,
-                mm_core::input::Fact::PublicObservation(_) |
-                mm_core::input::Fact::AuthorityObservation(_)))
-            && !matches!(event, Event::EvidenceApplied { joint: Some(_), .. })
-        {
-            problem = Some(format!("recovery event {sequence}: canonical observation lacks its durable joint input"));
-        }
-        Ok(())
-    })?;
-    Ok(problem)
-}
-
 impl Session {
     /// Create the Binance-to-Core session boundary. Model support belongs to
     /// the installed release and is validated when that release is configured.
@@ -574,11 +606,12 @@ impl Session {
             last_managed_trade_ms: None,
             model: None,
             decision_shadow: false,
+            economic_learner: None,
             account_observation: false,
             shadow_evaluations: RefCell::new(Vec::new()),
-            shadow_jobs: RefCell::default(),
+            shadow_coverage: ShadowCoverage::default(),
+            decision_jobs: RefCell::default(),
             shadow_review_ns: std::cell::Cell::new(None),
-            reactivation_attempt_ns: std::cell::Cell::new(0),
             compute_deadlines: std::cell::Cell::new(0),
             decisions: std::cell::Cell::new(0),
             decision_opportunities: std::cell::Cell::new(0),
@@ -588,64 +621,139 @@ impl Session {
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
             fee_schedule_expired: None,
-            tap: None,
         })
     }
     fn public_shadow(&self) -> bool {
         self.decision_shadow && !self.account_observation
     }
 
-    pub(crate) fn enable_decision_shadow(&mut self, account_observation: bool) {
-        self.decision_shadow = true;
+    pub(crate) fn configure_economic_learner(
+        &mut self,
+        learner: Option<crate::model_lifecycle::learner::economic_value::Client>,
+        decision_shadow: bool,
+        account_observation: bool,
+    ) {
+        self.economic_learner = learner;
+        self.decision_shadow = decision_shadow;
         self.account_observation = account_observation;
     }
     pub(crate) fn take_shadow_evaluations(&mut self) -> impl Iterator<Item = ShadowEvaluation> + '_ {
         self.shadow_evaluations.get_mut().drain(..)
     }
 
-    pub(crate) fn poll_shadow(&mut self, engine: &mut Engine) -> Result<()> {
-        let jobs = self.shadow_jobs.get_mut();
-        if jobs.busy {
-            let worker = jobs.worker.as_ref().ok_or("missing active Shadow worker")?;
+    pub(crate) fn shadow_coverage(&self) -> Option<&ShadowCoverage> {
+        self.decision_shadow.then_some(&self.shadow_coverage)
+    }
+
+    pub(crate) fn economic_cut_pending(&self, published_sequence: u64) -> bool {
+        self.decision_jobs.borrow().active.as_ref()
+            .is_some_and(|job| job.wal_sequence > published_sequence)
+    }
+
+    pub(crate) fn poll_decisions(&mut self, engine: &mut Engine, quiet_ns: Option<u64>) -> Result<()> {
+        // Real admission must occur at the ingress cut, not while draining
+        // a batch that can already contain conflicting venue evidence.
+        let jobs = self.decision_jobs.get_mut();
+        if let Some(active) = &jobs.active
+            && (active.model_epoch != engine.state().model_epoch || self.model.is_none()
+                || !self.decision_shadow && active.sequence != engine.state().sequence)
+        {
+            active.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !self.decision_shadow && quiet_ns.is_none() {
+            return Ok(());
+        }
+        if jobs.active.is_some() {
+            let worker = jobs.worker.as_ref().ok_or("missing active economic worker")?;
             let result = match worker.results.try_recv() {
-                Ok(result) => result?,
+                Ok(result) => result,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("Shadow evaluation worker exited without a result".into()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("economic worker exited without a result".into()),
             };
-            jobs.busy = false;
-            let current = engine.state().model_epoch == result.model_epoch
-                && engine.state().sequence == result.sequence && self.model.is_some();
-            if current {
-                self.shadow_review_ns.set(result.scheduled_review_ns);
-            }
-            match &result.proposal {
-                Ok(_) => self.proposals.set(self.proposals.get() + 1),
-                Err(reason) if mm_core::joint::qvi::compute_deadline(reason) => {
-                    self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+            jobs.active = None;
+            match result {
+                DecisionResult::Shadow(result) => {
+                    let mut result = result?;
+                    let current = engine.state().model_epoch == result.model_epoch
+                        && engine.state().sequence == result.sequence && self.model.is_some();
+                    if current {
+                        self.shadow_review_ns.set(result.scheduled_review_ns);
+                    }
+                    match &result.proposal {
+                        Ok(_) => self.proposals.set(self.proposals.get() + 1),
+                        Err(reason) if mm_core::joint::qvi::compute_deadline(reason) => {
+                            self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+                        }
+                        Err(_) => {}
+                    }
+                    self.shadow_coverage.record(&mut result);
+                    self.shadow_evaluations.get_mut().push(result);
                 }
-                Err(reason) if current => {
-                    if mm_core::joint::qvi::outside_value_support(reason) {
-                        engine.apply(Event::ModelUnavailable { reason: reason.clone(), now_ns: engine.state().clock_ns })?;
+                DecisionResult::Real { sequence, result } => {
+                    let now_ns = quiet_ns.ok_or("Real decision lacks a drained ingress cut")?;
+                    let current = engine.state().sequence == sequence && self.model.is_some();
+                    if current {
+                        match result {
+                            Ok(assessment) => {
+                                let admits_send = assessment.admits_send();
+                                let deadline = assessment.compute_deadline();
+                                if engine.commit_current_assessment(assessment, now_ns)? {
+                                    use crate::stage_marks::{Mark, stamp};
+                                    stamp(Mark::Qvi);
+                                    if deadline {
+                                        self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+                                    }
+                                    if admits_send {
+                                        self.proposals.set(self.proposals.get() + 1);
+                                        stamp(Mark::Proposal);
+                                        stamp(Mark::Admit);
+                                    } else if let Some(config) = &self.model {
+                                        engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+                                    }
+                                } else {
+                                    self.superseded_snapshots.set(self.superseded_snapshots.get().saturating_add(1));
+                                }
+                            }
+                            Err(reason) => {
+                                Self::record_decision_refusal(engine, reason, now_ns)?;
+                                if let Some(config) = &self.model {
+                                    engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+                                }
+                            }
+                        }
                     } else {
-                        engine.apply(Event::ModelFault { reason: reason.clone() })?;
+                        self.superseded_snapshots.set(self.superseded_snapshots.get().saturating_add(1));
                     }
                 }
-                Err(_) => {}
             }
-            self.shadow_evaluations.get_mut().push(result);
         }
-        if let Some(job) = jobs.latest.take()
-            && job.state.model_epoch == engine.state().model_epoch && self.model.is_some()
-            && engine.state().model_fault.is_none() && engine.state().model_unavailable.is_none()
-        {
+        if let Some(job) = jobs.latest.take() {
+            let (model_epoch, sequence) = (job.state.model_epoch, job.state.sequence);
+            if model_epoch != engine.state().model_epoch || self.model.is_none()
+                || engine.state().model_fault.is_some() || engine.state().model_unavailable.is_some()
+                || !self.decision_shadow && sequence != engine.state().sequence
+            {
+                return Ok(());
+            }
             let worker = match &mut jobs.worker {
                 Some(worker) => worker,
-                None => jobs.worker.insert(ShadowWorker::start()?),
+                None => jobs.worker.insert(DecisionWorker::start()?),
             };
-            worker.input.as_ref().ok_or("Shadow worker input closed")?.try_send(job)
-                .map_err(|e| format!("Shadow worker could not accept job: {e}"))?;
-            jobs.busy = true;
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let wal_sequence = job.input_cut.0;
+            worker.input.try_send((job, cancelled.clone()))
+                .map_err(|e| format!("economic worker could not accept job: {e}"))?;
+            jobs.active = Some(ActiveDecision { model_epoch, sequence, wal_sequence, cancelled });
             self.decisions.set(self.decisions.get() + 1);
+        }
+        Ok(())
+    }
+
+    fn record_decision_refusal(engine: &mut Engine, reason: String, now_ns: u64) -> Result<()> {
+        if mm_core::joint::qvi::outside_value_support(&reason) {
+            engine.apply(Event::ModelUnavailable { reason, now_ns })?;
+        } else {
+            engine.apply(Event::ModelFault { reason })?;
         }
         Ok(())
     }
@@ -676,10 +784,9 @@ impl Session {
         }
         self.binding.bind_engine(engine)?;
         if engine.state().continuous.is_none() {
-            engine.install_continuous(release.artifact.clone(), release.risk_resources.clone())?;
+            engine.install_continuous(release.artifact.clone())?;
         }
         self.model = Some(ModelIngress {
-            initial: release.initial.clone(),
             prior_evidence_hash: release.prior_evidence_hash.clone(),
             support: release.support.clone(),
             batch_labels: release.batch_labels.clone(),
@@ -710,69 +817,18 @@ impl Session {
     }
     pub(crate) fn clear_model(&mut self) {
         self.model = None;
-        self.shadow_review_ns.set(None);
+        self.invalidate_decision_jobs();
     }
 
-    /// Replaces the running model by an admitted `release` (final design
-    /// §7.6): the kernel refilters the recorded causal history with it
-    /// (`Engine::replace_model_refiltered`) and activates model and
-    /// posterior atomically, then this session reads the new release's
-    /// observation law. Refused (nothing changes: model, posterior, orders,
-    /// account, WAL) when the release is not admitted, belongs to another
-    /// contract, the history holds a decision under the previous model, or
-    /// an order or command is live.
-    pub fn replace_model(
-        &mut self,
-        engine: &mut Engine,
-        release: mm_core::contracts::ModelRelease,
-        now_ns: u64,
-    ) -> Result<u64> {
-        if self.decision_shadow {
-            release.validate()?;
-        } else {
-            release.admit()?;
+    fn invalidate_decision_jobs(&mut self) {
+        self.shadow_review_ns.set(None);
+        let jobs = self.decision_jobs.get_mut();
+        jobs.latest = None;
+        if let Some(active) = &jobs.active {
+            active.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if let Some(old) = &self.model
-            && (mm_core::joint::controller::fingerprint(&old.observation_schema)?
-                != mm_core::joint::controller::fingerprint(&release.observation_schema)?
-                || old.batch_labels != release.batch_labels)
-        {
-            return Err("changed observation encoding needs canonical history relabeling".into());
-        }
-        if release.artifact.contract_hash.as_ref()
-            != Some(&mm_core::joint::controller::fingerprint(
-                &engine.state().config.contract,
-            )?)
-        {
-            return Err("release contract identity mismatch".into());
-        }
-        release
-            .support
-            .validate_release(&release.artifact, Some(&engine.state().config.contract))?;
-        self.binding.bind_engine(engine)?;
-        let sequence = engine.replace_model_refiltered(
-            release.artifact.clone(),
-            release.initial.clone(),
-            release.initial_flow.clone(),
-            now_ns,
-            &release.support,
-            release.maximum_market_age_ns,
-        )?;
-        self.model = Some(ModelIngress {
-            initial: release.initial,
-            prior_evidence_hash: release.prior_evidence_hash,
-            support: release.support,
-            batch_labels: release.batch_labels,
-            initial_flow: release.initial_flow,
-            maximum_market_age_ns: release.maximum_market_age_ns,
-            recovery: release.recovery,
-            observation_schema: release.observation_schema,
-        });
-        Ok(sequence)
     }
-    /// The checks `replace_model` makes before the kernel is asked: the
-    /// release's admission for this mode, an unchanged observation encoding
-    /// and the bound contract.
+
     pub(crate) fn check_replacement(
         &self,
         engine: &Engine,
@@ -797,16 +853,13 @@ impl Session {
             .support
             .validate_release(&release.artifact, Some(&engine.state().config.contract))
     }
-    /// `replace_model` with the historical refilter computed outside the
-    /// single writer (`Engine::refilter_through`) and continued over every
-    /// record committed since: the kernel installs model and refiltered
-    /// posterior atomically without replaying its journal here. Every
-    /// proposal and review plan of the previous model ends with it.
+    /// Install the Learner's candidate at its verified committed cut.
     pub(crate) fn replace_model_prepared(
         &mut self,
         engine: &mut Engine,
         release: &mm_core::contracts::CheckedRelease,
         refilter: mm_core::engine::Refilter,
+        cut: (u64, [u8; 32]),
         now_ns: u64,
     ) -> Result<u64> {
         self.check_replacement(engine, release)?;
@@ -814,9 +867,9 @@ impl Session {
             return Err("prepared refilter belongs to another candidate".into());
         }
         self.binding.bind_engine(engine)?;
-        let sequence = engine.replace_model_prepared(refilter, now_ns)?;
+        let sequence = engine.replace_model_prepared(refilter, cut, now_ns)?;
+        self.invalidate_decision_jobs();
         self.model = Some(ModelIngress {
-            initial: release.initial.clone(),
             prior_evidence_hash: release.prior_evidence_hash.clone(),
             support: release.support.clone(),
             batch_labels: release.batch_labels.clone(),
@@ -881,6 +934,16 @@ impl Session {
         Ok(())
     }
     pub fn tick_model(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
+        if !self.decision_shadow {
+            let before = engine.state().sequence;
+            self.poll_decisions(engine, Some(now_ns))?;
+            if engine.state().sequence != before
+                || self.decision_jobs.get_mut().active.as_ref()
+                    .is_some_and(|active| active.sequence == before)
+            {
+                return Ok(());
+            }
+        }
         self.refresh_health(engine, now_ns)?;
         self.observe_model(engine, None, None, now_ns)?;
         self.refresh_health(engine, now_ns)
@@ -904,69 +967,6 @@ impl Session {
             }
             return Ok(());
         }
-        // A persisted posterior is evidence, not an authorization to reuse
-        // old time/queue/parameters or to throw it away and wait a fixed
-        // period from the prior. One recovery transition: verify identity
-        // and causal coverage, reconcile the actual state, refilter the
-        // recorded evidence, then reactivate atomically
-        // (`reactivate_retained`). Public Shadow can attempt it on the
-        // public stream. Account-observing and execution runs first reconcile
-        // the private history through `recover`.
-        // An interrupted retained posterior can never be reactivated (its
-        // causal history is incomplete). Public Shadow keeps the installed
-        // model and forms a new prior from current facts (final design §12:
-        // the gap is re-identified online, the rest kept), instead of
-        // staying unavailable until a new model is fitted.
-        if self.public_shadow()
-            && engine.state().model_unavailable.is_some()
-            && engine.state().retained_continuous.as_ref().is_some_and(|r| r.observation_interrupted)
-            && engine.state().authority_faults.is_empty()
-        {
-            let reason = engine.state().model_unavailable.clone()
-                .unwrap_or_else(|| "observation interrupted".into());
-            if let Err(error) = engine.apply(Event::RestartContinuousPosterior { reason, now_ns }) {
-                // Kept visible: the outage reason names why it persists.
-                let reason = format!("interrupted posterior cannot restart: {error}");
-                if engine.state().model_unavailable.as_deref() != Some(reason.as_str()) {
-                    engine.apply(Event::ModelUnavailable { reason, now_ns })?;
-                }
-            }
-        }
-        if engine.state().retained_continuous.is_some() && engine.state().continuous_state.is_none()
-        {
-            // The refilter walks the journal after the retained watermark:
-            // attempted at most once per second of kernel time, not on every
-            // market message. A failure is a reason to stay frozen (recorded
-            // as ModelUnavailable), not an error of the market feed.
-            let due = now_ns.saturating_sub(self.reactivation_attempt_ns.get()) >= 1_000_000_000;
-            let reactivated =
-                if self.public_shadow() && due && engine.state().authority_faults.is_empty() {
-                    self.reactivation_attempt_ns.set(now_ns);
-                    match self.reactivate_retained(engine, now_ns) {
-                        Ok(reactivated) => reactivated,
-                        Err(reason) => {
-                            if engine.state().model_unavailable.is_none() {
-                                engine.apply(Event::ModelUnavailable {
-                                    reason: format!(
-                                        "retained statistics cannot be reactivated: {reason}"
-                                    ),
-                                    now_ns,
-                                })?;
-                            }
-                            false
-                        }
-                    }
-                } else {
-                    false
-                };
-            if !reactivated {
-                return if self.decision_shadow {
-                    Ok(())
-                } else {
-                    engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)
-                };
-            }
-        }
         if self.fee_schedule_expired.is_some() {
             // No decision and no rewarm; resting quotes are withdrawn.
             return if self.decision_shadow {
@@ -989,26 +989,14 @@ impl Session {
             })?;
         }
         if engine.state().model_unavailable.is_some() {
-            let recoverable = engine.state().retained_continuous.is_some()
-                && (!self.account_observation
-                    || engine.state().system_health.as_ref().is_some_and(|h| h.private.is_healthy(now_ns))
-                        && engine.state().health.as_ref().is_some_and(|h| now_ns < h.valid_until_ns))
-                && engine.state().authority_faults.is_empty()
-                && !engine
-                    .state()
-                    .public_sources
-                    .values()
-                    .any(|source| source.identified_gap());
-            if !(recoverable && self.reactivate_retained(engine, now_ns)?) {
-                // Missing causal history is not a fresh prior. A verified
-                // reconstruction must reactivate the retained posterior
-                // before normal filtering.
-                return if self.decision_shadow {
-                    Ok(())
-                } else {
-                    engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)
-                };
-            }
+            // The Learner replaces the interrupted epoch after the writer
+            // settles its obligations. Until then the independent cancels
+            // continue without trying to reconstruct observations.
+            return if self.decision_shadow {
+                Ok(())
+            } else {
+                engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)
+            };
         }
         // Bootstrap lacks a book/reference/mark by construction. This is not a
         // likelihood event and must not initialize a fictional posterior.
@@ -1034,47 +1022,25 @@ impl Session {
             };
         }
         let result = (|| -> Result<()> {
-            // On a frame nothing below consumes the delivered market state
-            // unless the frame lands on the posterior's own time: the prior
-            // is formed and silence is claimed by the drained-queue timer.
-            // Building it copies the whole book, so a frame only checks that
-            // it could be built.
-            if signature.is_some() {
-                let origin = engine
-                    .state()
-                    .continuous
-                    .as_ref()
-                    .ok_or("fixed model absent")?
-                    .time_origin_ns;
-                let frame_time = mm_core::joint::belief_qvi::model_time(origin, now_ns)?;
-                if engine.state().continuous_state.is_none()
-                    || engine.state().continuous_time != Some(frame_time)
-                {
-                    return contracts::deliverable(
-                        engine.state(),
-                        now_ns,
-                        &config.support,
-                        config.maximum_market_age_ns,
-                    );
-                }
-            }
-            let received = contracts::delivered(
-                engine.state(),
-                engine
-                    .state()
-                    .continuous
-                    .as_ref()
-                    .ok_or("fixed model absent")?
-                    .time_origin_ns,
-                now_ns,
-                &config.support,
-                config.maximum_market_age_ns,
-            )?;
             let artifact = engine
                 .state()
                 .continuous
                 .as_ref()
                 .ok_or("fixed model absent")?;
+            let model_time = artifact.model_time(now_ns)?;
+            contracts::deliverable(
+                engine.state(),
+                now_ns,
+                &config.support,
+                config.maximum_market_age_ns,
+            )?;
+            // The drained-queue timer forms the prior and claims silence. A
+            // packet can schedule valuation only at the posterior's time.
+            if signature.is_some()
+                && (engine.state().continuous_state.is_none()
+                    || engine.state().continuous_time != Some(model_time)) {
+                return Ok(());
+            }
             if engine.state().continuous_state.is_none() {
                 // The prior is formed at the kernel clock, and a frame is
                 // applied later than it was received. Formed on a frame, the
@@ -1082,14 +1048,18 @@ impl Session {
                 // and their receipts would precede it. The drained-queue
                 // timer forms it instead (frames returned above): no
                 // received frame is then unapplied.
-                let initial = artifact.condition(engine.state(), &config.initial, &received)?;
+                let received = contracts::delivered(
+                    engine.state(),
+                    artifact.time_origin_ns,
+                    now_ns,
+                    &config.support,
+                    config.maximum_market_age_ns,
+                )?;
                 engine.apply(Event::ObservedPrior {
-                    initial: Box::new(initial),
                     flow_id: config.initial_flow.clone(),
                     model_hash: artifact.identity()?.1,
                     evidence_hash: config.prior_evidence_hash.clone(),
-                    received: Box::new(received.clone()),
-                    now_ns,
+                    received: Box::new(received),
                 })?;
             } else {
                 // A drained frame retains its receipt time. Do not claim
@@ -1099,7 +1069,7 @@ impl Session {
                     && engine
                         .state()
                         .continuous_time
-                        .is_some_and(|last| last < received.time)
+                        .is_some_and(|last| last < model_time)
                 {
                     let flow_id = artifact.evidence_flow(engine.state(), &config.initial_flow);
                     let coverage_complete =
@@ -1142,53 +1112,38 @@ impl Session {
             // A scheduler that cannot plan (e.g. halted with a pending order) is
             // not model evidence; the driver surfaces it on its own call.
             if engine.state().authority_faults.is_empty()
+                && (self.decision_shadow || signature.is_none())
                 && (self.decision_shadow
                     || matches!(
                         engine.next_work(now_ns, id),
                         Ok(Work::DecideContinuous { .. })
                     ))
             {
-                use crate::stage_marks::{Mark, stamp};
+                let Some(learner) = self.economic_learner.clone() else {
+                    return Ok(());
+                };
+                if self.public_shadow() && !engine.state().public_shadow_halts_clear() {
+                    return Ok(());
+                }
                 self.decision_opportunities.set(self.decision_opportunities.get().saturating_add(1));
-                if self.decision_shadow {
-                    // A latched halt or emergency leaves a public-only Core
-                    // nothing to value; a refused job would fault the model
-                    // and be retried on every event.
-                    if self.public_shadow() && !engine.state().public_shadow_halts_clear() {
-                        return Ok(());
-                    }
-                    let (next, chain_hash) = engine.chain_head();
-                    let replaced = self.shadow_jobs.borrow_mut().latest.replace(ShadowJob {
-                        state: engine.state_snapshot(),
-                        delivered: received,
-                        frame: shadow_frame,
-                        input_cut: (next.checked_sub(1).ok_or("missing Shadow input WAL cut")?, chain_hash),
+                let (next, chain_hash) = engine.chain_head();
+                let job = DecisionJob {
+                    learner,
+                    state: engine.state_snapshot(),
+                    delivery: DeliveryScope {
                         now_ns,
+                        support: config.support.clone(),
+                        maximum_market_age_ns: config.maximum_market_age_ns,
+                    },
+                    input_cut: (next.checked_sub(1).ok_or("missing economic input WAL cut")?, chain_hash),
+                    shadow: self.decision_shadow.then(|| ShadowJob {
+                        account_observation: self.account_observation,
+                        frame: shadow_frame,
                         prior_review_ns: self.shadow_review_ns.get(),
-                    });
-                    if replaced.is_some() {
-                        self.superseded_snapshots.set(self.superseded_snapshots.get().saturating_add(1));
-                    }
-                } else {
-                    self.decisions.set(self.decisions.get() + 1);
-                    let assessment = engine.state_snapshot().assess_continuous(received, now_ns)?;
-                    stamp(Mark::Qvi);
-                    let admits_send = assessment.admits_send();
-                    let deadline = assessment.compute_deadline();
-                    engine.commit_assessment(assessment)?;
-                    if deadline {
-                        self.compute_deadlines.set(self.compute_deadlines.get() + 1);
-                    }
-                    if admits_send {
-                        self.proposals.set(self.proposals.get() + 1);
-                        stamp(Mark::Proposal);
-                        stamp(Mark::Admit);
-                    } else {
-                        engine.prepare_protective_cancels(
-                            Self::cancel_ttl_ns(engine, config)?,
-                            now_ns,
-                        )?;
-                    }
+                    }),
+                };
+                if self.decision_jobs.borrow_mut().latest.replace(job).is_some() {
+                    self.superseded_snapshots.set(self.superseded_snapshots.get().saturating_add(1));
                 }
             }
             Ok(())
@@ -1240,18 +1195,6 @@ impl Session {
                 .checked_mul(1_000_000)
                 .ok_or_else(|| "health ttl overflow".into()),
         }
-    }
-    /// Starts (Some) or stops recording committed batches; returns the
-    /// previous recorder with what it collected.
-    pub fn set_observation_tap(&mut self, tap: Option<ObservationTap>) -> Option<ObservationTap> {
-        std::mem::replace(&mut self.tap, tap)
-    }
-    /// Takes the batches recorded since the last call.
-    pub fn take_tapped(&mut self) -> Vec<TappedBatch> {
-        self.tap
-            .as_mut()
-            .map(|t| std::mem::take(&mut t.batches))
-            .unwrap_or_default()
     }
     /// Production adapters use this shared boundary.
     pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
@@ -1502,21 +1445,12 @@ impl Session {
         // events can carry no canonical market or fill facts; they must not
         // collapse to the same empty signature.
         let schema = self.model.as_ref().map(|m| &m.observation_schema);
-        let schema = schema.or_else(|| self.tap.as_ref().map(|t| &t.schema));
-        let (signature, _content) = schema
-            .map(|schema| batch_content(schema, engine.state(), &frame))
-            .map_or((None, None), |(signature, content)| {
-                (Some(signature), content)
-            });
+        let signature = schema.map(|schema| batch_content(schema, engine.state(), &frame).0);
         let metadata_only = metadata_only(engine.state(), &frame)?;
         let joint = if !unsupported_query
             && !metadata_only
-            && (engine.state().continuous_joint.is_some()
-                || engine
-                    .state()
-                    .retained_continuous
-                    .as_ref()
-                    .is_some_and(|retained| retained.joint.is_some()))
+            && engine.state().continuous_joint.is_some()
+            && engine.state().model_unavailable.is_none()
             && engine.state().model_fault.is_none()
         {
             match self.joint_frame(engine.state(), &frame, signature.as_deref()) {
@@ -1524,7 +1458,7 @@ impl Session {
                 // A batch the release has no observation law for (a book
                 // snapshot after a reconnect, an invalid book, a historical
                 // trade): the release's own contract is that the posterior
-                // freezes and is re-filtered, not that the model is broken.
+                // freezes so the Learner can begin a new observation epoch.
                 Err(reason) if reason == UNRELEASED_BATCH => {
                     if engine.state().model_unavailable.is_none() {
                         engine.apply(Event::ModelUnavailable {
@@ -1542,7 +1476,6 @@ impl Session {
         } else {
             None
         };
-        let tapped_frame = self.tap.as_ref().map(|_| frame.clone());
         let shadow_frame = (self.decision_shadow && self.model.is_some() && !metadata_only && !unsupported_query)
             .then(|| ShadowFrame {
                 source: frame.source.clone(),
@@ -1560,22 +1493,6 @@ impl Session {
         crate::stage_marks::stamp(crate::stage_marks::Mark::Book);
         if private_frame {
             crate::stage_marks::stamp(crate::stage_marks::Mark::Private);
-        }
-        if let Some(tap) = &mut self.tap {
-            tap.batches.push(TappedBatch {
-                applied_state: Box::new(engine.state().clone()),
-                frame: tapped_frame.ok_or("observation tap frame missing")?,
-                training_exclusion: training_exclusion(unsupported_query, metadata_only),
-                signature: signature.clone().ok_or("observation tap schema missing")?,
-                content: _content,
-                apply_ns,
-                causal_gap: causal_gap(engine.state()),
-                record_sequence: sequence,
-                // Read with the state above: both are the kernel after its
-                // last accepted record.
-                wal_sequence: engine.chain_head().0.saturating_sub(1),
-                chain_hash: engine.chain_head().1,
-            });
         }
         if metadata_only || unsupported_query {
             self.refresh_health(engine, apply_ns)?;
@@ -1690,6 +1607,29 @@ impl Session {
         connection: Option<u32>,
         wall_time_ns: Option<u64>,
     ) -> Result<Option<u64>> {
+        self.public_sampled_provenance_at(
+            engine,
+            raw,
+            receive_ns,
+            apply_ns,
+            connection,
+            wall_time_ns,
+            None,
+        )
+    }
+    pub(crate) fn public_sampled_provenance_at(
+        &mut self,
+        engine: &mut Engine,
+        raw: &[u8],
+        receive_ns: u64,
+        apply_ns: u64,
+        connection: Option<u32>,
+        wall_time_ns: Option<u64>,
+        sampled_receive_ns: Option<u64>,
+    ) -> Result<Option<u64>> {
+        if sampled_receive_ns.is_some_and(|sampled| sampled > receive_ns) {
+            return Err("sampled public receive time exceeds the ordered receipt time".into());
+        }
         self.binding.bind_engine(engine)?;
         if let Some(connection) = connection {
             if self
@@ -1828,6 +1768,7 @@ impl Session {
             for fact in &mut frame.facts {
                 if let mm_core::input::Fact::PublicObservation(observation) = fact {
                     observation.connection = connection;
+                    observation.sampled_receive_ns = sampled_receive_ns;
                     observation.environment = connection.map(|_| {
                         match self.binding.environment {
                             crate::Environment::Live => "live",
@@ -1927,13 +1868,13 @@ impl Session {
         result
     }
     fn private_facts(
-        &mut self,
+        &self,
         state: &mm_core::engine::State,
         evidence: &private::PrivateEvidence,
         receive_ns: u64,
-    ) -> Result<(Vec<mm_core::input::Fact>, usize)> {
+    ) -> Result<private::FillBatch> {
         let v = evidence.raw.get("data").unwrap_or(&evidence.raw);
-        let (mut facts, external) = self.fills.facts(&self.binding, state, evidence)?;
+        let mut batch = self.fills.stage(&self.binding, state, evidence)?;
         // Keep the terminal in the very same canonical/WAL transaction as
         // its last TRADE. The joint law consumes one notification, not two
         // independent hazards; the ledger still books only the actual fill.
@@ -1959,10 +1900,14 @@ impl Session {
                         return Err("terminal side conflicts with managed order".into());
                     }
                     let mut receipts = state.commands.iter().filter_map(|(&command_id, intent)| {
-                        if !matches!(
-                            intent.command.action,
-                            Action::Reduce { .. } | Action::Post { .. } | Action::Cancel { .. }
-                        ) {
+                        let targets_order = match &intent.command.action {
+                            Action::Post { key, .. } | Action::Cancel { key } => key.id == id,
+                            Action::Reduce { .. } => command_id == id,
+                            Action::Amend { .. } => false,
+                        };
+                        if !targets_order
+                            || !matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
+                        {
                             return None;
                         }
                         crate::reconcile::private_terminal_receipt(
@@ -2000,7 +1945,7 @@ impl Session {
                             receipt.outcome = ReceiptOutcome::Rejected;
                         }
                     }
-                    facts.push(mm_core::input::Fact::OrderTerminal {
+                    batch.facts.push(mm_core::input::Fact::OrderTerminal {
                         order: mm_core::joint::market::OrderKey {
                             id,
                             generation: managed.generation,
@@ -2013,7 +1958,7 @@ impl Session {
                 }
             }
         }
-        Ok((facts, external))
+        Ok(batch)
     }
     fn private_inner(
         &mut self,
@@ -2028,13 +1973,16 @@ impl Session {
         let v = evidence.raw.get("data").unwrap_or(&evidence.raw);
         let source = v["e"].as_str().ok_or("missing private event")?;
         let source = format!("private/{}", source.trim_end_matches("_snapshot"));
-        let mut next = self.clone();
-        let (facts, external) = next.private_facts(engine.state(), &evidence, receive_ns)?;
+        let private::FillBatch {
+            facts,
+            external,
+            new_identities,
+        } = self.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = v["e"].as_str();
         let paired_account = event == Some("ACCOUNT_UPDATE")
-            && v["T"].as_u64().is_some_and(|t| Some(t) == next.last_managed_trade_ms)
+            && v["T"].as_u64().is_some_and(|t| Some(t) == self.last_managed_trade_ms)
             && crate::binance_account::corroborates_fill(&self.binding, engine.state(), v).unwrap_or(false);
-        next.last_managed_trade_ms = evidence.fills.first()
+        let last_managed_trade_ms = evidence.fills.first()
             .filter(|f| external == 0 && f.fee.is_some() && evidence.fills.len() == 1)
             .map(|f| f.event_ms);
         // The fill classifier cannot see an external resting order before its
@@ -2135,22 +2083,19 @@ impl Session {
         };
         let source = frame.source.clone();
         let evidence_hash = frame.evidence_hash.clone();
-        let result = next.canonical(engine, frame, apply_ns);
+        let result = self.canonical(engine, frame, apply_ns);
         let committed = engine
             .state()
             .source_sequences
             .get(&source)
             .is_some_and(|(s, h)| *s == sequence && *h == evidence_hash);
         if committed {
-            next.last_private_transport_ns = receive_ns;
-            *self = next.clone();
+            // A post-commit model or health error cannot roll back the facts.
+            self.fills.commit(new_identities);
+            self.last_managed_trade_ms = last_managed_trade_ms;
+            self.last_private_transport_ns = receive_ns;
         }
-        let seq = result?;
-        // Account/order changes and event-specific halts were risk-locked
-        // before the model-facing canonical frame.
-        next.last_private_transport_ns = receive_ns;
-        *self = next;
-        Ok(seq)
+        result
     }
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
         self.binding.bind_engine(engine)?;
@@ -2257,8 +2202,11 @@ impl Session {
         now_ns: u64,
     ) -> Result<u64> {
         self.binding.bind_engine(engine)?;
-        let mut registry = self.fills.clone();
-        let (mut facts, external) = registry.facts(&self.binding, engine.state(), evidence)?;
+        let private::FillBatch {
+            mut facts,
+            external,
+            new_identities,
+        } = self.fills.stage(&self.binding, engine.state(), evidence)?;
         facts.extend(extra);
         let source = "private/history";
         let sequence = engine
@@ -2268,7 +2216,7 @@ impl Session {
             .map_or(Ok(1), |s| {
                 s.0.checked_add(1).ok_or("history sequence overflow")
             })?;
-        let sequence = self.apply_frame(
+        let result = self.apply_frame(
             engine,
             Frame {
                 epoch: 1,
@@ -2285,7 +2233,16 @@ impl Session {
             },
             now_ns,
             false,
-        )?;
+        );
+        let committed = engine
+            .state()
+            .source_sequences
+            .get(source)
+            .is_some_and(|(accepted, hash)| *accepted == sequence && *hash == evidence.evidence_hash);
+        if committed {
+            self.fills.commit(new_identities);
+        }
+        let sequence = result?;
         // As on the stream: the reconciliation that follows decides whether
         // the account still agrees with the ledger.
         let sequence = if external > 0 {
@@ -2295,7 +2252,6 @@ impl Session {
         } else {
             sequence
         };
-        self.fills = registry;
         Ok(sequence)
     }
     /// Preserve the original posterior before a query changes canonical facts.
@@ -2382,275 +2338,6 @@ impl Session {
         }
         halts
     }
-    /// Rebuild the retained information state from the exact Core journal
-    /// suffix and reactivate it only when that suffix contains no unresolved
-    /// causal gap. This is a deterministic recovery path, not a time-based
-    /// rewarm and not a reset to the release prior.
-    fn reactivate_retained(&self, engine: &mut Engine, now_ns: u64) -> Result<bool> {
-        if engine.state().model_fault.is_some() {
-            return Ok(false);
-        }
-        let Some(retained) = engine.state().retained_continuous.clone() else {
-            return Ok(false);
-        };
-        if retained.observation_interrupted {
-            return Ok(false);
-        }
-        let Some(config) = self.model.clone() else {
-            return Ok(false);
-        };
-        let Some(filtered) = retained.filtered_sources.clone() else {
-            return Ok(false);
-        };
-        if engine
-            .state()
-            .public_sources
-            .values()
-            .any(|source| source.identified_gap())
-        {
-            return Ok(false);
-        }
-        let artifact = engine
-            .state()
-            .continuous
-            .clone()
-            .ok_or("retained statistics lack installed artifact")?;
-        if artifact.identity()?.0 != retained.artifact_sha256 {
-            return Err("retained statistics belong to another artifact".into());
-        }
-        let base_state_sequence = filtered.core_sequence;
-        // This pass must finish before the first receive: otherwise even a
-        // later refusal has already treated a missing interval as survival.
-        if recovery_history_problem(engine, base_state_sequence, true)?.is_some() {
-            if !self.decision_shadow {
-                engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, &config)?, now_ns)?;
-            }
-            return Ok(false);
-        }
-        self.reactivate_joint(engine, &retained, &config, now_ns)
-    }
-
-    fn reactivate_joint(
-        &self,
-        engine: &mut Engine,
-        retained: &mm_core::engine::RetainedContinuous,
-        config: &ModelIngress,
-        now_ns: u64,
-    ) -> Result<bool> {
-        let filtered = retained
-            .filtered_sources
-            .as_ref()
-            .ok_or("joint recovery lacks watermark")?;
-        let original = retained
-            .joint
-            .clone()
-            .ok_or("joint recovery lost latent delivery state")?;
-        let mut scratch: Option<mm_core::engine::State> = None;
-        let base = engine.visit_state_history_after(
-            filtered.core_sequence,
-            |_, before, event, after| {
-                let mut context = after.clone();
-                let (posterior, information, time, flow, likelihood, batch_time, resources) = match &scratch {
-                    Some(old) => (
-                        old.continuous_joint.clone(),
-                        old.continuous_state.clone(),
-                        old.continuous_time,
-                        old.continuous_flow.clone(),
-                        old.continuous_likelihood.clone(),
-                        old.continuous_batch_time,
-                        old.continuous_resources.clone(),
-                    ),
-                    None => (
-                        Some(original.clone()),
-                        Some(retained.information.clone()),
-                        Some(retained.model_time),
-                        retained.active_flow.clone(),
-                        retained.likelihood.clone(),
-                        retained.batch_time,
-                        retained.risk_resources.clone(),
-                    ),
-                };
-                context.continuous_joint = posterior;
-                context.continuous_state = information;
-                context.continuous_time = time;
-                context.continuous_flow = flow;
-                context.continuous_likelihood = likelihood;
-                context.continuous_batch_time = batch_time;
-                context.continuous_resources = resources;
-                context.model_unavailable = None;
-                context.model_fault = None;
-                context.retained_continuous = None;
-                match event {
-                    Event::EvidenceApplied {
-                        frame,
-                        joint: Some(input),
-                        ..
-                    } => {
-                        context.apply_joint_evidence(input, frame.receive_ns)?;
-                    }
-                    Event::EvidenceApplied {
-                        frame, joint: None, ..
-                    }
-                    | Event::EvidenceFrame(frame) => {
-                        if !frame.facts.iter().all(|f| {
-                            matches!(
-                                f,
-                                mm_core::input::Fact::PublicObservation(_)
-                                    | mm_core::input::Fact::AuthorityObservation(_)
-                            )
-                        }) {
-                            let mut content = observation::content(before, &frame.facts)?;
-                            if frame.source.starts_with("private/") {
-                                content.kinds = if content.kinds.is_empty() {
-                                    frame.source.clone()
-                                } else {
-                                    format!("{}+{}", frame.source, content.kinds)
-                                };
-                            }
-                            let signature = config.observation_schema.signature(&content);
-                            let input = self.joint_frame(before, frame, Some(&signature))?;
-                            context.apply_joint_evidence(&input, frame.receive_ns)?;
-                        }
-                    }
-                    Event::JointEvidence {
-                        observation,
-                        now_ns,
-                    } => context.apply_joint_evidence(observation, *now_ns)?,
-                    Event::ContinuousDecision { .. } | Event::SafeExit { .. } => {
-                        // A recorded reset includes its conditioned measure,
-                        // wealth and resources. Reuse the complete result only
-                        // from the identical same-release filtering prefix.
-                        use mm_core::joint::controller::fingerprint;
-                        let recorded_prefix = (
-                            &before.continuous_joint,
-                            &before.continuous_state,
-                            before.continuous_time,
-                            &before.continuous_flow,
-                            &before.continuous_likelihood,
-                            &before.continuous_resources,
-                            before.continuous_batch_time,
-                        );
-                        let rebuilt_prefix = (
-                            &context.continuous_joint,
-                            &context.continuous_state,
-                            context.continuous_time,
-                            &context.continuous_flow,
-                            &context.continuous_likelihood,
-                            &context.continuous_resources,
-                            context.continuous_batch_time,
-                        );
-                        if matches!(event, Event::SafeExit { exit, .. } if exit.disposal.is_none())
-                            || fingerprint(&recorded_prefix)? != fingerprint(&rebuilt_prefix)?
-                        {
-                            return Err(
-                                "retained recovery changes the recorded action's filtered measure or resources".into(),
-                            );
-                        }
-                        context.continuous_joint = after.continuous_joint.clone();
-                        context.continuous_state = after.continuous_state.clone();
-                        context.continuous_time = after.continuous_time;
-                        context.continuous_flow = after.continuous_flow.clone();
-                        context.continuous_likelihood = after.continuous_likelihood.clone();
-                        context.continuous_resources = after.continuous_resources.clone();
-                        context.continuous_batch_time = after.continuous_batch_time;
-                        if context.continuous_joint.is_none() {
-                            return Err("historical action loses joint state".into());
-                        }
-                    }
-                    _ => {}
-                }
-                scratch = Some(context);
-                Ok(())
-            },
-        )?;
-        if mm_core::joint::controller::fingerprint(&base.continuous_joint)?
-            != mm_core::joint::controller::fingerprint(&Some(original.clone()))?
-        {
-            return Err("joint recovery watermark does not name retained posterior".into());
-        }
-        let mut context = engine.state().clone();
-        if let Some(filter) = scratch {
-            context.continuous_joint = filter.continuous_joint;
-            context.continuous_state = filter.continuous_state;
-            context.continuous_time = filter.continuous_time;
-            context.continuous_flow = filter.continuous_flow;
-            context.continuous_likelihood = filter.continuous_likelihood;
-            context.continuous_batch_time = filter.continuous_batch_time;
-            context.continuous_resources = filter.continuous_resources;
-        } else {
-            context.continuous_joint = Some(original);
-            context.continuous_state = Some(retained.information.clone());
-            context.continuous_time = Some(retained.model_time);
-            context.continuous_flow = retained.active_flow.clone();
-            context.continuous_likelihood = retained.likelihood.clone();
-            context.continuous_batch_time = retained.batch_time;
-            context.continuous_resources = retained.risk_resources.clone();
-        }
-        context.model_unavailable = None;
-        context.model_fault = None;
-        context.retained_continuous = None;
-        if context.continuous_time.is_some_and(|t| {
-            context
-                .continuous
-                .as_ref()
-                .is_some_and(|artifact| artifact.model_time(now_ns).is_ok_and(|now| t < now))
-        }) {
-            let coverage_complete = context.system_health.as_ref().is_some_and(|h| {
-                h.book.is_healthy(now_ns)
-                    && h.trade.is_healthy(now_ns)
-                    && (self.public_shadow() || h.private.is_healthy(now_ns))
-            });
-            context.apply_joint_evidence(
-                &mm_core::input::JointFrame {
-                    observation: mm_core::joint::belief_qvi::JointObservation::NoMessage {
-                        receive_ns: now_ns,
-                        coverage_complete,
-                    },
-                    flow_id: context
-                        .continuous_flow
-                        .clone()
-                        .ok_or("recovery flow missing")?,
-                    support: config.support.clone(),
-                    maximum_market_age_ns: config.maximum_market_age_ns,
-                },
-                now_ns,
-            )?;
-        }
-        let artifact = context
-            .continuous
-            .clone()
-            .ok_or("recovery artifact absent")?;
-        let information = context
-            .continuous_state
-            .clone()
-            .ok_or("recovery information absent")?;
-        let resources = artifact
-            .model
-            .risk_budgets
-            .iter()
-            .map(|b| information.coordinates[b.axis])
-            .collect();
-        let current = engine.state();
-        engine.apply(Event::ReactivateContinuous {
-            artifact_sha256: retained.artifact_sha256.clone(),
-            information: Box::new(information),
-            joint: context.continuous_joint.map(Box::new),
-            model_time: context.continuous_time.ok_or("recovery time absent")?,
-            batch_time: context.continuous_batch_time,
-            filtered_sources: Box::new(mm_core::engine::FilteredSources {
-                core_sequence: current.sequence,
-                source_sequences: current.source_sequences.clone(),
-                public_sources: current.public_sources.clone(),
-            }),
-            risk_resources: resources,
-            likelihood: context.continuous_likelihood,
-            active_flow: context.continuous_flow.ok_or("recovery flow absent")?,
-            execution_signature: artifact.execution_signature(current)?,
-            now_ns,
-        })?;
-        Ok(true)
-    }
-
     pub fn recover(
         &self,
         engine: &mut Engine,
@@ -2658,7 +2345,6 @@ impl Session {
         orders: &[crate::private::Order],
     ) -> Result<mm_core::recovery::Report> {
         let snapshot = crate::reconcile::snapshot(&self.binding, engine.state(), coverage, orders)?;
-        let completed_ns = snapshot.completed_ns;
         self.binding.bind_engine(engine)?;
         engine.apply(Event::Reconciliation(Box::new(snapshot)))?;
         let report = engine
@@ -2675,7 +2361,6 @@ impl Session {
                     })?;
                 }
             }
-            self.reactivate_retained(engine, completed_ns)?;
         }
         Ok(report)
     }

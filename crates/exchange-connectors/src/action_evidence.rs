@@ -5,7 +5,7 @@ use crate::Result;
 use mm_core::{
     engine::{Engine, Event, Receipt, ReceiptOutcome, State},
     input::{Fact, Frame, PublicStream},
-    joint::{control::Action, controller, qvi::Choice, qvi_runtime::ActionEvidenceSummary},
+    joint::{control::Action, controller, qvi::Choice},
     journal::{Journal, TailPolicy},
     orders::Pending,
 };
@@ -17,12 +17,12 @@ use std::{
 
 pub mod coverage;
 pub mod dispatch;
+pub mod operating;
 pub mod paired_coverage;
-pub mod paired_calibration;
 mod settled_cycle;
 pub use settled_cycle::{FrozenPair, InitialExposure, Outcome as SettledCycleOutcome, UnsettledPair};
 
-pub const FORMAT: &str = "mm-action-evidence-v9";
+pub const FORMAT: &str = "mm-action-evidence-v14";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrivateFillSource {
@@ -211,7 +211,7 @@ pub struct FillEvidence {
 #[serde(deny_unknown_fields)]
 pub struct Dataset {
     pub format: String,
-    /// Present in v9, including a genuinely empty frozen cut.
+    /// Present in the current format, including a genuinely empty frozen cut.
     pub decision_scopes: Option<BTreeMap<u64, coverage::DecisionScope>>,
     pub p2_evidence: Option<coverage::Report>,
     pub wal_path: String,
@@ -1289,7 +1289,7 @@ pub(crate) fn advance_from_bookmarks<'p>(
                 wal,
                 maximum_record_bytes,
                 cut,
-                chain_hash,
+                Some(chain_hash),
                 &mut wal_position,
                 &mut record,
             )?,
@@ -1348,7 +1348,6 @@ pub struct QualificationPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Score {
-    pub evidence_summary: Option<ActionEvidenceSummary>,
     pub source_artifact_sha256: String,
     pub mode: usize,
     pub action_id: String,
@@ -1361,7 +1360,6 @@ pub struct Score {
     pub freeze_ns: Option<u64>,
     /// Historical observed mark-relative loss only. Never a future loss bound.
     pub worst_holdout_loss_atoms: Option<i128>,
-    pub future_loss_bound_atoms: Option<i128>,
     pub components: Vec<ComponentReport>,
     pub refusal: Option<String>,
 }
@@ -1390,93 +1388,8 @@ pub struct ComponentReport {
     pub train_outcome_counts: Vec<u64>,
     pub holdout_outcome_counts: Vec<u64>,
     pub outcome_classes: Vec<String>,
-    /// Empirical training-only predictor versus declared uniform categories.
-    /// These probabilities were NOT frozen by the source model before trade.
-    pub diagnostic_comparison: Option<BoundedScoreComparison>,
     pub status: String,
     pub unknown_reasons: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BoundedScoreComparison {
-    pub prediction_sha256: String,
-    pub baseline_sha256: String,
-    pub train_probabilities: Vec<f64>,
-    pub baseline_probabilities: Vec<f64>,
-    pub n: u64,
-    pub mean_brier_score_gain: f64,
-    /// Simultaneous, fixed-n conditional Hoeffding bound. Gain is in [-1,1].
-    pub within_support_familywise_alpha: f64,
-    pub component_alpha: f64,
-    pub martingale_radius: f64,
-    pub conditional_mean_gain_lower: f64,
-    pub conditional_mean_gain_upper: f64,
-    pub prospective_contract_verified: bool,
-    pub scope: String,
-}
-
-fn brier(probability: &[f64], outcome: usize) -> Result<f64> {
-    if probability.len() < 2
-        || outcome >= probability.len()
-        || probability
-            .iter()
-            .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
-        || (probability.iter().sum::<f64>() - 1.0).abs() > 1e-12
-    {
-        return Err("invalid categorical score probability or outcome".into());
-    }
-    Ok(0.5
-        * probability
-            .iter()
-            .enumerate()
-            .map(|(index, p)| (p - if index == outcome { 1.0 } else { 0.0 }).powi(2))
-            .sum::<f64>())
-}
-
-/// Evaluates a bounded proper score with its conditional concentration bound.
-/// For gains D_i in [-1,1], conditional Hoeffding and a union bound give
-/// |mean(D_i-E[D_i|past])| <= sqrt(2 log(2/alpha)/n).
-/// This controls the average conditional mean on the evaluated observations,
-/// NOT a future unconditional mean, amount of wealth, or tail loss. Claiming
-/// coverage also needs a prospectively fixed sample/alpha, predictable forecasts
-/// and selection, and a nested filtration; the current WAL does not prove them.
-fn compare_categories(train: &[u64], holdout: &[usize]) -> Result<Option<BoundedScoreComparison>> {
-    let total: u64 = train.iter().sum();
-    if total == 0 || holdout.is_empty() {
-        return Ok(None);
-    }
-    let k = train.len();
-    let probabilities: Vec<_> = train
-        .iter()
-        .map(|n| (*n as f64 + 0.5) / (total as f64 + 0.5 * k as f64))
-        .collect();
-    let baseline = vec![1.0 / k as f64; k];
-    let gains = holdout
-        .iter()
-        .map(|outcome| Ok(brier(&baseline, *outcome)? - brier(&probabilities, *outcome)?))
-        .collect::<Result<Vec<f64>>>()?;
-    // Six prespecified component diagnostics; this is a reporting convention,
-    // not evidence that the evaluation contract preceded the observations.
-    let familywise_alpha = 0.05;
-    let component_alpha = familywise_alpha / 6.0;
-    let radius = (2.0_f64 * (2.0_f64 / component_alpha).ln() / gains.len() as f64).sqrt();
-    let mean = gains.iter().sum::<f64>() / gains.len() as f64;
-    Ok(Some(BoundedScoreComparison {
-        prediction_sha256: controller::fingerprint(&("training_only_jeffreys_categorical_v1", train, &probabilities))?,
-        baseline_sha256: controller::fingerprint(&("declared_uniform_categories_v1", &baseline))?,
-        train_probabilities: probabilities,
-        baseline_probabilities: baseline,
-        n: gains.len() as u64,
-        mean_brier_score_gain: mean,
-        within_support_familywise_alpha: familywise_alpha,
-        component_alpha,
-        martingale_radius: radius,
-        conditional_mean_gain_lower: (mean - radius).max(-1.0),
-        conditional_mean_gain_upper: (mean + radius).min(1.0),
-        prospective_contract_verified: false,
-        scope: "NumericallyChecked diagnostic only: empirical training predictor; probability-category score, not original artifact validation. Conditional bound assumes predictable forecasts and inclusion, fixed n/alpha before outcomes, complete observation and nested filtration. No future distribution, economic advantage or loss bound is inferred.".into(),
-    }))
 }
 
 fn outcome_classes(component: Component) -> Vec<String> {
@@ -1603,7 +1516,6 @@ fn component_report(
     let classes = outcome_classes(component);
     let mut train_counts = vec![0; classes.len()];
     let mut holdout_counts = vec![0; classes.len()];
-    let mut holdout_outcomes = Vec::new();
     for row in train {
         if let Some(outcome) = component_outcome(row, component)? {
             train_counts[outcome] += 1;
@@ -1612,7 +1524,6 @@ fn component_report(
     for row in holdout {
         if let Some(outcome) = component_outcome(row, component)? {
             holdout_counts[outcome] += 1;
-            holdout_outcomes.push(outcome);
         }
     }
     let train_samples = train_counts.iter().sum();
@@ -1667,7 +1578,6 @@ fn component_report(
         holdout_samples,
         train_fills,
         holdout_fills,
-        diagnostic_comparison: compare_categories(&train_counts, &holdout_outcomes)?,
         train_outcome_counts: train_counts,
         holdout_outcome_counts: holdout_counts,
         outcome_classes: classes,
@@ -1676,29 +1586,9 @@ fn component_report(
     })
 }
 
-/// Report component-specific, out-of-time descriptive comparisons. No amount
-/// of success on a marginal endpoint comparison can create action economics.
-/// Each exact causal support is separate; training labels crossing the first
-/// held-out decision are purged, and overlapping held-out intervals reported.
-/// The post-Attempt next-observation forecasts are retained separately from
-/// these maturity endpoint labels. Their horizons and observation measures are
-/// not interchangeable; a future risk certificate remains a separate contract.
-pub fn score(
-    dataset: &Dataset,
-    holdout_fraction: f64,
-    plan: &QualificationPlan,
-) -> Result<Vec<Score>> {
-    score_with_coverage(dataset, holdout_fraction, plan).map(|(scores, _)| scores)
-}
-
-pub(crate) fn score_with_coverage(
-    dataset: &Dataset,
-    holdout_fraction: f64,
-    plan: &QualificationPlan,
-) -> Result<(Vec<Score>, coverage::Report)> {
-    score_release(dataset, holdout_fraction, plan).map(|(scores, coverage, _)| (scores, coverage))
-}
-
+/// Report endpoint coverage by causal support and preserve the frozen
+/// wealth observations. Training labels that cross the holdout cut are
+/// excluded and overlapping held-out intervals are reported.
 pub(crate) fn score_release(
     dataset: &Dataset,
     holdout_fraction: f64,
@@ -1798,7 +1688,6 @@ pub(crate) fn score_release(
         .map(|component| component_report(component, &support_sha256, &train, holdout))
         .collect::<Result<_>>()?;
         scores.push(Score {
-            evidence_summary: None,
             source_artifact_sha256,
             mode,
             action_id,
@@ -1810,7 +1699,6 @@ pub(crate) fn score_release(
             overlapping_holdout_samples,
             freeze_ns,
             worst_holdout_loss_atoms: worst_loss,
-            future_loss_bound_atoms: None,
             components,
             refusal: Some(reasons.join("; ")),
         });

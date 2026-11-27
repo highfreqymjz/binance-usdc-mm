@@ -37,7 +37,10 @@ impl PublicTrade {
     pub(crate) fn native_range(&self) -> Result<(u64, u64)> {
         self.trade_ids
             .filter(|(first, last)| {
-                first <= last && self.price > 0 && self.quantity > 0 && matches!(self.side, -1 | 1)
+                first <= last
+                    && self.price > 0
+                    && self.quantity > 0
+                    && matches!(self.side, -1 | 1)
             })
             .ok_or_else(|| "invalid canonical aggregate trade payload".into())
     }

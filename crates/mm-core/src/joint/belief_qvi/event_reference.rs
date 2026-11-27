@@ -1,38 +1,26 @@
 //! Persist the source of an in-flight delivery independently of row order.
 use super::{CommandCompletionBinding, JointLaw, PhysicalEventBinding, SweepQuantity};
-use crate::{Result, joint::parametric::CatalogState};
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
 
-/// Current snapshots keep only the stable source signature. Older snapshots
-/// serialized the full execution state in this field.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum EventSource {
-    Signature(Arc<str>),
-    Execution(Arc<CatalogState>),
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalEventAddress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<EventSource>,
+    pub source: Option<Arc<str>>,
     pub flow: String,
     pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    delivery: Option<DeliveryMark>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    execution: Option<ExecutionFacts>,
+    delivery: DeliveryMark,
+    execution: ExecutionFacts,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeliveryMark {
-    public_label: Option<String>,
     sweep: Option<SweepQuantity>,
     completion: Option<CommandCompletionBinding>,
 }
@@ -85,7 +73,6 @@ impl ExecutionFacts {
 }
 
 pub(super) struct DeliveryView<'a> {
-    pub public_label: Option<&'a str>,
     pub sweep: Option<SweepQuantity>,
     pub completion: Option<&'a CommandCompletionBinding>,
 }
@@ -126,50 +113,51 @@ impl AddressCache {
 }
 
 impl PhysicalEventAddress {
-    fn new(source: Option<EventSource>, row: &PhysicalEventBinding, execution: ExecutionFacts) -> Self {
+    fn new(
+        source: Option<Arc<str>>,
+        row: &PhysicalEventBinding,
+        sweep: Option<SweepQuantity>,
+        execution: ExecutionFacts,
+    ) -> Self {
         Self {
             source,
-            execution: Some(execution),
+            execution,
             flow: row.flow.clone(),
             label: row.label.clone(),
-            delivery: Some(DeliveryMark {
-                public_label: row.public_label.clone(),
-                sweep: row.sweep,
+            delivery: DeliveryMark {
+                sweep,
                 completion: row.completion.clone(),
-            }),
+            },
         }
     }
 }
 
-impl JointLaw {
-    pub(super) fn delivery_mark<'a>(
-        &'a self,
-        reference: &'a PhysicalEventReference,
-    ) -> Result<DeliveryView<'a>> {
-        if let Some(mark) = &reference.0.delivery {
-            return Ok(DeliveryView {
-                public_label: mark.public_label.as_deref(),
-                sweep: mark.sweep,
-                completion: mark.completion.as_ref(),
-            });
+impl PhysicalEventReference {
+    pub(super) fn delivery_mark(&self) -> DeliveryView<'_> {
+        DeliveryView {
+            sweep: self.0.delivery.sweep,
+            completion: self.0.delivery.completion.as_ref(),
         }
-        let (_, row) = self.resolve_event(reference)?;
-        Ok(DeliveryView {
-            public_label: row.public_label.as_deref(),
-            sweep: row.sweep,
-            completion: row.completion.as_ref(),
-        })
     }
 
-    pub(super) fn sweep_reference(&self, row: &PhysicalEventBinding) -> Result<PhysicalEventReference> {
-        let sweep = row.sweep.ok_or("FIFO notification lacks its public mark")?;
+    pub(super) fn execution_facts(&self) -> &ExecutionFacts {
+        &self.0.execution
+    }
+}
+
+impl JointLaw {
+    pub(super) fn sweep_reference(
+        &self,
+        row: &PhysicalEventBinding,
+        sweep: SweepQuantity,
+    ) -> Result<PhysicalEventReference> {
         let legs = row.fill_legs.iter().map(|leg| FillFact {
             side: -sweep.side,
             quantity_atoms: leg.quantity_atoms,
             price_offset_atoms: leg.price_offset_atoms,
         }).collect();
         Ok(PhysicalEventReference(Arc::new(PhysicalEventAddress::new(
-            None, row, ExecutionFacts { legs, completion: None },
+            None, row, Some(sweep), ExecutionFacts { legs, completion: None },
         ))))
     }
 
@@ -189,38 +177,15 @@ impl JointLaw {
             .cloned()
             .unwrap_or_else(|| mode.signature.as_str().into());
         let address = Arc::new(PhysicalEventAddress::new(
-            Some(EventSource::Signature(source)),
+            Some(source),
             row,
+            None,
             ExecutionFacts::from_row(self, row)?,
         ));
         Ok(PhysicalEventReference(match cell {
             Some(cell) => cell.get_or_init(|| address).clone(),
             None => address,
         }))
-    }
-
-    pub(super) fn execution_facts<'a>(
-        &self,
-        reference: &'a PhysicalEventReference,
-    ) -> Result<std::borrow::Cow<'a, ExecutionFacts>> {
-        if let Some(facts) = &reference.0.execution {
-            return Ok(std::borrow::Cow::Borrowed(facts));
-        }
-        let (_, row) = self.resolve_event(reference)?;
-        Ok(std::borrow::Cow::Owned(ExecutionFacts::from_row(
-            self, row,
-        )?))
-    }
-
-    pub(crate) fn required_delivery_source(
-        &self,
-        reference: &PhysicalEventReference,
-    ) -> Result<Option<usize>> {
-        if reference.0.execution.is_some() && reference.0.delivery.is_some() {
-            Ok(None)
-        } else {
-            Ok(Some(self.resolve_event(reference)?.1.mode))
-        }
     }
 
     pub(crate) fn mode_for_signature(&self, signature: &str) -> Option<usize> {
@@ -231,36 +196,5 @@ impl JointLaw {
                 .iter()
                 .position(|mode| mode.signature == signature),
         }
-    }
-
-    pub(crate) fn resolve_event(
-        &self,
-        reference: &PhysicalEventReference,
-    ) -> Result<(usize, &PhysicalEventBinding)> {
-        let address = &reference.0;
-        let mode = match address.source.as_ref().ok_or("physical event has no catalog row")? {
-            EventSource::Signature(signature) => self
-                .mode_for_signature(signature)
-                .ok_or("pending physical event signature absent")?,
-            EventSource::Execution(source) => {
-                let mut modes = self.transport_destinations(source);
-                let mode = modes.next().ok_or("pending physical event source absent")?;
-                if modes.next().is_some() {
-                    return Err("pending physical event source is ambiguous".into());
-                }
-                mode
-            }
-        };
-        let (index, row) = self
-            .physical_event(mode, &address.flow, &address.label)
-            .ok_or("pending physical event address absent")?;
-        if let Some(mark) = &address.delivery
-            && (mark.public_label != row.public_label
-                || mark.sweep != row.sweep
-                || mark.completion != row.completion)
-        {
-            return Err("pending delivery mark differs from the physical event".into());
-        }
-        Ok((index, row))
     }
 }

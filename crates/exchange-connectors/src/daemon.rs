@@ -112,14 +112,16 @@ fn emit_shadow_evaluations(
         let source = evaluation.frame.as_ref();
         let mut diagnostic = json!({
             "engine_sequence": evaluation.sequence,
-            "evaluation_kind": "public_shadow_qvi",
+            "evaluation_kind": if evaluation.account_observation { "account_shadow_qvi" } else { "public_shadow_qvi" },
+            "first_blocker": evaluation.first_blocker,
+            "learner_evaluation": true,
+            "account_observation": evaluation.account_observation,
             "input_wal_sequence": evaluation.input_cut.0,
             "input_wal_chain_sha256": mm_core::journal::hex(&evaluation.input_cut.1),
             "model_epoch": evaluation.model_epoch,
             "joint_kernel_version": release.map(|r| &r.joint_kernel_version),
             "evaluated_ns": evaluation.evaluated_ns,
             "decision_elapsed_ns": evaluation.decision_elapsed_ns,
-            "decision_work": evaluation.work,
             "decision_stages": evaluation.stages,
             "prior_review_ns": evaluation.prior_review_ns,
             "scheduled_review_ns": evaluation.scheduled_review_ns,
@@ -170,7 +172,6 @@ fn emit_shadow_evaluations(
         diagnostic["expires_ns"] = json!(proposal.expires_ns);
         diagnostic["choice"] = json!(format!("{:?}", decision.choice));
         diagnostic["information_state"] = json!(decision.state);
-        diagnostic["chosen_executable_lower"] = json!(decision.error_report.chosen_executable_lower);
         diagnostic["full_horizon_path_risk"] = json!(decision.error_report.full_horizon_path_risk);
         diagnostic["value"] = json!(decision.value);
         diagnostic["continuation_value"] = json!(decision.continuation_value);
@@ -242,18 +243,7 @@ fn emit_shadow_evaluations(
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
-    #[serde(default)]
-    pub model_release: Option<mm_core::contracts::ModelRelease>,
-    /// The release in its own file, named by sha256 ([`ReleaseFile`]):
-    /// [`load`] reads it under its own byte bound, checks the hash and
-    /// fills `model_release`. The service config then stays small
-    /// whatever the size of the value function. Exclusive with an inline
-    /// `model_release`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_release_file: Option<ReleaseFile>,
-    /// The service builds, activates, retires and rebuilds its own model
-    /// from committed real evidence (`model_lifecycle`). Exclusive with a
-    /// supplied `model_release`: an instance has one source of its model.
+    /// The independent Learner builds releases from committed real evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_lifecycle: Option<crate::model_lifecycle::Policy>,
     /// Public market learning by the independent learner process
@@ -1206,10 +1196,10 @@ pub fn validate_execution_freshness(
     }
     match maximum_market_age_ns {
         None if !execution.emergency_only => {
-            Err("execution that may quote requires model_release.maximum_market_age_ns".into())
+            Err("execution that may quote requires model_lifecycle.mandate.maximum_market_age_ns".into())
         }
         Some(age) if age == 0 || age > MAXIMUM_EXECUTION_MARKET_AGE_NS => Err(format!(
-            "model_release.maximum_market_age_ns ({age}) must be positive and at most \
+            "model_lifecycle.mandate.maximum_market_age_ns ({age}) must be positive and at most \
              {MAXIMUM_EXECUTION_MARKET_AGE_NS} with execution; health_ttl_ms is feed \
              liveness, not market freshness"
         )),
@@ -1775,16 +1765,10 @@ impl ConfigFile {
                 return Err("public learner directory must not be the instance directory itself".into());
             }
             if let Some(lifecycle) = &self.model_lifecycle {
-                let learner = lifecycle.learner_directory.as_ref().ok_or(
-                    "public learning with model lifecycle requires learner_directory",
-                )?;
                 let model_directory = lifecycle.directory.clone()
                     .unwrap_or_else(|| state_dir(self).join("model"));
-                if public_directory == resolved_state_path(learner)?
+                if public_directory == resolved_state_path(&lifecycle.learner_directory)?
                     || public_directory == resolved_state_path(&model_directory)?
-                    || lifecycle.own_orders.as_ref().and_then(|own| own.checkpoint_directory.as_ref())
-                        .map(|path| resolved_state_path(path).map(|path| path == public_directory))
-                        .transpose()?.unwrap_or(false)
                 {
                     return Err("public learner directory must be separate from lifecycle state".into());
                 }
@@ -1792,6 +1776,9 @@ impl ConfigFile {
         }
         if let Some(policy) = &self.model_lifecycle {
             policy.validate()?;
+            let public = self.public_learning.as_ref()
+                .ok_or("model lifecycle requires the public Learner publication")?;
+            public.validate_lifecycle(policy)?;
             let horizon = policy.mandate.get("expires_ns").and_then(|value| value.as_u64());
             if horizon.is_none() || self.core.mandate.expires_ns != horizon {
                 return Err("model lifecycle requires matching finite Core and model horizons".into());
@@ -1805,16 +1792,14 @@ impl ConfigFile {
             if !self.private {
                 return Err("execution requires private evidence".into());
             }
+            if !execution.emergency_only && self.model_lifecycle.is_none() {
+                return Err("execution that may quote requires the economic Learner model lifecycle".into());
+            }
             validate_execution_freshness(
                 execution,
-                self.model_release
-                    .as_ref()
-                    .map(|release| release.maximum_market_age_ns)
-                    .or_else(|| {
-                        self.model_lifecycle.as_ref().and_then(|policy| {
-                            policy.mandate.get("maximum_market_age_ns")?.as_u64()
-                        })
-                    }),
+                self.model_lifecycle.as_ref().and_then(|policy| {
+                    policy.mandate.get("maximum_market_age_ns")?.as_u64()
+                }),
             )?;
             execution.recovery.validate()?;
             validate_execution_timing(self, execution)?;
@@ -1842,9 +1827,8 @@ impl ConfigFile {
                 if [&self.core_wal, &self.evidence_wal].iter().any(|wal| beside_wal(path, wal))
                     || [&self.core_wal, &self.evidence_wal, &self.stop_file]
                         .iter().any(|other| same_file(path, other))
-                    || self.model_release_file.as_ref().is_some_and(|release| same_file(path, &release.path))
                 {
-                    return Err("active and rotated alerts must be separate from WAL, stop and model files".into());
+                    return Err("active and rotated alerts must be separate from WAL and stop files".into());
                 }
             }
         }
@@ -2134,10 +2118,10 @@ pub(crate) fn run_stoppable(
             config.maximum_record_bytes,
         )?
     };
-    // The public market learner follows the same journal as a reader of
-    // its own.
-    let learner_reads_wal = config.public_learning.is_some() || config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some() || p.own_orders.as_ref().is_some_and(|own| own.checkpoint_directory.is_some()));
-    if learner_reads_wal { engine.allow_journal_reader_group()?; }
+    let learner_reads_wal = config.public_learning.is_some();
+    if learner_reads_wal {
+        engine.allow_journal_reader_group()?;
+    }
     engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
     engine.set_checkpoint_policy(config.core_wal_checkpoint.policy())?;
     engine.set_journal_maximum_bytes(config.maximum_core_wal_bytes)?;
@@ -2207,40 +2191,19 @@ pub(crate) fn run_stoppable(
     // New connections always require new snapshots. An existing trading account
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine)?;
-    if decision_shadow {
-        session.enable_decision_shadow(account_observation);
-    }
-    // The model in force: the configured release, or the one the lifecycle
-    // built for the epoch the journal has installed. The lifecycle replaces
-    // it as epochs are installed and retired.
-    let mut active_release = config.model_release.clone();
-    if let Some(release) = &active_release {
-        let checked = if decision_shadow {
-            mm_core::contracts::CheckedRelease::validated(release.clone())?
-        } else {
-            mm_core::contracts::CheckedRelease::admitted(release.clone())?
-        };
-        session.configure_model(&mut engine, &checked)?;
-    }
-    let mut lifecycle = match &config.model_lifecycle {
-        Some(policy) => {
-            if policy.learner_directory.is_none() {
-                session.set_observation_tap(Some(crate::session::ObservationTap {
-                    schema: policy.schema()?, batches: vec![],
-                }));
-            }
-            let mut lifecycle = crate::model_lifecycle::Lifecycle::start(
-                policy.clone(),
-                &config.binding,
-                &state_dir(&config),
-                &config.core_wal,
-                config.maximum_record_bytes,
-                decision_shadow,
-            )?;
-            active_release = lifecycle.restore(&mut engine, &mut session)?;
-            Some(lifecycle)
-        }
-        None => None,
+    let learner = crate::model_lifecycle::learner::economic_value::Client::from_config(&config)?;
+    session.configure_economic_learner(learner, decision_shadow, account_observation);
+    let (mut lifecycle, mut active_release) = if let Some(policy) = &config.model_lifecycle {
+        let mut lifecycle = crate::model_lifecycle::Lifecycle::start(
+            policy.clone(),
+            &config.binding,
+            &state_dir(&config),
+            decision_shadow,
+        )?;
+        let release = lifecycle.restore(&mut engine, &mut session)?;
+        (Some(lifecycle), release)
+    } else {
+        (None, None)
     };
     if decision_shadow && let Some(release) = &active_release {
         reserve_shadow_protection(&mut engine, release)?;
@@ -2250,20 +2213,6 @@ pub(crate) fn run_stoppable(
     // wall interval spent stopped, while a regressed wall cannot rewind WAL.
     let startup_wall_ns = wall();
     let base_ns = absolute_clock_base(engine.state().clock_ns, startup_wall_ns)?;
-    if config
-        .execution
-        .as_ref()
-        .is_some_and(|e| {
-            !config.private
-                || (!e.emergency_only
-                    && config.model_release.is_none()
-                    && config.model_lifecycle.is_none())
-        })
-    {
-        return Err(
-            "execution requires private evidence and a model release or model lifecycle".into(),
-        );
-    }
     // Shadow can collect evidence before a release is available.
     let model_status = match (&active_release, &lifecycle) {
         (Some(release), _) => format!(
@@ -2380,7 +2329,7 @@ pub(crate) fn run_stoppable(
         );
         eprintln!("shadow: {model_status}");
     }
-    if decision_shadow && config.model_release.is_none() && lifecycle.is_none() {
+    if decision_shadow && lifecycle.is_none() {
         runlog.emit(
             Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
                 .detail("ModelUnavailable: shadow has no ModelRelease; read-only collection, no candidates"),
@@ -2645,6 +2594,7 @@ pub(crate) fn run_stoppable(
     drop(tx);
     let mut records = 0u64;
     let mut maximum_ingress_lag_ns = 0u64;
+    let mut last_ingress_lag_ns = None;
     let mut learning_flushed: Option<Instant> = None;
     let mut learner_cut_published = Instant::now();
     let mut failures = 0u64;
@@ -3021,7 +2971,7 @@ pub(crate) fn run_stoppable(
                 )
                 .ok_or("service clock overflow")?;
             if let Some(control) = &control {
-                control.poll(&mut engine, &mut session, now, || {
+                control.poll(&mut engine, now, || {
                     if let Some(driver) = &mut driver {
                         driver.invalidate_pending();
                     }
@@ -3036,7 +2986,17 @@ pub(crate) fn run_stoppable(
             // copy of committed state, and rebuilding it on every turn was a
             // large share of the loop's CPU.
             if last_status.is_none_or(|at: Instant| at.elapsed() >= STATUS_INTERVAL) {
-                crate::status_server::publish(&status_shared, now, || {
+                let runtime = crate::status_server::RuntimeStatus {
+                    ingress_records: records,
+                    shed_records: dropped,
+                    last_ingress_lag_ns,
+                    maximum_ingress_lag_ns,
+                    decision_opportunities: session.decision_opportunities(),
+                    started_evaluations: session.decisions().0,
+                    superseded_snapshots: session.superseded_snapshots(),
+                    shadow: session.shadow_coverage().cloned(),
+                };
+                crate::status_server::publish(&status_shared, now, runtime, || {
                     mm_core::status::snapshot(&engine.state(), now)
                 });
                 last_status = Some(Instant::now());
@@ -3225,6 +3185,7 @@ pub(crate) fn run_stoppable(
                             .ok_or("service clock overflow")?;
                         let ingress_lag = now.saturating_sub(record.receive_ns);
                         maximum_ingress_lag_ns = maximum_ingress_lag_ns.max(ingress_lag);
+                        last_ingress_lag_ns = Some(ingress_lag);
                         latency.record(Stage::IngressLag, ingress_lag);
                         if !decision_shadow {
                             crate::stage_marks::begin_if_idle(ingress_lag);
@@ -3309,13 +3270,14 @@ pub(crate) fn run_stoppable(
                             "public" => {
                                 if let Some(raw) = raw {
                                     session
-                                        .public_provenance_at(
+                                        .public_sampled_provenance_at(
                                             &mut engine,
                                             raw,
                                             record.receive_ns,
                                             now,
                                             Some(record.connection),
                                             record.wall_time_ns,
+                                            record.sampled_receive_ns,
                                         )
                                         .map(|_| ())
                                 } else {
@@ -3355,7 +3317,7 @@ pub(crate) fn run_stoppable(
                                 latency.record(Stage::of_mark(mark), ns);
                             }
                         }
-                        session.poll_shadow(&mut engine)?;
+                        session.poll_decisions(&mut engine, None)?;
                         emit_shadow_evaluations(
                             &runlog,
                             decisions.as_ref(),
@@ -3363,11 +3325,6 @@ pub(crate) fn run_stoppable(
                             active_release.as_ref().filter(|_| decision_shadow),
                             shadow_exit_identity(&active_release, decision_shadow).as_deref(),
                         );
-                        if let Some(lifecycle) = &mut lifecycle
-                            && applied.is_ok()
-                        {
-                            lifecycle.observe(&mut session, raw);
-                        }
                         if matches!(record.kind.as_str(), "public" | "public_heartbeat")
                             && public_resubscribe_required(engine.state(), record.receive_ns)
                             && restart_public.request(record.connection)
@@ -3697,25 +3654,9 @@ pub(crate) fn run_stoppable(
                     quiet = Some(ceiling);
                 }
             }
-            if let Some(ceiling) = quiet {
-                let reviewed = session.tick_model(&mut engine, ceiling);
-                session.poll_shadow(&mut engine)?;
-                emit_shadow_evaluations(
-                    &runlog,
-                    decisions.as_ref(),
-                    &mut session,
-                    active_release.as_ref().filter(|_| decision_shadow),
-                    shadow_exit_identity(&active_release, decision_shadow).as_deref(),
-                );
-                reviewed?;
-            }
-            // Installing, retiring or replacing a model is a journaled event at
-            // the committed cut and does not wait for a quiet market: under a
-            // sustained backlog a built candidate would otherwise never be
-            // installed. Away from a quiet point the lifecycle is given the
-            // kernel's own committed clock, so nothing claims silence past a
-            // frame that is stamped or queued but not yet applied; the prior
-            // and the silent posterior still form only at a quiet point above.
+            // Let the Learner's result use the committed cut before this
+            // turn's timer can add derived health or no-message evidence.
+            // Protection and account gating remain on the writer.
             if serving && let Some(lifecycle) = &mut lifecycle {
                 let at = quiet.unwrap_or(engine.state().clock_ns);
                 let installed = active_release.as_ref().map(|r| r.artifact_hash.clone());
@@ -3728,6 +3669,18 @@ pub(crate) fn run_stoppable(
                     reserve_shadow_protection(&mut engine, release)?;
                 }
                 lifecycle.publish_status();
+            }
+            if let Some(ceiling) = quiet {
+                let reviewed = session.tick_model(&mut engine, ceiling);
+                session.poll_decisions(&mut engine, Some(ceiling))?;
+                emit_shadow_evaluations(
+                    &runlog,
+                    decisions.as_ref(),
+                    &mut session,
+                    active_release.as_ref().filter(|_| decision_shadow),
+                    shadow_exit_identity(&active_release, decision_shadow).as_deref(),
+                );
+                reviewed?;
             }
             // Without a lifecycle nothing else gives a public source whose
             // stream resumed after a hole its new history origin, and every
@@ -3808,7 +3761,12 @@ pub(crate) fn run_stoppable(
                 learning_flushed = Some(Instant::now());
                 // The failure latches; report it once, not every loop turn.
                 let already_failed = learning_failure.is_some();
-                let publish_cut = learner_reads_wal && learner_cut_published.elapsed() >= Duration::from_secs(1);
+                let published_sequence = learning.as_ref()
+                    .and_then(|store| store.durable_watermark())
+                    .map_or(0, |cut| cut.sequence);
+                let publish_cut = learner_reads_wal
+                    && (learner_cut_published.elapsed() >= Duration::from_secs(1)
+                        || session.economic_cut_pending(published_sequence));
                 if publish_cut {
                     learner_cut_published = Instant::now();
                 }
@@ -4488,18 +4446,6 @@ fn shadow_exit_identity(
         .filter(|_| decision_shadow)
         .and_then(|release| release.artifact.approved_exit_policy_identity().ok())
 }
-/// A model release referenced from the service config by path and hash.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReleaseFile {
-    pub path: PathBuf,
-    /// sha256 of the file's bytes (lower-case hex).
-    pub sha256: String,
-    /// Byte bound of the file; at most [`MAXIMUM_RELEASE_FILE_BYTES`].
-    pub maximum_bytes: u64,
-}
-/// Largest release file a config may reference.
-pub const MAXIMUM_RELEASE_FILE_BYTES: u64 = 256 << 20;
 fn read_bounded_file(path: &Path, maximum_bytes: u64, what: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -4591,28 +4537,9 @@ pub fn load_approved(
 }
 
 fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
-    let mut config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if let Some(policy) = &config.model_lifecycle {
-        if config.model_release.is_some() || config.model_release_file.is_some() {
-            return Err("model_lifecycle and a supplied model release are exclusive".into());
-        }
         policy.validate()?;
-    }
-    if let Some(file) = config.model_release_file.take() {
-        if config.model_release.is_some() {
-            return Err("model_release and model_release_file are exclusive".into());
-        }
-        if file.maximum_bytes > MAXIMUM_RELEASE_FILE_BYTES {
-            return Err("model release file bound exceeds the largest allowed".into());
-        }
-        let release = read_bounded_file(&file.path, file.maximum_bytes, "model release file")?;
-        if crate::hash(&release) != file.sha256 {
-            return Err("model release file does not match its sha256".into());
-        }
-        let release: mm_core::contracts::ModelRelease =
-            serde_json::from_slice(&release).map_err(|e| e.to_string())?;
-        release.validate()?;
-        config.model_release = Some(release);
     }
     Ok(config)
 }

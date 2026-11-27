@@ -1,11 +1,11 @@
-# Binance USDC 永续 Maker 优先 做市系统
+# Alpha 增强型、利润约束下的高频 Maker 做市系统
 
-[最终设计](docs/FINAL_SYSTEM_DESIGN.md) 是唯一生产数学与架构合同。观测驱动标记 QR-Hawkes、条件执行桥接与 Bayesian FIFO、风险敏感局部 Semi-Markov QVI、动态资金和订单域、Trader/Learner 增量异步闭环。正常 post-only Maker，主动退出仅在独立授权和实际 reduce-only 风险域内。Shadow 无发送，真实识别和 Real 独立授权。本文描述目标，不代表当前实机已通过。
+在固定授权期内最大化真实 Maker 名义成交额，同时满足净利润下限、损失触及概率上限和账户约束。成交额相同取较高利润。Trader 处理事实、保护账户并发送，Learner 更新联合预测与可行续策。Shadow 与 Real 共用经济路径，发送独立授权。当前工作树已接通根部 Maker 成交额区间排序，以及从两处平仓核账切面生成只读经营期报告。授权期绝对利润下界缺失时，发送入口拒绝普通新增风险。当前能力和待验收项见[实现状态](docs/IMPLEMENTATION_STATUS.md#当前实现)及[Issue 跟踪](docs/IMPLEMENTATION_STATUS.md#issue-跟踪)。
 
 | 阅读目的 | 文档 |
 |---|---|
 | 数学、经济目标、授权及流水线 | [最终设计](docs/FINAL_SYSTEM_DESIGN.md) |
-| 实际生产迁移 | [实施顺序](docs/IMPLEMENTATION_ROADMAP.md)、[清理清单](docs/CLEANUP_AND_MIGRATION.md) |
-| 双核心接口及配置 | [实施接口](docs/DUAL_CORE_IMPLEMENTATION_PLAN.md)、[配置来源](docs/CONFIG_AND_EVIDENCE_TRUTH.md) |
+| 实际生产迁移 | [清理清单与交接](docs/CLEANUP_AND_MIGRATION.md) |
+| 配置及参数来源 | [配置来源](docs/CONFIG_AND_EVIDENCE_TRUTH.md)、[参数来源](docs/PARAMETER_PROVENANCE.md) |
 | 运行、发布和恢复 | [操作手册](docs/OPERATIONS.md)、[部署](deploy/README.md) |
 | 验收与真实证据 | [验收](docs/MATHEMATICAL_ACCEPTANCE.md)、[状态](docs/IMPLEMENTATION_STATUS.md) |

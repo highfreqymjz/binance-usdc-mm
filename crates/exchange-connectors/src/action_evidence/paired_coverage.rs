@@ -72,6 +72,12 @@ pub struct Group {
     /// hull. Selection and causal attribution are separate obligations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_forecast_discrepancy_atoms: Option<Interval>,
+    /// Sampled actual minus represented forward wealth per arm. Each
+    /// discrepancy uses that cycle's frozen forecast and settled outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_wealth_discrepancy_atoms: Option<Interval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_wealth_discrepancy_atoms: Option<Interval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qualification_gaps: Vec<QualificationGap>,
 }
@@ -101,34 +107,60 @@ pub struct ObservedCash {
 }
 
 impl ObservedCash {
-    fn record(slot: &mut Option<Self>, decimals: u8, atoms: i128, mature_ns: u64) -> Result<()> {
+    fn record(
+        slot: &mut Option<Self>,
+        decimals: u8,
+        atoms: i128,
+        exact_change: Option<i128>,
+        mature_ns: u64,
+    ) -> Result<Interval> {
+        // Legacy outcomes contain the difference of two floored balances.
+        let legacy_lower = atoms.checked_sub(1).ok_or("paired cash lower bound overflow")?;
+        let legacy_upper = atoms.checked_add(1).ok_or("paired cash upper bound overflow")?;
+        let (lower, upper) = match exact_change {
+            Some(exact) => {
+                let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(decimals)
+                    .ok_or("paired cash money unit finer than its residual unit")?;
+                let factor = 10i128.pow(u32::from(scale));
+                let lower = exact.div_euclid(factor);
+                let upper = lower + i128::from(exact.rem_euclid(factor) != 0);
+                if lower < legacy_lower || upper > legacy_upper {
+                    return Err("exact paired cash disagrees with its booked change".into());
+                }
+                (lower, upper)
+            }
+            None => (legacy_lower, legacy_upper),
+        };
         if let Some(cash) = slot {
             if cash.money_decimals != decimals {
                 return Err("paired cycle cohort uses inconsistent cash units".into());
             }
-            cash.minimum_atoms = cash.minimum_atoms.min(atoms);
-            cash.maximum_atoms = cash.maximum_atoms.max(atoms);
+            cash.minimum_atoms = cash.minimum_atoms.min(lower);
+            cash.maximum_atoms = cash.maximum_atoms.max(upper);
             cash.latest_reconciliation_ns = cash.latest_reconciliation_ns.max(mature_ns);
         } else {
             *slot = Some(Self {
                 money_decimals: decimals,
-                minimum_atoms: atoms,
-                maximum_atoms: atoms,
+                minimum_atoms: lower,
+                maximum_atoms: upper,
                 latest_reconciliation_ns: mature_ns,
             });
         }
-        Ok(())
+        atom_interval(lower, upper)
     }
 
     fn interval(&self) -> Result<Interval> {
-        // One atom covers the difference between two floored ledger balances.
-        // Round the integer-to-f64 conversion outwards as well.
-        let rounded = Interval {
-            lower: (self.minimum_atoms as f64).next_down(),
-            upper: (self.maximum_atoms as f64).next_up(),
-        };
-        rounded.add(Interval { lower: -1.0, upper: 1.0 })
+        atom_interval(self.minimum_atoms, self.maximum_atoms)
     }
+}
+
+fn atom_interval(lower: i128, upper: i128) -> Result<Interval> {
+    let bounds = Interval {
+        lower: (lower as f64).next_down(),
+        upper: (upper as f64).next_up(),
+    };
+    bounds.validate()?;
+    Ok(bounds)
 }
 
 #[derive(Default)]
@@ -141,6 +173,8 @@ struct Totals {
     baseline_marked_wealth: Option<ObservedCash>,
     forecast: Option<Interval>,
     represented_forecast: Option<Interval>,
+    candidate_wealth_discrepancy: Option<Interval>,
+    baseline_wealth_discrepancy: Option<Interval>,
 }
 
 fn hull(slot: &mut Option<Interval>, value: Interval) -> Result<()> {
@@ -150,6 +184,25 @@ fn hull(slot: &mut Option<Interval>, value: Interval) -> Result<()> {
         current.upper = current.upper.max(value.upper);
     } else {
         *slot = Some(value);
+    }
+    Ok(())
+}
+
+fn record_forward_wealth(
+    pair: &FrozenPair,
+    row: &super::SettledCycleOutcome,
+    cash: &mut Option<ObservedCash>,
+    marked_wealth: &mut Option<ObservedCash>,
+    discrepancy: &mut Option<Interval>,
+) -> Result<()> {
+    let (slot, atoms, exact) = match row.observed_marked_wealth_change_atoms {
+        Some(atoms) => (marked_wealth, atoms, row.exact_marked_wealth_change),
+        None => (cash, row.observed_trading_cash_change_atoms, row.exact_trading_cash_change),
+    };
+    let observed = ObservedCash::record(slot, row.money_decimals, atoms, exact, row.reconciliation_ns)?;
+    if let Some(forecast) = pair.represented_wealth_change_forecasts.get(&pair.selected) {
+        let atoms_per_unit = Interval::point(10_f64.powi(i32::from(row.money_decimals)));
+        hull(discrepancy, observed.sub(forecast.mul(atoms_per_unit)?)?)?;
     }
     Ok(())
 }
@@ -197,8 +250,25 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
         {
             return Err("invalid frozen paired cycle scope".into());
         }
-        for forecast in pair.forecasts.values().chain(pair.represented_forecasts.values()) {
+        for forecast in pair.forecasts.values()
+            .chain(pair.represented_forecasts.values())
+            .chain(pair.represented_wealth_change_forecasts.values())
+        {
             forecast.validate()?;
+        }
+        for forecast in pair.represented_maker_forecasts.values() {
+            forecast.validate()?;
+            if forecast.upper < 0.0 {
+                return Err("negative Maker notional forecast".into());
+            }
+        }
+        for forecast in pair.represented_loss_touch_forecasts.values()
+            .chain(pair.conditioned_loss_touch_forecasts.values())
+        {
+            forecast.validate()?;
+            if forecast.lower < 0.0 || forecast.upper > 1.0 {
+                return Err("maximum-loss touch forecast outside probability domain".into());
+            }
         }
         if let Some(budget) = pair.posterior_budget {
             budget.normalizer.validate()?;
@@ -207,6 +277,15 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
                 || !(0.0..=1.0).contains(&budget.omitted_probability_upper)
             {
                 return Err("invalid frozen paired posterior budget".into());
+            }
+        }
+        for (action, conditioned) in &pair.conditioned_loss_touch_forecasts {
+            let budget = pair.posterior_budget.ok_or("conditioned loss forecast lacks posterior budget")?;
+            let represented = pair.represented_loss_touch_forecasts.get(action)
+                .ok_or("conditioned loss forecast lacks represented forecast")?;
+            let expected = budget.transport_probability(*represented)?;
+            if conditioned.lower > expected.lower || conditioned.upper < expected.upper {
+                return Err("conditioned loss forecast excludes transported probability".into());
             }
         }
         for candidate in &candidates {
@@ -249,11 +328,8 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
                 Some(row) if &pair.selected == candidate => {
                     if row.root_commands == row.attempted_root_commands {
                         counts.observed_candidate += 1;
-                        let (label, atoms) = match row.observed_marked_wealth_change_atoms {
-                            Some(atoms) => (&mut totals.candidate_marked_wealth, atoms),
-                            None => (&mut totals.candidate_cash, row.observed_trading_cash_change_atoms),
-                        };
-                        ObservedCash::record(label, row.money_decimals, atoms, row.reconciliation_ns)?;
+                        record_forward_wealth(pair, row, &mut totals.candidate_cash,
+                            &mut totals.candidate_marked_wealth, &mut totals.candidate_wealth_discrepancy)?;
                     } else {
                         counts.selected_candidate_without_complete_attempt += 1;
                     }
@@ -261,11 +337,8 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
                 Some(row) if pair.selected == pair.baseline => {
                     if row.root_commands == row.attempted_root_commands {
                         counts.observed_baseline += 1;
-                        let (label, atoms) = match row.observed_marked_wealth_change_atoms {
-                            Some(atoms) => (&mut totals.baseline_marked_wealth, atoms),
-                            None => (&mut totals.baseline_cash, row.observed_trading_cash_change_atoms),
-                        };
-                        ObservedCash::record(label, row.money_decimals, atoms, row.reconciliation_ns)?;
+                        record_forward_wealth(pair, row, &mut totals.baseline_cash,
+                            &mut totals.baseline_marked_wealth, &mut totals.baseline_wealth_discrepancy)?;
                     } else {
                         counts.selected_baseline_without_complete_attempt += 1;
                     }
@@ -280,8 +353,12 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
             if outcome.reconciliation_ns < outcome.terminal_ns
                 || outcome.reconciliation_ns > dataset.last_clock_ns
                 || outcome.money_decimals > mm_core::RESIDUAL_DECIMALS
+                || outcome.observed_maker_notional_atoms < 0
+                || outcome.possible_external_maker_notional_atoms < outcome.observed_maker_notional_atoms
                 || pair.selected != outcome.action_id
                 || outcome.initial_exposure.is_some() != outcome.observed_marked_wealth_change_atoms.is_some()
+                || outcome.exact_marked_wealth_change.is_some()
+                    != outcome.initial_exposure.as_ref().is_some_and(|initial| initial.exact_marked_trading_wealth.is_some())
                 || outcome.initial_exposure.as_ref().is_some_and(|initial| initial.money_decimals != outcome.money_decimals)
                 || outcome.root_commands.windows(2).any(|ids| ids[0] >= ids[1])
                 || outcome.attempted_root_commands.windows(2).any(|ids| ids[0] >= ids[1])
@@ -362,6 +439,8 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
             represented_forecast: totals.represented_forecast,
             observed_difference_atoms,
             observed_forecast_discrepancy_atoms,
+            candidate_wealth_discrepancy_atoms: totals.candidate_wealth_discrepancy,
+            baseline_wealth_discrepancy_atoms: totals.baseline_wealth_discrepancy,
             qualification_gaps: gaps,
         })
     }).collect()

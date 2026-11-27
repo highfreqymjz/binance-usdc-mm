@@ -110,8 +110,7 @@ enum Mode {
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
     },
-    /// Read-only incident query: list Incident Ring records from the runlog
-    /// directory and their evidence references.
+    /// List durable incident snapshots and recent runlog records.
     Incidents {
         #[arg(long)]
         runlog_dir: PathBuf,
@@ -212,6 +211,15 @@ enum Mode {
     EvidenceReport {
         #[arg(long)]
         wal: PathBuf,
+    },
+    /// Reconcile account trading results across two flat Core WAL cuts.
+    OperatingReport {
+        #[arg(long)]
+        wal: PathBuf,
+        #[arg(long)]
+        opening_sequence: u64,
+        #[arg(long)]
+        closing_sequence: u64,
     },
     /// Compress sealed learning segments while preserving every canonical batch.
     CompactLearning {
@@ -334,28 +342,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             socket: Some(socket),
             ..
         } => {
-            use std::io::BufRead;
-            let mut stream =
-                UnixStream::connect(socket).map_err(|e| format!("status socket connect: {e}"))?;
-            stream
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .map_err(|e| e.to_string())?;
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .map_err(|e| e.to_string())?;
-            stream
-                .write_all(b"{\"kind\":\"get_status\"}\n")
-                .map_err(|e| e.to_string())?;
-            let mut reader = std::io::BufReader::new(stream);
-            let mut reply = Vec::new();
-            std::io::Read::take(&mut reader, cli.maximum_bytes as u64 + 1)
-                .read_until(b'\n', &mut reply)
-                .map_err(|e| e.to_string())?;
-            if reply.len() > cli.maximum_bytes {
-                return Err("status response exceeds byte bound".into());
-            }
-            let value: serde_json::Value =
-                serde_json::from_slice(&reply).map_err(|_| "invalid status response")?;
+            let value = read_status_socket(socket, cli.maximum_bytes)?;
             if value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                 if let Some(status) = value.get("status") {
                     write_json(&mut std::io::stdout().lock(), status)?;
@@ -380,90 +367,90 @@ fn run_cli(cli: Cli) -> Result<()> {
             learner_status,
             interval_ms,
         } => {
-            use std::io::{BufRead, Write};
-            let mut stream =
-                UnixStream::connect(socket).map_err(|e| format!("status socket connect: {e}"))?;
-            stream
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .map_err(|e| e.to_string())?;
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .map_err(|e| e.to_string())?;
-            let interval = Duration::from_millis(*interval_ms);
-            let mut first = true;
+            use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+
+            let interval = Duration::from_millis((*interval_ms).max(1));
+            let (commands, input) = sync_channel(1);
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lines() {
+                    match line.as_deref().map(str::trim) {
+                        Ok("r") => {
+                            if commands.send(()).is_err() {
+                                break;
+                            }
+                        }
+                        Ok("q" | "") | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
             loop {
-                if !first {
-                    std::thread::sleep(interval);
-                }
-                first = false;
-                stream
-                    .write_all(b"{\"kind\":\"get_status\"}\n")
-                    .map_err(|e| e.to_string())?;
-                let mut reader = std::io::BufReader::new(&stream);
-                let mut reply = Vec::new();
-                match std::io::Read::take(&mut reader, cli.maximum_bytes as u64 + 1)
-                    .read_until(b'\n', &mut reply)
-                {
-                    Ok(_) => {}
-                    Err(e) => {
-                        eprintln!("monitor: status read error: {e}; reconnecting...");
-                        stream = UnixStream::connect(socket)
-                            .map_err(|e| format!("status socket reconnect: {e}"))?;
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(5)))
-                            .map_err(|e| e.to_string())?;
-                        continue;
+                match read_status_socket(socket, cli.maximum_bytes) {
+                    Ok(mut value) => {
+                        let published = value.get_mut("status").map(serde_json::Value::take);
+                        let status = published
+                            .ok_or_else(|| {
+                                value.get("error").and_then(serde_json::Value::as_str)
+                                    .unwrap_or("snapshot missing").to_owned()
+                            })
+                            .and_then(|published| serde_json::from_value::<mm_core::status::Status>(
+                                published,
+                            ).map_err(|reason| reason.to_string()));
+                        match status {
+                            Ok(status) => {
+                                print_monitor_panel(&status);
+                                if let Some(path) = &learner_status {
+                                    print_learner_recovery(path);
+                                }
+                            }
+                            Err(reason) => eprintln!("monitor: {reason}"),
+                        }
                     }
-                }
-                if reply.len() > cli.maximum_bytes {
-                    return Err("status response exceeds byte bound".into());
-                }
-                let value: serde_json::Value =
-                    serde_json::from_slice(&reply).map_err(|_| "invalid status response")?;
-                if let Ok(status) = serde_json::from_value::<mm_core::status::Status>(
-                    value
-                        .get("status")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
-                ) {
-                    print_monitor_panel(&status);
-                    if let Some(path) = &learner_status {
-                        print_learner_recovery(path);
-                    }
-                } else {
-                    eprintln!("monitor: unable to parse status snapshot");
+                    Err(reason) => eprintln!("monitor: {reason}"),
                 }
                 print!(
                     "q: quit viewer · r: refresh · interval {} ms\n> ",
                     interval.as_millis()
                 );
                 std::io::stdout().flush().map_err(|e| e.to_string())?;
-                let mut line = String::new();
-                match std::io::stdin().read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let cmd = line.trim();
-                        if cmd == "q" || cmd.is_empty() {
-                            break;
-                        }
-                        if cmd == "r" {
-                            first = true;
-                        }
-                    }
-                    Err(_) => break,
+                match input.recv_timeout(interval) {
+                    Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
             Ok(())
         }
         Mode::Incidents { runlog_dir } => {
             use std::fs;
-            let entries = fs::read_dir(runlog_dir).map_err(|e| format!("runlog dir read: {e}"))?;
+            let entries = fs::read_dir(&runlog_dir).map_err(|e| format!("runlog dir read: {e}"))?;
             let mut files: Vec<_> = entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().starts_with("runlog-"))
-                .collect();
+                .collect::<std::io::Result<_>>()
+                .map_err(|e| format!("runlog entry read: {e}"))?;
             files.sort_by_key(|e| e.file_name());
-            for file in files.iter().rev().take(10) {
+            let snapshots = files.iter().rev().filter(|file| {
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("incident-")
+                    && name.ends_with(".json")
+                    && file.file_type().is_ok_and(|kind| kind.is_file())
+            });
+            for snapshot in snapshots {
+                let path = snapshot.path();
+                let mut after_name = snapshot.file_name();
+                after_name.push(".after.ndjson");
+                let after_path = runlog_dir.join(after_name);
+                if after_path.is_file() {
+                    println!("incident={} after={}", path.display(), after_path.display());
+                } else {
+                    println!("incident={} after=Unknown", path.display());
+                }
+            }
+            for file in files
+                .iter()
+                .rev()
+                .filter(|file| file.file_name().to_string_lossy().starts_with("runlog-"))
+                .take(10)
+            {
                 let path = file.path();
                 let content =
                     fs::read_to_string(&path).map_err(|e| format!("read {path:?}: {e}"))?;
@@ -542,12 +529,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             {
                 return Err("learner deployment identity mismatch".into());
             }
-            // Three kinds of evidence, one learner: public market learning
-            // needs no economic lifecycle; the joint lifecycle and the
-            // own-order evidence checkpoint keep their own requirements.
-            if config.public_learning.is_some()
-                && config.model_lifecycle.as_ref().is_some_and(|p| p.learner_directory.is_some())
-            {
+            if config.model_lifecycle.is_some() {
                 let config = std::sync::Arc::new(config);
                 let (finished, receiver) = std::sync::mpsc::channel();
                 let public_config = config.clone();
@@ -579,20 +561,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                     &config,
                     Duration::from_secs(*poll_seconds),
                 )
-            } else if config
-                .model_lifecycle
-                .as_ref()
-                .is_some_and(|p| p.learner_directory.is_some())
-            {
-                exchange_connectors::model_lifecycle::learner::serve(
-                    &config,
-                    Duration::from_secs(*poll_seconds),
-                )
             } else {
-                exchange_connectors::model_lifecycle::evidence_checkpoint::serve(
-                    &config,
-                    Duration::from_secs(*poll_seconds),
-                )
+                Err("learner requires a public learning policy".into())
             }
         }
         Mode::ModelBuild => {
@@ -627,7 +597,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                         "config_sha256": exchange_connectors::watchdog::configuration_hash(&config)?,
                         "instrument": config.binding.contract.identity.instrument,
                         "model_lifecycle_configured": config.model_lifecycle.is_some(),
-                        "supplied_release": config.model_release.as_ref().map(|release| &release.artifact_hash),
                         "transport_enabled": false,
                         "account_observation": config.account_observation.is_some(),
                     }),
@@ -799,6 +768,15 @@ fn run_cli(cli: Cli) -> Result<()> {
             let report = exchange_connectors::learning_store::compact(dir)?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
+        Mode::OperatingReport { wal, opening_sequence, closing_sequence } => {
+            if cli.environment != Environment::Live {
+                return Err("operating report requires a live account scope".into());
+            }
+            let report = exchange_connectors::action_evidence::operating::run(
+                wal, cli.maximum_bytes, *opening_sequence, *closing_sequence, &cli.symbol,
+            )?;
+            write_json(&mut std::io::stdout().lock(), &report)
+        }
         Mode::EvidenceReport { wal } => {
             let report = exchange_connectors::evidence_report::run(
                 &exchange_connectors::evidence_report::Options {
@@ -903,6 +881,31 @@ fn print_learner_recovery(path: &std::path::Path) {
             println!("  {key}: {}", value.as_deref().unwrap_or("Unknown"));
         }
     }
+}
+
+fn read_status_socket(socket: &std::path::Path, maximum_bytes: usize) -> Result<serde_json::Value> {
+    use std::io::{BufRead, Read};
+
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("status socket connect: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(b"{\"kind\":\"get_status\"}\n")
+        .map_err(|e| e.to_string())?;
+    let mut reply = Vec::new();
+    std::io::BufReader::new(stream)
+        .take((maximum_bytes as u64).saturating_add(1))
+        .read_until(b'\n', &mut reply)
+        .map_err(|e| e.to_string())?;
+    if reply.len() > maximum_bytes {
+        return Err("status response exceeds byte bound".into());
+    }
+    serde_json::from_slice(&reply).map_err(|e| format!("invalid status response: {e}"))
 }
 
 fn print_monitor_panel(status: &mm_core::status::Status) {

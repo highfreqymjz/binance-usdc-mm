@@ -1,10 +1,7 @@
 //! Local owner-only control ingress. Typed evidence/decisions still pass the
 //! same core transaction, risk and WAL checks as all other inputs.
-use crate::{Result, session::Session};
-use mm_core::{
-    engine::{Engine, Event},
-    input::Frame,
-};
+use crate::Result;
+use mm_core::engine::{Engine, Event};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -19,19 +16,7 @@ use std::{
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Request {
     Status,
-    Frame(Box<Frame>),
     Event(Box<Event>),
-    OrderEvidence {
-        command_id: u64,
-        raw: String,
-        query_started_ns: u64,
-    },
-    /// Switch the running model to the release in `path` (its sha256 must
-    /// match): kernel refilter and atomic activation (`Session::replace_model`).
-    ReplaceModel {
-        path: PathBuf,
-        sha256: String,
-    },
 }
 pub struct Server {
     listener: UnixListener,
@@ -54,7 +39,7 @@ impl Server {
             maximum_bytes,
         })
     }
-    pub fn poll(&self, engine: &mut Engine, session: &mut Session, now_ns: u64, before_mutation: impl FnOnce()) -> Result<()> {
+    pub fn poll(&self, engine: &mut Engine, now_ns: u64, before_mutation: impl FnOnce()) -> Result<()> {
         let (mut stream, _) = match self.listener.accept() {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
@@ -91,23 +76,19 @@ impl Server {
             }
             let request: Request =
                 serde_json::from_slice(&bytes).map_err(|_| "invalid control request")?;
-            // Production control is operational, never a source of fabricated
-            // market/account health, budget counters, reconciliation or plans.
-            if !match &request {
-                Request::Status | Request::ReplaceModel { .. } => true,
+            match request {
+                Request::Status => {}
                 Request::Event(event) => {
-                    matches!(&**event, Event::Trip { .. } | Event::TripReduce { .. })
+                    if !matches!(&*event, Event::Trip { .. } | Event::TripReduce { .. }) {
+                        return Err("production control permits status and trip requests only".into());
+                    }
+                    before_mutation();
+                    engine.apply(*event)?;
                 }
-                _ => false,
-            } {
-                return Err(
-                    "production control permits status, trip and model replacement only".into(),
-                );
             }
-            if !matches!(request, Request::Status) {
-                before_mutation();
-            }
-            apply(request, engine, session, now_ns)
+            let now = now_ns.max(engine.state().clock_ns);
+            serde_json::to_value(mm_core::status::snapshot(engine.state(), now)?)
+                .map_err(|e| e.to_string())
         })();
         let value = match response {
             Ok(v) => serde_json::json!({"ok":true,"result":v}),
@@ -124,68 +105,6 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
-}
-pub fn apply(
-    request: Request,
-    engine: &mut Engine,
-    session: &mut Session,
-    now_ns: u64,
-) -> Result<serde_json::Value> {
-    match request {
-        Request::Status => {}
-        Request::ReplaceModel { path, sha256 } => {
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if bytes.len() as u64 > crate::daemon::MAXIMUM_RELEASE_FILE_BYTES
-                || crate::hash(&bytes) != sha256
-            {
-                return Err("model release file too large or sha256 mismatch".into());
-            }
-            let release: mm_core::contracts::ModelRelease =
-                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            session.replace_model(engine, release, now_ns)?;
-        }
-        Request::Frame(frame) => {
-            let id = engine
-                .state()
-                .commands
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or("command id overflow")?;
-            engine.process(*frame, id)?;
-        }
-        Request::Event(event) => {
-            // Admission, transport confirmations and initialization are owned by
-            // the service, never supplied by a control client.
-            if !matches!(
-                &*event,
-                Event::InstallContinuous { .. }
-                    | Event::ObservedPrior { .. }
-                    | Event::ReplaceObservedModel { .. }
-                    | Event::Health(_)
-                    | Event::Reconciliation(_)
-                    | Event::RequestCounters { .. }
-                    | Event::Prepare { .. }
-                    | Event::Trip { .. }
-                    | Event::TripReduce { .. }
-                    | Event::ClearTrip { .. }
-                    | Event::ContractChanged { .. }
-                    | Event::RequestPolicyChanged { .. }
-            ) {
-                return Err("control event is not an evidence/model/plan input".into());
-            }
-            engine.apply(*event)?;
-        }
-        Request::OrderEvidence {
-            command_id,
-            raw,
-            query_started_ns,
-        } => session.confirm_order(engine, command_id, raw.as_bytes(), query_started_ns, now_ns)?,
-    }
-    let now = now_ns.max(engine.state().clock_ns);
-    serde_json::to_value(mm_core::status::snapshot(engine.state(), now)?).map_err(|e| e.to_string())
 }
 pub fn request(path: &Path, value: &Request, maximum_bytes: usize) -> Result<serde_json::Value> {
     let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;

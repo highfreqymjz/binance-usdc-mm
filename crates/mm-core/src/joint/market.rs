@@ -1,18 +1,58 @@
-//! The same FIFO mechanics drive latent paths, fill distributions and control.
-//! External cancellations are integrated over all feasible queue-segment splits.
-use super::{
-    Budget,
-    hawkes::{EventKind, Mark},
-    numeric::normalize_log,
-};
+//! Public sweep allocation and conditional FIFO inputs for live execution.
+use super::qvi::cell_enclosure::Interval;
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-/// Error of a take that consumes more than the modelled depth. Callers that
-/// track explicit out-of-support mass account for it; everyone else fails
-/// closed on it.
-pub const UNKNOWN_DEPTH: &str = "service reaches unknown depth: expand support";
+/// Conditional distance to the end of one resting generation. The nominal
+/// distance drives the represented execution branch. Its optional support
+/// accompanies pooled no-fill service, where all distances share one order
+/// quantity and generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FifoQueue {
+    pub(super) priority: u64,
+    pub(super) original: i64,
+    pub(super) tail: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tail_lower: Option<i64>,
+}
+
+impl FifoQueue {
+    pub(super) fn remaining(self) -> i64 {
+        self.tail.min(self.original)
+    }
+
+    pub(super) fn ahead(self) -> i64 {
+        self.tail.saturating_sub(self.original).max(0)
+    }
+
+    pub(super) fn serve(self, lower: i64, upper: Option<i64>) -> Self {
+        let tail = self.tail.saturating_sub(lower).max(0);
+        let support_lower = upper.map_or(0, |upper| {
+            self.tail_lower.unwrap_or(self.tail).saturating_sub(upper).max(0)
+        });
+        // A range crossing a fill boundary has multiple executable states.
+        // The representative stays in its own state and the caller charges
+        // the omitted allocation through the joint projection ledger.
+        let tail_lower = (support_lower < tail
+            && support_lower.min(self.original) == tail.min(self.original))
+            .then_some(support_lower);
+        Self { tail, tail_lower, ..self }
+    }
+
+    pub(super) fn fill_bounds(self, lower: i64, upper: Option<i64>) -> (i64, i64) {
+        let lo = self.tail_lower.unwrap_or(self.tail);
+        let fill = |tail: i64, service: i64| {
+            tail.min(self.original) - tail.saturating_sub(service).max(0).min(self.original)
+        };
+        let minimum = fill(lo, lower).min(fill(self.tail, lower));
+        let peak = self.original.clamp(lo, self.tail);
+        let maximum = upper.map_or(peak.min(self.original), |upper| fill(peak, upper));
+        (minimum, maximum)
+    }
+}
+
 /// Quantity served by one common aggressor mark at a FIFO position, in lots.
 /// The caller supplies nonnegative queue volume and remaining order quantity.
 pub(super) fn fifo_fill_lots(sweep: i64, ahead: i64, remaining: i64) -> i64 {
@@ -54,78 +94,247 @@ pub(super) fn fifo_positions(
     Ok(positions)
 }
 
-/// Visit maximal constant-allocation intervals inside one public mark cell.
-/// FIFO positions are sorted and disjoint by construction in fifo_positions.
-/// Returns the omitted interval. Allocate the last slot to the fully
-/// served tail when its probability provably exceeds the next interval's.
-pub(super) fn visit_fifo_allocations(
+/// Positive zero-offset quantity regions, in support order. Finite regions
+/// of a validated MarkLaw are disjoint and all precede the geometric tail.
+#[derive(Debug)]
+pub(super) struct SweepSupport {
+    finite: Vec<(i64, i64)>,
+    tail: Option<i64>,
+}
+
+impl SweepSupport {
+    pub(super) fn new(marks: &super::hawkes::MarkLaw) -> Self {
+        let mut finite: Vec<_> = marks.bins.iter()
+            .filter(|bin| bin.offset == 0 && bin.probability > 0.0)
+            .map(|bin| (bin.lower, bin.upper))
+            .collect();
+        finite.sort_unstable();
+        let tail = (marks.tail_offset == 0 && marks.tail_probability > 0.0)
+            .then_some(marks.tail_start);
+        Self { finite, tail }
+    }
+
+    fn first_at_or_after(&self, lower: i64) -> Option<i64> {
+        let index = self.finite.partition_point(|&(_, upper)| upper < lower);
+        self.finite.get(index).map(|&(start, _)| start.max(lower))
+            .or_else(|| self.tail.map(|start| start.max(lower)))
+    }
+
+    fn last_at_or_before(&self, upper: i64) -> Option<i64> {
+        if self.tail.is_some_and(|start| start <= upper) {
+            return Some(upper);
+        }
+        let index = self.finite.partition_point(|&(lower, _)| lower <= upper);
+        self.finite.get(index.checked_sub(1)?)
+            .map(|&(_, end)| end.min(upper))
+    }
+}
+
+/// Partition a mark cell at each order's first and full fill. Inside a
+/// partial-fill interval, quantities at the lower endpoint represent the
+/// interval. The visitor receives whether the representative quantity fills
+/// any order. The caller integrates the mark mass and bounds the projection.
+pub(super) fn visit_fifo_intervals(
     positions: &[(i64, i64)],
     mut lower: i64,
     upper: Option<i64>,
-    limit: usize,
-    marks: &super::hawkes::MarkLaw,
-    mut visit: impl FnMut(i64, Option<i64>, Vec<i64>) -> Result<()>,
-) -> Result<Option<(i64, Option<i64>)>> {
-    let mut next_order = 0;
-    let mut supported_through = 0;
-    for index in 0..limit {
-        if next_order < positions.len() && lower > supported_through {
-            let tail = (marks.tail_offset == 0 && marks.tail_probability > 0.0)
-                .then_some((marks.tail_start.max(lower), i64::MAX));
-            let next = marks.bins.iter()
-                .filter(|bin| bin.offset == 0 && bin.probability > 0.0 && bin.upper >= lower)
-                .map(|bin| (bin.lower.max(lower), bin.upper))
-                .chain(tail)
-                .min_by_key(|&(start, _)| start);
-            let Some((start, through)) = next else { return Ok(None) };
-            if upper.is_some_and(|hi| start > hi) {
-                return Ok(None);
-            }
-            lower = start;
-            supported_through = through;
-        }
+    support: &SweepSupport,
+    mut visit: impl FnMut(i64, Option<i64>, bool) -> Result<()>,
+) -> Result<()> {
+    // FIFO position construction orders thresholds by cumulative service.
+    let mut positions_by_threshold = positions.iter().filter(|(_, remaining)| *remaining > 0);
+    let mut current = positions_by_threshold.next();
+    let first_ahead = current.map(|&(ahead, _)| ahead);
+    loop {
         let mut end = upper;
-        while let Some(&(ahead, remaining)) = positions.get(next_order) {
-            // An order changes its allocation at ahead+1 through ahead+remaining.
-            if remaining == 0 || lower.saturating_sub(ahead) >= remaining {
-                next_order += 1;
+        while let Some(&(ahead, remaining)) = current {
+            let full = ahead.checked_add(remaining).ok_or("sweep threshold overflow")?;
+            if lower >= full {
+                current = positions_by_threshold.next();
                 continue;
             }
-            let unchanged_through = ahead.max(lower);
-            end = Some(upper.map_or(unchanged_through, |hi| hi.min(unchanged_through)));
+            let boundary = if lower <= ahead { ahead } else { full - 1 };
+            end = Some(upper.map_or(boundary, |hi| hi.min(boundary)));
             break;
         }
-        if index + 1 == limit && end != upper
-            && let Some(&(ahead, remaining)) = positions.iter().rev().find(|p| p.1 > 0)
-            && let Some(full) = ahead.checked_add(remaining)
-            && full > lower && upper.is_none_or(|hi| full <= hi)
-            && marks.quantity_mass_enclosure(0, full, upper)?.lower
-                > marks.quantity_mass_enclosure(0, lower, end)?.upper
+        if let Some(quantity) = support.first_at_or_after(lower)
+            .filter(|&quantity| end.is_none_or(|hi| quantity <= hi))
         {
-            visit(full, upper, positions.iter().map(|p| p.1).collect())?;
-            return Ok(Some((lower, Some(full - 1))));
+            let last = match end {
+                Some(end) => Some(support.last_at_or_before(end)
+                    .ok_or("FIFO interval lost its supported endpoint")?),
+                None if support.tail.is_none() => Some(support.finite.last()
+                    .ok_or("FIFO interval lost its supported endpoint")?.1),
+                None => None,
+            };
+            visit(quantity, last, first_ahead.is_some_and(|ahead| quantity > ahead))?;
         }
-        let fills = positions
-            .iter()
-            .map(|&(ahead, remaining)| fifo_fill_lots(lower, ahead, remaining))
-            .collect();
-        visit(lower, end, fills)?;
         if end == upper {
-            return Ok(None);
+            return Ok(());
         }
         lower = end
             .and_then(|hi| hi.checked_add(1))
             .ok_or("sweep threshold overflow")?;
     }
-    Ok(Some((lower, upper)))
 }
 
-/// Remaining lots and observable price distance of one effective order,
-/// supplied in exchange price/time order.
-pub(super) struct RestingSweepOrder {
-    pub distance: usize,
-    pub remaining: i64,
-    pub reduce_only: bool,
+type MarkInterval = (usize, i64, Option<i64>);
+type ReleasedMesh = std::sync::Arc<[f64]>;
+
+#[derive(Debug, Default)]
+struct ReleasedMeshes {
+    nodes: usize,
+    by_interval: std::collections::HashMap<(u64, u64), ReleasedMesh>,
+}
+
+/// Market predictions shared by execution alternatives in one decision.
+#[derive(Debug)]
+pub(crate) struct PublicForecastCache {
+    axes: Vec<usize>,
+    dimension: usize,
+    capacity: usize,
+    rates: std::sync::Mutex<std::collections::HashMap<Vec<u64>, [f64; 2]>>,
+    excitation: std::sync::Mutex<std::collections::HashMap<MarkInterval, f64>>,
+    masses: std::sync::Mutex<std::collections::HashMap<MarkInterval, Interval>>,
+    probabilities: std::sync::Mutex<std::collections::HashMap<MarkInterval, f64>>,
+    meshes: std::sync::Mutex<ReleasedMeshes>,
+}
+
+impl PublicForecastCache {
+    pub(crate) fn new(params: &FifoParameters, capacity: usize) -> Option<Self> {
+        use super::belief_qvi::Nonlinear;
+        let [buy, sell] = params.rates.as_slice() else {
+            return None;
+        };
+        let dimension = buy.coefficients.len();
+        let mut axes = BTreeSet::new();
+        for rate in [buy, sell] {
+            let [Nonlinear::HawkesMark { features, memory_axes, .. }] = rate.nonlinear.as_slice()
+            else {
+                return None;
+            };
+            axes.extend(memory_axes.iter().flatten().copied());
+            if features.iter().any(|field| !field.nonlinear.is_empty()) {
+                return None;
+            }
+            for field in std::iter::once(rate).chain(features) {
+                if field.coefficients.len() != dimension {
+                    return None;
+                }
+                axes.extend(field.coefficients.iter().enumerate()
+                    .filter_map(|(axis, &weight)| (weight != 0.0).then_some(axis)));
+            }
+        }
+        Some(Self {
+            axes: axes.into_iter().collect(),
+            dimension,
+            capacity,
+            rates: std::sync::Mutex::default(),
+            excitation: std::sync::Mutex::default(),
+            masses: std::sync::Mutex::default(),
+            probabilities: std::sync::Mutex::default(),
+            meshes: std::sync::Mutex::default(),
+        })
+    }
+
+    pub(super) fn rates(&self, params: &FifoParameters, x: &[f64]) -> Result<[f64; 2]> {
+        if x.len() != self.dimension || x.iter().any(|v| !v.is_finite()) {
+            return params.public_rates(x);
+        }
+        let key: Option<Vec<_>> = self.axes.iter()
+            .map(|&axis| x.get(axis).map(|v| v.to_bits()))
+            .collect();
+        let Some(key) = key else {
+            return params.public_rates(x);
+        };
+        let mut values = self.rates.lock().map_err(|_| "public intensity cache poisoned")?;
+        if let Some(&rates) = values.get(&key) {
+            return Ok(rates);
+        }
+        let rates = params.public_rates(x)?;
+        if values.len() < self.capacity {
+            values.insert(key, rates);
+        }
+        Ok(rates)
+    }
+
+    /// The cache belongs to one released propagation policy. Identical
+    /// starts and durations therefore use the same ordered quadrature grid.
+    pub(super) fn mesh(
+        &self,
+        start: f64,
+        duration: f64,
+        build: impl FnOnce() -> Result<Vec<f64>>,
+    ) -> Result<ReleasedMesh> {
+        let key = (start.to_bits(), duration.to_bits());
+        let mut meshes = self.meshes.lock().map_err(|_| "public mesh cache poisoned")?;
+        if let Some(mesh) = meshes.by_interval.get(&key) {
+            return Ok(mesh.clone());
+        }
+        let mesh: ReleasedMesh = build()?.into();
+        if mesh.len() <= self.capacity.saturating_sub(meshes.nodes) {
+            meshes.nodes += mesh.len();
+            meshes.by_interval.insert(key, mesh.clone());
+        }
+        Ok(mesh)
+    }
+
+    pub(super) fn interval_probability(
+        &self,
+        channel: usize,
+        marks: &super::hawkes::MarkLaw,
+        lower: i64,
+        upper: Option<i64>,
+    ) -> Result<f64> {
+        let key = (channel, lower, upper);
+        let mut values = self.probabilities.lock().map_err(|_| "public mark probability cache poisoned")?;
+        if let Some(&mass) = values.get(&key) {
+            return Ok(mass);
+        }
+        let mass = marks.quantity_interval_mass_below_range(0, lower, upper)?;
+        if values.len() < self.capacity {
+            values.insert(key, mass);
+        }
+        Ok(mass)
+    }
+
+    pub(super) fn mass_enclosure(
+        &self,
+        channel: usize,
+        marks: &super::hawkes::MarkLaw,
+        lower: i64,
+        upper: Option<i64>,
+    ) -> Result<Interval> {
+        let key = (channel, lower, upper);
+        let mut values = self.masses.lock().map_err(|_| "public mark mass cache poisoned")?;
+        if let Some(&mass) = values.get(&key) {
+            return Ok(mass);
+        }
+        let mass = marks.quantity_mass_enclosure(0, lower, upper)?;
+        if values.len() < self.capacity {
+            values.insert(key, mass);
+        }
+        Ok(mass)
+    }
+
+    pub(super) fn excitation(
+        &self,
+        channel: usize,
+        source: &super::hawkes::Channel,
+        lower: i64,
+        upper: Option<i64>,
+    ) -> Result<f64> {
+        let key = (channel, lower, upper);
+        let mut values = self.excitation.lock().map_err(|_| "public excitation cache poisoned")?;
+        if let Some(&mean) = values.get(&key) {
+            return Ok(mean);
+        }
+        let mean = source.conditional_excitation(lower, upper)?;
+        if values.len() < self.capacity {
+            values.insert(key, mean);
+        }
+        Ok(mean)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,9 +343,6 @@ pub struct FifoParameters {
     pub flow: String,
     pub rates: Vec<super::belief_qvi::Affine>,
     pub cells: Vec<Vec<Vec<super::hawkes::SweepCell>>>,
-    pub maximum_outcomes: usize,
-    pub loss_axis: usize,
-    pub reserve_per_lot: f64,
     pub maker_fee_rate: f64,
     /// The Maker rate is the generator's declared Shadow assumption, not an
     /// account fee schedule (`Generator::declared_maker_fee_millibp`).
@@ -150,34 +356,51 @@ pub struct FifoParameters {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub amend_activation_rates: Vec<f64>,
     pub touch_axes: [usize; 2],
-    pub depth_ahead: Vec<i64>,
-    pub queues: Vec<Vec<i64>>,
-    /// Per-channel mark_scale (dimensionless excitation g(q) = q/(q+scale)).
-    /// Stored so delivery correction can compute tilted posteriors without
-    /// re-deriving the Hawkes parameters (#328 item 4.3).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mark_scale: Vec<f64>,
+    /// Cumulative external depth in lots by tick distance, ordered [ask, bid].
+    pub cumulative_depth_lots: [Vec<i64>; 2],
 }
 
-fn queue_positions(
-    side: i8,
-    inventory: i64,
-    orders: &[RestingSweepOrder],
-    depth_ahead: &[i64],
-    queue: &[i64],
-) -> Result<Vec<(i64, i64)>> {
-    fifo_positions(side, inventory, orders.iter().map(|order| {
-        let better = match order.distance.checked_sub(1) {
-            None => 0,
-            Some(index) => *depth_ahead.get(index).ok_or("FIFO distance outside depth support")?,
-        };
-        let external = queue.get(order.distance).ok_or("FIFO queue hypothesis absent")?
-            .checked_add(better).ok_or("external queue volume overflow")?;
-        Ok((external, order.remaining, order.reduce_only))
-    }))
+pub(super) fn valid_cumulative_depth([asks, bids]: &[Vec<i64>; 2]) -> bool {
+    asks.len() == bids.len()
+        && [asks, bids].into_iter().all(|depth| {
+            depth.first().is_some_and(|&lots| lots >= 0)
+                && depth.windows(2).all(|pair| pair[0] <= pair[1])
+        })
 }
 
 impl FifoParameters {
+    pub fn hawkes_parameters(&self) -> Result<&super::shared::Shared<super::hawkes::Parameters>> {
+        self.channel_parameters(0)
+    }
+
+    fn channel_parameters(&self, channel: usize) -> Result<&super::shared::Shared<super::hawkes::Parameters>> {
+        use super::belief_qvi::Nonlinear;
+        let field = self.rates.get(channel).ok_or("public FIFO channel absent")?;
+        let [Nonlinear::HawkesMark { parameters, channel: source, .. }] = field.nonlinear.as_slice() else {
+            return Err("public FIFO intensity has no Hawkes source".into());
+        };
+        if *source != channel {
+            return Err("public FIFO source channel differs".into());
+        }
+        Ok(parameters)
+    }
+
+    pub(super) fn hawkes_channel(&self, channel: usize) -> Result<&super::hawkes::Channel> {
+        self.channel_parameters(channel)?.channels.get(channel)
+            .ok_or_else(|| "FIFO source absent".into())
+    }
+
+    pub(super) fn public_rates(&self, x: &[f64]) -> Result<[f64; 2]> {
+        let [buy, sell] = self.rates.as_slice() else {
+            return Err("public FIFO law requires two channels".into());
+        };
+        Ok([
+            super::belief_qvi::nonnegative_joint(buy.at(x)?)?,
+            super::belief_qvi::nonnegative_joint(sell.at(x)?)?,
+        ])
+    }
+
+
     pub(super) fn order_ticks(&self, price_atoms: Option<i64>) -> Result<Option<f64>> {
         let (Some(atoms), Some(tick)) = (price_atoms, self.tick_atoms) else {
             return Ok(None);
@@ -188,608 +411,10 @@ impl FifoParameters {
         Ok(Some((atoms / tick) as f64))
     }
 
-    pub(super) fn positions(&self, side: i8, inventory: i64, orders: &[RestingSweepOrder], theta: usize) -> Result<Vec<(i64, i64)>> {
-        let queue = self.queues.get(theta).ok_or("FIFO queue hypothesis absent")?;
-        queue_positions(side, inventory, orders, &self.depth_ahead, queue)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OrderKey {
     pub id: u64,
     pub generation: u64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Owner {
-    External { born: f64 },
-    Own(OrderKey),
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Segment {
-    pub owner: Owner,
-    pub quantity: i64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Level {
-    pub segments: Vec<Segment>,
-}
-impl Level {
-    pub fn quantity(&self) -> Result<i64> {
-        self.segments.iter().try_fold(0_i64, |a, s| {
-            a.checked_add(s.quantity)
-                .ok_or("queue quantity overflow".into())
-        })
-    }
-    pub fn external(&self) -> Result<i64> {
-        self.segments
-            .iter()
-            .filter(|s| matches!(s.owner, Owner::External { .. }))
-            .try_fold(0_i64, |a, s| {
-                a.checked_add(s.quantity)
-                    .ok_or("external quantity overflow".into())
-            })
-    }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Fill {
-    pub key: OrderKey,
-    pub side: i8,
-    pub price: i64,
-    pub quantity: i64,
-    pub time: f64,
-}
-/// Observable depth used by the price-taking market law after a sweep.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublicBook {
-    bids: BTreeMap<i64, i64>,
-    asks: BTreeMap<i64, i64>,
-}
-impl PublicBook {
-    fn from_queues(bids: &BTreeMap<i64, Level>, asks: &BTreeMap<i64, Level>) -> Result<Self> {
-        let external = |levels: &BTreeMap<i64, Level>| -> Result<BTreeMap<i64, i64>> {
-            let mut result = BTreeMap::new();
-            for (&price, level) in levels {
-                let quantity = level.external()?;
-                if quantity > 0 {
-                    result.insert(price, quantity);
-                }
-            }
-            Ok(result)
-        };
-        Ok(Self {
-            bids: external(bids)?,
-            asks: external(asks)?,
-        })
-    }
-
-    fn side_mut(&mut self, side: i8) -> &mut BTreeMap<i64, i64> {
-        if side > 0 {
-            &mut self.bids
-        } else {
-            &mut self.asks
-        }
-    }
-
-    fn best(&self) -> Result<(i64, i64)> {
-        let bid = self.bids.last_key_value().ok_or(UNKNOWN_DEPTH)?.0;
-        let ask = self.asks.first_key_value().ok_or(UNKNOWN_DEPTH)?.0;
-        if bid >= ask {
-            return Err("crossed external book".into());
-        }
-        Ok((*bid, *ask))
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Market {
-    pub time: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_book: Option<PublicBook>,
-    pub bids: BTreeMap<i64, Level>,
-    pub asks: BTreeMap<i64, Level>,
-    pub bid_floor: i64,
-    pub ask_ceiling: i64,
-    pub reference: f64,
-    /// Exchange mark-price process, distinct from executable mid/reference.
-    pub mark_price: f64,
-    pub fills: Vec<Fill>,
-    /// Confirmed lifetime cumulative quantity at this model bootstrap boundary.
-    #[serde(default)]
-    pub initial_cumulative: BTreeMap<u64, i64>,
-    #[serde(default)]
-    pub known_orders: BTreeSet<OrderKey>,
-    /// Cumulative public service at each price.
-    pub trades: BTreeMap<String, i64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Cancellation {
-    /// Log odds per removable external lot, conditional on age and queue rank.
-    pub age_coefficient: f64,
-    pub rank_coefficient: f64,
-}
-impl Market {
-    pub fn validate(&self) -> Result<()> {
-        if !self.time.is_finite()
-            || !self.reference.is_finite()
-            || self.reference <= 0.0
-            || !self.mark_price.is_finite()
-            || self.mark_price <= 0.0
-            || self.bid_floor <= 0
-            || self.ask_ceiling <= self.bid_floor
-        {
-            return Err("invalid market support".into());
-        }
-        if self.initial_cumulative.values().any(|q| *q < 0)
-            || self.trades.values().any(|q| *q < 0)
-            || self.fills.iter().any(|f| {
-                !f.time.is_finite()
-                    || f.time > self.time
-                    || ![-1, 1].contains(&f.side)
-                    || f.price <= 0
-                    || f.quantity <= 0
-            })
-        {
-            return Err("invalid market fill/trade history".into());
-        }
-        let mut ids = BTreeSet::new();
-        for (side, book) in [(1, &self.bids), (-1, &self.asks)] {
-            for (p, l) in book {
-                if *p <= 0
-                    || (side == 1 && *p < self.bid_floor)
-                    || (side == -1 && *p > self.ask_ceiling)
-                    || l.segments.is_empty()
-                {
-                    return Err("level outside declared coverage".into());
-                }
-                l.quantity()?;
-                for s in &l.segments {
-                    if s.quantity <= 0 {
-                        return Err("nonpositive queue segment".into());
-                    }
-                    match &s.owner {
-                        Owner::External { born } => {
-                            if !born.is_finite() || *born > self.time {
-                                return Err("invalid queue age".into());
-                            }
-                        }
-                        Owner::Own(key) => {
-                            if !ids.insert(key.id) {
-                                return Err("duplicate order generation".into());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(public) = &self.public_book {
-            for (&price, &lots) in &public.bids {
-                if price < self.bid_floor || lots <= 0 {
-                    return Err("public bid outside market support".into());
-                }
-            }
-            for (&price, &lots) in &public.asks {
-                if price <= 0 || price > self.ask_ceiling || lots <= 0 {
-                    return Err("public ask outside market support".into());
-                }
-            }
-        }
-        self.best()?;
-        Ok(())
-    }
-    pub fn cumulative(&self, id: u64) -> Result<i64> {
-        self.fills.iter().filter(|f| f.key.id == id).try_fold(
-            self.initial_cumulative.get(&id).copied().unwrap_or(0),
-            |n, f| {
-                n.checked_add(f.quantity)
-                    .ok_or_else(|| "cumulative fill overflow".into())
-            },
-        )
-    }
-    pub fn knows(&self, key: &OrderKey) -> bool {
-        self.known_orders.contains(key)
-            || self.fills.iter().any(|f| f.key == *key)
-            || self
-                .bids
-                .values()
-                .chain(self.asks.values())
-                .flat_map(|l| &l.segments)
-                .any(|s| matches!(&s.owner,Owner::Own(k) if k==key))
-    }
-    fn public_depth(&self) -> Result<std::borrow::Cow<'_, PublicBook>> {
-        match &self.public_book {
-            Some(book) => Ok(std::borrow::Cow::Borrowed(book)),
-            None => Ok(std::borrow::Cow::Owned(PublicBook::from_queues(
-                &self.bids, &self.asks,
-            )?)),
-        }
-    }
-    pub(super) fn normalize_public_depth(&mut self) -> Result<()> {
-        if let Some(public) = &self.public_book {
-            if *public == PublicBook::from_queues(&self.bids, &self.asks)? {
-                self.public_book = None;
-            }
-        }
-        Ok(())
-    }
-    fn public_depth_mut(&mut self) -> Result<&mut PublicBook> {
-        if self.public_book.is_none() {
-            self.public_book = Some(PublicBook::from_queues(&self.bids, &self.asks)?);
-        }
-        self.public_book
-            .as_mut()
-            .ok_or_else(|| "public depth missing".into())
-    }
-    pub fn best(&self) -> Result<(i64, i64)> {
-        self.public_depth()?.best()
-    }
-    pub fn mid(&self) -> Result<f64> {
-        let (b, a) = self.best()?;
-        Ok(b as f64 * 0.5 + a as f64 * 0.5)
-    }
-    pub fn features(&self) -> Result<Vec<f64>> {
-        let book = self.public_depth()?;
-        let (b, a) = book.best()?;
-        let bq = book.bids[&b] as f64;
-        let aq = book.asks[&a] as f64;
-        let bd: f64 = book.bids.values().map(|&q| q as f64).sum();
-        let ad: f64 = book.asks.values().map(|&q| q as f64).sum();
-        let mid = b as f64 * 0.5 + a as f64 * 0.5;
-        Ok(vec![
-            1.0,
-            ((a - b) as f64).ln_1p(),
-            bq.ln_1p(),
-            aq.ln_1p(),
-            (bq - aq) / (bq + aq),
-            bd.ln_1p(),
-            ad.ln_1p(),
-            (self.reference - mid) / mid,
-        ])
-    }
-    pub fn depth(&self, side: i8, price: i64) -> Result<i64> {
-        if price <= 0
-            || ![-1, 1].contains(&side)
-            || (side == 1 && price < self.bid_floor)
-            || (side == -1 && price > self.ask_ceiling)
-        {
-            return Err("depth outside coverage".into());
-        }
-        if side == 1 {
-            self.bids.get(&price)
-        } else {
-            self.asks.get(&price)
-        }
-        .map_or(Ok(0), Level::quantity)
-    }
-    pub fn post(&mut self, key: OrderKey, side: i8, price: i64, quantity: i64) -> Result<()> {
-        if quantity <= 0 || ![-1, 1].contains(&side) {
-            return Err("invalid simulated order".into());
-        }
-        let (b, a) = self.best()?;
-        let crosses_orders = if side == 1 {
-            self.asks
-                .first_key_value()
-                .is_some_and(|(&ask, _)| price >= ask)
-        } else {
-            self.bids
-                .last_key_value()
-                .is_some_and(|(&bid, _)| price <= bid)
-        };
-        if crosses_orders || (side == 1 && price >= a) || (side == -1 && price <= b) {
-            return Err("GTX would take liquidity".into());
-        }
-        self.depth(side, price)?;
-        if self
-            .bids
-            .values()
-            .chain(self.asks.values())
-            .flat_map(|l| &l.segments)
-            .any(|s| matches!(&s.owner,Owner::Own(k)if k.id==key.id))
-        {
-            return Err("duplicate simulated order".into());
-        }
-        if self.known_orders.contains(&key) {
-            return Err("reused order generation".into());
-        }
-        self.known_orders.insert(key.clone());
-        let book = if side == 1 {
-            &mut self.bids
-        } else {
-            &mut self.asks
-        };
-        book.entry(price)
-            .or_insert(Level { segments: vec![] })
-            .segments
-            .push(Segment {
-                owner: Owner::Own(key),
-                quantity,
-            });
-        Ok(())
-    }
-    pub fn cancel(&mut self, key: &OrderKey) -> i64 {
-        let mut removed = 0;
-        for book in [&mut self.bids, &mut self.asks] {
-            for l in book.values_mut() {
-                l.segments.retain(|s| {
-                    if matches!(&s.owner,Owner::Own(k)if k==key) {
-                        removed += s.quantity;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-            book.retain(|_, l| !l.segments.is_empty());
-        }
-        removed
-    }
-    pub fn remaining(&self, key: &OrderKey) -> i64 {
-        self.bids
-            .values()
-            .chain(self.asks.values())
-            .flat_map(|l| &l.segments)
-            .filter(|s| matches!(&s.owner,Owner::Own(k)if k==key))
-            .map(|s| s.quantity)
-            .sum()
-    }
-    fn consume(&mut self, side: i8, quantity: i64) -> Result<()> {
-        let public = self.public_depth_mut()?.side_mut(side);
-        let mut left = quantity;
-        let mut trades = Vec::new();
-        while left > 0 {
-            let mut level = (if side > 0 {
-                public.last_entry()
-            } else {
-                public.first_entry()
-            })
-            .ok_or(UNKNOWN_DEPTH)?;
-            let consumed = left.min(*level.get());
-            if consumed <= 0 {
-                return Err("invalid public depth".into());
-            }
-            trades.push((*level.key(), consumed));
-            left -= consumed;
-            *level.get_mut() -= consumed;
-            if *level.get() == 0 {
-                level.remove();
-            }
-        }
-        for (price, consumed) in trades {
-            let total = self.trades.entry(format!("{side}:{price}")).or_default();
-            *total = total.checked_add(consumed).ok_or("trade total overflow")?;
-        }
-        let mut served = 0;
-        let prices: Vec<i64> = if side == 1 {
-            self.bids.keys().rev().copied().collect()
-        } else {
-            self.asks.keys().copied().collect()
-        };
-        let book = if side == 1 {
-            &mut self.bids
-        } else {
-            &mut self.asks
-        };
-        for price in prices {
-            let level = book.get_mut(&price).ok_or("missing queue")?;
-            for segment in &mut level.segments {
-                let n = fifo_fill_lots(quantity, served, segment.quantity);
-                if n == 0 {
-                    break;
-                }
-                if let Owner::Own(key) = &segment.owner {
-                    self.fills.push(Fill {
-                        key: key.clone(),
-                        side,
-                        price,
-                        quantity: n,
-                        time: self.time,
-                    });
-                }
-                served += n;
-                segment.quantity -= n;
-            }
-            level.segments.retain(|s| s.quantity > 0);
-            if served == quantity {
-                break;
-            }
-        }
-        book.retain(|_, l| !l.segments.is_empty());
-        if served < quantity {
-            return Err(UNKNOWN_DEPTH.into());
-        }
-        self.best()?;
-        Ok(())
-    }
-    pub(super) fn cancel_external(&mut self, side: i8, price: i64, count: i64) -> Result<()> {
-        let book = self.public_depth_mut()?.side_mut(side);
-        let mut entry = match book.entry(price) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry,
-            _ => return Err("cancellation outside public depth".into()),
-        };
-        if count <= 0 || count > *entry.get() {
-            return Err("cancellation exceeds public depth".into());
-        }
-        *entry.get_mut() -= count;
-        if *entry.get() == 0 {
-            entry.remove();
-        }
-        Ok(())
-    }
-    pub fn event_branches(
-        &self,
-        kind: EventKind,
-        mark: &Mark,
-        cancel: &Cancellation,
-        budget: &Budget,
-    ) -> Result<Vec<(Self, f64)>> {
-        if mark.quantity <= 0
-            || !cancel.age_coefficient.is_finite()
-            || !cancel.rank_coefficient.is_finite()
-        {
-            return Err("invalid marked transition".into());
-        }
-        let mut next = self.clone();
-        let side = match kind {
-            EventKind::ConsumeBid | EventKind::AddBid | EventKind::RemoveBid => 1,
-            _ => -1,
-        };
-        if matches!(kind, EventKind::RemoveBid | EventKind::RemoveAsk) {
-            let (b, a) = self.best()?;
-            let anchor = if side == 1 { b } else { a };
-            let price = anchor.checked_add(mark.offset).ok_or("price overflow")?;
-            self.depth(side, price)?;
-            let book = if side == 1 { &self.bids } else { &self.asks };
-            let level = book
-                .get(&price)
-                .ok_or("cancellation targets absent liquidity")?;
-            if mark.quantity > level.external()? {
-                return Err("cancellation exceeds external liquidity".into());
-            }
-            let count = mark.quantity;
-            let outcomes = cancellation_splits(level, count, self.time, cancel, budget)?;
-            let mut result = Vec::with_capacity(outcomes.len());
-            next.cancel_external(side, price, count)?;
-            for (split, prob) in outcomes {
-                let mut state = next.clone();
-                let target = if side == 1 {
-                    &mut state.bids
-                } else {
-                    &mut state.asks
-                };
-                let l = target.get_mut(&price).ok_or("missing cancellation level")?;
-                for (s, n) in l.segments.iter_mut().zip(split) {
-                    s.quantity -= n;
-                }
-                l.segments.retain(|s| s.quantity > 0);
-                target.retain(|_, l| !l.segments.is_empty());
-                state.best()?;
-                result.push((state, prob));
-            }
-            return Ok(result);
-        }
-        match kind {
-            EventKind::ConsumeBid | EventKind::ConsumeAsk => next.consume(side, mark.quantity)?,
-            EventKind::AddBid | EventKind::AddAsk => {
-                let (b, a) = next.best()?;
-                let price = (if side == 1 { b } else { a })
-                    .checked_add(mark.offset)
-                    .ok_or("price overflow")?;
-                next.depth(side, price)?;
-                if (side == 1 && price >= a) || (side == -1 && price <= b) {
-                    return Err("addition mark crosses spread: unsupported event law".into());
-                }
-                let public = next
-                    .public_depth_mut()?
-                    .side_mut(side)
-                    .entry(price)
-                    .or_default();
-                *public = public
-                    .checked_add(mark.quantity)
-                    .ok_or("public depth overflow")?;
-                let book = if side == 1 {
-                    &mut next.bids
-                } else {
-                    &mut next.asks
-                };
-                let l = book.entry(price).or_insert(Level { segments: vec![] });
-                l.segments.push(Segment {
-                    owner: Owner::External { born: self.time },
-                    quantity: mark.quantity,
-                });
-            }
-            EventKind::MarkUp => next.mark_price += mark.quantity as f64,
-            EventKind::MarkDown => {
-                next.mark_price -= mark.quantity as f64;
-                if next.mark_price <= 0.0 {
-                    return Err("mark price outside positive support".into());
-                }
-            }
-            EventKind::ReferenceUp => next.reference += mark.quantity as f64,
-            EventKind::ReferenceDown => {
-                next.reference -= mark.quantity as f64;
-                if next.reference <= 0.0 {
-                    return Err("reference outside positive support".into());
-                }
-            }
-            EventKind::RemoveBid | EventKind::RemoveAsk => unreachable!(),
-        }
-        Ok(vec![(next, 1.0)])
-    }
-}
-
-/// Fisher noncentral hypergeometric law over removable segments. Every feasible
-/// allocation is retained; front/back odds depend on age/rank, never a fixed split.
-pub fn cancellation_splits(
-    level: &Level,
-    count: i64,
-    time: f64,
-    model: &Cancellation,
-    budget: &Budget,
-) -> Result<Vec<(Vec<i64>, f64)>> {
-    budget.validate()?;
-    if count < 0 || count > level.external()? {
-        return Err("invalid cancellation count".into());
-    }
-    let n = level.segments.len();
-    let mut suffix = vec![0_i64; n + 1];
-    for i in (0..n).rev() {
-        suffix[i] = suffix[i + 1]
-            .checked_add(
-                if matches!(level.segments[i].owner, Owner::External { .. }) {
-                    level.segments[i].quantity
-                } else {
-                    0
-                },
-            )
-            .ok_or("queue sum overflow")?;
-    }
-    let mut states = vec![(vec![], count, 0.0)];
-    let total = level.external()? as f64;
-    let mut rank = 0.0;
-    for (i, s) in level.segments.iter().enumerate() {
-        let (max, odds) = match s.owner {
-            Owner::Own(_) => (0, 0.0),
-            Owner::External { born } => (
-                s.quantity,
-                model.age_coefficient * (time - born) + model.rank_coefficient * rank / total,
-            ),
-        };
-        if !odds.is_finite() {
-            return Err("cancellation odds overflow".into());
-        }
-        let mut next = Vec::new();
-        for (prefix, left, logp) in states {
-            let lo = (left - suffix[i + 1]).max(0);
-            let hi = left.min(max);
-            for take in lo..=hi {
-                if next.len() == budget.states {
-                    return Err("exact cancellation support exceeds state budget".into());
-                }
-                let mut allocation = prefix.clone();
-                allocation.push(take);
-                next.push((
-                    allocation,
-                    left - take,
-                    logp + log_choose(max, take, budget.events)? + take as f64 * odds,
-                ));
-            }
-        }
-        states = next;
-        rank += max as f64;
-    }
-    let logs: Vec<f64> = states.iter().map(|x| x.2).collect();
-    let (weights, _) = normalize_log(&logs)?;
-    Ok(states
-        .into_iter()
-        .zip(weights)
-        .map(|((split, _, _), p)| (split, p))
-        .collect())
-}
-fn log_choose(n: i64, k: i64, budget: usize) -> Result<f64> {
-    let k = k.min(n - k);
-    if k < 0 || k as u128 > budget as u128 {
-        return Err("combinatorial evaluation budget exceeded".into());
-    }
-    Ok((1..=k)
-        .map(|i| ((n - k + i) as f64).ln() - (i as f64).ln())
-        .sum())
 }

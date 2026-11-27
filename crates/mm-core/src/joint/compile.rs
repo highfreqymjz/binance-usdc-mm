@@ -3,19 +3,12 @@
 use super::{
     belief_qvi::{self, Affine, FlowSpec, Model, RiskBudget},
     controller::Identity,
-    hawkes::{Mark, Parameters},
-    qvi, qvi_runtime,
+    qvi_runtime,
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
 pub(super) mod mode;
-
-fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<T>, D::Error> {
-    Option::<T>::deserialize(deserializer)
-}
 
 /// Each row describes local queue/execution uncertainty conditional on one
 /// received joint mark. Wealth belongs to the same row; no independent fill or
@@ -55,139 +48,19 @@ pub struct JointWealthAttachment {
     pub wealth: super::wealth::LinearWealth,
     pub paths: Vec<LocalPath>,
 }
-/// Conditional markout evidence for an own-fill label. Production joint
-/// wealth settles at the public mark. The generated risk budget reserves
-/// for adverse markout separately from that self-financing transition.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AdverseSelectionReset {
-    pub mode: usize,
-    pub flow: String,
-    pub label: String,
-    /// Side of the own fill the label reports: 1 our bid, -1 our ask.
-    pub side: i8,
-    pub displacement_bp: f64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AdverseSelection {
-    /// sha256 of the estimate file (it names its data set); carried into
-    /// the artifact and checked against the kernel's fee gate table.
-    pub estimate_sha256: String,
-    pub resets: Vec<AdverseSelectionReset>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MemoryAttachment {
-    pub mode: usize,
-    pub flow: String,
-    /// One allocation for every mode of a program: the physical law is the
-    /// same in each. Serialized as the parameters themselves.
-    pub parameters: super::shared::Shared<Parameters>,
-    pub axes: Vec<Vec<usize>>,
-    pub received_marks: Vec<(String, usize, Mark)>,
-}
-impl Program {
-    /// Holds the Hawkes parameters of every memory attachment once, as the
-    /// builder made them: a program read from a release file otherwise has
-    /// one copy per mode. Equal values are equal serialized bytes, so the
-    /// program's identity and every reader see the same program.
-    pub fn share_repeated(&mut self) -> Result<()> {
-        let mut parameters = super::shared::Interner::new();
-        for attachment in &mut self.memory {
-            parameters.intern(&mut attachment.parameters)?;
-        }
-        Ok(())
-    }
-}
-/// One fill leg of an [`EdgeWealthAttachment`]: `lots` of the order on
-/// `side` fill at the order's own price. Its gain against the official
-/// mark is `lots * x[edge_axis]` ticks, where the axis is bound to
-/// [`qvi_runtime::Feature::QuoteEdge`] of the same side, i.e.
-/// `side * (mark - order price)`: the fill is booked at the price of the
-/// order that filled, not at a template price axis.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeFill {
-    pub liquidity: super::wealth::Liquidity,
-    pub side: i8,
-    pub lots: i64,
-    pub edge_axis: usize,
-    /// Ticks the filled order's edge lies beyond the axis (a ladder order
-    /// `rank · ladder_ticks` behind the side's first: its edge is the
-    /// axis plus this). 0 for the order the axis prices.
-    #[serde(default, skip_serializing_if = "is_zero_ticks")]
-    pub edge_offset_ticks: i64,
-}
-fn is_zero_ticks(v: &i64) -> bool {
-    *v == 0
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EdgePath {
-    pub source: usize,
-    pub destination: usize,
-    pub weight: Affine,
-    pub fills: Vec<EdgeFill>,
-}
-/// Own fills of one observed label, valued in mark-relative coordinates
-/// (no absolute price axis). The self-financing gain of a path is
-/// `tick_lot * Σ lots * x[edge_axis]`, less the contract's proportional fee
-/// on an upper bound of the fill price (`maximum_mark_ticks - side * edge`
-/// for a nonnegative rate, the minimum for a rebate), plus the adverse
-/// selection revaluation of the whole post-fill inventory
-/// `q' * side * displacement_bp / 10^4 * mark` at whichever end of
-/// `[minimum_mark_ticks, maximum_mark_ticks]` is worse for the strategy.
-/// Inventories come from the execution catalog.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeWealthAttachment {
-    pub mode: usize,
-    pub flow: String,
-    pub label: String,
-    pub paths: Vec<EdgePath>,
-}
-/// Mark-relative accounting of an edge-wealth program.
-///
-/// - Every flow of every mode loses `|q| * drift_bound * tick_lot` per
-///   second: the official mark drift is not known in sign, so its bound is
-///   charged against whatever the position is.
-/// - Every terminal value loses `|q| * tick_lot * (exit_ticks + taker
-///   rate * maximum_mark_ticks)`: the position is closed at the horizon by
-///   crossing `exit_ticks` from the mark and paying the contract's taker
-///   fee.
-/// - `[minimum_mark_ticks, maximum_mark_ticks]` must cover the release's
-///   official mark support (checked at build), so the fee and adverse
-///   selection bounds hold online.
+/// Official mark support declared by the release program.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeAccounting {
     pub minimum_mark_ticks: f64,
     pub maximum_mark_ticks: f64,
-    pub drift_bound_ticks_per_second: f64,
-    pub exit_ticks: f64,
-    /// The terminal disposal's failure branch (final design §4.2): with
-    /// this declared probability the exit at T fails or is delayed and the
-    /// position is closed `failed_exit_ticks` from the mark instead.
-    /// Liquidation and ADL remain outside (stated in the release caveats).
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
-    pub failed_exit_probability: f64,
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
-    pub failed_exit_ticks: f64,
-}
-fn is_zero_f64(v: &f64) -> bool {
-    *v == 0.0
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
     /// Fixed absolute origin for all numerical times in the compiled release.
     pub time_origin_ns: u64,
-    #[serde(deserialize_with = "required_nullable")]
-    pub joint: Option<qvi_runtime::JointRuntime>,
-    /// Actual re-filtered posterior or explicit prior with canonical order bindings.
-    #[serde(deserialize_with = "required_nullable")]
-    pub joint_seed: Option<belief_qvi::JointPosterior>,
+    pub joint: qvi_runtime::JointRuntime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<super::parametric::Execution>,
     pub identity: Identity,
@@ -210,276 +83,20 @@ pub struct Program {
     pub action_evidence_summaries: Vec<qvi_runtime::ActionEvidenceSummary>,
     pub modes: Vec<ModeSpec>,
     pub risk_budgets: Vec<RiskBudget>,
-    pub memory: Vec<MemoryAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joint_wealth: Vec<JointWealthAttachment>,
-    /// Post-fill mark displacement of own fills. Required for every maker
-    /// fill of a release that can send commands.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adverse_selection: Option<AdverseSelection>,
-    pub domain: qvi::Domain,
-    pub numerical: qvi::Options,
-    pub refinement: Option<qvi::Refinement>,
     pub binding: qvi_runtime::Binding,
     /// The action every online candidate is paired against (see
     /// `qvi_runtime::Artifact::baseline_action`). Declared, never guessed.
     pub baseline_action: String,
     pub expires_ns: u64,
     pub maximum_review_seconds: f64,
-    /// Own fills valued in mark-relative coordinates (see
-    /// [`EdgeWealthAttachment`]); requires the execution catalog and
-    /// `edge_accounting`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub edge_wealth: Vec<EdgeWealthAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_accounting: Option<EdgeAccounting>,
-    /// Axes whose drift and variance are multiplied by a factor that is
-    /// exactly 0 at both ends of the axis in the value domain and 1 up to
-    /// rounding at every other node (see [`edge_taper`]). An artificial
-    /// truncation edge with a diffusion otherwise has no supported
-    /// generator and the unsupported region grows inward by one cell per
-    /// step. The taper follows the domain: the widened solve of the
-    /// truncation error moves it out with the axis, so that error measures
-    /// where the edge is: a sensitivity, not a certificate, so a release
-    /// with any taper has an unknown state-truncation term.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub edge_taper: Vec<usize>,
     /// The action domain the evidence supports (`qvi_runtime::
     /// ActionSupportManifest`), copied into the artifact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_support: Option<qvi_runtime::ActionSupportManifest>,
-}
-/// Multiplier of the drift and variance of axis `axis` that is 0 exactly
-/// at `low` and `high` and `g / (g + eps)` elsewhere, with
-/// `g = ((x - low)(high - x))^2` and `eps = (1e-6 (high - low)^2)^2`: at a
-/// node one cell `h` inside, `1 - factor < (1e-6 (high-low) / h)^2`. It is
-/// positive outside `[low, high]` too, so a solve on a wider domain never
-/// sees a negative variance.
-pub fn edge_taper(axis: usize, low: f64, high: f64, dimension: usize) -> Result<Affine> {
-    if !(low.is_finite() && high.is_finite() && high > low) || axis >= dimension {
-        return Err("invalid edge taper axis".into());
-    }
-    let linear = |intercept: f64, slope: f64| {
-        let mut coefficients = vec![0.0; dimension];
-        coefficients[axis] = slope;
-        Affine {
-            intercept,
-            coefficients,
-            nonlinear: vec![],
-        }
-    };
-    let product = |left: Affine, right: Affine, intercept: f64| Affine {
-        intercept,
-        coefficients: vec![0.0; dimension],
-        nonlinear: vec![belief_qvi::Nonlinear::Product {
-            left: Box::new(left),
-            right: Box::new(right),
-        }],
-    };
-    let width = high - low;
-    let eps = (1e-6 * width * width).powi(2);
-    let p = product(linear(-low, 1.0), linear(high, -1.0), 0.0);
-    let g = product(p.clone(), p.clone(), 0.0);
-    let denominator = product(p.clone(), p, eps);
-    Ok(Affine {
-        intercept: 0.0,
-        coefficients: vec![0.0; dimension],
-        nonlinear: vec![belief_qvi::Nonlinear::Quotient {
-            numerator: Box::new(g),
-            denominator: Box::new(denominator),
-        }],
-    })
-}
-fn times(f: &Affine, factor: &Affine) -> Affine {
-    let zero =
-        f.intercept == 0.0 && f.coefficients.iter().all(|v| *v == 0.0) && f.nonlinear.is_empty();
-    if zero {
-        return f.clone();
-    }
-    Affine {
-        intercept: 0.0,
-        coefficients: vec![0.0; f.coefficients.len()],
-        nonlinear: vec![belief_qvi::Nonlinear::Product {
-            left: Box::new(f.clone()),
-            right: Box::new(factor.clone()),
-        }],
-    }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Compiled {
-    pub program_hash: String,
-    pub artifact: qvi_runtime::Artifact,
-}
-
-/// A release-declared bound for an error the solver cannot compute.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeclaredBound {
-    /// Money, strictly positive (a declared zero is refused).
-    pub money: f64,
-    /// sha256 of the evidence (data set, report) the bound comes from.
-    pub evidence_sha256: String,
-    pub description: String,
-}
-impl DeclaredBound {}
-/// How one error term the solver cannot obtain from mesh changes is
-/// obtained. Untagged in JSON: a [`DeclaredBound`] object, or
-/// `{"unknown": "<why>"}`, or `{"computed": "multi_event_step"}`, or
-/// `{"perturbation": {...}}`.
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum Estimate {
-    /// A positive bound with its evidence (data set, report).
-    Declared(DeclaredBound),
-    /// Not estimable from the evidence at hand: the term stays unknown in
-    /// the release, and the decision gate then admits no new risk.
-    Unknown { unknown: String },
-    /// Computed multi-event discretization term on the same fixed T horizon.
-    /// Other operator, model and scope errors remain separate evidence terms.
-    Computed { computed: ComputedTerm },
-    /// Computed by [`Program::compile_release`] (only `statistical`): the
-    /// model re-solved with its fitted parameters moved by `z` standard
-    /// errors (see [`Perturbation`]).
-    Perturbation { perturbation: Perturbation },
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ComputedTerm {
-    /// Fixed absolute T (`event_tail`): no horizon is truncated; the term
-    /// is each value's own multi-event step bound
-    /// (`qvi::ValueFunction::multi_event_bound`), for V̂, Ŵ and Û alike.
-    MultiEventStep,
-    /// Joint release, `belief_compression`: computed at every decision as
-    /// the posterior's own operator and representation budget
-    /// (`State::check_joint_support_for_control`); the decision's `belief`
-    /// conclusion is Ready only inside it.
-    DecisionBelief,
-    /// Joint release, `event_tail`: computed at every decision as the
-    /// numerical and propagated-filter interval of each candidate's wealth
-    /// difference on its rooted window through the fixed T; the decision's
-    /// `value` conclusion is Ready only when the advantage survives it.
-    DecisionValue,
-    /// Joint release, `action_restriction`: decided at every decision
-    /// against the validated execution domain of the candidate; the
-    /// decision's `action` conclusion is Ready only inside it.
-    DecisionAction,
-    /// Joint release, `structural`: no analytic bound exists for a law
-    /// outside the model family. It is bounded only by held-out real
-    /// paired wealth evidence of the same policy
-    /// (`qualified_improvement`), which the `value` and `action`
-    /// conclusions both require before any new risk.
-    DecisionPairedEvidence,
-}
-impl ComputedTerm {
-    /// The decision-time computation that stands for `term` in a joint
-    /// release. New Maker risk needs every conclusion of the decision's
-    /// `ReadinessCertificate` (`admits_send`), so each of these is enforced
-    /// where it is computed.
-    pub fn of_joint_term(term: &str) -> Option<Self> {
-        match term {
-            "action_restriction" => Some(Self::DecisionAction),
-            "belief_compression" => Some(Self::DecisionBelief),
-            "structural" => Some(Self::DecisionPairedEvidence),
-            "event_tail" => Some(Self::DecisionValue),
-            _ => None,
-        }
-    }
-}
-/// In a joint release (`Program::compile_release`) the perturbation is not a
-/// release-time re-solve: `fill_rate_relative_se` is the relative standard
-/// error of the fitted intensity scale, the released hypotheses sit at
-/// multiples of `z` standard errors of it, and each decision integrates
-/// over them. `drift_mean_se_ticks` is then empty. The text below describes
-/// the dense diagnostic form.
-///
-/// Parameter-uncertainty re-solves of the statistical error term. Each
-/// direction is one re-solve: every own-fill path weight of the edge wealth
-/// scaled by `1 ± z * fill_rate_relative_se`, and for each listed axis the
-/// mean of its mean-reverting drift `c0 + c1 x` (c1 < 0) moved by
-/// `± z * se`. The term is the sum over the parameter groups of the larger
-/// of the two directions' largest value change on the released window
-/// (first order, the groups treated as adding up). `evidence_sha256` names
-/// the fit report the standard errors come from.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Perturbation {
-    pub z: f64,
-    pub fill_rate_relative_se: f64,
-    #[serde(default)]
-    pub drift_mean_se_ticks: Vec<(usize, f64)>,
-    pub evidence_sha256: String,
-    pub description: String,
-}
-// Dispatched on the key, not untagged: with serde_json's
-// `arbitrary_precision` an untagged enum cannot read a number.
-impl<'de> Deserialize<'de> for Estimate {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        use serde::de::Error;
-        let value = serde_json::Value::deserialize(d)?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| D::Error::custom("error estimate must be an object"))?;
-        let one = |key: &str| object.len() == 1 && object.contains_key(key);
-        if one("unknown") {
-            let unknown =
-                serde_json::from_value(value["unknown"].clone()).map_err(D::Error::custom)?;
-            Ok(Estimate::Unknown { unknown })
-        } else if one("computed") {
-            let computed =
-                serde_json::from_value(value["computed"].clone()).map_err(D::Error::custom)?;
-            Ok(Estimate::Computed { computed })
-        } else if one("perturbation") {
-            let perturbation =
-                serde_json::from_value(value["perturbation"].clone()).map_err(D::Error::custom)?;
-            Ok(Estimate::Perturbation { perturbation })
-        } else {
-            Ok(Estimate::Declared(
-                serde_json::from_value(value).map_err(D::Error::custom)?,
-            ))
-        }
-    }
-}
-impl From<DeclaredBound> for Estimate {
-    fn from(bound: DeclaredBound) -> Self {
-        Estimate::Declared(bound)
-    }
-}
-impl Estimate {}
-/// Inputs of the release error budget. The numerical terms are computed by
-/// re-solving the model; these are the ones that cannot be.
-///
-/// - `statistical`: parameter estimation error. A data-based release
-///   re-solves at the fitted parameters' confidence bounds
-///   ([`Estimate::Perturbation`]).
-/// - `structural`: model misspecification (law outside the model family).
-/// - `action_restriction`: value lost by restricting the action set.
-/// - `belief_compression`: value lost by the finite hidden-state belief.
-/// - `event_tail`: error from the unbounded number of events in the horizon;
-///   on the fixed absolute authorization horizon
-///   ([`Estimate::Computed`]).
-///
-/// A term without evidence is [`Estimate::Unknown`], never a guessed
-/// number: the release then builds, and its gate admits no new risk.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ErrorEstimation {
-    /// Node cap for the refined, halved-step and widened comparison solves.
-    pub maximum_nodes: usize,
-    pub action_restriction: Estimate,
-    pub belief_compression: Estimate,
-    pub statistical: Estimate,
-    pub structural: Estimate,
-    pub event_tail: Estimate,
-}
-
-/// Axes the truncation estimate widens: every axis that is not complete
-/// by construction (posterior simplex, path-risk resources).
-pub fn truncated_axes(model: &Model, domain: &qvi::Domain) -> Vec<usize> {
-    let risk_axes: std::collections::BTreeSet<_> =
-        model.risk_budgets.iter().map(|b| b.axis).collect();
-    (domain.simplex_prefix..domain.axes.len())
-        .filter(|a| !risk_axes.contains(a))
-        .collect()
 }
 /// Fill legs with their proportional fee rate taken from the contract's fee
 /// schedule (maker or taker by the leg's liquidity role). A leg that states
@@ -521,14 +138,6 @@ fn contract_fills(
         .collect()
 }
 
-fn flow_mut<'a>(model: &'a mut Model, mode: usize, id: &str) -> Result<&'a mut FlowSpec> {
-    model
-        .modes
-        .get_mut(mode)
-        .and_then(|m| m.flows.iter_mut().find(|f| f.id == id))
-        .ok_or_else(|| "compiler attachment names an absent mode/flow".into())
-}
-type EdgeDisplacements<'a> = std::collections::BTreeMap<(usize, &'a str, &'a str), (i8, f64)>;
 impl Program {
     /// Fees the model values fills and exits at: the contract's account
     /// schedule, or else the declared Shadow assumption, validated.
@@ -550,11 +159,6 @@ impl Program {
         }
     }
     pub fn model(&self) -> Result<Model> {
-        self.model_on(&self.domain)
-    }
-    /// The model on `domain`: [`Program::model`] unless an edge taper
-    /// follows the domain's axis ends.
-    pub fn model_on(&self, domain: &qvi::Domain) -> Result<Model> {
         self.identity.validate()?;
         if self.hidden_states == 0 || self.dimension < self.hidden_states - 1 {
             return Err("invalid joint compiler dimensions".into());
@@ -592,60 +196,58 @@ impl Program {
                 .map(|spec| spec.materialize().into())
                 .collect(),
         };
-        if let Some(joint) = &self.joint {
-            let tick = self
-                .contract
-                .as_ref()
-                .ok_or("joint model lacks actual price-unit contract")?
-                .units()
-                .tick;
-            if !(1..=9_007_199_254_740_991).contains(&joint.price_atoms_per_tick)
-                || joint.price_atoms_per_tick != tick
-            {
-                return Err("joint price atoms per tick differ from actual contract units".into());
-            }
-            let axes: Vec<_> = self
-                .binding
-                .features
-                .iter()
-                .enumerate()
-                .filter_map(|(axis, feature)| {
-                    matches!(feature, qvi_runtime::Feature::MarkPrice)
-                        .then_some(axis + self.hidden_states - 1)
-                })
-                .collect();
-            match &joint.mark_wealth {
-                Some(mark) => {
-                    mark.validate(&model)?;
-                    if axes != [mark.mark_axis] || mark.tick_lot_value != self.edge_tick_lot()? {
-                        return Err("joint continuous wealth differs from official mark or actual contract units".into());
-                    }
-                    for attachment in &self.joint_wealth {
-                        if attachment.wealth.mark_axis != mark.mark_axis
-                            || attachment.wealth.tick_lot_value != mark.tick_lot_value
-                        {
-                            return Err(
-                                "point and continuous physical inventory wealth contracts differ"
-                                    .into(),
-                            );
-                        }
-                    }
-                }
-                None if !axes.is_empty()
-                    || joint
-                        .law
-                        .catalog
-                        .iter()
-                        .any(|mode| mode.inventory_lots != 0) =>
-                {
-                    return Err(
-                        "joint mark/position support requires continuous mark wealth".into(),
-                    );
-                }
-                None => {}
-            }
+        let joint = &self.joint;
+        let tick = self
+            .contract
+            .as_ref()
+            .ok_or("joint model lacks actual price-unit contract")?
+            .units()
+            .tick;
+        if !(1..=9_007_199_254_740_991).contains(&joint.price_atoms_per_tick)
+            || joint.price_atoms_per_tick != tick
+        {
+            return Err("joint price atoms per tick differ from actual contract units".into());
         }
-        let (displacement, edge_displacement) = self.adverse_selection_factors(&model)?;
+        let axes: Vec<_> = self
+            .binding
+            .features
+            .iter()
+            .enumerate()
+            .filter_map(|(axis, feature)| {
+                matches!(feature, qvi_runtime::Feature::MarkPrice)
+                    .then_some(axis + self.hidden_states - 1)
+            })
+            .collect();
+        match &joint.mark_wealth {
+            Some(mark) => {
+                mark.validate(&model)?;
+                if axes != [mark.mark_axis] || mark.tick_lot_value != self.edge_tick_lot()? {
+                    return Err("joint continuous wealth differs from official mark or actual contract units".into());
+                }
+                for attachment in &self.joint_wealth {
+                    if attachment.wealth.mark_axis != mark.mark_axis
+                        || attachment.wealth.tick_lot_value != mark.tick_lot_value
+                    {
+                        return Err(
+                            "point and continuous physical inventory wealth contracts differ"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            None if !axes.is_empty()
+                || joint
+                    .law
+                    .catalog
+                    .iter()
+                    .any(|mode| mode.inventory_lots != 0) =>
+            {
+                return Err(
+                    "joint mark/position support requires continuous mark wealth".into(),
+                );
+            }
+            None => {}
+        }
         let mut attachments = (0..model.modes.len())
             .map(|_| mode::Attachments::default())
             .collect::<Vec<_>>();
@@ -663,23 +265,12 @@ impl Program {
                 .get_mut(attachment.mode)
                 .ok_or("local economics mode absent")?
                 .wealth
-                .push((attachment, if self.joint.is_some() { None } else { displacement.get(&key).copied() }));
-        }
-        drop(economic_labels);
-        for attachment in &self.memory {
-            attachments
-                .get_mut(attachment.mode)
-                .ok_or("Hawkes attachment mode absent")?
-                .memory
                 .push(attachment);
         }
-        // The separate mark-relative format may attach disjoint observations,
-        // running scenario costs and terminal costs before local compilation.
-        self.attach_edge_wealth(&mut model, &edge_displacement)?;
+        drop(economic_labels);
         let inventory = |index| {
-            self.joint.as_ref()
-                .filter(|joint| joint.mark_wealth.is_some())
-                .and_then(|joint| joint.law.catalog.get(index))
+            joint.mark_wealth.as_ref()
+                .and_then(|_| joint.law.catalog.get(index))
                 .map(|state: &super::parametric::CatalogMode| state.inventory_lots)
                 .ok_or_else(|| "local wealth path outside joint execution catalog".into())
         };
@@ -687,245 +278,11 @@ impl Program {
         for (mode, rows) in model.modes.iter_mut().zip(attachments) {
             compiler.compile(mode, self.contract.as_ref(), fees, rows, &inventory)?;
         }
-        for &axis in &self.edge_taper {
-            let values = domain
-                .axes
-                .get(axis)
-                .ok_or("edge taper axis outside the domain")?;
-            if axis < self.hidden_states - 1 || values.len() < 2 {
-                return Err("edge taper on a posterior or degenerate axis".into());
-            }
-            let factor = edge_taper(axis, values[0], values[values.len() - 1], self.dimension)?;
-            for mode in &mut model.modes {
-                for flow in &mut mode.flows {
-                    flow.drift[axis] = times(&flow.drift[axis], &factor);
-                    flow.variance[axis] = times(&flow.variance[axis], &factor);
-                    // A common factor moving this axis slows as a whole, so
-                    // its coordinates keep moving together.
-                    for common in &mut flow.factors {
-                        if common.loadings[axis] != 0.0 {
-                            common.variance = times(&common.variance, &factor);
-                        }
-                    }
-                }
-            }
-        }
         model.validate()?;
         Ok(model)
     }
-    /// Execution catalog modes (inventories) of an edge-wealth program.
-    fn catalog_modes(&self) -> Result<Vec<super::parametric::CatalogMode>> {
-        let catalog = self
-            .execution
-            .as_ref()
-            .and_then(|e| e.catalog.as_ref())
-            .ok_or("edge wealth requires the execution catalog")?;
-        let contract = self
-            .contract
-            .as_ref()
-            .ok_or("edge wealth requires the contract units")?;
-        let modes = catalog.modes(contract.units().lot)?;
-        if modes.len() != self.modes.len() {
-            return Err("edge wealth: program modes are not the execution catalog".into());
-        }
-        Ok(modes)
-    }
-    /// Compiles [`Program::edge_wealth`] and [`Program::edge_accounting`]
-    /// into the model (see [`EdgeWealthAttachment`]).
-    fn attach_edge_wealth(
-        &self,
-        model: &mut Model,
-        displacement: &EdgeDisplacements<'_>,
-    ) -> Result<()> {
-        if self.edge_wealth.is_empty() && self.edge_accounting.is_none() {
-            return Ok(());
-        }
-        let accounting = self
-            .edge_accounting
-            .as_ref()
-            .ok_or("edge wealth requires edge_accounting")?;
-        let (low, high) = (accounting.minimum_mark_ticks, accounting.maximum_mark_ticks);
-        if !(low.is_finite() && high.is_finite() && low > 0.0 && high >= low)
-            || !accounting.drift_bound_ticks_per_second.is_finite()
-            || accounting.drift_bound_ticks_per_second < 0.0
-            || !accounting.exit_ticks.is_finite()
-            || accounting.exit_ticks < 0.0
-        {
-            return Err("invalid edge accounting".into());
-        }
-        let contract = self
-            .contract
-            .as_ref()
-            .ok_or("edge wealth requires the contract")?;
-        let schedule = self.valuation_fees()?;
-        let rate = |liquidity: super::wealth::Liquidity| {
-            let millibp = match liquidity {
-                super::wealth::Liquidity::Maker => schedule.maker_fee_millibp,
-                super::wealth::Liquidity::Taker => schedule.taker_fee_millibp,
-            };
-            millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64
-        };
-        let tick_lot = contract.notional(contract.units().tick, contract.units().lot)? as f64
-            / 10_f64.powi(i32::from(contract.money_decimals));
-        let modes = self.catalog_modes()?;
-        let dimension = self.dimension;
-        let mark_axis = self
-            .binding
-            .features
-            .iter()
-            .position(|feature| matches!(feature, qvi_runtime::Feature::MarkPrice))
-            .map(|axis| axis + self.hidden_states - 1);
-        if self.joint.is_some() && mark_axis.is_none() {
-            return Err("joint edge wealth requires the physical official-mark coordinate".into());
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for attachment in &self.edge_wealth {
-            if attachment.paths.is_empty()
-                || !seen.insert((attachment.mode, &attachment.flow, &attachment.label))
-                || self.joint_wealth.iter().any(|a| {
-                    a.mode == attachment.mode
-                        && a.flow == attachment.flow
-                        && a.label == attachment.label
-                })
-            {
-                return Err("empty or duplicate edge wealth attachment".into());
-            }
-            let flow = flow_mut(model, attachment.mode, &attachment.flow)?;
-            let observations = if let Some(batch) = &mut flow.scheduled {
-                &mut batch.observations
-            } else {
-                &mut flow.observations
-            };
-            let mark = observations
-                .iter_mut()
-                .find(|m| m.label == attachment.label)
-                .ok_or("edge wealth label missing")?;
-            let zero = |f: &Affine| {
-                f.intercept == 0.0
-                    && f.coefficients.iter().all(|v| *v == 0.0)
-                    && f.nonlinear.is_empty()
-            };
-            if mark
-                .kernel
-                .iter()
-                .flatten()
-                .chain(mark.wealth.iter().flatten())
-                .any(|f| !zero(f))
-            {
-                return Err("joint physical transition defined twice".into());
-            }
-            let q = modes[attachment.mode].inventory_lots;
-            let q_next = modes
-                .get(mark.reset.mode)
-                .ok_or("edge wealth destination outside the catalog")?
-                .inventory_lots;
-            for path in &attachment.paths {
-                let mut reward = Affine {
-                    intercept: 0.0,
-                    coefficients: vec![0.0; dimension],
-                    nonlinear: vec![],
-                };
-                let mut moved = 0i64;
-                for fill in &path.fills {
-                    let feature = fill
-                        .edge_axis
-                        .checked_sub(self.hidden_states - 1)
-                        .and_then(|i| self.binding.features.get(i));
-                    if !matches!(feature, Some(qvi_runtime::Feature::QuoteEdge { side, .. }) if *side == fill.side)
-                        || fill.lots <= 0
-                        || ![-1, 1].contains(&fill.side)
-                    {
-                        return Err("edge fill must bind the quote edge of its own side".into());
-                    }
-                    let lots = fill.lots as f64;
-                    if fill.edge_offset_ticks < 0 {
-                        return Err("edge fill offset behind the axis must be nonnegative".into());
-                    }
-                    let offset = fill.edge_offset_ticks as f64;
-                    reward.coefficients[fill.edge_axis] += lots * tick_lot;
-                    reward.intercept += lots * tick_lot * offset;
-                    // Proportional fee at the same physical fill price
-                    // p = mark - side * edge. Only dense diagnostics retain
-                    // the declared mark bound as a scenario approximation.
-                    let r = rate(fill.liquidity);
-                    if self.joint.is_some() {
-                        reward.coefficients
-                            [mark_axis.ok_or("physical mark coordinate missing")?] -=
-                            r * lots * tick_lot;
-                    } else {
-                        let mark_bound = if r >= 0.0 { high } else { low };
-                        reward.intercept -= r * lots * tick_lot * mark_bound;
-                    }
-                    reward.coefficients[fill.edge_axis] +=
-                        r * lots * tick_lot * f64::from(fill.side);
-                    reward.intercept += r * lots * tick_lot * f64::from(fill.side) * offset;
-                    moved = moved
-                        .checked_add(i64::from(fill.side) * fill.lots)
-                        .ok_or("edge wealth inventory overflow")?;
-                }
-                if q.checked_add(moved) != Some(q_next) {
-                    return Err("edge wealth path and catalog inventory transition disagree".into());
-                }
-                if let Some((side, bp)) = displacement.get(&(
-                    attachment.mode,
-                    attachment.flow.as_str(),
-                    attachment.label.as_str(),
-                )) {
-                    let per_mark = q_next as f64 * f64::from(*side) * bp / 10_000.0 * tick_lot;
-                    if self.joint.is_some() {
-                        reward.coefficients
-                            [mark_axis.ok_or("physical mark coordinate missing")?] += per_mark;
-                    } else {
-                        reward.intercept += (per_mark * low).min(per_mark * high);
-                    }
-                }
-                let rate_entry = mark
-                    .kernel
-                    .get_mut(path.source)
-                    .and_then(|r| r.get_mut(path.destination))
-                    .ok_or("edge path source/destination outside joint schema")?;
-                let wealth = mark
-                    .wealth
-                    .get_mut(path.source)
-                    .and_then(|r| r.get_mut(path.destination))
-                    .ok_or("edge reward source/destination outside joint schema")?;
-                if attachment.paths.len() == 1 {
-                    // One path on an empty transition: its rate and its
-                    // reward (the intensity-weighted mean of one path is
-                    // the path's own reward).
-                    *rate_entry = path.weight.clone();
-                    *wealth = reward;
-                } else {
-                    belief_qvi::combine_transition(
-                        rate_entry,
-                        wealth,
-                        path.weight.clone(),
-                        reward,
-                    )?;
-                }
-            }
-        }
-        // Only dense mathematics diagnostics retain the old mark-relative
-        // scenario stress charge. Joint economics books its actual running
-        // wealth and executable fixed-g exit through the same physical K.
-        if self.joint.is_none() {
-            let closes = self.edge_close_out_costs()?;
-            for (m, mode) in model.modes.iter_mut().enumerate() {
-                let q = modes[m].inventory_lots.unsigned_abs() as f64;
-                for flow in &mut mode.flows {
-                    for w in &mut flow.wealth_rate {
-                        w.intercept -= q * accounting.drift_bound_ticks_per_second * tick_lot;
-                    }
-                }
-                for t in &mut mode.terminal {
-                    t.intercept -= closes[m];
-                }
-            }
-        }
-        Ok(())
-    }
     /// Money of one tick on one lot.
-    pub fn edge_tick_lot(&self) -> Result<f64> {
+    fn edge_tick_lot(&self) -> Result<f64> {
         let contract = self
             .contract
             .as_ref()
@@ -934,239 +291,6 @@ impl Program {
             contract.notional(contract.units().tick, contract.units().lot)? as f64
                 / 10_f64.powi(i32::from(contract.money_decimals)),
         )
-    }
-    /// Dense diagnostic stress scenario only, never executable G_g or a
-    /// conservative bound on an unmodeled post-T price/liquidity path.
-    /// Scenario cost of every catalog mode:
-    /// the worst reachable inventory — the inventory plus every remaining
-    /// bid or minus every remaining ask, a pending amend at its larger
-    /// quantity, a held post at the largest size — closed by a taker exit
-    /// `exit_ticks` from the mark at the contract's taker fee at the mark's
-    /// upper bound. Live and in-flight orders may fill while their cancel
-    /// is in flight, so the position closed is not only the current one.
-    pub fn edge_close_out_costs(&self) -> Result<Vec<f64>> {
-        use super::parametric::{CommandKind, OrderPending, SideState};
-        use crate::engine::CommandStatus;
-        let accounting = self
-            .edge_accounting
-            .as_ref()
-            .ok_or("edge wealth requires edge_accounting")?;
-        let schedule = self.valuation_fees()?;
-        let taker = (schedule.taker_fee_millibp as f64
-            / crate::contracts::FEE_RATE_DENOMINATOR as f64)
-            .max(0.0);
-        let tick_lot = self.edge_tick_lot()?;
-        let largest = self
-            .execution
-            .as_ref()
-            .and_then(|e| e.catalog.as_ref())
-            .and_then(|c| c.order_lots.iter().copied().max())
-            .unwrap_or(0);
-        self.catalog_modes()?
-            .iter()
-            .map(|mode| {
-                let (mut bids, mut asks) = (0_i128, 0_i128);
-                for (side, state) in &mode.sides {
-                    let open = match state {
-                        SideState::Order {
-                            total_lots,
-                            filled_lots,
-                            pending: OrderPending::Amend { new_total_lots, .. },
-                            ..
-                        } => {
-                            i128::from((*total_lots).max(*new_total_lots))
-                                - i128::from(*filled_lots)
-                        }
-                        SideState::Order {
-                            total_lots,
-                            filled_lots,
-                            ..
-                        } => i128::from(*total_lots) - i128::from(*filled_lots),
-                        SideState::Orphan(CommandKind::Post, CommandStatus::Waiting) => {
-                            i128::from(largest)
-                        }
-                        _ => 0,
-                    };
-                    if open < 0 {
-                        return Err("negative diagnostic open quantity".into());
-                    }
-                    if *side > 0 {
-                        bids = bids
-                            .checked_add(open)
-                            .ok_or("diagnostic quantity overflow")?;
-                    } else {
-                        asks = asks
-                            .checked_add(open)
-                            .ok_or("diagnostic quantity overflow")?;
-                    }
-                }
-                let q = i128::from(mode.inventory_lots);
-                let worst = q.abs().max((q + bids).abs()).max((q - asks).abs()) as f64;
-                let p = accounting.failed_exit_probability;
-                if !(0.0..=1.0).contains(&p)
-                    || !(accounting.failed_exit_ticks.is_finite()
-                        && accounting.failed_exit_ticks >= 0.0
-                        && (p == 0.0 || accounting.failed_exit_ticks >= accounting.exit_ticks))
-                {
-                    return Err("invalid failed-exit branch".into());
-                }
-                // A declared stress displacement, not a probabilistic or
-                // worst-case market bound. Production joint G_g never reads it.
-                let exit = accounting.failed_exit_ticks.max(accounting.exit_ticks);
-                Ok(worst * tick_lot * (exit + taker * accounting.maximum_mark_ticks))
-            })
-            .collect()
-    }
-    /// Mark factor `1 + side * displacement_bp / 10^4` of each adverse
-    /// selection reset, keyed by (mode, flow, label). The label must exist
-    /// with a joint wealth attachment, and the template's reset of the
-    /// official mark there must be the identity (scale 1, shift 0, no
-    /// coupling): the displacement is defined once.
-    ///
-    /// Only the separate dense diagnostic uses a displaced valuation.
-    /// A production joint fill cannot move the external mark.
-    #[allow(clippy::type_complexity)]
-    fn adverse_selection_factors(
-        &self,
-        model: &Model,
-    ) -> Result<(
-        std::collections::BTreeMap<(usize, &str, &str), f64>,
-        EdgeDisplacements<'_>,
-    )> {
-        let mut factors = std::collections::BTreeMap::new();
-        let mut edge = EdgeDisplacements::new();
-        let Some(adverse) = &self.adverse_selection else {
-            return Ok((factors, edge));
-        };
-        let hex = adverse.estimate_sha256.len() == 64
-            && adverse
-                .estimate_sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !hex {
-            return Err("adverse selection estimate hash must be a sha256".into());
-        }
-        let feature = self
-            .binding
-            .features
-            .iter()
-            .position(|f| matches!(f, qvi_runtime::Feature::MarkPrice));
-        let joint_labels = self.joint_wealth.iter()
-            .map(|a| (a.mode, a.flow.as_str(), a.label.as_str()))
-            .collect::<std::collections::BTreeSet<_>>();
-        let edge_labels = self.edge_wealth.iter()
-            .map(|a| (a.mode, a.flow.as_str(), a.label.as_str()))
-            .collect::<std::collections::BTreeSet<_>>();
-        for reset in &adverse.resets {
-            let factor = 1.0 + super::adverse_selection::fill_mark_displacement(
-                reset.side, reset.displacement_bp,
-            )?;
-            let key = (reset.mode, reset.flow.as_str(), reset.label.as_str());
-            if edge_labels.contains(&key) {
-                if edge
-                    .insert(key, (reset.side, reset.displacement_bp))
-                    .is_some()
-                {
-                    return Err("duplicate adverse selection reset".into());
-                }
-                continue;
-            }
-            let axis = self.hidden_states - 1
-                + feature.ok_or("adverse selection needs the official mark feature")?;
-            if !joint_labels.contains(&key) {
-                return Err("adverse selection reset names a label without joint wealth".into());
-            }
-            let flow = model
-                .modes
-                .get(reset.mode)
-                .and_then(|m| m.flows.iter().find(|f| f.id == reset.flow))
-                .ok_or("adverse selection names an absent mode/flow")?;
-            let observations = flow
-                .scheduled
-                .as_ref()
-                .map_or(&flow.observations, |b| &b.observations);
-            let mark = observations
-                .iter()
-                .find(|m| m.label == reset.label)
-                .ok_or("adverse selection label missing")?;
-            let coupled = mark
-                .reset
-                .couplings
-                .get(axis)
-                .is_some_and(|row| row.iter().any(|v| *v != 0.0));
-            if mark.reset.scale.get(axis) != Some(&1.0)
-                || mark.reset.shift.get(axis) != Some(&0.0)
-                || coupled
-            {
-                return Err(
-                    "adverse selection label's mark reset is not the identity: displacement defined twice"
-                        .into(),
-                );
-            }
-            if factors
-                .insert(key, factor)
-                .is_some()
-            {
-                return Err("duplicate adverse selection reset".into());
-            }
-        }
-        Ok((factors, edge))
-    }
-    /// A release that can send commands books adverse selection for every
-    /// maker fill: each joint wealth attachment with a maker leg needs a
-    /// reset of its (mode, flow, label) on the side of its maker legs.
-    #[cfg(feature = "offline-model-tools")]
-    fn check_adverse_selection_coverage(&self) -> Result<()> {
-        if self.modes.iter().all(|m| m.interventions.is_empty()) {
-            return Ok(());
-        }
-        let mut resets = std::collections::BTreeMap::new();
-        if let Some(adverse) = &self.adverse_selection {
-            for reset in &adverse.resets {
-                resets.entry((reset.mode, reset.flow.as_str(), reset.label.as_str()))
-                    .or_insert(reset);
-            }
-        }
-        let joint = self.joint_wealth.iter().map(|a| {
-            let sides: std::collections::BTreeSet<i8> = a
-                .paths
-                .iter()
-                .flat_map(|p| &p.fills)
-                .filter(|f| matches!(f.liquidity, Some(super::wealth::Liquidity::Maker)))
-                .map(|f| f.side)
-                .collect();
-            (a.mode, &a.flow, &a.label, sides)
-        });
-        let edge = self.edge_wealth.iter().map(|a| {
-            let sides: std::collections::BTreeSet<i8> = a
-                .paths
-                .iter()
-                .flat_map(|p| &p.fills)
-                .filter(|f| matches!(f.liquidity, super::wealth::Liquidity::Maker))
-                .map(|f| f.side)
-                .collect();
-            (a.mode, &a.flow, &a.label, sides)
-        });
-        for (mode, flow, label, sides) in joint.chain(edge) {
-            if sides.is_empty() {
-                continue;
-            }
-            let reset = resets.get(&(mode, flow.as_str(), label.as_str()));
-            match reset {
-                Some(r) if sides.len() == 1 && sides.contains(&r.side) => {}
-                Some(_) => {
-                    return Err(format!(
-                        "adverse selection reset side differs from the maker fills of {label}"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "release that can send commands lacks adverse selection for maker fill label {label}"
-                    ));
-                }
-            }
-        }
-        Ok(())
     }
     /// What a release that can add risk must carry (final design §4.2,
     /// §6.4, §9.4): an explicit joint b(Z,Theta) hypothesis set, structured
@@ -1226,83 +350,12 @@ impl Program {
         }
         Ok(())
     }
-    /// The release path: compile, then attach the error budget estimated by
-    /// [`estimate_errors`]. Terms carry their actual evidence class;
-    /// empirical re-solves alone never establish a complete certified bound.
-    ///
     /// A release must also state, for every feature the service observes,
     /// how the received value relates to the model's own propagation
     /// (`binding.observation`). An implicit exact prediction with
     /// zero tolerance, halts on the first real book or mark update, so it is
     /// never implied for a release.
-    #[cfg(feature = "offline-model-tools")]
-    pub fn compile_release(&self, estimation: &ErrorEstimation) -> Result<Compiled> {
-        if self.joint.is_none() {
-            return Err("production release requires the causal joint kernel and joint value; dense values are diagnostics only".into());
-        }
-        // The joint value is solved at each decision on its own rooted
-        // window, so no release-time money bound of these terms exists to
-        // check. The record states instead where each term is computed and
-        // enforced, and this compile accepts exactly that statement: the
-        // decision-time computation of the term (`ComputedTerm`), the
-        // checked perturbation of the statistical term, or Unknown with its
-        // reason. A declared number, or a computation that belongs to
-        // another term, would be recorded and verified by nothing: refused.
-        for (term, estimate) in [
-            ("action_restriction", &estimation.action_restriction),
-            ("belief_compression", &estimation.belief_compression),
-            ("statistical", &estimation.statistical),
-            ("structural", &estimation.structural),
-            ("event_tail", &estimation.event_tail),
-        ] {
-            match estimate {
-                Estimate::Unknown { unknown } if !unknown.trim().is_empty() => {}
-                Estimate::Computed { computed }
-                    if ComputedTerm::of_joint_term(term) == Some(*computed) => {}
-                // The one term the joint release can state and this compile
-                // can check: the fit's estimation error of the intensity
-                // scale, carried by the program's own hypotheses. They sit
-                // at multiples of z standard errors of the fitted scale, so
-                // every decision's filter weighs and its QVI integrates the
-                // perturbed laws; no single fitted law is treated as exact.
-                // Checked here: a positive z, a relative standard error in
-                // (0, 1), the identity of the fit report it comes from, and
-                // that the released hypotheses really are distinct laws.
-                Estimate::Perturbation { perturbation } if term == "statistical" => {
-                    let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-                    let laws: std::collections::BTreeSet<_> = self
-                        .hypotheses
-                        .iter()
-                        .map(|h| h.parameter_sha256.as_str())
-                        .collect();
-                    if !(perturbation.z.is_finite() && perturbation.z > 0.0)
-                        || !(perturbation.fill_rate_relative_se.is_finite()
-                            && perturbation.fill_rate_relative_se > 0.0
-                            && perturbation.fill_rate_relative_se < 1.0)
-                        || !perturbation.drift_mean_se_ticks.is_empty()
-                        || !hex64(&perturbation.evidence_sha256)
-                        || perturbation.description.trim().is_empty()
-                        || self.hypotheses.len() != self.hidden_states
-                        || laws.len() < 2
-                    {
-                        return Err(
-                            "release statistical term: the perturbation is not carried by distinct released hypotheses with a fit identity"
-                                .into(),
-                        );
-                    }
-                }
-                Estimate::Unknown { .. } => {
-                    return Err(format!(
-                        "release error term {term} is unknown without a stated reason"
-                    ));
-                }
-                _ => {
-                    return Err(format!(
-                        "release error term {term} claims a release-time bound the joint compile cannot verify; it must be stated unknown"
-                    ));
-                }
-            }
-        }
+    pub fn compile_release(&self) -> Result<qvi_runtime::Artifact> {
         let observed = self.binding.features.iter().any(|f| {
             !matches!(
                 f,
@@ -1333,95 +386,18 @@ impl Program {
                     .into(),
             );
         }
-        self.check_adverse_selection_coverage()?;
-        let compiled = self.compile()?;
-        super::build_stage::enter("ReleaseValidate");
-        self.check_risk_release(&compiled.artifact)?;
-        // Dense estimates cannot qualify this distinct joint operator.
-        compiled.artifact.validate()?;
-        Ok(compiled)
-    }
-    /// Compile with every error term unknown (an offline artifact that cannot
-    /// add risk). Releases go through [`Program::compile_release`].
-    #[cfg(feature = "offline-model-tools")]
-    pub fn compile(&self) -> Result<Compiled> {
-        if self.expires_ns == 0
-            || self.numerical.end != belief_qvi::model_time(self.time_origin_ns, self.expires_ns)?
-        {
-            return Err("value terminal must equal fixed absolute authorization T".into());
+        if self.expires_ns == 0 {
+            return Err("release requires a fixed absolute authorization T".into());
         }
         super::build_stage::enter("ArtifactAssemble");
         if let Some(execution) = &self.execution {
             execution.validate(self)?;
         }
         let model = self.model()?;
-        // The online decision only reviews scheduled batches no longer than
-        // the review bound; a longer one would be in the offline action set
-        // but never online.
-        if model
-            .modes
-            .iter()
-            .flat_map(|m| &m.flows)
-            .filter_map(|f| f.scheduled.as_ref())
-            .any(|b| b.interval.is_nan() || b.interval > self.maximum_review_seconds)
-        {
-            return Err(
-                "scheduled batch interval exceeds maximum_review_seconds: online and offline action sets would differ"
-                    .into(),
-            );
-        }
-        // A scheduled batch law advances the coordinates by their known
-        // drift to `before` and values its reward there, booking
-        // q'·m'(before) − q·m(before) (critic finding, belief_qvi.rs:607).
-        // A drift of a price axis over the interval would move the held
-        // position's value by q·(m(before) − m(start)), which no term books
-        // (the batch law refuses a wealth rate), so it is refused.
-        let offset = self.hidden_states.saturating_sub(1);
-        for flow in model.modes.iter().flat_map(|m| &m.flows) {
-            if flow.scheduled.is_none() {
-                continue;
-            }
-            for (axis, drift) in flow.drift.iter().enumerate().skip(offset) {
-                let priced = matches!(
-                    self.binding.features.get(axis - offset),
-                    Some(
-                        qvi_runtime::Feature::MarkPrice
-                            | qvi_runtime::Feature::Reference
-                            | qvi_runtime::Feature::BestBid
-                            | qvi_runtime::Feature::BestAsk
-                            | qvi_runtime::Feature::SlotPrice { .. }
-                            | qvi_runtime::Feature::OrderPrice { .. }
-                    )
-                );
-                if priced
-                    && (drift.intercept != 0.0
-                        || drift.coefficients.iter().any(|c| *c != 0.0)
-                        || !drift.nonlinear.is_empty())
-                {
-                    return Err(
-                        "scheduled batch law drifts a price axis: the holding value change is not booked"
-                            .into(),
-                    );
-                }
-            }
-        }
-        if self.domain.axes.len() != self.dimension
-            || self.domain.modes != model.modes.len()
-            || self.domain.simplex_prefix != self.hidden_states - 1
-        {
-            return Err("compiler mesh dimension mismatch".into());
-        }
-        if self.refinement.is_some() && !self.edge_taper.is_empty() {
-            return Err("adaptive refinement moves the domain an edge taper is tied to".into());
-        }
         let mut artifact = qvi_runtime::Artifact::new(qvi_runtime::ArtifactData {
-            flat_continuation_v1: None,
-            disposal_continuation_v1: None,
+            flat_wait_certificate: None,
             time_origin_ns: self.time_origin_ns,
-            joint: self
-                .joint
-                .clone()
-                .ok_or("a release program needs the joint runtime")?,
+            joint: self.joint.clone(),
             execution: self.execution.clone(),
             contract_hash: self
                 .contract
@@ -1432,44 +408,22 @@ impl Program {
             action_evidence_summaries: self.action_evidence_summaries.clone(),
             binding: self.binding.clone(),
             baseline_action: self.baseline_action.clone(),
-            adverse_selection_sha256: self
-                .adverse_selection
-                .as_ref()
-                .map(|a| a.estimate_sha256.clone()),
             expires_ns: self.expires_ns,
             maximum_review_seconds: self.maximum_review_seconds,
             action_support: self.action_support.clone(),
             lineage: None,
         });
-        match &self.joint_seed {
-            Some(seed) => {
-                let runtime = &artifact.joint;
-                artifact.model.validate_live_joint(&runtime.law, seed)?;
-                // Values are solved online from the live posterior; the
-                // release carries the actual seed instead of a seed graph.
-                if super::controller::fingerprint(&runtime.rooted_window.seed)?
-                    != super::controller::fingerprint(seed)?
-                {
-                    return Err("rooted window seed differs from the program's causal seed".into());
-                }
-            }
-            None => {
-                return Err(
-                    "joint runtime and actual posterior seed must be supplied together".into(),
-                );
-            }
-        }
+        let runtime = &artifact.joint;
+        artifact.model.validate_live_joint(&runtime.law, &runtime.rooted_window.seed)?;
         super::build_stage::enter("ArtifactValidate");
         artifact.validate()?;
         super::build_stage::enter("CompileContinuation");
         if let Some(coefficients) = artifact.compile_flat_continuation()? {
-            artifact.flat_continuation_v1 = Some(coefficients);
+            artifact.flat_wait_certificate = Some(coefficients);
         }
-        artifact.disposal_continuation_v1 = artifact.compile_disposal_continuation()?;
-        super::build_stage::enter("ProgramHash");
-        Ok(Compiled {
-            program_hash: super::controller::fingerprint(self)?,
-            artifact,
-        })
+        super::build_stage::enter("ReleaseValidate");
+        self.check_risk_release(&artifact)?;
+        artifact.validate()?;
+        Ok(artifact)
     }
 }

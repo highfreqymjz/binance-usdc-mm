@@ -2,11 +2,11 @@
 
 本页记录操作与核账流程，目标数学及生产行为统一遵守[最终设计](FINAL_SYSTEM_DESIGN.md) §11–13。具体 CLI/服务操作须与已安装版本核对；源码基线和未完成事项见[实现状态](IMPLEMENTATION_STATUS.md)。现有依赖 WAL 的恢复尚未迁移前，不得删除其输入。
 
-**启动与预热。** 核对构建身份、账户授权、时钟、合约规则、请求额度、逐仓单向 5× 设置与实际费率。读取当前持久状态，获取盘口快照并桥接增量，核对仓位、活动订单、未决意图和私有成交。Learner 恢复持久参数、必要条件状态、充分统计、水位及未成熟标签；以实时行情继续预热、初始化和校准，缺口或失效部分重新识别。就绪按同步、统计覆盖、前瞻误差、可执行风险和动作适用域判定，不以固定预热分钟数替代证据。公共 Shadow 无发送；公共条件候选须具有严格为正的已校准价值改善下界，仍须独立核对账户、执行和风险资格。有账户的 Shadow 评估执行与 Real 相同的 Maker 能力及授权方向检查，公共条件评估中的假设不能视作这些检查已通过。Real 自身参数未知时只允许独立授权且风险有界的真实识别。策略覆盖、事实新鲜度或授权不足时关闭相关新增风险。
+**启动与预热。** 核对构建身份、账户授权、时钟、合约规则、请求额度、逐仓单向 5× 设置与实际费率。读取当前持久状态，获取盘口快照并桥接增量，核对仓位、活动订单、未决意图和私有成交。Learner 恢复持久参数、必要条件状态、充分统计、水位及未成熟标签；以实时行情继续预热、初始化和校准，缺口或失效部分重新识别。就绪按同步、统计覆盖、前瞻误差、可执行风险和动作适用域判定，不以固定预热分钟数替代证据。公共 Shadow 无发送；公共条件候选按目标合同须具有非负的完整动作利润优势下界，同时满足授权期利润和风险承诺，仍须独立核对账户、执行和风险资格。有账户的 Shadow 评估执行与 Real 相同的 Maker 能力及授权方向检查，公共条件评估中的假设不能视作这些检查已通过。Real 自身参数未知时只允许独立授权且风险有界的真实识别。策略覆盖、事实新鲜度或授权不足时关闭相关新增风险。
 
-**运行。** Trader 持续提交真实事实；Learner 按接收时间持续消费公共与自身订单真实增量、前瞻评分、校准参数并异步更新局部策略。未成交、撤改单、部分成交、迟到回报、Markout、费用及退出都进入学习。求解任务可合并，统计事实不可静默丢弃。监控资料包含水位差、积压、策略年龄、有效域、拒绝原因、逐笔复核、可达库存和未决义务。Shadow 硬禁发送；Real 使用独立授权、租约、watchdog 与交易所撤单保护。
+**运行。** Trader 持续提交真实事实，Learner 按接收时间消费公共与自身订单增量并维护校准和发布证据。配置模型生命周期时，Shadow 和 Real 共用独立 Learner 的经济求值。请求携带已提交 WAL 切面、模型版本、决策时钟、支持域及观测摘要。Learner 重建交付观测并核对摘要，Trader 再复验结果。Learner 缺失、超时或所需切面超出它保留的范围时，记录求值拒绝。普通 Real 报价依赖该生命周期。未成交、撤改单、部分成交、迟到回报、Markout、费用和退出按各自身份留证。成熟自身订单标签进入生产预测的进度见[实现状态](IMPLEMENTATION_STATUS.md)。求解任务可合并，统计事实不可静默丢弃。监控包含水位差、积压、有效域、拒绝原因、逐笔复核、可达库存和未决义务。Shadow 禁止发送。Real 使用独立授权、租约、watchdog 与交易所撤单保护。
 
-**无回放恢复。** 原子提交当前账户/订单状态、去重水位与未决命令索引。发单前持久化唯一意图和命令身份。重启获取新租约并隔离旧发送者，逐个向交易所查询未决订单，按真实成交身份核销。针对断流窗口查询成交及费用，按去重身份补记缺失事实。请求结果不明时保持 UNKNOWN 并占资，禁止盲目重发。快照损坏或账户无法对齐时冻结增险，保留撤单与核账，报告未结义务。审计 WAL 保留持久性和完整性，不应用历史流重建策略或账户。
+**无回放恢复。** 原子提交当前账户/订单状态、去重水位与未决命令索引。发单前持久化唯一意图和命令身份。重启获取新租约并隔离旧发送者，逐个向交易所查询未决订单，按真实成交身份核销。针对断流窗口查询成交及费用，按去重身份补记缺失事实。请求结果不明时保持 UNKNOWN 并占资，禁止盲目重发。快照损坏或账户无法对齐时冻结增险，保留撤单与核账，报告未结义务。当前格式 WAL 和检查点共同恢复已提交事实及未结义务。Learner 从已提交检查点及消费水位继续处理必要增量。
 
 **到期和停止。** 固定 T 到达后撤除增险单，继续核对在途命令。后续在有效处置授权内可被动退出或使用 reduce-only Taker 减仓，期间继续计费并记录真实库存。处置授权到期遗留仓位须告警并移交。记录停机时的仓位、未决命令、成交水位和责任人。
 
@@ -14,13 +14,15 @@
 
 **主动减仓。** 记录触发原因、被动基准、预估深度成本、费用、价格边界和可能库存。生效前后均核对在途命令。部分成交或拒单后按真实余仓重新评价，未确认时继续占用减仓额度。模型不可用或保证金危险时立即冻结增险、撤单并核账；紧急主动处置仍须符合已授权的范围、可核验盘口和单向减仓条件。
 
-**无回放事务边界。** 当前状态、去重身份、水位与未决意图使用同一原子持久提交（或有明确提交标记、可判定完整性的事务协议）；发送必须在该意图和资金义务持久化之后。崩溃于发送与 ACK 之间时先按唯一订单身份查询，不盲目重发。Learner 原子提交统计、消费水位、参数身份与待成熟标签，恢复只消费新事实；缺口重新核账或在线预热。日志哈希完整性与状态可恢复性是不同结论，归档缺失锚点明确报告 Unknown。现有依赖 WAL 恢复的路径迁移完成前不得删除其输入。 WAL 归档边界同时受所有已配置学习器的已验证消费水位约束，并包含生命周期学习器的重新过滤下界。
+**无回放事务边界。** 当前状态、去重身份、水位与未决意图使用同一原子持久提交（或有明确提交标记、可判定完整性的事务协议）；发送必须在该意图和资金义务持久化之后。崩溃于发送与 ACK 之间时先按唯一订单身份查询，不盲目重发。Learner 原子提交统计、消费水位、参数身份与待成熟标签，恢复只消费新事实；缺口重新核账或在线预热。日志哈希完整性与状态可恢复性是不同结论，归档缺失锚点明确报告 Unknown。归档前核对 Core 检查点覆盖、所有已配置学习器的已验证消费水位，以及仍需查验的 WAL 事实和发布锚点。
 
-**公共候选评分。** 自身订单存续期间继续采集通过行情门控的公共事件，私有订单回报交由自身订单证据路径处理。真实成交对应的买卖方向通道缺失时，在线评分停止并记录原因，避免将遗漏事件计入有效评分。预热模型必须在留出数据上优于泊松基准，且时间重标定均值距 1 不超过两个正的标准误，候选记录该均值、标准误和样本数。预热后在线更新参数，冻结候选、现任参数和以训练期各通道事件数除以暴露时间得到的泊松基准，从冻结水位的共同 Hawkes 记忆和协变量状态出发，对相同后续观测进行评分。与冻结时刻并列的事件用于更新边界记忆，不计入前瞻似然，事件间重标定从后续完整间隔开始。晋升要求三方事件数和覆盖段一致、候选对数似然同时高于两个基准，且事件间补偿器均值距 1 不超过两个正的标准误。候选记录参数身份、训练及评分 WAL 水位和三方评分，以及总事件流的事件间补偿器均值和标准误。每段覆盖开始后的首个事件仅作为后续间隔的起点。交易所事件时间倒退会结束当前覆盖段，后续数据在新段中继续学习和评分。当时间戳并列或倒序使事件间隔无法确定时，重标定结果为 Unknown，候选不会晋升。恢复公共学习检查点时，重新检查预热候选的窗口与计划身份、训练和留出样本、留出似然及时间重标定，并要求已晋升在线候选的前瞻重标定证据存在、标准误为正且均值落在相同的两个标准误范围内，否则拒绝恢复。公共候选使用冻结时刻的条件记忆。公共候选目前尚未接入正式 ModelRelease，因此不能据此宣称正式发布资格。
+**公共候选评分。** 公共 Learner 由实际收据读取原生聚合成交标记，数量以整数 lot 保存。窗口身份为 `public-runs-v3`。 新覆盖段的首份有效收据用于初始化已观察协变量与事件记忆。该收据的标记不计入该段的连续时间似然。 修剪滚动窗口时，保存截点上最近一次已知的盘口失衡供预热拟合使用。当前检查点根据已提交的排序接收时间验证窗口，并校验存在的原生标记和排序前时钟采样。旧收据的采样缺失随恢复保留。只保存双边成交汇总的检查点需留档，按持久水位与证据迁移流程核对后切换。自身订单存续期间继续采集通过行情门控的公共事件，私有订单回报交由自身订单证据路径处理。真实成交对应的买卖方向通道缺失时，在线评分停止并记录原因，避免将遗漏事件计入有效评分。预热模型必须在留出数据上优于泊松基准，且时间重标定均值距 1 不超过两个正的标准误，候选记录该均值、标准误和样本数。预热后在线更新基线、激励参数和已声明标记律的类别/几何尾部参数，冻结候选、现任参数和以估计器已应用区间内各通道事件数除以同一暴露时长得到的泊松基准，从冻结水位的共同 Hawkes 记忆和协变量状态出发，对相同后续观测进行评分。在线候选似然包括事件强度、补偿器及支持域内的标记概率。标记参数初值以已拟合分布作为一个伪观测，在线只更新固定支持的离散类别概率和几何尾部成功率，未建模标记不会自动扩展支持域，也不会进入可晋升的有效分数。与冻结时刻并列的事件用于更新边界记忆，不计入前瞻似然，事件间重标定从后续完整间隔开始。晋升要求三方事件数和覆盖段一致、候选对数似然同时高于两个基准，且事件间补偿器均值距 1 不超过两个正的标准误。候选记录参数身份、训练及评分 WAL 水位和三方评分，以及总事件流的事件间补偿器均值和标准误。每段覆盖开始后的首个事件仅作为后续间隔的起点。模型使用的接收时间倒退会结束当前覆盖段，后续数据在新段中继续学习和评分。当时间戳并列或倒序使事件间隔无法确定时，重标定结果为 Unknown，候选不会晋升。恢复公共学习检查点时，重新检查预热候选的窗口与计划身份、训练和留出样本、留出似然及时间重标定，并要求已晋升在线候选的前瞻重标定证据存在、标准误为正且均值落在相同的两个标准误范围内，否则拒绝恢复。公共候选使用冻结时刻的条件记忆。生命周期构建读取公共 Learner 已提交的现任候选，使用其冻结参数及公共组件资格。候选未就绪或证据晚于请求切面时，本轮构建拒绝。Trader 累计至少 `minimum_records` 条新接收记录后才可再次请求。目标机冷启动这一流程的验收状态为 `NotVerified`。
 
 **连续观测条件化。** 端点观测先确定所有可用分支的统一对数权重尺度，再逐项写入有界后验测度。被投影的权重上界与保留权重下界使用同一尺度，遗漏 posterior odds 由前者除以后者得到。尺度变换后的正权重若在浮点运算中下溢为零，以最小正浮点数作为该项遗漏权重上界并计入投影证书。该过程避免在分支容量限制之前保留完整展开结果，并以第二次计算端点似然换取较低的临时内存占用。可见坐标的高斯矩条件化同样直接写入有界测度。若该步骤因容量限制或似然下溢遗漏支持，转移记录未知的遗漏 odds，遗漏概率上界取 1。先前的支持投影经过可见坐标条件化后也按未知 odds 处理。高斯矩匹配本身仍缺少认证误差界。
 
-公共候选版本 10 将在线训练的冻结种子参数、前瞻评分使用的冻结现任参数和泊松参数连同各自身份持久化。恢复时重新计算这些参数身份并检查泊松激励和协变量权重。公共检查点身份为 v7，旧合同的检查点会被拒绝，原文件会保留。
+公共候选版本 14 将在线训练的冻结种子参数、前瞻评分使用的冻结现任参数和泊松参数连同各自身份持久化。恢复时重新计算参数身份，核对种子与候选的标记支持，并检查泊松模型沿用候选的完整标记律、激励为零、协变量权重为零。在线统计格式为 8，保存强度信息因子、标记类别充分质量及几何尾部充分质量。旧格式统计或旧合同检查点会被拒绝，原文件会保留。公共候选及检查点身份分别为 14 和 v11。从公共 Learner 的 `public-learner.json` 查看现任候选的 `candidate_online` 和 `candidate_online_failure`。生命周期进度保留窗口水位、计数和拒绝原因。候选保存冻结训练切面和在线种子切面的物理 WAL 书签。恢复从最早的候选证据书签核验到检查点，并检查沿途序号和链哈希。重复构建同一候选时，可用进程内已核验的请求书签和公共检查点书签中最近的一个作为锚点。该书签须同时处于本轮请求切面和公共检查点以内。严格入口重新读取锚定记录并核对长度、序号和 SHA-256，即使证据切面等于锚点。锚点恰是段内首帧时，还核对其是否延续段头哈希。新书签同时保存帧起点和结束偏移。旧的仅含结束偏移书签从该段头定位并核验，候选对象原样保留。核验途中遇到训练或种子切面时，同时比对实际到达的书签。链核验只解析帧的连接字段，复用有界缓冲读取并计算完整帧哈希。归档确认同样要求实际的连续后继。需保留候选书签所在的分段及连续后继。重启后从最早的持久证据书签重新核验。生命周期 Learner 将每个在途构建的公共发布输入保存在实例目录的 `learner-fit-public-input.json`，与确切请求身份关联。该请求重启后复用已选候选，即使独立 Learner 已晋升新候选。归档在应答持久化前保留候选的证据链。应答提交后清理在途输入。
+
+**估值诊断。** 根候选由同一续行输出期望财富和预测 Maker 成交额，风险在有可用区间时报告。当前出现未解决的续行质量或首达误差时，估值缺少增险所需的完整价值界。处置截止时尚有未决尾部，记录拒绝及相关订单义务。
 
 **持续校准监控。** 记录预热阶段、公共/自身证据覆盖、参数版本、前瞻评分、标签成熟度、最后消费水位与发布水位；记录拒绝/冻结原因和各动作资格。Learner 停止时 Trader 继续账务与独立保护，只在旧发布仍有有效域时使用，不把过期参数伪装成新模型。
 
@@ -77,10 +79,12 @@ $BIN --venue binance --environment live --symbol BTCUSDC query mark --state-dir 
 每项填写 `PASS / FAIL / NOT_RUN / UNIDENTIFIED`，附 commit SHA、实际 API 响应证据、receive 时间、数量/费率原始单位、模型版本、错误报告、未覆盖情况与人工审核。**任何 NOT_RUN 不能写成通过；不要添加 CI、虚拟执行或模拟利润来补这个空缺。**
 # Public learner committed publication
 
-When public learning and model lifecycle are both configured, the learner
-entry point runs both workers in the same process. Each requires its own state
-directory and the lifecycle requires `learner_directory`. A worker failure
-ends the learner process so that service supervision can report and restart it.
+The model lifecycle requires public learning and an absolute
+`learner_directory`. The Learner entry point runs both workers in the same
+process. Each has its own state directory. The configuration generator defaults
+the public worker state to `learner_directory/public`. Both the generator and
+the Rust configuration validator check the shared observation contract. A
+worker failure ends the Learner process for service supervision.
 WAL retention observes the lower verified acknowledgement of the two workers.
 The public learner retains the segment containing the earliest live candidate
 or training seed cut and every later segment to support WAL ancestry checks.
@@ -93,12 +97,35 @@ It records the checkpoint identity, learner contract, checkpoint WAL cut, and
 the incumbent candidate, including its prospective evidence when present. On
 restart the learner reconstructs this publication from the validated checkpoint.
 Candidate files may contain unpromoted challengers and do not establish promotion.
-Before promoting an online challenger, the public learner verifies its seed,
-training, and prospective-scoring cuts against the retained WAL chain. A missing
-cut, sequence gap, or hash mismatch stops the worker and requires investigation
-of the journal and learner checkpoint before restarting it. On restart the
-incumbent's evidence cuts are also checked through the checkpoint cut before
-the committed publication is reconstructed.
-The committed publication is an input to future release integration and does
-not itself qualify a model for production admission. A consumer must verify its
-identity and WAL ancestry against the checkpoint and requested Trader cut.
+During scoring the learner authenticates new committed WAL records before
+using them. Promotion uses this verified chain. On restart the learner opens
+the earliest retained training bookmark and checks the candidate cuts and
+the complete suffix through the restored checkpoint before reconstructing the
+publication. Missing bookmarks, sequence gaps and hash mismatches fail recovery.
+The lifecycle learner checks the committed publication against its configured
+observation contract and verifies WAL ancestry through both the publication
+checkpoint and the requested Trader cut. The release calibration binds the
+candidate and the release window under one evidence identity. Public component
+qualification uses the candidate's own score, covered seconds and split. The
+release still requires execution, numerical and risk admission.
+
+自动换模配置须指定独立 Learner 的目录。升级配置中的
+`catch_up_records` 和 `history_records` 已删除。Trader 在已提交
+WAL 序号、链哈希和观测时钟均一致时安装 Learner 的候选。落后时状态会
+记录候选与当前 WAL 水位，后续结果由 Learner 处理新增记录后发布。
+
+## 经济策略切换与当班核对
+
+切换前留存累计真实 Maker 成交额、净财富、参考权益、风险触及、当前分支承诺与未结义务。东京 Shadow 按事件水位测量积压、P99/P99.9、候选三分量、有效策略比例与 Unknown 原因。策略不可行时记录原因并执行授权保护。识别订单单独标记。正式经营按授权期对账成交额、成本和退出后的累计净利润。
+
+允许报价的执行服务须配置 `model_lifecycle`，以便 Trader 向独立 Learner 提交经济求值请求。仅执行紧急保护的服务可单独运行。
+
+`operating-report` 可按同一账户、合约及经营授权下的两条已提交平仓核账记录读取 Core WAL。起点须早于 T，终点核账须在 T 或之后发起。为两处切面选用实际 WAL 序号。以 `authorized_opening` 核对所选起点是否匹配 Core 首次固定经营起点的核账切面。如果模型在开账后安装，报表可从 T 前的提交记录取得获批处置期限。处置范围改变时，报表保留账面结果并标记对应的期限证据。价值准备度检查授权起点和完整利润界。普通 Post 和 Amend 的发送复检仍返回 `net profit from the authorization start through disposal has no qualified lower bound`。
+
+```sh
+exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
+  operating-report --wal "$CORE_WAL" \
+  --opening-sequence "$OPENING_SEQUENCE" --closing-sequence "$CLOSING_SEQUENCE"
+```
+
+报告列出两处 WAL 链与核账身份、期间去重成交、交易所标记且时间可归属的 Maker 名义额、可能符合资格的名义额上界、10⁻¹⁸ 结算单位的精确账面利润及其 atoms 区间、已入账成交费用与 Funding、授权利润和损失参数，以及两个切面的已消耗亏损。起点匹配授权且授权设定利润下限时，`booked_profit_margin_18` 给出账面利润相对下限的差额，单位为 10⁻¹⁸ 结算单位。已消耗亏损可能包含起点前的损失。经营授权起点绑定、外部对手方资格、未入账成本和奖励以及截止前结清证据按报告中的 `unresolved_evidence` 核对。跨重启或时钟不连续时，报告保留按 WAL 切面核对的现金流，记录时钟与处置时限的证据缺口。此时 Maker 名义额上界涵盖期间所有可能为 Maker 的已入账成交。账户、授权或结算单位变更会拒绝归集。

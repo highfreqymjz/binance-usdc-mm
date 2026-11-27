@@ -113,6 +113,40 @@ pub struct AuthorityObservation {
     pub rate_limits: BTreeMap<String, crate::request_budget::Limit>,
 }
 impl AuthorityObservation {
+    /// Enclose a transaction's monotonic timestamp within this clock
+    /// observation's validity interval. Receipt is always an upper bound.
+    pub fn exchange_transaction_time_range(
+        &self,
+        exchange_ms: u64,
+        receipt_ns: u64,
+    ) -> Option<(u64, u64)> {
+        const NS_PER_MS: i128 = 1_000_000;
+        if self.endpoint != "/fapi/v1/time"
+            || receipt_ns < self.receive_ns
+            || receipt_ns >= self.valid_until_ns?
+        {
+            return None;
+        }
+        let uncertainty = i128::from(self.accounting_time_policy?.uncertainty_ms);
+        let (offset_lower, offset_upper) = self.clock_offset_ms?;
+        if uncertainty == 0
+            || i128::from(offset_lower) < -uncertainty
+            || i128::from(offset_upper) > uncertainty
+            || offset_lower > offset_upper
+        {
+            return None;
+        }
+        let anchor = i128::from(self.receive_ns) - i128::from(self.wall_time_ns?);
+        let stamp = i128::from(exchange_ms) * NS_PER_MS;
+        // Allow the millisecond rounding in the offset measurement and
+        // clock anchor in addition to the transaction's timestamp bin.
+        let lower = anchor + stamp - (uncertainty + 2) * NS_PER_MS;
+        let upper = anchor + stamp + (uncertainty + 3) * NS_PER_MS;
+        let lower = u64::try_from(lower).ok()?;
+        let upper = u64::try_from(upper).ok()?.min(receipt_ns);
+        (self.receive_ns <= lower && lower <= upper).then_some((lower, upper))
+    }
+
     /// Conservative hull from current admission to the last dispatch under
     /// this proof. Core callers must also reject a latched endpoint fault.
     pub fn request_accounting_range(
@@ -187,6 +221,9 @@ pub struct PublicObservation {
     /// Persisted monotone ingress epoch; not a claim of historical continuity.
     pub epoch: u64,
     pub connection: Option<u32>,
+    /// Monotonic reading before the transport assigns ordered receive times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_receive_ns: Option<u64>,
     pub environment: Option<String>,
     /// Late missing print retained as history evidence, never a current tick.
     pub historical: bool,
@@ -214,6 +251,9 @@ impl PublicObservation {
         }
         if self.stream == PublicStream::Mark && self.transaction_ms.is_some() {
             return Err("funding schedule is not an exchange transaction clock".into());
+        }
+        if self.sampled_receive_ns.is_some_and(|sampled| sampled > frame.receive_ns) {
+            return Err("sampled public receive time exceeds the ordered receipt time".into());
         }
         if self
             .environment

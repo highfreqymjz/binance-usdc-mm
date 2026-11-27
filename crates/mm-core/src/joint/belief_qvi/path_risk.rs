@@ -1,18 +1,7 @@
 //! Branch-local physical resource accounting. Receipt conditioning only
 //! transports this state; a delayed notification never books its fill twice.
 use super::*;
-use crate::risk::{PathInterval, PathRiskContract, PathRiskInitial, PathRiskState};
-
-pub(super) fn initial(
-    law: &JointLaw,
-    value: Option<PathRiskInitial>,
-) -> Result<Option<PathRiskState>> {
-    match (&law.path_risk, value) {
-        (None, None) => Ok(None),
-        (Some(contract), Some(value)) => Ok(Some(PathRiskState::new(contract, value)?)),
-        _ => Err("joint path risk contract and initial resources must both be supplied".into()),
-    }
-}
+use crate::risk::{PathInterval, PathRiskContract, PathRiskState};
 
 fn contract_state<'a>(
     law: &'a JointLaw,
@@ -37,8 +26,7 @@ pub(in crate::joint) fn quantity(law: &JointLaw, mode: usize) -> Result<i64> {
 fn mandate_floor(contract: &PathRiskContract) -> Result<PathInterval> {
     let floor = contract
         .mandate
-        .utility
-        .reference_equity_product_atoms
+        .loss_reference_equity_product_atoms
         .checked_sub(contract.mandate.maximum_loss_product_atoms)
         .ok_or("mandate loss floor overflow")?
         .max(contract.mandate.protected_product_atoms);

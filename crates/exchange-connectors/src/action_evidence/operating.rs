@@ -1,0 +1,326 @@
+//! Read-only reconciliation of an explicitly selected operating period.
+use super::{
+    Engine, Event, Result, State, controller,
+    settled_cycle::{FillTime, booked_maker_notional, flat_and_settled, record_fill_times},
+};
+use mm_core::{input::Fact, joint::controller::Identity, recovery::Snapshot};
+use serde::Serialize;
+use std::{collections::BTreeMap, path::Path};
+
+#[derive(Serialize)]
+pub struct Report {
+    pub identity: Identity,
+    pub mandate_sha256: String,
+    pub opening_wal_sequence: u64,
+    pub opening_chain_sha256: String,
+    pub closing_wal_sequence: u64,
+    pub closing_chain_sha256: String,
+    pub opening_reconciliation_sha256: String,
+    pub closing_reconciliation_sha256: String,
+    pub authorized_opening: bool,
+    pub opened_ns: u64,
+    pub trading_ends_ns: u64,
+    pub approved_exit_policy_sha256: Option<String>,
+    pub approved_disposal_deadline_ns: Option<u64>,
+    pub closing_reconciliation_ns: u64,
+    pub continuous_clock_coverage: bool,
+    pub money_decimals: u8,
+    pub distinct_booked_fills: usize,
+    /// Fees on these fills in 10^-18 settlement units, net of rebates.
+    pub booked_trade_fees_18: i128,
+    pub observed_maker_notional_atoms: i128,
+    pub possible_external_maker_notional_atoms: i128,
+    pub exact_booked_trading_profit_18: i128,
+    pub booked_trading_profit_floor_atoms: i128,
+    pub booked_trading_profit_ceiling_atoms: i128,
+    pub authorized_minimum_net_profit_atoms: Option<i128>,
+    /// Booked trading profit less the authorized floor, before off-ledger
+    /// adjustments, in 10^-18 settlement units.
+    pub booked_profit_margin_18: Option<i128>,
+    pub authorized_maximum_loss_touch_probability: Option<f64>,
+    pub authorized_maximum_loss_atoms: i128,
+    /// Core's observed loss ratchet at each cut. It can include earlier loss.
+    pub opening_consumed_loss_atoms: i128,
+    pub closing_consumed_loss_atoms: i128,
+    /// Funding booked between the two WAL cuts, including late bookings.
+    pub booked_funding_atoms: i128,
+    pub booked_funding_residual_18: i128,
+    pub unresolved_evidence: Vec<&'static str>,
+}
+
+struct Opening {
+    chain_hash: [u8; 32],
+    snapshot_hash: String,
+    mandate_hash: String,
+    identity: Identity,
+    adapter_binding: String,
+    start: u64,
+    end: u64,
+    authorized: bool,
+    decimals: u8,
+    cash_18: i128,
+    consumed_loss_atoms: i128,
+    exit: Option<(String, u64)>,
+}
+
+fn disposal_boundary(state: &State, end: u64) -> Option<(String, u64)> {
+    let artifact = state.continuous.as_ref()?;
+    let policy = artifact.approved_exit_policy_identity().ok()?;
+    if artifact.expires_ns != end
+        || state.config.mandate.exit_policy.as_deref() != Some(policy.as_str())
+    {
+        return None;
+    }
+    let deadline = artifact.model_deadline_ns(artifact.joint.exit.as_ref()?.dispose_until).ok()?;
+    (deadline >= end).then_some((policy, deadline))
+}
+
+fn settled_snapshot(state: &State, event: &Event) -> Result<Snapshot> {
+    let Event::Reconciliation(snapshot) = event else {
+        return Err("operating report boundary must be a reconciliation record".into());
+    };
+    if !snapshot.complete_orders
+        || !snapshot.complete_fills
+        || !snapshot.complete_cash
+        || snapshot.position != 0
+        || !snapshot.orders.iter().all(|order| order.terminal)
+        || !state.recovery.as_ref().is_some_and(|report| report.issues.is_empty())
+        || !state.venue_sweep.algo_checked_ns.is_some_and(|time| {
+            snapshot.started_ns <= time && time <= snapshot.completed_ns
+        })
+        || !flat_and_settled(state)
+    {
+        return Err("operating report boundary lacks a complete flat reconciliation".into());
+    }
+    Ok((**snapshot).clone())
+}
+
+/// Use two committed flat reconciliation cuts. Each trade and cash identity
+/// is taken once from the authoritative ledger, over the entire selected span.
+pub fn run(
+    wal: &Path,
+    maximum_record_bytes: usize,
+    opening_sequence: u64,
+    closing_sequence: u64,
+    expected_identity: &str,
+) -> Result<Report> {
+    if opening_sequence < 2 || opening_sequence >= closing_sequence {
+        return Err("operating report requires ordered opening and closing reconciliation cuts".into());
+    }
+    let mut opening = None;
+    let mut closing = None;
+    let mut fills = BTreeMap::<u64, FillTime>::new();
+    let mut funding_atoms = 0i128;
+    let mut funding_residual = 0i128;
+    let mut live_binding = None;
+    let mut continuous_clock_coverage = true;
+    let mut disposal_scope_changed = false;
+    let final_state = Engine::inspect_history_through_bookmarks(
+        wal,
+        maximum_record_bytes,
+        closing_sequence,
+        None,
+        &mut None,
+        |sequence, chain_hash, _, before, event, after| {
+            let frame = super::evidence_frame(event).filter(|frame| {
+                before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
+            });
+            if let Some(frame) = frame
+                && super::private_fill_source(&frame.source).is_some()
+                && super::live_frame_binding(after, frame)?
+            {
+                live_binding.clone_from(&after.adapter_binding);
+            }
+            if sequence == opening_sequence {
+                let snap = settled_snapshot(after, event)?;
+                if snap.identity.instrument != expected_identity {
+                    return Err("operating report instrument mismatch".into());
+                }
+                let end = after.config.mandate.expires_ns.ok_or("missing operating expiry")?;
+                if snap.completed_ns >= end {
+                    return Err("opening reconciliation must precede operating expiry".into());
+                }
+                let snapshot_hash = controller::fingerprint(&snap)?;
+                let (cash_18, _) = after.ledger.exact_trading_cash_ratio(snap.money_decimals)?;
+                let authorized = before.operating_opening.is_none()
+                    && after.operating_opening.as_ref().is_some_and(|cut| {
+                        cut.reconciliation_sha256 == snapshot_hash
+                            && cut.completed_ns == snap.completed_ns
+                            && cut.trading_cash_18 == cash_18
+                            && cut.wal_anchor.as_ref().is_some_and(|anchor| {
+                                anchor.sequence == sequence
+                                    && anchor.chain_sha256 == mm_core::journal::hex(&chain_hash)
+                            })
+                            && cut.wal_anchor.as_ref().is_some_and(|anchor| {
+                                anchor.sequence == sequence
+                                    && mm_core::journal::parse_hex(&anchor.chain_sha256)
+                                        == Some(chain_hash)
+                            })
+                    });
+                opening = Some(Opening {
+                    chain_hash,
+                    snapshot_hash,
+                    mandate_hash: controller::fingerprint(&after.config.mandate)?,
+                    identity: snap.identity,
+                    adapter_binding: after.adapter_binding.clone().ok_or("missing adapter binding")?,
+                    start: snap.completed_ns,
+                    end,
+                    authorized,
+                    decimals: snap.money_decimals,
+                    cash_18,
+                    consumed_loss_atoms: after.safety.consumed_loss,
+                    exit: disposal_boundary(after, end),
+                });
+                return Ok(());
+            }
+            if sequence < opening_sequence {
+                return Ok(());
+            }
+            let open = opening.as_mut().ok_or("opening operating cut is not retained")?;
+            if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
+                continuous_clock_coverage = false;
+            }
+            if after.config.contract.money_decimals != open.decimals
+                || !after.config.contract.identity.same_market_rules(&open.identity)
+                || after.adapter_binding.as_deref() != Some(open.adapter_binding.as_str())
+                || (!std::sync::Arc::ptr_eq(&before.config, &after.config)
+                    && controller::fingerprint(&after.config.mandate)? != open.mandate_hash)
+            {
+                return Err("operating period crosses a change to account, mandate, or money units".into());
+            }
+            let model_changed = match (&before.continuous, &after.continuous) {
+                (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+                (None, None) => false,
+                _ => true,
+            };
+            if model_changed {
+                let next = disposal_boundary(after, open.end);
+                if open.exit.is_none() && after.clock_ns < open.end && continuous_clock_coverage {
+                    open.exit = next;
+                } else if open.exit.is_some() && next != open.exit {
+                    disposal_scope_changed = true;
+                }
+            }
+
+            record_fill_times(&mut fills, before, event, after)?;
+            let mut record_cash = |id: &str| -> Result<()> {
+                if !(id.contains(":income:FUNDING_FEE:") || id.contains(":income:SPECIAL_FUNDING_FEE:"))
+                    || before.ledger.recorded_cash(id).is_some()
+                {
+                    return Ok(());
+                }
+                let Some((atoms, residual, false)) = after.ledger.recorded_cash(id) else {
+                    return Ok(());
+                };
+                funding_atoms = funding_atoms.checked_add(atoms).ok_or("funding atoms overflow")?;
+                funding_residual = funding_residual.checked_add(residual).ok_or("funding residual overflow")?;
+                Ok(())
+            };
+            if let Some(frame) = frame {
+                let mut seen = std::collections::BTreeSet::new();
+                for fact in &frame.facts {
+                    if let Fact::Cash { id, .. } = fact && seen.insert(id) {
+                        record_cash(id)?;
+                    }
+                }
+            } else if let Event::Cash { id, .. } = event {
+                record_cash(id)?;
+            }
+
+            if sequence == closing_sequence {
+                let snap = settled_snapshot(after, event)?;
+                if snap.started_ns < open.end {
+                    return Err("closing reconciliation must start at or after operating expiry".into());
+                }
+                closing = Some((chain_hash, snap));
+            }
+            Ok(())
+        },
+    )?;
+    let open = opening.ok_or("missing opening reconciliation")?;
+    let (closing_hash, close) = closing.ok_or("missing closing reconciliation")?;
+    if live_binding.as_deref() != Some(open.adapter_binding.as_str()) {
+        return Err("operating period lacks a WAL-bound live private account observation".into());
+    }
+    let closing_reconciliation_sha256 = controller::fingerprint(&close)?;
+    let verified_window = continuous_clock_coverage.then_some((open.start, open.end));
+    let (observed, possible) = booked_maker_notional(&final_state, &fills, verified_window)?;
+    let (cash_18, units_per_atom) = final_state.ledger.exact_trading_cash_ratio(open.decimals)?;
+    let mut booked_trade_fees_18: i128 = 0;
+    for id in fills.keys() {
+        let trade = final_state.ledger.recorded_trade(*id).ok_or("period fill missing from ledger")?;
+        let fee = trade.fee.ok_or("settled operating period contains a missing fee")?;
+        booked_trade_fees_18 = fee.checked_mul(units_per_atom)
+            .and_then(|atoms| atoms.checked_add(trade.fee_residual))
+            .and_then(|amount| booked_trade_fees_18.checked_add(amount))
+            .ok_or("booked trade fees overflow")?;
+    }
+    let booked = cash_18.checked_sub(open.cash_18).ok_or("booked trading profit overflow")?;
+    let floor = booked.div_euclid(units_per_atom);
+    let ceiling = floor + i128::from(booked.rem_euclid(units_per_atom) != 0);
+    let mut unresolved_evidence = vec![
+        "external_counterparty_qualification",
+        "unbooked_operating_costs_and_rewards",
+    ];
+    if !open.authorized {
+        unresolved_evidence.push("authorization_start_binding");
+    }
+    if !continuous_clock_coverage {
+        unresolved_evidence.push("continuous_operating_clock");
+    }
+    if disposal_scope_changed {
+        unresolved_evidence.push("operating_disposal_scope_changed");
+    }
+    if !continuous_clock_coverage || disposal_scope_changed
+        || open.exit.as_ref().is_none_or(|(_, deadline)| close.completed_ns > *deadline)
+    {
+        unresolved_evidence.push("flat_reconciliation_by_approved_disposal_deadline");
+    }
+    let mandate = &final_state.config.mandate;
+    let authorized_minimum_net_profit_atoms = mandate.economic_limits
+        .map(|limits| limits.minimum_net_profit_atoms);
+    let booked_profit_margin_18 = authorized_minimum_net_profit_atoms
+        .filter(|_| open.authorized)
+        .and_then(|floor| floor.checked_mul(units_per_atom))
+        .and_then(|floor| booked.checked_sub(floor));
+    if open.authorized
+        && authorized_minimum_net_profit_atoms.is_some()
+        && booked_profit_margin_18.is_none()
+    {
+        unresolved_evidence.push("booked_profit_margin_outside_exact_range");
+    }
+    Ok(Report {
+        identity: open.identity,
+        mandate_sha256: open.mandate_hash,
+        opening_wal_sequence: opening_sequence,
+        opening_chain_sha256: mm_core::journal::hex(&open.chain_hash),
+        closing_wal_sequence: closing_sequence,
+        closing_chain_sha256: mm_core::journal::hex(&closing_hash),
+        opening_reconciliation_sha256: open.snapshot_hash,
+        closing_reconciliation_sha256,
+        authorized_opening: open.authorized,
+        opened_ns: open.start,
+        trading_ends_ns: open.end,
+        approved_exit_policy_sha256: open.exit.as_ref().map(|(policy, _)| policy.clone()),
+        approved_disposal_deadline_ns: open.exit.map(|(_, deadline)| deadline),
+        closing_reconciliation_ns: close.completed_ns,
+        continuous_clock_coverage,
+        money_decimals: open.decimals,
+        distinct_booked_fills: fills.len(),
+        booked_trade_fees_18,
+        observed_maker_notional_atoms: observed,
+        possible_external_maker_notional_atoms: possible,
+        exact_booked_trading_profit_18: booked,
+        booked_trading_profit_floor_atoms: floor,
+        booked_trading_profit_ceiling_atoms: ceiling,
+        authorized_minimum_net_profit_atoms,
+        booked_profit_margin_18,
+        authorized_maximum_loss_touch_probability: mandate.economic_limits.map(|limits| limits.maximum_loss_touch_probability),
+        authorized_maximum_loss_atoms: mandate.maximum_loss_product_atoms,
+        opening_consumed_loss_atoms: open.consumed_loss_atoms,
+        closing_consumed_loss_atoms: final_state.safety.consumed_loss,
+        booked_funding_atoms: funding_atoms,
+        booked_funding_residual_18: funding_residual,
+        unresolved_evidence,
+    })
+}

@@ -9,19 +9,6 @@ pub fn positive_mass(xs: &[f64]) -> Result<f64> {
     }
     Ok(z)
 }
-pub fn normalize_log(logs: &[f64]) -> Result<(Vec<f64>, f64)> {
-    if logs.iter().any(|x| x.is_nan() || *x == f64::INFINITY) {
-        return Err("invalid log mass".into());
-    }
-    let m = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !m.is_finite() {
-        return Err("observation has zero supported likelihood".into());
-    }
-    let mut weights: Vec<f64> = logs.iter().map(|x| (x - m).exp()).collect();
-    let sum = positive_mass(&weights)?;
-    weights.iter_mut().for_each(|w| *w /= sum);
-    Ok((weights, m + sum.ln()))
-}
 pub fn sigmoid(x: f64) -> f64 {
     if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())

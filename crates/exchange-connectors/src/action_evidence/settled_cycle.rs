@@ -28,17 +28,22 @@ pub struct Outcome {
     /// Difference of two floored trading-cash balances, within one atom of
     /// the ledger's exact difference. Capital flows are removed by Ledger.
     pub observed_trading_cash_change_atoms: i128,
-    /// Utility of reconciled flat account equity under the original mandate.
+    /// Exact trading cash change in 10^-18 settlement units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_account_utility: Option<f64>,
-    /// Outward bounds using the exact settled balance including fee residuals.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_account_utility_bounds: Option<Interval>,
+    pub exact_trading_cash_change: Option<i128>,
+    /// Reported Maker executions proved inside [decision_ns, terminal_ns].
+    pub observed_maker_notional_atoms: i128,
+    /// Maximum from booked executions whose time or liquidity side can still
+    /// qualify. External-counterparty status is unresolved for this total.
+    pub possible_external_maker_notional_atoms: i128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_exposure: Option<InitialExposure>,
     /// Final flat trading wealth minus the marked wealth at the decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_marked_wealth_change_atoms: Option<i128>,
+    /// Exact change from initial marked wealth in 10^-18 settlement units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_marked_wealth_change: Option<i128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_pair: Option<FrozenPair>,
 }
@@ -59,6 +64,20 @@ pub struct FrozenPair {
     /// requires a payoff range that has not yet been established.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub represented_forecasts: BTreeMap<String, Interval>,
+    /// Represented wealth change from the decision through disposal, in
+    /// settlement currency.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub represented_wealth_change_forecasts: BTreeMap<String, Interval>,
+    /// Decision-time Maker notional through T in settlement currency, on
+    /// the represented posterior and continuation only.
+    pub represented_maker_forecasts: BTreeMap<String, Interval>,
+    /// Maximum-loss touch on the same represented continuation as the Maker
+    /// and wealth forecasts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub represented_loss_touch_forecasts: BTreeMap<String, Interval>,
+    /// Modeled loss-touch interval after accounting for root posterior error.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub conditioned_loss_touch_forecasts: BTreeMap<String, Interval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posterior_budget: Option<ConditionedBellmanBudget>,
 }
@@ -71,6 +90,8 @@ pub struct InitialExposure {
     pub mark_receive_ns: u64,
     pub money_decimals: u8,
     pub marked_trading_wealth_atoms: i128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_marked_trading_wealth: Option<i128>,
     pub open_orders: Vec<u64>,
     pub unresolved_commands: Vec<u64>,
 }
@@ -102,13 +123,116 @@ struct Cycle {
     terminal_ns: u64,
     start_cash: i128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    utility: Option<mm_core::joint::wealth::CapitalUtility>,
+    start_money_decimals: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exact_start_cash: Option<i128>,
+    fills: BTreeMap<u64, FillTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     initial_exposure: Option<InitialExposure>,
     root_commands: BTreeSet<u64>,
     attempted_root_commands: BTreeSet<u64>,
     approved_disposal_decisions: u64,
     used_unbound_exit: bool,
     frozen_pair: Option<FrozenPair>,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(super) struct FillTime {
+    pub(super) lower_ns: Option<u64>,
+    pub(super) upper_ns: Option<u64>,
+}
+
+/// Aggregate a deduplicated ledger selection. Time and Maker side can
+/// exclude a trade. External-counterparty identity still requires evidence.
+pub(super) fn booked_maker_notional(
+    state: &State,
+    fills: &BTreeMap<u64, FillTime>,
+    verified_window: Option<(u64, u64)>,
+) -> Result<(i128, i128)> {
+    let mut observed = 0i128;
+    let mut possible = 0i128;
+    for (&id, time) in fills {
+        let trade = state.ledger.recorded_trade(id).ok_or("missing Maker evidence trade")?;
+        if trade.maker == Some(false)
+            || verified_window.is_some_and(|(start, end)| time.outside(start, end))
+        {
+            continue;
+        }
+        let notional = state.config.contract.notional(trade.price, trade.quantity)?;
+        possible = possible.checked_add(notional).ok_or("possible Maker notional overflow")?;
+        if trade.maker == Some(true)
+            && verified_window.is_some_and(|(start, end)| time.inside(start, end))
+        {
+            observed = observed.checked_add(notional).ok_or("observed Maker notional overflow")?;
+        }
+    }
+    Ok((observed, possible))
+}
+
+impl FillTime {
+    fn valid(self) -> bool {
+        self.lower_ns.zip(self.upper_ns).is_none_or(|(lo, hi)| lo <= hi)
+    }
+
+    fn outside(self, start_ns: u64, end_ns: u64) -> bool {
+        self.valid() && (self.upper_ns.is_some_and(|time| time < start_ns)
+            || self.lower_ns.is_some_and(|time| time > end_ns))
+    }
+
+    fn inside(self, start_ns: u64, end_ns: u64) -> bool {
+        self.valid() && self.lower_ns.is_some_and(|time| time >= start_ns)
+            && self.upper_ns.is_some_and(|time| time <= end_ns)
+    }
+}
+
+pub(super) fn record_fill_times(
+    fills: &mut BTreeMap<u64, FillTime>,
+    before: &State,
+    event: &Event,
+    after: &State,
+) -> Result<()> {
+    let frame = super::evidence_frame(event);
+    if let Some(frame) = frame
+        && before.source_sequences.get(&frame.source) == after.source_sequences.get(&frame.source)
+    {
+        return Ok(());
+    }
+    let mut receipt = frame.filter(|frame| super::private_fill_source(&frame.source).is_some());
+    if let Some(frame) = receipt
+        && !super::live_frame_binding(after, frame)?
+    {
+        receipt = None;
+    }
+    let mut record = |id| {
+        if before.ledger.recorded_trade(id).is_some() && !fills.contains_key(&id) {
+            return;
+        }
+        let Some(trade) = after.ledger.recorded_trade(id) else { return };
+        let time = fills.entry(id).or_default();
+        if let Some(frame) = receipt {
+            let upper = time.upper_ns.map_or(frame.receive_ns, |old| old.min(frame.receive_ns));
+            time.upper_ns = Some(upper);
+            const CLOCK: &str = "/fapi/v1/time";
+            if !after.authority_faults.contains_key(CLOCK)
+                && let Some((lower, upper)) = after.authority_sources.get(CLOCK)
+                    .zip(trade.execution_ms)
+                    .and_then(|(proof, stamp)| proof.exchange_transaction_time_range(stamp, frame.receive_ns))
+            {
+                time.lower_ns = Some(time.lower_ns.map_or(lower, |old| old.max(lower)));
+                time.upper_ns = Some(time.upper_ns.map_or(upper, |old| old.min(upper)));
+            }
+        }
+    };
+    if let Some(frame) = frame {
+        for fact in &frame.facts {
+            if let mm_core::input::Fact::Fill { trade, .. } = fact {
+                record(trade.id);
+            }
+        }
+    } else if let Event::Fill { trade, .. } = event {
+        record(trade.id);
+    }
+    Ok(())
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -147,6 +271,10 @@ fn freeze_pair(before: &State, proposal: &Proposal) -> Result<Option<FrozenPair>
     }
     let mut forecasts = BTreeMap::new();
     let mut represented_forecasts = BTreeMap::new();
+    let mut represented_wealth_change_forecasts = BTreeMap::new();
+    let mut represented_maker_forecasts = BTreeMap::new();
+    let mut represented_loss_touch_forecasts = BTreeMap::new();
+    let mut conditioned_loss_touch_forecasts = BTreeMap::new();
     for row in &comparison.candidates {
         if row.prefix_risk_refusal.is_some() {
             continue;
@@ -158,6 +286,20 @@ fn freeze_pair(before: &State, proposal: &Proposal) -> Result<Option<FrozenPair>
         if let Some(delta) = row.numerical_delta {
             delta.validate()?;
             forecasts.insert(row.action.clone(), delta);
+        }
+        if let Some(wealth_change) = row.represented_wealth_change {
+            wealth_change.validate()?;
+            represented_wealth_change_forecasts.insert(row.action.clone(), wealth_change);
+        }
+        if let Some(notional) = row.represented_maker_notional {
+            notional.validate()?;
+            represented_maker_forecasts.insert(row.action.clone(), notional);
+        }
+        if let Some(loss_touch) = row.represented_loss_touch {
+            represented_loss_touch_forecasts.insert(row.action.clone(), loss_touch);
+        }
+        if let Some(loss_touch) = row.conditioned_loss_touch {
+            conditioned_loss_touch_forecasts.insert(row.action.clone(), loss_touch);
         }
     }
     let actions: BTreeSet<_> = forecasts.keys().chain(represented_forecasts.keys()).collect();
@@ -174,6 +316,10 @@ fn freeze_pair(before: &State, proposal: &Proposal) -> Result<Option<FrozenPair>
         coordinates: proposal.decision.state.coordinates.clone(),
         forecasts,
         represented_forecasts,
+        represented_wealth_change_forecasts,
+        represented_maker_forecasts,
+        represented_loss_touch_forecasts,
+        conditioned_loss_touch_forecasts,
         posterior_budget: comparison.posterior_budget,
     }))
 }
@@ -182,7 +328,7 @@ fn command_settled(status: CommandStatus) -> bool {
     matches!(status, CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned)
 }
 
-fn flat_and_settled(state: &State) -> bool {
+pub(super) fn flat_and_settled(state: &State) -> bool {
     state.position_confirmed
         && state.ledger.position == 0
         && state.ledger.missing_fees() == 0
@@ -255,6 +401,7 @@ impl Replay {
                 // account. The interrupted episode retains its censor boundary.
                 return self.start(sequence, before, event, live_bound);
             }
+            record_fill_times(&mut cycle.fills, before, event, after)?;
             match event {
                 Event::Attempt { command_id, .. } if cycle.root_commands.contains(command_id) => {
                     cycle.attempted_root_commands.insert(*command_id);
@@ -292,7 +439,19 @@ impl Replay {
                 })
                 && flat_and_settled(after)
             {
-                let cash = after.ledger.trading_cash(snapshot.money_decimals)?;
+                if cycle.start_money_decimals.is_some_and(|decimals| decimals != snapshot.money_decimals) {
+                    return Err("settled cycle changed money units".into());
+                }
+                let (exact_cash, factor) = after.ledger.exact_trading_cash_ratio(snapshot.money_decimals)?;
+                let cash = exact_cash.div_euclid(factor);
+                let exact_change_from = |opening: Option<i128>| -> Result<Option<i128>> {
+                    opening.map(|opening| exact_cash.checked_sub(opening)
+                        .ok_or_else(|| "exact settled cycle wealth overflow".to_string()))
+                        .transpose()
+                };
+                let exact_trading_cash_change = exact_change_from(cycle.exact_start_cash)?;
+                let exact_marked_wealth_change = exact_change_from(cycle.initial_exposure
+                    .as_ref().and_then(|initial| initial.exact_marked_trading_wealth))?;
                 let change = cash
                     .checked_sub(cycle.start_cash)
                     .ok_or("settled cycle cash overflow")?;
@@ -303,16 +462,8 @@ impl Replay {
                     cash.checked_sub(initial.marked_trading_wealth_atoms)
                         .ok_or_else(|| "settled cycle marked wealth overflow".to_string())
                 }).transpose()?;
-                let utility = cycle.utility.as_ref()
-                    .filter(|utility| after.config.mandate.utility.eq(*utility));
-                let (terminal_account_utility, terminal_account_utility_bounds) = if let Some(utility) = utility {
-                    let (cash, denominator) = after.ledger.exact_cash_ratio(snapshot.money_decimals)?;
-                    // Keep the cash outcome when a loss tail exceeds numeric support.
-                    (utility.terminal(cash.div_euclid(denominator)).ok(),
-                     utility.settled_bounds(cash, denominator).ok())
-                } else {
-                    (None, None)
-                };
+                let (observed_maker_notional_atoms, possible_external_maker_notional_atoms) =
+                    booked_maker_notional(after, &cycle.fills, Some((cycle.decision_ns, cycle.terminal_ns)))?;
                 let cycle = self.active.take().expect("active cycle");
                 self.outcomes.push(Outcome {
                     artifact_sha256: cycle.artifact_sha256,
@@ -331,10 +482,12 @@ impl Replay {
                     used_unbound_exit: cycle.used_unbound_exit,
                     money_decimals: snapshot.money_decimals,
                     observed_trading_cash_change_atoms: change,
-                    terminal_account_utility,
-                    terminal_account_utility_bounds,
+                    exact_trading_cash_change,
+                    observed_maker_notional_atoms,
+                    possible_external_maker_notional_atoms,
                     initial_exposure: cycle.initial_exposure,
                     observed_marked_wealth_change_atoms: marked_change,
+                    exact_marked_wealth_change,
                     frozen_pair: cycle.frozen_pair,
                 });
             }
@@ -410,12 +563,16 @@ impl Replay {
                 mark_receive_ns: mark.1,
                 money_decimals,
                 marked_trading_wealth_atoms: before.ledger.trading_wealth(mark.0, money_decimals)?,
+                exact_marked_trading_wealth: Some(before.ledger.exact_trading_wealth(mark.0, money_decimals)?),
                 open_orders: before.orders.iter()
                     .filter_map(|(&id, order)| (!order.order.terminal).then_some(id)).collect(),
                 unresolved_commands: before.commands.iter()
                     .filter_map(|(&id, intent)| (!command_settled(intent.status)).then_some(id)).collect(),
             })
         };
+        let (exact_start_cash, factor) = before.ledger.exact_trading_cash_ratio(
+            before.config.contract.money_decimals,
+        )?;
         self.active = Some(Cycle {
             artifact_sha256: proposal.artifact_hash.clone(),
             candidate_sha256: proposal.readiness.candidate_hash.clone(),
@@ -424,8 +581,10 @@ impl Replay {
             decision_wal_sequence: sequence,
             decision_ns: proposal.now_ns,
             terminal_ns: artifact.expires_ns,
-            utility: Some(before.config.mandate.utility.clone()),
-            start_cash: before.ledger.trading_cash(before.config.contract.money_decimals)?,
+            start_cash: exact_start_cash.div_euclid(factor),
+            start_money_decimals: Some(before.config.contract.money_decimals),
+            exact_start_cash: Some(exact_start_cash),
+            fills: BTreeMap::new(),
             initial_exposure,
             root_commands: proposal.plan.commands.iter().map(|c| c.id).collect(),
             attempted_root_commands: BTreeSet::new(),
