@@ -9,7 +9,7 @@ use super::*;
 use super::super::action_domain::{PortfolioLeg, portfolio_distance, portfolio_legs};
 use std::collections::BTreeMap;
 
-pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v7";
+pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v8";
 pub(super) const ONLINE_POLICY_VERSION: &str = "local-maker-notional-v1";
 
 /// Counterfactual dispatch at the review boundary. The release's venue
@@ -124,6 +124,7 @@ struct WindowPolicy<'a> {
     runtime: &'a JointRuntime,
     contract: &'a JointExitContract,
     window: &'a RootedWindowContract,
+    limit_rules: &'a crate::rules::LimitRules,
     /// Business window end W (<= T).
     end: f64,
     funding_review: Option<f64>,
@@ -325,6 +326,7 @@ impl<'a> WindowPolicy<'a> {
                     .find(|template| template.mode == state.known_mode && template.action_id == id)
             })
             .ok_or("reference intervention lacks an execution template")?;
+        let limits = self.limit_rules;
         for branch in &state.branches {
             let law = &self.runtime.law;
             let inventory_lots = branch.inventory_lots(law)?;
@@ -332,15 +334,34 @@ impl<'a> WindowPolicy<'a> {
             let exit_side = -inventory_lots.signum() as i8;
             let mut required = 0i128;
             for cmd in &template.commands {
-                let (side, lots) = match &cmd.action {
+                let (side, price, lots, reduce_only) = match &cmd.action {
                     TemplateAction::Cancel { .. } => continue,
-                    TemplateAction::Post { side, lots, .. }
-                    | TemplateAction::Reduce { side, lots, .. } => (*side, *lots),
-                    TemplateAction::Amend {
-                        slot, total_lots, ..
-                    } => (slot.side, *total_lots),
+                    TemplateAction::Post { side, price, lots } => (*side, price, *lots, false),
+                    TemplateAction::Amend { slot, price, total_lots } => {
+                        (slot.side, price, *total_lots, false)
+                    }
+                    TemplateAction::Reduce { side, price, lots } => (*side, price, *lots, true),
                 };
                 if side != exit_side || lots <= 0 {
+                    return Ok(false);
+                }
+                let Some(quantity) = lots.checked_mul(limits.units.lot) else {
+                    return Ok(false);
+                };
+                let Ok(observed_ticks) = price.at_coordinates(&state.known_coordinates) else {
+                    return Ok(false);
+                };
+                let Ok(physical_ticks) = price.at_coordinates(&branch.state.coordinates) else {
+                    return Ok(false);
+                };
+                // One observable command must freeze one exact venue price
+                // in every retained physical branch.
+                let Some(price_atoms) = observed_ticks.checked_mul(limits.units.tick) else {
+                    return Ok(false);
+                };
+                if physical_ticks != observed_ticks
+                    || limits.check(price_atoms, quantity, reduce_only).is_err()
+                {
                     return Ok(false);
                 }
                 required += i128::from(lots);
@@ -1654,6 +1675,7 @@ pub(super) fn decision(
         runtime,
         contract,
         window,
+        limit_rules: &state.config.contract.limits,
         end,
         funding_review,
         scope: &scope,

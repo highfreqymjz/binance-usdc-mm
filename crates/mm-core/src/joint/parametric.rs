@@ -49,7 +49,7 @@ impl Price {
     /// the coordinate plus the offset.
     fn resolve(&self, information: &qvi::State, book: Option<(i8, &State)>) -> Result<i64> {
         let Some((side, state)) = book else {
-            return self.at(information);
+            return self.at_coordinates(&information.coordinates);
         };
         let tick = state.config.contract.units().tick;
         let best = if side > 0 {
@@ -70,9 +70,8 @@ impl Price {
         }
         Ok(price)
     }
-    fn at(&self, state: &qvi::State) -> Result<i64> {
-        let x = *state
-            .coordinates
+    pub(super) fn at_coordinates(&self, coordinates: &[f64]) -> Result<i64> {
+        let x = *coordinates
             .get(self.axis)
             .ok_or("template price coordinate absent")?;
         if !x.is_finite() || x.fract() != 0. || x.abs() > 9_007_199_254_740_991. {
