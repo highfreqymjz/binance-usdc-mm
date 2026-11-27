@@ -1792,12 +1792,14 @@ fn scaled(rate: &Affine, factor: f64) -> Affine {
 /// The execution states a public FIFO sweep reaches from `mode`. The
 /// sweep is parametric (`Model::live_sweep_jumps` allocates its quantity
 /// over the resting orders at run time), so its destinations are not
-/// compiled transitions; without them a fill reaches no catalog state
-/// ("FIFO destination absent") and every Post that can fill is omitted
-/// from valuation. A sweep consumes some of one side's orders completely
-/// and at most one more partly; every such outcome is visited, whatever
-/// the run-time queue order, so each reachable fill state is in the catalog
-/// (compiled, or a frontier row extended on demand).
+/// compiled transitions; without them a fill reaches no catalog state.
+/// FIFO consumes one side's orders in priority order: a sweep fills a
+/// prefix of that order completely and at most the next order partly,
+/// never an arbitrary subset. Priority follows price, and a side's slots
+/// are its price levels; the prefixes are taken in both level directions so
+/// the visit does not depend on which end is nearer the touch. That is
+/// O(n * r) destinations per side (n orders, r remaining lots each), not
+/// the 2^n subsets.
 fn visit_fifo_fill_targets(
     mode: &CatalogMode,
     mut visit: impl FnMut(CatalogState) -> Result<()>,
@@ -1812,38 +1814,30 @@ fn visit_fifo_fill_targets(
                 _ => None,
             })
             .collect();
-        if orders.len() >= usize::BITS as usize {
-            return Err("FIFO fill closure exceeds construction capacity".into());
-        }
-        for full in 0u64..(1u64 << orders.len()) {
-            let mut fills: Vec<(usize, i64, Option<usize>)> = orders.iter().enumerate()
-                .filter(|(i, _)| full & (1 << i) != 0)
-                .map(|(_, &(slot, remaining))| (slot, remaining, None))
-                .collect();
-            let mut partials: Vec<Option<(usize, i64)>> = vec![None];
-            for (i, &(slot, remaining)) in orders.iter().enumerate() {
-                if full & (1 << i) == 0 {
-                    partials.extend((1..remaining).map(|lots| Some((slot, lots))));
+        for order in [orders.clone(), orders.iter().rev().copied().collect::<Vec<_>>()] {
+            for full in 0..=order.len() {
+                let mut fills: Vec<(usize, i64, Option<usize>)> =
+                    order[..full].iter().map(|&(slot, remaining)| (slot, remaining, None)).collect();
+                let partial = order.get(full).map_or(0, |&(_, remaining)| remaining - 1);
+                for lots in 0..=partial {
+                    if lots > 0 {
+                        fills.push((order[full].0, lots, None));
+                    } else if full == 0 {
+                        continue;
+                    }
+                    let mut all = fills.clone();
+                    all.sort_unstable();
+                    let mut transport = CatalogTransport::from_mode(mode);
+                    // An order whose remaining volume is not executable in
+                    // this state (an unconfirmed placement) cannot fill.
+                    if transport.apply_sweep(side, &all).is_ok() {
+                        visit(transport.state)?;
+                    }
+                    if lots > 0 {
+                        fills.pop();
+                    }
                 }
             }
-            for partial in partials {
-                if fills.is_empty() && partial.is_none() {
-                    continue;
-                }
-                let mut all = fills.clone();
-                if let Some((slot, lots)) = partial {
-                    all.push((slot, lots, None));
-                }
-                // Fill in slot order: apply_sweep's state does not depend on it.
-                all.sort_unstable();
-                let mut transport = CatalogTransport::from_mode(mode);
-                // An order whose remaining volume is not executable in this
-                // state (an unconfirmed placement) cannot fill: skip it.
-                if transport.apply_sweep(side, &all).is_ok() {
-                    visit(transport.state)?;
-                }
-            }
-            fills.clear();
         }
     }
     Ok(())
