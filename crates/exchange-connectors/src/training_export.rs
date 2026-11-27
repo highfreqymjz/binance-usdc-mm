@@ -513,6 +513,10 @@ pub struct Assembler {
     /// still held.
     #[serde(default)]
     continued: bool,
+    /// The coverage map of the last receipt, shared by the next receipt's
+    /// entries that did not change (never persisted: a memory layout only).
+    #[serde(skip)]
+    coverage: Option<Arc<BTreeMap<Arc<str>, Arc<CoverageEvidence>>>>,
 }
 
 /// What the physical-time public fits read of one accepted record: its end
@@ -622,6 +626,7 @@ impl Assembler {
             records: 0,
             aggressor_events: [0; 2],
             continued: false,
+            coverage: None,
         })
     }
     /// Hands over every accepted record as the public fits read it and
@@ -741,6 +746,57 @@ impl Assembler {
         }
         self.last_time = None;
     }
+    /// The public source cursors of `state` as receipt coverage, reusing
+    /// the previous receipt's entry (and the whole map) where unchanged.
+    fn share_coverage(&mut self, state: &mm_core::engine::State) -> Arc<BTreeMap<Arc<str>, Arc<CoverageEvidence>>> {
+        let previous = self.coverage.as_ref();
+        let same = |c: &mm_core::input::PublicCursor, e: &CoverageEvidence| {
+            e.epoch == c.epoch
+                && e.history_incomplete == c.history_incomplete
+                && e.last_receive_ns == c.last_receive_ns
+                && e.gap == c.gap
+                && e.native_sequence == c.native_sequence
+                && e.reconstruction_until == c.reconstruction_until
+                && e.reconstruction_started_ns == c.reconstruction_started_ns
+                && e.missing_native_sequences == c.missing_native_sequences
+        };
+        let unchanged = previous.is_some_and(|map| {
+            map.len() == state.public_sources.len()
+                && map.iter().zip(&state.public_sources).all(|((key, e), (source, c))| {
+                    key.as_ref() == source.as_str() && same(c, e)
+                })
+        });
+        if unchanged && let Some(map) = previous {
+            return Arc::clone(map);
+        }
+        let map: BTreeMap<Arc<str>, Arc<CoverageEvidence>> = state
+            .public_sources
+            .iter()
+            .map(|(source, c)| {
+                if let Some((key, e)) = previous.and_then(|map| map.get_key_value(source.as_str()))
+                    && same(c, e)
+                {
+                    return (Arc::clone(key), Arc::clone(e));
+                }
+                (
+                    Arc::from(source.as_str()),
+                    Arc::new(CoverageEvidence {
+                        epoch: c.epoch,
+                        history_incomplete: c.history_incomplete,
+                        last_receive_ns: c.last_receive_ns,
+                        gap: c.gap.clone(),
+                        native_sequence: c.native_sequence,
+                        reconstruction_until: c.reconstruction_until,
+                        reconstruction_started_ns: c.reconstruction_started_ns,
+                        missing_native_sequences: c.missing_native_sequences.clone(),
+                    }),
+                )
+            })
+            .collect();
+        let map = Arc::new(map);
+        self.coverage = Some(Arc::clone(&map));
+        map
+    }
     fn receipt_evidence(
         &mut self,
         state: &mm_core::engine::State,
@@ -799,26 +855,7 @@ impl Assembler {
             exchange_time_ns: frame.exchange_time_ns,
             evidence_sha256: frame.evidence_hash.clone(),
             public,
-            public_coverage: state
-                .public_sources
-                .iter()
-                .map(|(source, c)| {
-                    (
-                        source.clone(),
-                        CoverageEvidence {
-                            epoch: c.epoch,
-                            history_incomplete: c.history_incomplete,
-                            last_receive_ns: c.last_receive_ns,
-                            gap: c.gap.clone(),
-                            native_sequence: c.native_sequence,
-                            reconstruction_until: c.reconstruction_until,
-                            reconstruction_started_ns: c.reconstruction_started_ns,
-                            missing_native_sequences: c.missing_native_sequences.clone(),
-                        },
-                    )
-                })
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+            public_coverage: self.share_coverage(state),
             causal_gap: batch.causal_gap.clone(),
             training_exclusion: batch.training_exclusion.clone(),
             feature_received: vec![false; self.spec.features.len()],

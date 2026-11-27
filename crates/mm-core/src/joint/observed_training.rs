@@ -53,7 +53,11 @@ pub struct ReceiptEvidence {
     pub public: Option<crate::input::PublicObservation>,
     /// Source cursors are observations about coverage, never proof that an
     /// absent source was covered. Missing source keys remain unknown.
-    pub public_coverage: std::sync::Arc<std::collections::BTreeMap<String, CoverageEvidence>>,
+    /// Receipts share the unchanged entries of the one before (the same
+    /// `Arc`s): only the sources whose cursor moved are new allocations.
+    /// Decoding restores that sharing (`shared_coverage`).
+    #[serde(deserialize_with = "shared_coverage")]
+    pub public_coverage: std::sync::Arc<std::collections::BTreeMap<std::sync::Arc<str>, std::sync::Arc<CoverageEvidence>>>,
     #[serde(deserialize_with = "required_option")]
     pub causal_gap: Option<String>,
     #[serde(deserialize_with = "required_option")]
@@ -71,6 +75,48 @@ pub struct ReceiptEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_offset_ms: Option<(i64, i64)>,
 }
+type CoverageMap = std::sync::Arc<std::collections::BTreeMap<std::sync::Arc<str>, std::sync::Arc<CoverageEvidence>>>;
+
+thread_local! {
+    /// The coverage map last decoded on this thread.
+    static DECODED_COVERAGE: std::cell::RefCell<Option<CoverageMap>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Decode a receipt's coverage and share every entry (and the whole map)
+/// equal to the previous receipt's decoded on this thread, as the encoder
+/// shared them: a dataset of N receipts then holds the cursors that moved,
+/// not N copies of every source's cursor. Values are unchanged.
+fn shared_coverage<'de, D>(deserializer: D) -> std::result::Result<CoverageMap, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let decoded: std::collections::BTreeMap<String, CoverageEvidence> = Deserialize::deserialize(deserializer)?;
+    Ok(DECODED_COVERAGE.with(|cell| {
+        let mut previous = cell.borrow_mut();
+        if let Some(map) = previous.as_ref()
+            && map.len() == decoded.len()
+            && map.iter().zip(&decoded).all(|((key, e), (source, d))| key.as_ref() == source.as_str() && e.as_ref() == d)
+        {
+            return std::sync::Arc::clone(map);
+        }
+        let map: CoverageMap = std::sync::Arc::new(
+            decoded
+                .into_iter()
+                .map(|(source, d)| {
+                    if let Some((key, e)) = previous.as_ref().and_then(|map| map.get_key_value(source.as_str()))
+                        && e.as_ref() == &d
+                    {
+                        return (std::sync::Arc::clone(key), std::sync::Arc::clone(e));
+                    }
+                    (std::sync::Arc::from(source.as_str()), std::sync::Arc::new(d))
+                })
+                .collect(),
+        );
+        *previous = Some(std::sync::Arc::clone(&map));
+        map
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoverageEvidence {
