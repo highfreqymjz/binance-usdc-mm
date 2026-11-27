@@ -161,9 +161,9 @@ struct Cursor {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Checkpoint {
+struct Checkpoint<I = PendingIndex> {
     schema: u32,
-    index: PendingIndex,
+    index: I,
     sha256: String,
 }
 fn present_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
@@ -247,7 +247,7 @@ impl PendingIndex {
     fn save(&self, directory: &Path, reader_group: bool) -> Result<()> {
         let bytes = serde_json::to_vec(&Checkpoint {
             schema: 2,
-            index: self.clone(),
+            index: self,
             sha256: digest(&serde_json::to_vec(self).map_err(|e| e.to_string())?),
         })
         .map_err(|e| e.to_string())?;
@@ -273,13 +273,6 @@ impl PendingIndex {
         File::open(directory)
             .and_then(|f| f.sync_all())
             .map_err(|e| e.to_string())
-    }
-    fn apply(&mut self, record: &serde_json::Value) -> Result<()> {
-        let batch: CoreBatch = serde_json::from_value(record.clone()).map_err(|e| {
-            format!("unsupported learning evidence; canonical Core batch required: {e}")
-        })?;
-        batch.validate()?;
-        self.apply_batch(&batch)
     }
     /// Apply a batch already validated (or built and checksummed here).
     fn apply_batch(&mut self, batch: &CoreBatch) -> Result<()> {
@@ -449,9 +442,10 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
                     path.display()
                 ));
             }
-            let record = serde_json::from_slice(&line)
+            let batch: CoreBatch = serde_json::from_slice(&line)
                 .map_err(|e| format!("{}: invalid learning evidence: {e}", path.display()))?;
-            index.apply(&record)?;
+            batch.validate()?;
+            index.apply_batch(&batch)?;
             hash.update(&line);
             offset += n as u64;
         }
@@ -482,13 +476,12 @@ fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
 /// Validate complete batch lineage while exposing its semantic records to
 /// read-only reports. A repeated identical batch contributes no second copy.
 #[derive(Default)]
-pub(crate) struct BatchReader {
+struct BatchReader {
     watermark: Option<CoreWatermark>,
     last_sha256: Option<String>,
 }
 impl BatchReader {
-    pub(crate) fn records(&mut self, record: serde_json::Value) -> Result<Vec<serde_json::Value>> {
-        let batch: CoreBatch = serde_json::from_value(record).map_err(|e| e.to_string())?;
+    fn records(&mut self, batch: CoreBatch) -> Result<Vec<serde_json::Value>> {
         batch.validate()?;
         if self.watermark.as_ref() == Some(&batch.through)
             && self.last_sha256.as_ref() == Some(&batch.sha256)
@@ -657,70 +650,29 @@ impl Store {
         self.file_count += 1;
         Ok(())
     }
-    /// Every record commits or failure latches; callers must stop new risk on
-    /// Err. A failed partial batch cannot safely be retried in this process.
-    /// `typed` is the batch `records[0]` was serialized from, built and
-    /// checksummed by the caller: the index applies it directly instead of
-    /// parsing and re-hashing its own serialization.
-    fn append_typed(
-        &mut self,
-        records: &[serde_json::Value],
-        typed: Option<&CoreBatch>,
-    ) -> Result<usize> {
-        if let Some(reason) = &self.failed {
-            return Err(reason.clone());
+    fn append_batch(&mut self, batch: &CoreBatch) -> Result<()> {
+        let mut line = serde_json::to_vec(batch).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        let n = line.len() as u64;
+        if n > MAXIMUM_FILE_BYTES
+            || self
+                .total_bytes
+                .checked_add(n)
+                .is_none_or(|v| v > MAXIMUM_EVIDENCE_BYTES)
+        {
+            return Err("learning evidence byte capacity exceeded".into());
         }
-        if records.is_empty() {
-            return Ok(0);
-        }
-        match self.append_inner(records, typed) {
-            Ok(n) => Ok(n),
-            Err(reason) => {
-                self.dropped = self.dropped.saturating_add(records.len() as u64);
-                self.failed = Some(reason.clone());
-                Err(reason)
-            }
-        }
-    }
-    fn append_inner(
-        &mut self,
-        records: &[serde_json::Value],
-        typed: Option<&CoreBatch>,
-    ) -> Result<usize> {
         let mut pending = self.pending.clone();
-        for record in records {
-            let mut line = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-            line.push(b'\n');
-            let n = line.len() as u64;
-            if n > MAXIMUM_FILE_BYTES
-                || self
-                    .total_bytes
-                    .checked_add(n)
-                    .is_none_or(|v| v > MAXIMUM_EVIDENCE_BYTES)
-            {
-                return Err("learning evidence byte capacity exceeded".into());
-            }
-            match typed {
-                Some(batch) => pending.apply_batch(batch)?,
-                None => pending.apply(record)?,
-            }
-            if self.file.is_none() || self.file_bytes + n > MAXIMUM_FILE_BYTES {
-                self.rotate()?;
-            }
-            self.file
-                .as_mut()
-                .ok_or("learning store not open")?
-                .write_all(&line)
-                .map_err(|e| e.to_string())?;
-            self.file_hash.update(&line);
-            self.file_bytes += n;
-            self.total_bytes += n;
+        pending.apply_batch(batch)?;
+        if self.file.is_none() || self.file_bytes + n > MAXIMUM_FILE_BYTES {
+            self.rotate()?;
         }
-        self.file
-            .as_ref()
-            .ok_or("learning store not open")?
-            .sync_data()
-            .map_err(|e| e.to_string())?;
+        let file = self.file.as_mut().ok_or("learning store not open")?;
+        file.write_all(&line).map_err(|e| e.to_string())?;
+        self.file_hash.update(&line);
+        self.file_bytes += n;
+        self.total_bytes += n;
+        file.sync_data().map_err(|e| e.to_string())?;
         pending.cursor = Some(Cursor {
             file: self.file_name.clone(),
             bytes: self.file_bytes,
@@ -728,7 +680,7 @@ impl Store {
         });
         pending.save(&self.directory, self.reader_group)?;
         self.pending = pending;
-        Ok(records.len())
+        Ok(())
     }
     /// Core WAL coverage is established only by fsynced complete batches,
     /// including batches for intervals that produced no learning records.
@@ -762,8 +714,12 @@ impl Store {
         if self.pending.core_watermark.as_ref() != from {
             return Err("learning batch starts at a different durable Core watermark".into());
         }
-        let value = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
-        self.append_typed(&[value], Some(&batch))?;
+        if let Err(reason) = self.append_batch(&batch) {
+            // A partial write must be recovered before this store can append again.
+            self.dropped = self.dropped.saturating_add(1);
+            self.failed = Some(reason.clone());
+            return Err(reason);
+        }
         Ok(records.len())
     }
     pub fn pending(&self) -> Vec<mm_core::learning::PendingMarkout> {

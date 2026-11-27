@@ -1039,14 +1039,29 @@ fn root_comparison(
         }
         _ => None,
     };
-    let operating_profit_floor = core.config.mandate.economic_limits
+    let atoms_per_unit = 10_i128.pow(u32::from(core.config.contract.money_decimals));
+    let money_bounds = |lower, upper| {
+        let lower = crate::risk::integer_interval(lower).lower;
+        let upper = crate::risk::integer_interval(upper).upper;
+        let scale = crate::risk::integer_interval(atoms_per_unit);
+        Interval { lower, upper }
+            .div_positive(Interval { lower: scale.lower, upper: scale.upper })
+    };
+    let operating_limits = core.config.mandate.economic_limits;
+    let operating_profit_floor = operating_limits
         .map(|limits| {
-            let atoms = crate::risk::integer_interval(limits.minimum_net_profit_atoms);
-            let atoms_per_unit = 10_i128.pow(u32::from(core.config.contract.money_decimals));
-            let scale = crate::risk::integer_interval(atoms_per_unit);
-            Interval { lower: atoms.lower, upper: atoms.upper }
-                .div_positive(Interval { lower: scale.lower, upper: scale.upper })
+            let floor = limits.minimum_net_profit_atoms;
+            money_bounds(floor, floor)
         })
+        .transpose()?;
+    let off_ledger_cash = operating_limits
+        .and_then(|limits| limits.off_ledger_cash)
+        .map(|cash| money_bounds(cash.lower_atoms, cash.upper_atoms))
+        .transpose()?;
+    // Both arms share the authorization bounds. Their cash can differ
+    // with the action, so subtract the full interval rather than cancelling it.
+    let off_ledger_delta = off_ledger_cash
+        .map(|cash| cash.sub(cash))
         .transpose()?;
     let flat_path_risk = if core_has_no_exit_targets
         && current.known_mode == rooted.known_mode
@@ -1152,6 +1167,10 @@ fn root_comparison(
             .zip(operating_profit_floor)
             .map(|(wealth, floor)| wealth.sub(floor))
             .transpose()?;
+        let represented_adjusted_profit_margin = represented_operating_profit_margin
+            .zip(off_ledger_cash)
+            .map(|(margin, cash)| margin.add(cash))
+            .transpose()?;
         let conditioned_maker_notional = match budget {
             Some(budget) if flat_wait => {
                 let zero = Interval::point(0.0);
@@ -1171,6 +1190,7 @@ fn root_comparison(
             represented_wealth_change: row.bounds,
             represented_operating_wealth_change,
             represented_operating_profit_margin,
+            represented_adjusted_profit_margin,
             represented_maker_notional: row.represented_maker_notional,
             conditioned_maker_notional,
             represented_delta: None,
@@ -1294,11 +1314,15 @@ fn root_comparison(
                 ));
             }
         }
-        (candidate.numerical_delta, candidate.qualified_delta) = paired_value_bound(
+        let (numerical, calibrated) = paired_value_bound(
             candidate.represented_delta,
             budget,
             pair.map(|(_, pair)| pair),
         )?;
+        candidate.numerical_delta = numerical;
+        candidate.qualified_delta = calibrated
+            .map(|value| value.add(off_ledger_delta.unwrap_or(Interval::point(0.0))))
+            .transpose()?;
         let unavailable = match (
             candidate.represented_delta,
             budget,

@@ -40,6 +40,10 @@ pub struct Report {
     /// Booked trading profit less the authorized floor, before off-ledger
     /// adjustments, in 10^-18 settlement units.
     pub booked_profit_margin_18: Option<i128>,
+    pub authorized_off_ledger_cash: Option<mm_core::risk::OffLedgerCash>,
+    /// Booked profit margin adjusted by the authorized off-ledger interval.
+    /// These endpoints retain the evidence limits of the booked profit.
+    pub adjusted_booked_profit_margin_18: Option<[i128; 2]>,
     pub authorized_maximum_loss_touch_probability: Option<f64>,
     pub authorized_maximum_loss_atoms: i128,
     /// Core's observed loss ratchet at each cut. It can include earlier loss.
@@ -265,10 +269,7 @@ pub fn run(
     let booked = cash_18.checked_sub(open.cash_18).ok_or("booked trading profit overflow")?;
     let floor = booked.div_euclid(units_per_atom);
     let ceiling = floor + i128::from(booked.rem_euclid(units_per_atom) != 0);
-    let mut unresolved_evidence = vec![
-        "external_counterparty_qualification",
-        "unbooked_operating_costs_and_rewards",
-    ];
+    let mut unresolved_evidence = vec!["external_counterparty_qualification"];
     if !open.authorized {
         unresolved_evidence.push("authorization_start_binding");
     }
@@ -302,6 +303,21 @@ pub fn run(
     {
         unresolved_evidence.push("booked_profit_margin_outside_exact_range");
     }
+    let authorized_off_ledger_cash = mandate.economic_limits
+        .and_then(|limits| limits.off_ledger_cash);
+    let adjusted_booked_profit_margin_18 = booked_profit_margin_18
+        .zip(authorized_off_ledger_cash)
+        .and_then(|(margin, cash)| {
+            Some([
+                margin.checked_add(cash.lower_atoms.checked_mul(units_per_atom)?)?,
+                margin.checked_add(cash.upper_atoms.checked_mul(units_per_atom)?)?,
+            ])
+        });
+    if authorized_off_ledger_cash.is_none() {
+        unresolved_evidence.push("unbooked_operating_costs_and_rewards");
+    } else if booked_profit_margin_18.is_some() && adjusted_booked_profit_margin_18.is_none() {
+        unresolved_evidence.push("adjusted_booked_profit_margin_outside_exact_range");
+    }
     Ok(Report {
         identity: open.identity,
         mandate_sha256: open.mandate_hash,
@@ -329,6 +345,8 @@ pub fn run(
         booked_trading_profit_ceiling_atoms: ceiling,
         authorized_minimum_net_profit_atoms,
         booked_profit_margin_18,
+        authorized_off_ledger_cash,
+        adjusted_booked_profit_margin_18,
         authorized_maximum_loss_touch_probability: mandate.economic_limits.map(|limits| limits.maximum_loss_touch_probability),
         authorized_maximum_loss_atoms: mandate.maximum_loss_product_atoms,
         opening_consumed_loss_atoms: open.consumed_loss_atoms,

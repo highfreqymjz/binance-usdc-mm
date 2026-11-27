@@ -324,9 +324,10 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
             raise Refused("Shadow mandate requires an explicit integer for " + key)
     economics = value.get("economic_limits")
     if economics is not None:
-        if not isinstance(economics, dict) or set(economics) != {
-            "minimum_net_profit_atoms", "maximum_loss_touch_probability",
-        }:
+        required_economics = {"minimum_net_profit_atoms", "maximum_loss_touch_probability"}
+        if not isinstance(economics, dict) or not (
+            required_economics <= set(economics) <= required_economics | {"off_ledger_cash"}
+        ):
             raise Refused("economic_limits requires an explicit net profit floor and loss-touch probability")
         profit_floor = economics["minimum_net_profit_atoms"]
         loss_probability = economics["maximum_loss_touch_probability"]
@@ -334,6 +335,16 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
             raise Refused("minimum_net_profit_atoms must be a nonnegative i128")
         if type(loss_probability) not in (int, float) or not 0 <= loss_probability <= 1:
             raise Refused("maximum_loss_touch_probability must be a number in [0, 1]")
+        cash = economics.get("off_ledger_cash")
+        if cash is not None:
+            if not isinstance(cash, dict) or set(cash) != {"lower_atoms", "upper_atoms"}:
+                raise Refused("off_ledger_cash requires lower_atoms and upper_atoms")
+            lower, upper = cash["lower_atoms"], cash["upper_atoms"]
+            if (
+                type(lower) is not int or type(upper) is not int
+                or not -(1 << 127) <= lower <= upper < (1 << 127)
+            ):
+                raise Refused("off_ledger_cash requires ordered i128 bounds")
     capital = value["capital_authorization"]
     protected = value["protected_product_atoms"]
     loss = value["maximum_loss_product_atoms"]
@@ -659,8 +670,13 @@ def main(argv=None):
                       "maximum_loss_product_atoms",
                       "experiment_loss_product_atoms"):
             mandate[field] *= scale
-        if mandate.get("economic_limits") is not None:
-            mandate["economic_limits"]["minimum_net_profit_atoms"] *= scale
+        if (economics := mandate.get("economic_limits")) is not None:
+            economics["minimum_net_profit_atoms"] *= scale
+            if (cash := economics.get("off_ledger_cash")) is not None:
+                cash["lower_atoms"] *= scale
+                cash["upper_atoms"] *= scale
+                if cash["lower_atoms"] < -(1 << 127) or cash["upper_atoms"] >= (1 << 127):
+                    raise Refused("off_ledger_cash exceeds i128 after converting money units")
         if mandate["capital_authorization"]["basis"] == "dedicated_amount":
             mandate["capital_authorization"]["limit_product_atoms"] *= scale
         for contract in (c["binding"]["contract"], c["core"]["contract"]):

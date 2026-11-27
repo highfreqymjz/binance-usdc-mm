@@ -325,6 +325,11 @@ pub struct RootActionComparison {
     /// settlement currency. This carries the same evidence limits as wealth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub represented_operating_profit_margin: Option<cell_enclosure::Interval>,
+    /// Represented profit margin with the authorization's off-ledger cash
+    /// bounds applied. Unreported trading cash and statistical error still
+    /// require separate evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub represented_adjusted_profit_margin: Option<cell_enclosure::Interval>,
     /// Complete enclosure on the represented continuation.
     pub represented_maker_notional: Option<cell_enclosure::Interval>,
     /// Maker notional through T on the same modeled policy under the
@@ -336,8 +341,10 @@ pub struct RootActionComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub represented_delta: Option<cell_enclosure::Interval>,
     pub numerical_delta: Option<cell_enclosure::Interval>,
-    /// Applies released statistical calibration to the transported interval.
-    /// An executable reference and hard risk checks are still required.
+    /// Applies released statistical calibration to the transported interval
+    /// and the difference of the two arms' authorized off-ledger cash bounds
+    /// when supplied. An executable reference and hard risk checks are still
+    /// required.
     pub qualified_delta: Option<cell_enclosure::Interval>,
     pub statistical_report: Option<String>,
     pub calibration_error: Option<cell_enclosure::Interval>,

@@ -120,6 +120,17 @@ pub struct RiskMandate {
 pub struct EconomicLimits {
     pub minimum_net_profit_atoms: i128,
     pub maximum_loss_touch_probability: f64,
+    /// Evidence-backed bounds from the authorization opening through disposal
+    /// on rewards less operating costs outside the trading ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_ledger_cash: Option<OffLedgerCash>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OffLedgerCash {
+    pub lower_atoms: i128,
+    pub upper_atoms: i128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +184,7 @@ impl RiskMandate {
             || self.economic_limits.is_some_and(|limits| {
                 limits.minimum_net_profit_atoms < 0
                     || !(0.0..=1.0).contains(&limits.maximum_loss_touch_probability)
+                    || limits.off_ledger_cash.is_some_and(|cash| cash.lower_atoms > cash.upper_atoms)
             })
             || self.operating_start_not_before_ns.is_some_and(|start| {
                 self.economic_limits.is_none() || self.expires_ns.is_none_or(|end| start >= end)
