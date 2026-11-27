@@ -1277,6 +1277,47 @@ fn feedback_candidate_hash(
     ))
 }
 impl Proposal {
+    /// Check the complete graph and its derived bounds on the asynchronous
+    /// economic response path before forwarding an assessment to Trader.
+    pub(crate) fn check_modeled_continuation(&self) -> Result<()> {
+        let Some(comparison) = &self.decision.error_report.root_comparison else {
+            return Ok(());
+        };
+        let selected = match &self.decision.choice {
+            qvi::Choice::Wait(action) | qvi::Choice::Intervene(action) => action,
+            qvi::Choice::Boundary | qvi::Choice::Terminal => {
+                return Err("a root continuation comparison has no selected action".into());
+            }
+        };
+        let mut found = false;
+        for candidate in &comparison.candidates {
+            if &candidate.action != selected {
+                if candidate.modeled_continuation.is_some() || candidate.represented_commitments.is_some() {
+                    return Err("unselected action carried continuation evidence".into());
+                }
+                continue;
+            }
+            if found || candidate.plan != self.plan {
+                return Err("selected continuation action does not match the proposal plan".into());
+            }
+            found = true;
+            let graph = candidate.modeled_continuation.as_ref()
+                .ok_or("selected action lacks its modeled continuation")?;
+            let root = graph.nodes.first().ok_or("missing continuation root")?;
+            if root.model_time != self.decision.time
+                || root.action.as_ref() != Some(selected)
+                || candidate.continuation_sha256.as_ref() != Some(&graph.fingerprint()?)
+                || candidate.represented_commitments != candidate.integrate_represented_commitments()?
+            {
+                return Err("selected continuation differs from its action, digest or modeled commitments".into());
+            }
+        }
+        if !found {
+            return Err("root comparison lacks its selected action".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn feedback_candidate_hash(&self) -> Result<String> {
         feedback_candidate_hash(
             &self.decision, &self.plan, &self.joint_solution_hash, self.feedback_cancel_ttl_ns,

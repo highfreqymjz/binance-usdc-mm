@@ -1701,6 +1701,11 @@ impl State {
             cut.completed_ns <= now_ns && cut.wal_anchor.is_some()
         })
     }
+    pub(crate) fn committed_operating_opening_sha256(&self, now_ns: u64) -> Result<Option<String>> {
+        self.committed_operating_opening(now_ns)
+            .map(|opening| crate::joint::controller::fingerprint(&("operating-opening-v1", opening)))
+            .transpose()
+    }
     /// Booked prefix wealth change since the authorized opening. Modelled
     /// pending cash flows and costs outside the ledger are excluded.
     pub(crate) fn booked_operating_wealth_change_18(&self, now_ns: u64) -> Result<Option<i128>> {
@@ -1781,6 +1786,13 @@ impl State {
                 || proposal.readiness.admits_send())
         {
             return Err("economic proposal does not bind the evaluated Trader state".into());
+        }
+        proposal.check_modeled_continuation()?;
+        if let Some(comparison) = &proposal.decision.error_report.root_comparison
+            && comparison.operating_opening_sha256
+                != self.committed_operating_opening_sha256(proposal.now_ns)?
+        {
+            return Err("economic proposal differs from the committed operating opening".into());
         }
         Ok(())
     }
