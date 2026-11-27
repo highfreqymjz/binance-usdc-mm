@@ -1132,11 +1132,16 @@ fn sweep_allocations(
 ) -> Result<(Vec<SweepFill>, Vec<NotificationLeg>)> {
     let mut fills = Vec::new();
     let mut legs = Vec::new();
+    let mut unallocated = sweep;
     for order in positions {
         let quantity = super::market::fifo_fill_lots(sweep, order.ahead, order.remaining);
         if quantity == 0 {
             continue;
         }
+        if quantity > unallocated {
+            return Err("joint FIFO allocations exceed the common public sweep quantity".into());
+        }
+        unallocated -= quantity;
         fills.push((order.slot, quantity, order.command));
         legs.push(NotificationLeg {
             slot: order.slot,

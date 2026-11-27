@@ -1117,12 +1117,15 @@ fn root_comparison(
             .zip(operating_profit_floor)
             .map(|(wealth, floor)| wealth.sub(floor))
             .transpose()?;
-        let conditioned_maker_notional = if flat_wait {
-            Some(Interval::point(0.0))
-        } else if exact_root {
-            row.represented_maker_notional
-        } else {
-            None
+        let conditioned_maker_notional = match budget {
+            Some(budget) if flat_wait => {
+                let zero = Interval::point(0.0);
+                Some(budget.transport_value(zero, zero)?)
+            }
+            Some(budget) if budget.posterior_tv_upper == 0.0 => {
+                row.represented_maker_notional
+            }
+            _ => None,
         };
         candidates.push((row, adds_risk, qvi::RootActionComparison {
             action: row.id.clone(),
