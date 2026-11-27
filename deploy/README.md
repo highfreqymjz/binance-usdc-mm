@@ -131,6 +131,18 @@ v2 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录�
 /opt/mm/current/bin/exchange-connectors incidents --runlog-dir /var/lib/mm/binance-BTCUSDC/logs/rolling
 ```
 
+### 归档已封口事故
+
+从 `mm incidents` 取得确切的快照文件名，并用具备 Runlog 目录写权限的运维账户执行。命令将快照和后续窗口文件保存到同一 Runlog 目录下的 `archive/`，同步归档证据后移除活动目录中的链接。若中断，使用同一文件名重试。
+
+```sh
+/opt/mm/current/bin/exchange-connectors archive-incident \
+  --runlog-dir /var/lib/mm/binance-BTCUSDC/logs/rolling \
+  --incident "$INCIDENT_FILENAME"
+```
+
+后续窗口必须存在有效封口。因容量或停机提前封口的记录仍保留原状态。已归档文件退出活动事故配额，仍占用所在文件系统的空间。运维按事故留存要求迁出已归档证据，并核对目标机磁盘预算。命令需在目标机验收。
+
 ## 告警分级
 
 告警通过 `alerts.rs` 已有命令接口发送到本地文件，并按严重度分级：

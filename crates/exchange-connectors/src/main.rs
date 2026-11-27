@@ -115,6 +115,13 @@ enum Mode {
         #[arg(long)]
         runlog_dir: PathBuf,
     },
+    /// Archive one sealed incident in this runlog directory.
+    ArchiveIncident {
+        #[arg(long)]
+        runlog_dir: PathBuf,
+        #[arg(long)]
+        incident: String,
+    },
     /// Real Run: the single-writer public/private evidence and execution
     /// service until stop-file.
     Real {
@@ -418,6 +425,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
+            Ok(())
+        }
+        Mode::ArchiveIncident { runlog_dir, incident } => {
+            let archived = exchange_connectors::runlog::incident_archive::archive(
+                &runlog_dir, &incident,
+            )?;
+            println!("{}", archived.display());
             Ok(())
         }
         Mode::Incidents { runlog_dir } => {

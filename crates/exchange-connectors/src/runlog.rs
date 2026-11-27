@@ -4,6 +4,8 @@
 //! source for accounting and recovery. Discardable debug emitters only
 //! try_send into a bounded queue; file I/O runs on a separate writer. Durable
 //! incident failures latch a counter so the reactor can suspend new risk.
+pub mod incident_archive;
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -32,8 +34,13 @@ impl IncidentUsage {
         let sidecar = name.starts_with("incident-") && name.ends_with(".json.after.ndjson");
         let temporary = name.starts_with(".incident-") && name.ends_with(".json.tmp");
         if snapshot || sidecar || temporary {
+            let bytes = match entry.metadata() {
+                Ok(metadata) => metadata.len(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
             self.snapshots = self.snapshots.saturating_add(usize::from(snapshot));
-            self.bytes = self.bytes.saturating_add(entry.metadata()?.len());
+            self.bytes = self.bytes.saturating_add(bytes);
         }
         Ok(())
     }
