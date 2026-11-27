@@ -90,10 +90,12 @@ the public worker state to `learner_directory/public`. Both the generator and
 the Rust configuration validator check the shared observation contract. A
 worker failure ends the Learner process for service supervision.
 WAL retention observes the lower verified acknowledgement of the two workers.
-The public learner retains the segment containing the earliest live candidate
-or training seed cut and every later segment to support WAL ancestry checks.
-Before the first candidate it retains the journal from the beginning.
-A stalled training or scoring cut currently retains the whole suffix.
+The public learner retains the segment containing its durable checkpoint
+frame and the subsequent segments. Before its first candidate it retains
+the journal from the beginning. An unanswered lifecycle build also retains
+the segment containing the earlier of its pinned public checkpoint and its
+request frame. An unanswered build pinned in the old format retains the
+original training or seed frame and its successors until it is answered.
 In `core_checkpoint`, compare `public_learner_through`,
 `lifecycle_learner_through` and `pending_release_through` to identify the
 smallest inclusive consumer watermark. A configured worker without a usable
@@ -107,8 +109,9 @@ A verification failure logs the reason in `core_checkpoint_failed` and uses
 zero as the consumer limit for that checkpoint. The same record shows
 `first_retained_sequence`, `retained_sealed_segments` and
 `wal_budget_used_bytes` to track the retained suffix and its effect on the
-Core budget. The byte count includes Core checkpoint files. Authenticated
-advancement of a candidate's original evidence cut remains pending.
+Core budget. The byte count includes Core checkpoint files. Trader and
+Learner serialize archival and build-pin registration with a file lock.
+If Trader cannot take the lock immediately, that checkpoint skips archival.
 
 The public learner writes `public-committed.json` after its checkpoint is durable.
 It records the checkpoint identity, learner contract, checkpoint WAL cut, and
@@ -116,13 +119,15 @@ the incumbent candidate, including its prospective evidence when present. On
 restart the learner reconstructs this publication from the validated checkpoint.
 Candidate files may contain unpromoted challengers and do not establish promotion.
 During scoring the learner authenticates new committed WAL records before
-using them. Promotion uses this verified chain. On restart the learner opens
-the earliest retained training bookmark and checks the candidate cuts and
-the complete suffix through the restored checkpoint before reconstructing the
-publication. Missing bookmarks, sequence gaps and hash mismatches fail recovery.
-The lifecycle learner checks the committed publication against its configured
-observation contract and verifies WAL ancestry through both the publication
-checkpoint and the requested Trader cut. The release calibration binds the
+using them. Promotion uses this verified chain. On restart the public learner
+checks the candidate digest and authenticates the checkpoint frame before
+reconstructing the publication. A checkpoint predating the digest still
+requires its candidate and seed frames and the continuous chain through the
+checkpoint. The lifecycle learner checks the publication digest and the
+observation contract. It authenticates the earlier of the durable publication
+frame and the exact Trader request frame, then verifies the continuous chain,
+hash and physical bookmark at the other cut. Missing frames, gaps or a
+mismatch prevent the release. The release calibration binds the
 candidate and the release window under one evidence identity. Public component
 qualification uses the candidate's own score, covered seconds and split. The
 release still requires execution, numerical and risk admission.

@@ -1211,7 +1211,11 @@ impl PublicState {
         self.candidate_lineage_sha256 = self.candidate_lineage_digest()?;
         evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
         self.publish_committed(directory, checkpoint, contract)?;
-        let floor = self.position.as_ref().map(|(sequence, _, _)| *sequence);
+        // Keep the genesis prefix until the first candidate and its durable
+        // lineage are available. The publication precedes the new watermark.
+        let floor = self.candidate_lineage_sha256.as_ref().and_then(|_| {
+            self.position.as_ref().map(|(sequence, _, _)| *sequence)
+        });
         let bookmark = self
             .position
             .as_ref()
