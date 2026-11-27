@@ -104,7 +104,7 @@ fn verify_candidate_lineage(
             return Err("candidate WAL cut does not match the retained chain".into());
         }
         let reached_position = reader.position();
-        if bookmark.is_some_and(|bookmark| !bookmark.same_cut(reached_position)) {
+        if bookmark.is_some_and(|bookmark| bookmark != reached_position) {
             return Err("candidate WAL bookmark does not match the retained frame".into());
         }
         if release_cut == Some(cut) {
@@ -353,14 +353,18 @@ impl ProspectiveScore {
         }
         let time = record.end;
         let event = if let Some(trade) = record.trade {
-            if record.sampled_receive_ns.is_none_or(|sampled_ns| {
-                self.last_sampled_trade_ns.is_some_and(|previous| previous >= sampled_ns)
-            }) {
+            if !record.continuous_trade_time(&mut self.last_sampled_trade_ns) {
+                if let Some(parameters) = learned.as_deref_mut()
+                    && let Err(reason) = self.filter.finish_learning_interval(parameters)
+                {
+                    self.failure = Some(reason);
+                    return;
+                }
+                self.filter.interrupt();
                 self.filter.stats.rescaling.unresolved_times = true;
+                self.filter.stats.watermark = self.filter.stats.watermark.max(watermark);
+                return;
             }
-            // Older WAL records can lack a pre-sort sample. Preserve the
-            // known clock bound across them within this coverage run.
-            self.last_sampled_trade_ns = self.last_sampled_trade_ns.max(record.sampled_receive_ns);
             let kind = match trade.hawkes_kind() {
                 Ok(kind) => kind,
                 Err(reason) => {
@@ -1361,6 +1365,11 @@ fn fit(
                 imbalance = None;
                 last_sampled_trade_ns = None;
             }
+            if event.trade.is_some() && !event.continuous_trade_time(&mut last_sampled_trade_ns) {
+                memory = None;
+                imbalance = None;
+                continue;
+            }
             if memory.is_none() {
                 memory = Some(mm_core::joint::hawkes::Memory::empty(
                     &candidate.parameters,
@@ -1370,7 +1379,6 @@ fn fit(
             let state = memory.as_mut().ok_or("warmup memory is missing")?;
             state.advance(&candidate.parameters, time)?;
             if let Some(trade) = event.trade {
-                last_sampled_trade_ns = last_sampled_trade_ns.max(event.sampled_receive_ns);
                 let kind = trade.hawkes_kind()?;
                 let channel = candidate
                     .parameters
@@ -1489,7 +1497,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         if let Some(verified) = verify_candidate_lineage(
             &config.core_wal, config.maximum_record_bytes, &candidates, &checkpoint_cut, None, None,
         )? {
-            if current.wal_position.is_some_and(|saved| !saved.same_cut(verified.checkpoint)) {
+            if current.wal_position.is_some_and(|saved| saved != verified.checkpoint) {
                 return Err("public checkpoint WAL bookmark does not match the retained frame".into());
             }
             current.wal_position = Some(verified.checkpoint);

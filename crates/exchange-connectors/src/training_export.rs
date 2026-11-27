@@ -517,6 +517,17 @@ pub struct PublicEvent {
     pub imbalance: Option<f64>,
 }
 impl PublicEvent {
+    /// Continuous trade likelihood needs an acquisition time preserved exactly
+    /// in the ordered receipt, with strict progress within the covered run.
+    pub(crate) fn continuous_trade_time(&self, previous: &mut Option<u64>) -> bool {
+        let sampled = self.sampled_receive_ns;
+        let resolved = sampled.is_some_and(|ns| {
+            ns == self.receive_ns && previous.is_none_or(|before| ns > before)
+        });
+        *previous = (*previous).max(sampled);
+        resolved
+    }
+
     pub fn aggressor_counts(&self) -> [u64; 2] {
         match self.trade.map(|trade| trade.side) {
             Some(1) => [1, 0],

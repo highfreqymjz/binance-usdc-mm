@@ -173,14 +173,10 @@ pub fn fit_public_market(
         let events: Vec<_> = run.events.iter()
             .filter_map(|event| event.trade.map(|trade| (event, trade)))
             .map(|(event, trade)| {
-                if event.end > start {
-                    let sampled_ns = event.sampled_receive_ns
-                        .ok_or("continuous trade likelihood requires the original receive clock sample")?;
-                    if previous_sample.is_some_and(|previous| previous >= sampled_ns) {
-                        return Err("unresolved sampled trade times require a batch observation likelihood".into());
-                    }
+                let resolved = event.continuous_trade_time(&mut previous_sample);
+                if event.end > start && !resolved {
+                    return Err("unresolved sampled trade times require a batch observation likelihood".into());
                 }
-                previous_sample = previous_sample.max(event.sampled_receive_ns);
                 let kind = trade.hawkes_kind()?;
                 let channel = plan.channels.iter()
                     .position(|spec| spec.kind == kind)
