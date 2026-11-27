@@ -1121,16 +1121,7 @@ impl Driver {
             self.bootstrapped && !mutation_inflight,
         )?;
         let now = self.clock.now_ns()?;
-        let expired: Vec<_> = engine
-            .state()
-            .commands
-            .iter()
-            .filter(|(_, i)| {
-                i.status == mm_core::engine::CommandStatus::Attempted && now >= i.expires_ns
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in expired {
+        for id in engine.state().expired_attempts(now) {
             engine.apply(mm_core::engine::Event::Timeout { command_id: id })?;
         }
         if mutation_inflight {

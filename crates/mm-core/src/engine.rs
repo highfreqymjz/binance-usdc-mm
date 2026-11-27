@@ -3605,6 +3605,22 @@ impl State {
             .copied()
     }
 
+    /// Attempts whose acknowledgement deadline elapsed, in command order.
+    pub fn expired_attempts(&self, now_ns: u64) -> Vec<u64> {
+        let mut expired: Vec<_> = self.attempted_by_order()
+            .values()
+            .flatten()
+            .copied()
+            .filter(|id| {
+                self.commands.get(id).is_some_and(|intent| {
+                    intent.status == CommandStatus::Attempted && now_ns >= intent.expires_ns
+                })
+            })
+            .collect();
+        expired.sort_unstable();
+        expired
+    }
+
     fn command_order_id(command: &Command) -> u64 {
         match &command.action {
             Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key.id,
