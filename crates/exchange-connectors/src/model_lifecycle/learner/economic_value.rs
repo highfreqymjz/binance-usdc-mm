@@ -7,6 +7,7 @@ use mm_core::joint::{
     qvi::{self, profile::{Stage, StageTime}},
     qvi_runtime::Proposal,
 };
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const REQUEST: &str = "economic-value-request-v2.json";
@@ -101,18 +102,28 @@ impl Client {
         publish(&self.trader.join(REQUEST), &request)
             .map_err(|reason| transport_deadline("publish request", &reason))?;
         let started = Instant::now();
+        let response_path = self.learner.join(RESPONSE);
+        let mut ignored_response = None;
         while started.elapsed() < CLIENT_DEADLINE {
             qvi::check_decision_cancellation()?;
-            let response = read::<(String, Sample)>(&self.learner.join(RESPONSE))
-                .map_err(|reason| transport_deadline("read response", &reason))?;
-            if let Some((answer_key, sample)) = response
-                && answer_key == key
-            {
-                if let Ok(proposal) = &sample.proposal {
-                    state.check_economic_proposal(proposal, delivered, observation_only)
-                        .map_err(|reason| transport_deadline("verify response", &reason))?;
+            let response = open_control(&response_path)
+                .map_err(|reason| transport_deadline("open response", &reason))?;
+            if let Some((file, metadata)) = response {
+                let identity = (metadata.dev(), metadata.ino());
+                if ignored_response.as_ref().is_none_or(|(old, _)| *old != identity) {
+                    let (answer_key, sample): (String, Sample) = decode_control(&file)
+                        .map_err(|reason| transport_deadline("read response", &reason))?;
+                    if answer_key == key {
+                        if let Ok(proposal) = &sample.proposal {
+                            state.check_economic_proposal(proposal, delivered, observation_only)
+                                .map_err(|reason| transport_deadline("verify response", &reason))?;
+                        }
+                        return Ok(sample);
+                    }
+                    // Publication replaces the file atomically. Keeping the
+                    // old file open prevents the inode from being recycled.
+                    ignored_response = Some((identity, file));
                 }
-                return Ok(sample);
             }
             std::thread::sleep(Duration::from_millis(50));
         }

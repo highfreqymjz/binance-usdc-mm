@@ -111,6 +111,12 @@ pub(super) fn restore_replay_request_readiness(state: &mut State, [live, configu
 }
 
 pub(super) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    open_control(path)?
+        .map(|(file, _)| decode_control(&file))
+        .transpose()
+}
+
+fn open_control(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -124,13 +130,17 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option
     if !meta.is_file() || meta.len() > MAX_CONTROL_BYTES {
         return Err("invalid learner control file".into());
     }
+    Ok(Some((file, meta)))
+}
+
+fn decode_control<T: serde::de::DeserializeOwned>(file: &fs::File) -> Result<T> {
     let mut input = file.take(MAX_CONTROL_BYTES + 1);
     let value = serde_json::from_reader(std::io::BufReader::new(&mut input))
         .map_err(|e| e.to_string())?;
     if input.limit() == 0 {
         return Err("learner control file exceeds bound".into());
     }
-    Ok(Some(value))
+    Ok(value)
 }
 fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("json.partial");
