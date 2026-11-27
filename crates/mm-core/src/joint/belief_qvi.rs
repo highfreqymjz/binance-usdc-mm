@@ -5390,6 +5390,11 @@ impl Model {
         // Unfilled sweeps are pooled only where their error has an account.
         let pooled = measure.pools();
         let observed_public = measure.observes_public();
+        if absorb.is_none()
+            && self.theta_chain_step(law, prior, flow, dt, observed_public && observed_silence, tail_bound, &memo, measure)?
+        {
+            return Ok(());
+        }
         let (start, rate, start_escaped) =
             self.uniformization_start(law, prior, flow, dt, observed_silence, &memo)?;
         if start_escaped.upper > 0.0 {
@@ -5441,6 +5446,167 @@ impl Model {
             let rate = self.reached_rate(law, &next, flow, &memo)?;
             Ok(Some((next, rate)))
         })
+    }
+
+    /// The chain of `accumulate_absorbing` when no branch has an own order,
+    /// command, pending notification, unnotified receipt, path-risk state or
+    /// interval wealth, and every source row's only jumps are θ switches
+    /// with zero wealth (no mark or physical row; public sweeps, if any, are
+    /// observed events killed by the silence, `PublicSweeps::Observed`).
+    /// A jump then changes θ alone, so the uniformized chain acts on each
+    /// branch's θ vector: the same Poisson series, cut by the same birth
+    /// clock bound with its departure mass escaped, applied to the
+    /// substochastic matrix P = I + M/U (U the branch's largest θ hazard)
+    /// instead of one JointBranch per θ path. Returns false, having inserted
+    /// nothing, when any branch has another jump.
+    #[allow(clippy::too_many_arguments)]
+    fn theta_chain_step(
+        &self,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        flow: &str,
+        dt: f64,
+        public_observed: bool,
+        tail_bound: f64,
+        memo: &SourceRowMemo,
+        measure: &mut JointBranchMeasure,
+    ) -> Result<bool> {
+        use qvi::cell_enclosure::Interval;
+        let h = self.hidden_states;
+        if law.fifo.as_ref().is_some_and(|params| params.flow == flow) && !public_observed {
+            return Ok(false);
+        }
+        struct Plan<'a> {
+            branch: &'a JointBranch,
+            hazards: Vec<f64>,
+            rates: Vec<Vec<f64>>,
+        }
+        let mut plans = Vec::with_capacity(prior.branches.len());
+        for branch in &prior.branches {
+            qvi::check_decision_deadline()?;
+            if !branch.pending.is_empty()
+                || branch.order_keys.iter().any(Option::is_some)
+                || !branch.commands.is_empty()
+                || !branch.command_effects.is_empty()
+                || !branch.unnotified.is_empty()
+                || branch.path_risk.is_some()
+                || branch.accrued_wealth_bounds != Interval::point(branch.accrued_wealth)
+            {
+                return Ok(false);
+            }
+            let f = self.joint_flow(&branch.state, flow)?;
+            if f.scheduled.is_some() {
+                return Ok(false);
+            }
+            let mut hazards = vec![0.0; h];
+            let mut rates = vec![vec![0.0; h]; h];
+            for i in 0..h {
+                let point = self.joint_point(branch, i, 1.0)?;
+                let row = self.joint_source_row(law, &point, flow, i, Some(memo))?;
+                if !row.rows.physical.is_empty()
+                    || row.rows.marks.iter().any(Option::is_some)
+                    || row.rows.hidden.len() != h
+                    || row.rows.theta != i
+                {
+                    return Ok(false);
+                }
+                for j in 0..h {
+                    let rate = row.rows.hidden[j];
+                    if j != i && rate > 0.0 {
+                        if f.hidden_wealth[i][j].at(&point.state.coordinates)? != 0.0 {
+                            return Ok(false);
+                        }
+                        rates[i][j] = rate;
+                    }
+                }
+                hazards[i] = row.hazard;
+            }
+            plans.push(Plan { branch, hazards, rates });
+        }
+        // The cut tails of all branches, escaped once as one [0, upper].
+        let mut departed = 0.0_f64;
+        for plan in plans {
+            let branch = plan.branch;
+            let mut current = Vec::with_capacity(h);
+            for pi in branch.theta.probabilities()? {
+                current.push(if pi == 0.0 { 0.0 } else { positive_product(branch.mass, pi)? });
+            }
+            let uniform = plan.hazards.iter().copied().fold(0.0_f64, f64::max);
+            let mut reached = vec![0.0; h];
+            if dt == 0.0 || uniform == 0.0 {
+                reached.clone_from(&current);
+            } else {
+                let mut step = vec![vec![0.0; h]; h];
+                for i in 0..h {
+                    let exit = plan.hazards[i] / uniform;
+                    if exit > 1.0 {
+                        return Err(UNIFORMIZATION_BELOW_HAZARD.into());
+                    }
+                    let remaining = 1.0 - exit;
+                    if !remaining.is_finite() || remaining < 0.0 {
+                        return Err("joint propagation step exceeds positive generator bound".into());
+                    }
+                    step[i][i] = remaining;
+                    for j in 0..h {
+                        if j != i && plan.rates[i][j] > 0.0 {
+                            let probability = plan.rates[i][j] / uniform;
+                            if probability == 0.0 {
+                                return Err("physical transition probability underflow".into());
+                            }
+                            step[i][j] = probability;
+                        }
+                    }
+                }
+                let mut clock = birth_clock::BirthClock::default();
+                loop {
+                    let (endpoint, _) = clock.weights(uniform, dt)?;
+                    let departure_upper = clock.departure_upper();
+                    let stop = departure_upper <= tail_bound;
+                    qvi::profile::tally(qvi::profile::Stage::UniformTerm);
+                    for (total, mass) in reached.iter_mut().zip(&current) {
+                        if *mass > 0.0 {
+                            *total += positive_product(*mass, endpoint)?;
+                        }
+                    }
+                    if stop {
+                        if departure_upper > 0.0 && measure.bounded() {
+                            let reach = current.iter().try_fold(0.0, |sum, mass| {
+                                super::numeric::nonnegative_add_upper(sum, *mass)
+                            })?;
+                            departed = super::numeric::nonnegative_add_upper(
+                                departed,
+                                super::numeric::nonnegative_product_upper(departure_upper, reach)?,
+                            )?;
+                        }
+                        break;
+                    }
+                    let mut next = vec![0.0; h];
+                    for i in 0..h {
+                        if current[i] == 0.0 {
+                            continue;
+                        }
+                        for j in 0..h {
+                            if step[i][j] > 0.0 {
+                                next[j] += positive_product(current[i], step[i][j])?;
+                            }
+                        }
+                    }
+                    if next.iter().all(|mass| *mass == 0.0) {
+                        break;
+                    }
+                    current = next;
+                }
+            }
+            for (j, mass) in reached.into_iter().enumerate() {
+                if mass > 0.0 {
+                    measure.insert(self.joint_point(branch, j, mass)?)?;
+                }
+            }
+        }
+        if departed > 0.0 {
+            measure.escape(Interval { lower: 0.0, upper: departed })?;
+        }
+        Ok(true)
     }
 
     fn reached_rate(&self, law: &JointLaw, prior: &JointPosterior, flow: &str, memo: &SourceRowMemo) -> Result<f64> {
