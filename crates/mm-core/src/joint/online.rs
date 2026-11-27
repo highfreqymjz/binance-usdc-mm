@@ -138,6 +138,7 @@ impl ProjectedNaturalGradient {
         }
         Ok(gradient)
     }
+    /// Apply to a staged estimator. Publish the parameters only after validation.
     fn step(
         &mut self,
         parameters: &mut Parameters,
@@ -205,7 +206,6 @@ impl ProjectedNaturalGradient {
             .iter()
             .map(|beta| -(-beta * dt).exp_m1() / beta)
             .collect();
-        let mut factors = self.information_factors.clone();
         for (target, rate) in rates.iter().copied().enumerate() {
             if !rate.is_finite() || rate <= 0.0 {
                 return Err("online estimator: nonpositive intensity".into());
@@ -235,7 +235,7 @@ impl ProjectedNaturalGradient {
                     component(end[basis], h * integrals[basis]);
                 }
             }
-            let direction = Self::direction(&mut factors[target], arrival, gradient)?;
+            let direction = Self::direction(&mut self.information_factors[target], arrival, gradient)?;
             let (baseline, excitation) = direction.split_at(channel.weights.len());
             for (weight, delta) in channel.weights.iter_mut().zip(baseline) {
                 *weight += delta;
@@ -300,7 +300,6 @@ impl ProjectedNaturalGradient {
                 }
             }
         }
-        self.information_factors = factors;
         self.updates = self.updates.saturating_add(1);
         *parameters = candidate;
         Ok(())
@@ -656,9 +655,8 @@ impl OnlineFilter {
     pub fn finish_learning_interval(&mut self, parameters: &mut Parameters) -> Result<()> {
         if let Some(group) = &self.pending_learning {
             let mut estimator = self.stats.estimator.clone().ok_or("missing online estimator")?;
-            let mut learned = parameters.clone();
             estimator.step(
-                &mut learned,
+                parameters,
                 &group.start_memory,
                 &group.features,
                 group.end - group.start_memory.time,
@@ -667,7 +665,6 @@ impl OnlineFilter {
                 &group.tail_excess,
             )?;
             self.stats.estimator = Some(estimator);
-            *parameters = learned;
             self.pending_learning = None;
         }
         Ok(())
