@@ -188,6 +188,8 @@ $$\int p'(o)P(do\mid s,a)\ge p_t,\qquad \int r'(o)P(do\mid s,a)\le r_t.$$
 
 ## 9. 向量 Bellman、库存续值及受约束优化
 
+生产实现、可用价值区间与待验收项见[实现状态](IMPLEMENTATION_STATUS.md#生产路径复核)。
+
 ### 9.1 联合执行与续值
 
 给定同一可执行续策 $\pi$，每个动作在同一联合核上计算
