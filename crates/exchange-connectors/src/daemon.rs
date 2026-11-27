@@ -4576,17 +4576,7 @@ fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
 
 /// A clean stop requires facts, not elapsed time or a successful cancel HTTP.
 pub fn shutdown_is_flat(state: &mm_core::engine::State) -> bool {
-    state.ledger.position == 0
-        && state.orders.values().all(|o| o.order.terminal)
-        && state.commands.values().all(|c| {
-            !matches!(
-                c.status,
-                mm_core::engine::CommandStatus::Prepared
-                    | mm_core::engine::CommandStatus::Waiting
-                    | mm_core::engine::CommandStatus::Attempted
-                    | mm_core::engine::CommandStatus::Unknown
-            )
-        })
+    state.session_settled()
 }
 
 /// Cash/order evidence after the shutdown request is required for a funded

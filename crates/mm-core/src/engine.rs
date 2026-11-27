@@ -3279,7 +3279,8 @@ impl State {
         })
     }
 
-    pub(crate) fn session_settled(&self) -> bool {
+    /// Whether authoritative inventory, orders and command obligations are settled.
+    pub fn session_settled(&self) -> bool {
         self.ledger.position == 0
             && self.orders.values().all(|o| o.order.terminal)
             && !self.has_unsettled_terminal_reports()
