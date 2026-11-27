@@ -158,7 +158,7 @@ try:
             learners = enabled_instances('mm-learner') & shadow
             start_instances('mm-shadow', shadow)
             start_instances('mm-learner', learners)
-            print(f'current -> releases/{identity}; daemon-reload complete; shadow instances resumed and verified: {len(instances)}')
+            print(f'current -> releases/{identity} shadow_active={len(shadow)} learner_active={len(learners)}')
 except (OSError, ValueError, subprocess.SubprocessError) as error:
     sys.exit(f'mm-release-install: {error}')
 finally:
