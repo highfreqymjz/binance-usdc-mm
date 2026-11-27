@@ -111,12 +111,34 @@ impl FirstArrivalObservation {
 #[derive(Debug, Clone)]
 pub struct SparseAction<S> {
     pub outcomes: Vec<SparseOutcome<S>>,
-    /// Sum of local first-arrival L1 bounds on the propagated silent
-    /// submeasures. Excludes mark evaluation, observation projection,
-    /// mesh timing and valuation error.
-    /// None means a bound is unavailable or the diagnostic is inapplicable.
-    pub first_arrival_numerical_error: Option<f64>,
+    pub first_arrival_law: FirstArrivalLaw,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub enum FirstArrivalLaw {
+    /// The full stopped law, including the receipt clock, matches the
+    /// deterministic timer transition.
+    ExactTimer,
+    /// L1 projection diagnostic covering omitted mass and pooled marks.
+    /// It does not certify mesh timing or the downstream value.
+    ProjectionError(f64),
+    Uncertified,
+}
+
+impl FirstArrivalLaw {
+    pub(crate) fn numerically_exact(self) -> bool {
+        matches!(self, Self::ExactTimer)
+    }
+
+    pub(crate) fn numerical_error(self) -> Option<f64> {
+        match self {
+            Self::ExactTimer => Some(0.0),
+            Self::ProjectionError(error) => Some(error),
+            Self::Uncertified => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SparseOptions {
     pub end: f64,

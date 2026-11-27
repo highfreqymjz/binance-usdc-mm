@@ -9,7 +9,7 @@ use super::*;
 use super::super::action_domain::{PortfolioLeg, portfolio_distance, portfolio_legs};
 use std::collections::BTreeMap;
 
-pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v6";
+pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v7";
 pub(super) const ONLINE_POLICY_VERSION: &str = "local-maker-notional-v1";
 
 /// Counterfactual dispatch at the review boundary. The release's venue
@@ -198,7 +198,15 @@ impl<'a> WindowPolicy<'a> {
         let next = ready_attempts(self.artifact, self.runtime, next, |_| {})?;
         let remaining = self.funding_review
             .filter(|boundary| *boundary > time)
-            .map_or(remaining, |boundary| remaining.min(boundary - time));
+            .map_or(remaining, |boundary| {
+                let until_review = boundary - time;
+                let until_review = if time + until_review > boundary {
+                    until_review.next_down()
+                } else {
+                    until_review
+                };
+                remaining.min(until_review)
+            });
         let duration = kernel.selected_review_duration(time, remaining, &next, held, review)?;
         // Rows are not memoized: a row holds every outcome posterior, and on
         // the b12 window a 256-row memo held 1.4 GB without saving time.
@@ -414,6 +422,7 @@ struct RootActionValue {
     represented_maker_notional: Option<Interval>,
     represented_risk: Option<Interval>,
     represented_loss_touch: Option<Interval>,
+    latest_flat_time: Option<f64>,
     review_seconds: f64,
 }
 
@@ -1041,9 +1050,9 @@ fn root_comparison(
         && continuation_bound::flat_wait_wealth(&policy.exit(), rooted).is_ok_and(|bound| {
             bound.is_some()
         });
-    // The released continuation does not yet propagate future settlements.
-    // A nonflat policy needs a clock certificate that its disposal horizon
-    // ends before the next announced settlement.
+    // Without a prospective settlement law, the time and exposure
+    // certificates must establish that every funding cash flow is zero
+    // through the end of this continuation.
     let disposal_deadline_ns = artifact.model_deadline_ns(policy.contract.dispose_until)?;
     let funding_start_ms = announced_funding_window_start_ms(core, now_ns);
     let funding_start_ns = funding_start_ms
@@ -1056,8 +1065,13 @@ fn root_comparison(
             })
     };
     let funding_excluded = ends_before_funding(disposal_deadline_ns);
-    let funding_covered = |plan: &Plan| {
-        funding_excluded || (command_free_maker_is_zero && plan.commands.is_empty())
+    let funding_covered = |row: &RootActionValue, plan: &Plan| {
+        funding_excluded
+            || (command_free_maker_is_zero && plan.commands.is_empty())
+            || (exact_root
+                && row.latest_flat_time.is_some_and(|time| {
+                    artifact.model_deadline_ns(time.next_up()).is_ok_and(ends_before_funding)
+                }))
     };
     let mut candidates = Vec::new();
     let mut action_ids = std::collections::BTreeSet::new();
@@ -1091,7 +1105,7 @@ fn root_comparison(
                     })
             });
         let flat_wait = command_free_maker_is_zero && plan.commands.is_empty();
-        let funding_covered_for_plan = funding_covered(&plan);
+        let funding_covered_for_plan = funding_covered(row, &plan);
         if !funding_covered_for_plan {
             policy.root_omissions.borrow_mut().diagnostics.push(format!(
                 "{}: the continuation may have unsettled funding through disposal",
@@ -1127,7 +1141,7 @@ fn root_comparison(
             }
             _ => None,
         };
-        candidates.push((row, adds_risk, qvi::RootActionComparison {
+        candidates.push((row, adds_risk, funding_covered_for_plan, qvi::RootActionComparison {
             action: row.id.clone(),
             plan,
             review_seconds: row.review_seconds,
@@ -1156,7 +1170,7 @@ fn root_comparison(
     // command-free review can provide diagnostics but cannot qualify a pair.
     let mut baseline = None;
     let mut baseline_key = None;
-    for (index, (row, risk, candidate)) in candidates.iter().enumerate() {
+    for (index, (row, risk, funding_covered, candidate)) in candidates.iter().enumerate() {
         if *risk {
             continue;
         }
@@ -1170,7 +1184,7 @@ fn root_comparison(
             continue;
         }
         let lower = row.bounds
-            .filter(|_| funding_covered(&candidate.plan))
+            .filter(|_| *funding_covered)
             .map(|bound| bound.lower);
         let key = (
             legal,
@@ -1197,11 +1211,12 @@ fn root_comparison(
         }
     }
     let baseline = baseline.ok_or_else(|| policy.root_omissions.borrow().missing_baseline())?;
-    let baseline_executable = candidates[baseline].2.prefix_risk_refusal.is_none();
-    let baseline_id = candidates[baseline].0.id.clone();
-    let baseline_interval = candidates[baseline].0.bounds;
-    let baseline_funding_covered = funding_covered(&candidates[baseline].2.plan);
-    for (index, (row, _, candidate)) in candidates.iter_mut().enumerate() {
+    let (baseline_row, _, baseline_funding_covered, baseline_comparison) = &candidates[baseline];
+    let baseline_executable = baseline_comparison.prefix_risk_refusal.is_none();
+    let baseline_id = baseline_row.id.clone();
+    let baseline_interval = baseline_row.bounds;
+    let baseline_funding_covered = *baseline_funding_covered;
+    for (index, (row, _, funding_covered, candidate)) in candidates.iter_mut().enumerate() {
         if index == baseline {
             candidate.represented_delta = Some(Interval::point(0.0));
             candidate.numerical_delta = Some(Interval::point(0.0));
@@ -1212,7 +1227,7 @@ fn root_comparison(
             .zip(baseline_interval)
             .map(|(value, reference)| value.sub(reference))
             .transpose()?;
-        if !baseline_funding_covered || !funding_covered(&candidate.plan) {
+        if !baseline_funding_covered || !*funding_covered {
             policy.root_omissions.borrow_mut().diagnostics.push(format!(
                 "{} vs {baseline_id}: paired profit lacks funding coverage through disposal",
                 candidate.action,
@@ -1287,10 +1302,10 @@ fn root_comparison(
         }
     }
     let public_shadow_candidate =
-        if !baseline_executable && candidates[baseline].2.plan.commands.is_empty() {
+        if !baseline_executable && candidates[baseline].3.plan.commands.is_empty() {
             let operating_limits = core.config.mandate.economic_limits;
-            let reference = &candidates[baseline].2;
-            let mut shadow = candidates.iter().filter_map(|(_, _, candidate)| {
+            let reference = &candidates[baseline].3;
+            let mut shadow = candidates.iter().filter_map(|(_, _, _, candidate)| {
                 let profit = candidate.qualified_delta.filter(|delta| delta.lower >= 0.0)?;
                 let public_post = prefixes.entries.get(&candidate.action)
                     .is_some_and(|checked| checked.public_post);
@@ -1331,7 +1346,7 @@ fn root_comparison(
         policy_sha256,
         candidates: candidates
             .into_iter()
-            .map(|(_, _, candidate)| candidate)
+            .map(|(_, _, _, candidate)| candidate)
             .collect(),
     })
 }
@@ -1410,6 +1425,7 @@ fn paired_decision(
                     represented_maker_notional: result.maker_notional_bound(),
                     represented_risk: result.risk,
                     represented_loss_touch: result.loss_touch,
+                    latest_flat_time: result.latest_flat_time(),
                     review_seconds,
                 });
             }
@@ -1610,7 +1626,17 @@ pub(super) fn decision(
         .and_then(|start_ms| next_funding_review_ns(state, now_ns, start_ms))
         .and_then(|earliest| earliest.checked_sub(1))
         .filter(|before| *before > now_ns)
-        .and_then(|before| artifact.model_time(before).ok())
+        .and_then(|before| {
+            let projected = artifact.model_time(before).ok()?;
+            // Trader schedules at the ceiling of the model instant. If the
+            // projection rounded up, use the next lower representable instant.
+            let boundary = if artifact.model_deadline_ns(projected).ok()? > before {
+                projected.next_down()
+            } else {
+                projected
+            };
+            (artifact.model_deadline_ns(boundary).ok()? <= before).then_some(boundary)
+        })
         .filter(|boundary| time < *boundary && *boundary < contract.dispose_until);
     let request_time = server_accounting_time_range(state, now_ns);
     let mut incremental = artifact.rooted_execution_posterior(state, posterior, request_time)?;

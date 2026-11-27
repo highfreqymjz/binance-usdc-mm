@@ -10,11 +10,18 @@ pub(super) struct Evaluation {
     pub approximated_mass: Interval,
     pub transition_error_unresolved: bool,
     maker_bound_unresolved: bool,
+    latest_flat_time: Option<f64>,
 }
 
 impl Evaluation {
     pub(super) fn has_value_bounds(&self) -> bool {
         self.approximated_mass.upper == 0.0 && !self.transition_error_unresolved
+    }
+
+    /// Every represented path is closed or has a certified flat wait by
+    /// this time. A timed transition enclosure is required on every edge.
+    pub(super) fn latest_flat_time(&self) -> Option<f64> {
+        self.has_value_bounds().then_some(self.latest_flat_time).flatten()
     }
 
     pub(super) fn maker_notional_bound(&self) -> Option<Interval> {
@@ -65,7 +72,7 @@ fn baseline(
             exit.kernel.validate_state(outcome.state.time, &outcome.state)?;
         }
         let closed = (|| -> Result<Option<Evaluation>> {
-            if row.first_arrival_numerical_error != Some(0.0) {
+            if !row.first_arrival_law.numerically_exact() {
                 return Ok(None);
             }
             let mut value = Evaluation::zero(policy);
@@ -125,6 +132,7 @@ impl Evaluation {
             approximated_mass: zero,
             transition_error_unresolved: false,
             maker_bound_unresolved: false,
+            latest_flat_time: Some(0.0),
         }
     }
 
@@ -141,6 +149,9 @@ impl Evaluation {
         self.approximated_mass = self.approximated_mass.add(weight.mul(other.approximated_mass)?)?;
         self.transition_error_unresolved |= other.transition_error_unresolved;
         self.maker_bound_unresolved |= other.maker_bound_unresolved;
+        self.latest_flat_time = self.latest_flat_time
+            .zip(other.latest_flat_time)
+            .map(|(left, right)| left.max(right));
         Ok(())
     }
 }
@@ -189,6 +200,7 @@ fn leaf(
     value.wealth = wealth.add(flat_gain.unwrap_or(Interval::point(0.0)))?;
     value.maker_notional = maker;
     value.maker_bound_unresolved = operating && flat_gain.is_none();
+    value.latest_flat_time = (settled || flat_gain.is_some()).then_some(state.time);
     if !settled && flat_gain.is_none() {
         value.approximated_mass = Interval::point(1.0);
     }
@@ -271,7 +283,7 @@ pub(super) fn evaluate(
             }
             Err(reason) => return Err(reason),
         };
-        let unresolved_transition = row.first_arrival_numerical_error != Some(0.0);
+        let unresolved_transition = !row.first_arrival_law.numerically_exact();
         nodes[index].value.transition_error_unresolved = unresolved_transition;
         nodes[index].value.maker_bound_unresolved = operating && unresolved_transition;
         if unresolved_transition {

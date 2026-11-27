@@ -1108,6 +1108,30 @@ impl PathRiskState {
         self.physical_coordinate_reference = None;
         self.physical_coordinate_tube_unknown = true;
     }
+    /// Transport booked cash at the receipt cut when its physical occurrence
+    /// time is unavailable. Preserve previously established hits and public
+    /// coordinates. The amount alone cannot certify the equity or margin path.
+    pub(crate) fn apply_unordered_cash(
+        &mut self,
+        contract: &PathRiskContract,
+        cash: PathInterval,
+    ) -> Result<()> {
+        self.validate(contract)?;
+        cash.validate()?;
+        let mut next = self.clone();
+        next.mark_wealth_unknown();
+        if let Some(wealth) = next.wealth {
+            next.set_wealth(add_interval(wealth, cash)?);
+        }
+        next.margin_buffer = None;
+        next.covered_through_seconds = None;
+        next.boundary_unknown = true;
+        next.continuous_path_unknown = true;
+        next.validate(contract)?;
+        *self = next;
+        Ok(())
+    }
+
     /// A physical fill/fee/funding/liquidation/ADL/cash jump. Delivery of its
     /// private notification must not call this again. Losses are retained even
     /// after recovery, and a nonzero sign change does not restart holding age.

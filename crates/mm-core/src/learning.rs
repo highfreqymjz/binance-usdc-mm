@@ -682,8 +682,8 @@ pub fn expand_attempted_action(
         input_support_projection: likelihood.support_projection,
         review_time,
         outcomes,
-        first_arrival_numerical_error: action.first_arrival_numerical_error,
-        local_error: action.first_arrival_numerical_error.filter(|error| *error == 0.0),
+        first_arrival_numerical_error: action.first_arrival_law.numerical_error(),
+        local_error: action.first_arrival_law.numerically_exact().then_some(0.0),
         coverage: "Numerical next-observation/review law from the durable Attempt, conditional on no intervening local command or control change".into(),
     };
     forecast.validate(attempt_ns, command_id)?;

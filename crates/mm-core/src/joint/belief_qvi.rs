@@ -5213,7 +5213,7 @@ impl Model {
                         accrued.lower.min(branch.accrued_wealth);
                     branch.accrued_wealth_bounds.upper =
                         accrued.upper.max(branch.accrued_wealth);
-                    branch.physical_path_jump_interval(law, crate::risk::PathInterval {
+                    branch.apply_unordered_cash(law, crate::risk::PathInterval {
                         lower: bounds.lower,
                         upper: bounds.upper,
                     })?;
@@ -6453,7 +6453,9 @@ impl JointKernel<'_> {
             }
             return Ok(qvi::SparseAction {
                 outcomes,
-                first_arrival_numerical_error: Some((2.0 * escaped.min(1.0) + approximation).min(2.0)),
+                first_arrival_law: qvi::FirstArrivalLaw::ProjectionError(
+                    (2.0 * escaped.min(1.0) + approximation).min(2.0),
+                ),
             });
         }
         // The mesh remains the production transition. An unsupported or
@@ -6461,10 +6463,12 @@ impl JointKernel<'_> {
         let exact = self
             .stationary_wait_matches_timer(state, flow, dt, &outcomes)
             .unwrap_or(false);
-        Ok(qvi::SparseAction {
-            outcomes,
-            first_arrival_numerical_error: exact.then_some(0.0),
-        })
+        let first_arrival_law = if exact {
+            qvi::FirstArrivalLaw::ExactTimer
+        } else {
+            qvi::FirstArrivalLaw::Uncertified
+        };
+        Ok(qvi::SparseAction { outcomes, first_arrival_law })
     }
     /// First local arrival of the same killed hybrid law used by filtering.
     /// Only silent mass advances to the next quadrature bin; an emitted path
@@ -6846,6 +6850,7 @@ impl JointKernel<'_> {
         let n = self.model.dimension;
         let prefix = self.model.hidden_states.saturating_sub(1);
         let mut bound = f64::INFINITY;
+        let mut variances = Vec::with_capacity(n);
         for branch in state.branches.iter() {
             if branch.mass == 0.0 {
                 continue;
@@ -6853,10 +6858,11 @@ impl JointKernel<'_> {
             let f = self.model.joint_flow(&branch.state, flow)?;
             let x = &branch.state.coordinates;
             let mut count = 0usize;
+            variances.clear();
             for field in &f.variance {
-                if field.at(x)? > 0.0 {
-                    count += 1;
-                }
+                let variance = field.at(x)?;
+                variances.push(variance);
+                count += usize::from(variance > 0.0);
             }
             for factor in &f.factors {
                 if factor.variance.at(x)? > 0.0 && factor.loadings.iter().any(|v| *v != 0.0) {
@@ -6874,7 +6880,7 @@ impl JointKernel<'_> {
                 let Some((low, high)) = found else {
                     continue;
                 };
-                let variance = f.variance[axis].at(x)?;
+                let variance = variances[axis];
                 if variance > 0.0 {
                     let room = (x[axis] - low) * (high - x[axis]);
                     bound = bound.min(room / (count as f64 * variance) * (1.0 - 1e-9));
