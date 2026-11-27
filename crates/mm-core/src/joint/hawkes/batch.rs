@@ -14,11 +14,12 @@ fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCo
     counts
 }
 
-/// Complete contents of one covered interval (previous endpoint, end].
+/// Complete contents of one covered interval (start, end].
 /// Even an empty record requires coverage from the caller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoveredBatch {
+    pub start: f64,
     pub end: f64,
     pub marks: Vec<(usize, Mark)>,
 }
@@ -110,7 +111,7 @@ impl Memory {
         batch: &CoveredBatch,
     ) -> Result<f64> {
         let counts = mark_counts(batch.marks.iter().map(|(channel, mark)| (*channel, mark)));
-        self.observe_batch_counts(law, features, context, batch.end, &counts)
+        self.observe_batch_counts(law, features, context, batch.start, batch.end, &counts)
     }
 
     fn observe_batch_counts(
@@ -118,9 +119,13 @@ impl Memory {
         law: &Parameters,
         features: &[f64],
         context: &MarkContext,
+        start: f64,
         end: f64,
         counts: &MarkCounts,
     ) -> Result<f64> {
+        if start != self.time {
+            return Err("covered batch does not begin at the filtered endpoint".into());
+        }
         let forecast = self.batch_forecast(law, features, context, end)?;
         let likelihood = forecast.log_probability(law, context, counts)?;
         let mut next = self.clone();
@@ -140,6 +145,7 @@ impl Memory {
 }
 
 pub(in crate::joint) struct PreparedBatch {
+    start: f64,
     pub end: f64,
     counts: MarkCounts,
     features_after: Option<Vec<f64>>,
@@ -155,6 +161,7 @@ pub(in crate::joint) fn prepare(
     let mut remaining_events = &events[events.partition_point(|event| event.time == model_start)..];
     let mut remaining_covariates = covariates.into_iter().peekable();
     let mut batches = Vec::with_capacity(endpoints.len());
+    let mut start = model_start;
     for &end in endpoints {
         let mark_end = remaining_events.partition_point(|event| event.time <= end);
         let (marks, rest) = remaining_events.split_at(mark_end);
@@ -167,10 +174,12 @@ pub(in crate::joint) fn prepare(
             features_after = remaining_covariates.next().map(|(_, features)| features);
         }
         batches.push(PreparedBatch {
+            start,
             end,
             counts: mark_counts(marks.iter().map(|event| (event.channel, &event.mark))),
             features_after,
         });
+        start = end;
     }
     if !remaining_events.is_empty() {
         return Err("batch fit did not cover its event sequence".into());
@@ -202,7 +211,9 @@ pub(in crate::joint) fn nll<const N: usize>(
     let mut nll = [0.0; N];
     for batch in batches {
         for ((law, memory, context), total) in states.iter_mut().zip(&mut nll) {
-            let ll = memory.observe_batch_counts(law, features, context, batch.end, &batch.counts)?;
+            let ll = memory.observe_batch_counts(
+                law, features, context, batch.start, batch.end, &batch.counts,
+            )?;
             if batch.end > score_after {
                 *total -= ll;
             }
