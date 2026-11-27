@@ -10576,7 +10576,27 @@ fn update_known_other(
             mapped = Some((state, keys, commands));
         }
     }
-    let (state, keys, commands) = mapped.ok_or("observed command absent from known catalog")?;
+    let Some((state, keys, commands)) = mapped else {
+        // The known state can lack a receipt its physical branches emit:
+        // a Cancel or Amend whose target filled before the fill was
+        // notified is rejected by the venue, while the known target is
+        // still resting. Apply the same command receipt to the known
+        // execution state (the transport the physical row applies).
+        let receipt = label
+            .strip_prefix("rejected-")
+            .and_then(|i| i.parse().ok())
+            .map(CommandReceipt::Rejected)
+            .or_else(|| {
+                label
+                    .strip_prefix("receipt-")
+                    .and_then(|i| i.parse().ok())
+                    .map(CommandReceipt::Confirmed)
+            })
+            .ok_or("observed command absent from known catalog")?;
+        let mut transport = super::parametric::CatalogTransport::from_mode(&law.catalog[source.mode]);
+        receipt.apply(&mut transport)?;
+        return apply_known_catalog_transport(law, posterior, &transport);
+    };
     posterior.known_mode = state.mode;
     posterior.known_coordinates = state.coordinates;
     posterior.known_order_keys = keys;
