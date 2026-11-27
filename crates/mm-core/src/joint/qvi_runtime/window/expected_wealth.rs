@@ -121,7 +121,7 @@ fn baseline(
                     return Ok(None);
                 }
                 let weight = Interval::point(outcome.probability).div_positive(total)?;
-                value.add_weighted(&terminal, weight, true)?;
+                value.add_weighted(&terminal, weight, true, None)?;
                 let boundary = if settled {
                     qvi::ContinuationBoundary::Settled
                 } else {
@@ -174,19 +174,26 @@ impl Evaluation {
         }
     }
 
-    fn add_weighted(&mut self, other: &Self, weight: Interval, include_risk: bool) -> Result<()> {
+    fn add_weighted(
+        &mut self,
+        other: &Self,
+        weight: Interval,
+        include_risk: bool,
+        frozen_maker: Option<Interval>,
+    ) -> Result<()> {
         let risk = |value: Option<Interval>, other: Option<Interval>| {
             value.zip(other).map(|(value, other)| value.add(weight.mul(other)?)).transpose()
         };
         self.wealth = self.wealth.add(weight.mul(other.wealth)?)?;
-        self.maker_notional = self.maker_notional.add(weight.mul(other.maker_notional)?)?;
+        let maker = frozen_maker.unwrap_or(other.maker_notional);
+        self.maker_notional = self.maker_notional.add(weight.mul(maker)?)?;
         if include_risk {
             self.risk = risk(self.risk, other.risk)?;
             self.loss_touch = risk(self.loss_touch, other.loss_touch)?;
         }
         self.approximated_mass = self.approximated_mass.add(weight.mul(other.approximated_mass)?)?;
         self.transition_error_unresolved |= other.transition_error_unresolved;
-        self.maker_bound_unresolved |= other.maker_bound_unresolved;
+        self.maker_bound_unresolved |= frozen_maker.is_none() && other.maker_bound_unresolved;
         self.latest_flat_time = self.latest_flat_time
             .zip(other.latest_flat_time)
             .map(|(left, right)| left.max(right));
@@ -199,7 +206,7 @@ struct Node {
     review_cut: bool,
     value: Evaluation,
     risk_uses_prefix_only: bool,
-    predecessors: Vec<(usize, Interval)>,
+    predecessors: Vec<(usize, Interval, Option<Interval>)>,
     graph_index: usize,
 }
 
@@ -215,8 +222,13 @@ impl Node {
         }
     }
 
-    fn add_successor(&mut self, value: &Evaluation, probability: Interval) -> Result<()> {
-        self.value.add_weighted(value, probability, !self.risk_uses_prefix_only)
+    fn add_successor(
+        &mut self,
+        value: &Evaluation,
+        probability: Interval,
+        frozen_maker: Option<Interval>,
+    ) -> Result<()> {
+        self.value.add_weighted(value, probability, !self.risk_uses_prefix_only, frozen_maker)
     }
 }
 
@@ -412,7 +424,7 @@ pub(super) fn evaluate(
                 child_graph = graph.nodes.len();
                 graph.nodes.push(child);
                 if closed_value.is_none() {
-                    nodes[index].add_successor(&value, probability)?;
+                    nodes[index].add_successor(&value, probability, None)?;
                 }
             } else {
                 let can_expand = open_outcomes < options.maximum_outcomes;
@@ -443,10 +455,8 @@ pub(super) fn evaluate(
                             state.branches.iter(), RewardProjection::MakerNotional,
                         )?;
                         frozen_maker_notional = Some(frozen_maker);
-                        let maker = &mut nodes[index].value.maker_notional;
-                        *maker = maker.add(probability.mul(frozen_maker)?)?;
                     }
-                    nodes[child].predecessors.push((index, probability));
+                    nodes[child].predecessors.push((index, probability, frozen_maker_notional));
                     if unexpanded {
                         pending.push((child, state));
                     }
@@ -456,7 +466,7 @@ pub(super) fn evaluate(
                     child.boundary = Some(qvi::ContinuationBoundary::ResourceCut);
                     child_graph = graph.nodes.len();
                     graph.nodes.push(child);
-                    nodes[index].add_successor(&value, probability)?;
+                    nodes[index].add_successor(&value, probability, None)?;
                 }
             }
             graph.nodes[child_graph].predecessors.push(graph_index);
@@ -482,8 +492,8 @@ pub(super) fn evaluate(
         let graph_index = nodes[child].graph_index;
         graph.nodes[graph_index].value = nodes[child].value.snapshot();
         let child = std::mem::replace(&mut nodes[child], Node::new(policy, 0, false, graph_index));
-        for (parent, probability) in child.predecessors {
-            nodes[parent].add_successor(&child.value, probability)?;
+        for (parent, probability, frozen_maker) in child.predecessors {
+            nodes[parent].add_successor(&child.value, probability, frozen_maker)?;
         }
     }
     let mut result = nodes.swap_remove(0).value;
