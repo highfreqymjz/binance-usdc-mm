@@ -1751,10 +1751,43 @@ impl State {
         now_ns: u64,
     ) -> Result<crate::joint::qvi_runtime::Proposal> {
         self.check_delivered(delivered, now_ns)?;
-        self.continuous
-            .as_ref()
-            .ok_or("continuous value artifact missing")?
-            .propose_observation(self, delivered, now_ns)
+        self.with_decision_frontier(|state, artifact| {
+            artifact.propose_observation(state, delivered, now_ns)
+        })
+    }
+    /// Runs a decision on this snapshot's artifact. Where the solver reached
+    /// frontier execution states (`FRONTIER_SUPPORT`, recorded as the law's
+    /// demand), compiles those rows with the release's own recipe on a
+    /// detached copy and decides again, until no frontier is reached or the
+    /// release's state capacity ends the extension. As for the filter
+    /// (`with_frontier_rows`), the extension is a function of the state
+    /// alone, so a replayed assessment compiles the same rows. The
+    /// snapshot's own artifact is never replaced.
+    fn with_decision_frontier<T>(
+        &self,
+        mut evaluate: impl FnMut(&Self, &crate::joint::qvi_runtime::Artifact) -> Result<T>,
+    ) -> Result<T> {
+        let mut extended: Option<Self> = None;
+        loop {
+            let state = extended.as_ref().unwrap_or(self);
+            let artifact = state
+                .continuous
+                .as_ref()
+                .ok_or("continuous value artifact missing")?;
+            // Demand recorded before this evaluation belongs to another step.
+            artifact.joint.law.take_frontier_demand();
+            let result = evaluate(state, artifact);
+            let demand = artifact.joint.law.take_frontier_demand();
+            if demand.is_empty() {
+                return result;
+            }
+            let mut next = state.clone();
+            if next.extend_continuous(&demand).is_err() {
+                // Capacity reached: the refusals already name the states.
+                return result;
+            }
+            extended = Some(next);
+        }
     }
 
     fn check_delivered(&self, delivered: &Delivered, now: u64) -> Result<()> {
@@ -2361,12 +2394,13 @@ impl State {
             );
         }
         self.activate_ready_prefix(now, valuation_only.then_some(plan))?;
-        if plan.commands.iter().any(|c| {
+        if let Some(reason) = plan.commands.iter().find_map(|c| {
             self.commands
                 .get(&c.id)
-                .is_some_and(|i| i.status == CommandStatus::Abandoned)
+                .filter(|i| i.status == CommandStatus::Abandoned)
+                .map(|i| i.resolved_evidence.clone().unwrap_or_default())
         }) {
-            return Err("control plan contains an illegal execution prefix".into());
+            return Err(format!("control plan contains an illegal execution prefix: {reason}").into());
         }
         Ok(())
     }
@@ -5490,12 +5524,13 @@ impl State {
                 if proposal.engine_sequence != self.sequence {
                     return Err("parallel controller or stale readiness assessment".into());
                 }
-                let artifact = self
-                    .continuous
+                self.continuous
                     .as_ref()
                     .ok_or("continuous value artifact missing")?;
                 if !preassessed {
-                    let expected = artifact.assess(self, delivered, proposal.now_ns)?;
+                    let expected = self.with_decision_frontier(|state, artifact| {
+                        artifact.assess(state, delivered, proposal.now_ns)
+                    })?;
                     if crate::joint::controller::fingerprint(&expected)?
                         != crate::joint::controller::fingerprint(proposal.as_ref())?
                     {
@@ -6462,8 +6497,9 @@ impl State {
     /// the resulting decision, refusal, or deadline at the matching state.
     pub fn assess_continuous(self: Arc<Self>, delivered: Delivered, now_ns: u64) -> Result<AssessedDecision> {
         self.check_delivered(&delivered, now_ns)?;
-        let artifact = self.continuous.as_ref().ok_or("continuous value artifact missing")?;
-        let event = match artifact.assess(&self, &delivered, now_ns) {
+        let event = match self.with_decision_frontier(|state, artifact| {
+            artifact.assess(state, &delivered, now_ns)
+        }) {
             Ok(proposal) if proposal.readiness.admits_send() =>
                 Event::ContinuousDecision { proposal: Box::new(proposal), delivered },
             Ok(proposal) => Event::ContinuousAssessment { proposal: Box::new(proposal), delivered },
