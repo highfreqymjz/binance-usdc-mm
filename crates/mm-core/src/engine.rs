@@ -808,9 +808,15 @@ fn hypothesis_marginal(
 struct PendingCommandIndex {
     ids: imbl::OrdSet<u64>,
     by_order: imbl::OrdMap<u64, imbl::OrdSet<u64>>,
+    latest_for_order: imbl::OrdMap<u64, u64>,
 }
 
 impl PendingCommandIndex {
+    fn note_command(&mut self, command_id: u64, order_id: u64) {
+        let latest = self.latest_for_order.entry(order_id).or_insert(command_id);
+        *latest = (*latest).max(command_id);
+    }
+
     fn insert(&mut self, command_id: u64, order_id: u64) {
         self.ids.insert(command_id);
         self.by_order.entry(order_id).or_default().insert(command_id);
@@ -2366,7 +2372,9 @@ impl State {
                 return Err("dependency definitively failed".into());
             }
             if let Some(index) = self.pending_command_index.get_mut() {
-                index.insert(command.id, Self::command_order_id(command));
+                let order_id = Self::command_order_id(command);
+                index.note_command(command.id, order_id);
+                index.insert(command.id, order_id);
             }
             self.commands.insert(
                 command.id,
@@ -3593,12 +3601,14 @@ impl State {
         self.pending_command_index.get_or_init(|| {
             let mut index = PendingCommandIndex::default();
             for (&id, intent) in &self.commands {
+                let order_id = Self::command_order_id(&intent.command);
+                index.note_command(id, order_id);
                 if matches!(
                     intent.status,
                     CommandStatus::Waiting | CommandStatus::Prepared
                         | CommandStatus::Attempted | CommandStatus::Unknown
                 ) {
-                    index.insert(id, Self::command_order_id(&intent.command));
+                    index.insert(id, order_id);
                 }
             }
             index
@@ -3609,6 +3619,13 @@ impl State {
         if let Some(index) = self.pending_command_index.get_mut() {
             index.remove(id, Self::command_order_id(&self.commands[&id].command));
         }
+    }
+
+    pub(crate) fn latest_command_for_order(&self, order_id: u64) -> Option<&Intent> {
+        self.pending_command_index()
+            .latest_for_order
+            .get(&order_id)
+            .and_then(|id| self.commands.get(id))
     }
 
     /// Unresolved commands in ascending command ID order.

@@ -39,7 +39,6 @@ use crate::{
     Result,
     engine::{CommandStatus, State},
     input::Fact,
-    joint::control::Action,
     orders::Pending,
 };
 use serde::{Deserialize, Serialize};
@@ -189,16 +188,9 @@ pub fn content(before: &State, facts: &[Fact]) -> Result<Content> {
         }
         let i = side_index(o.order.side)?;
         let intent = match o.order.pending {
-            Pending::Place | Pending::Cancel | Pending::Amend { .. } => before
-                .commands
-                .values()
-                .rev()
-                .find(|intent| match &intent.command.action {
-                    Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => {
-                        key.id == *order_id
-                    }
-                    Action::Reduce { .. } => intent.command.id == *order_id,
-                }),
+            Pending::Place | Pending::Cancel | Pending::Amend { .. } => {
+                before.latest_command_for_order(*order_id)
+            }
             _ => None,
         };
         let status = intent.map(|intent| intent.status);
