@@ -3605,17 +3605,21 @@ impl State {
             .copied()
     }
 
-    /// Attempts whose acknowledgement deadline elapsed, in command order.
-    pub fn expired_attempts(&self, now_ns: u64) -> Vec<u64> {
-        let mut expired: Vec<_> = self.attempted_by_order()
+    /// Active and unknown send attempts, grouped by target order.
+    pub fn outstanding_attempts(&self) -> impl Iterator<Item = (u64, &Intent)> + '_ {
+        self.attempted_by_order()
             .values()
             .flatten()
-            .copied()
-            .filter(|id| {
-                self.commands.get(id).is_some_and(|intent| {
-                    intent.status == CommandStatus::Attempted && now_ns >= intent.expires_ns
-                })
+            .map(|&id| (id, &self.commands[&id]))
+    }
+
+    /// Attempts whose acknowledgement deadline elapsed, in command order.
+    pub fn expired_attempts(&self, now_ns: u64) -> Vec<u64> {
+        let mut expired: Vec<_> = self.outstanding_attempts()
+            .filter(|(_, intent)| {
+                intent.status == CommandStatus::Attempted && now_ns >= intent.expires_ns
             })
+            .map(|(id, _)| id)
             .collect();
         expired.sort_unstable();
         expired
@@ -5401,9 +5405,7 @@ impl State {
                         .health
                         .as_ref()
                         .is_some_and(|old| h.facts_version <= old.facts_version)
-                    || self.commands.values().any(|i| {
-                        matches!(i.status, CommandStatus::Attempted | CommandStatus::Unknown)
-                    })
+                    || !self.attempted_by_order().is_empty()
                 {
                     return Err("incomplete or stale reconciliation evidence".into());
                 }
@@ -8376,9 +8378,8 @@ impl Engine {
         }
         if self
             .state
-            .commands
-            .values()
-            .any(|c| matches!(c.status, CommandStatus::Unknown))
+            .outstanding_attempts()
+            .any(|(_, intent)| intent.status == CommandStatus::Unknown)
         {
             return Ok(Work::Reconcile);
         }

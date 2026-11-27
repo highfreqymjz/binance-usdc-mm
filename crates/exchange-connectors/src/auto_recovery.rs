@@ -632,19 +632,12 @@ impl Recovery {
                 }
                 // Final order statuses are applied only when the accumulated
                 // individual execution records agree with cumulative evidence.
-                let pending: Vec<_> = engine
+                let mut pending: Vec<_> = engine
                     .state()
-                    .commands
-                    .iter()
-                    .filter(|(_, i)| {
-                        matches!(
-                            i.status,
-                            mm_core::engine::CommandStatus::Attempted
-                                | mm_core::engine::CommandStatus::Unknown
-                        )
-                    })
-                    .map(|(id, _)| *id)
+                    .outstanding_attempts()
+                    .map(|(id, _)| id)
                     .collect();
+                pending.sort_unstable();
                 for id in pending {
                     for order in &orders {
                         if let Ok(receipt) =

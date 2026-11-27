@@ -351,9 +351,8 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             })
             .count(),
         unknown_commands: state
-            .commands
-            .values()
-            .filter(|c| c.status == CommandStatus::Unknown)
+            .outstanding_attempts()
+            .filter(|(_, intent)| intent.status == CommandStatus::Unknown)
             .count(),
         book_epoch: state.book.epoch,
         book_sequence: state.book.sequence,
