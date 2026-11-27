@@ -28,17 +28,16 @@ impl ThetaMeasure {
     pub fn probabilities(&self) -> Result<Vec<f64>> {
         self.validate(self.masses.len())?;
         let scale = self.masses.iter().copied().fold(0.0, f64::max);
-        let scaled: Vec<_> = self.masses.iter().map(|m| m / scale).collect();
-        let total: f64 = scaled.iter().sum();
-        let probabilities: Vec<_> = scaled.iter().map(|m| m / total).collect();
-        if !total.is_finite()
-            || self
-                .masses
-                .iter()
-                .zip(&probabilities)
-                .any(|(m, p)| *m > 0.0 && *p == 0.0)
-        {
+        let mut probabilities: Vec<_> = self.masses.iter().map(|m| m / scale).collect();
+        let total: f64 = probabilities.iter().sum();
+        if !total.is_finite() {
             return Err("complete theta normalization loses positive support".into());
+        }
+        for (mass, probability) in self.masses.iter().zip(&mut probabilities) {
+            *probability /= total;
+            if *mass > 0.0 && *probability == 0.0 {
+                return Err("complete theta normalization loses positive support".into());
+            }
         }
         Ok(probabilities)
     }

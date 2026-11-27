@@ -3441,6 +3441,17 @@ pub(super) struct SourceRates {
     /// (Pending receipt slot, destination phase, transition rate).
     delivery_phases: Vec<(usize, usize, f64)>,
 }
+impl SourceRates {
+    fn has_unobserved_jump(&self, theta: usize, hidden_states: usize) -> Result<bool> {
+        if self.theta != theta || self.hidden.len() != hidden_states {
+            return Err("source row rates of another source".into());
+        }
+        Ok(!self.physical.is_empty()
+            || !self.activations.is_empty()
+            || !self.delivery_phases.is_empty()
+            || self.hidden.iter().enumerate().any(|(j, &rate)| j != theta && rate > 0.0))
+    }
+}
 /// A point source's jump hazard and the row rates it summed.
 #[derive(Debug)]
 pub(super) struct SourceRow {
@@ -4297,34 +4308,27 @@ impl Model {
             {
                 return Ok(false);
             }
-            let mut branch_hazards = Vec::with_capacity(self.hidden_states);
-            for theta in 0..self.hidden_states {
+            let mut branch_hazards = Vec::new();
+            for (theta, probability) in branch.theta.probabilities()?.into_iter().enumerate() {
+                if probability == 0.0 {
+                    continue;
+                }
                 let point = self.joint_point(branch, theta, 1.0)?;
                 let row = self.joint_source_row(law, &point, flow, theta, Some(memo))?;
-                if !row.rows.physical.is_empty()
-                    || !row.rows.activations.is_empty()
-                    || !row.rows.delivery_phases.is_empty()
-                    || row.rows.hidden.len() != self.hidden_states
-                    || row.rows.theta != theta
-                    || row.rows.hidden.iter().enumerate().any(|(j, &rate)| j != theta && rate > 0.0)
-                {
+                if row.rows.has_unobserved_jump(theta, self.hidden_states)? {
                     return Ok(false);
                 }
-                branch_hazards.push(row.hazard);
+                branch_hazards.push((theta, probability, row.hazard));
             }
             hazards.push(branch_hazards);
         }
         for (branch, branch_hazards) in prior.branches.iter().zip(hazards) {
-            let probabilities = branch.theta.probabilities()?;
-            for (theta, (probability, hazard)) in probabilities.into_iter().zip(branch_hazards).enumerate() {
-                if probability == 0.0 {
-                    continue;
-                }
-                let mass = positive_product(branch.mass, probability)?;
+            for (theta, probability, hazard) in branch_hazards {
                 let exposure = hazard * dt;
                 if !exposure.is_finite() || exposure > 700.0 {
                     return Err(qvi::COMPUTE_DEADLINE.into());
                 }
+                let mass = positive_product(branch.mass, probability)?;
                 let mut point = self.joint_point(branch, theta, mass)?;
                 if let Some(sink) = absorb.as_mut() {
                     let occupation = if exposure == 0.0 {
@@ -4387,6 +4391,9 @@ impl Model {
                     let mut stay = source.clone();
                     stay.mass = positive_product(stay.mass, remaining)?;
                     visit(&source, stay)?;
+                }
+                if !rows.has_unobserved_jump(i, self.hidden_states)? {
+                    continue;
                 }
                 let mut unit = source.clone();
                 unit.mass = 1.0;

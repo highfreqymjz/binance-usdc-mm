@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v9-own-order-delivery";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v10-risk-timer";
 mod mark_gain;
 
 struct DeterministicTimer {
@@ -1551,7 +1551,6 @@ impl JointKernel<'_> {
         };
         if !duration.is_finite()
             || duration <= 0.0
-            || self.law.path_risk.is_some()
             || !self.model.risk_budgets.is_empty()
             || !mode.commands.is_empty()
             || !mode
@@ -1650,7 +1649,9 @@ impl JointKernel<'_> {
                 return Ok(None);
             }
             // With inventory, a changing mark contributes to wealth even on a silent path.
-            if mode.inventory_lots != 0 && tube[mark.mark_axis].lower != tube[mark.mark_axis].upper {
+            if branch.physical_quantity(self.law)? != 0
+                && tube[mark.mark_axis].lower != tube[mark.mark_axis].upper
+            {
                 return Ok(None);
             }
         }
@@ -1666,6 +1667,13 @@ impl JointKernel<'_> {
         for (j, field) in hidden_row.iter().enumerate() {
             if hidden != j && point_field(field, &tube)? != Some(0.0) {
                 return Ok(None);
+            }
+        }
+        if let Some(fifo) = self.law.fifo.as_ref().filter(|params| params.flow == flow) {
+            for rate in &fifo.rates {
+                if point_field(rate, &tube)? != Some(0.0) {
+                    return Ok(None);
+                }
             }
         }
         for mark in &f.observations {
@@ -1709,6 +1717,33 @@ impl JointKernel<'_> {
         self.refresh_known_quote_edges(&mut endpoint)?;
         if endpoint.known_coordinates != endpoint.branches[0].state.coordinates {
             return Ok(None);
+        }
+        if let Some(contract) = &self.law.path_risk {
+            use crate::joint::wealth::{DeterministicPathInput, enclose_deterministic_path};
+            let Some(initial) = &branch.path_risk else {
+                return Ok(None);
+            };
+            if initial.at_seconds != state.time {
+                return Ok(None);
+            }
+            let Some(proof) = enclose_deterministic_path(DeterministicPathInput {
+                flow: f,
+                coordinates: &branch.state.coordinates,
+                physical_axis_start: self.model.hidden_states - 1,
+                hidden,
+                inventory_lots: branch.inventory_lots(self.law)?,
+                lot_atoms: self.law.lot_atoms,
+                mark_wealth: self.mark_wealth,
+                initial,
+                end_seconds: end,
+                contract: Some(contract),
+            })? else {
+                return Ok(None);
+            };
+            let successor = &mut endpoint.branches[0];
+            let risk = successor.path_risk.as_mut().ok_or("timer endpoint lacks path risk")?;
+            risk.advance_enclosed_segment(contract, &proof)?;
+            risk.physical_coordinate_reference = Some(successor.state.coordinates.clone());
         }
         Ok(Some(DeterministicTimer { endpoint, reward }))
     }
