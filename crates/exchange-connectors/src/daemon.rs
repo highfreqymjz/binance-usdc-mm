@@ -280,7 +280,7 @@ pub struct ConfigFile {
     /// Kernel state checkpoints of the core WAL (default on).
     #[serde(default)]
     pub core_wal_checkpoint: CheckpointConfig,
-    /// Optional Core archive deletion limits. Default: keep everything.
+    /// Optional Core archive deletion limits. Operating audit WAL is retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_archive_retention: Option<ArchiveLimit>,
     /// Optional Evidence archive deletion limits. Default: keep everything.
@@ -2361,9 +2361,8 @@ pub(crate) fn run_stoppable(
         runlog.emit(event);
     }
     let compressor = Compressor::start(config.archive_compression.as_ref(), &runlog);
-    // Deletions beyond the archive bounds, each one logged. The core's go
-    // through the engine, which keeps its archive while fewer than the
-    // retained checkpoints covering it are valid on disk.
+    // The Engine checks Core recovery and operating audit dependencies
+    // before deleting archived segments.
     let retire = |runlog: &crate::runlog::RunLog, wal: &Path, core: Option<&Engine>| {
         let result = if let Some(engine) = core {
             config.core_archive_retention.map(|limit| engine.prune_archive(limit))
@@ -3576,7 +3575,11 @@ pub(crate) fn run_stoppable(
                         runlog.emit(checkpoint);
                         log_removed_temporaries(&runlog, &report.removed_temporaries);
                         log_archive_notes(&runlog, &report.archive_notes);
-                        compressor.submit(&runlog, &report.archived);
+                        // The operating report verifies original Core frames.
+                        // A compression hook can replace the original files.
+                        if engine.state().config.mandate.operating_start_not_before_ns.is_none() {
+                            compressor.submit(&runlog, &report.archived);
+                        }
                         if !report.archived.is_empty() {
                             retire(&runlog, &config.core_wal, Some(&engine));
                         }

@@ -1715,33 +1715,40 @@ impl Journal {
         }
         Ok(())
     }
-    /// Learning replay requires the original chain from genesis. Fill a retained
-    /// prefix gap only from exact, untransformed sealed files. The normal Scan
-    /// then verifies every transition as an adjacent segment, including the
-    /// return from the archive to the active directory.
+    /// Learning recovery requires a durable cursor if any segment was archived.
     pub(crate) fn learning_reader(
         path: &Path,
         max_record: usize,
         has_cursor: bool,
     ) -> Result<RecordReader> {
-        let mut reader = Self::reader(path, max_record)?;
+        let reader = Self::reader(path, max_record)?;
+        if !has_cursor && reader.scan.segments.get(1).is_some_and(|(first, _)| *first > 1) {
+            return Err("learning recovery after archival requires a durable cursor".into());
+        }
+        Self::with_original_archive_prefix(path, reader)
+    }
+
+    pub(crate) fn original_history_reader(path: &Path, max_record: usize) -> Result<RecordReader> {
+        Self::with_original_archive_prefix(path, Self::reader(path, max_record)?)
+    }
+
+    /// Use only the original sealed segments. Scan verifies each boundary
+    /// against its predecessor, including the return to the active directory.
+    fn with_original_archive_prefix(path: &Path, mut reader: RecordReader) -> Result<RecordReader> {
         if reader.head() != (1, [0; 32]) {
-            return Err("learning recovery requires the canonical WAL genesis".into());
+            return Err("original history requires the canonical WAL genesis".into());
         }
         if let Some((first, _)) = reader.scan.segments.get(1)
             && *first > 1
         {
-            if !has_cursor {
-                return Err("learning recovery after archival requires a durable cursor".into());
-            }
             let archive = directory(path).join("archive");
             let mut prefix = Vec::new();
             for index in 1..*first {
                 let original = segment_path(path, index);
                 let file = archive.join(original.file_name().ok_or("invalid segment name")?);
-                if !std::fs::symlink_metadata(&file).map_err(err)?.is_file() {
+                if !std::fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_file()) {
                     return Err(format!(
-                        "learning recovery requires original WAL segment {index}"
+                        "original WAL segment {index} is missing or unavailable in the archive"
                     ));
                 }
                 prefix.push((index, file));

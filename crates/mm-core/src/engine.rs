@@ -7600,6 +7600,11 @@ impl Engine {
         &self,
         limit: crate::journal::ArchiveLimit,
     ) -> Result<std::result::Result<Vec<crate::journal::Pruned>, String>> {
+        if self.state.config.mandate.operating_start_not_before_ns.is_some() {
+            return Ok(Err(
+                "Core WAL carries operating-period audit evidence pending an independent archive handoff".into(),
+            ));
+        }
         let Some(policy) = self.checkpoints else {
             return Ok(Err(
                 "no checkpoint policy: archived segments are kept".into()
@@ -8159,7 +8164,20 @@ impl Engine {
                 gap.describe(path)
             ));
         }
-        let mut reader = Journal::reader(path, max_record)?;
+        let reader = Journal::reader(path, max_record)?;
+        Self::inspect_history_from_genesis(reader, sequence, chain_hash, position, &mut visit)
+    }
+
+    fn inspect_history_from_genesis<F>(
+        mut reader: crate::journal::RecordReader,
+        sequence: u64,
+        chain_hash: Option<[u8; 32]>,
+        position: &mut Option<crate::journal::ReadPosition>,
+        visit: &mut F,
+    ) -> Result<State>
+    where
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
+    {
         let mut replay = Replay::scratch();
         while let Some(row) = reader.next() {
             let row = row?;
@@ -8167,7 +8185,7 @@ impl Engine {
             if at_cut && chain_hash.is_some_and(|expected| expected != reader.head().1) {
                 return Err("causal history cut belongs to a different Core WAL chain".into());
             }
-            replay.visit_observed(&row, &reader, &mut visit)?;
+            replay.visit_observed(&row, &reader, visit)?;
             if at_cut {
                 let (state, _) = replay.finish(reader.head())?;
                 *position = Some(reader.position());
@@ -8178,7 +8196,8 @@ impl Engine {
     }
     /// Inspect the required range, offering earlier retained frames as context.
     /// An archived prefix can be replaced by a usable checkpoint strictly
-    /// before the first required frame.
+    /// before the first required frame. Otherwise use the original archived
+    /// segments and verify the chain from genesis.
     pub fn inspect_retained_history<F>(
         path: &Path,
         max_record: usize,
@@ -8228,10 +8247,13 @@ impl Engine {
                 record = reader.next().ok_or("closing Core WAL frame is not retained")??;
             }
         }
-        Err(format!(
-            "no retained checkpoint anchors the requested Core WAL range: {}",
-            gap.describe(path)
-        ))
+        let reader = Journal::original_history_reader(path, max_record).map_err(|reason| {
+            format!(
+                "no retained checkpoint anchors the requested Core WAL range: {}. {reason}",
+                gap.describe(path)
+            )
+        })?;
+        Self::inspect_history_from_genesis(reader, last, None, &mut None, &mut visit)
     }
     /// Resume from a verified cut and expose each successor's physical boundary.
     pub fn inspect_history_after_bookmarks<F>(
