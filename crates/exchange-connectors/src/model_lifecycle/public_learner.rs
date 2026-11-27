@@ -306,21 +306,22 @@ pub enum CandidateEvidence {
 #[derive(Serialize, Deserialize)]
 struct Scored<C = MarketCandidate> {
     candidate: C,
+    #[serde(flatten)]
+    score: ProspectiveScore,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProspectiveScore {
     filter: OnlineFilter,
     ordinal: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_sampled_trade_ns: Option<u64>,
     failure: Option<String>,
 }
-enum ScoreLaw<'a, C> {
-    Candidate(fn(&C) -> &Parameters),
-    Reference(&'a Parameters),
-}
 
-impl<C> Scored<C> {
-    fn from_seed(candidate: C, filter: OnlineFilter, seed: &Scored) -> Self {
+impl ProspectiveScore {
+    fn from_seed(filter: OnlineFilter, seed: &Self) -> Self {
         Self {
-            candidate,
             filter,
             ordinal: seed.ordinal,
             last_sampled_trade_ns: seed.last_sampled_trade_ns,
@@ -330,7 +331,7 @@ impl<C> Scored<C> {
 
     fn observe(
         &mut self,
-        law: ScoreLaw<'_, C>,
+        law: &Parameters,
         record: &PublicEvent,
         ordinal: u64,
         watermark: u64,
@@ -351,10 +352,6 @@ impl<C> Scored<C> {
             self.last_sampled_trade_ns = None;
         }
         let time = record.end;
-        let law = match law {
-            ScoreLaw::Candidate(parameters) => parameters(&self.candidate),
-            ScoreLaw::Reference(parameters) => parameters,
-        };
         let event = if let Some(trade) = record.trade {
             if record.sampled_receive_ns.is_none_or(|sampled_ns| {
                 self.last_sampled_trade_ns.is_some_and(|previous| previous >= sampled_ns)
@@ -403,18 +400,6 @@ impl<C> Scored<C> {
     }
 }
 
-/// The incumbent law is held by the checkpoint's incumbent field. The
-/// score envelope reads past the removed candidate copy in older checkpoints.
-#[derive(Serialize)]
-struct IncumbentReference;
-
-impl<'de> Deserialize<'de> for IncumbentReference {
-    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> std::result::Result<Self, D::Error> {
-        serde::de::IgnoredAny::deserialize(reader)?;
-        Ok(Self)
-    }
-}
-
 /// The Poisson comparison keeps only its frozen law alongside the score.
 #[derive(Serialize, Deserialize)]
 struct PoissonReference {
@@ -425,7 +410,7 @@ struct PoissonReference {
 #[derive(Serialize, Deserialize)]
 struct Challenge {
     scored: Scored,
-    incumbent_reference: Scored<IncumbentReference>,
+    incumbent_reference: ProspectiveScore,
     poisson_reference: Scored<PoissonReference>,
     collected_start: u64,
     scoring_origin_time: f64,
@@ -689,10 +674,10 @@ impl PublicState {
             .chain(
                 self.trainer
                     .iter()
-                    .map(|(trainer, _)| (&trainer.candidate, Some(&trainer.filter))),
+                    .map(|(trainer, _)| (&trainer.candidate, Some(&trainer.score.filter))),
             )
             .chain(self.challenger.iter().map(|challenge| {
-                (&challenge.scored.candidate, Some(&challenge.scored.filter))
+                (&challenge.scored.candidate, Some(&challenge.scored.score.filter))
             }))
     }
 
@@ -748,14 +733,14 @@ impl PublicState {
                 self.collected = self.collected.saturating_add(1);
                 let ordinal = self.run_serial;
                 if let Some((trainer, learned)) = &mut self.trainer {
-                    trainer.observe(
-                        ScoreLaw::Candidate(|candidate| &candidate.parameters),
+                    trainer.score.observe(
+                        &trainer.candidate.parameters,
                         &event,
                         ordinal,
                         batch.record_sequence,
                         Some(learned),
                     );
-                    if let Some(reason) = &trainer.failure {
+                    if let Some(reason) = &trainer.score.failure {
                         return Err(reason.clone());
                     }
                 }
@@ -764,22 +749,22 @@ impl PublicState {
                         .incumbent
                         .as_ref()
                         .ok_or("public challenger lacks an incumbent")?;
-                    challenge.scored.observe(
-                        ScoreLaw::Candidate(|candidate| &candidate.parameters),
+                    challenge.scored.score.observe(
+                        &challenge.scored.candidate.parameters,
                         &event,
                         ordinal,
                         batch.record_sequence,
                         None,
                     );
                     challenge.incumbent_reference.observe(
-                        ScoreLaw::Reference(&incumbent.candidate.parameters),
+                        &incumbent.candidate.parameters,
                         &event,
                         ordinal,
                         batch.record_sequence,
                         None,
                     );
-                    challenge.poisson_reference.observe(
-                        ScoreLaw::Candidate(|candidate| &candidate.parameters),
+                    challenge.poisson_reference.score.observe(
+                        &challenge.poisson_reference.candidate.parameters,
                         &event,
                         ordinal,
                         batch.record_sequence,
@@ -1141,14 +1126,14 @@ impl PublicState {
                 challenge.incumbent_reference.filter.validate_checkpoint(
                     &incumbent.candidate.parameters, ONLINE_CLOCK, *sequence,
                 )?;
-                challenge.poisson_reference.filter.validate_checkpoint(
+                challenge.poisson_reference.score.filter.validate_checkpoint(
                     &poisson.parameters, ONLINE_CLOCK, *sequence,
                 )?;
             }
             if let Some((seed, learned)) = &current.trainer {
                 learned.validate(0.0, 10000)?;
                 let base = &seed.candidate.parameters;
-                if seed.filter.stats.estimator.is_none()
+                if seed.score.filter.stats.estimator.is_none()
                     || learned.beta != base.beta
                     || learned.channels.len() != base.channels.len()
                     || learned.channels.iter().zip(&base.channels).any(|(a, b)| {
@@ -1263,9 +1248,9 @@ impl PublicState {
                 last_refusal: &self.last_refusal,
                 last_decision: &self.last_decision,
                 candidate: self.incumbent.as_ref().map(|incumbent| &incumbent.candidate),
-                trainer_online: self.trainer.as_ref().map(|(trainer, _)| &trainer.filter.stats),
+                trainer_online: self.trainer.as_ref().map(|(trainer, _)| &trainer.score.filter.stats),
                 challenger: self.challenger.as_ref().map(|c| &c.scored.candidate),
-                challenger_online: self.challenger.as_ref().map(|c| &c.scored.filter.stats),
+                challenger_online: self.challenger.as_ref().map(|c| &c.scored.score.filter.stats),
                 economic_qualification: "none: public market dynamics only; no own fill, queue, exit or wealth is identified here",
             },
         )
@@ -1419,10 +1404,12 @@ fn fit(
     };
     Ok(Scored {
         candidate,
-        filter,
-        ordinal: last_run_serial,
-        last_sampled_trade_ns,
-        failure: None,
+        score: ProspectiveScore {
+            filter,
+            ordinal: last_run_serial,
+            last_sampled_trade_ns,
+            failure: None,
+        },
     })
 }
 
@@ -1535,7 +1522,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     let candidate = &trainer.candidate;
                     publish_json(&candidate_path(directory, candidate), candidate)?;
                     let learned = candidate.parameters.clone();
-                    trainer.filter.enable_learning(&learned);
+                    trainer.score.filter.enable_learning(&learned);
                     current.last_decision = Some(format!(
                         "adopted warmup law {} at record {}",
                         candidate.parameters_sha256,
@@ -1600,18 +1587,19 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     .candidate;
                 let reference = &challenge.incumbent_reference;
                 let incumbent_gain = reference.log_likelihood();
-                let challenger_gain = challenge.scored.log_likelihood();
-                let poisson = &challenge.poisson_reference;
+                let challenger_gain = challenge.scored.score.log_likelihood();
+                let poisson = &challenge.poisson_reference.score;
                 let poisson_gain = poisson.log_likelihood();
                 let scored_events: u64 = challenge
                     .scored
+                    .score
                     .filter
                     .stats
                     .channels
                     .iter()
                     .map(|c| c.events)
                     .sum();
-                let candidate_stats = &challenge.scored.filter.stats;
+                let candidate_stats = &challenge.scored.score.filter.stats;
                 let comparable = |filter: &OnlineFilter, failed: bool| {
                     let stats = &filter.stats;
                     !failed
@@ -1628,7 +1616,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 let rescaling = candidate_stats.rescaling.mean_and_standard_error();
                 let calibrated = rescaling
                     .is_some_and(|(mean, error)| error > 0.0 && (mean - 1.0).abs() <= 2.0 * error);
-                let usable = challenge.scored.failure.is_none()
+                let usable = challenge.scored.score.failure.is_none()
                     && comparable(&reference.filter, reference.failure.is_some())
                     && comparable(&poisson.filter, poisson.failure.is_some())
                     && calibrated
@@ -1641,7 +1629,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     challenge.scored.candidate.parameters_sha256,
                     incumbent.parameters_sha256,
                     scored_events,
-                    challenge.scored.filter.stats.unsupported_events,
+                    challenge.scored.score.filter.stats.unsupported_events,
                 );
                 if usable && challenger_gain > incumbent_gain && challenger_gain > poisson_gain {
                     let (sequence, hash, _) = current
@@ -1661,13 +1649,13 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                             sequence: *sequence,
                             chain_hash: mm_core::journal::hex(hash),
                         },
-                        last_observation_sequence: scored.filter.stats.watermark,
+                        last_observation_sequence: scored.score.filter.stats.watermark,
                         scoring_origin_time: challenge.scoring_origin_time,
                         records: current.collected - challenge.collected_start,
                         events: scored_events,
-                        exposure_seconds: scored.filter.stats.exposure_seconds,
+                        exposure_seconds: scored.score.filter.stats.exposure_seconds,
                         rescaled_mean: rescaling,
-                        rescaled_samples: scored.filter.stats.rescaling.samples,
+                        rescaled_samples: scored.score.filter.stats.rescaling.samples,
                         candidate_log_likelihood: challenger_gain,
                         reference_log_likelihood: incumbent_gain,
                         poisson_parameters_sha256: poisson.filter.stats.parameters_sha256.clone(),
@@ -1741,10 +1729,10 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             && current.collected >= current.fitted_at.saturating_add(policy.minimum_records)
             && let (Some(incumbent), Some((seed, learned)), Some((sequence, hash, _))) =
                 (&current.incumbent, &current.trainer, &current.position)
-            && let Some(scoring_origin_time) = seed.filter.stats.time
-            && let Some(estimator) = &seed.filter.stats.estimator
+            && let Some(scoring_origin_time) = seed.score.filter.stats.time
+            && let Some(estimator) = &seed.score.filter.stats.estimator
             && let Some((poisson_training_events, poisson_training_exposure)) =
-                seed.filter.completed_learning_sample()
+                seed.score.filter.completed_learning_sample()
         {
             let identity = mm_core::joint::controller::fingerprint(learned)?;
             if identity != incumbent.candidate.parameters_sha256 {
@@ -1778,24 +1766,23 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     &poisson_training_events,
                     poisson_training_exposure,
                 )?;
-                let poisson_filter = seed.filter.prospective_from(&poisson, ONLINE_CLOCK)?;
-                let incumbent_filter = seed
-                    .filter
-                    .prospective_from(&incumbent.candidate.parameters, ONLINE_CLOCK)?;
-                let challenger_filter = seed
-                    .filter
-                    .prospective_from(&candidate.parameters, ONLINE_CLOCK)?;
+                let filter = &seed.score.filter;
+                let poisson_filter = filter.prospective_from(&poisson, ONLINE_CLOCK)?;
+                let incumbent_filter = filter.prospective_from(&incumbent.candidate.parameters, ONLINE_CLOCK)?;
+                let challenger_filter = filter.prospective_from(&candidate.parameters, ONLINE_CLOCK)?;
                 current.challenger = Some(Challenge {
                     poisson_training_events,
-                    poisson_reference: Scored::from_seed(
-                        PoissonReference { parameters: poisson },
-                        poisson_filter,
-                        seed,
-                    ),
-                    incumbent_reference: Scored::from_seed(IncumbentReference, incumbent_filter, seed),
+                    poisson_reference: Scored {
+                        candidate: PoissonReference { parameters: poisson },
+                        score: ProspectiveScore::from_seed(poisson_filter, &seed.score),
+                    },
+                    incumbent_reference: ProspectiveScore::from_seed(incumbent_filter, &seed.score),
                     collected_start: current.collected,
                     scoring_origin_time,
-                    scored: Scored::from_seed(candidate, challenger_filter, seed),
+                    scored: Scored {
+                        candidate,
+                        score: ProspectiveScore::from_seed(challenger_filter, &seed.score),
+                    },
                 });
                 decided = true;
             }
