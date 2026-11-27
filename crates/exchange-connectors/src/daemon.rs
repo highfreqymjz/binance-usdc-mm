@@ -159,7 +159,7 @@ fn emit_shadow_evaluations(
             }
         };
         let release = release.filter(|release| release.artifact_hash == proposal.artifact_hash);
-        let decision = proposal.decision;
+        let mut decision = proposal.decision;
         diagnostic["outcome"] = json!("evaluated");
         diagnostic["artifact_hash"] = json!(proposal.artifact_hash);
         diagnostic["joint_kernel_version"] = json!(release.map(|r| &r.joint_kernel_version));
@@ -179,10 +179,21 @@ fn emit_shadow_evaluations(
         diagnostic["candidate_plan"] = json!(proposal.plan);
         diagnostic["unidentified"] = json!(decision.unidentified);
         diagnostic["readiness"] = json!(proposal.readiness);
-        diagnostic["error_report"] = json!(decision.error_report);
         if let Some(decisions) = decisions {
+            diagnostic["error_report"] = json!(decision.error_report);
             decisions.write(evaluation.evaluated_ns, &diagnostic);
         }
+        // Keep candidate summaries and graph identities in the bounded run
+        // log. The decision sink above holds the complete selected graph.
+        if let Some(comparison) = &mut decision.error_report.root_comparison {
+            for candidate in &mut comparison.candidates {
+                candidate.modeled_continuation = None;
+                if let Some(commitments) = candidate.represented_commitments.as_mut() {
+                    commitments.truncate(1);
+                }
+            }
+        }
+        diagnostic["error_report"] = json!(decision.error_report);
 
         let mut details = Vec::new();
         if !diagnostic_fits(&diagnostic) {

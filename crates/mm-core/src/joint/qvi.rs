@@ -94,7 +94,7 @@ pub struct SparseOutcome<S> {
     pub state: S,
 }
 /// The receipt and its observable coordinate stratum at the outcome's clock.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirstArrivalObservation {
     pub label: String,
     pub coordinates: Vec<u64>,
@@ -114,7 +114,7 @@ pub struct SparseAction<S> {
     pub first_arrival_law: FirstArrivalLaw,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum FirstArrivalLaw {
     /// The full stopped law, including the receipt clock, matches the
     /// deterministic timer transition.
@@ -306,6 +306,20 @@ impl ConditionedBellmanBudget {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RootActionComparison {
     pub action: String,
+    /// Identity of the selected modeled graph, including unresolved bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_sha256: Option<String>,
+    /// Selected observable graph in the model's decision-root coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modeled_continuation: Option<std::sync::Arc<ModeledContinuation>>,
+    /// Authorization cash enclosure valid under conditioning on any represented
+    /// successor. Add this to decision-root wealth, including at terminal nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub represented_operating_profit_offset: Option<cell_enclosure::Interval>,
+    /// Modeled cumulative profit and risk bounds indexed by continuation node.
+    /// Available on the selected action when the entire graph encloses them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub represented_commitments: Option<Vec<RepresentedCommitment>>,
     pub plan: super::control::Plan,
     pub review_seconds: f64,
     pub model_value: f64,
@@ -369,6 +383,149 @@ pub struct RootActionComparison {
     pub prefix_risk_refusal: Option<String>,
 }
 
+/// Node zero is the root. Shared posterior nodes retain all incoming edges.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModeledContinuation {
+    pub nodes: Vec<ContinuationNode>,
+}
+
+impl ModeledContinuation {
+    pub(crate) fn fingerprint(&self) -> crate::Result<String> {
+        super::controller::fingerprint(&("selected-observable-continuation-v1", self))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepresentedCommitment {
+    pub expected_net_profit: cell_enclosure::Interval,
+    pub loss_touch_probability: cell_enclosure::Interval,
+}
+
+impl RootActionComparison {
+    /// Integrate the same conditional profit and absorbing risk bounds through
+    /// every modeled node. Unreported cash and calibration remain separate.
+    pub(crate) fn integrate_represented_commitments(
+        &self,
+    ) -> crate::Result<Option<Vec<RepresentedCommitment>>> {
+        use cell_enclosure::Interval;
+        let Some((graph, offset)) = self.modeled_continuation.as_ref()
+            .zip(self.represented_operating_profit_offset)
+        else {
+            return Ok(None);
+        };
+        let Some(root) = graph.nodes.first() else {
+            return Err("missing continuation root".into());
+        };
+        if root.value.transition_error_unresolved || root.value.approximated_mass.upper != 0.0 {
+            return Ok(None);
+        }
+
+        let mut order: Vec<_> = (0..graph.nodes.len()).collect();
+        order.sort_unstable_by(|&left, &right| {
+            graph.nodes[right].model_time.total_cmp(&graph.nodes[left].model_time)
+        });
+        let zero = Interval::point(0.0);
+        let mut values = vec![RepresentedCommitment {
+            expected_net_profit: zero,
+            loss_touch_probability: zero,
+        }; graph.nodes.len()];
+        for index in order {
+            check_decision_cancellation()?;
+            let node = &graph.nodes[index];
+            let (expected_net_profit, mut loss_touch_probability) = if node.successors.is_empty() {
+                if !matches!(
+                    &node.boundary,
+                    Some(ContinuationBoundary::Settled | ContinuationBoundary::FlatWait { .. })
+                ) {
+                    return Ok(None);
+                }
+                let Some(loss_touch) = node.value.loss_touch else {
+                    return Ok(None);
+                };
+                (offset.add(node.value.wealth)?, loss_touch)
+            } else {
+                if !node.first_arrival_law.is_some_and(FirstArrivalLaw::numerically_exact) {
+                    return Ok(None);
+                }
+                let mut mass = zero;
+                let mut profit = zero;
+                let mut loss_touch = zero;
+                for edge in &node.successors {
+                    let child = graph.nodes.get(edge.successor).ok_or("unknown continuation node")?;
+                    if child.model_time <= node.model_time {
+                        return Err("continuation successor did not advance".into());
+                    }
+                    if edge.probability.lower < 0.0 {
+                        return Err("negative continuation probability".into());
+                    }
+                    mass = mass.add(edge.probability)?;
+                    let child = &values[edge.successor];
+                    profit = profit.add(edge.probability.mul(child.expected_net_profit)?)?;
+                    loss_touch = loss_touch.add(edge.probability.mul(child.loss_touch_probability)?)?;
+                }
+                if mass.lower > 1.0 || mass.upper < 1.0 {
+                    return Err("continuation probabilities do not enclose unit mass".into());
+                }
+                (profit, loss_touch)
+            };
+            loss_touch_probability.lower = loss_touch_probability.lower.max(0.0);
+            loss_touch_probability.upper = loss_touch_probability.upper.min(1.0);
+            loss_touch_probability.validate()?;
+            values[index] = RepresentedCommitment { expected_net_profit, loss_touch_probability };
+        }
+        Ok(Some(values))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContinuationNode {
+    pub posterior_sha256: String,
+    pub model_time: f64,
+    pub at_ns: u64,
+    pub action: Option<String>,
+    pub boundary: Option<ContinuationBoundary>,
+    pub first_arrival_law: Option<FirstArrivalLaw>,
+    pub value: ContinuationValue,
+    pub predecessors: Vec<usize>,
+    pub successors: Vec<ContinuationEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContinuationEdge {
+    pub observation: FirstArrivalObservation,
+    pub probability: cell_enclosure::Interval,
+    pub duration: f64,
+    /// When present, Maker is frozen on this T-crossing edge. The successor
+    /// value carries only disposal wealth and risk.
+    pub frozen_maker_notional: Option<cell_enclosure::Interval>,
+    pub successor: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuationBoundary {
+    FlatWait { wealth_increment: cell_enclosure::Interval },
+    Settled,
+    ReviewCut,
+    DisposalCut,
+    ResourceCut,
+    Unavailable { reason: String },
+}
+
+/// All components belong to the same selected continuation. Wealth remains
+/// cumulative from the decision root when a successor is backed up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContinuationValue {
+    pub wealth: cell_enclosure::Interval,
+    pub maker_notional: cell_enclosure::Interval,
+    pub hard_breach: Option<cell_enclosure::Interval>,
+    pub loss_touch: Option<cell_enclosure::Interval>,
+    pub approximated_mass: cell_enclosure::Interval,
+    pub transition_error_unresolved: bool,
+    pub maker_bound_unresolved: bool,
+    pub latest_flat_time: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RootComparison {
     pub policy_sha256: String,
@@ -376,6 +533,9 @@ pub struct RootComparison {
     /// Auditable prefix only. Can exclude unreported cash and execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub booked_operating_wealth_change_18: Option<i128>,
+    /// Committed operating opening, independent of reviews and model releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operating_opening_sha256: Option<String>,
     /// Conditional public Shadow choice from the modeled no-exposure root.
     /// Account eligibility and the actual execution prefix remain unverified.
     #[serde(default, skip_serializing_if = "Option::is_none")]

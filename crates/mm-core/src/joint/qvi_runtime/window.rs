@@ -403,7 +403,7 @@ impl<'a> WindowPolicy<'a> {
         time: f64,
         remaining: f64,
         state: &JointPosterior,
-    ) -> Result<qvi::SparseAction<JointPosterior>> {
+    ) -> Result<(String, qvi::SparseAction<JointPosterior>)> {
         let state = withdraw_unsent_maker(
             self.artifact,
             self.runtime,
@@ -431,12 +431,14 @@ impl<'a> WindowPolicy<'a> {
             false,
             self.kernel().maximum_review_seconds,
         )
-        .map(|(row, _)| row)
+        .map(|(row, _)| (rule.action_id.clone(), row))
     }
 }
 
 struct RootActionValue {
     id: String,
+    continuation_sha256: Option<String>,
+    modeled_continuation: Option<std::sync::Arc<qvi::ModeledContinuation>>,
     estimate: f64,
     bounds: Option<Interval>,
     modeled_maker_notional: Interval,
@@ -846,12 +848,17 @@ fn ranked_maker_action<'a>(
 /// Join the ledger and forecast at a common mark. Include only the residual
 /// physical executions in each branch, since the ledger already includes
 /// fills delivered by the private stream or matched to a query.
+struct RepresentedExecutionAdjustment {
+    mean: Interval,
+    support: Interval,
+}
+
 fn represented_execution_adjustment(
     policy: &WindowPolicy<'_>,
     core: &EngineState,
     rooted: &JointPosterior,
     now_ns: u64,
-) -> Result<Option<Interval>> {
+) -> Result<Option<RepresentedExecutionAdjustment>> {
     let Ok(health) = core.reconciled(now_ns) else {
         return Ok(None);
     };
@@ -905,6 +912,7 @@ fn represented_execution_adjustment(
     };
     let mut weighted_fills = zero;
     let mut total_mass = zero;
+    let mut fill_support: Option<Interval> = None;
     for branch in &rooted.branches {
         if branch.mass == 0.0 {
             continue;
@@ -965,9 +973,22 @@ fn represented_execution_adjustment(
         let weight = Interval::point(branch.mass);
         weighted_fills = weighted_fills.add(weight.mul(fills)?)?;
         total_mass = total_mass.add(weight)?;
+        fill_support = Some(match fill_support {
+            Some(support) => Interval {
+                lower: support.lower.min(fills.lower),
+                upper: support.upper.max(fills.upper),
+            },
+            None => fills,
+        });
     }
-    let adjustment = mark_adjustment.add(weighted_fills.div_positive(total_mass)?)?;
-    adjustment.div_positive(money_scale).map(Some)
+    let Some(fill_support) = fill_support else {
+        return Ok(None);
+    };
+    Ok(Some(RepresentedExecutionAdjustment {
+        mean: mark_adjustment.add(weighted_fills.div_positive(total_mass)?)?
+            .div_positive(money_scale)?,
+        support: mark_adjustment.add(fill_support)?.div_positive(money_scale)?,
+    }))
 }
 
 /// Rank against an executable reference under the same continuation class,
@@ -1015,29 +1036,29 @@ fn root_comparison(
     };
     let core_has_no_exit_targets = continuation_bound::core_has_no_exit_targets(core, now_ns);
     let exact_root = budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
-    let represented_operating_prefix = match booked_operating_wealth_change_18 {
+    let (represented_operating_prefix, represented_operating_support) = match booked_operating_wealth_change_18 {
         Some(booked) if exact_root && rows.iter().any(|row| row.bounds.is_some()) => {
             match represented_execution_adjustment(policy, core, rooted, now_ns) {
                 Ok(Some(adjustment)) => {
                     let integer = crate::risk::integer_interval(booked);
                     let booked = Interval { lower: integer.lower, upper: integer.upper }
                         .div_positive(Interval::point(10_f64.powi(i32::from(crate::RESIDUAL_DECIMALS))))?;
-                    Some(booked.add(adjustment)?)
+                    (Some(booked.add(adjustment.mean)?), Some(booked.add(adjustment.support)?))
                 }
                 Ok(None) => {
                     policy.root_omissions.borrow_mut().diagnostics.push(
                         "operating wealth prefix has unresolved execution, mark or fee evidence".into(),
                     );
-                    None
+                    (None, None)
                 }
                 Err(reason) => {
                     policy.root_omissions.borrow_mut().diagnostics
                         .push(format!("operating wealth prefix: {reason}"));
-                    None
+                    (None, None)
                 }
             }
         }
-        _ => None,
+        _ => (None, None),
     };
     let atoms_per_unit = 10_i128.pow(u32::from(core.config.contract.money_decimals));
     let money_bounds = |lower, upper| {
@@ -1057,6 +1078,9 @@ fn root_comparison(
     let off_ledger_cash = operating_limits
         .and_then(|limits| limits.off_ledger_cash)
         .map(|cash| money_bounds(cash.lower_atoms, cash.upper_atoms))
+        .transpose()?;
+    let represented_operating_profit_offset = represented_operating_support.zip(off_ledger_cash)
+        .map(|(prefix, cash)| prefix.add(cash))
         .transpose()?;
     // Both arms share the authorization bounds. Their cash can differ
     // with the action, so subtract the full interval rather than cancelling it.
@@ -1183,6 +1207,11 @@ fn root_comparison(
         };
         candidates.push((row, adds_risk, funding_covered_for_plan, qvi::RootActionComparison {
             action: row.id.clone(),
+            continuation_sha256: row.continuation_sha256.clone(),
+            modeled_continuation: row.modeled_continuation.clone(),
+            represented_operating_profit_offset: funding_covered_for_plan
+                .then_some(represented_operating_profit_offset).flatten(),
+            represented_commitments: None,
             plan,
             review_seconds: row.review_seconds,
             model_value: row.estimate,
@@ -1380,6 +1409,7 @@ fn root_comparison(
     Ok(qvi::RootComparison {
         baseline: baseline_id,
         booked_operating_wealth_change_18,
+        operating_opening_sha256: core.committed_operating_opening_sha256(now_ns)?,
         public_shadow_candidate,
         posterior_budget: budget,
         checked_post_actions: prefixes.entries.iter()
@@ -1450,11 +1480,12 @@ fn paired_decision(
         let evaluate = || -> Result<_> {
             let (row, review_seconds) =
                 policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, base)?;
-            let result = expected_wealth::evaluate(policy, rooted, row)?;
+            let result = expected_wealth::evaluate(policy, rooted, &id, row)?;
             Ok((result, review_seconds))
         };
         match evaluate() {
-            Ok((result, review_seconds)) => {
+            Ok((evaluated, review_seconds)) => {
+                let result = evaluated.value;
                 result.wealth.validate()?;
                 let has_value_bounds = result.has_value_bounds();
                 if !has_value_bounds {
@@ -1472,6 +1503,8 @@ fn paired_decision(
                     represented_loss_touch: result.loss_touch,
                     latest_flat_time: result.latest_flat_time(),
                     review_seconds,
+                    continuation_sha256: Some(evaluated.sha256),
+                    modeled_continuation: Some(evaluated.graph),
                 });
             }
             Err(reason) => policy
@@ -1579,10 +1612,18 @@ fn paired_decision(
                 catalog.reference_maker_lot_range, catalog.order_lots,
             ));
         }
+        let mut selected_comparison = comparison.clone();
+        for row in &mut selected_comparison.candidates {
+            if row.action == candidate.action {
+                row.represented_commitments = row.integrate_represented_commitments()?;
+            } else {
+                row.modeled_continuation = None;
+            }
+        }
         let report = qvi::DecisionErrorReport {
             chosen_candidate: comparable.then(|| candidate.action.clone()),
             full_horizon_path_risk: candidate.same_policy_path_risk,
-            root_comparison: Some(comparison.clone()),
+            root_comparison: Some(selected_comparison),
             omissions,
         };
         let plan = candidate.plan.clone();

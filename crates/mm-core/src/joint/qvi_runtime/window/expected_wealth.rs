@@ -13,7 +13,26 @@ pub(super) struct Evaluation {
     latest_flat_time: Option<f64>,
 }
 
+pub(super) struct EvaluatedContinuation {
+    pub value: Evaluation,
+    pub graph: std::sync::Arc<qvi::ModeledContinuation>,
+    pub sha256: String,
+}
+
 impl Evaluation {
+    fn snapshot(&self) -> qvi::ContinuationValue {
+        qvi::ContinuationValue {
+            wealth: self.wealth,
+            maker_notional: self.maker_notional,
+            hard_breach: self.risk,
+            loss_touch: self.loss_touch,
+            approximated_mass: self.approximated_mass,
+            transition_error_unresolved: self.transition_error_unresolved,
+            maker_bound_unresolved: self.maker_bound_unresolved,
+            latest_flat_time: self.latest_flat_time(),
+        }
+    }
+
     pub(super) fn has_value_bounds(&self) -> bool {
         self.approximated_mass.upper == 0.0 && !self.transition_error_unresolved
     }
@@ -43,9 +62,16 @@ fn mass(row: &qvi::SparseAction<JointPosterior>) -> Result<Interval> {
     Ok(total)
 }
 
-enum Continuation {
-    Open(qvi::SparseAction<JointPosterior>, Interval),
-    Closed(Evaluation),
+struct Continuation {
+    action: String,
+    row: qvi::SparseAction<JointPosterior>,
+    total: Interval,
+    closed: Option<ClosedContinuation>,
+}
+
+struct ClosedContinuation {
+    value: Evaluation,
+    outcomes: Vec<(Evaluation, qvi::ContinuationBoundary)>,
 }
 
 /// Select a reference from common observable information. A better protected
@@ -59,7 +85,7 @@ fn baseline(
     let time = state.time;
     let remaining = end - time;
     let exit = policy.exit();
-    let mut best = None::<Evaluation>;
+    let mut best = None::<Continuation>;
     for id in policy.paired_menu(state, false)? {
         qvi::check_decision_cancellation()?;
         let row = match policy.paired_action(time, remaining, state, &id) {
@@ -71,11 +97,12 @@ fn baseline(
         for outcome in &row.outcomes {
             exit.kernel.validate_state(outcome.state.time, &outcome.state)?;
         }
-        let closed = (|| -> Result<Option<Evaluation>> {
+        let closed = (|| -> Result<Option<ClosedContinuation>> {
             if !row.first_arrival_law.numerically_exact() {
                 return Ok(None);
             }
             let mut value = Evaluation::zero(policy);
+            let mut outcomes = Vec::new();
             for outcome in &row.outcomes {
                 qvi::check_decision_cancellation()?;
                 if outcome.probability == 0.0 {
@@ -95,11 +122,21 @@ fn baseline(
                 }
                 let weight = Interval::point(outcome.probability).div_positive(total)?;
                 value.add_weighted(&terminal, weight, true)?;
+                let boundary = if settled {
+                    qvi::ContinuationBoundary::Settled
+                } else {
+                    qvi::ContinuationBoundary::FlatWait {
+                        wealth_increment: gain.ok_or("closed continuation lacks a boundary")?,
+                    }
+                };
+                outcomes.push((terminal, boundary));
             }
-            Ok(Some(value))
+            Ok(Some(ClosedContinuation { value, outcomes }))
         })()?;
         let improve = best.as_ref().is_none_or(|old| {
-            closed.as_ref().is_some_and(|value| {
+            closed.as_ref().zip(old.closed.as_ref()).is_some_and(|(new, old)| {
+                let value = &new.value;
+                let old = &old.value;
                 value.wealth.lower >= old.wealth.upper
                     && value.loss_touch.zip(old.loss_touch)
                         .is_some_and(|(loss, old_loss)| loss.upper <= old_loss.lower)
@@ -110,13 +147,14 @@ fn baseline(
             })
         });
         if improve {
-            let Some(closed) = closed else {
-                return Ok(Continuation::Open(row, total));
-            };
-            best = Some(closed);
+            let selected = Continuation { action: id, row, total, closed };
+            if selected.closed.is_none() {
+                return Ok(selected);
+            }
+            best = Some(selected);
         }
     }
-    best.map(Continuation::Closed).ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
+    best.ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
 }
 
 /// Add all three values from the same successor under the same weight.
@@ -162,13 +200,15 @@ struct Node {
     value: Evaluation,
     risk_uses_prefix_only: bool,
     predecessors: Vec<(usize, Interval)>,
+    graph_index: usize,
 }
 
 impl Node {
-    fn new(policy: &WindowPolicy<'_>, depth: usize, review_cut: bool) -> Self {
+    fn new(policy: &WindowPolicy<'_>, depth: usize, review_cut: bool, graph_index: usize) -> Self {
         Self {
             depth,
             review_cut,
+            graph_index,
             value: Evaluation::zero(policy),
             risk_uses_prefix_only: false,
             predecessors: Vec::new(),
@@ -229,83 +269,116 @@ fn certified_closure(
     }
 }
 
-/// Build the supported observable graph within the released budgets, then
-/// back up the value vector through the recorded predecessors. Complete
-/// identical posteriors at the same depth share one expansion.
+fn graph_node(
+    policy: &WindowPolicy<'_>,
+    state: &JointPosterior,
+    posterior_sha256: String,
+    value: &Evaluation,
+) -> Result<qvi::ContinuationNode> {
+    Ok(qvi::ContinuationNode {
+        posterior_sha256,
+        model_time: state.time,
+        at_ns: policy.artifact.model_deadline_ns(state.time)?,
+        action: None,
+        boundary: None,
+        first_arrival_law: None,
+        value: value.snapshot(),
+        predecessors: Vec::new(),
+        successors: Vec::new(),
+    })
+}
+
+/// Build the selected observable graph within the released expansion budgets,
+/// then back up its value vector. Directly valued leaves use no expansion slots.
 pub(super) fn evaluate(
     policy: &WindowPolicy<'_>,
     state: &JointPosterior,
+    action: &str,
     first: qvi::SparseAction<JointPosterior>,
-) -> Result<Evaluation> {
+) -> Result<EvaluatedContinuation> {
     let business_end = policy.business_end();
     let exit = policy.exit();
     let options = &policy.contract.options;
-    let mut nodes = vec![Node::new(policy, 0, false)];
+    let mut nodes = vec![Node::new(policy, 0, false, 0)];
+    let mut graph = qvi::ModeledContinuation {
+        nodes: vec![graph_node(policy, state, controller::fingerprint(state)?, &nodes[0].value)?],
+    };
     let mut successors = BTreeMap::<(usize, bool, String), usize>::new();
     let mut pending = vec![(0, state.clone())];
     let mut first = Some(first);
     while let Some((index, state)) = pending.pop() {
         qvi::check_decision_cancellation()?;
-        let node = &mut nodes[index];
-        let depth = node.depth;
+        let depth = nodes[index].depth;
+        let graph_index = nodes[index].graph_index;
         let time = state.time;
         let operating = time < business_end;
-        // Child states have already been checked for a certified closure.
         let settled = index == 0 && !operating && exit.resolved(&state)?;
         let disposal_cut = !operating
             && (time >= policy.contract.dispose_until || depth >= options.maximum_depth);
-        if settled || node.review_cut || disposal_cut {
-            node.value = leaf(policy, &state, settled, None, false)?;
+        if settled || nodes[index].review_cut || disposal_cut {
+            nodes[index].value = leaf(policy, &state, settled, None, false)?;
+            graph.nodes[graph_index].boundary = Some(if settled {
+                qvi::ContinuationBoundary::Settled
+            } else if nodes[index].review_cut {
+                qvi::ContinuationBoundary::ReviewCut
+            } else {
+                qvi::ContinuationBoundary::DisposalCut
+            });
             continue;
         }
 
         let last_review = index > 0 && operating
             && (depth >= options.maximum_depth || nodes.len() >= options.maximum_states);
         let continuation = match first.take() {
-            Some(row) => {
-                let total = mass(&row)?;
-                Ok(Continuation::Open(row, total))
-            }
+            Some(row) => mass(&row).map(|total| Continuation {
+                action: action.to_owned(), row, total, closed: None,
+            }),
             None if operating => baseline(policy, &state),
             None => policy.modeled_disposal_row(time, policy.contract.dispose_until - time, &state)
-                .and_then(|row| mass(&row).map(|total| Continuation::Open(row, total))),
+                .and_then(|(action, row)| mass(&row).map(|total| Continuation {
+                    action, row, total, closed: None,
+                })),
         };
-        let (row, total) = match continuation {
-            Ok(Continuation::Open(row, total)) => (row, total),
-            Ok(Continuation::Closed(value)) => {
-                nodes[index].value = value;
-                continue;
-            }
+        let Continuation { action, row, total, closed } = match continuation {
+            Ok(continuation) => continuation,
             Err(reason) if qvi::outside_value_support(&reason) || qvi::compute_deadline(&reason) => {
                 qvi::check_decision_cancellation()?;
                 nodes[index].value = leaf(policy, &state, false, None, false)?;
+                graph.nodes[graph_index].boundary = Some(qvi::ContinuationBoundary::Unavailable { reason });
                 continue;
             }
             Err(reason) => return Err(reason),
         };
+        graph.nodes[graph_index].action = Some(action);
+        graph.nodes[graph_index].first_arrival_law = Some(row.first_arrival_law);
         let unresolved_transition = !row.first_arrival_law.numerically_exact();
         nodes[index].value.transition_error_unresolved = unresolved_transition;
         nodes[index].value.maker_bound_unresolved = operating && unresolved_transition;
         if unresolved_transition {
-            // This row's outcome weights cannot certify a suffix event.
-            // A hit already present in its input posterior remains absorbing.
+            // Only the input's absorbing risk prefix is certified by this row.
             let risks = continuation_bound::represented_boundary_risks(
-                &policy.runtime.law,
-                &state,
-                false,
+                &policy.runtime.law, &state, false,
                 [PathRiskEvent::HardInvariantBreach, PathRiskEvent::MaximumLossTouch],
             )?;
             nodes[index].risk_uses_prefix_only = true;
             nodes[index].value.risk = risks.map(|[breach, _]| breach);
             nodes[index].value.loss_touch = risks.map(|[_, loss]| loss);
         }
-        let mut outcomes = row.outcomes;
-        outcomes.retain(|outcome| outcome.probability > 0.0);
-        outcomes.sort_by(|a, b| b.probability.total_cmp(&a.probability));
+        let (closed_value, mut closed_outcomes) = match closed {
+            Some(closed) => (Some(closed.value), Some(closed.outcomes.into_iter())),
+            None => (None, None),
+        };
+        let mut outcomes = row.outcomes.into_iter()
+            .filter(|outcome| outcome.probability > 0.0)
+            .map(|outcome| {
+                let terminal = closed_outcomes.as_mut().and_then(Iterator::next);
+                (outcome, terminal)
+            }).collect::<Vec<_>>();
+        outcomes.sort_by(|(a, _), (b, _)| b.probability.total_cmp(&a.probability));
         let next_depth = depth.checked_add(1).ok_or("continuation depth overflow")?;
         let first_pending = pending.len();
         let mut open_outcomes = 0;
-        for outcome in outcomes {
+        for (outcome, terminal) in outcomes {
             qvi::check_decision_cancellation()?;
             let state = outcome.state;
             if state.time <= time {
@@ -313,66 +386,107 @@ pub(super) fn evaluate(
             }
             let probability = Interval::point(outcome.probability).div_positive(total)?;
             let capture_maker_at_end = operating && state.time >= business_end;
-            let (settled, flat_gain) = certified_closure(&exit, &state, business_end)?;
-            if settled || flat_gain.is_some() {
-                // A certified leaf contributes its own value without a
-                // successor fingerprint or a slot in the expansion budget.
-                let value = leaf(policy, &state, settled, flat_gain, capture_maker_at_end)?;
-                nodes[index].add_successor(&value, probability)?;
-                continue;
-            }
-
-            let can_expand = open_outcomes < options.maximum_outcomes;
-            open_outcomes += 1;
-            if can_expand {
-                let key = (next_depth, last_review, controller::fingerprint(&state)?);
-                let child = match successors.get(&key).copied() {
-                    Some(child) => Some((child, false)),
-                    None if nodes.len() < options.maximum_states => {
-                        let child = nodes.len();
-                        successors.insert(key, child);
-                        nodes.push(Node::new(policy, next_depth, last_review));
-                        Some((child, true))
+            let terminal = match terminal {
+                Some(terminal) => Some(terminal),
+                None => {
+                    let (settled, gain) = certified_closure(&exit, &state, business_end)?;
+                    let boundary = if settled {
+                        Some(qvi::ContinuationBoundary::Settled)
+                    } else {
+                        gain.map(|wealth_increment| qvi::ContinuationBoundary::FlatWait {
+                            wealth_increment,
+                        })
+                    };
+                    boundary.map(|boundary| {
+                        leaf(policy, &state, settled, gain, capture_maker_at_end)
+                            .map(|value| (value, boundary))
+                    }).transpose()?
+                }
+            };
+            let fingerprint = controller::fingerprint(&state)?;
+            let child_graph;
+            let mut frozen_maker_notional = None;
+            if let Some((value, boundary)) = terminal {
+                let mut child = graph_node(policy, &state, fingerprint, &value)?;
+                child.boundary = Some(boundary);
+                child_graph = graph.nodes.len();
+                graph.nodes.push(child);
+                if closed_value.is_none() {
+                    nodes[index].add_successor(&value, probability)?;
+                }
+            } else {
+                let can_expand = open_outcomes < options.maximum_outcomes;
+                open_outcomes += 1;
+                let key = (next_depth, last_review, fingerprint.clone());
+                let child = if can_expand {
+                    match successors.get(&key).copied() {
+                        Some(child) => Some((child, false)),
+                        None if nodes.len() < options.maximum_states => {
+                            let child = nodes.len();
+                            let graph_slot = graph.nodes.len();
+                            let node = Node::new(policy, next_depth, last_review, graph_slot);
+                            graph.nodes.push(graph_node(policy, &state, fingerprint.clone(), &node.value)?);
+                            nodes.push(node);
+                            successors.insert(key, child);
+                            Some((child, true))
+                        }
+                        None => None,
                     }
-                    None => None,
+                } else {
+                    None
                 };
                 if let Some((child, unexpanded)) = child {
+                    child_graph = nodes[child].graph_index;
                     if capture_maker_at_end {
-                        // Disposal changes wealth and risk. Maker notional is frozen at T.
-                        let maker = &mut nodes[index].value.maker_notional;
+                        // Freeze Maker at T while disposal keeps changing wealth and risk.
                         let (_, frozen_maker) = represented_rewards(
-                            state.branches.iter(),
-                            RewardProjection::MakerNotional,
+                            state.branches.iter(), RewardProjection::MakerNotional,
                         )?;
+                        frozen_maker_notional = Some(frozen_maker);
+                        let maker = &mut nodes[index].value.maker_notional;
                         *maker = maker.add(probability.mul(frozen_maker)?)?;
                     }
                     nodes[child].predecessors.push((index, probability));
                     if unexpanded {
                         pending.push((child, state));
                     }
-                    continue;
+                } else {
+                    let value = leaf(policy, &state, false, None, capture_maker_at_end)?;
+                    let mut child = graph_node(policy, &state, fingerprint, &value)?;
+                    child.boundary = Some(qvi::ContinuationBoundary::ResourceCut);
+                    child_graph = graph.nodes.len();
+                    graph.nodes.push(child);
+                    nodes[index].add_successor(&value, probability)?;
                 }
             }
-
-            let value = leaf(policy, &state, false, None, capture_maker_at_end)?;
-            nodes[index].add_successor(&value, probability)?;
+            graph.nodes[child_graph].predecessors.push(graph_index);
+            graph.nodes[graph_index].successors.push(qvi::ContinuationEdge {
+                observation: outcome.observation,
+                probability,
+                duration: outcome.duration,
+                frozen_maker_notional,
+                successor: child_graph,
+            });
+        }
+        if let Some(value) = closed_value {
+            nodes[index].value = value;
         }
         pending[first_pending..].reverse();
     }
 
-    // Depth is part of the key. Backing up in descending depth sends the
-    // complete successor vector exactly once to every incoming edge.
+    // Depth is in the shared-state key, so the graph is acyclic.
     let mut backup: Vec<_> = (1..nodes.len()).collect();
     backup.sort_unstable_by_key(|&child| (std::cmp::Reverse(nodes[child].depth), child));
     for child in backup {
         qvi::check_decision_cancellation()?;
-        let child = std::mem::replace(&mut nodes[child], Node::new(policy, 0, false));
+        let graph_index = nodes[child].graph_index;
+        graph.nodes[graph_index].value = nodes[child].value.snapshot();
+        let child = std::mem::replace(&mut nodes[child], Node::new(policy, 0, false, graph_index));
         for (parent, probability) in child.predecessors {
             nodes[parent].add_successor(&child.value, probability)?;
         }
     }
-    nodes.truncate(1);
-    let mut result = nodes.pop().ok_or("missing continuation root")?.value;
+    let mut result = nodes.swap_remove(0).value;
     if state.time >= business_end {
         let (_, frozen_maker) =
             represented_rewards(state.branches.iter(), RewardProjection::MakerNotional)?;
@@ -385,5 +499,7 @@ pub(super) fn evaluate(
     }
     result.maker_notional.lower = result.maker_notional.lower.max(0.0);
     result.maker_notional.validate()?;
-    Ok(result)
+    graph.nodes[0].value = result.snapshot();
+    let sha256 = graph.fingerprint()?;
+    Ok(EvaluatedContinuation { value: result, graph: std::sync::Arc::new(graph), sha256 })
 }
