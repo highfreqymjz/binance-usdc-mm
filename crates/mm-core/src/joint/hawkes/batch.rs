@@ -24,6 +24,51 @@ pub struct CoveredBatch {
     pub marks: Vec<(usize, Mark)>,
 }
 
+/// Observed totals and sums of their predictable means and variances.
+/// These diagnostics describe the held-out count law without rescaling times.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CountCalibration {
+    pub batches: usize,
+    pub channels: Vec<ChannelCountCalibration>,
+    pub empty_batches: usize,
+    pub expected_empty_batches: f64,
+    pub empty_batch_variance: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChannelCountCalibration {
+    pub observed_marks: usize,
+    /// Also the sum of conditional count variances under the Poisson law.
+    pub expected_marks: f64,
+}
+
+impl CountCalibration {
+    fn observe(&mut self, counts: &MarkCounts, forecast: &Forecast) -> Result<()> {
+        if self.channels.is_empty() {
+            self.channels.resize_with(forecast.means.len(), ChannelCountCalibration::default);
+        }
+        let log_empty = forecast.log_empty_probability();
+        let empty = log_empty.exp();
+        self.batches = self.batches.checked_add(1).ok_or("batch count overflows")?;
+        for (&(channel, _, _), &count) in counts {
+            let summary = &mut self.channels[channel];
+            summary.observed_marks = summary.observed_marks.checked_add(count).ok_or("mark count overflows")?;
+        }
+        for (summary, mean) in self.channels.iter_mut().zip(&forecast.means) {
+            summary.expected_marks += mean;
+            if !summary.expected_marks.is_finite() {
+                return Err("expected batch mark count overflows".into());
+            }
+        }
+        if counts.is_empty() {
+            self.empty_batches += 1;
+        }
+        self.expected_empty_batches += empty;
+        self.empty_batch_variance += empty * -log_empty.exp_m1();
+        Ok(())
+    }
+}
+
 /// The law uses the integrated intensity of the common pre-batch memory.
 /// Each channel's marked count measure is Poisson on the shared left-limit
 /// support. The next memory receives all excitations at the covered endpoint.
@@ -111,7 +156,9 @@ impl Memory {
         batch: &CoveredBatch,
     ) -> Result<f64> {
         let counts = mark_counts(batch.marks.iter().map(|(channel, mark)| (*channel, mark)));
-        self.observe_batch_counts(law, features, context, batch.start, batch.end, &counts)
+        let (likelihood, _) =
+            self.observe_batch_counts(law, features, context, batch.start, batch.end, &counts)?;
+        Ok(likelihood)
     }
 
     fn observe_batch_counts(
@@ -122,7 +169,7 @@ impl Memory {
         start: f64,
         end: f64,
         counts: &MarkCounts,
-    ) -> Result<f64> {
+    ) -> Result<(f64, Forecast)> {
         if start != self.time {
             return Err("covered batch does not begin at the filtered endpoint".into());
         }
@@ -140,7 +187,7 @@ impl Memory {
             }
         }
         *self = next;
-        Ok(likelihood)
+        Ok((likelihood, forecast))
     }
 }
 
@@ -197,6 +244,7 @@ pub(in crate::joint) fn nll<const N: usize>(
     warmup: &[ExactEvent],
     origin_events: &[ExactEvent],
     batches: &[PreparedBatch],
+    mut calibration: Option<&mut CountCalibration>,
 ) -> Result<[f64; N]> {
     let mut states = Vec::with_capacity(N);
     for law in laws {
@@ -210,12 +258,15 @@ pub(in crate::joint) fn nll<const N: usize>(
     let mut features = initial_features;
     let mut nll = [0.0; N];
     for batch in batches {
-        for ((law, memory, context), total) in states.iter_mut().zip(&mut nll) {
-            let ll = memory.observe_batch_counts(
+        for (index, ((law, memory, context), total)) in states.iter_mut().zip(&mut nll).enumerate() {
+            let (ll, forecast) = memory.observe_batch_counts(
                 law, features, context, batch.start, batch.end, &batch.counts,
             )?;
             if batch.end > score_after {
                 *total -= ll;
+                if index == 0 && let Some(calibration) = calibration.as_deref_mut() {
+                    calibration.observe(&batch.counts, &forecast)?;
+                }
             }
         }
         if let Some(next) = batch.features_after.as_deref() {

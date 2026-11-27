@@ -212,6 +212,9 @@ pub struct HawkesFit {
     /// Time-rescaling of the held-out superposed process: compensator
     /// increments between events are Exp(1) under the fitted law.
     pub holdout_calibration: Option<super::statistics::Calibration>,
+    /// Predictable count and empty-batch diagnostics on held-out covered intervals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_batch_calibration: Option<super::hawkes::batch::CountCalibration>,
     pub note: String,
 }
 fn logit(p: f64) -> f64 {
@@ -382,6 +385,7 @@ fn fit_hawkes_observations(
         holdout_log_likelihood: None,
         holdout_poisson_log_likelihood: None,
         holdout_calibration: None,
+        holdout_batch_calibration: None,
         note: note.into(),
     };
     if batch_endpoints.is_none() && request.windows.iter().any(|window| {
@@ -510,6 +514,7 @@ fn fit_hawkes_observations(
                     [p], part.window.start, part.window.start, &part.initial_features,
                     &part.warmup, &part.events[..part.origin_event_count],
                     &batches[..part.training_batch_count],
+                    None,
                 )?[0]
             } else {
                 super::hawkes::exact_nll_covariates(
@@ -531,6 +536,7 @@ fn fit_hawkes_observations(
     let fit = minimize(&start, &request.options, |x| train_nll(&decode(x)?))?;
     let parameters = decode(&fit.parameters)?;
     let holdout_events: usize = holdout().map(|part| part.events.len() - part.training_end).sum();
+    let mut batch_calibration = super::hawkes::batch::CountCalibration::default();
     let (holdout_ll, poisson_ll, calibration) = if holdout_events == 0
         && (batch_endpoints.is_none() || holdout().next().is_none())
     {
@@ -555,6 +561,7 @@ fn fit_hawkes_observations(
                 let [fitted_nll, reference_nll] = super::hawkes::batch::nll(
                     [&parameters, &poisson], h.window.start, h.split, &h.initial_features,
                     &h.warmup, &h.events[..h.origin_event_count], batches,
+                    Some(&mut batch_calibration),
                 )?;
                 fitted_ll -= fitted_nll;
                 reference_ll -= reference_nll;
@@ -596,6 +603,7 @@ fn fit_hawkes_observations(
         holdout_log_likelihood: holdout_ll,
         holdout_poisson_log_likelihood: poisson_ll,
         holdout_calibration: calibration,
+        holdout_batch_calibration: (batch_calibration.batches > 0).then_some(batch_calibration),
         note: if batch_endpoints.is_some() {
             "common-left marked Poisson batch likelihood on explicit covered boundaries"
         } else {
