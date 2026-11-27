@@ -79,20 +79,20 @@ pub enum Nonlinear {
         cache: HawkesMarkCache,
     },
 }
-/// Mark support and mark probability of one `HawkesMark` term under its own
-/// context. Neither depends on the state, yet a hazard row is evaluated for
-/// every successor of every visited branch; each evaluation used to repeat
-/// the bounded mark mass of every channel twice. The cache is bound to the
-/// parameter allocation it was computed from and is never serialized, so it
-/// changes no value, error or model identity.
+/// State-independent support and probability of one marked intensity.
 #[derive(Debug, Clone, Default)]
-pub struct HawkesMarkCache(
-    std::sync::OnceLock<(
-        super::shared::Shared<super::hawkes::Parameters>,
-        Result<Vec<bool>>,
-        Result<f64>,
-    )>,
-);
+pub struct HawkesMarkCache(std::sync::OnceLock<CachedHawkesMark>);
+
+#[derive(Debug, Clone)]
+struct CachedHawkesMark {
+    parameters: super::shared::Shared<super::hawkes::Parameters>,
+    channel: usize,
+    mark: Option<super::hawkes::Mark>,
+    context: super::hawkes::MarkContext,
+    support: Result<bool>,
+    probability: Result<f64>,
+}
+
 impl HawkesMarkCache {
     fn get(
         &self,
@@ -100,7 +100,7 @@ impl HawkesMarkCache {
         channel: usize,
         mark: Option<&super::hawkes::Mark>,
         context: &super::hawkes::MarkContext,
-    ) -> (Result<Vec<bool>>, Result<f64>) {
+    ) -> (Result<bool>, Result<f64>) {
         let compute = || {
             let masses = context.support_masses(parameters);
             let probability = match mark {
@@ -109,14 +109,29 @@ impl HawkesMarkCache {
                 }),
                 None => Ok(1.0),
             };
-            (masses.map(|masses| masses.into_iter().map(|mass| mass > 0.0).collect()), probability)
+            let support = masses.and_then(|masses| {
+                masses.get(channel).map(|&mass| mass > 0.0)
+                    .ok_or_else(|| "missing Hawkes mark support".into())
+            });
+            (support, probability)
         };
-        let (bound, enabled, probability) = self.0.get_or_init(|| {
-            let (enabled, probability) = compute();
-            (parameters.clone(), enabled, probability)
+        let cached = self.0.get_or_init(|| {
+            let (support, probability) = compute();
+            CachedHawkesMark {
+                parameters: parameters.clone(),
+                channel,
+                mark: mark.cloned(),
+                context: context.clone(),
+                support,
+                probability,
+            }
         });
-        if bound.same(parameters) {
-            (enabled.clone(), probability.clone())
+        if cached.parameters.same(parameters)
+            && cached.channel == channel
+            && cached.mark.as_ref() == mark
+            && cached.context.bounds == context.bounds
+        {
+            (cached.support.clone(), cached.probability.clone())
         } else {
             compute()
         }
@@ -227,11 +242,7 @@ impl Affine {
                     let enabled = enabled?;
                     let rate = super::hawkes::public_channel_rate(parameters, memory, features, *channel)?;
                     let probability = probability?;
-                    if !enabled
-                        .get(*channel)
-                        .copied()
-                        .ok_or("missing Hawkes mark support")?
-                    {
+                    if !enabled {
                         0.0
                     } else {
                         weight * rate * probability
