@@ -122,6 +122,12 @@ impl AggTrade {
             .scaled(scale)
             .and_then(|n| i64::try_from(n).map_err(|_| "overflow".into()))
     }
+    pub(crate) fn normal_quantity_atoms(&self, scale: u8) -> Result<Option<i64>> {
+        self.normal_quantity.map(|quantity| {
+            quantity.scaled(scale)
+                .and_then(|atoms| i64::try_from(atoms).map_err(|_| "overflow".into()))
+        }).transpose()
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticker {

@@ -4977,7 +4977,7 @@ impl State {
                 {
                     return Err("public trade identifier regression".into());
                 }
-                if trade.price <= 0 || trade.quantity <= 0 {
+                if !trade.valid_amount() {
                     return Err("invalid public trade amount".into());
                 }
                 // Trade feed evidence only: account health is unaffected.
@@ -4985,7 +4985,7 @@ impl State {
             }
             Event::HistoricalPublicTrade(trade) => {
                 self.clock(trade.receive_ns)?;
-                if trade.price <= 0 || trade.quantity <= 0 {
+                if !trade.valid_amount() {
                     return Err("invalid historical public trade amount".into());
                 }
                 // Kept in the WAL for conditional reconstruction; never

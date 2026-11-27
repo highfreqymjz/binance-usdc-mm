@@ -26,6 +26,9 @@ pub struct PublicTrade {
     pub side: i8,
     pub price: i64,
     pub quantity: i64,
+    /// Exchange-reported aggregate quantity excluding RPI executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_quantity: Option<i64>,
     pub receive_ns: u64,
     /// The venue's individual trade ids the aggregate covers (Binance
     /// aggTrade `f`, `l`). Endpoints identify executions; an interior ID
@@ -34,12 +37,17 @@ pub struct PublicTrade {
     pub trade_ids: Option<(u64, u64)>,
 }
 impl PublicTrade {
+    pub(crate) fn valid_amount(&self) -> bool {
+        self.price > 0
+            && self.quantity > 0
+            && self.normal_quantity.is_none_or(|quantity| (0..=self.quantity).contains(&quantity))
+    }
+
     pub(crate) fn native_range(&self) -> Result<(u64, u64)> {
         self.trade_ids
             .filter(|(first, last)| {
                 first <= last
-                    && self.price > 0
-                    && self.quantity > 0
+                    && self.valid_amount()
                     && matches!(self.side, -1 | 1)
             })
             .ok_or_else(|| "invalid canonical aggregate trade payload".into())

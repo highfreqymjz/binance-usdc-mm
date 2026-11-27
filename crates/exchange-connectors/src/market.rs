@@ -128,6 +128,7 @@ impl MarketAdapter {
             side: if trade.buyer_is_maker { -1 } else { 1 },
             price: trade.price_atoms(self.book.units.price_decimals)?,
             quantity: trade.quantity_atoms(self.book.units.quantity_decimals)?,
+            normal_quantity: trade.normal_quantity_atoms(self.book.units.quantity_decimals)?,
             receive_ns,
             trade_ids: Some((trade.first_trade_id, trade.last_trade_id)),
         })

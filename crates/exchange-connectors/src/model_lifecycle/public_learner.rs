@@ -954,6 +954,7 @@ impl PublicState {
         contract: &str,
         instrument: &str,
         time_origin_ns: u64,
+        lot: i64,
     ) -> Result<(Self, Recovery)> {
         let saved = evidence_checkpoint::read_state::<Self>(directory, SNAPSHOT, checkpoint)?;
         let checkpoint_loaded = saved.is_some();
@@ -988,6 +989,10 @@ impl PublicState {
                         !matches!(trade.side, -1 | 1)
                             || trade.price_atoms <= 0
                             || trade.lots <= 0
+                            || trade.normal_quantity_atoms.is_some_and(|quantity| {
+                                trade.lots.checked_mul(lot)
+                                    .is_none_or(|total| !(0..=total).contains(&quantity))
+                            })
                     })
                 {
                     return Err("public checkpoint window contains an invalid receipt or native mark".into());
@@ -1524,6 +1529,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         &contract,
         &instrument,
         policy.time_origin_ns,
+        config.binding.contract.units().lot,
     )?;
     let mut recovered_candidate_lineage = false;
     if let Some((sequence, hash, _)) = &current.position {

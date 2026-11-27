@@ -494,6 +494,8 @@ pub struct PublicTradeMark {
     pub price_atoms: i64,
     pub side: i8,
     pub lots: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_quantity_atoms: Option<i64>,
 }
 impl PublicTradeMark {
     pub(crate) fn hawkes_kind(self) -> Result<EventKind> {
@@ -647,6 +649,7 @@ impl Assembler {
                         price_atoms: trade.price,
                         side: trade.side,
                         lots: trade.quantity / lot,
+                        normal_quantity_atoms: trade.normal_quantity,
                     })
                 } else {
                     None
