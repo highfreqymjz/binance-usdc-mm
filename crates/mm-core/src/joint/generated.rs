@@ -3330,12 +3330,7 @@ pub fn joint_seed_from_state(
 ) -> Result<(crate::joint::belief_qvi::JointPosterior, Vec<CatalogState>)> {
     use crate::joint::belief_qvi::{JointBranch, JointPosterior, ThetaMeasure};
     if state.orders.values().any(|o| !o.order.terminal)
-        || state.commands.values().any(|c| {
-            !matches!(
-                c.status,
-                CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
-            )
-        })
+        || state.pending_commands().next().is_some()
     {
         return Err(
             "RequiresCausalRefilter: live orders or unresolved commands are hidden execution state; refilter the installation lineage"

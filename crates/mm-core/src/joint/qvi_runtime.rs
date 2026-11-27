@@ -3122,7 +3122,7 @@ impl Artifact {
         let mandate = &state.config.mandate;
         let active = state.orders.values().filter(|order| !order.order.terminal);
         let exposure = crate::orders::exposure_of(state.ledger.position, active.map(|o| &o.order));
-        let unsent_maker = state.commands.values().any(|intent| {
+        let unsent_maker = state.pending_commands().any(|(_, intent)| {
             matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)
                 && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
         });

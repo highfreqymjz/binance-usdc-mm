@@ -1,6 +1,5 @@
 //! Observed account wealth across one fixed-T inventory cycle in the Core WAL.
 use super::{Action, Event, Result, State, action_id, controller};
-use mm_core::engine::CommandStatus;
 use mm_core::joint::{qvi::{ConditionedBellmanBudget, cell_enclosure::Interval}, qvi_runtime::Proposal};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -324,16 +323,10 @@ fn freeze_pair(before: &State, proposal: &Proposal) -> Result<Option<FrozenPair>
     }))
 }
 
-fn command_settled(status: CommandStatus) -> bool {
-    matches!(status, CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned)
-}
-
 pub(super) fn flat_and_settled(state: &State) -> bool {
     state.position_confirmed
-        && state.ledger.position == 0
+        && state.session_settled()
         && state.ledger.missing_fees() == 0
-        && state.orders.values().all(|order| order.order.terminal)
-        && state.commands.values().all(|intent| command_settled(intent.status))
         && state.venue_sweep.open_algo_orders == Some(0)
 }
 
@@ -566,8 +559,7 @@ impl Replay {
                 exact_marked_trading_wealth: Some(before.ledger.exact_trading_wealth(mark.0, money_decimals)?),
                 open_orders: before.orders.iter()
                     .filter_map(|(&id, order)| (!order.order.terminal).then_some(id)).collect(),
-                unresolved_commands: before.commands.iter()
-                    .filter_map(|(&id, intent)| (!command_settled(intent.status)).then_some(id)).collect(),
+                unresolved_commands: before.pending_commands().map(|(id, _)| id).collect(),
             })
         };
         let (exact_start_cash, factor) = before.ledger.exact_trading_cash_ratio(

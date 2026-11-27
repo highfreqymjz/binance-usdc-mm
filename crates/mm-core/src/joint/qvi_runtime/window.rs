@@ -601,25 +601,12 @@ fn check_root_prefixes(
     let keep_refusal = core.check_risk(now_ns).err();
     let prefix_breach = prefix_risk.is_some_and(|risk| risk.lower > 0.0);
     let live_orders = core.orders.values().any(|order| !order.order.terminal);
-    let unresolved = |intent: &crate::engine::Intent| {
-        matches!(
-            intent.status,
-            CommandStatus::Waiting
-                | CommandStatus::Prepared
-                | CommandStatus::Attempted
-                | CommandStatus::Unknown
-        )
-    };
-    let pending_maker = core.commands.values().any(|intent| {
-        unresolved(intent)
-            && matches!(
-                intent.command.action,
-                Action::Post { .. } | Action::Amend { .. }
-            )
+    let pending_maker = core.pending_commands().any(|(_, intent)| {
+        matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
     });
     let outstanding = core.ledger.position != 0
         || live_orders
-        || core.commands.values().any(unresolved)
+        || core.pending_commands().next().is_some()
         || core.has_unsettled_terminal_reports()
         || !policy.exit().resolved(current)?;
     let protection_due = (core.protective_cancel_ttl_ns.is_some()

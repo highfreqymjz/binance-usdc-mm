@@ -8377,7 +8377,7 @@ impl Engine {
         if let Some(cancel_ttl_ns) = self.state.protective_cancel_ttl_ns {
             // Withdraw dependent unsent Maker children even when their parent
             // still awaits reconciliation. Venue obligations remain live.
-            if let Some((id, _)) = self.state.commands.iter().find(|(_, intent)| {
+            if let Some((id, _)) = self.state.pending_commands().find(|(_, intent)| {
                 matches!(
                     intent.status,
                     CommandStatus::Waiting | CommandStatus::Prepared
@@ -8386,7 +8386,7 @@ impl Engine {
                     Action::Post { .. } | Action::Amend { .. }
                 )
             }) {
-                return Ok(Work::Withdraw { command_id: *id });
+                return Ok(Work::Withdraw { command_id: id });
             }
             // Keep cancellation progressing even when a different order
             // needs reconciliation. Never cancel a target with pending work.
