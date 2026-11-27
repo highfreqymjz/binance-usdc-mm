@@ -1224,6 +1224,18 @@ impl ReleaseBuild {
     }
 }
 
+/// Canonical market evidence that is momentarily absent or older than the
+/// release's freshness bound (after a reconnect, or while a stream lags).
+pub const MARKET_STATE_UNAVAILABLE: &str = "canonical market state unavailable";
+pub const MARKET_EVIDENCE_STALE: &str = "canonical market evidence outside release freshness";
+
+/// The market observations a joint frame or prior needs are missing, not
+/// contradicted: an observation gap the posterior is frozen across and
+/// re-formed after (final design §12), never a model fault.
+pub fn market_evidence_unavailable(error: &str) -> bool {
+    error == MARKET_STATE_UNAVAILABLE || error == MARKET_EVIDENCE_STALE
+}
+
 fn checked_reference<'a>(
     state: &'a State,
     now_ns: u64,
@@ -1233,7 +1245,7 @@ fn checked_reference<'a>(
     let book_invalid = state.book.invalid.is_some()
         || state.system_health.as_ref().is_some_and(|health| !health.book.is_usable(state.clock_ns));
     if book_invalid || state.book.coverage.is_none() || now_ns < state.clock_ns {
-        return Err("canonical market state unavailable".into());
+        return Err(MARKET_STATE_UNAVAILABLE.into());
     }
     support.check(state)?;
     let reference = state
@@ -1246,7 +1258,7 @@ fn checked_reference<'a>(
         .ok_or("official mark evidence missing")?;
     for received in [state.book.receive_ns, reference.receive_ns, mark.receive_ns] {
         if received > now_ns || now_ns - received > maximum_market_age_ns {
-            return Err("canonical market evidence outside release freshness".into());
+            return Err(MARKET_EVIDENCE_STALE.into());
         }
     }
     Ok(reference)
