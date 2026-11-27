@@ -283,7 +283,7 @@ impl JointKernel<'_> {
                     return Ok(transition);
                 }
                 if matches!(coordinate_law, ReceivedCoordinateLaw::Anchored) {
-                    let (log_likelihood, omitted_odds) =
+                    let (log_likelihood, omitted_odds, common_density) =
                         self.anchor_visible(&mut transition.posterior, flow, observed)?;
                     transition.log_likelihood += log_likelihood;
                     self.refresh_known_quote_edges(&mut transition.posterior)?;
@@ -292,34 +292,35 @@ impl JointKernel<'_> {
                         "visible coordinates: Gaussian moment law of the endpoint atoms, tick-cell and density likelihood",
                     );
                     // A reported tick cell's likelihood is a probability, at
-                    // most 1 on every path, the omitted ones included: with
-                    // only tick axes observed the omitted odds are carried
-                    // through that bound against the represented evidence
-                    // exp(log_likelihood), and this conditioning's own
-                    // omission (odds against the same retained mass) is
-                    // added. A density axis (unbounded likelihood) leaves
-                    // the bound unknown.
-                    let cells_only = observed.iter().all(|(axis, _)| self.observation.tick_axes.contains(axis));
-                    transition.support_projection = match transition.support_projection {
-                        Some(mut projection) if cells_only && log_likelihood.is_finite() => {
+                    // most 1 on every path, the omitted ones included; the
+                    // density of the other axes is the same on every path
+                    // when their law is (`common_density`). Then the
+                    // omitted odds are carried through that bound against
+                    // the represented evidence exp(log_likelihood), and this
+                    // conditioning's own omission (odds against the same
+                    // retained mass) is added. A density axis whose law can
+                    // differ on an omitted path leaves the bound unknown.
+                    transition.support_projection = match (transition.support_projection, common_density) {
+                        (Some(mut projection), Some(density)) if log_likelihood.is_finite() && density.is_finite() => {
                             let evidence = log_likelihood.exp();
                             let retained = Interval { lower: (evidence * (1.0 - 16.0 * f64::EPSILON)).max(0.0), upper: evidence * (1.0 + 16.0 * f64::EPSILON) };
-                            projection.reweight(Some(1.0), Interval::point(0.0), retained, 0.0)?;
+                            let bound = density.exp() * (1.0 + 16.0 * f64::EPSILON);
+                            projection.reweight(Some(bound), Interval::point(0.0), retained, 0.0)?;
                             if let Some(odds) = projection.upper_odds.as_mut() {
                                 *odds = Interval::point(*odds).add(Interval::point(omitted_odds))?.upper;
                             }
                             Some(projection)
                         }
-                        Some(mut projection) => {
+                        (Some(mut projection), _) => {
                             projection.upper_odds = None;
                             Some(projection)
                         }
-                        None if omitted_odds > 0.0 => {
+                        (None, _) if omitted_odds > 0.0 => {
                             let mut projection = JointSupportProjection::start(&transition.posterior)?;
                             projection.upper_odds = Some(omitted_odds);
                             Some(projection)
                         }
-                        None => None,
+                        (None, _) => None,
                     };
                     if let Some(projection) = transition.support_projection {
                         transition.operator_error.escaped_tail = Some(projection.probability_upper()?);
@@ -687,11 +688,19 @@ impl JointKernel<'_> {
             };
             let escaped = point_escape.add(continuous_escape)?;
             let mass_interval = retained.add(escaped)?;
+            // Observed silence kills the omitted paths at least at the public
+            // trade rate their shared memory implies (no hidden public sweep
+            // in the omitted mass): a tighter bound on their survival than 1.
+            let survival_upper = if !unobserved && support.as_ref().is_none_or(|p| !p.hidden_public_escape) {
+                self.model.public_survival_upper(self.law, &next, flow, dt)?
+            } else {
+                1.0
+            };
             if let Some(projection) = &mut support {
-                projection.advance(escaped, retained, approximation)?;
+                projection.advance(escaped, retained, approximation, survival_upper)?;
             } else if escaped.upper > 0.0 || approximation > 0.0 {
                 let mut projection = JointSupportProjection::start(&posterior)?;
-                projection.advance(escaped, retained, approximation)?;
+                projection.advance(escaped, retained, approximation, survival_upper)?;
                 support = Some(projection);
             }
             // An uncovered interval's sweeps are hidden: its omitted mass can

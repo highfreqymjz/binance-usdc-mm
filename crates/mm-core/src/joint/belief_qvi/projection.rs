@@ -1225,12 +1225,19 @@ impl JointSupportProjection {
         Ok(upper.clamp(0.0, 1.0))
     }
 
-    pub(super) fn advance(&mut self, escaped: Interval, retained: Interval, approximation: f64) -> Result<()> {
+    /// One propagation step. `survival_upper` bounds the omitted paths'
+    /// probability of this step's evidence (1 when nothing better is known;
+    /// for observed silence, the public-trade survival their shared Hawkes
+    /// memory implies, `Model::public_survival_upper`).
+    pub(super) fn advance(&mut self, escaped: Interval, retained: Interval, approximation: f64, survival_upper: f64) -> Result<()> {
+        if !(survival_upper > 0.0) || survival_upper > 1.0 {
+            return Err("invalid omitted-path survival bound".into());
+        }
         // Each finite point row permits at most one new public notification.
         self.public_count_ceiling = self
             .public_count_ceiling
             .and_then(|count| count.checked_add(1));
-        self.reweight(Some(1.0), escaped, retained, approximation)
+        self.reweight(Some(survival_upper), escaped, retained, approximation)
     }
 
     pub(super) fn reweight(

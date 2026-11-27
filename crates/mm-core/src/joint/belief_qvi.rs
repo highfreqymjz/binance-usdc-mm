@@ -6101,6 +6101,44 @@ impl Model {
         Ok(())
     }
 
+    /// Upper bound on the probability that a state sharing the represented
+    /// Hawkes memory and covariates (any hidden hypothesis or execution
+    /// phase) sees no public trade over `dt`: exp(-dt * lambda_min), lambda_min
+    /// the smallest total public FIFO intensity over the represented states
+    /// at the step's end times the smallest intensity scale. With no public
+    /// event inside a covered step the memory only decays, so the endpoint
+    /// intensity is a lower bound over the step. 1 without a FIFO law.
+    pub(super) fn public_survival_upper(
+        &self,
+        law: &JointLaw,
+        endpoint: &JointPosterior,
+        flow: &str,
+        dt: f64,
+    ) -> Result<f64> {
+        let Some(params) = law.fifo.as_ref().filter(|p| p.flow == flow) else { return Ok(1.0) };
+        if !dt.is_finite() || dt < 0.0 {
+            return Err("invalid public survival interval".into());
+        }
+        let scale = if law.intensity_scales.is_empty() {
+            1.0
+        } else {
+            law.intensity_scales.iter().fold(f64::INFINITY, |m, s| m.min(*s))
+        };
+        let mut minimum = f64::INFINITY;
+        for branch in &endpoint.branches {
+            let mut total = 0.0;
+            for field in &params.rates {
+                total += nonnegative_joint(field.at(&branch.state.coordinates)?)?;
+            }
+            minimum = minimum.min(total);
+        }
+        if !minimum.is_finite() || !(scale >= 0.0) {
+            return Ok(1.0);
+        }
+        let exposure = minimum * scale * dt * (1.0 - 16.0 * f64::EPSILON);
+        Ok((-exposure.max(0.0)).exp().min(1.0) * (1.0 + 16.0 * f64::EPSILON)).map(|v| v.min(1.0))
+    }
+
     /// Upper bound on a received public trade's event density over states
     /// that share the represented Hawkes memory and covariates but may have
     /// any hidden hypothesis and execution phase:
