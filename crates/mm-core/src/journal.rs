@@ -1673,35 +1673,9 @@ impl Journal {
         self.next = next;
         Ok(sequence)
     }
-    /// Acquire the execution fence before reading, and keep it for the entire
-    /// writer lifetime. An incomplete or corrupt tail is never silently repaired.
-    pub fn resume(path: &Path, max_record: usize) -> Result<(Self, Vec<Record>)> {
-        let mut records = Vec::new();
-        let journal = Self::resume_with(path, max_record, |record| {
-            records.push(Record {
-                sequence: record.sequence,
-                previous_hash: record.previous_hash,
-                payload: record.payload.clone(),
-                frame_hash: record.frame_hash,
-            });
-            Ok(())
-        })?;
-        Ok((journal, records))
-    }
     /// Resume under the writer lock without retaining historical payloads.
-    /// The visitor runs after each record has passed chain/checksum validation;
-    /// rejecting a header or record never grants a writable journal.
-    pub fn resume_with(
-        path: &Path,
-        max_record: usize,
-        visit: impl FnMut(&Record) -> Result<()>,
-    ) -> Result<Self> {
-        Self::resume_with_policy(path, max_record, TailPolicy::Strict, visit).map(|(j, _)| j)
-    }
-    /// As `resume_with`, with an explicit decision for an incomplete final
-    /// frame. The file is modified only under `RepairTorn`, only after every
-    /// complete record validated and the visitor accepted it, and only after
-    /// the dropped bytes are durable in `quarantine/` next to the journal.
+    /// A torn tail is quarantined and truncated only after the complete chain
+    /// and visitor validate, and only under `TailPolicy::RepairTorn`.
     pub fn resume_with_policy(
         path: &Path,
         max_record: usize,
@@ -1818,9 +1792,6 @@ impl Journal {
             torn: None,
             done: false,
         })
-    }
-    pub fn read(path: &Path, max_record: usize) -> Result<Vec<Record>> {
-        Self::reader(path, max_record)?.collect()
     }
 }
 /// Best effort: records already accepted reach the disk when the writer goes

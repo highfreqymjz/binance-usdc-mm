@@ -507,7 +507,7 @@ impl AsyncDispatch {
             .get(&id)
             .ok_or("missing durable command")?
             .command;
-        let wire = prepare(binding, engine.state(), command)?;
+        let wire = binding.venue.execution_adapter().prepare(binding, engine.state(), command)?;
         let increasing = matches!(command.action, Action::Post { .. } | Action::Amend { .. });
         if increasing && watchdog.is_none() {
             return Err(crate::watchdog::WATCHDOG_UNAVAILABLE.into());

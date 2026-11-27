@@ -6,7 +6,6 @@
 //! A value enclosure carries no path-risk or live execution certificate.
 use super::{EngineState, JointExitPolicy, JointPosterior, qvi};
 use crate::Result;
-use crate::engine::CommandStatus;
 use crate::joint::belief_qvi::{FlowSpec, enclosure::FieldEnclosure};
 use qvi::cell_enclosure::Interval;
 
@@ -47,21 +46,13 @@ pub(super) fn core_has_no_exit_targets(core: &EngineState, now_ns: u64) -> bool 
         return false;
     };
     core.position_confirmed
-        && core.ledger.position == 0
         && now_ns < health.private_valid_until_ns
         && core
             .venue_sweep
             .algo_checked_ns
             .is_some_and(|t| health.observed_ns <= t && t <= now_ns)
         && core.venue_sweep.open_algo_orders == Some(0)
-        && core.orders.values().all(|order| order.order.terminal)
-        && !core.has_unsettled_terminal_reports()
-        && core.commands.values().all(|intent| {
-            matches!(
-                intent.status,
-                CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
-            )
-        })
+        && core.session_settled()
 }
 
 /// Enclose the pathwise wealth increment for a command-free wait through T.
@@ -225,16 +216,13 @@ fn pathwise_zero_jump_wealth(flow: &FlowSpec, points: &[Interval], axes: &[usize
 /// accrual and terminal policy are the same ones used by the live value bound.
 /// This requires invariant physical resources, independently of expected PnL.
 /// Unknown history cannot acquire a clear prefix from a flat account snapshot.
+/// The caller must establish that Core has no exit targets.
 pub(super) fn flat_path_risk_bound(
     policy: &JointExitPolicy<'_>,
     core: &EngineState,
     state: &JointPosterior,
-    now_ns: u64,
 ) -> Result<Option<Interval>> {
     use crate::risk::PathRiskStatus;
-    if !core_has_no_exit_targets(core, now_ns) {
-        return Ok(None);
-    }
     let Some(contract) = &policy.kernel.law.path_risk else {
         return Ok(None);
     };

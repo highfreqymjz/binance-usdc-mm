@@ -4,17 +4,16 @@ use super::*;
 use mm_core::engine::{Refilter, ScoredPosterior};
 use mm_core::journal::{Journal, ReadPosition};
 
-const SCORE_VERSION: u32 = 4;
-const RESUME: &str = "score-resume-v4.json.gz";
-const RESUME_KEY: &str = "score-resume-key.json";
+const SCORE_VERSION: u32 = 5;
+const RESUME: &str = "score-resume-v5.json.gz";
+const RESUME_KEY: &str = "score-resume-key-v5.json";
 
-const SCORE: &str = "score-request.json";
-const DONE: &str = "score-response.json";
-const POSTERIOR: &str = "score-posterior-v4.json.gz";
+const SCORE: &str = "score-request-v5.json";
+const DONE: &str = "score-response-v5.json";
+const POSTERIOR: &str = "score-posterior-v5.json.gz";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ScoreRequest {
-    #[serde(default)]
     score_version: u32,
     contract: String,
     artifact: String,
@@ -77,8 +76,7 @@ struct ResumePoint<S> {
     request: ScoreRequest,
     core: S,
     position: ReadPosition,
-    #[serde(default)]
-    requests_ready: Option<[bool; 2]>,
+    requests_ready: [bool; 2],
 }
 
 pub(super) struct Scorer {
@@ -186,10 +184,7 @@ impl ReplayState {
         {
             return Err("score resume identity mismatch".into());
         }
-        let Some(readiness) = point.requests_ready else {
-            return Ok(None);
-        };
-        restore_replay_request_readiness(&mut point.core, readiness);
+        restore_replay_request_readiness(&mut point.core, point.requests_ready);
         let posterior = evidence_checkpoint::read_state(directory, POSTERIOR, &key)?
             .ok_or("missing score resume posterior")?;
         filter.accept_scored(posterior, point.request.cut.0, point.core.clone())?;
@@ -262,7 +257,7 @@ impl ReplayState {
             return Err("challenger replay cut or epoch mismatch".into());
         }
         let position = position.ok_or("challenger replay lacks its WAL position")?;
-        let requests_ready = Some(replay_request_readiness(&core));
+        let requests_ready = replay_request_readiness(&core);
         let posterior = filter.scored_posterior()?;
         let resume_key = directory.join(RESUME_KEY);
         clear_control_file(&resume_key)?;

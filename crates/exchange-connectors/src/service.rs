@@ -111,6 +111,7 @@ pub fn validate_sweep_response(response: &Response) -> Result<()> {
 /// inputs; every
 /// budget debit, raw response and completion remains on the engine writer.
 pub(crate) struct WriteAuthority {
+    pub kind: Kind,
     pub path: std::path::PathBuf,
     pub owner: String,
     pub term: u64,
@@ -207,7 +208,12 @@ impl AsyncReads {
         self.completed_id
     }
     pub fn write_pending(&self) -> bool {
-        self.pending.iter().any(|p| p.kind == Kind::Deadman)
+        self.pending_write_kind().is_some()
+    }
+    pub fn pending_write_kind(&self) -> Option<Kind> {
+        self.pending.iter().find_map(|pending| {
+            (!pending.kind.is_query()).then_some(pending.kind)
+        })
     }
     #[allow(clippy::too_many_arguments)]
     pub fn poll(
@@ -266,7 +272,7 @@ impl AsyncReads {
                 Ok(result) => result,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     let pending = &mut self.pending[slot];
-                    if pending.kind == Kind::Deadman
+                    if !pending.kind.is_query()
                         && std::time::Instant::now() >= pending.completion_deadline
                     {
                         let _ = pending.permit.compare_exchange(
@@ -288,7 +294,7 @@ impl AsyncReads {
                         // renewal loss: the worker can still own authority.
                         // The driver fails into its independent takeover path.
                         return Err(
-                            "deadman worker exceeded its bounded completion deadline".into()
+                            "protective service worker exceeded its bounded completion deadline".into()
                         );
                     }
                     return Err(READ_PENDING.into());
@@ -333,7 +339,7 @@ impl AsyncReads {
                         && (200..300).contains(&response.status)
                         && serde_json::from_slice::<serde_json::Value>(&response.body)
                             .is_ok_and(|v| v["result"] != "error" && v.get("error").is_none());
-                    if pending.kind != Kind::Deadman || !complete {
+                    if pending.kind.is_query() || !complete {
                         engine.apply(Event::ServiceResult {
                             id: pending.id,
                             evidence_hash: complete.then(|| hash(&response.body)),
@@ -386,8 +392,8 @@ impl AsyncReads {
                 .last_service_id
                 .checked_add(1)
                 .ok_or("service id overflow")?;
-            let kind = if write.is_some() {
-                Kind::Deadman
+            let kind = if let Some(proof) = &write {
+                proof.kind
             } else {
                 Kind::QueryWeighted {
                     weight: crate::binance_request_load::request_weight(wire)?,
@@ -468,7 +474,7 @@ impl AsyncReads {
                             let final_now = proof.clock.now_ns()?;
                             let final_sample = proof.clock.fencing_sample()?;
                             if final_now < now
-                                || health_deadline.is_none_or(|end| {
+                                || health_deadline.is_some_and(|end| {
                                     final_now.checked_add(timeout_ns).is_none_or(|t| t >= end)
                                 })
                                 || final_sample.epoch != guard.lease.epoch
@@ -480,7 +486,7 @@ impl AsyncReads {
                                         t >= guard.lease.valid_until_ns.min(protector_deadline)
                                     })
                             {
-                                return Err("deadman final write window expired".into());
+                                return Err("protective service final write window expired".into());
                             }
                             Some(guard)
                         } else {
@@ -513,7 +519,7 @@ impl AsyncReads {
             };
             // An attempt still pending in the journal (a deferred query
             // attempt) is staged until `launch` has made it durable; a
-            // durable one (every deadman attempt) starts at once.
+            // durable one (every protective write) starts at once.
             let staged = if engine.pending_records() > 0 {
                 Some(Box::new(worker) as Box<dyn FnOnce() + Send>)
             } else {

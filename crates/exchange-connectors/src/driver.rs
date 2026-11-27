@@ -7,10 +7,11 @@ use crate::{
     session::Session,
 };
 use mm_core::{
-    engine::Engine,
+    engine::{Engine, Work},
     fencing::{Authority, ClockSample},
     handoff::MonotonicClock,
     request_budget::TimeRange,
+    service::Kind,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1072,6 +1073,113 @@ impl Driver {
             }
         }
     }
+    fn poll_protection(
+        &mut self,
+        engine: &mut Engine,
+        session: &Session,
+        kind: Kind,
+        time: TimeRange,
+        timestamp: u64,
+    ) -> Result<crate::session::Step> {
+        let countdown = engine.state().config.safety_policy.countdown_ms;
+        let wire = match kind {
+            Kind::Deadman => crate::service::deadman_request(&session.binding, countdown)?,
+            Kind::CancelAllOrders => crate::service::sweep_request(&session.binding, false)?,
+            Kind::CancelAllAlgoOrders => crate::service::sweep_request(&session.binding, true)?,
+            _ => return Err("invalid protective service task".into()),
+        };
+        let proof = crate::service::WriteAuthority {
+            kind,
+            path: self.config.authority.clone(),
+            owner: self.config.owner.clone(),
+            term: self.term,
+            maximum_bytes: self.maximum_bytes,
+            clock: self.clock.clone(),
+            watchdog: if kind == Kind::Deadman { self.watchdog.clone() } else { None },
+        };
+        let options = DispatchOptions {
+            accounting_time: time,
+            maximum_admission_ns: self
+                .config
+                .maximum_admission_ms
+                .checked_mul(1_000_000)
+                .ok_or("admission overflow")?,
+            maximum_response_bytes: self.maximum_bytes,
+            authority: &self.authority,
+            owner: &self.config.owner,
+            term: self.term,
+            timestamp_ms: timestamp,
+        };
+        let before = self.protection.completed_id();
+        match self.protection.poll(
+            engine,
+            &session.binding,
+            &wire,
+            true,
+            &self.client,
+            &self.credentials,
+            options,
+            &mut self.clock,
+            Some(proof),
+        ) {
+            Ok(response) => {
+                let id = self.protection.completed_id().ok_or("protective service id missing")?;
+                let validation = if kind == Kind::Deadman {
+                    crate::service::validate_deadman_response(&session.binding, countdown, &response)
+                } else {
+                    crate::service::validate_sweep_response(&response)
+                };
+                if let Err(reason) = validation {
+                    engine.apply(mm_core::engine::Event::ServiceResult {
+                        id,
+                        evidence_hash: None,
+                    })?;
+                    return Err(reason);
+                }
+                let now_ns = self.clock.now_ns()?;
+                let evidence_hash = crate::hash(&response.body);
+                let event = if kind == Kind::Deadman {
+                    mm_core::engine::Event::ServiceRenewed {
+                        id,
+                        now_ns,
+                        countdown_ms: countdown,
+                        evidence_hash,
+                    }
+                } else {
+                    mm_core::engine::Event::VenueCancelled {
+                        id,
+                        algo: kind == Kind::CancelAllAlgoOrders,
+                        now_ns,
+                        evidence_hash,
+                    }
+                };
+                if let Err(reason) = engine.apply(event) {
+                    engine.apply(mm_core::engine::Event::ServiceResult { id, evidence_hash: None })?;
+                    if kind != Kind::Deadman {
+                        return Err(reason);
+                    }
+                    self.note_renewal_lost(engine, &reason);
+                }
+            }
+            Err(reason) if reason == crate::service::READ_PENDING => {}
+            Err(reason) if budget_refused(&reason) => {
+                let retry = self.clock.now_ns()?.checked_add(RENEWAL_RETRY_NS)
+                    .ok_or("protective service retry overflow")?;
+                if kind != Kind::Deadman {
+                    return Ok(crate::session::Step::NeedsEvidence(Work::WaitUntil { at_ns: retry }));
+                }
+                self.renewal_deferred_until_ns = retry;
+                self.note_renewal_lost(engine, &reason);
+            }
+            Err(reason) if kind == Kind::Deadman
+                && renewal_lost(engine, before, self.protection.completed_id()) =>
+            {
+                self.note_renewal_lost(engine, &reason);
+            }
+            Err(reason) => return Err(reason),
+        }
+        Ok(crate::session::Step::Progress)
+    }
     pub fn tick(
         &mut self,
         engine: &mut Engine,
@@ -1127,7 +1235,7 @@ impl Driver {
         if mutation_inflight {
             session.refresh_health(engine, now)?;
         }
-        if self.protection.write_pending()
+        if self.protection.pending_write_kind() == Some(Kind::Deadman)
             && (self.config.emergency_only
                 || !engine.state().halted.is_empty()
                 || !deadman_write_fits(
@@ -1247,7 +1355,7 @@ impl Driver {
         if !self.protection.write_pending() {
             session.refresh_health(engine, now)?;
         }
-        // A pending deadman holds this process's sending lock. Reacquiring
+        // A pending protective write holds this process's sending lock. Reacquiring
         // that lock would mistake our own valid write for watchdog failure;
         // no new request is admitted until its completion below is collected.
         let protection_pending = self.protection.write_pending();
@@ -1267,100 +1375,32 @@ impl Driver {
                 reason: "watchdog_unavailable".into(),
             })?;
         }
-        let renew = !self.account_observation
-            && (self.protection.write_pending()
-                || (watchdog_ready
-                    && now >= self.renewal_deferred_until_ns
-                    && matches!(
-                        engine.next_work(now, next_id)?,
-                        mm_core::engine::Work::RenewDeadman
-                    )
-                    && self.renewal_fits_health(engine, now)?));
-        if renew {
-            let countdown = engine.state().config.safety_policy.countdown_ms;
-            let wire = crate::service::deadman_request(&session.binding, countdown)?;
-            let proof = crate::service::WriteAuthority {
-                path: self.config.authority.clone(),
-                owner: self.config.owner.clone(),
-                term: self.term,
-                maximum_bytes: self.maximum_bytes,
-                clock: self.clock.clone(),
-                watchdog: self.watchdog.clone(),
-            };
-            let options = DispatchOptions {
-                accounting_time: time,
-                maximum_admission_ns: self
-                    .config
-                    .maximum_admission_ms
-                    .checked_mul(1_000_000)
-                    .ok_or("admission overflow")?,
-                maximum_response_bytes: self.maximum_bytes,
-                authority: &self.authority,
-                owner: &self.config.owner,
-                term: self.term,
-                timestamp_ms: timestamp,
-            };
-            let before = self.protection.completed_id();
-            match self.protection.poll(
-                engine,
-                &session.binding,
-                &wire,
-                true,
-                &self.client,
-                &self.credentials,
-                options,
-                &mut self.clock,
-                Some(proof),
-            ) {
-                Ok(response) => {
-                    if let Err(reason) = crate::service::validate_deadman_response(
-                        &session.binding,
-                        countdown,
-                        &response,
-                    ) {
-                        engine.apply(mm_core::engine::Event::ServiceResult {
-                            id: self.protection.completed_id().ok_or("deadman id missing")?,
-                            evidence_hash: None,
-                        })?;
-                        return Err(reason);
-                    }
-                    // No other mutation can run while protection is in flight;
-                    // its service id is retained independently of read work.
-                    let id = self.protection.completed_id().ok_or("deadman id missing")?;
-                    let renewed = engine.apply(mm_core::engine::Event::ServiceRenewed {
-                        id,
-                        now_ns: self.clock.now_ns()?,
-                        countdown_ms: countdown,
-                        evidence_hash: crate::hash(&response.body),
-                    });
-                    if let Err(reason) = renewed {
-                        // A matching receipt that came back after its
-                        // delivery budget is not a confirmation: lost.
-                        engine.apply(mm_core::engine::Event::ServiceResult {
-                            id,
-                            evidence_hash: None,
-                        })?;
-                        self.note_renewal_lost(engine, &reason);
-                    }
+        let protective_write = if self.account_observation {
+            None
+        } else if let Some(kind) = self.protection.pending_write_kind() {
+            Some(kind)
+        } else {
+            match engine.next_work(now, next_id)? {
+                Work::RenewDeadman
+                    if watchdog_ready
+                        && now >= self.renewal_deferred_until_ns
+                        && self.renewal_fits_health(engine, now)? =>
+                {
+                    Some(Kind::Deadman)
                 }
-                Err(reason) if reason == crate::service::READ_PENDING => {}
-                Err(reason) if budget_refused(&reason) => {
-                    // The request budget had no room: nothing was recorded or
-                    // sent (`Engine::apply` is atomic). A skipped renewal, the
-                    // safe direction, retried after a short pause.
-                    self.renewal_deferred_until_ns = now
-                        .checked_add(RENEWAL_RETRY_NS)
-                        .ok_or("renewal retry overflow")?;
-                    self.note_renewal_lost(engine, &reason);
+                Work::CancelAllVenue { algo }
+                    if cfg!(feature = "live-orders")
+                        && !engine.state().commands.keys().any(|id| {
+                            engine.state().safety_sendable(*id, now)
+                        }) =>
+                {
+                    Some(if algo { Kind::CancelAllAlgoOrders } else { Kind::CancelAllOrders })
                 }
-                Err(reason) => {
-                    if !renewal_lost(engine, before, self.protection.completed_id()) {
-                        return Err(reason);
-                    }
-                    self.note_renewal_lost(engine, &reason);
-                }
+                _ => None,
             }
-            return Ok(crate::session::Step::Progress);
+        };
+        if let Some(kind) = protective_write {
+            return self.poll_protection(engine, session, kind, time, timestamp);
         }
         // Safe exit outranks recovery: a prepared cancel/reduce is sent, and
         // the kernel's next emergency step is journaled, before account reads.

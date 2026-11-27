@@ -3260,7 +3260,7 @@ impl State {
         })
     }
 
-    fn session_settled(&self) -> bool {
+    pub(crate) fn session_settled(&self) -> bool {
         self.ledger.position == 0
             && self.orders.values().all(|o| o.order.terminal)
             && !self.has_unsettled_terminal_reports()

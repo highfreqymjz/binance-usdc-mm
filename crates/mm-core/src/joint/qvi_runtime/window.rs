@@ -838,8 +838,9 @@ fn root_comparison(
             None
         }
     };
+    let core_has_no_exit_targets = continuation_bound::core_has_no_exit_targets(core, now_ns);
     let settled_prefix = match booked_operating_wealth_change_18 {
-        Some(booked) if continuation_bound::core_has_no_exit_targets(core, now_ns)
+        Some(booked) if core_has_no_exit_targets
             && policy.exit().resolved(rooted)?
             && core.check_exact_joint_support().is_ok() =>
         {
@@ -858,10 +859,11 @@ fn root_comparison(
                 .div_positive(Interval { lower: scale.lower, upper: scale.upper })
         })
         .transpose()?;
-    let flat_path_risk = if current.known_mode == rooted.known_mode
+    let flat_path_risk = if core_has_no_exit_targets
+        && current.known_mode == rooted.known_mode
         && current.known_coordinates == rooted.known_coordinates
     {
-        match continuation_bound::flat_path_risk_bound(&policy.exit(), core, current, now_ns) {
+        match continuation_bound::flat_path_risk_bound(&policy.exit(), core, current) {
             Ok(risk) => risk,
             Err(reason) => {
                 policy
@@ -877,7 +879,7 @@ fn root_comparison(
     };
     let exact_root = budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
     let command_free_maker_is_zero = budget.is_some()
-        && continuation_bound::core_has_no_exit_targets(core, now_ns)
+        && core_has_no_exit_targets
         && continuation_bound::flat_wait_wealth(&policy.exit(), rooted).is_ok_and(|bound| {
             bound.is_some()
         });
@@ -1228,14 +1230,8 @@ fn paired_decision(
     }
     let selectable = ranked.iter().map(|(candidate, _)| candidate.action.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    let winner = ranked_maker_action(&ranked, |row| {
-        if observation_only {
-            row.represented_maker_notional
-        } else {
-            row.conditioned_maker_notional
-        }
-    });
-    if !observation_only && ranked.len() > 1
+    let winner = ranked_maker_action(&ranked, |row| row.conditioned_maker_notional);
+    if ranked.len() > 1
         && ranked.iter().any(|(row, _)| row.conditioned_maker_notional.is_none())
     {
         policy.root_omissions.borrow_mut().diagnostics

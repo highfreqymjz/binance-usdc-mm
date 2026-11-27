@@ -7,7 +7,7 @@ use crate::{
     rest::{Client, Query},
     stream::{self, Options, Record},
 };
-use mm_core::{contracts::Capabilities, engine::State, joint::control::Command};
+use mm_core::{engine::State, joint::control::Command};
 
 #[derive(Debug, Clone, Default)]
 pub struct BinanceAdapter;
@@ -38,15 +38,5 @@ impl ExecutionAdapter for BinanceAdapter {
         client_id: Option<&str>,
     ) -> Result<(WireRequest, bool)> {
         adapter::query_request(self.key(), binding, client, query, client_id)
-    }
-    fn capabilities(&self, binding: &Binding) -> Result<Capabilities> {
-        adapter::validate_binding(self.key(), binding)?;
-        Ok(Capabilities {
-            post_only: true,
-            cancel: true,
-            amend_loses_priority: true,
-            reduce_only_limit: true,
-            reduce_only_market: true,
-        })
     }
 }

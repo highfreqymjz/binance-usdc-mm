@@ -2779,6 +2779,8 @@ pub(crate) fn run_stoppable(
                         .checked_add(wait)
                         .ok_or("shutdown deadline overflow")?,
                 );
+                eprintln!("shutdown requested at core sequence {}, grace_ms={}",
+                    engine.state().sequence, wait.as_millis());
             }
             if let Some(deadline) = shutdown_deadline {
                 clean_shutdown = shutdown_is_clean(
@@ -3858,7 +3860,9 @@ pub(crate) fn run_stoppable(
     status_stop.store(true, Ordering::Relaxed);
     drop(budget_rx);
     drop(rx);
+    let shutdown_teardown_started = Instant::now();
     let report = (|| -> Result<Report> {
+        eprintln!("shutdown: joining {} stream workers", workers.len());
         for worker in workers {
             if worker.join().is_err() {
                 return Err("stream worker panicked".into());
@@ -3875,6 +3879,8 @@ pub(crate) fn run_stoppable(
         watch.observe(&runlog, engine.state(), engine.state().clock_ns);
         alert_watch.observe(&alerts, engine.state());
         // Final order state transitions and stop-exit records are evidence too.
+        eprintln!("shutdown: committing final evidence, elapsed_ms={}",
+            shutdown_teardown_started.elapsed().as_millis());
         let learning_flushed =
             flush_learning(&mut engine, &mut learning, &mut learning_failure, true);
         if learning_flushed.is_err() {
@@ -3923,6 +3929,8 @@ pub(crate) fn run_stoppable(
             },
         })
     })();
+    eprintln!("shutdown: finishing archive and diagnostics, elapsed_ms={}",
+        shutdown_teardown_started.elapsed().as_millis());
     compressor.finish();
     latency.flush(&runlog);
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);

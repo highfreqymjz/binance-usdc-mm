@@ -310,6 +310,20 @@ pub(super) fn evaluate(
                 *maker = maker.add(probability.mul(represented_maker_notional(&state)?)?)?;
             }
 
+            let settled = state.time >= business_end && policy.exit().resolved(&state)?;
+            let flat_gain = if state.time < business_end {
+                continuation_bound::flat_wait_wealth(&policy.exit(), &state)?
+            } else {
+                None
+            };
+            if settled || flat_gain.is_some() {
+                // A certified leaf contributes its own value without a
+                // successor fingerprint or a slot in the expansion budget.
+                let value = leaf(policy, &state, settled, flat_gain)?;
+                nodes[index].add_successor(&value, probability)?;
+                continue;
+            }
+
             if ordinal < options.maximum_outcomes {
                 let key = (next_depth, last_review, controller::fingerprint(&state)?);
                 if let Some(&child) = successors.get(&key) {
@@ -327,13 +341,7 @@ pub(super) fn evaluate(
                 }
             }
 
-            let settled = state.time >= business_end && policy.exit().resolved(&state)?;
-            let flat_gain = if state.time < business_end {
-                continuation_bound::flat_wait_wealth(&policy.exit(), &state)?
-            } else {
-                None
-            };
-            nodes[index].add_successor(&leaf(policy, &state, settled, flat_gain)?, probability)?;
+            nodes[index].add_successor(&leaf(policy, &state, false, None)?, probability)?;
         }
         pending[first_pending..].reverse();
     }

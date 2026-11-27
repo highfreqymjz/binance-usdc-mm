@@ -9,7 +9,7 @@ use crate::{
     rest::{Client, Query},
     stream::{Options, Record},
 };
-use mm_core::{contracts::Capabilities, engine::State, joint::control::Command};
+use mm_core::{engine::State, joint::control::Command};
 use std::fmt;
 
 pub trait ExecutionAdapter: Send + Sync + fmt::Debug {
@@ -29,7 +29,6 @@ pub trait ExecutionAdapter: Send + Sync + fmt::Debug {
         query: Query,
         client_id: Option<&str>,
     ) -> Result<(WireRequest, bool)>;
-    fn capabilities(&self, binding: &Binding) -> Result<Capabilities>;
 }
 
 /// Shared binding guard, used before any protocol or network operation.

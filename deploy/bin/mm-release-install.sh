@@ -51,6 +51,19 @@ def require_stopped():
     ], check=True, capture_output=True, text=True)
     if result.stdout.strip():
         raise ValueError('stop/reconcile all mm units before switching: ' + result.stdout.strip())
+    # A failed unit can still have processes after systemd times out stopping it.
+    unit_pattern = re.compile(r'mm-(real|watchdog|shadow|learner)@[^/]+\.service')
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            memberships = (process / 'cgroup').read_text().splitlines()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        for membership in memberships:
+            for group in membership.split(':', 2)[-1].split('/'):
+                if unit_pattern.fullmatch(group):
+                    raise ValueError(f'stop/reconcile {group} before switching, PID {process.name} remains')
 
 def enabled_instances(template):
     prefix = template + '@'
