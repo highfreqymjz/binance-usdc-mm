@@ -5675,18 +5675,8 @@ impl State {
                 self.activate_ready(*now_ns)?;
             }
             Event::CompleteSession => {
-                if self.ledger.position != 0
-                    || self.orders.values().any(|o| !o.order.terminal)
-                    || self.commands.values().any(|i| {
-                        !matches!(
-                            i.status,
-                            CommandStatus::Confirmed
-                                | CommandStatus::Rejected
-                                | CommandStatus::Abandoned
-                        )
-                    })
-                {
-                    return Err("session has unresolved inventory or commands".into());
+                if !self.session_settled() {
+                    return Err("session has unresolved inventory, orders or commands".into());
                 }
                 self.healthy(self.clock_ns)?;
                 self.continuous = None;
