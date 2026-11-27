@@ -4,6 +4,16 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+type MarkCounts = BTreeMap<(usize, i64, i64), usize>;
+
+fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCounts {
+    let mut counts = BTreeMap::new();
+    for (channel, mark) in marks {
+        *counts.entry((channel, mark.quantity, mark.offset)).or_insert(0) += 1;
+    }
+    counts
+}
+
 /// Complete contents of one covered interval (previous endpoint, end].
 /// Even an empty record requires coverage from the caller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,7 +41,7 @@ impl Forecast {
         &self,
         law: &Parameters,
         context: &MarkContext,
-        counts: &BTreeMap<(usize, i64, i64), usize>,
+        counts: &MarkCounts,
     ) -> Result<f64> {
         let mut ll = self.log_empty_probability();
         for (&(channel, quantity, offset), &count) in counts {
@@ -99,32 +109,23 @@ impl Memory {
         context: &MarkContext,
         batch: &CoveredBatch,
     ) -> Result<f64> {
-        self.observe_batch_marks(
-            law,
-            features,
-            context,
-            batch.end,
-            batch.marks.iter().map(|(channel, mark)| (*channel, mark)),
-        )
+        let counts = mark_counts(batch.marks.iter().map(|(channel, mark)| (*channel, mark)));
+        self.observe_batch_counts(law, features, context, batch.end, &counts)
     }
 
-    fn observe_batch_marks<'a>(
+    fn observe_batch_counts(
         &mut self,
         law: &Parameters,
         features: &[f64],
         context: &MarkContext,
         end: f64,
-        marks: impl IntoIterator<Item = (usize, &'a Mark)>,
+        counts: &MarkCounts,
     ) -> Result<f64> {
         let forecast = self.batch_forecast(law, features, context, end)?;
-        let mut counts = BTreeMap::new();
-        for (channel, mark) in marks {
-            *counts.entry((channel, mark.quantity, mark.offset)).or_insert(0usize) += 1;
-        }
-        let likelihood = forecast.log_probability(law, context, &counts)?;
+        let likelihood = forecast.log_probability(law, context, counts)?;
         let mut next = self.clone();
         next.advance(law, end)?;
-        for ((channel, quantity, _), count) in counts {
+        for (&(channel, quantity, _), &count) in counts {
             let gain = law.channels[channel].excitation_strength(quantity)? * count as f64;
             for (memory, beta) in next.h[channel].iter_mut().zip(&law.beta) {
                 *memory += beta * gain;
@@ -138,10 +139,11 @@ impl Memory {
     }
 }
 
-/// Score contiguous certified intervals. Mark and covariate updates at the
-/// right endpoint are applied only after the interval probability.
-pub(in crate::joint) fn nll(
-    law: &Parameters,
+/// Score contiguous certified intervals on a common observation path. Each law
+/// evolves its own memory. Marks and covariates at the right endpoint are
+/// applied only after scoring the interval.
+pub(in crate::joint) fn nll<const N: usize>(
+    laws: [&Parameters; N],
     model_start: f64,
     score_after: f64,
     initial_features: &[f64],
@@ -149,25 +151,32 @@ pub(in crate::joint) fn nll(
     events: &[ExactEvent],
     endpoints: &[f64],
     covariates: &[(f64, Vec<f64>)],
-) -> Result<f64> {
-    let mut memory = warmed_memory(law, model_start, warmup)?;
-    let context = MarkContext { bounds: vec![None; law.channels.len()] };
+) -> Result<[f64; N]> {
+    let mut states = Vec::with_capacity(N);
     let mut event_index = events.partition_point(|event| event.time == model_start);
-    for event in &events[..event_index] {
-        memory.excite(law, event.channel, &event.mark)?;
+    for law in laws {
+        let mut memory = warmed_memory(law, model_start, warmup)?;
+        for event in &events[..event_index] {
+            memory.excite(law, event.channel, &event.mark)?;
+        }
+        let context = MarkContext { bounds: vec![None; law.channels.len()] };
+        states.push((law, memory, context));
     }
     let mut features = initial_features;
     let mut next_covariate = 0;
-    let mut nll = 0.0;
+    let mut nll = [0.0; N];
     for &end in endpoints {
         let after = event_index + events[event_index..].partition_point(|event| event.time <= end);
-        if events[event_index..after].iter().any(|event| event.time != end) {
+        let batch = &events[event_index..after];
+        if batch.iter().any(|event| event.time != end) {
             return Err("trade mark does not belong to an explicit batch endpoint".into());
         }
-        let marks = events[event_index..after].iter().map(|event| (event.channel, &event.mark));
-        let ll = memory.observe_batch_marks(law, features, &context, end, marks)?;
-        if end > score_after {
-            nll -= ll;
+        let counts = mark_counts(batch.iter().map(|event| (event.channel, &event.mark)));
+        for ((law, memory, context), total) in states.iter_mut().zip(&mut nll) {
+            let ll = memory.observe_batch_counts(law, features, context, end, &counts)?;
+            if end > score_after {
+                *total -= ll;
+            }
         }
         event_index = after;
         while let Some((time, next)) = covariates.get(next_covariate) {
@@ -178,7 +187,7 @@ pub(in crate::joint) fn nll(
             next_covariate += 1;
         }
     }
-    if event_index != events.len() || !nll.is_finite() {
+    if event_index != events.len() || nll.iter().any(|total| !total.is_finite()) {
         return Err("batch fit did not cover its event sequence".into());
     }
     Ok(nll)

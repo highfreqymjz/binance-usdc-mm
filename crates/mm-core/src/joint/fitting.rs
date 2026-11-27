@@ -487,9 +487,9 @@ fn fit_hawkes_observations(
             let nll = if let Some(ends) = part.batch_endpoints {
                 let split = ends.partition_point(|end| *end <= part.split);
                 super::hawkes::batch::nll(
-                    p, part.window.start, part.window.start, &part.initial_features,
+                    [p], part.window.start, part.window.start, &part.initial_features,
                     &part.warmup, training_events, &ends[..split], &part.training_changes,
-                )?
+                )?[0]
             } else {
                 super::hawkes::exact_nll_covariates(
                     p, &part.initial_features, part.window.start, part.split,
@@ -532,14 +532,12 @@ fn fit_hawkes_observations(
         for h in holdout() {
             if let Some(ends) = h.batch_endpoints {
                 let changes = h.window.changes(h.window.start, h.window.end);
-                let nll = |parameters: &Parameters| {
-                    super::hawkes::batch::nll(
-                        parameters, h.window.start, h.split, &h.initial_features,
-                        &h.warmup, &h.events, ends, &changes,
-                    )
-                };
-                fitted_ll -= nll(&parameters)?;
-                reference_ll -= nll(&poisson)?;
+                let [fitted_nll, reference_nll] = super::hawkes::batch::nll(
+                    [&parameters, &poisson], h.window.start, h.split, &h.initial_features,
+                    &h.warmup, &h.events, ends, &changes,
+                )?;
+                fitted_ll -= fitted_nll;
+                reference_ll -= reference_nll;
                 continue;
             }
             // Events exactly at the cutoff update memory as unscored origin events.
