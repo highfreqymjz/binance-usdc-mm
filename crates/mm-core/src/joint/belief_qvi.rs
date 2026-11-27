@@ -2429,7 +2429,7 @@ pub enum CommandEffect {
 pub enum JointCommandIdentity {
     Canonical(u64),
     Planned {
-        action: String,
+        action: std::sync::Arc<str>,
         index: usize,
         sequence: u64,
     },
@@ -2537,7 +2537,7 @@ pub struct JointExecutionInitial {
 pub enum JointOrderIdentity {
     Canonical(super::market::OrderKey),
     Planned {
-        action: String,
+        action: std::sync::Arc<str>,
         slot: usize,
         sequence: u64,
         generation: u64,
