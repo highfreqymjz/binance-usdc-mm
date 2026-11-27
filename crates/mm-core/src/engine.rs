@@ -1789,10 +1789,12 @@ impl State {
         }
         proposal.check_modeled_continuation(artifact, self, posterior)?;
         if let Some(comparison) = &proposal.decision.error_report.root_comparison
-            && comparison.operating_opening_sha256
+            && (comparison.operating_opening_sha256
                 != self.committed_operating_opening_sha256(proposal.now_ns)?
+                || comparison.booked_operating_wealth_change_18
+                    != self.booked_operating_wealth_change_18(proposal.now_ns).ok().flatten())
         {
-            return Err("economic proposal differs from the committed operating opening".into());
+            return Err("economic proposal differs from the committed operating wealth cut".into());
         }
         Ok(())
     }
