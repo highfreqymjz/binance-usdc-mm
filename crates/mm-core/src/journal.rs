@@ -12,7 +12,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -1036,7 +1036,7 @@ pub struct Journal {
     /// First sequence of the active segment.
     active_first: u64,
     /// Retained segments before the active one.
-    sealed: Vec<Sealed>,
+    sealed: VecDeque<Sealed>,
     /// Bytes kept beside the journal on its behalf (checkpoints), counted
     /// against the byte budget with the segments.
     companion_bytes: u64,
@@ -1156,7 +1156,7 @@ impl Journal {
             active,
             active_bytes,
             active_first,
-            sealed,
+            sealed: sealed.into(),
             companion_bytes: 0,
             archive_notes: Vec::new(),
         }
@@ -1282,7 +1282,8 @@ impl Journal {
     /// the operator's to ship or delete. Resume and readers start the chain
     /// again at the first retained continuation segment.
     pub fn archive_sealed(&mut self, keep: usize) -> Result<Vec<PathBuf>> {
-        let movable = self.sealed.iter().filter(|s| s.index > 0).count();
+        let movable = self.sealed.len()
+            - usize::from(self.sealed.front().is_some_and(|segment| segment.index == 0));
         self.archive_oldest(movable.saturating_sub(keep))
     }
     /// Move to `archive/` every sealed continuation segment whose records all
@@ -1311,13 +1312,8 @@ impl Journal {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
-        let movable: Vec<_> = self
-            .sealed
-            .iter()
-            .filter(|s| s.index > 0)
-            .map(|s| s.index)
-            .collect();
-        let count = count.min(movable.len());
+        let position = usize::from(self.sealed.front().is_some_and(|segment| segment.index == 0));
+        let count = count.min(self.sealed.len().saturating_sub(position));
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -1336,13 +1332,8 @@ impl Journal {
         }
         let mut moved = Vec::new();
         // Oldest first, so a crash leaves a contiguous retained run.
-        for index in movable.into_iter().take(count) {
-            let position = self
-                .sealed
-                .iter()
-                .position(|s| s.index == index)
-                .ok_or("sealed segment missing")?;
-            let Sealed { path, bytes, .. } = self.sealed[position].clone();
+        for _ in 0..count {
+            let Sealed { index, path, bytes, .. } = self.sealed[position].clone();
             let name = archive.join(path.file_name().ok_or("segment without a name")?);
             let target = if name.symlink_metadata().is_err() {
                 std::fs::rename(&path, &name).map_err(err)?;
@@ -1380,7 +1371,7 @@ impl Journal {
             };
             sync_directory(&archive)?;
             sync_directory(&parent)?;
-            self.sealed.remove(position);
+            let _ = self.sealed.remove(position);
             self.bytes_written -= bytes;
             self.durable.2 -= bytes;
             moved.push(target);
@@ -1420,7 +1411,7 @@ impl Journal {
         std::fs::rename(&temporary, &path).map_err(err)?;
         sync_directory(directory(&path))?;
         let previous = segment_path(&self.path, self.active);
-        self.sealed.push(Sealed {
+        self.sealed.push_back(Sealed {
             index: self.active,
             path: previous,
             bytes: self.active_bytes,
