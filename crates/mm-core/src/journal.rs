@@ -804,21 +804,12 @@ pub struct RecordReader {
 }
 /// Physical position immediately after a verified frame. The logical cut is
 /// stored by the consumer together with its state and authenticated on resume.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadPosition {
     segment: u64,
     offset: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frame_start: Option<u64>,
-}
-
-impl ReadPosition {
-    /// Equality of both physical frame boundaries.
-    pub fn same_cut(self, other: Self) -> bool {
-        self.segment == other.segment
-            && self.offset == other.offset
-            && self.frame_start == other.frame_start
-    }
 }
 
 impl RecordReader {
@@ -1033,6 +1024,7 @@ pub struct Journal {
     active: u64,
     /// Logical size of the active segment, including pending frames.
     active_bytes: u64,
+    last_frame_start: Option<u64>,
     /// First sequence of the active segment.
     active_first: u64,
     /// Retained segments before the active one.
@@ -1127,7 +1119,7 @@ impl Journal {
         max_record: usize,
         path: PathBuf,
         anchor: Option<File>,
-        (active, active_bytes, active_first): (u64, u64, u64),
+        (active, active_bytes, active_first, last_frame_start): (u64, u64, u64, Option<u64>),
         sealed: Vec<Sealed>,
     ) -> Self {
         let bytes = sealed.iter().map(|s| s.bytes).sum::<u64>() + active_bytes;
@@ -1155,6 +1147,7 @@ impl Journal {
             segment_bytes: None,
             active,
             active_bytes,
+            last_frame_start,
             active_first,
             sealed: sealed.into(),
             companion_bytes: 0,
@@ -1206,7 +1199,7 @@ impl Journal {
             max_record,
             path.to_path_buf(),
             Some(anchor),
-            (0, SEGMENT_HEADER, next),
+            (0, SEGMENT_HEADER, next, None),
             Vec::new(),
         ))
     }
@@ -1214,6 +1207,22 @@ impl Journal {
     /// accepted (pending ones included).
     pub fn head(&self) -> (u64, [u8; 32]) {
         (self.next, self.hash)
+    }
+    /// The current writer's most recent committed frame in the active segment.
+    pub(crate) fn committed_position(&self) -> Result<ReadPosition> {
+        let frame_start = self
+            .last_frame_start
+            .filter(|_| {
+                self.durable.0 == self.next
+                    && self.durable.1 == self.hash
+                    && self.durable.3 == self.active_bytes
+            })
+            .ok_or("journal head lacks a committed frame bookmark")?;
+        Ok(ReadPosition {
+            segment: self.active,
+            offset: self.active_bytes,
+            frame_start: Some(frame_start),
+        })
     }
     /// Share only this writer's retained log with the instance's reader group.
     /// Open each ordinary segment itself before changing its mode.
@@ -1421,6 +1430,7 @@ impl Journal {
         self.active = index;
         self.active_first = self.next;
         self.active_bytes = SEGMENT_HEADER;
+        self.last_frame_start = None;
         self.bytes_written += SEGMENT_HEADER;
         self.durable = (self.next, self.hash, self.bytes_written, self.active_bytes);
         self.poisoned = false;
@@ -1641,6 +1651,7 @@ impl Journal {
         self.hash = hash;
         self.appended += resulting_bytes - self.bytes_written;
         self.bytes_written = resulting_bytes;
+        self.last_frame_start = Some(self.active_bytes);
         self.active_bytes += frame;
         self.next = next;
         Ok(sequence)
@@ -1681,7 +1692,7 @@ impl Journal {
                 max_record,
                 path.to_path_buf(),
                 scan.anchor,
-                (active, scan.offset, scan.first),
+                (active, scan.offset, scan.first, scan.frame_start),
                 scan.sealed,
             ),
             repaired,

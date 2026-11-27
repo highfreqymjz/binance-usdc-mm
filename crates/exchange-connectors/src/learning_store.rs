@@ -3,6 +3,7 @@
 //! an exact file watermark. Recovery scans only the current bounded segment
 //! and subsequent segments. I/O failures never silently reset pending labels.
 use crate::Result;
+use mm_core::learning::MAX_PENDING_MARKOUTS;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,7 +15,6 @@ use std::{
 pub const MAXIMUM_FILE_BYTES: u64 = 64 << 20;
 pub const MAXIMUM_TOTAL_BYTES: u64 = 16 << 30;
 const MAXIMUM_INDEX_BYTES: u64 = 64 << 20;
-const MAXIMUM_PENDING_TRADES: usize = 65_536;
 const MAXIMUM_FILES: usize = 65_536;
 mod segment;
 pub use segment::{CompactionReport, compact};
@@ -227,7 +227,7 @@ impl PendingIndex {
         {
             return Err("learning index lacks canonical Core coverage".into());
         }
-        if self.trades.len() > MAXIMUM_PENDING_TRADES {
+        if self.trades.len() > MAX_PENDING_MARKOUTS {
             return Err("learning pending-trade capacity exceeded".into());
         }
         for t in self.trades.values() {
@@ -318,7 +318,7 @@ impl PendingIndex {
                     }
                     return Ok(()); // Repeated confirmations do not restart maturity.
                 }
-                if self.trades.len() >= MAXIMUM_PENDING_TRADES {
+                if self.trades.len() >= MAX_PENDING_MARKOUTS {
                     return Err("learning pending-trade capacity exceeded".into());
                 }
                 self.trades.insert(id, incoming);

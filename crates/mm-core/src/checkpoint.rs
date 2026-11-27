@@ -59,6 +59,28 @@ pub struct Header {
     pub requests_ready: [bool; 2],
     /// Required current state schema; no absent-field historical decoding.
     pub state_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) learning: Option<LearningCheckpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LearningCheckpoint {
+    pub derivation: u32,
+    pub position: crate::journal::ReadPosition,
+    pub pending: Vec<crate::learning::PendingMarkout>,
+}
+
+impl LearningCheckpoint {
+    pub(crate) const DERIVATION: u32 = 1;
+}
+
+impl Header {
+    pub(crate) fn has_current_learning(&self) -> bool {
+        self.learning
+            .as_ref()
+            .is_some_and(|learning| learning.derivation == LearningCheckpoint::DERIVATION)
+    }
 }
 /// Why a checkpoint cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +183,15 @@ pub fn list(journal: &Path) -> Result<Vec<(u64, PathBuf)>> {
 /// Serialize `state` as the checkpoint after record `sequence` with frame
 /// hash `chain_hash`. Refused unless the bytes decode back to the same state.
 pub fn encode(state: &State, sequence: u64, chain_hash: [u8; 32]) -> Result<Vec<u8>> {
+    encode_with_learning(state, sequence, chain_hash, None)
+}
+
+pub(crate) fn encode_with_learning(
+    state: &State,
+    sequence: u64,
+    chain_hash: [u8; 32],
+    learning: Option<LearningCheckpoint>,
+) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(state).map_err(err)?;
     let header = Header {
         version: VERSION,
@@ -171,6 +202,7 @@ pub fn encode(state: &State, sequence: u64, chain_hash: [u8; 32]) -> Result<Vec<
         state_sha256: hex(&Sha256::digest(&body)),
         requests_ready: ready(state),
         state_version: crate::engine::STATE_VERSION,
+        learning,
     };
     let head = serde_json::to_vec(&header).map_err(err)?;
     let mut bytes = Vec::with_capacity(body.len() + head.len() + 44);

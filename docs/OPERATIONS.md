@@ -98,7 +98,11 @@ In `core_checkpoint`, compare `public_learner_through`,
 `lifecycle_learner_through` and `pending_release_through` to identify the
 smallest inclusive consumer watermark. A configured worker without a usable
 cut reports zero. `archive_through` includes the oldest retained Core
-checkpoint and appears when the required number of checkpoints is ready.
+checkpoint and appears when the required number of checkpoints carries current
+learning anchors. Trader verifies that the durable learning watermark and
+pending labels match the checkpoint cut before writing the anchor. On restart,
+Trader checks the WAL suffix and the pending labels at the store's durable
+cursor. Checkpoints predating learning anchors still require the original WAL.
 A verification failure logs the reason in `core_checkpoint_failed` and uses
 zero as the consumer limit for that checkpoint. The same record shows
 `first_retained_sequence`, `retained_sealed_segments` and

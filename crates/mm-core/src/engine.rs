@@ -6298,7 +6298,7 @@ pub struct Engine {
     checkpoints: Option<CheckpointPolicy>,
     /// Checkpoints known to continue this chain, oldest first: the one resume
     /// started from and every one written since.
-    verified: Vec<(u64, PathBuf)>,
+    verified: Vec<VerifiedCheckpoint>,
     /// Journal head sequence and appended bytes at the last checkpoint.
     since: (u64, u64),
     /// Own-order learning evidence not yet drained (`crate::learning`):
@@ -6868,6 +6868,7 @@ pub struct CheckpointWork {
     state: Arc<State>,
     sequence: u64,
     hash: [u8; 32],
+    learning: crate::checkpoint::LearningCheckpoint,
     journal: PathBuf,
     maximum_bytes: Option<u64>,
     removed_temporaries: Vec<PathBuf>,
@@ -6880,11 +6881,21 @@ pub struct CheckpointFile {
     bytes: u64,
     removed_temporaries: Vec<PathBuf>,
 }
+struct VerifiedCheckpoint {
+    sequence: u64,
+    path: PathBuf,
+    learning: bool,
+}
 impl CheckpointWork {
     /// Encodes the state, verifies that it reads back as itself, and writes
     /// it durably as the checkpoint of its journal. Touches no kernel state.
     pub fn write(self) -> Result<CheckpointFile> {
-        let bytes = crate::checkpoint::encode(&self.state, self.sequence, self.hash)?;
+        let bytes = crate::checkpoint::encode_with_learning(
+            &self.state,
+            self.sequence,
+            self.hash,
+            Some(self.learning),
+        )?;
         if let Some(maximum) = self.maximum_bytes
             && bytes.len() as u64 > maximum
         {
@@ -7106,6 +7117,17 @@ impl Replay {
     fn covers(&self, sequence: u64) -> bool {
         self.base.is_some_and(|(base, _)| sequence <= base)
     }
+    fn resume_at(&self, cut: (u64, [u8; 32])) -> Self {
+        Self {
+            base: Some(cut),
+            state: self.state.clone(),
+            expected: self.expected,
+            linked: false,
+            replayed: 0,
+            mismatch: None,
+            target: false,
+        }
+    }
     fn validate_next(&mut self, record: &crate::journal::Record) -> Result<()> {
         if let Some((_, hash)) = self.base
             && !self.linked
@@ -7226,11 +7248,6 @@ impl Engine {
             taken_commands: 0,
         }
     }
-    /// Restores fills whose markouts had not all matured before a restart
-    /// (read back from the connector's evidence store).
-    pub fn restore_markouts(&mut self, pending: Vec<crate::learning::PendingMarkout>) {
-        self.markouts = pending;
-    }
     /// Drains the learning evidence of the commits since the last call.
     pub fn take_learning(&mut self) -> Vec<serde_json::Value> {
         std::mem::take(&mut self.learning)
@@ -7247,6 +7264,20 @@ impl Engine {
         let (sequence, hash) = self.journal_cut()?;
         Ok((sequence, crate::journal::hex(&hash)))
     }
+
+    fn verify_pending_markouts(
+        expected: &[crate::learning::PendingMarkout],
+        stored: &[crate::learning::PendingMarkout],
+    ) -> Result<()> {
+        let mut expected: Vec<_> = expected.iter().collect();
+        let mut stored: Vec<_> = stored.iter().collect();
+        expected.sort_by_key(|entry| entry.trade_id);
+        stored.sort_by_key(|entry| entry.trade_id);
+        if expected != stored {
+            return Err("learning pending labels disagree with canonical WAL".into());
+        }
+        Ok(())
+    }
     /// Recover only learning evidence missed after a verified durable cursor.
     /// This reuses canonical WAL application and never replays external sends.
     pub fn recover_learning<F>(
@@ -7254,25 +7285,61 @@ impl Engine {
         from: Option<(u64, &str)>,
         mut pending: Vec<crate::learning::PendingMarkout>,
         mut append: F,
-    ) -> Result<Vec<crate::learning::PendingMarkout>>
+    ) -> Result<()>
     where
         F: FnMut(&[serde_json::Value], u64, &str) -> Result<()>,
     {
         self.journal.commit()?;
         let start_sequence = from.map_or(0, |(sequence, _)| sequence);
-        // A state checkpoint does not contain the history of outstanding learning
-        // labels. Reconstruct it from the complete canonical chain before the
-        // sink is allowed to append any recovered records.
+        // Audit coverage and outstanding labels before the sink may append.
+        // Checkpoints with current learning evidence bound the audited prefix.
         let path = &self.path;
         let maximum = self.journal.maximum_record_bytes();
         let head = self.journal.head();
-        let open = || Journal::learning_reader(path, maximum, from.is_some());
-        let mut audit_reader = open()?;
-        let mut audit = Replay::scratch();
-        let mut reconstructed = Vec::new();
-        let mut verified_cursor = None;
         if from.is_none() && !pending.is_empty() {
             return Err("learning pending labels lack a durable cursor".into());
+        }
+        let anchor = if let Some(verified) = self
+            .verified
+            .iter()
+            .rev()
+            .find(|verified| verified.learning && verified.sequence <= start_sequence)
+        {
+            let mut checkpoint = crate::checkpoint::load(&verified.path)?;
+            if checkpoint.header.sequence != verified.sequence
+                || !checkpoint.header.has_current_learning()
+            {
+                return Err("verified checkpoint lost its current learning anchor".into());
+            }
+            let learning = checkpoint.header.learning.take().ok_or("missing learning anchor")?;
+            let cut = (checkpoint.header.sequence, checkpoint.chain_hash()?);
+            Some((Replay::from(checkpoint)?, learning, cut))
+        } else {
+            None
+        };
+        let bookmark = anchor.as_ref().map(|(_, learning, cut)| (learning.position, *cut));
+        let open = || {
+            if let Some((position, cut)) = bookmark {
+                Journal::reader_after_position(path, maximum, position, cut)
+            } else {
+                Journal::learning_reader(path, maximum, from.is_some())
+            }
+        };
+        let mut audit_reader = open()?;
+        let (mut audit, mut reconstructed) = match anchor {
+            Some((replay, learning, _)) => (replay, learning.pending),
+            None => (Replay::scratch(), Vec::new()),
+        };
+        let mut audit_predictor = crate::learning::PredictorMemo::default();
+        let mut verified_cursor = None;
+        if let Some((position, cut)) = bookmark
+            && cut.0 == start_sequence
+        {
+            if from.is_some_and(|(_, expected)| expected != crate::journal::hex(&cut.1)) {
+                return Err("learning cursor does not belong to the canonical WAL chain".into());
+            }
+            Self::verify_pending_markouts(&reconstructed, &pending)?;
+            verified_cursor = Some((audit.resume_at(cut), position, cut));
         }
         while let Some(row) = audit_reader.next() {
             let row = row?;
@@ -7303,7 +7370,14 @@ impl Engine {
                         return Err("learning archive lacks evidence of the markout derivation version; verify or replace the archive using a versioned storage contract".into());
                     }
                 }
-                let records = crate::learning::records(before, &event, after, &mut reconstructed);
+                let records = crate::learning::records_remembering(
+                    before,
+                    &event,
+                    after,
+                    &mut reconstructed,
+                    row.sequence,
+                    &mut audit_predictor,
+                );
                 if records
                     .iter()
                     .any(|record| record["kind"] == "learning_gap")
@@ -7318,51 +7392,44 @@ impl Engine {
                 if from.is_some_and(|(_, expected)| expected != crate::journal::hex(&hash)) {
                     return Err("learning cursor does not belong to the canonical WAL chain".into());
                 }
-                let mut expected_pending = reconstructed.clone();
-                let mut stored_pending = pending.clone();
-                expected_pending.sort_by_key(|entry| entry.trade_id);
-                stored_pending.sort_by_key(|entry| entry.trade_id);
-                if expected_pending != stored_pending {
-                    return Err("learning pending labels disagree with canonical WAL".into());
-                }
-                let replay = Replay {
-                    base: Some((row.sequence, hash)),
-                    state: audit.state.clone(),
-                    expected: audit.expected,
-                    linked: false,
-                    replayed: 0,
-                    mismatch: None,
-                    target: false,
-                };
-                verified_cursor = Some((replay, audit_reader.position(), (row.sequence, hash)));
+                Self::verify_pending_markouts(&reconstructed, &pending)?;
+                let cut = (row.sequence, hash);
+                verified_cursor = Some((audit.resume_at(cut), audit_reader.position(), cut));
             }
         }
         if (from.is_some() && verified_cursor.is_none()) || audit_reader.head() != head {
             return Err("learning recovery did not verify the complete canonical WAL".into());
         }
+        audit.finish(head)?;
         if verified_cursor
             .as_ref()
             .is_some_and(|(replay, _, _)| replay.expected == head.0)
         {
+            self.markouts = pending;
             self.learning.clear();
             self.learning_complete = true;
-            return Ok(pending);
+            return Ok(());
         }
-        drop(audit);
         drop(audit_reader);
-        let mut reader = open()?;
-        let mut replay = if let Some((replay, position, cut)) = verified_cursor {
-            if !reader.seek_after(position, cut)? {
-                return Err("verified learning cursor no longer retained".into());
-            }
-            replay
+        let (mut replay, mut reader) = if let Some((replay, position, cut)) = verified_cursor {
+            let reader = if bookmark.is_some() {
+                Journal::reader_after_position(path, maximum, position, cut)?
+            } else {
+                let mut reader = open()?;
+                if !reader.seek_after(position, cut)? {
+                    return Err("verified learning cursor no longer retained".into());
+                }
+                reader
+            };
+            (replay, reader)
         } else {
-            Replay::scratch()
+            (Replay::scratch(), open()?)
         };
         let mut batch = Vec::new();
         let mut batch_rows = 0usize;
         let mut batch_bytes = 0usize;
         let mut through = None;
+        let mut predictor = crate::learning::PredictorMemo::default();
         while let Some(row) = reader.next() {
             let row = row?;
             let before = replay.state.clone();
@@ -7371,7 +7438,14 @@ impl Engine {
             replay.apply_decoded(&row, &event)?;
             let records = if let (Some(before), Some(after)) = (before.as_ref(), replay.state.as_ref())
             {
-                crate::learning::records_at(before, &event, after, &mut pending, row.sequence)
+                crate::learning::records_remembering(
+                    before,
+                    &event,
+                    after,
+                    &mut pending,
+                    row.sequence,
+                    &mut predictor,
+                )
             } else {
                 Vec::new()
             };
@@ -7404,9 +7478,11 @@ impl Engine {
         if let Some((sequence, hash)) = through {
             append(&batch, sequence, &crate::journal::hex(&hash))?;
         }
+        pending.sort_by_key(|entry| entry.trade_id);
+        self.markouts = pending;
         self.learning.clear();
         self.learning_complete = true;
-        Ok(pending)
+        Ok(())
     }
     pub fn create(path: &Path, config: Config, max_record: usize) -> Result<Self> {
         let state = State::new(config.clone())?;
@@ -7500,12 +7576,20 @@ impl Engine {
     /// completes it with `checkpoint_finish_through` or `checkpoint_failed`. One
     /// checkpoint at a time: the caller begins the next only after it has
     /// finished or failed this one.
-    pub fn checkpoint_begin(&mut self) -> Result<CheckpointWork> {
+    pub fn checkpoint_begin(
+        &mut self,
+        learning_cut: (u64, &str),
+        pending: &[crate::learning::PendingMarkout],
+    ) -> Result<CheckpointWork> {
         self.journal.commit()?;
         let (next, hash) = self.journal.head();
         // A failed attempt waits one interval before the next.
         self.since = (next, self.journal.appended_bytes());
         let sequence = next.checked_sub(1).ok_or("empty core journal")?;
+        if learning_cut.0 != sequence || learning_cut.1 != crate::journal::hex(&hash) {
+            return Err("checkpoint learning watermark differs from the committed WAL head".into());
+        }
+        Self::verify_pending_markouts(&self.markouts, pending)?;
         // This engine holds the writer lock: no checkpoint of its own is in
         // progress, and an offline writer's temporary file is locked.
         let removed_temporaries = crate::checkpoint::remove_stale_temporaries(&self.path)?;
@@ -7513,6 +7597,11 @@ impl Engine {
             state: self.state.clone(),
             sequence,
             hash,
+            learning: crate::checkpoint::LearningCheckpoint {
+                derivation: crate::checkpoint::LearningCheckpoint::DERIVATION,
+                position: self.journal.committed_position()?,
+                pending: self.markouts.clone(),
+            },
             journal: self.path.clone(),
             maximum_bytes: self.checkpoints.map(|policy| policy.maximum_bytes),
             removed_temporaries,
@@ -7538,8 +7627,12 @@ impl Engine {
         } = file;
         let retained = self.checkpoints.map(|p| p.retained);
         self.update_companion_bytes()?;
-        self.verified.retain(|v| v.0 != sequence);
-        self.verified.push((sequence, path.clone()));
+        self.verified.retain(|v| v.sequence != sequence);
+        self.verified.push(VerifiedCheckpoint {
+            sequence,
+            path: path.clone(),
+            learning: true,
+        });
         // Without a policy (a manual call) nothing is retired: only a
         // configured retention may end the full-replay path.
         let Some(retained) = retained else {
@@ -7559,16 +7652,17 @@ impl Engine {
         };
         let keep = self.verified.len().saturating_sub(retained);
         self.verified.drain(..keep);
-        let oldest = self.verified[0].0;
+        let oldest_sequence = self.verified[0].sequence;
         let removed: Vec<PathBuf> = crate::checkpoint::list(&self.path)?
             .into_iter()
-            .filter(|(s, _)| *s < oldest)
+            .filter(|(s, _)| *s < oldest_sequence)
             .map(|(_, p)| p)
             .collect();
         crate::checkpoint::remove(&removed)?;
         self.update_companion_bytes()?;
-        let archive_through = (self.verified.len() >= retained)
-            .then_some(oldest.min(archive_through));
+        let archive_through = (self.verified.len() >= retained
+            && self.verified.iter().all(|verified| verified.learning))
+            .then_some(oldest_sequence.saturating_sub(1).min(archive_through));
         let archived = if let Some(limit) = archive_through {
             self.journal.archive_through(limit)
         } else {
@@ -7614,15 +7708,35 @@ impl Engine {
         let valid = self
             .verified
             .iter()
-            .filter(|(sequence, path)| {
-                *sequence >= covered
-                    && crate::checkpoint::load(path).is_ok_and(|c| c.header.sequence == *sequence)
+            .filter(|verified| {
+                verified.sequence >= covered
+                    && verified.learning
+                    && crate::checkpoint::load(&verified.path).is_ok_and(|checkpoint| {
+                        if checkpoint.header.sequence != verified.sequence
+                            || !checkpoint.header.has_current_learning()
+                        {
+                            return false;
+                        }
+                        let Some(learning) = &checkpoint.header.learning else {
+                            return false;
+                        };
+                        let Ok(hash) = checkpoint.chain_hash() else {
+                            return false;
+                        };
+                        Journal::verify_read_position(
+                            &self.path,
+                            self.journal.maximum_record_bytes(),
+                            learning.position,
+                            (verified.sequence, hash),
+                        )
+                        .is_ok()
+                    })
             })
             .count();
         if valid < policy.retained {
             return Ok(Err(format!(
                 "{valid} of {} retained checkpoints covering record {covered} are on disk and \
-                 valid: archived segments are kept",
+                 valid with current learning anchors: archived segments are kept",
                 policy.retained
             )));
         }
@@ -7962,7 +8076,7 @@ impl Engine {
             &next,
             &mut self.markouts,
             sequence,
-            Some(&mut self.predictor),
+            &mut self.predictor,
         );
         let capacity = LEARNING_OUTBOX.saturating_sub(self.learning.len());
         let evidence_gap =
@@ -8341,6 +8455,11 @@ impl Engine {
                 }
             };
             let sequence = checkpoint.header.sequence;
+            let learning = checkpoint.header.has_current_learning();
+            let learning_position = checkpoint.header.learning.as_ref()
+                .filter(|_| learning)
+                .map(|anchor| anchor.position);
+            let checkpoint_hash = checkpoint.chain_hash()?;
             let mut replay = Replay::from(checkpoint)?;
             let attempt = Journal::resume_with_policy(path, max_record, policy, |record| {
                 replay.visit(record).map(|_| ())
@@ -8353,9 +8472,24 @@ impl Engine {
             match outcome {
                 Ok((journal, head)) => match replay.finish(head) {
                     Ok((state, mut origin)) => {
+                        if let Some(position) = learning_position
+                            && let Err(reason) = Journal::reader_after_position(
+                                path,
+                                max_record,
+                                position,
+                                (sequence, checkpoint_hash),
+                            )
+                        {
+                            rejected.push(format!("{}: learning WAL bookmark: {reason}", candidate.display()));
+                            continue;
+                        }
                         origin.rejected = rejected;
                         let mut engine = Self::assemble(state, journal, path);
-                        engine.verified.push((sequence, candidate));
+                        engine.verified.push(VerifiedCheckpoint {
+                            sequence,
+                            path: candidate,
+                            learning,
+                        });
                         engine.hygiene(&refused, &mut origin)?;
                         engine.apply(Event::Restart)?;
                         return Ok(Resumed {
@@ -8746,9 +8880,11 @@ impl Engine {
         let journal = sink.ok_or("takeover journal missing")?;
         let mut engine = Self::assemble(state, journal, destination);
         if let Some((sequence, _)) = base {
-            engine
-                .verified
-                .push((sequence, crate::checkpoint::path(destination, sequence)));
+            engine.verified.push(VerifiedCheckpoint {
+                sequence,
+                path: crate::checkpoint::path(destination, sequence),
+                learning: false,
+            });
         }
         engine.apply(Event::Restart)?;
         engine.apply(Event::Trip {

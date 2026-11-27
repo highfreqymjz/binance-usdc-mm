@@ -2304,8 +2304,6 @@ pub(crate) fn run_stoppable(
         );
         if let Err(reason) = recovered {
             learning_failure = Some(reason);
-        } else {
-            engine.restore_markouts(store.pending());
         }
     }
     if let Some(reason) = &learning_failure {
@@ -3455,9 +3453,12 @@ pub(crate) fn run_stoppable(
                 // The writer makes the journal durable and takes the state;
                 // encoding, the read-back check and the synced write run on
                 // their own thread.
-                let begun =
-                    flush_learning(&mut engine, &mut learning, &mut learning_failure, true)
-                        .and_then(|_| engine.checkpoint_begin());
+                let begun = flush_learning(&mut engine, &mut learning, &mut learning_failure, true)
+                    .and_then(|_| {
+                        let store = learning.as_ref().ok_or("learning store unavailable")?;
+                        let cut = store.durable_watermark().ok_or("learning checkpoint lacks a durable watermark")?;
+                        engine.checkpoint_begin((cut.sequence, &cut.chain_hash), &store.pending())
+                    });
                 if learning_failure.is_some() {
                     if let Some(driver) = &mut driver {
                         driver.invalidate_pending();

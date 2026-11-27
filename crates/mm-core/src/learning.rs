@@ -22,7 +22,8 @@ pub const MARKOUT_HORIZONS_S: [u64; 4] = [1, 10, 60, 300];
 pub const MAX_PENDING_MARKOUTS: usize = 65_536;
 
 /// A fill waiting for its markouts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingMarkout {
     pub order_id: u64,
     pub trade_id: u64,
@@ -84,34 +85,21 @@ pub(crate) fn duplicate_mark_changes_labels(
     })
 }
 
-/// The records of one committed event (`before` → `after`).
-/// `records` with the canonical WAL sequence of the committed event on each
-/// prediction record. `seq` is the Core state sequence, which advances
-/// several times inside one WAL record (nested facts), so only `wal_seq` can
-/// be compared with a durable WAL watermark.
-pub fn records_at(
-    before: &State,
-    event: &Event,
-    after: &State,
-    pending: &mut Vec<PendingMarkout>,
-    wal_sequence: u64,
-) -> Vec<Value> {
-    records_remembering(before, event, after, pending, wal_sequence, None)
-}
 /// The predictor of the state one transition left behind. The next
 /// transition starts from that same state, so its prior predictor is this
 /// one: the writer that owns both keeps it instead of deriving it again.
 #[derive(Debug, Default)]
 pub struct PredictorMemo(Option<(Option<FrozenPredictor>, Option<String>)>);
-/// [`records_at`] for the single writer. `memo` must hold the predictor of
-/// exactly `before` (or nothing) and is left holding the one of `after`.
+/// The records of one committed event. Prediction records carry its WAL
+/// sequence because the Core state sequence can advance within one event.
+/// The memo holds the predictor of `before` or is empty, and is updated to `after`.
 pub fn records_remembering(
     before: &State,
     event: &Event,
     after: &State,
     pending: &mut Vec<PendingMarkout>,
     wal_sequence: u64,
-    memo: Option<&mut PredictorMemo>,
+    memo: &mut PredictorMemo,
 ) -> Vec<Value> {
     let mut out = records_with(before, event, after, pending, memo);
     for record in &mut out {
@@ -125,20 +113,12 @@ pub fn records_remembering(
     }
     out
 }
-pub fn records(
-    before: &State,
-    event: &Event,
-    after: &State,
-    pending: &mut Vec<PendingMarkout>,
-) -> Vec<Value> {
-    records_with(before, event, after, pending, None)
-}
 fn records_with(
     before: &State,
     event: &Event,
     after: &State,
     pending: &mut Vec<PendingMarkout>,
-    memo: Option<&mut PredictorMemo>,
+    memo: &mut PredictorMemo,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     let seq = after.sequence;
@@ -699,9 +679,9 @@ fn prediction_records(
     event: &Event,
     after: &State,
     out: &mut Vec<Value>,
-    mut memo: Option<&mut PredictorMemo>,
+    memo: &mut PredictorMemo,
 ) {
-    let remembered = memo.as_mut().and_then(|memo| memo.0.take());
+    let remembered = memo.0.take();
     let mut left = None;
     let result = (|| -> crate::Result<()> {
         use crate::joint::{belief_qvi::JointObservation, controller::fingerprint};
@@ -846,9 +826,7 @@ fn prediction_records(
     }
     // A failed derivation leaves nothing remembered: the next transition
     // derives its prior itself.
-    if let Some(memo) = memo {
-        memo.0 = left;
-    }
+    memo.0 = left;
 }
 
 /// Compare authoritative ledger identities, including late metadata completion.
