@@ -11,7 +11,7 @@ use crate::{
 };
 use mm_core::{
     contracts::{self, ModelRecovery, SupportDomain},
-    engine::{CommandStatus, Engine, Event, Receipt, ReceiptOutcome, Work},
+    engine::{Engine, Event, Receipt, ReceiptOutcome, Work},
     handoff::{MonotonicClock, Outcome},
     input::Frame,
     joint::control::Action,
@@ -1902,26 +1902,22 @@ impl Session {
                     if observed.side != managed.order.side {
                         return Err("terminal side conflicts with managed order".into());
                     }
-                    let mut receipts = state.commands.iter().filter_map(|(&command_id, intent)| {
-                        let targets_order = match &intent.command.action {
-                            Action::Post { key, .. } | Action::Cancel { key } => key.id == id,
-                            Action::Reduce { .. } => command_id == id,
-                            Action::Amend { .. } => false,
-                        };
-                        if !targets_order
-                            || !matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
-                        {
-                            return None;
-                        }
-                        crate::reconcile::private_terminal_receipt(
-                            &self.binding,
-                            state,
-                            command_id,
-                            observed,
-                            receive_ns,
-                        )
-                        .ok()
-                    });
+                    let mut receipts = state
+                        .attempted_commands_for_order(id)
+                        .filter_map(|command_id| {
+                            let intent = state.commands.get(&command_id)?;
+                            if matches!(intent.command.action, Action::Amend { .. }) {
+                                return None;
+                            }
+                            crate::reconcile::private_terminal_receipt(
+                                &self.binding,
+                                state,
+                                command_id,
+                                observed,
+                                receive_ns,
+                            )
+                            .ok()
+                        });
                     let mut receipt = receipts.next();
                     if receipts.next().is_some() {
                         return Err("ambiguous private terminal command".into());
@@ -2644,11 +2640,9 @@ fn correlated_cancelled_amendment(
     let lot = binding.contract.units().lot;
     let tick = binding.contract.units().tick;
     let mut match_command = None;
-    for (&command_id, intent) in &state.commands {
-        if !matches!(
-            intent.status,
-            CommandStatus::Attempted | CommandStatus::Unknown
-        ) || intent.request_serial.is_none()
+    for command_id in state.attempted_commands_for_order(order_id) {
+        let intent = state.commands.get(&command_id).ok_or("missing amendment attempt")?;
+        if intent.request_serial.is_none()
             || receive_ns < intent.created_ns
             || intent
                 .attempted_ns

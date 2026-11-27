@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Halt latched when the core journal passes its soft byte watermark.
@@ -839,6 +839,9 @@ pub struct State {
     pub orders: imbl::OrdMap<u64, ManagedOrder>,
     pub terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     pub commands: imbl::OrdMap<u64, Intent>,
+    /// Derived from the durable command table. A decoded checkpoint rebuilds it once.
+    #[serde(skip)]
+    attempted_by_order: OnceLock<imbl::OrdMap<u64, imbl::OrdSet<u64>>>,
     #[serde(deserialize_with = "required_option")]
     pub health: Option<AccountHealth>,
     #[serde(deserialize_with = "required_option")]
@@ -1546,6 +1549,7 @@ impl State {
             orders: imbl::OrdMap::new(),
             terminal_reports: imbl::OrdMap::new(),
             commands: imbl::OrdMap::new(),
+            attempted_by_order: OnceLock::from(imbl::OrdMap::new()),
             health: None,
             system_health: None,
             continuous: None,
@@ -3577,13 +3581,39 @@ impl State {
         }
         Ok(Some((exit, Plan { commands })))
     }
-    fn target(command: &Command) -> Result<u64> {
-        match &command.action {
-            Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => {
-                Ok(key.id)
+    fn attempted_by_order(&self) -> &imbl::OrdMap<u64, imbl::OrdSet<u64>> {
+        self.attempted_by_order.get_or_init(|| {
+            let mut by_order = imbl::OrdMap::<u64, imbl::OrdSet<u64>>::new();
+            for (&command_id, intent) in &self.commands {
+                if matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown) {
+                    by_order
+                        .entry(Self::command_order_id(&intent.command))
+                        .or_default()
+                        .insert(command_id);
+                }
             }
-            Action::Reduce { .. } => Ok(command.id),
+            by_order
+        })
+    }
+
+    /// Unresolved send attempts for this managed order, ordered by command ID.
+    pub fn attempted_commands_for_order(&self, order_id: u64) -> impl Iterator<Item = u64> + '_ {
+        self.attempted_by_order()
+            .get(&order_id)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    fn command_order_id(command: &Command) -> u64 {
+        match &command.action {
+            Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key.id,
+            Action::Reduce { .. } => command.id,
         }
+    }
+
+    fn target(command: &Command) -> Result<u64> {
+        Ok(Self::command_order_id(command))
     }
     /// One event and the state derived after every event (live commit and
     /// journal replay alike, so a restart rebuilds the same state): the
@@ -5729,6 +5759,12 @@ impl State {
                     serial,
                     *accounting_time,
                 )?;
+                if let Some(by_order) = self.attempted_by_order.get_mut() {
+                    by_order
+                        .entry(Self::command_order_id(&intent.command))
+                        .or_default()
+                        .insert(*command_id);
+                }
                 let command = self.commands.get_mut(command_id).ok_or("missing command")?;
                 command.status = CommandStatus::Attempted;
                 command.attempted_ns = Some(*now_ns);
@@ -5873,6 +5909,14 @@ impl State {
                 }
                 item.resolved_evidence = Some(receipt.evidence.clone());
                 item.receipt = Some(receipt.clone());
+                if let Some(by_order) = self.attempted_by_order.get_mut()
+                    && let Some(attempts) = by_order.get_mut(&id)
+                {
+                    attempts.remove(&receipt.command_id);
+                    if attempts.is_empty() {
+                        by_order.remove(&id);
+                    }
+                }
                 self.requests.budget.resolve(
                     &format!("core/{}", receipt.command_id),
                     intent
@@ -6882,6 +6926,7 @@ impl Replay {
         let sequence = checkpoint.header.sequence;
         // Runtime lookup indexes are deliberately absent from serialization.
         // Rebuild and verify them once before any restored value is queried.
+        checkpoint.state.attempted_by_order();
         if let Some(artifact) = &checkpoint.state.continuous {
             artifact.validate()?;
             checkpoint.state.check_artifact_contract(artifact)?;
