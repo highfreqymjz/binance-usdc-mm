@@ -177,18 +177,13 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
             issues.push(format!("command_uncertainty:{}", fact.id));
         }
     }
-    for (id, order) in &state.orders {
-        if !order.order.terminal && !seen.contains_key(id) && !never_sent(state, *id) {
+    for (id, _) in state.active_orders() {
+        if !seen.contains_key(id) && !never_sent(state, *id) {
             issues.push(format!("missing_known_order:{id}"));
         }
     }
-    for (id, command) in &state.commands {
-        if matches!(
-            command.status,
-            CommandStatus::Attempted | CommandStatus::Unknown
-        ) {
-            issues.push(format!("unresolved_command:{id}"));
-        }
+    for (id, _) in state.outstanding_attempts() {
+        issues.push(format!("unresolved_command:{id}"));
     }
     issues.sort();
     issues.dedup();

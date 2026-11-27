@@ -1924,12 +1924,9 @@ impl<'a> ActiveOrders<'a> {
 fn unresolved_intents(state: &State) -> Result<Vec<(&crate::engine::Intent, Vec<usize>)>> {
     let mut pending = Vec::new();
     let mut indices = std::collections::BTreeMap::new();
-    for (&id, intent) in &state.commands {
-        match intent.status {
-            CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned => continue,
-            CommandStatus::Waiting | CommandStatus::Prepared | CommandStatus::Attempted
-                | CommandStatus::Unknown if id == intent.command.id => {}
-            _ => return Err("unresolved execution command outside supported phases".into()),
+    for (id, intent) in state.pending_commands() {
+        if id != intent.command.id {
+            return Err("unresolved execution command outside supported phases".into());
         }
         let mut dependencies = Vec::new();
         for predecessor in &intent.command.after_ack {
@@ -1955,12 +1952,9 @@ impl Slot {
             return Err("invalid logical slot side".into());
         }
         state
-            .orders
-            .iter()
+            .active_orders()
             .filter(|(id, o)| {
-                !o.order.terminal
-                    && !known_terminal(state, **id, o)
-                    && o.order.side == i64::from(self.side)
+                o.order.side == i64::from(self.side) && !known_terminal(state, **id, o)
             })
             .nth(self.index)
             .map(|(id, o)| (*id, o))
@@ -2418,12 +2412,9 @@ impl Execution {
         let mut active = std::collections::BTreeMap::new();
         for side in [-1_i8, 1] {
             for (index, (id, _)) in state
-                .orders
-                .iter()
+                .active_orders()
                 .filter(|(id, order)| {
-                    order.order.side == i64::from(side)
-                        && !order.order.terminal
-                        && !known_terminal(state, **id, order)
+                    order.order.side == i64::from(side) && !known_terminal(state, **id, order)
                 })
                 .enumerate()
             {
@@ -2535,9 +2526,8 @@ impl Execution {
 
     fn state_key(&self, state: &State, features: &[Feature]) -> Result<ExecutionModeKey> {
         let active: Vec<_> = state
-            .orders
-            .iter()
-            .filter(|(id, o)| !o.order.terminal && !known_terminal(state, **id, o))
+            .active_orders()
+            .filter(|(id, o)| !known_terminal(state, **id, o))
             .collect();
         if active.len() > self.maximum_slots {
             return Err("active execution slots outside released domain".into());

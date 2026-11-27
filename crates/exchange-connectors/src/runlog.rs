@@ -837,7 +837,14 @@ pub struct Summary {
 impl Summary {
     pub fn of(state: &mm_core::engine::State) -> Self {
         use mm_core::engine::CommandStatus as S;
-        let pending = |s: &S| matches!(s, S::Prepared | S::Waiting | S::Attempted | S::Unknown);
+        let mut pending_commands = 0;
+        let mut unknown_commands = 0;
+        for (_, intent) in state.pending_commands() {
+            pending_commands += 1;
+            if intent.status == S::Unknown {
+                unknown_commands += 1;
+            }
+        }
         Self {
             wal_sequence: state.sequence,
             clock_ns: state.clock_ns,
@@ -848,17 +855,9 @@ impl Summary {
             model_fault: state.model_fault.as_deref().map(redact),
             model_unavailable: state.model_unavailable.as_deref().map(redact),
             model_outages: state.model_outages,
-            open_orders: state.orders.values().filter(|o| !o.order.terminal).count() as u64,
-            pending_commands: state
-                .commands
-                .values()
-                .filter(|c| pending(&c.status))
-                .count() as u64,
-            unknown_commands: state
-                .commands
-                .values()
-                .filter(|c| c.status == S::Unknown)
-                .count() as u64,
+            open_orders: state.active_orders().len() as u64,
+            pending_commands,
+            unknown_commands,
             recovery_completed_ns: state.recovery.as_ref().map(|r| r.completed_ns),
             recovery_issues: state
                 .recovery

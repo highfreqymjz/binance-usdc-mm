@@ -336,7 +336,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         equivalent_cash: state.ledger.cash_product_atoms,
         marked_wealth,
         missing_fees: state.ledger.missing_fees(),
-        active_orders: state.orders.values().filter(|o| !o.order.terminal).count(),
+        active_orders: state.active_orders().len(),
         pending_commands: state.pending_commands().count(),
         unknown_commands: state
             .outstanding_attempts()
