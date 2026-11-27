@@ -565,6 +565,7 @@ impl JointKernel<'_> {
                 upper_odds: Some(Interval::point(escaped).div_positive(retained_mass)?.upper),
                 public_count_ceiling: None,
                 approximation_odds: 0.0,
+                hidden_public_escape: false,
             })
         } else {
             None
@@ -686,7 +687,7 @@ impl JointKernel<'_> {
         posterior: &mut JointPosterior,
         flow: &str,
         observed: &[(usize, f64)],
-    ) -> Result<(f64, bool)> {
+    ) -> Result<(f64, f64)> {
         if posterior.branches.iter().any(|b| b.covariance.is_some()) {
             return Err(unsupported_at("visible receipt on a Gaussian-covariance branch"));
         }
@@ -779,7 +780,7 @@ impl JointKernel<'_> {
                 for branch in &mut posterior.branches {
                     branch.mass = positive_product(branch.mass, endpoint_total)?;
                 }
-                return Ok((exact_log, false));
+                return Ok((exact_log, 0.0));
             }
         }
         for &(axis, _) in observed {
@@ -977,8 +978,22 @@ impl JointKernel<'_> {
         if measure.len() == 0 || !(relative > 0.0) || !evidence_log.is_finite() {
             return Err(unsupported_at(format!("visible receipt evidence {evidence_log} on {} atoms", measure.len())));
         }
-        let omitted_support = underflowed || measure.escaped().upper > 0.0;
+        // Omitted posterior mass of this conditioning, as odds against the
+        // retained mass (both in the measure's units): atoms past the
+        // capacity, and contexts whose relative likelihood underflowed
+        // (each below f64::MIN_POSITIVE times its share of the prior mass).
+        let escaped = measure.escaped().upper
+            + if underflowed { prior_mass * f64::MIN_POSITIVE } else { 0.0 };
         posterior.branches = measure.into_belief();
+        let retained: f64 = posterior.branches.iter().map(|b| b.mass).sum();
+        let omitted_odds = if escaped > 0.0 {
+            (escaped / retained) * (1.0 + 16.0 * f64::EPSILON)
+        } else {
+            0.0
+        };
+        if !omitted_odds.is_finite() || omitted_odds < 0.0 {
+            return Err(unsupported_at(format!("visible receipt omitted odds {omitted_odds}")));
+        }
         for &(axis, value) in observed {
             posterior.known_coordinates[axis] = value;
         }
@@ -988,6 +1003,6 @@ impl JointKernel<'_> {
         for branch in &mut posterior.branches {
             branch.mass = positive_product(branch.mass, endpoint_total)?;
         }
-        Ok((evidence_log, omitted_support))
+        Ok((evidence_log, omitted_odds))
     }
 }

@@ -6101,6 +6101,42 @@ impl Model {
         Ok(())
     }
 
+    /// Upper bound on a received public trade's event density over states
+    /// that share the represented Hawkes memory and covariates but may have
+    /// any hidden hypothesis and execution phase:
+    /// max_x lambda_c(x) * max_theta scale_theta * P(q), outward rounded.
+    /// `observed_public_sweep` weighs every represented state by exactly
+    /// scale_theta * lambda_c(x) * P(q).
+    pub(super) fn observed_trade_density_upper(
+        &self,
+        law: &JointLaw,
+        prior: &JointPosterior,
+        trade: &crate::facts::PublicTrade,
+    ) -> Result<f64> {
+        let params = law.fifo.as_ref().ok_or("observed trade bound without a FIFO law")?;
+        if trade.quantity <= 0 || trade.quantity % law.lot_atoms != 0 {
+            return Err("public trade quantity is not a whole lot".into());
+        }
+        let q = trade.quantity / law.lot_atoms;
+        let channel = match trade.side {
+            1 => 0usize,
+            -1 => 1usize,
+            _ => return Err("public trade side is not a sweep side".into()),
+        };
+        let field = params.rates.get(channel).ok_or("public FIFO channel absent")?;
+        let mark = law.sweep_marks[channel].quantity_interval_mass(0, q, Some(q))?;
+        let scale = law.intensity_scales.iter().fold(1.0_f64, |m, s| m.max(*s));
+        let mut intensity = 0.0_f64;
+        for branch in &prior.branches {
+            intensity = intensity.max(nonnegative_joint(field.at(&branch.state.coordinates)?)?);
+        }
+        let upper = mark * scale * intensity * (1.0 + 16.0 * f64::EPSILON);
+        if !upper.is_finite() || upper < 0.0 {
+            return Err("invalid observed trade density bound".into());
+        }
+        Ok(upper)
+    }
+
     fn joint_public_emission(
         &self,
         law: &JointLaw,
@@ -6649,6 +6685,7 @@ impl Model {
                     upper_odds: Some(outside_nominal.div_positive(retained_lower)?.upper),
                     public_count_ceiling: None,
                     approximation_odds: 0.0,
+                    hidden_public_escape: true,
                 })
             } else {
                 None
@@ -6658,11 +6695,11 @@ impl Model {
             Ok(normalize_joint(posterior)?.ln())
         };
         match observation {
-            JointObservation::Side { .. } => {
-                if let Some(projection) = support {
-                    projection.upper_odds = None;
-                }
-            }
+            // An unlabelled batch has no event likelihood: it reweights
+            // neither the represented nor the omitted paths, so their odds
+            // are unchanged. Its visible coordinates were conditioned (and
+            // their bound carried, or made unknown) by the evolution step.
+            JointObservation::Side { .. } => {}
             JointObservation::NoMessage {
                 coverage_complete, ..
             } => {
@@ -6735,7 +6772,7 @@ impl Model {
                         let upper = if projection.is_complete() {
                             None
                         } else {
-                            projection.observation_upper(self, law, flow, observation)?
+                            projection.observation_upper(self, law, flow, observation, posterior)?
                         };
                         // A finite-grid atom sum is not a lower bound on the
                         // receipt evidence of an interval CME posterior. Its

@@ -283,7 +283,7 @@ impl JointKernel<'_> {
                     return Ok(transition);
                 }
                 if matches!(coordinate_law, ReceivedCoordinateLaw::Anchored) {
-                    let (log_likelihood, omitted_support) =
+                    let (log_likelihood, omitted_odds) =
                         self.anchor_visible(&mut transition.posterior, flow, observed)?;
                     transition.log_likelihood += log_likelihood;
                     self.refresh_known_quote_edges(&mut transition.posterior)?;
@@ -291,20 +291,38 @@ impl JointKernel<'_> {
                     transition.operator_error = transition.operator_error.clone().with_unknown_reason(
                         "visible coordinates: Gaussian moment law of the endpoint atoms, tick-cell and density likelihood",
                     );
+                    // A reported tick cell's likelihood is a probability, at
+                    // most 1 on every path, the omitted ones included: with
+                    // only tick axes observed the omitted odds are carried
+                    // through that bound against the represented evidence
+                    // exp(log_likelihood), and this conditioning's own
+                    // omission (odds against the same retained mass) is
+                    // added. A density axis (unbounded likelihood) leaves
+                    // the bound unknown.
+                    let cells_only = observed.iter().all(|(axis, _)| self.observation.tick_axes.contains(axis));
                     transition.support_projection = match transition.support_projection {
+                        Some(mut projection) if cells_only && log_likelihood.is_finite() => {
+                            let evidence = log_likelihood.exp();
+                            let retained = Interval { lower: (evidence * (1.0 - 16.0 * f64::EPSILON)).max(0.0), upper: evidence * (1.0 + 16.0 * f64::EPSILON) };
+                            projection.reweight(Some(1.0), Interval::point(0.0), retained, 0.0)?;
+                            if let Some(odds) = projection.upper_odds.as_mut() {
+                                *odds = Interval::point(*odds).add(Interval::point(omitted_odds))?.upper;
+                            }
+                            Some(projection)
+                        }
                         Some(mut projection) => {
                             projection.upper_odds = None;
                             Some(projection)
                         }
-                        None if omitted_support => Some(JointSupportProjection {
-                            upper_odds: None,
-                            public_count_ceiling: None,
-                            approximation_odds: 0.0,
-                        }),
+                        None if omitted_odds > 0.0 => {
+                            let mut projection = JointSupportProjection::start(&transition.posterior)?;
+                            projection.upper_odds = Some(omitted_odds);
+                            Some(projection)
+                        }
                         None => None,
                     };
-                    if transition.support_projection.is_some() {
-                        transition.operator_error.escaped_tail = Some(1.0);
+                    if let Some(projection) = transition.support_projection {
+                        transition.operator_error.escaped_tail = Some(projection.probability_upper()?);
                     }
                     return Ok(transition);
                 }
@@ -675,6 +693,11 @@ impl JointKernel<'_> {
                 let mut projection = JointSupportProjection::start(&posterior)?;
                 projection.advance(escaped, retained, approximation)?;
                 support = Some(projection);
+            }
+            // An uncovered interval's sweeps are hidden: its omitted mass can
+            // carry a Hawkes memory the represented states do not.
+            if unobserved && escaped.upper > 0.0 && let Some(projection) = &mut support {
+                projection.hidden_public_escape = true;
             }
             // The escape terms are valid but loose upper bounds (the birth
             // clock charges omitted mass with h^(n+1) prod(rate)/(n+1)!,

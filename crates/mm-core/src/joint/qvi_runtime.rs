@@ -3266,6 +3266,14 @@ impl Artifact {
         let continuation = match record {
             None => Ok(None), // first update from the initialized model prior
             Some(record) => match record.operator_error.filtered_fsp.as_ref() {
+                // A represented (hybrid) endpoint carries no FSP enclosure,
+                // only its omitted-odds ledger, which is relative to exactly
+                // the posterior it produced. That ledger continues when this
+                // prior is that endpoint: same time and kernel identity.
+                None if record.time == prior.time
+                    && record.support_projection.is_some()
+                    && record.operator_error.kernel_version.as_deref()
+                        == Some(&self.current_joint_kernel_version()?) => Ok(None),
                 None => Err("previous posterior has no continuable joint measure"),
                 Some(_) if record.time != prior.time => Err("prior time differs from FSP endpoint"),
                 Some(_) if record.operator_error.kernel_version.as_deref()
@@ -3363,6 +3371,7 @@ impl Artifact {
                 upper_odds: None,
                 public_count_ceiling: None,
                 approximation_odds: 0.0,
+                hidden_public_escape: false,
             };
             transition.support_projection = Some(unknown_support);
             let mut error = super::belief_qvi::JointOperatorError::from_projection(Some(unknown_support));

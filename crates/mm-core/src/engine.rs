@@ -1445,6 +1445,7 @@ impl State {
                         upper_odds: None,
                         public_count_ceiling: None,
                         approximation_odds: 0.0,
+                        hidden_public_escape: false,
                     };
                     record.support_projection = Some(unknown);
                     record.operator_error = crate::joint::belief_qvi::JointOperatorError::from_projection(Some(unknown))

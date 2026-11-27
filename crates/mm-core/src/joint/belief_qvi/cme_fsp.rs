@@ -752,6 +752,7 @@ impl ConditionalCmeFsp {
                     upper_odds: Some(omitted.div_positive(survival)?.upper),
                     public_count_ceiling: None,
                     approximation_odds: 0.0,
+                    hidden_public_escape: true,
                 })
             })
             .transpose()?;
