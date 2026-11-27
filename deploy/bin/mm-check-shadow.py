@@ -111,6 +111,8 @@ def compare_windows(previous, report):
     return {
         "previous_release": previous["release"],
         "current_release": report["release"],
+        "previous_observation": {"result": previous["result"], "reason": previous.get("reason")},
+        "current_observation": {"result": report["result"], "reason": report.get("reason")},
         "changes": {
             key: new[key] - old[key] if new[key] is not None and old[key] is not None else None
             for key in keys
@@ -132,7 +134,8 @@ def decision_evidence(status):
         "action", "review_seconds", "modeled_maker_notional",
         "represented_maker_notional", "conditioned_maker_notional",
         "represented_wealth_change", "represented_operating_wealth_change",
-        "represented_operating_profit_margin", "represented_delta", "numerical_delta",
+        "represented_operating_profit_margin", "represented_adjusted_profit_margin",
+        "represented_delta", "numerical_delta",
         "qualified_delta", "calibration_error", "represented_loss_touch",
         "conditioned_loss_touch", "represented_path_risk", "same_policy_path_risk",
         "prefix_risk_refusal",
@@ -292,8 +295,6 @@ def main():
             report["economic_result"] = "qualified_comparison_observed"
         else:
             report["economic_result"] = "no_qualified_comparison_observed"
-        if args.compare:
-            report["comparison"] = compare_windows(json.loads(args.compare.read_text()), report)
         if report["last_sequence"] <= report["first_sequence"]:
             raise ValueError("no observed fact sequence advancement")
         if report["first_book"] == report["last_book"]:
@@ -309,6 +310,13 @@ def main():
             raise ValueError("no Keep/Post pair with qualified Maker, profit difference and path risk")
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         report.update(result="unverified", reason=str(error))
+    if args.compare and "metrics" in report:
+        try:
+            report["comparison"] = compare_windows(json.loads(args.compare.read_text()), report)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            report["comparison_error"] = str(error)
+            if report["result"] == "observed_progress":
+                report.update(result="unverified", reason="Shadow report comparison failed")
     print(json.dumps(report, ensure_ascii=False))
     return 0 if report["result"] == "observed_progress" else 1
 
