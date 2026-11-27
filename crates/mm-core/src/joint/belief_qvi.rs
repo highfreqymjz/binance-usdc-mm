@@ -4561,7 +4561,7 @@ pub(super) struct SourceRowMemo {
 }
 impl SourceRowMemo {
     fn key(b: &JointBranch, i: usize) -> Result<Vec<u8>> {
-        serde_json::to_vec(&(
+        super::key_bytes::to_key(&(
             i,
             &b.theta,
             &b.path_risk,
@@ -5499,7 +5499,7 @@ impl Model {
                 }
                 let mut unit = source.clone();
                 unit.mass = 1.0;
-                let key = serde_json::to_vec(&unit).map_err(|e| format!("physical row key: {e}"))?;
+                let key = super::key_bytes::to_key(&unit).map_err(|e| format!("physical row key: {e}"))?;
                 let mut apply = |mut next: JointBranch| {
                     let probability = next.mass / uniform;
                     if next.mass > 0.0 && probability == 0.0 {
@@ -9194,7 +9194,7 @@ impl JointKernel<'_> {
                             qvi::check_decision_deadline()?;
                             let mut unit = branch.clone();
                             unit.mass = 1.0;
-                            let key = serde_json::to_vec(&unit).map_err(|e| e.to_string())?;
+                            let key = super::key_bytes::to_key(&unit).map_err(|e| e.to_string())?;
                             let cache_room = notification_rows.len() < self.law.maximum_branches;
                             let generated;
                             let (marks, escape_rate, approximation_rate) = match notification_rows.entry(key) {

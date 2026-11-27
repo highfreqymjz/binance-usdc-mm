@@ -6,6 +6,7 @@ pub mod adverse_selection;
 pub mod control;
 pub mod generated;
 pub mod hawkes;
+pub mod key_bytes;
 pub mod latency;
 pub mod market;
 pub mod numeric;
