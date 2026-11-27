@@ -101,26 +101,31 @@ def compare_windows(previous, report):
         raise ValueError("comparison requires the same unit and requested window length")
     if previous["measurement_schema"] != report["measurement_schema"]:
         raise ValueError("comparison requires the same measurement schema")
-    old, new = previous["metrics"], report["metrics"]
+    old, new = previous.get("metrics", {}), report.get("metrics", {})
     keys = ("ingress_per_second", "completed_evaluations_per_second",
             "shed_records", "superseded_snapshots",
             "represented_comparison_ratio", "conditional_represented_comparison_ratio",
             "conditioned_maker_comparison_ratio", "calibrated_profit_comparison_ratio",
             "loss_limit_comparison_ratio",
             "qualified_comparison_ratio", "qualified_operating_strategy_ratio")
+    changes = {}
+    for key in keys:
+        before, after = old.get(key), new.get(key)
+        changes[key] = None if before is None or after is None else after - before
+    old_blockers, new_blockers = old.get("first_blockers"), new.get("first_blockers")
+    blocker_changes = None
+    if old_blockers is not None and new_blockers is not None:
+        blocker_changes = {
+            key: new_blockers.get(key, 0) - old_blockers.get(key, 0)
+            for key in sorted(old_blockers.keys() | new_blockers.keys())
+        }
     return {
-        "previous_release": previous["release"],
-        "current_release": report["release"],
+        "previous_release": previous.get("release"),
+        "current_release": report.get("release"),
         "previous_observation": {"result": previous["result"], "reason": previous.get("reason")},
         "current_observation": {"result": report["result"], "reason": report.get("reason")},
-        "changes": {
-            key: new[key] - old[key] if new[key] is not None and old[key] is not None else None
-            for key in keys
-        },
-        "first_blocker_count_changes": {
-            key: new["first_blockers"].get(key, 0) - old["first_blockers"].get(key, 0)
-            for key in sorted(old["first_blockers"].keys() | new["first_blockers"].keys())
-        },
+        "changes": changes,
+        "first_blocker_count_changes": blocker_changes,
     }
 
 
@@ -310,7 +315,7 @@ def main():
             raise ValueError("no Keep/Post pair with qualified Maker, profit difference and path risk")
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         report.update(result="unverified", reason=str(error))
-    if args.compare and "metrics" in report:
+    if args.compare:
         try:
             report["comparison"] = compare_windows(json.loads(args.compare.read_text()), report)
         except (OSError, ValueError, KeyError, TypeError) as error:

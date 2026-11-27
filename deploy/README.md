@@ -17,7 +17,7 @@ bash deploy/bin/mm-deploy.sh "$TARGET_HOST" "$BUILD_OUTPUT" \
 5. 读取同一状态发布窗口的 `metrics`，其中包含处理及丢弃的记录数、决策机会、开始和完成的求值、接收积压延迟采样以及首个阻断原因。以各自通过 Post 前缀检查的决策为分母，公共条件 Shadow 查看 `conditional_represented_comparison_ratio`，真实账户 Shadow 按相同分母查看表示内比较、条件成交额界、校准利润差、授权损失限额、硬风险和经营资格各阶段的计数及比例。合格的相对比较要求两臂具备条件 Maker 成交额界和经校准的利润差。最大损失触及概率上界按授权限额检查。硬性账户与执行约束另查同一续策的违反概率上界是否为零。`qualified_operating_strategy_ratio` 还要求所选 Post 具备经营期利润、执行和风险资格。目前经营期利润资格为 Unknown。零分母显示为 JSON null。用 `--compare` 传入同一实例、同一窗口长度和相同指标口径的上一份 JSON。用 `--require-qualified-comparison` 要求窗口内至少出现一对合格的真实账户相对比较。逐次决策日志保留证据切面及 `first_blocker`。报告的 `last_decision_evidence` 展示最后一次状态发布所携带的决策，并附决策检查时间、有效期和事实水位摘要。按候选查看命令类别、预测成交额、财富和利润差区间、损失触及概率、硬风险与前缀拒绝原因。缺失区间为 null，空命令组合对应 Keep。报告保留求值遗漏原因及同一比较的基准。
 
 6. 在 `last_decision_evidence.readiness_gates` 读取观察、后验、价值、动作、全期硬风险和授权六道检查的结论及原因。`age_at_snapshot_ns` 和 `expired_at_snapshot` 以同一份状态快照的单调时钟计算。用顶层 `readiness` 核对当前可用的处置结论。候选区间及门禁原因来自历史求值切面。
-7. 在构建机对比两次部署保存的 JSON。先读两轮各自的观察结果和失败原因，再看入口丢弃、求值请求替换、各阶段覆盖率和首个阻断计数的差值。两次报告须属于同一实例、同一观察窗口长度和同一指标口径。
+7. 在构建机对比两次部署保存的 JSON。先读两轮各自的观察结果和失败原因，再看入口丢弃、求值请求替换、各阶段覆盖率和首个阻断计数的差值。两次报告须属于同一实例、同一观察窗口长度和同一指标口径。一轮在采集指标前失败时仍可对照两轮结论，无法计算的差值显示为 `null`。
 
 ```sh
 python3 -I deploy/bin/mm-check-shadow.py --compare-reports "$PREVIOUS_REPORT" "$CURRENT_REPORT"
