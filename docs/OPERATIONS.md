@@ -90,12 +90,17 @@ worker failure ends the Learner process for service supervision.
 WAL retention observes the lower verified acknowledgement of the two workers.
 The public learner retains the segment containing the earliest live candidate
 or training seed cut and every later segment to support WAL ancestry checks.
-Before the first candidate it retains the journal from the beginning. An
-older retention record without this boundary stops public WAL archival until
-the learner publishes a new checkpoint. A stalled training or scoring cut currently retains the whole suffix.
-Track the retained segment count, bytes, oldest required cut and the owning
-worker or request. The checkpoint-based advancement in the final design is
-still pending. Capacity limits can stop progress if that cut remains pinned.
+Before the first candidate it retains the journal from the beginning.
+A stalled training or scoring cut currently retains the whole suffix.
+In `core_checkpoint`, compare `public_learner_through`,
+`lifecycle_learner_through` and `pending_release_through` to identify the
+smallest inclusive consumer watermark. A configured worker without a usable
+cut reports zero. `archive_through` includes the oldest retained Core
+checkpoint and appears when the required number of checkpoints is ready.
+A verification failure logs the reason in `core_checkpoint_failed` and uses
+zero as the consumer limit for that checkpoint. Use these sequences with the
+segment count and retained bytes to track a pinned suffix. Authenticated
+advancement of a candidate's original evidence cut remains pending.
 
 The public learner writes `public-committed.json` after its checkpoint is durable.
 It records the checkpoint identity, learner contract, checkpoint WAL cut, and

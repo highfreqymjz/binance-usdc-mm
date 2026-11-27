@@ -3516,13 +3516,22 @@ pub(crate) fn run_stoppable(
                 && let Some((_, started, begin)) = checkpoint_job.take()
             {
                 let finishing = Instant::now();
+                let mut watermarks = None;
                 let finished = match result {
                     Ok(file) => {
-                        let limit = crate::model_lifecycle::learner::archive_limit(&config).unwrap_or_else(|reason| {
-                            runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                .detail(&format!("keeping Core WAL for learner: {reason}")));
-                            0
-                        });
+                        let limit = match crate::model_lifecycle::learner::archive_watermarks(&config) {
+                            Ok(cuts) => {
+                                let limit = cuts.limit();
+                                watermarks = Some(cuts);
+                                limit
+                            }
+                            Err(reason) => {
+                                runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                                    .wal_seq(engine.state().sequence)
+                                    .detail(&format!("keeping Core WAL for learner: {reason}")));
+                                0
+                            }
+                        };
                         engine.checkpoint_finish_through(file, limit)
                     }
                     Err(reason) => {
@@ -3532,26 +3541,36 @@ pub(crate) fn run_stoppable(
                 };
                 match finished {
                     Ok(report) => {
-                        runlog.emit(
-                            Log::new(Category::Wal, Reason::CoreCheckpoint)
-                                .wal_seq(engine.state().sequence)
-                                .value("record", report.sequence)
-                                .value("bytes", report.bytes)
-                                .value("archived", report.archived.len() as u64)
-                                .value("removed", report.removed.len() as u64)
-                                // From begin to finish, and the part of it
-                                // the single writer itself spent.
-                                .value(
-                                    "elapsed_us",
-                                    u64::try_from(started.elapsed().as_micros())
-                                        .unwrap_or(u64::MAX),
-                                )
-                                .value(
-                                    "writer_us",
-                                    u64::try_from((begin + finishing.elapsed()).as_micros())
-                                        .unwrap_or(u64::MAX),
-                                ),
-                        );
+                        let mut checkpoint = Log::new(Category::Wal, Reason::CoreCheckpoint)
+                            .wal_seq(engine.state().sequence)
+                            .value("record", report.sequence)
+                            .value("bytes", report.bytes)
+                            .value("archived", report.archived.len() as u64)
+                            .value("removed", report.removed.len() as u64)
+                            .value(
+                                "elapsed_us",
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                            )
+                            .value(
+                                "writer_us",
+                                u64::try_from((begin + finishing.elapsed()).as_micros())
+                                    .unwrap_or(u64::MAX),
+                            );
+                        if let Some(limit) = report.archive_through {
+                            checkpoint = checkpoint.value("archive_through", limit);
+                        }
+                        if let Some(cuts) = watermarks {
+                            for (name, cut) in [
+                                ("public_learner_through", cuts.public_learner),
+                                ("lifecycle_learner_through", cuts.lifecycle_learner),
+                                ("pending_release_through", cuts.pending_release),
+                            ] {
+                                if let Some(cut) = cut {
+                                    checkpoint = checkpoint.value(name, cut);
+                                }
+                            }
+                        }
+                        runlog.emit(checkpoint);
                         log_removed_temporaries(&runlog, &report.removed_temporaries);
                         log_archive_notes(&runlog, &report.archive_notes);
                         compressor.submit(&runlog, &report.archived);

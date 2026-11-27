@@ -175,42 +175,54 @@ pub(super) fn acknowledge(
     )
 }
 
-pub(crate) fn archive_limit(config: &ConfigFile) -> Result<u64> {
-    // The public market learner reads the same journal: nothing it has not
-    // acknowledged is archived, and before its first acknowledgement
-    // nothing is.
-    let public_limit = if let Some(public) = &config.public_learning {
-        let Some((contract, Some((sequence, hash, pos)), floor)) = read::<(
-            String,
-            Option<Bookmark>,
-            Option<u64>,
-        )>(&public.directory.join(RETENTION))?
-        else {
-            return Ok(0);
-        };
-        if contract != super::public_learner::identity(public, &config.binding)? {
-            return Err("different public learner retention contract".into());
+#[derive(Default)]
+pub(crate) struct ArchiveWatermarks {
+    pub public_learner: Option<u64>,
+    pub lifecycle_learner: Option<u64>,
+    pub pending_release: Option<u64>,
+}
+
+impl ArchiveWatermarks {
+    pub(crate) fn limit(&self) -> u64 {
+        [self.public_learner, self.lifecycle_learner, self.pending_release]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+}
+
+pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermarks> {
+    let mut watermarks = ArchiveWatermarks::default();
+    if let Some(public) = &config.public_learning {
+        watermarks.public_learner = Some(0);
+        if let Some((contract, Some((sequence, hash, pos)), floor)) =
+            read::<(String, Option<Bookmark>, Option<u64>)>(&public.directory.join(RETENTION))?
+        {
+            if contract != super::public_learner::identity(public, &config.binding)? {
+                return Err("different public learner retention contract".into());
+            }
+            mm_core::journal::Journal::verify_read_position(
+                &config.core_wal,
+                config.maximum_record_bytes,
+                pos,
+                (sequence, hash),
+            )?;
+            // The cut is inclusive. Keep the segment containing the first
+            // frame still needed by the committed candidate.
+            watermarks.public_learner =
+                Some(floor.map_or(0, |floor| sequence.min(floor.saturating_sub(1))));
         }
-        mm_core::journal::Journal::verify_read_position(
-            &config.core_wal,
-            config.maximum_record_bytes,
-            pos,
-            (sequence, hash),
-        )?;
-        // The archive cut is inclusive. Retain the segment containing the
-        // earliest evidence cut needed to verify the public candidate.
-        floor.map_or(0, |floor| sequence.min(floor.saturating_sub(1)))
-    } else {
-        u64::MAX
-    };
+    }
     let Some(policy) = &config.model_lifecycle else {
-        return Ok(public_limit);
+        return Ok(watermarks);
     };
     let dir = &policy.learner_directory;
+    watermarks.lifecycle_learner = Some(0);
     let Some((contract, Some((sequence, hash, pos)), refilter_floor)) =
         read::<(String, Option<Bookmark>, Option<u64>)>(&dir.join(RETENTION))?
     else {
-        return Ok(0);
+        return Ok(watermarks);
     };
     if contract != identity(policy, &config.binding)? {
         return Err("different learner retention contract".into());
@@ -222,18 +234,16 @@ pub(crate) fn archive_limit(config: &ConfigFile) -> Result<u64> {
         (sequence, hash),
     )?;
     // A score at the prior itself authenticates that retained frame directly.
-    let lifecycle_limit =
-        refilter_floor.map_or(sequence, |floor| sequence.min(floor.saturating_sub(1)));
-    let mut limit = public_limit.min(lifecycle_limit);
+    watermarks.lifecycle_learner =
+        Some(refilter_floor.map_or(sequence, |floor| sequence.min(floor.saturating_sub(1))));
     if let Some(input) = read::<FitPublicInput>(&dir.join(FIT_PUBLIC_INPUT))?
         && input.contract == contract
         && read::<Answer>(&dir.join(RESPONSE))?.is_none_or(|answer| answer.request != input.request)
     {
-        // This request can resume with the previously selected candidate
-        // even if the public learner has committed its replacement.
-        limit = limit.min(input.publication.retention_floor()?.saturating_sub(1));
+        // A resumed request may still need the previously selected candidate.
+        watermarks.pending_release = Some(input.publication.retention_floor()?.saturating_sub(1));
     }
-    Ok(limit)
+    Ok(watermarks)
 }
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
     mm_core::joint::controller::fingerprint(&("wal-learner-v1", policy, binding))

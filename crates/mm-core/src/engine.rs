@@ -6722,6 +6722,8 @@ pub struct CheckpointReport {
     pub bytes: u64,
     /// Older checkpoints deleted.
     pub removed: Vec<PathBuf>,
+    /// Inclusive sequence permitted by Core recovery and the consumers.
+    pub archive_through: Option<u64>,
     /// Core journal segments moved to `archive/`.
     pub archived: Vec<PathBuf>,
     /// Segments whose name was already taken in `archive/`.
@@ -7413,6 +7415,7 @@ impl Engine {
                 path,
                 bytes,
                 removed: Vec::new(),
+                archive_through: None,
                 archived: Vec::new(),
                 archive_notes: Vec::new(),
                 removed_temporaries,
@@ -7428,8 +7431,10 @@ impl Engine {
             .collect();
         crate::checkpoint::remove(&removed)?;
         self.update_companion_bytes()?;
-        let archived = if self.verified.len() >= retained {
-            self.journal.archive_through(oldest.min(archive_through))
+        let archive_through = (self.verified.len() >= retained)
+            .then_some(oldest.min(archive_through));
+        let archived = if let Some(limit) = archive_through {
+            self.journal.archive_through(limit)
         } else {
             Ok(Vec::new())
         };
@@ -7440,6 +7445,7 @@ impl Engine {
             path,
             bytes,
             removed,
+            archive_through,
             archived,
             archive_notes,
             removed_temporaries,
