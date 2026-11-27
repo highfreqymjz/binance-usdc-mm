@@ -337,19 +337,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         marked_wealth,
         missing_fees: state.ledger.missing_fees(),
         active_orders: state.orders.values().filter(|o| !o.order.terminal).count(),
-        pending_commands: state
-            .commands
-            .values()
-            .filter(|c| {
-                matches!(
-                    c.status,
-                    CommandStatus::Waiting
-                        | CommandStatus::Prepared
-                        | CommandStatus::Attempted
-                        | CommandStatus::Unknown
-                )
-            })
-            .count(),
+        pending_commands: state.pending_commands().count(),
         unknown_commands: state
             .outstanding_attempts()
             .filter(|(_, intent)| intent.status == CommandStatus::Unknown)

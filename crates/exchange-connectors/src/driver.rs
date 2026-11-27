@@ -783,10 +783,9 @@ impl Driver {
     ) -> Result<Option<crate::session::Step>> {
         let prepared = engine
             .state()
-            .commands
-            .keys()
-            .copied()
-            .find(|id| engine.state().safety_sendable(*id, now));
+            .pending_commands()
+            .find(|(id, _)| engine.state().safety_sendable(*id, now))
+            .map(|(id, _)| id);
         if let Some(command_id) = prepared {
             let options = DispatchOptions {
                 accounting_time: time,
@@ -827,7 +826,7 @@ impl Driver {
         }
         // An expired unsent safety command would otherwise keep its order
         // marked pending and hide it from the next emergency step.
-        if engine.state().commands.values().any(|intent| {
+        if engine.state().pending_commands().any(|(_, intent)| {
             matches!(
                 intent.status,
                 mm_core::engine::CommandStatus::Waiting | mm_core::engine::CommandStatus::Prepared
@@ -1612,7 +1611,7 @@ impl Driver {
             return Ok(crate::session::Step::NeedsEvidence(mm_core::engine::Work::Reconcile));
         }
         if self.config.emergency_only
-            && engine.state().commands.values().any(|i| {
+            && engine.state().pending_commands().any(|(_, i)| {
                 i.status == mm_core::engine::CommandStatus::Prepared
                     && matches!(
                         i.command.action,
@@ -1625,10 +1624,9 @@ impl Driver {
         }
         let safety_command = engine
             .state()
-            .commands
-            .keys()
-            .copied()
-            .find(|id| engine.state().safety_sendable(*id, now));
+            .pending_commands()
+            .find(|(id, _)| engine.state().safety_sendable(*id, now))
+            .map(|(id, _)| id);
         let id = engine
             .state()
             .commands

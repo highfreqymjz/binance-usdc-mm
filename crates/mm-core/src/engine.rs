@@ -6562,6 +6562,7 @@ impl Refilter {
                     // Condition on the actual action, never re-optimize it.
                     context.orders = after.orders.clone();
                     context.commands = after.commands.clone();
+                    context.pending_command_index = after.pending_command_index.clone();
                     context.clock_ns = proposal.now_ns;
                     if context.continuous_joint.is_none() {
                         return Err("own-action migration requires joint order state".into());
@@ -8375,9 +8376,9 @@ impl Engine {
             }
             // Keep cancellation progressing even when a different order
             // needs reconciliation. Never cancel a target with pending work.
-            if let Some((&command_id, _)) = self.state.commands.iter().find(|(id, intent)| {
+            if let Some((command_id, _)) = self.state.pending_commands().find(|(id, intent)| {
                 matches!(intent.command.action, Action::Cancel { .. })
-                    && self.state.safety_sendable(**id, now_ns)
+                    && self.state.safety_sendable(*id, now_ns)
             }) {
                 return Ok(Work::Submit { command_id });
             }
@@ -8437,7 +8438,7 @@ impl Engine {
         }
         // No send is automatically replayed. Attempted commands need a response
         // or an explicit timeout event, even when a scheduler is called twice.
-        for (id, command) in &self.state.commands {
+        for (id, command) in self.state.pending_commands() {
             if command.status == CommandStatus::Prepared && now_ns < command.expires_ns {
                 if matches!(
                     command.command.action,
@@ -8448,7 +8449,7 @@ impl Engine {
                         .unsent_maker_eligibility(command, now_ns)
                         .is_err()
                     {
-                        return Ok(Work::Withdraw { command_id: *id });
+                        return Ok(Work::Withdraw { command_id: id });
                     }
                     let mut safety = self.state.safety.clone();
                     safety.tick(now_ns / 1_000_000)?;
@@ -8456,13 +8457,13 @@ impl Engine {
                         return renewal_work(&safety);
                     }
                 }
-                return Ok(Work::Submit { command_id: *id });
+                return Ok(Work::Submit { command_id: id });
             }
         }
         // A new observation or assessment can supersede a dependent child
         // before its predecessor resolves. Withdraw only the unsent child;
         // do not treat that as evidence about the predecessor at the venue.
-        for (id, intent) in &self.state.commands {
+        for (id, intent) in self.state.pending_commands() {
             if intent.status == CommandStatus::Waiting
                 && matches!(
                     intent.command.action,
@@ -8470,7 +8471,7 @@ impl Engine {
                 )
                 && self.state.unsent_maker_eligibility(intent, now_ns).is_err()
             {
-                return Ok(Work::Withdraw { command_id: *id });
+                return Ok(Work::Withdraw { command_id: id });
             }
         }
         // Renewed on its interval, armed or not, so that lost renewals are

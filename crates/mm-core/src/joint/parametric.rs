@@ -153,7 +153,7 @@ pub fn known_order_price(state: &State, id: u64) -> Result<i64> {
         .get(&id)
         .ok_or("known order price target absent")?;
     let mut price = None;
-    for intent in state.commands.values() {
+    for (_, intent) in state.pending_commands_for_order(id) {
         if !matches!(
             intent.status,
             CommandStatus::Prepared | CommandStatus::Attempted | CommandStatus::Unknown
