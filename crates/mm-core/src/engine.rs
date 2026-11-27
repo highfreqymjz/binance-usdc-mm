@@ -4194,6 +4194,13 @@ impl State {
                         likelihood: self.continuous_likelihood.clone(),
                     });
                 }
+                // Missing or stale market evidence leaves frames the
+                // posterior could not consume: its history is interrupted.
+                if crate::contracts::market_evidence_unavailable(reason)
+                    && let Some(retained) = &mut self.retained_continuous
+                {
+                    retained.observation_interrupted = true;
+                }
                 if self
                     .public_sources
                     .values()
@@ -4304,6 +4311,25 @@ impl State {
                         // causal refilter. An inactive posterior cannot consume
                         // it until the entire missing suffix is reconstructed.
                         if self.model_unavailable.is_some() || self.model_fault.is_some() {
+                            return Ok(());
+                        }
+                        // A frame received while the mark, reference or book
+                        // is missing or stale cannot be conditioned on: an
+                        // observation gap, not a falsified model. The
+                        // posterior freezes with the frame unconsumed, so it
+                        // is interrupted and re-formed from current facts.
+                        if let Err(reason) = crate::contracts::deliverable(
+                            self,
+                            frame.receive_ns,
+                            &input.support,
+                            input.maximum_market_age_ns,
+                        ) && crate::contracts::market_evidence_unavailable(&reason)
+                            && self.continuous_state.is_some()
+                        {
+                            self.apply_scoped(
+                                &Event::ModelUnavailable { reason, now_ns: frame.receive_ns },
+                                false,
+                            )?;
                             return Ok(());
                         }
                         self.apply_joint_evidence(input, frame.receive_ns)

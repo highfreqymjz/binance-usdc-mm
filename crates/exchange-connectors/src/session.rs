@@ -1197,6 +1197,13 @@ impl Session {
                 self.compute_deadlines.set(self.compute_deadlines.get() + 1);
             } else if mm_core::joint::qvi::outside_value_support(&reason) {
                 engine.apply(Event::ModelUnavailable { reason, now_ns })?;
+            } else if mm_core::contracts::market_evidence_unavailable(&reason) {
+                // Missing or stale market evidence is an observation gap:
+                // freeze an active posterior; without one, wait for fresh
+                // evidence to form the prior. Never a model fault.
+                if engine.state().continuous_state.is_some() && engine.state().model_unavailable.is_none() {
+                    engine.apply(Event::ModelUnavailable { reason, now_ns })?;
+                }
             } else {
                 engine.apply(Event::ModelFault { reason })?;
             }
