@@ -6044,7 +6044,13 @@ impl Model {
                 if rate == 0.0 {
                     continue;
                 }
-                let positions = source.resting_positions(law, params, side, i)?;
+                // The aggregate trade's single price decides which own
+                // orders it can serve and the queue ahead of them.
+                let tick = params.tick_atoms.filter(|t| *t > 0).ok_or("FIFO tick size absent")?;
+                if trade.price % tick != 0 {
+                    return Err("public trade price is not on the tick grid".into());
+                }
+                let positions = source.observed_trade_positions(law, params, side, i, trade.price / tick)?;
                 let thresholds: Vec<_> = positions.iter().map(|p| (p.ahead, p.remaining)).collect();
                 let mut allocation = None;
                 super::market::visit_fifo_allocations(&thresholds, q, Some(q), params.maximum_outcomes.max(1), marks,
