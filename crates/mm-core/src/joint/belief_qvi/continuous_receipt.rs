@@ -682,12 +682,56 @@ impl JointKernel<'_> {
     /// covariance with the observed ones does not move. Returns the log
     /// likelihood of the packet. Moment matching of a non-Gaussian
     /// predictive is an approximation without a certified error.
+    /// Whether the law of `axes` is the same on every path: in every mode's
+    /// `flow` their drift and variance are the same fields, with no
+    /// coefficient on the hidden-hypothesis prefix, no nonlinear term, and
+    /// on no other axis; and no FIFO touch axis is among them (a fill
+    /// resets those).
+    fn common_density_axes(&self, flow: &str, axes: &[usize]) -> bool {
+        let prefix = self.model.hidden_states.saturating_sub(1);
+        let touch = self.law.fifo.as_ref().map(|f| f.touch_axes);
+        axes.iter().all(|&axis| {
+            if touch.is_some_and(|t| t.contains(&axis)) {
+                return false;
+            }
+            let own = |f: &Affine| f.nonlinear.is_empty()
+                && f.coefficients.iter().enumerate().all(|(i, c)| *c == 0.0 || (i == axis && i >= prefix));
+            let mut first: Option<(Vec<u8>, Vec<u8>)> = None;
+            self.model.modes.iter().flat_map(|mode| &mode.flows).filter(|f| f.id == flow).all(|f| {
+                let (Some(drift), Some(variance)) = (f.drift.get(axis), f.variance.get(axis)) else { return false };
+                if !own(drift) || !own(variance) {
+                    return false;
+                }
+                // A common diffusion factor loading the axis keeps its law
+                // path-independent when its variance is a constant (no
+                // coordinate or nonlinear term); its loading and variance
+                // must be the same in every mode (compared below).
+                let free = |v: &Affine| v.nonlinear.is_empty() && v.coefficients.iter().all(|c| *c == 0.0);
+                let mut factors = Vec::new();
+                for factor in &f.factors {
+                    let loading = factor.loadings.get(axis).copied().unwrap_or(0.0);
+                    if loading != 0.0 {
+                        if !free(&factor.variance) {
+                            return false;
+                        }
+                        factors.push((loading.to_bits(), serde_json::to_vec(&factor.variance).unwrap_or_default()));
+                    }
+                }
+                let key = (serde_json::to_vec(drift).unwrap_or_default(), serde_json::to_vec(&(variance, factors)).unwrap_or_default());
+                match &first {
+                    None => { first = Some(key); true }
+                    Some(k) => *k == key,
+                }
+            })
+        })
+    }
+
     pub(super) fn anchor_visible(
         &self,
         posterior: &mut JointPosterior,
         flow: &str,
         observed: &[(usize, f64)],
-    ) -> Result<(f64, f64)> {
+    ) -> Result<(f64, f64, Option<f64>)> {
         if posterior.branches.iter().any(|b| b.covariance.is_some()) {
             return Err(unsupported_at("visible receipt on a Gaussian-covariance branch"));
         }
@@ -697,6 +741,8 @@ impl JointKernel<'_> {
             .iter()
             .partition(|(axis, _)| self.observation.clock_axes.contains(axis));
         let observed = observed.as_slice();
+        let density_axes: Vec<usize> = observed.iter().map(|(axis, _)| *axis)
+            .filter(|axis| !self.observation.tick_axes.contains(axis)).collect();
         for branch in &mut posterior.branches {
             for &(axis, value) in &clocks {
                 branch.state.coordinates[axis] = value;
@@ -780,7 +826,7 @@ impl JointKernel<'_> {
                 for branch in &mut posterior.branches {
                     branch.mass = positive_product(branch.mass, endpoint_total)?;
                 }
-                return Ok((exact_log, 0.0));
+                return Ok((exact_log, 0.0, Some(0.0)));
             }
         }
         for &(axis, _) in observed {
@@ -827,6 +873,7 @@ impl JointKernel<'_> {
         // Per context: its atoms with their continuous vectors, the gains
         // of the sequential conditioning and the log likelihood.
         let mut conditioned = Vec::new();
+        let mut densities: Vec<f64> = Vec::new();
         let mut first_failure: Option<String> = None;
         for (_, atoms) in contexts {
             let mass: f64 = atoms.iter().map(|b| b.mass).sum();
@@ -860,6 +907,7 @@ impl JointKernel<'_> {
             // covariance C - K C_X. + K v_t K^T, the conditional moments.
             let mut steps: Vec<(usize, f64, f64, f64, f64, Vec<f64>, bool)> = Vec::new();
             let mut log_likelihood = 0.0;
+            let mut density_log = 0.0;
             let mut current = mean.clone();
             for &(i, y, tick) in &observed_at {
                 let variance = cov[i * k + i];
@@ -876,6 +924,9 @@ impl JointKernel<'_> {
                     (log_density(y, mu, sd), y, 0.0)
                 };
                 log_likelihood += term;
+                if !tick {
+                    density_log += term;
+                }
                 if !log_likelihood.is_finite() {
                     if first_failure.is_none() {
                         first_failure = Some(format!(
@@ -922,6 +973,7 @@ impl JointKernel<'_> {
             if !log_likelihood.is_finite() {
                 continue;
             }
+            densities.push(density_log);
             conditioned.push((mass, atoms, points, steps, log_likelihood));
         }
         // Relative evidence in log space: a stale or badly predicted packet
@@ -1003,6 +1055,16 @@ impl JointKernel<'_> {
         for branch in &mut posterior.branches {
             branch.mass = positive_product(branch.mass, endpoint_total)?;
         }
-        Ok((evidence_log, omitted_odds))
+        // The density factor of the non-tick axes is common to every path,
+        // the omitted ones included, when each context gives it the same
+        // value and the axes' law cannot depend on the hidden hypothesis,
+        // the mode or a jump (`common_density_axes`): then it bounds them.
+        let common_density = match densities.first() {
+            Some(&first) if densities.iter().all(|d| (d - first).abs() <= 1e-9 * first.abs().max(1.0))
+                && self.common_density_axes(flow, &density_axes) => Some(first),
+            None => Some(0.0),
+            _ => None,
+        };
+        Ok((evidence_log, omitted_odds, common_density))
     }
 }
