@@ -135,7 +135,11 @@ def decision_evidence(status):
         "conditioned_loss_touch", "represented_path_risk", "same_policy_path_risk",
         "prefix_risk_refusal",
     )
-    readiness = status.get("last_action_readiness") or {}
+    readiness = status.get("last_action_readiness")
+    checked_ns = readiness["checked_ns"] if readiness is not None else None
+    expires_ns = readiness["expires_ns"] if readiness is not None else None
+    snapshot_ns = status["snapshot_ns"]
+    gates = ("observation", "belief", "value", "action", "path_risk", "authorized")
     values = None
     if candidates is not None:
         values = []
@@ -145,9 +149,15 @@ def decision_evidence(status):
             row["commands"] = [next(iter(command["action"])) for command in commands]
             values.append(row)
     return {
-        "checked_ns": readiness.get("checked_ns"),
-        "expires_ns": readiness.get("expires_ns"),
-        "fact_watermark_hash": readiness.get("fact_watermark_hash"),
+        "checked_ns": checked_ns,
+        "expires_ns": expires_ns,
+        "snapshot_ns": snapshot_ns,
+        "age_at_snapshot_ns": None if checked_ns is None else snapshot_ns - checked_ns,
+        "expired_at_snapshot": None if expires_ns is None else snapshot_ns >= expires_ns,
+        "fact_watermark_hash": None if readiness is None else readiness["fact_watermark_hash"],
+        "readiness_gates": None if readiness is None else {gate: readiness[gate] for gate in gates},
+        "risk_increasing": None if readiness is None else readiness["risk_increasing"],
+        "identification": None if readiness is None else readiness.get("identification", False),
         "policy_sha256": comparison.get("policy_sha256"),
         "baseline": comparison.get("baseline"),
         "public_shadow_candidate": comparison.get("public_shadow_candidate"),
@@ -216,10 +226,7 @@ def main():
                 if pid != first[0] or seq < report.get("last_sequence", first[1]):
                     raise RuntimeError("Shadow restarted or sequence went backwards during observation")
                 decision = status.get("last_decision_error_report") or {}
-                comparison = decision.get("root_comparison") or {}
-                candidates = comparison.get("candidates")
                 report.update(pid=pid, last_sequence=seq, book_valid=status["book_valid"],
-                              candidate_count=None if candidates is None else len(candidates),
                               chosen_candidate=decision.get("chosen_candidate"),
                               model_hash=status.get("continuous_model_hash"),
                               model_version=status.get("model_version"), model_fault=status.get("model_fault"),
@@ -238,7 +245,10 @@ def main():
                 break
             time.sleep(min(1, remaining))
         if last_status is not None:
-            report["last_decision_evidence"] = decision_evidence(last_status)
+            evidence = decision_evidence(last_status)
+            report["last_decision_evidence"] = evidence
+            candidates = evidence["candidates"] if evidence is not None else None
+            report["candidate_count"] = None if candidates is None else len(candidates)
         if Path("/opt/mm/current").resolve(strict=True) != release:
             raise ValueError("selected release changed during observation")
         if "sample_error" in report:
