@@ -1751,13 +1751,33 @@ fn project_theta(state: &mut State, theta: &ThetaMeasure) -> Result<()> {
     qvi::project_posterior_prefix(prefix)
 }
 impl JointBranch {
-    pub(in crate::joint) fn has_unbooked_fill(&self) -> Result<bool> {
-        for fill in self.pending.iter().flat_map(|notification| &notification.fills) {
-            if available_fill_atoms(fill)? != 0 {
-                return Ok(true);
+    /// Quantity already delivered or matched to authoritative query records
+    /// is in the ledger prefix. A lost stream delivery can still be unbooked.
+    pub(in crate::joint) fn visit_unbooked_fills(
+        &self,
+        mut visit: impl FnMut(f64, i8, i64, Option<i64>, Option<super::wealth::Liquidity>) -> Result<bool>,
+    ) -> Result<bool> {
+        for notification in &self.pending {
+            let mark = notification.event.delivery_mark();
+            let liquidity = if mark.sweep.is_some() {
+                Some(super::wealth::Liquidity::Maker)
+            } else if mark.completion.is_some_and(|completion| {
+                matches!(completion.kind, CommandCompletionKind::Reduce)
+            }) {
+                Some(super::wealth::Liquidity::Taker)
+            } else {
+                None
+            };
+            for fill in &notification.fills {
+                let quantity = available_fill_atoms(fill)?;
+                if quantity != 0 && !visit(notification.occurred_at, fill.order.side,
+                    quantity, pending_fill_price(fill)?, liquidity)?
+                {
+                    return Ok(false);
+                }
             }
         }
-        Ok(false)
+        Ok(true)
     }
 
     pub(crate) fn load_execution(&mut self, law: &JointLaw) -> Result<()> {
@@ -4412,7 +4432,6 @@ impl Model {
                 return Err("public FIFO intensity has no Hawkes source".into());
             };
             let positions = branch.resting_positions(law, params, side)?;
-            let thresholds: Vec<_> = positions.iter().map(|p| (p.ahead, p.remaining)).collect();
             // A sweep that fills none of our orders leaves the execution
             // state and its mode unchanged: its transport and price reset
             // are the same for every quantity cell of this branch and
@@ -4441,7 +4460,7 @@ impl Model {
             };
             // With no own order on the swept side every sweep is unfilled:
             // a bin's pooled statistics are the law's, computed once.
-            let whole_bins = if thresholds.is_empty() { Some(law.pooled_bins(params)?) } else { None };
+            let whole_bins = if positions.is_empty() { Some(law.pooled_bins(params)?) } else { None };
             for (bin, cells) in params.cells[channel].iter().enumerate() {
                 let label = format!("{prefix}:v{bin}");
                 // (run statistics, rate) of the pooled successors of this bin.
@@ -4467,7 +4486,8 @@ impl Model {
                         Ok(())
                     };
                     super::market::visit_fifo_intervals(
-                        &thresholds, cell.lower, cell.upper, &support[channel],
+                        positions.iter().map(|position| (position.ahead, position.remaining)),
+                        cell.lower, cell.upper, &support[channel],
                         |lower, upper, has_fill| {
                             let probability = match forecast_cache {
                                 _ if lower == cell.lower && upper == cell.upper => cell.probability,

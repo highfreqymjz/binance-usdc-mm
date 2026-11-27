@@ -1123,6 +1123,9 @@ impl Driver {
         ) {
             Ok(response) => {
                 let id = self.protection.completed_id().ok_or("protective service id missing")?;
+                if !engine.state().services.get(&id).is_some_and(|record| record.attempt.kind == kind) {
+                    return Err("protective response does not match its durable attempt".into());
+                }
                 let validation = if kind == Kind::Deadman {
                     crate::service::validate_deadman_response(&session.binding, countdown, &response)
                 } else {

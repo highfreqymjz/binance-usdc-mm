@@ -44,7 +44,8 @@ impl FifoQueue {
     pub(super) fn fill_bounds(self, lower: i64, upper: Option<i64>) -> (i64, i64) {
         let lo = self.tail_lower.unwrap_or(self.tail);
         let fill = |tail: i64, service: i64| {
-            tail.min(self.original) - tail.saturating_sub(service).max(0).min(self.original)
+            let queue = Self { tail, ..self };
+            fifo_fill_lots(service, queue.ahead(), queue.remaining())
         };
         let minimum = fill(lo, lower).min(fill(self.tail, lower));
         let peak = self.original.clamp(lo, self.tail);
@@ -135,19 +136,19 @@ impl SweepSupport {
 /// interval. The visitor receives whether the representative quantity fills
 /// any order. The caller integrates the mark mass and bounds the projection.
 pub(super) fn visit_fifo_intervals(
-    positions: &[(i64, i64)],
+    positions: impl IntoIterator<Item = (i64, i64)>,
     mut lower: i64,
     upper: Option<i64>,
     support: &SweepSupport,
     mut visit: impl FnMut(i64, Option<i64>, bool) -> Result<()>,
 ) -> Result<()> {
     // FIFO position construction orders thresholds by cumulative service.
-    let mut positions_by_threshold = positions.iter().filter(|(_, remaining)| *remaining > 0);
+    let mut positions_by_threshold = positions.into_iter().filter(|(_, remaining)| *remaining > 0);
     let mut current = positions_by_threshold.next();
-    let first_ahead = current.map(|&(ahead, _)| ahead);
+    let first_ahead = current.map(|(ahead, _)| ahead);
     loop {
         let mut end = upper;
-        while let Some(&(ahead, remaining)) = current {
+        while let Some((ahead, remaining)) = current {
             let full = ahead.checked_add(remaining).ok_or("sweep threshold overflow")?;
             if lower >= full {
                 current = positions_by_threshold.next();
@@ -182,6 +183,13 @@ type MarkInterval = (usize, i64, Option<i64>);
 type ReleasedMesh = std::sync::Arc<[f64]>;
 
 #[derive(Debug, Default)]
+struct MarkStatistics {
+    probability: Option<f64>,
+    mass: Option<Interval>,
+    excitation: Option<f64>,
+}
+
+#[derive(Debug, Default)]
 struct ReleasedMeshes {
     nodes: usize,
     by_interval: std::collections::HashMap<(u64, u64), ReleasedMesh>,
@@ -194,9 +202,7 @@ pub(crate) struct PublicForecastCache {
     dimension: usize,
     capacity: usize,
     rates: std::sync::Mutex<std::collections::HashMap<Vec<u64>, [f64; 2]>>,
-    excitation: std::sync::Mutex<std::collections::HashMap<MarkInterval, f64>>,
-    masses: std::sync::Mutex<std::collections::HashMap<MarkInterval, Interval>>,
-    probabilities: std::sync::Mutex<std::collections::HashMap<MarkInterval, f64>>,
+    marks: std::sync::Mutex<std::collections::HashMap<MarkInterval, MarkStatistics>>,
     meshes: std::sync::Mutex<ReleasedMeshes>,
 }
 
@@ -230,9 +236,7 @@ impl PublicForecastCache {
             dimension,
             capacity,
             rates: std::sync::Mutex::default(),
-            excitation: std::sync::Mutex::default(),
-            masses: std::sync::Mutex::default(),
-            probabilities: std::sync::Mutex::default(),
+            marks: std::sync::Mutex::default(),
             meshes: std::sync::Mutex::default(),
         })
     }
@@ -279,6 +283,29 @@ impl PublicForecastCache {
         Ok(mesh)
     }
 
+    fn mark_statistic<T: Copy>(
+        &self,
+        key: MarkInterval,
+        field: impl Fn(&mut MarkStatistics) -> &mut Option<T>,
+        calculate: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut marks = self.marks.lock().map_err(|_| "public mark cache poisoned")?;
+        if let Some(statistics) = marks.get_mut(&key) {
+            let value = field(statistics);
+            if let Some(cached) = *value {
+                return Ok(cached);
+            }
+            let computed = calculate()?;
+            *value = Some(computed);
+            return Ok(computed);
+        }
+        let computed = calculate()?;
+        if marks.len() < self.capacity {
+            *field(marks.entry(key).or_default()) = Some(computed);
+        }
+        Ok(computed)
+    }
+
     pub(super) fn interval_probability(
         &self,
         channel: usize,
@@ -286,16 +313,11 @@ impl PublicForecastCache {
         lower: i64,
         upper: Option<i64>,
     ) -> Result<f64> {
-        let key = (channel, lower, upper);
-        let mut values = self.probabilities.lock().map_err(|_| "public mark probability cache poisoned")?;
-        if let Some(&mass) = values.get(&key) {
-            return Ok(mass);
-        }
-        let mass = marks.quantity_interval_mass_below_range(0, lower, upper)?;
-        if values.len() < self.capacity {
-            values.insert(key, mass);
-        }
-        Ok(mass)
+        self.mark_statistic(
+            (channel, lower, upper),
+            |entry| &mut entry.probability,
+            || marks.quantity_interval_mass_below_range(0, lower, upper),
+        )
     }
 
     pub(super) fn mass_enclosure(
@@ -305,16 +327,11 @@ impl PublicForecastCache {
         lower: i64,
         upper: Option<i64>,
     ) -> Result<Interval> {
-        let key = (channel, lower, upper);
-        let mut values = self.masses.lock().map_err(|_| "public mark mass cache poisoned")?;
-        if let Some(&mass) = values.get(&key) {
-            return Ok(mass);
-        }
-        let mass = marks.quantity_mass_enclosure(0, lower, upper)?;
-        if values.len() < self.capacity {
-            values.insert(key, mass);
-        }
-        Ok(mass)
+        self.mark_statistic(
+            (channel, lower, upper),
+            |entry| &mut entry.mass,
+            || marks.quantity_mass_enclosure(0, lower, upper),
+        )
     }
 
     pub(super) fn excitation(
@@ -324,16 +341,11 @@ impl PublicForecastCache {
         lower: i64,
         upper: Option<i64>,
     ) -> Result<f64> {
-        let key = (channel, lower, upper);
-        let mut values = self.excitation.lock().map_err(|_| "public excitation cache poisoned")?;
-        if let Some(&mean) = values.get(&key) {
-            return Ok(mean);
-        }
-        let mean = source.conditional_excitation(lower, upper)?;
-        if values.len() < self.capacity {
-            values.insert(key, mean);
-        }
-        Ok(mean)
+        self.mark_statistic(
+            (channel, lower, upper),
+            |entry| &mut entry.excitation,
+            || source.conditional_excitation(lower, upper),
+        )
     }
 }
 

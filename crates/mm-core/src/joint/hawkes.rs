@@ -112,34 +112,12 @@ impl MarkLaw {
         upper: Option<i64>,
         tail_below_range: bool,
     ) -> Result<f64> {
-        if lower < 1 || upper.is_some_and(|hi| hi < lower) {
-            return Err("invalid physical quantity interval".into());
-        }
         let mut mass = 0.0;
-        for b in self
-            .bins
-            .iter()
-            .filter(|b| b.offset == offset && b.probability > 0.0)
-        {
-            let lo = lower.max(b.lower);
-            let hi = upper.map_or(b.upper, |hi| b.upper.min(hi));
-            if hi >= lo {
-                let part = b.probability * ((hi - lo + 1) as f64 / (b.upper - b.lower + 1) as f64);
-                if part == 0.0 {
-                    return Err("positive finite mark mass underflows".into());
-                }
-                mass += part;
-            }
-        }
-        let lo = lower.max(self.tail_start);
-        if self.tail_offset == offset
-            && self.tail_probability > 0.0
-            && upper.is_none_or(|hi| lo <= hi)
-        {
-            let log_q = (-self.tail_success).ln_1p();
-            let interval = upper.map_or(1.0, |hi| -(((hi - lo + 1) as f64) * log_q).exp_m1());
-            let part =
-                self.tail_probability * (((lo - self.tail_start) as f64) * log_q).exp() * interval;
+        self.visit_finite_quantities(offset, lower, upper, |_, _, part| {
+            mass += part;
+            Ok(())
+        })?;
+        if let Some((_, part)) = self.geometric_quantity_mass(offset, lower, upper) {
             if part == 0.0 && !tail_below_range {
                 return Err("positive geometric mark mass underflows".into());
             }
@@ -150,6 +128,52 @@ impl MarkLaw {
         }
         Ok(mass)
     }
+    fn visit_finite_quantities(
+        &self,
+        offset: i64,
+        lower: i64,
+        upper: Option<i64>,
+        mut visit: impl FnMut(i64, i64, f64) -> Result<()>,
+    ) -> Result<()> {
+        if lower < 1 || upper.is_some_and(|hi| hi < lower) {
+            return Err("invalid physical quantity interval".into());
+        }
+        for bin in self.bins.iter().filter(|bin| bin.offset == offset && bin.probability > 0.0) {
+            let lo = lower.max(bin.lower);
+            let hi = upper.map_or(bin.upper, |hi| bin.upper.min(hi));
+            if hi >= lo {
+                let part = bin.probability
+                    * ((hi - lo + 1) as f64 / (bin.upper - bin.lower + 1) as f64);
+                if part == 0.0 {
+                    return Err("positive finite mark mass underflows".into());
+                }
+                visit(lo, hi, part)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn geometric_quantity_mass(
+        &self,
+        offset: i64,
+        lower: i64,
+        upper: Option<i64>,
+    ) -> Option<(i64, f64)> {
+        let lo = lower.max(self.tail_start);
+        if self.tail_offset == offset
+            && self.tail_probability > 0.0
+            && upper.is_none_or(|hi| lo <= hi)
+        {
+            let log_survival = (-self.tail_success).ln_1p();
+            let survival = ((lo - self.tail_start) as f64 * log_survival).exp();
+            let fraction = upper.map_or(1.0, |hi| {
+                -((hi - lo + 1) as f64 * log_survival).exp_m1()
+            });
+            return Some((lo, self.tail_probability * survival * fraction));
+        }
+        None
+    }
+
     /// Finite physical support, conditional on the current removable quantities.
     /// The geometric tail is integrated analytically, not clipped at a sample cap.
     pub fn bounded_mass(&self, bounds: &BTreeMap<i64, i64>) -> Result<f64> {
@@ -222,23 +246,10 @@ impl Channel {
     /// excitation lies between its chord and its value at the mean quantity.
     /// The geometric tail uses the excitation at its lower endpoint.
     pub(super) fn conditional_excitation(&self, lower: i64, upper: Option<i64>) -> Result<f64> {
-        if lower < 1 || upper.is_some_and(|hi| hi < lower) {
-            return Err("invalid physical quantity interval".into());
-        }
         let mut mass = 0.0;
         let mut weighted = 0.0;
-        for bin in self.marks.bins.iter().filter(|bin| bin.offset == 0 && bin.probability > 0.0) {
-            let mut lo = lower.max(bin.lower);
-            let hi = upper.map_or(bin.upper, |hi| bin.upper.min(hi));
-            if hi < lo {
-                continue;
-            }
+        self.marks.visit_finite_quantities(0, lower, upper, |mut lo, hi, part| {
             let count = hi - lo + 1;
-            let total = bin.upper - bin.lower + 1;
-            let part = bin.probability * (count as f64 / total as f64);
-            if part == 0.0 {
-                return Err("positive finite mark mass underflows".into());
-            }
             let width = (count - 1) / 64 + 1;
             let mut mean = 0.0;
             loop {
@@ -256,22 +267,13 @@ impl Channel {
             }
             mass += part;
             weighted += part * mean;
-        }
-        let lo = lower.max(self.marks.tail_start);
-        if self.marks.tail_offset == 0
-            && self.marks.tail_probability > 0.0
-            && upper.is_none_or(|hi| lo <= hi)
+            Ok(())
+        })?;
+        if let Some((lo, part)) = self.marks.geometric_quantity_mass(0, lower, upper)
+            && part > 0.0
         {
-            let log_survival = (-self.marks.tail_success).ln_1p();
-            let survival = ((lo - self.marks.tail_start) as f64 * log_survival).exp();
-            let fraction = upper.map_or(1.0, |hi| {
-                -((hi - lo + 1) as f64 * log_survival).exp_m1()
-            });
-            let part = self.marks.tail_probability * survival * fraction;
-            if part > 0.0 {
-                mass += part;
-                weighted += part * self.excitation_strength(lo)?;
-            }
+            mass += part;
+            weighted += part * self.excitation_strength(lo)?;
         }
         if mass == 0.0 {
             return Err("no mark mass in interval".into());

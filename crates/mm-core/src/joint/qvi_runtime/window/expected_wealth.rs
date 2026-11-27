@@ -1,5 +1,6 @@
 use super::*;
 use crate::joint::wealth::represented_wealth;
+use crate::risk::PathRiskEvent;
 
 pub(super) struct Evaluation {
     pub wealth: Interval,
@@ -50,23 +51,22 @@ fn mass(row: &qvi::SparseAction<JointPosterior>) -> Result<Interval> {
     Ok(total)
 }
 
+enum Continuation {
+    Open(qvi::SparseAction<JointPosterior>, Interval),
+    Closed(Evaluation),
+}
+
 /// Select a reference from common observable information. A better protected
 /// continuation can replace the incumbent only when its enclosed terminal
 /// wealth, Maker notional and loss risk support that choice.
 fn baseline(
     policy: &WindowPolicy<'_>,
     state: &JointPosterior,
-) -> Result<(qvi::SparseAction<JointPosterior>, Interval)> {
-    struct ClosedValue {
-        wealth: Interval,
-        maker: Interval,
-        loss: Interval,
-    }
-
+) -> Result<Continuation> {
     let end = policy.business_end();
-    let remaining = end - state.time;
-    let mut best = None::<(ClosedValue, qvi::SparseAction<JointPosterior>, Interval)>;
-    let zero = Interval::point(0.0);
+    let time = state.time;
+    let remaining = end - time;
+    let mut best = None::<Evaluation>;
     for id in policy.paired_menu(state, false)? {
         qvi::check_decision_cancellation()?;
         let row = match policy.paired_action(state.time, remaining, state, &id) {
@@ -78,61 +78,60 @@ fn baseline(
         for outcome in &row.outcomes {
             policy.kernel().validate_state(outcome.state.time, &outcome.state)?;
         }
-        let closed = (|| -> Result<Option<ClosedValue>> {
+        let closed = (|| -> Result<Option<Evaluation>> {
             if row.first_arrival_numerical_error != Some(0.0) {
                 return Ok(None);
             }
-            let mut value = ClosedValue { wealth: zero, maker: zero, loss: zero };
+            let mut value = Evaluation::zero(policy);
             for outcome in &row.outcomes {
+                qvi::check_decision_cancellation()?;
                 if outcome.probability == 0.0 {
                     continue;
                 }
                 let state = &outcome.state;
+                if state.time <= time {
+                    return Err("wealth reference failed to advance".into());
+                }
                 let settled = state.time >= end && policy.exit().resolved(state)?;
-                let gain = if settled {
-                    zero
-                } else if state.time < end {
-                    let Some(gain) = continuation_bound::flat_wait_wealth(&policy.exit(), state)? else {
-                        return Ok(None);
-                    };
-                    gain
+                let gain = if state.time < end {
+                    continuation_bound::flat_wait_wealth(&policy.exit(), state)?
                 } else {
-                    return Ok(None);
+                    None
                 };
-                let Some([loss]) = continuation_bound::represented_boundary_risks(
-                    &policy.runtime.law,
-                    state,
-                    settled,
-                    [Some(crate::risk::PathRiskBoundary::MaximumLoss)],
-                )? else {
+                if !settled && gain.is_none() {
                     return Ok(None);
-                };
+                }
+                let mut terminal = leaf(policy, state, settled, gain)?;
+                if terminal.loss_touch.is_none() {
+                    return Ok(None);
+                }
+                if settled {
+                    terminal.maker_notional = represented_maker_notional(state)?;
+                }
                 let weight = Interval::point(outcome.probability).div_positive(total)?;
-                let wealth = represented_wealth(state.branches.iter())?.add(gain)?;
-                value.wealth = value.wealth.add(weight.mul(wealth)?)?;
-                value.maker = value.maker.add(weight.mul(represented_maker_notional(state)?)?)?;
-                value.loss = value.loss.add(weight.mul(loss)?)?;
+                value.add_weighted(&terminal, weight, true)?;
             }
             Ok(Some(value))
         })()?;
-        let improve = best.as_ref().is_none_or(|(old, _, _)| {
+        let improve = best.as_ref().is_none_or(|old| {
             closed.as_ref().is_some_and(|value| {
                 value.wealth.lower >= old.wealth.upper
-                    && value.loss.upper <= old.loss.lower
-                    && (strictly_above(value.maker, old.maker)
-                        || (value.maker.lower == value.maker.upper
-                            && value.maker == old.maker
+                    && value.loss_touch.zip(old.loss_touch)
+                        .is_some_and(|(loss, old_loss)| loss.upper <= old_loss.lower)
+                    && (strictly_above(value.maker_notional, old.maker_notional)
+                        || (value.maker_notional.lower == value.maker_notional.upper
+                            && value.maker_notional == old.maker_notional
                             && strictly_above(value.wealth, old.wealth)))
             })
         });
         if improve {
             let Some(closed) = closed else {
-                return Ok((row, total));
+                return Ok(Continuation::Open(row, total));
             };
-            best = Some((closed, row, total));
+            best = Some(closed);
         }
     }
-    best.map(|(_, row, total)| (row, total)).ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
+    best.map(Continuation::Closed).ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
 }
 
 /// Add all three values from the same successor under the same weight.
@@ -216,7 +215,7 @@ fn leaf(
         &policy.runtime.law,
         state,
         settled,
-        [None, Some(crate::risk::PathRiskBoundary::MaximumLoss)],
+        [PathRiskEvent::HardInvariantBreach, PathRiskEvent::MaximumLossTouch],
     )?;
     value.risk = risk.map(|[breach, _]| breach);
     value.loss_touch = risk.map(|[_, loss]| loss);
@@ -257,14 +256,18 @@ pub(super) fn evaluate(
         let continuation = match first.take() {
             Some(row) => {
                 let total = mass(&row)?;
-                Ok((row, total))
+                Ok(Continuation::Open(row, total))
             }
             None if operating => baseline(policy, &state),
             None => policy.modeled_disposal_row(time, policy.contract.dispose_until - time, &state)
-                .and_then(|row| mass(&row).map(|total| (row, total))),
+                .and_then(|row| mass(&row).map(|total| Continuation::Open(row, total))),
         };
         let (row, total) = match continuation {
-            Ok(row) => row,
+            Ok(Continuation::Open(row, total)) => (row, total),
+            Ok(Continuation::Closed(value)) => {
+                nodes[index].value = value;
+                continue;
+            }
             Err(reason) if qvi::outside_value_support(&reason) || qvi::compute_deadline(&reason) => {
                 qvi::check_decision_cancellation()?;
                 nodes[index].value = leaf(policy, &state, false, None)?;
@@ -282,7 +285,7 @@ pub(super) fn evaluate(
                 &policy.runtime.law,
                 &state,
                 false,
-                [None, Some(crate::risk::PathRiskBoundary::MaximumLoss)],
+                [PathRiskEvent::HardInvariantBreach, PathRiskEvent::MaximumLossTouch],
             )?;
             nodes[index].risk_uses_prefix_only = true;
             nodes[index].value.risk = risks.map(|[breach, _]| breach);

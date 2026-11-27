@@ -500,6 +500,12 @@ pub enum PathRiskStatus {
     Hit,
     Unknown,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) enum PathRiskEvent {
+    HardInvariantBreach,
+    MaximumLossTouch,
+}
 /// Sufficient physical branch resources. This state must stay inside the
 /// hidden joint posterior, including failure branches. It is not an observable
 /// alarm and cannot grant the controller an anticipatory cancellation right.
@@ -816,13 +822,18 @@ impl PathRiskState {
     /// `Clear` covers the branch prefix only. Terminal policy and support
     /// completeness are separate obligations of the same-kernel traversal.
     pub fn status(&self) -> PathRiskStatus {
-        self.status_for(None)
+        self.status_matching(|_| true)
     }
 
-    pub(crate) fn status_for(&self, boundary: Option<PathRiskBoundary>) -> PathRiskStatus {
-        let mut hits = self.first_hits.iter().filter(|hit| {
-            boundary.as_ref().is_none_or(|boundary| &hit.boundary == boundary)
-        }).peekable();
+    pub(crate) fn status_for(&self, event: PathRiskEvent) -> PathRiskStatus {
+        self.status_matching(|boundary| match event {
+            PathRiskEvent::HardInvariantBreach => boundary != PathRiskBoundary::MaximumLoss,
+            PathRiskEvent::MaximumLossTouch => boundary == PathRiskBoundary::MaximumLoss,
+        })
+    }
+
+    fn status_matching(&self, includes: impl Fn(PathRiskBoundary) -> bool) -> PathRiskStatus {
+        let mut hits = self.first_hits.iter().filter(|hit| includes(hit.boundary)).peekable();
         let recorded = hits.peek().is_some();
         if hits.any(|hit| {
             self.wealth_hit_history_verified

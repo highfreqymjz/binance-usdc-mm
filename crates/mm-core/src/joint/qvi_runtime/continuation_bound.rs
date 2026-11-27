@@ -222,7 +222,7 @@ fn pathwise_zero_jump_wealth(flow: &FlowSpec, points: &[Interval], axes: &[usize
     Ok(true)
 }
 
-/// Full-horizon union of all physical mandate breaches for the actual
+/// Full-horizon probability of hard invariant breaches for the actual
 /// command-free feedback class. Its flow menu, reconciliation modes, stopped
 /// accrual and terminal policy are the same ones used by the live value bound.
 /// This requires invariant physical resources, independently of expected PnL.
@@ -233,7 +233,7 @@ pub(super) fn flat_path_risk_bound(
     core: &EngineState,
     state: &JointPosterior,
 ) -> Result<Option<Interval>> {
-    use crate::risk::PathRiskStatus;
+    use crate::risk::{PathRiskEvent, PathRiskStatus};
     let Some(contract) = &policy.kernel.law.path_risk else {
         return Ok(None);
     };
@@ -250,7 +250,7 @@ pub(super) fn flat_path_risk_bound(
         if risk.at_seconds != state.time || risk.quantity_atoms != 0 {
             return Ok(None);
         }
-        Ok(match risk.status() {
+        Ok(match risk.status_for(PathRiskEvent::HardInvariantBreach) {
             PathRiskStatus::Clear => Some(Interval::point(0.0)),
             PathRiskStatus::Hit => Some(Interval::point(1.0)),
             PathRiskStatus::Unknown => None,
@@ -304,7 +304,9 @@ pub(super) fn verified_prefix_path_risk(
     )? else {
         return Ok(None);
     };
-    represented_boundary_risks(kernel.law, state, true, [None])?
+    represented_boundary_risks(
+        kernel.law, state, true, [crate::risk::PathRiskEvent::HardInvariantBreach],
+    )?
         .map(|[risk]| budget.transport_probability(risk))
         .transpose()
 }
@@ -315,7 +317,7 @@ pub(super) fn represented_boundary_risks<const N: usize>(
     law: &super::super::belief_qvi::JointLaw,
     state: &JointPosterior,
     prefix_only: bool,
-    boundaries: [Option<crate::risk::PathRiskBoundary>; N],
+    events: [crate::risk::PathRiskEvent; N],
 ) -> Result<Option<[Interval; N]>> {
     use crate::risk::PathRiskStatus;
     let Some(contract) = &law.path_risk else {
@@ -333,9 +335,9 @@ pub(super) fn represented_boundary_risks<const N: usize>(
         }
         let weight = Interval::point(branch.mass);
         mass = mass.add(weight)?;
-        for (hit, boundary) in hits.iter_mut().zip(boundaries) {
+        for (hit, event) in hits.iter_mut().zip(events) {
             let status = branch.path_risk.as_ref()
-                .map_or(PathRiskStatus::Unknown, |risk| risk.status_for(boundary));
+                .map_or(PathRiskStatus::Unknown, |risk| risk.status_for(event));
             let event = match status {
                 PathRiskStatus::Hit => Interval::point(1.0),
                 PathRiskStatus::Clear if prefix_only => Interval::point(0.0),

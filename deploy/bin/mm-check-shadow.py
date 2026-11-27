@@ -135,7 +135,7 @@ def main():
         "unit": unit,
         "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "window_seconds": args.seconds,
-        "measurement_schema": "shadow-keep-post-v3",
+        "measurement_schema": "shadow-keep-post-v4",
     }
     try:
         release = Path("/opt/mm/current").resolve(strict=True)
