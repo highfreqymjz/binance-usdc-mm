@@ -1787,7 +1787,7 @@ impl State {
         {
             return Err("economic proposal does not bind the evaluated Trader state".into());
         }
-        proposal.check_modeled_continuation(artifact)?;
+        proposal.check_modeled_continuation(artifact, self, posterior)?;
         if let Some(comparison) = &proposal.decision.error_report.root_comparison
             && comparison.operating_opening_sha256
                 != self.committed_operating_opening_sha256(proposal.now_ns)?

@@ -422,16 +422,6 @@ fn poisson_reference_parameters(
     Ok(poisson)
 }
 
-impl MarketCandidate {
-    fn retention_floor(&self) -> u64 {
-        let trained = self.trained_through.sequence;
-        match &self.evidence {
-            CandidateEvidence::Warmup { .. } => trained,
-            CandidateEvidence::Online { seed_cut, .. } => trained.min(seed_cut.sequence),
-        }
-    }
-}
-
 /// Published law and qualification. The existing candidate envelope lets
 /// restore skip the retired filter fields in older checkpoints.
 #[derive(Serialize, Deserialize)]
@@ -525,12 +515,27 @@ impl PublicationAnchor {
     }
 }
 
-impl Committed {
-    pub(super) fn read(policy: &PublicLearning) -> Result<Self> {
-        learner::read(&policy.directory.join(COMMITTED))?
-            .ok_or_else(|| "awaiting a committed public learner publication".into())
-    }
+/// The archive writer only needs the evidence cuts, including for pins
+/// carried over from before publication anchors.
+#[derive(Deserialize)]
+pub(super) struct CandidateRetention {
+    trained_through: CoreWatermark,
+    evidence: RetainedCandidateEvidence,
+}
 
+#[derive(Deserialize)]
+struct RetainedCandidateEvidence {
+    method: RetainedCandidateMethod,
+    seed_cut: Option<CoreWatermark>,
+}
+
+#[derive(Deserialize)]
+enum RetainedCandidateMethod {
+    Warmup,
+    Online,
+}
+
+impl Committed<CandidateRetention> {
     pub(super) fn retention_floor(&self, request_sequence: Option<u64>) -> Result<u64> {
         let candidate = self.incumbent.as_ref()
             .ok_or("awaiting a qualified public market candidate")?;
@@ -538,7 +543,19 @@ impl Committed {
             let checkpoint = self.checkpoint_cut.as_ref().ok_or("public anchor has no WAL cut")?;
             return Ok(checkpoint.sequence.min(request));
         }
-        Ok(candidate.retention_floor())
+        let trained = candidate.trained_through.sequence;
+        match (&candidate.evidence.method, &candidate.evidence.seed_cut) {
+            (RetainedCandidateMethod::Warmup, None) => Ok(trained),
+            (RetainedCandidateMethod::Online, Some(seed_cut)) => Ok(trained.min(seed_cut.sequence)),
+            _ => Err("public candidate retention evidence is inconsistent".into()),
+        }
+    }
+}
+
+impl Committed {
+    pub(super) fn read(policy: &PublicLearning) -> Result<Self> {
+        learner::read(&policy.directory.join(COMMITTED))?
+            .ok_or_else(|| "awaiting a committed public learner publication".into())
     }
 
     pub(super) fn check_request(

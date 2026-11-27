@@ -1279,7 +1279,12 @@ fn feedback_candidate_hash(
 impl Proposal {
     /// Check the complete graph and its derived bounds on the asynchronous
     /// economic response path before forwarding an assessment to Trader.
-    pub(crate) fn check_modeled_continuation(&self, artifact: &Artifact) -> Result<()> {
+    pub(crate) fn check_modeled_continuation(
+        &self,
+        artifact: &Artifact,
+        state: &EngineState,
+        posterior: &JointPosterior,
+    ) -> Result<()> {
         let Some(comparison) = &self.decision.error_report.root_comparison else {
             return Ok(());
         };
@@ -1304,9 +1309,15 @@ impl Proposal {
             let graph = candidate.modeled_continuation.as_ref()
                 .ok_or("selected action lacks its modeled continuation")?;
             let root = graph.nodes.first().ok_or("missing continuation root")?;
+            let forecast = artifact.economic_forecast_root(
+                state,
+                posterior,
+                window::server_accounting_time_range(state, self.now_ns),
+            )?;
             graph.check_observable_graph(|time| artifact.model_deadline_ns(time))?;
             if root.model_time != self.decision.time
                 || root.action.as_ref() != Some(selected)
+                || root.posterior_sha256 != controller::fingerprint(&forecast)?
                 || candidate.continuation_sha256.as_ref() != Some(&graph.fingerprint()?)
                 || candidate.represented_commitments != candidate.integrate_represented_commitments()?
             {
@@ -3089,6 +3100,17 @@ impl Artifact {
                 .get_mut(axis)
                 .ok_or("missing physical request headroom")? = headroom as f64;
         }
+        Ok(rooted)
+    }
+
+    fn economic_forecast_root(
+        &self,
+        state: &EngineState,
+        posterior: &JointPosterior,
+        request_time: Option<crate::request_budget::TimeRange>,
+    ) -> Result<JointPosterior> {
+        let mut rooted = self.rooted_execution_posterior(state, posterior, request_time)?;
+        rooted.branches.begin_economic_forecast(self.joint.options.end);
         Ok(rooted)
     }
 

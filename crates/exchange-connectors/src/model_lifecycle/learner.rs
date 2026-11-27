@@ -38,10 +38,10 @@ struct Answer {
     outcome: std::result::Result<BuildOutcome, String>,
 }
 #[derive(Serialize, Deserialize)]
-struct FitPublicInput {
+struct FitPublicInput<C = super::public_learner::MarketCandidate> {
     contract: String,
     request: String,
-    publication: super::public_learner::Committed,
+    publication: super::public_learner::Committed<C>,
     #[serde(default)]
     request_bookmark: Option<(u64, mm_core::journal::ReadPosition)>,
 }
@@ -273,10 +273,13 @@ pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermark
     )?;
     // Retain both the checkpoint frame and any earlier scoring prior.
     watermarks.lifecycle_learner = Some(sequence.min(refilter_floor.unwrap_or(sequence)).saturating_sub(1));
-    if let Some(input) = read::<FitPublicInput>(&dir.join(FIT_PUBLIC_INPUT))?
+    if let Some(input) = read::<FitPublicInput<super::public_learner::CandidateRetention>>(
+        &dir.join(FIT_PUBLIC_INPUT),
+    )?
         && input.contract == contract
-        && read::<Answer>(&dir.join(RESPONSE))?.is_none_or(|answer| answer.request != input.request)
     {
+        // The worker clears the pin after its answer is durable, including
+        // on startup if it stopped between those steps.
         let request_sequence = input.request_bookmark.map(|(sequence, _)| sequence);
         watermarks.pending_release = Some(input.publication.retention_floor(request_sequence)?.saturating_sub(1));
     }

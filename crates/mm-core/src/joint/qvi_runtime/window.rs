@@ -1725,8 +1725,7 @@ pub(super) fn decision(
         })
         .filter(|boundary| time < *boundary && *boundary < contract.dispose_until);
     let request_time = server_accounting_time_range(state, now_ns);
-    let mut incremental = artifact.rooted_execution_posterior(state, posterior, request_time)?;
-    incremental.branches.begin_economic_forecast(runtime.options.end);
+    let incremental = artifact.economic_forecast_root(state, posterior, request_time)?;
     let scope = artifact.build_action_scope(state, information, &incremental, now_ns)?;
     if scope.bindings.is_empty() {
         return Err(format!(
