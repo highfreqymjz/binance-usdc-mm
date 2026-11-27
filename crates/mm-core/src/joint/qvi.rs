@@ -425,9 +425,13 @@ impl ModeledContinuation {
             let mut mass = Interval::point(0.0);
             for edge in &node.successors {
                 let child = self.nodes.get(edge.successor).ok_or("unknown continuation node")?;
+                // The producer records either the requested timer duration or
+                // the difference to a receipt's represented time.
+                let duration_matches = node.model_time + edge.duration == child.model_time
+                    || child.model_time - node.model_time == edge.duration;
                 if child.model_time <= node.model_time
                     || !edge.duration.is_finite() || edge.duration <= 0.0
-                    || edge.probability.lower < 0.0
+                    || !duration_matches || edge.probability.lower < 0.0
                 {
                     return Err("invalid continuation edge clock or probability".into());
                 }

@@ -1134,14 +1134,11 @@ fn required_joint_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 ) -> std::result::Result<Option<T>, D::Error> {
     Option::<T>::deserialize(deserializer)
 }
-type SweepFill = (usize, i64, Option<usize>);
-
-fn sweep_allocations(
+fn sweep_fill_legs(
     positions: &[commands::SweepPosition],
     sweep: i64,
     lot_atoms: i64,
-) -> Result<(Vec<SweepFill>, Vec<NotificationLeg>)> {
-    let mut fills = Vec::new();
+) -> Result<Vec<NotificationLeg>> {
     let mut legs = Vec::new();
     let mut unallocated = sweep;
     for order in positions {
@@ -1153,7 +1150,6 @@ fn sweep_allocations(
             return Err("joint FIFO allocations exceed the common public sweep quantity".into());
         }
         unallocated -= quantity;
-        fills.push((order.slot, quantity, order.command));
         legs.push(NotificationLeg {
             slot: order.slot,
             command: order.command,
@@ -1161,7 +1157,7 @@ fn sweep_allocations(
             price_offset_atoms: 0,
         });
     }
-    Ok((fills, legs))
+    Ok(legs)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4520,9 +4516,9 @@ impl Model {
                                     }
                                     return Ok(());
                                 }
-                                let (lots, legs) = sweep_allocations(&positions, lower, law.lot_atoms)?;
+                                let legs = sweep_fill_legs(&positions, lower, law.lot_atoms)?;
                                 let mut transport = branch.execution_transport(law)?;
-                                transport.apply_sweep(side, &lots)?;
+                                transport.apply_sweep(side, &legs, law.lot_atoms)?;
                                 let mode = law.sweep_destination(&transport.state)?;
                                 let mut reset = transport.price_reset(law, branch.state.mode, mode, self.dimension)?;
                                 charge_projection(lower, upper, rate)?;
@@ -4564,7 +4560,7 @@ impl Model {
                     charge_projection(lower, upper, rate)?;
                     if unfilled.is_none() {
                         let mut transport = branch.execution_transport(law)?;
-                        transport.apply_sweep(side, &[])?;
+                        transport.apply_sweep(side, &[], law.lot_atoms)?;
                         let reset = transport.price_reset(law, branch.state.mode, branch.state.mode, self.dimension)?;
                         unfilled = Some((transport, reset));
                     }
@@ -4705,7 +4701,8 @@ impl Model {
         label: &str,
         trade: &crate::facts::PublicTrade,
         mut emit: impl FnMut(JointBranch) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<f64> {
+        use super::numeric::{nonnegative_add_upper, nonnegative_product_upper};
         if trade.quantity <= 0 || trade.quantity % law.lot_atoms != 0 {
             return Err("public trade quantity is not a whole lot".into());
         }
@@ -4726,7 +4723,7 @@ impl Model {
         let marks = &source_law.marks;
         let mark = marks.quantity_interval_mass_below_range(0, q, Some(q))?;
         if !(mark > 0.0) {
-            return Ok(());
+            return Ok(0.0);
         }
         let strength = source_law.excitation_strength(q)?;
         let tick = params.tick_atoms.filter(|t| *t > 0).ok_or("FIFO tick size absent")?;
@@ -4734,6 +4731,8 @@ impl Model {
             return Err("public trade price is not on the tick grid".into());
         }
         let trade_ticks = trade.price / tick;
+        let mut approximation = 0.0;
+        let mut mark_upper = None;
         for branch in &prior.branches {
             if branch.print_owner(range.0).is_some() || branch.print_owner(range.1).is_some() {
                 return Err("fresh aggregate reuses a pending trade endpoint".into());
@@ -4753,10 +4752,27 @@ impl Model {
                 // The aggregate trade's single price decides which own
                 // orders it can serve and the queue ahead of them.
                 let positions = source.observed_trade_positions(law, params, side, trade_ticks)?;
-                let (lots, legs) = sweep_allocations(&positions, q, law.lot_atoms)?;
+                if positions.iter().any(|position| position.uncertain_fill(q, Some(q))) {
+                    let upper = match mark_upper {
+                        Some(upper) => upper,
+                        None => {
+                            let upper = marks.quantity_mass_enclosure(0, q, Some(q))?.upper;
+                            mark_upper = Some(upper);
+                            upper
+                        }
+                    };
+                    // Different fill allocations can have disjoint successors.
+                    // Charge both the represented density and its alternative.
+                    let mark_mass = nonnegative_add_upper(mark, upper)?;
+                    let source_density = nonnegative_product_upper(source.mass, intensity)?;
+                    approximation = nonnegative_add_upper(
+                        approximation, nonnegative_product_upper(source_density, mark_mass)?,
+                    )?;
+                }
+                let legs = sweep_fill_legs(&positions, q, law.lot_atoms)?;
                 let mut transport = source.execution_transport(law)?;
-                transport.apply_sweep(side, &lots)?;
-                let mode = if lots.is_empty() {
+                transport.apply_sweep(side, &legs, law.lot_atoms)?;
+                let mode = if legs.is_empty() {
                     source.state.mode
                 } else {
                     law.sweep_destination(&transport.state)?
@@ -4781,7 +4797,7 @@ impl Model {
                     })?;
             }
         }
-        Ok(())
+        Ok(approximation)
     }
 
     /// Upper bound on the probability that a state sharing the represented
@@ -5240,7 +5256,7 @@ impl Model {
                 let mut measure = JointBranchMeasure::new(law.maximum_branches)
                     .retain_bounded();
                 let mut emit = |branch| measure.insert(branch);
-                if let JointObservation::Public {
+                let approximation = if let JointObservation::Public {
                     identity,
                     label,
                     trade,
@@ -5252,7 +5268,7 @@ impl Model {
                     let params = law.fifo.as_ref()
                         .filter(|params| params.flow == flow)
                         .ok_or("public trade receipt lacks the observation-driven FIFO law")?;
-                    self.observed_public_sweep(law, params, posterior, label, trade, emit)?;
+                    self.observed_public_sweep(law, params, posterior, label, trade, emit)?
                 } else if let JointObservation::Other { label, .. } = observation {
                     for branch in &posterior.branches {
                         self.immediate_emissions(
@@ -5263,10 +5279,13 @@ impl Model {
                             |_, next, _| emit(next),
                         )?;
                     }
-                }
+                    0.0
+                } else {
+                    0.0
+                };
                 let escaped = measure.escaped();
                 let branches = measure.into_belief();
-                if support.is_none() && escaped.upper > 0.0 {
+                if support.is_none() && (escaped.upper > 0.0 || approximation > 0.0) {
                     *support = Some(JointSupportProjection::start());
                 }
                 if let Some(projection) = support {
@@ -5288,7 +5307,7 @@ impl Model {
                     } else {
                         evolution::represented_mass(&branches)?
                     };
-                    projection.reweight(upper, escaped, retained, 0.0)?;
+                    projection.reweight(upper, escaped, retained, approximation)?;
                 }
                 posterior.branches = branches;
                 if !reset_payload.is_empty() && posterior.branches.is_empty() {

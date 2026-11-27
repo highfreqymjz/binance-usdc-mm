@@ -570,8 +570,19 @@ impl CatalogTransport {
         }
     }
 
-    pub(super) fn apply_sweep(&mut self, side: i8, fills: &[(usize, i64, Option<usize>)]) -> Result<()> {
-        for &(slot, lots, command) in fills {
+    pub(super) fn apply_sweep(
+        &mut self,
+        side: i8,
+        fills: &[super::belief_qvi::NotificationLeg],
+        lot_atoms: i64,
+    ) -> Result<()> {
+        for fill in fills {
+            let slot = fill.slot;
+            let command = fill.command;
+            if lot_atoms <= 0 || fill.quantity_atoms % lot_atoms != 0 {
+                return Err("sweep fill is not a whole number of lots".into());
+            }
+            let lots = fill.quantity_atoms / lot_atoms;
             let (order_side, order) = self.state.sides.get(slot).ok_or("sweep order absent")?;
             let (remaining, _) = physical_quantity(*order, command, command.is_some() ||
                 matches!(order, SideState::Order { pending: OrderPending::Place(_), .. }));
