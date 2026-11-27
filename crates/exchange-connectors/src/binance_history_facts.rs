@@ -164,6 +164,7 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
             delta,
             residual,
             capital: class == IncomeClass::Capital,
+            reported_income_ms: row["time"].as_u64().filter(|time| *time > 0),
         });
     }
     Ok(out)

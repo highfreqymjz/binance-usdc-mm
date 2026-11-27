@@ -56,6 +56,10 @@ pub enum Fact {
         /// `engine::Event::Cash`. Left out when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         capital: bool,
+        /// Venue-reported income record time. This does not establish the
+        /// effective settlement time on the inventory path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reported_income_ms: Option<u64>,
     },
     Health(AccountHealth),
     SystemHealth(crate::health::SystemHealth),
@@ -120,11 +124,24 @@ impl AuthorityObservation {
         exchange_ms: u64,
         receipt_ns: u64,
     ) -> Option<(u64, u64)> {
+        if receipt_ns < self.receive_ns || receipt_ns >= self.valid_until_ns? {
+            return None;
+        }
+        let (lower, upper) = self.exchange_clock_bounds_ns(exchange_ms)?;
+        let upper = upper.min(receipt_ns);
+        (self.receive_ns <= lower && lower <= upper).then_some((lower, upper))
+    }
+
+    /// Bound a scheduled exchange timestamp only while the clock proof covers
+    /// its entire possible monotonic interval.
+    pub(crate) fn scheduled_exchange_time_range(&self, exchange_ms: u64) -> Option<(u64, u64)> {
+        let (lower, upper) = self.exchange_clock_bounds_ns(exchange_ms)?;
+        (self.receive_ns <= lower && upper < self.valid_until_ns?).then_some((lower, upper))
+    }
+
+    fn exchange_clock_bounds_ns(&self, exchange_ms: u64) -> Option<(u64, u64)> {
         const NS_PER_MS: i128 = 1_000_000;
-        if self.endpoint != "/fapi/v1/time"
-            || receipt_ns < self.receive_ns
-            || receipt_ns >= self.valid_until_ns?
-        {
+        if self.endpoint != "/fapi/v1/time" {
             return None;
         }
         let uncertainty = i128::from(self.accounting_time_policy?.uncertainty_ms);
@@ -142,9 +159,7 @@ impl AuthorityObservation {
         // clock anchor in addition to the transaction's timestamp bin.
         let lower = anchor + stamp - (uncertainty + 2) * NS_PER_MS;
         let upper = anchor + stamp + (uncertainty + 3) * NS_PER_MS;
-        let lower = u64::try_from(lower).ok()?;
-        let upper = u64::try_from(upper).ok()?.min(receipt_ns);
-        (self.receive_ns <= lower && lower <= upper).then_some((lower, upper))
+        Some((u64::try_from(lower).ok()?, u64::try_from(upper).ok()?))
     }
 
     /// Conservative hull from current admission to the last dispatch under
@@ -614,7 +629,45 @@ pub struct Frame {
     pub facts: Vec<Fact>,
     pub delivered: Option<Delivered>,
 }
+pub fn is_funding_cash_identity(id: &str) -> bool {
+    id.contains(":income:FUNDING_FEE:") || id.contains(":income:SPECIAL_FUNDING_FEE:")
+}
+
+impl Fact {
+    pub fn is_funding_cash(&self) -> bool {
+        matches!(self, Self::Cash { id, capital: false, .. } if is_funding_cash_identity(id))
+    }
+}
+
 impl Frame {
+    pub fn is_funding_cash_batch(&self) -> bool {
+        !self.facts.is_empty() && self.facts.iter().all(Fact::is_funding_cash)
+    }
+
+    /// Return the exact cash of an income batch containing only Funding.
+    /// A batch is a single receipt with no implied physical ordering.
+    pub fn settled_funding_cash(&self, money_decimals: u8) -> Result<BTreeMap<String, i128>> {
+        if !self.is_funding_cash_batch() {
+            return Ok(BTreeMap::new());
+        }
+        let extra = crate::RESIDUAL_DECIMALS.checked_sub(money_decimals)
+            .ok_or("funding precision exceeds the ledger unit")?;
+        let units = 10_i128.pow(u32::from(extra));
+        let mut settlements = BTreeMap::new();
+        for fact in &self.facts {
+            let Fact::Cash { id, delta, residual, .. } = fact else {
+                unreachable!("funding batch consists of cash facts");
+            };
+            let cash = delta.checked_mul(units)
+                .and_then(|amount| amount.checked_add(*residual))
+                .ok_or("exact funding cash overflow")?;
+            if settlements.insert(id.clone(), cash).is_some_and(|prior| prior != cash) {
+                return Err("conflicting cash amounts for a funding identity".into());
+            }
+        }
+        Ok(settlements)
+    }
+
     /// Return the canonical live print, never a history response or book batch.
     pub fn joint_aggregate_trade(&self) -> Result<Option<&facts::PublicTrade>> {
         let mut trades = self.facts.iter().filter_map(|fact| match fact {

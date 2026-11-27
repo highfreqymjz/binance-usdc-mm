@@ -1,5 +1,5 @@
 use super::*;
-use crate::joint::wealth::represented_wealth;
+use crate::joint::wealth::{RewardProjection, represented_rewards};
 use crate::risk::PathRiskEvent;
 
 pub(super) struct Evaluation {
@@ -20,21 +20,6 @@ impl Evaluation {
     pub(super) fn maker_notional_bound(&self) -> Option<Interval> {
         (!self.maker_bound_unresolved).then_some(self.maker_notional)
     }
-}
-
-fn represented_maker_notional(state: &JointPosterior) -> Result<Interval> {
-    let mut notional = Interval::point(0.0);
-    let mut mass = Interval::point(0.0);
-    for branch in &state.branches {
-        let weight = Interval::point(branch.mass);
-        let turnover = branch.maker_turnover.ok_or("Maker forecast accumulator absent")?;
-        notional = notional.add(weight.mul(turnover.notional)?)?;
-        mass = mass.add(weight)?;
-    }
-    let mut notional = notional.div_positive(mass)?;
-    notional.lower = notional.lower.max(0.0);
-    notional.validate()?;
-    Ok(notional)
 }
 
 fn mass(row: &qvi::SparseAction<JointPosterior>) -> Result<Interval> {
@@ -66,17 +51,18 @@ fn baseline(
     let end = policy.business_end();
     let time = state.time;
     let remaining = end - time;
+    let exit = policy.exit();
     let mut best = None::<Evaluation>;
     for id in policy.paired_menu(state, false)? {
         qvi::check_decision_cancellation()?;
-        let row = match policy.paired_action(state.time, remaining, state, &id) {
+        let row = match policy.paired_action(time, remaining, state, &id) {
             Ok(row) => row,
             Err(reason) if qvi::outside_value_support(&reason) => continue,
             Err(reason) => return Err(reason),
         };
         let total = mass(&row)?;
         for outcome in &row.outcomes {
-            policy.kernel().validate_state(outcome.state.time, &outcome.state)?;
+            exit.kernel.validate_state(outcome.state.time, &outcome.state)?;
         }
         let closed = (|| -> Result<Option<Evaluation>> {
             if row.first_arrival_numerical_error != Some(0.0) {
@@ -92,21 +78,13 @@ fn baseline(
                 if state.time <= time {
                     return Err("wealth reference failed to advance".into());
                 }
-                let settled = state.time >= end && policy.exit().resolved(state)?;
-                let gain = if state.time < end {
-                    continuation_bound::flat_wait_wealth(&policy.exit(), state)?
-                } else {
-                    None
-                };
+                let (settled, gain) = certified_closure(&exit, state, end)?;
                 if !settled && gain.is_none() {
                     return Ok(None);
                 }
-                let mut terminal = leaf(policy, state, settled, gain)?;
+                let terminal = leaf(policy, state, settled, gain, true)?;
                 if terminal.loss_touch.is_none() {
                     return Ok(None);
-                }
-                if settled {
-                    terminal.maker_notional = represented_maker_notional(state)?;
                 }
                 let weight = Interval::point(outcome.probability).div_positive(total)?;
                 value.add_weighted(&terminal, weight, true)?;
@@ -198,14 +176,19 @@ fn leaf(
     state: &JointPosterior,
     settled: bool,
     flat_gain: Option<Interval>,
+    capture_maker_at_end: bool,
 ) -> Result<Evaluation> {
     let mut value = Evaluation::zero(policy);
-    value.wealth = represented_wealth(state.branches.iter())?
-        .add(flat_gain.unwrap_or(Interval::point(0.0)))?;
-    if state.time < policy.business_end() {
-        value.maker_notional = represented_maker_notional(state)?;
-        value.maker_bound_unresolved = flat_gain.is_none();
-    }
+    let operating = state.time < policy.business_end();
+    let projection = if operating || capture_maker_at_end {
+        RewardProjection::Both
+    } else {
+        RewardProjection::Wealth
+    };
+    let (wealth, maker) = represented_rewards(state.branches.iter(), projection)?;
+    value.wealth = wealth.add(flat_gain.unwrap_or(Interval::point(0.0)))?;
+    value.maker_notional = maker;
+    value.maker_bound_unresolved = operating && flat_gain.is_none();
     if !settled && flat_gain.is_none() {
         value.approximated_mass = Interval::point(1.0);
     }
@@ -222,6 +205,18 @@ fn leaf(
     Ok(value)
 }
 
+fn certified_closure(
+    exit: &JointExitPolicy<'_>,
+    state: &JointPosterior,
+    business_end: f64,
+) -> Result<(bool, Option<Interval>)> {
+    if state.time < business_end {
+        Ok((false, continuation_bound::flat_wait_wealth(exit, state)?))
+    } else {
+        Ok((exit.resolved(state)?, None))
+    }
+}
+
 /// Build the supported observable graph within the released budgets, then
 /// back up the value vector through the recorded predecessors. Complete
 /// identical posteriors at the same depth share one expansion.
@@ -231,6 +226,7 @@ pub(super) fn evaluate(
     first: qvi::SparseAction<JointPosterior>,
 ) -> Result<Evaluation> {
     let business_end = policy.business_end();
+    let exit = policy.exit();
     let options = &policy.contract.options;
     let mut nodes = vec![Node::new(policy, 0, false)];
     let mut successors = BTreeMap::<(usize, bool, String), usize>::new();
@@ -243,11 +239,11 @@ pub(super) fn evaluate(
         let time = state.time;
         let operating = time < business_end;
         // Child states have already been checked for a certified closure.
-        let settled = index == 0 && !operating && policy.exit().resolved(&state)?;
+        let settled = index == 0 && !operating && exit.resolved(&state)?;
         let disposal_cut = !operating
             && (time >= policy.contract.dispose_until || depth >= options.maximum_depth);
         if settled || node.review_cut || disposal_cut {
-            node.value = leaf(policy, &state, settled, None)?;
+            node.value = leaf(policy, &state, settled, None, false)?;
             continue;
         }
 
@@ -270,7 +266,7 @@ pub(super) fn evaluate(
             }
             Err(reason) if qvi::outside_value_support(&reason) || qvi::compute_deadline(&reason) => {
                 qvi::check_decision_cancellation()?;
-                nodes[index].value = leaf(policy, &state, false, None)?;
+                nodes[index].value = leaf(policy, &state, false, None, false)?;
                 continue;
             }
             Err(reason) => return Err(reason),
@@ -304,22 +300,12 @@ pub(super) fn evaluate(
                 return Err("wealth reference failed to advance".into());
             }
             let probability = Interval::point(outcome.probability).div_positive(total)?;
-            if operating && state.time >= business_end {
-                // Disposal changes wealth and risk. Maker notional is frozen at T.
-                let maker = &mut nodes[index].value.maker_notional;
-                *maker = maker.add(probability.mul(represented_maker_notional(&state)?)?)?;
-            }
-
-            let settled = state.time >= business_end && policy.exit().resolved(&state)?;
-            let flat_gain = if state.time < business_end {
-                continuation_bound::flat_wait_wealth(&policy.exit(), &state)?
-            } else {
-                None
-            };
+            let capture_maker_at_end = operating && state.time >= business_end;
+            let (settled, flat_gain) = certified_closure(&exit, &state, business_end)?;
             if settled || flat_gain.is_some() {
                 // A certified leaf contributes its own value without a
                 // successor fingerprint or a slot in the expansion budget.
-                let value = leaf(policy, &state, settled, flat_gain)?;
+                let value = leaf(policy, &state, settled, flat_gain, capture_maker_at_end)?;
                 nodes[index].add_successor(&value, probability)?;
                 continue;
             }
@@ -328,22 +314,36 @@ pub(super) fn evaluate(
             open_outcomes += 1;
             if can_expand {
                 let key = (next_depth, last_review, controller::fingerprint(&state)?);
-                if let Some(&child) = successors.get(&key) {
+                let child = match successors.get(&key).copied() {
+                    Some(child) => Some((child, false)),
+                    None if nodes.len() < options.maximum_states => {
+                        let child = nodes.len();
+                        successors.insert(key, child);
+                        nodes.push(Node::new(policy, next_depth, last_review));
+                        Some((child, true))
+                    }
+                    None => None,
+                };
+                if let Some((child, unexpanded)) = child {
+                    if capture_maker_at_end {
+                        // Disposal changes wealth and risk. Maker notional is frozen at T.
+                        let maker = &mut nodes[index].value.maker_notional;
+                        let (_, frozen_maker) = represented_rewards(
+                            state.branches.iter(),
+                            RewardProjection::MakerNotional,
+                        )?;
+                        *maker = maker.add(probability.mul(frozen_maker)?)?;
+                    }
                     nodes[child].predecessors.push((index, probability));
-                    continue;
-                }
-                if nodes.len() < options.maximum_states {
-                    let child = nodes.len();
-                    successors.insert(key, child);
-                    let mut node = Node::new(policy, next_depth, last_review);
-                    node.predecessors.push((index, probability));
-                    nodes.push(node);
-                    pending.push((child, state));
+                    if unexpanded {
+                        pending.push((child, state));
+                    }
                     continue;
                 }
             }
 
-            nodes[index].add_successor(&leaf(policy, &state, false, None)?, probability)?;
+            let value = leaf(policy, &state, false, None, capture_maker_at_end)?;
+            nodes[index].add_successor(&value, probability)?;
         }
         pending[first_pending..].reverse();
     }
@@ -362,7 +362,9 @@ pub(super) fn evaluate(
     nodes.truncate(1);
     let mut result = nodes.pop().ok_or("missing continuation root")?.value;
     if state.time >= business_end {
-        result.maker_notional = represented_maker_notional(state)?;
+        let (_, frozen_maker) =
+            represented_rewards(state.branches.iter(), RewardProjection::MakerNotional)?;
+        result.maker_notional = frozen_maker;
     }
     for probability in [&mut result.risk, &mut result.loss_touch].into_iter().flatten() {
         probability.lower = probability.lower.max(0.0);

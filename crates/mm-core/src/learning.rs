@@ -10,6 +10,7 @@
 use crate::{
     engine::{Event, State},
     input::Fact,
+    joint::belief_qvi::joint_wealth,
 };
 use imbl::ordmap::DiffItem;
 use serde::{Deserialize, Serialize};
@@ -186,7 +187,7 @@ fn records_with(
         Event::Fill { order_id, trade } => {
             fill_records(before, after, *order_id, trade.id, None, false, pending, &mut out)
         }
-        Event::Cash { id, .. } => cash_record(before, after, id, None, &mut out),
+        Event::Cash { id, .. } => cash_record(before, after, id, None, None, &mut out),
         Event::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
         Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
             if before.source_sequences.get(&frame.source)
@@ -208,8 +209,15 @@ fn records_with(
                             &mut out,
                         );
                     }
-                    Fact::Cash { id, .. } if seen_cash.insert(id) => {
-                        cash_record(before, after, id, Some(frame.receive_ns), &mut out);
+                    Fact::Cash { id, reported_income_ms, .. } if seen_cash.insert(id) => {
+                        cash_record(
+                            before,
+                            after,
+                            id,
+                            Some(frame.receive_ns),
+                            *reported_income_ms,
+                            &mut out,
+                        );
                     }
                     Fact::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
                     _ => {}
@@ -655,13 +663,14 @@ pub fn expand_attempted_action(
     if action.outcomes.len() > runtime.law.maximum_observations {
         return Err("durable-attempt forecast exceeds the released observation capacity".into());
     }
+    let prior_wealth = joint_wealth(prior);
     let outcomes = action
         .outcomes
         .into_iter()
         .map(|outcome| ActionForecastOutcome {
             probability: outcome.probability,
             duration: outcome.duration,
-            expected_incremental_wealth: outcome.reward,
+            expected_incremental_wealth: joint_wealth(&outcome.state) - prior_wealth,
             posterior: outcome.state,
         })
         .collect();
@@ -781,7 +790,9 @@ fn prediction_records(
                 JointObservation::NoMessage { .. } => "covered_no_message",
                 JointObservation::Side { .. } => "received_side_evidence",
                 JointObservation::Reconciliation { .. } => "exogenous_reconciliation",
-                JointObservation::Funding { .. } => "funding_settlement",
+                JointObservation::Funding { .. } | JointObservation::SettledFunding { .. } => {
+                    "funding_settlement"
+                }
             };
             if let (Some(prior), Some(prior_hash), Some(score)) = (&prior, &prior_hash, score) {
                 out.push(json!({"kind":"prediction_scored", "schema":1,
@@ -927,6 +938,7 @@ fn cash_record(
     after: &State,
     id: &str,
     receive_ns: Option<u64>,
+    reported_income_ms: Option<u64>,
     out: &mut Vec<Value>,
 ) {
     let Some((delta, residual, capital)) = after.ledger.recorded_cash(id) else {
@@ -941,6 +953,7 @@ fn cash_record(
         "receive_time_basis": if receive_ns.is_some() { "canonical_frame_receive_ns" }
             else { "unknown_event_time_core_clock_for_audit_only" },
         "delta": delta, "residual": residual, "capital": capital,
+        "reported_income_ms": reported_income_ms,
     }));
 }
 

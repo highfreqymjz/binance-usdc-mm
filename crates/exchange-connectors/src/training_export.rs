@@ -530,11 +530,12 @@ impl PublicEvent {
 pub struct PublicRun {
     pub start: f64,
     /// Last observed covariate at the left edge after trimming.
+    #[serde(default)]
     pub start_imbalance: Option<f64>,
     /// Largest known pre-sort trade time before the retained receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_sampled_trade_ns: Option<u64>,
-    pub events: Vec<PublicEvent>,
+    pub events: Arc<std::collections::VecDeque<PublicEvent>>,
 }
 /// A coverage segment seen while releasing one committed receipt.
 pub(crate) struct PublicPiece {

@@ -624,8 +624,22 @@ impl Recovery {
                 }
                 let mut empty = fills.clone();
                 empty.fills.clear();
-                for chunk in extra.chunks(bound) {
-                    session.apply_history(engine, &empty, chunk.to_vec(), now)?;
+                if !extra.is_empty() {
+                    let cash_rows = serde_json::to_vec(&self.cash_rows).map_err(|e| e.to_string())?;
+                    let cash = crate::private::PrivateEvidence {
+                        fills: vec![],
+                        orders: vec![],
+                        removed: vec![],
+                        raw: Value::Null,
+                        evidence_hash: crate::hash(&cash_rows),
+                    };
+                    for group in extra.chunk_by(|left, right| {
+                        left.is_funding_cash() == right.is_funding_cash()
+                    }) {
+                        for chunk in group.chunks(bound) {
+                            session.apply_history(engine, &cash, chunk.to_vec(), now)?;
+                        }
+                    }
                 }
                 if fills.fills.is_empty() && extra.is_empty() {
                     session.apply_history(engine, &empty, vec![], now)?;

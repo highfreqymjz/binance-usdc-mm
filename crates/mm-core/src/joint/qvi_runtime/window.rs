@@ -9,7 +9,7 @@ use super::*;
 use super::super::action_domain::{PortfolioLeg, portfolio_distance, portfolio_legs};
 use std::collections::BTreeMap;
 
-pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v4";
+pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v6";
 pub(super) const ONLINE_POLICY_VERSION: &str = "local-maker-notional-v1";
 
 /// Counterfactual dispatch at the review boundary. The release's venue
@@ -126,6 +126,7 @@ struct WindowPolicy<'a> {
     window: &'a RootedWindowContract,
     /// Business window end W (<= T).
     end: f64,
+    funding_review: Option<f64>,
     scope: &'a ActionScope,
     root: ExitKey,
     /// A single first-arrival row at the post-attempt decision clock.
@@ -158,7 +159,7 @@ impl<'a> WindowPolicy<'a> {
         flow: bool,
         root: bool,
         review: f64,
-    ) -> Result<qvi::SparseAction<JointPosterior>> {
+    ) -> Result<(qvi::SparseAction<JointPosterior>, f64)> {
         let kernel = self.kernel();
         let next = if flow {
             state.clone()
@@ -195,10 +196,14 @@ impl<'a> WindowPolicy<'a> {
             |_| {},
         )?;
         let next = ready_attempts(self.artifact, self.runtime, next, |_| {})?;
+        let remaining = self.funding_review
+            .filter(|boundary| *boundary > time)
+            .map_or(remaining, |boundary| remaining.min(boundary - time));
         let duration = kernel.selected_review_duration(time, remaining, &next, held, review)?;
         // Rows are not memoized: a row holds every outcome posterior, and on
         // the b12 window a 256-row memo held 1.4 GB without saving time.
-        kernel.wait_action(&next, held, duration)
+        let row = kernel.wait_action(&next, held, duration)?;
+        Ok((row, duration))
     }
 
     fn paired_menu(&self, state: &JointPosterior, root: bool) -> Result<Vec<String>> {
@@ -293,6 +298,7 @@ impl<'a> WindowPolicy<'a> {
         // the row: `expected_wealth::evaluate` expands the heaviest outcomes within
         // `maximum_outcomes` and accounts for the rest (`approximated_mass`).
         self.paired_row(time, remaining, state, id, flow, false, review)
+            .map(|(row, _)| row)
     }
 
     fn business_end(&self) -> f64 {
@@ -396,6 +402,7 @@ impl<'a> WindowPolicy<'a> {
             false,
             self.kernel().maximum_review_seconds,
         )
+        .map(|(row, _)| row)
     }
 }
 
@@ -413,13 +420,14 @@ struct RootActionValue {
 impl WindowPolicy<'_> {
     fn version(&self) -> Result<String> {
         controller::fingerprint(&(
-            "joint-rooted-window-v19",
+            "joint-rooted-window-v20",
             self.artifact.time_origin_ns,
             self.artifact.joint_kernel_version(self.runtime)?,
             self.contract,
             self.window.seconds.to_bits(),
             PAIRED_POLICY_VERSION,
             self.end.to_bits(),
+            self.funding_review.map(f64::to_bits),
             self.scope.source_mode,
             &self.root,
             &self.scope.bindings,
@@ -486,6 +494,25 @@ pub(super) fn server_accounting_time_range(
         .authority_sources
         .get(ENDPOINT)?
         .request_accounting_range(now_ns)
+}
+
+fn announced_funding_window_start_ms(state: &EngineState, now_ns: u64) -> Option<u64> {
+    // Binance documents a 15-second deviation around the advertised time.
+    // https://www.binance.com/en/support/faq/detail/360033525031
+    const SETTLEMENT_DEVIATION_MS: u64 = 15_000;
+    let forecast = state.funding_forecast.as_ref()?;
+    let start = forecast.next_funding_ms.checked_sub(SETTLEMENT_DEVIATION_MS)?;
+    (forecast.receive_ns <= now_ns && forecast.event_ms < start).then_some(start)
+}
+
+fn next_funding_review_ns(state: &EngineState, now_ns: u64, start_ms: u64) -> Option<u64> {
+    const ENDPOINT: &str = "/fapi/v1/time";
+    let proof = state.authority_sources.get(ENDPOINT)?;
+    if state.authority_faults.contains_key(ENDPOINT) || proof.receive_ns > now_ns {
+        return None;
+    }
+    let (earliest, _) = proof.scheduled_exchange_time_range(start_ms)?;
+    Some(earliest)
 }
 
 /// Check the exact plan the proposal would carry against the current ledger,
@@ -786,10 +813,10 @@ fn ranked_maker_action<'a>(
     }).then_some(candidate)
 }
 
-/// The ledger prefix and the forecast can be joined only if they refer to
-/// the same starting inventory and mark. A live order may still contribute
-/// future wealth, and that contribution belongs to the forecast.
-fn booked_execution_mark_adjustment(
+/// Join the ledger and forecast at a common mark. Include only the residual
+/// physical executions in each branch, since the ledger already includes
+/// fills delivered by the private stream or matched to a query.
+fn represented_execution_adjustment(
     policy: &WindowPolicy<'_>,
     core: &EngineState,
     rooted: &JointPosterior,
@@ -806,55 +833,111 @@ fn booked_execution_mark_adjustment(
         return Ok(None);
     }
 
-    let inventory = core.ledger.position;
-    let (mark, mark_adjustment) = if inventory == 0 {
-        (None, Interval::point(0.0))
-    } else {
-        let (Some(official), Some(model)) = (&core.official_mark, &policy.runtime.mark_wealth)
-        else {
-            return Ok(None);
-        };
-        let contract = &core.config.contract;
-        let tick = contract.units().tick;
-        let Some(&known) = rooted.known_coordinates.get(model.mark_axis) else {
-            return Ok(None);
-        };
-        if known != official.price_atoms as f64 / tick as f64 {
-            return Ok(None);
-        }
-        let price = crate::risk::integer_interval(i128::from(official.price_atoms));
-        let tick_bounds = crate::risk::integer_interval(i128::from(tick));
-        let tick_bounds = Interval { lower: tick_bounds.lower, upper: tick_bounds.upper };
-        let price = Interval { lower: price.lower, upper: price.upper };
-        let mark_difference = Interval::point(known).mul(tick_bounds)?.sub(price)?;
-        // Use the ledger's signed exposure per price atom to enclose the
-        // difference between the exact booked mark and its model coordinate.
-        let exposure = i128::from(inventory)
-            .checked_mul(contract.notional_multiplier()?)
-            .ok_or("booked mark exposure overflow")?;
-        let exposure = crate::risk::integer_interval(exposure);
-        let exposure = Interval { lower: exposure.lower, upper: exposure.upper };
-        let money_scale = 10_i128.pow(u32::from(contract.money_decimals));
-        let money_scale = crate::risk::integer_interval(money_scale);
-        let mark_adjustment = mark_difference.mul(exposure)?
-            .div_positive(Interval { lower: money_scale.lower, upper: money_scale.upper })?;
-        (Some((model.mark_axis, known)), mark_adjustment)
+    let Some(opening) = core.committed_operating_opening(now_ns) else {
+        return Ok(None);
     };
+    let atom_bounds = |value| {
+        let bound = crate::risk::integer_interval(value);
+        Interval { lower: bound.lower, upper: bound.upper }
+    };
+    let contract = &core.config.contract;
+    let money_scale = atom_bounds(10_i128.pow(u32::from(contract.money_decimals)));
+    let multiplier = contract.notional_multiplier()?;
+    let booked_inventory = core.ledger.position;
+    let mark = if let (Some(official), Some(model)) = (&core.official_mark, &policy.runtime.mark_wealth)
+        && official.price_atoms == health.mark_price
+        && official.receive_ns <= now_ns
+        && let Some(&known) = rooted.known_coordinates.get(model.mark_axis)
+        && known.is_finite()
+        && known > 0.0
+    {
+        let tick = contract.units().tick;
+        if known == official.price_atoms as f64 / tick as f64 {
+            let represented_mark = Interval::point(known).mul(atom_bounds(i128::from(tick)))?;
+            Some((model.mark_axis, known, represented_mark, official.price_atoms))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let zero = Interval::point(0.0);
+    let mark_adjustment = if booked_inventory == 0 {
+        zero
+    } else {
+        let Some((_, _, represented, official)) = mark else {
+            return Ok(None);
+        };
+        let exposure = i128::from(booked_inventory)
+            .checked_mul(multiplier)
+            .ok_or("booked mark exposure overflow")?;
+        represented.sub(atom_bounds(i128::from(official)))?.mul(atom_bounds(exposure))?
+    };
+    let mut weighted_fills = zero;
+    let mut total_mass = zero;
     for branch in &rooted.branches {
         if branch.mass == 0.0 {
             continue;
         }
-        if branch.physical_quantity(&policy.runtime.law)? != inventory
-            || branch.has_unbooked_fill()?
-            || mark.is_some_and(|(axis, known)| {
+        let physical_inventory = branch.physical_quantity(&policy.runtime.law)?;
+        let mut inventory = booked_inventory;
+        let mut fills = zero;
+        let mut has_unbooked_fills = false;
+        let complete = branch.visit_unbooked_fills(|time, side, quantity, price, liquidity| {
+            use crate::joint::wealth::Liquidity;
+            let (Some((_, _, represented, _)), Some(price), Some(liquidity), Some(fees)) =
+                (mark, price, liquidity, &contract.fee_schedule)
+            else {
+                return Ok(false);
+            };
+            let occurred_ns = policy.artifact.model_deadline_ns(time)?;
+            // Branch merging retains the earliest represented occurrence.
+            // Bound fees from that instant through the entire root cut.
+            let lower_ns = occurred_ns.saturating_sub(1);
+            if lower_ns < opening.completed_ns || lower_ns > now_ns
+                || !fees.usable_at(lower_ns / 1_000_000)
+                || !fees.usable_at(now_ns / 1_000_000)
+            {
+                return Ok(false);
+            }
+            let rate = match liquidity {
+                Liquidity::Maker => fees.maker_fee_millibp,
+                Liquidity::Taker => fees.taker_fee_millibp,
+            };
+            let signed_quantity = i64::from(side)
+                .checked_mul(quantity)
+                .ok_or("unbooked fill quantity overflow")?;
+            inventory = inventory.checked_add(signed_quantity)
+                .ok_or("unbooked position overflow")?;
+            let exposure = i128::from(signed_quantity).checked_mul(multiplier)
+                .ok_or("unbooked fill exposure overflow")?;
+            let gross = represented.sub(atom_bounds(i128::from(price)))?.mul(atom_bounds(exposure))?;
+            let fee = atom_bounds(contract.execution_fee_magnitude_upper(
+                price, quantity, rate, fees.rounding_scale,
+            )?).upper;
+            let fee = if rate < 0 {
+                Interval { lower: -fee, upper: 0.0 }
+            } else {
+                Interval { lower: 0.0, upper: fee }
+            };
+            fills = fills.add(gross.sub(fee)?)?;
+            has_unbooked_fills = true;
+            Ok(true)
+        })?;
+        if !complete || inventory != physical_inventory
+            || (booked_inventory != 0 || has_unbooked_fills) && mark.is_some_and(|(axis, known, _, _)| {
                 branch.state.coordinates.get(axis) != Some(&known)
                     || branch.covariance.as_ref().is_some_and(|cov| cov.axes.contains(&axis))
             })
         {
             return Ok(None);
         }
+        let weight = Interval::point(branch.mass);
+        weighted_fills = weighted_fills.add(weight.mul(fills)?)?;
+        total_mass = total_mass.add(weight)?;
     }
-    Ok(Some(mark_adjustment))
+    let adjustment = mark_adjustment.add(weighted_fills.div_positive(total_mass)?)?;
+    adjustment.div_positive(money_scale).map(Some)
 }
 
 /// Rank against an executable reference under the same continuation class,
@@ -904,12 +987,25 @@ fn root_comparison(
     let exact_root = budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
     let represented_operating_prefix = match booked_operating_wealth_change_18 {
         Some(booked) if exact_root && rows.iter().any(|row| row.bounds.is_some()) => {
-            let integer = crate::risk::integer_interval(booked);
-            let booked = Interval { lower: integer.lower, upper: integer.upper }
-                .div_positive(Interval::point(10_f64.powi(i32::from(crate::RESIDUAL_DECIMALS))))?;
-            booked_execution_mark_adjustment(policy, core, rooted, now_ns)?
-                .map(|adjustment| booked.add(adjustment))
-                .transpose()?
+            match represented_execution_adjustment(policy, core, rooted, now_ns) {
+                Ok(Some(adjustment)) => {
+                    let integer = crate::risk::integer_interval(booked);
+                    let booked = Interval { lower: integer.lower, upper: integer.upper }
+                        .div_positive(Interval::point(10_f64.powi(i32::from(crate::RESIDUAL_DECIMALS))))?;
+                    Some(booked.add(adjustment)?)
+                }
+                Ok(None) => {
+                    policy.root_omissions.borrow_mut().diagnostics.push(
+                        "operating wealth prefix has unresolved execution, mark or fee evidence".into(),
+                    );
+                    None
+                }
+                Err(reason) => {
+                    policy.root_omissions.borrow_mut().diagnostics
+                        .push(format!("operating wealth prefix: {reason}"));
+                    None
+                }
+            }
         }
         _ => None,
     };
@@ -945,6 +1041,24 @@ fn root_comparison(
         && continuation_bound::flat_wait_wealth(&policy.exit(), rooted).is_ok_and(|bound| {
             bound.is_some()
         });
+    // The released continuation does not yet propagate future settlements.
+    // A nonflat policy needs a clock certificate that its disposal horizon
+    // ends before the next announced settlement.
+    let disposal_deadline_ns = artifact.model_deadline_ns(policy.contract.dispose_until)?;
+    let funding_start_ms = announced_funding_window_start_ms(core, now_ns);
+    let funding_start_ns = funding_start_ms
+        .and_then(|start_ms| next_funding_review_ns(core, now_ns, start_ms));
+    let ends_before_funding = |deadline_ns| {
+        funding_start_ns.is_some_and(|earliest| deadline_ns < earliest)
+            || funding_start_ms.is_some_and(|start_ms| {
+                server_accounting_time_range(core, deadline_ns)
+                    .is_some_and(|range| range.upper_ms < start_ms)
+            })
+    };
+    let funding_excluded = ends_before_funding(disposal_deadline_ns);
+    let funding_covered = |plan: &Plan| {
+        funding_excluded || (command_free_maker_is_zero && plan.commands.is_empty())
+    };
     let mut candidates = Vec::new();
     let mut action_ids = std::collections::BTreeSet::new();
     for row in rows {
@@ -976,14 +1090,34 @@ fn root_comparison(
                         upper: 1.0,
                     })
             });
-        let represented_operating_wealth_change = represented_operating_prefix.zip(row.bounds)
-            .map(|(booked, continuation)| booked.add(continuation))
-            .transpose()?;
+        let flat_wait = command_free_maker_is_zero && plan.commands.is_empty();
+        let funding_covered_for_plan = funding_covered(&plan);
+        if !funding_covered_for_plan {
+            policy.root_omissions.borrow_mut().diagnostics.push(format!(
+                "{}: the continuation may have unsettled funding through disposal",
+                row.id,
+            ));
+        }
+        let conditioned_loss_touch = if funding_covered_for_plan {
+            row.represented_loss_touch
+                .zip(budget)
+                .map(|(loss, budget)| budget.transport_probability(loss))
+                .transpose()?
+        } else {
+            None
+        };
+        let represented_operating_wealth_change = if funding_covered_for_plan {
+            represented_operating_prefix.zip(row.bounds)
+                .map(|(booked, continuation)| booked.add(continuation))
+                .transpose()?
+        } else {
+            None
+        };
         let represented_operating_profit_margin = represented_operating_wealth_change
             .zip(operating_profit_floor)
             .map(|(wealth, floor)| wealth.sub(floor))
             .transpose()?;
-        let conditioned_maker_notional = if command_free_maker_is_zero && plan.commands.is_empty() {
+        let conditioned_maker_notional = if flat_wait {
             Some(Interval::point(0.0))
         } else if exact_root {
             row.represented_maker_notional
@@ -1010,9 +1144,7 @@ fn root_comparison(
             paired_payoff_range: None,
             represented_path_risk: row.represented_risk,
             represented_loss_touch: row.represented_loss_touch,
-            conditioned_loss_touch: row.represented_loss_touch.zip(budget)
-                .map(|(loss, budget)| budget.transport_probability(loss))
-                .transpose()?,
+            conditioned_loss_touch,
             same_policy_path_risk,
             prefix_risk_refusal,
         }));
@@ -1034,7 +1166,9 @@ fn root_comparison(
         if !legal && protective {
             continue;
         }
-        let lower = row.bounds.map(|bound| bound.lower);
+        let lower = row.bounds
+            .filter(|_| funding_covered(&candidate.plan))
+            .map(|bound| bound.lower);
         let key = (
             legal,
             protection_due && protective,
@@ -1063,10 +1197,23 @@ fn root_comparison(
     let baseline_executable = candidates[baseline].2.prefix_risk_refusal.is_none();
     let baseline_id = candidates[baseline].0.id.clone();
     let baseline_interval = candidates[baseline].0.bounds;
+    let baseline_funding_covered = funding_covered(&candidates[baseline].2.plan);
     for (index, (row, _, candidate)) in candidates.iter_mut().enumerate() {
         if index == baseline {
             candidate.represented_delta = Some(Interval::point(0.0));
             candidate.numerical_delta = Some(Interval::point(0.0));
+            continue;
+        }
+        candidate.represented_delta = row
+            .bounds
+            .zip(baseline_interval)
+            .map(|(value, reference)| value.sub(reference))
+            .transpose()?;
+        if !baseline_funding_covered || !funding_covered(&candidate.plan) {
+            policy.root_omissions.borrow_mut().diagnostics.push(format!(
+                "{} vs {baseline_id}: paired profit lacks funding coverage through disposal",
+                candidate.action,
+            ));
             continue;
         }
         let pair =
@@ -1108,11 +1255,6 @@ fn root_comparison(
                 ));
             }
         }
-        candidate.represented_delta = row
-            .bounds
-            .zip(baseline_interval)
-            .map(|(value, reference)| value.sub(reference))
-            .transpose()?;
         (candidate.numerical_delta, candidate.qualified_delta) = paired_value_bound(
             candidate.represented_delta,
             budget,
@@ -1242,13 +1384,14 @@ fn paired_decision(
         } else {
             kernel.review_duration(rooted, remaining, held)?
         };
-        let evaluate = || {
-            let row =
+        let evaluate = || -> Result<_> {
+            let (row, review_seconds) =
                 policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, base)?;
-            expected_wealth::evaluate(policy, rooted, row)
+            let result = expected_wealth::evaluate(policy, rooted, row)?;
+            Ok((result, review_seconds))
         };
         match evaluate() {
-            Ok(result) => {
+            Ok((result, review_seconds)) => {
                 result.wealth.validate()?;
                 let has_value_bounds = result.has_value_bounds();
                 if !has_value_bounds {
@@ -1264,7 +1407,7 @@ fn paired_decision(
                     represented_maker_notional: result.maker_notional_bound(),
                     represented_risk: result.risk,
                     represented_loss_touch: result.loss_touch,
-                    review_seconds: base,
+                    review_seconds,
                 });
             }
             Err(reason) => policy
@@ -1460,6 +1603,12 @@ pub(super) fn decision(
     }
     let contract = artifact.validate_joint_exit_contract(runtime)?;
     let end = artifact.decision_window_end(time)?;
+    let funding_review = announced_funding_window_start_ms(state, now_ns)
+        .and_then(|start_ms| next_funding_review_ns(state, now_ns, start_ms))
+        .and_then(|earliest| earliest.checked_sub(1))
+        .filter(|before| *before > now_ns)
+        .and_then(|before| artifact.model_time(before).ok())
+        .filter(|boundary| time < *boundary && *boundary < contract.dispose_until);
     let request_time = server_accounting_time_range(state, now_ns);
     let mut incremental = artifact.rooted_execution_posterior(state, posterior, request_time)?;
     incremental.branches.begin_economic_forecast(runtime.options.end);
@@ -1477,6 +1626,7 @@ pub(super) fn decision(
         contract,
         window,
         end,
+        funding_review,
         scope: &scope,
         root: artifact
             .joint_kernel(runtime)

@@ -444,17 +444,6 @@ impl MarketCandidate {
     }
 }
 
-/// One uninterrupted observed sequence in the warmup window.
-#[derive(Serialize, Deserialize)]
-struct Run {
-    start: f64,
-    #[serde(default)]
-    start_imbalance: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    start_sampled_trade_ns: Option<u64>,
-    events: std::collections::VecDeque<PublicEvent>,
-}
-
 /// Published law and qualification. The existing candidate envelope lets
 /// restore skip the retired filter fields in older checkpoints.
 #[derive(Serialize, Deserialize)]
@@ -478,7 +467,7 @@ struct PublicState {
     gate: Option<Assembler>,
     /// The rolling warmup window, oldest first, until a qualified law exists.
     #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
-    runs: std::collections::VecDeque<Run>,
+    runs: std::collections::VecDeque<PublicRun>,
     /// Identifies coverage breaks to the online filters, including after warmup.
     run_serial: u64,
     #[serde(skip)]
@@ -731,7 +720,7 @@ impl PublicState {
                     if self.runs.back().is_some_and(|run| run.events.is_empty()) {
                         self.runs.pop_back();
                     }
-                    self.runs.push_back(Run {
+                    self.runs.push_back(PublicRun {
                         start: piece.start,
                         start_imbalance: None,
                         start_sampled_trade_ns: None,
@@ -763,7 +752,7 @@ impl PublicState {
                     for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
                         *count += observed;
                     }
-                    run.events.push_back(event);
+                    Arc::make_mut(&mut run.events).push_back(event);
                 }
             }
         }
@@ -777,7 +766,7 @@ impl PublicState {
             let Some(oldest) = self.runs.front_mut() else {
                 break;
             };
-            match oldest.events.pop_front() {
+            match Arc::make_mut(&mut oldest.events).pop_front() {
                 Some(event) => {
                     oldest.start = event.end;
                     oldest.start_imbalance = event.imbalance.or(oldest.start_imbalance);
@@ -880,12 +869,7 @@ impl PublicState {
         self.runs
             .iter()
             .filter(|run| !run.events.is_empty())
-            .map(|run| PublicRun {
-                start: run.start,
-                start_imbalance: run.start_imbalance,
-                start_sampled_trade_ns: run.start_sampled_trade_ns,
-                events: run.events.iter().cloned().collect(),
-            })
+            .cloned()
             .collect()
     }
     /// Reads the checkpoint and gives its state back what its encoding does
@@ -920,7 +904,7 @@ impl PublicState {
                 return Err("invalid public checkpoint run boundary".into());
             }
             let mut previous = run.start;
-            for event in &run.events {
+            for event in run.events.iter() {
                 let time = mm_core::joint::belief_qvi::model_time(time_origin_ns, event.receive_ns)?;
                 if time != event.end
                     || event.end < previous
@@ -1265,10 +1249,10 @@ fn fit(
         policy.execution_latency_seconds,
         policy.holdout_fraction,
     )?;
-    let fit = fitted.fit;
+    let mut fit = fitted.fit;
     let parameters = fit
         .parameters
-        .clone()
+        .take()
         .ok_or_else(|| format!("public Hawkes fit: {} ({})", fit.status, fit.note))?;
     let (Some(held_out), Some(poisson)) = (
         fit.holdout_log_likelihood,
@@ -1342,7 +1326,7 @@ fn fit(
         let run = runs.last().ok_or("warmup run is missing")?;
         imbalance = run.start_imbalance;
         last_sampled_trade_ns = run.start_sampled_trade_ns;
-        for event in &run.events {
+        for event in run.events.iter() {
             let time = event.end;
             if memory.as_ref().is_some_and(|state| time < state.time) {
                 memory = None;

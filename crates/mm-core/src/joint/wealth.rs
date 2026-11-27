@@ -476,27 +476,51 @@ pub fn enclose_deterministic_path(
     }))
 }
 
-pub(super) fn represented_wealth<'a>(
+pub(super) enum RewardProjection {
+    Wealth,
+    MakerNotional,
+    Both,
+}
+
+pub(super) fn represented_rewards<'a>(
     branches: impl Iterator<Item = &'a super::belief_qvi::JointBranch>,
-) -> Result<super::qvi::cell_enclosure::Interval> {
+    projection: RewardProjection,
+) -> Result<(super::qvi::cell_enclosure::Interval, super::qvi::cell_enclosure::Interval)> {
     use super::qvi::cell_enclosure::Interval;
+    let include_wealth = !matches!(projection, RewardProjection::MakerNotional);
+    let include_maker = !matches!(projection, RewardProjection::Wealth);
     let mut mass = Interval::point(0.0);
     let mut wealth = mass;
+    let mut maker = mass;
     for branch in branches {
-        let p = Interval::point(branch.mass);
-        let bounds = branch.accrued_wealth_bounds;
-        if !branch.mass.is_finite()
-            || branch.mass <= 0.0
-            || !branch.accrued_wealth.is_finite()
-            || !(bounds.lower..=bounds.upper).contains(&branch.accrued_wealth)
-        {
-            return Err("invalid represented wealth atom".into());
+        let weight = Interval::point(branch.mass);
+        if include_wealth {
+            let bounds = branch.accrued_wealth_bounds;
+            if !branch.mass.is_finite()
+                || branch.mass <= 0.0
+                || !branch.accrued_wealth.is_finite()
+                || !(bounds.lower..=bounds.upper).contains(&branch.accrued_wealth)
+            {
+                return Err("invalid represented wealth atom".into());
+            }
+            wealth = wealth.add(weight.mul(bounds)?)?;
         }
-        mass = mass.add(p)?;
-        wealth = wealth.add(p.mul(bounds)?)?;
+        if include_maker {
+            let turnover = branch.maker_turnover.ok_or("Maker forecast accumulator absent")?;
+            maker = maker.add(weight.mul(turnover.notional)?)?;
+        }
+        mass = mass.add(weight)?;
     }
-    if mass.upper < 1.0 - 1e-10 || mass.lower > 1.0 + 1e-10 {
-        return Err("incomplete represented wealth measure".into());
+    if include_wealth {
+        if mass.upper < 1.0 - 1e-10 || mass.lower > 1.0 + 1e-10 {
+            return Err("incomplete represented wealth measure".into());
+        }
+        wealth = wealth.div_positive(mass)?;
     }
-    wealth.div_positive(mass)
+    if include_maker {
+        maker = maker.div_positive(mass)?;
+        maker.lower = maker.lower.max(0.0);
+        maker.validate()?;
+    }
+    Ok((wealth, maker))
 }

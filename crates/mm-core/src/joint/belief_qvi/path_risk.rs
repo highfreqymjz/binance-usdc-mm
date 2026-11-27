@@ -279,6 +279,13 @@ impl JointBranch {
         Ok(())
     }
     pub(super) fn physical_path_jump(&mut self, law: &JointLaw, wealth_delta: f64) -> Result<()> {
+        self.physical_path_jump_interval(law, PathInterval::point(wealth_delta))
+    }
+    pub(super) fn physical_path_jump_interval(
+        &mut self,
+        law: &JointLaw,
+        wealth_delta: PathInterval,
+    ) -> Result<()> {
         let inventory = self.physical_quantity(law)?;
         if let Some((contract, state)) = contract_state(law, self)? {
             // This is the reset path when no physical enclosure exists,
@@ -291,7 +298,7 @@ impl JointBranch {
             next.apply_physical_jump(
                 contract,
                 inventory,
-                PathInterval::point(wealth_delta),
+                wealth_delta,
                 None,
             )?;
             *state = next;

@@ -230,7 +230,10 @@ impl JointKernel<'_> {
                     | JointObservation::Reconciliation { .. }
                     | JointObservation::NoMessage { .. } => Some("silent".into()),
                     JointObservation::Side { .. } => None,
-                    JointObservation::Funding { .. } => Some("funding".into()),
+                    JointObservation::SettledFunding { .. } => None,
+                    JointObservation::Funding { .. } => {
+                        Some("funding".into())
+                    }
                 };
                 if let Some(label) = source_label {
                     let allowed = self.observation.axes_for_source(
@@ -255,7 +258,6 @@ impl JointKernel<'_> {
                         self.anchor_visible(&mut transition.posterior, flow, observed)?;
                     transition.log_likelihood += log_likelihood;
                     self.refresh_known_quote_edges(&mut transition.posterior)?;
-                    transition.expected_wealth = super::joint_wealth(&transition.posterior);
                     transition.operator_error = transition.operator_error.clone().with_unknown_reason(
                         "visible coordinates: Gaussian moment law of the endpoint atoms, tick-cell and density likelihood",
                     );
@@ -314,12 +316,8 @@ impl JointKernel<'_> {
                 // Evolution has already included every continuous increment and its
                 // self-financing wealth. A zero-duration projection only selects the
                 // actually received endpoint; it cannot advance either a second time.
-                let mut conditioned = self.condition_validated_coordinates(
-                    &transition.posterior,
-                    flow,
-                    0.0,
-                    observed,
-                )?;
+                let mut conditioned =
+                    self.condition_endpoint_coordinates(&transition.posterior, flow, observed)?;
                 conditioned.log_likelihood += transition.log_likelihood;
                 let support_projection = transition.support_projection.map(|mut projection| {
                     if !observed.is_empty() {
@@ -670,7 +668,6 @@ impl JointKernel<'_> {
             "pre-receipt boundary clocks do not enclose the joint marked endpoint and stopping time",
         );
         Ok(JointTransition {
-            expected_wealth: joint_wealth(&posterior),
             posterior,
             log_likelihood: log_likelihood + likelihood_correction,
             operator_error,

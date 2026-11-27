@@ -439,9 +439,15 @@ fn metadata_only(before: &mm_core::engine::State, frame: &Frame) -> Result<bool>
             )
         }))
 }
-fn training_exclusion(unsupported_query: bool, metadata_only: bool) -> Option<String> {
+fn training_exclusion(
+    unsupported_query: bool,
+    metadata_only: bool,
+    frame: &Frame,
+) -> Option<String> {
     if unsupported_query {
         Some("historical query lacks a joint observation contract".into())
+    } else if frame.is_funding_cash_batch() {
+        Some("settled funding is ledger evidence without a qualified receipt likelihood".into())
     } else if metadata_only {
         Some("metadata or historical reconstruction is not a new model sample".into())
     } else {
@@ -475,6 +481,7 @@ impl TappedBatch {
             training_exclusion: training_exclusion(
                 unsupported_query(before, frame),
                 metadata_only(before, frame)?,
+                frame,
             ),
             signature,
             content,
@@ -568,6 +575,7 @@ fn unsupported_query(state: &mm_core::engine::State, frame: &Frame) -> bool {
         "private/history" => {
             !history_fill_observation(&frame.facts)
                 && !terminal_query_observation(state, &frame.facts)
+                && !frame.is_funding_cash_batch()
         }
         _ => false,
     }
@@ -1236,47 +1244,7 @@ impl Session {
             receive_ns: frame.receive_ns,
             evidence_sha256: frame.evidence_hash.clone(),
         };
-        let funding_ids: Vec<&str> = frame
-            .facts
-            .iter()
-            .filter_map(|fact| match fact {
-                mm_core::input::Fact::Cash { id, .. }
-                    if id.contains(":income:FUNDING_FEE:")
-                        || id.contains(":income:SPECIAL_FUNDING_FEE:") =>
-                {
-                    Some(id.as_str())
-                }
-                _ => None,
-            })
-            .collect();
-        let funding = if funding_ids.is_empty() {
-            None
-        } else {
-            if funding_ids.len() != 1 {
-                return Err("one evidence frame cannot contain multiple funding settlements".into());
-            }
-            let forecast = state
-                .funding_forecast
-                .as_ref()
-                .ok_or("funding settlement lacks an authoritative funding forecast")?;
-            let mark = state
-                .official_mark
-                .as_ref()
-                .ok_or("funding settlement lacks an authoritative mark price")?;
-            let scale = 10_f64.powi(i32::from(forecast.rate_scale));
-            let rate = forecast.rate_atoms as f64 / scale;
-            let tick_lot_value = artifact
-                .joint
-                .mark_wealth
-                .as_ref()
-                .ok_or("funding settlement lacks a mark-wealth contract")?
-                .tick_lot_value;
-            let cash_per_lot = mark.price_atoms as f64 * rate * tick_lot_value;
-            if !cash_per_lot.is_finite() || !scale.is_finite() || scale <= 0.0 {
-                return Err("funding settlement has a nonfinite cash contract".into());
-            }
-            Some((funding_ids[0].to_owned(), cash_per_lot))
-        };
+        let funding = frame.settled_funding_cash(state.config.contract.money_decimals)?;
         let legs = frame
             .facts
             .iter()
@@ -1365,14 +1333,10 @@ impl Session {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        let observation = if let Some((settlement_id, cash_per_lot)) = funding {
-            if !legs.is_empty() || !completions.is_empty() {
-                return Err("funding settlement frame cannot contain execution evidence".into());
-            }
-            JointObservation::Funding {
+        let observation = if !funding.is_empty() {
+            JointObservation::SettledFunding {
                 identity,
-                settlement_id,
-                cash_per_lot,
+                settlements: funding,
             }
         } else if !legs.is_empty() || !completions.is_empty() {
             if matches!(
@@ -1436,9 +1400,9 @@ impl Session {
         if repeated {
             return Ok(engine.state().sequence);
         }
-        // Historical query arrival is exogenous. Only positive fill records
-        // have an implemented reconciliation likelihood; an empty page, cash
-        // or order snapshot does not certify absence of unreported fills.
+        // Query timing is exogenous. A Funding-only batch carries the
+        // booked amounts. Empty pages and unsupported cash or order batches
+        // do not certify absence of unreported fills.
         let unsupported_query = unsupported_query(engine.state(), &frame);
         if unsupported_query {
             Self::suspend_query_model(
@@ -2204,7 +2168,7 @@ impl Session {
         &mut self,
         engine: &mut Engine,
         evidence: &crate::private::PrivateEvidence,
-        extra: Vec<mm_core::input::Fact>,
+        mut extra: Vec<mm_core::input::Fact>,
         now_ns: u64,
     ) -> Result<u64> {
         self.binding.bind_engine(engine)?;
@@ -2213,6 +2177,16 @@ impl Session {
             external,
             new_identities,
         } = self.fills.stage(&self.binding, engine.state(), evidence)?;
+        let carried_facts = !extra.is_empty();
+        extra.retain(|fact| match fact {
+            mm_core::input::Fact::Cash { id, delta, residual, capital, .. } => {
+                engine.state().ledger.recorded_cash(id) != Some((*delta, *residual, *capital))
+            }
+            _ => true,
+        });
+        if carried_facts && extra.is_empty() && evidence.fills.is_empty() {
+            return Ok(engine.state().sequence);
+        }
         facts.extend(extra);
         let source = "private/history";
         let sequence = engine

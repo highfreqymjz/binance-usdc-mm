@@ -159,7 +159,7 @@ pub fn fit_public_market(
         .map(|event| event.receive_ns);
     let mut windows = Vec::new();
     for run in runs {
-        let Some(end) = run.events.last().map(|event| event.end) else { continue };
+        let Some(end) = run.events.back().map(|event| event.end) else { continue };
         let covariates: Vec<_> = run.start_imbalance.into_iter()
             .map(|imbalance| (run.start, vec![imbalance]))
             .chain(run.events.iter().filter_map(|event| {

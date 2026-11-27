@@ -1503,20 +1503,23 @@ impl JointKernel<'_> {
         let [outcome] = outcomes else {
             return Ok(false);
         };
-        if outcome.probability != 1.0 || outcome.duration != duration {
+        if !outcome.observation.is_silent_timer()
+            || outcome.probability != 1.0
+            || outcome.duration != duration
+        {
             return Ok(false);
         }
         let Some(mut timer) = self.deterministic_timer(state, flow, duration)? else {
             return Ok(false);
         };
-        if timer.reward != Interval::point(outcome.reward) {
+        let reward = super::joint_wealth(&outcome.state) - super::joint_wealth(state);
+        if timer.reward != Interval::point(reward) {
             return Ok(false);
         }
-        let Some(wealth) = exact_sum(timer.endpoint.branches[0].accrued_wealth, outcome.reward)
-        else {
+        let Some(wealth) = exact_sum(timer.endpoint.branches[0].accrued_wealth, reward) else {
             return Ok(false);
         };
-        timer.endpoint.branches[0].add_accrued_wealth(outcome.reward)?;
+        timer.endpoint.branches[0].add_accrued_wealth(reward)?;
         if timer.endpoint.branches[0].accrued_wealth != wealth {
             return Ok(false);
         }

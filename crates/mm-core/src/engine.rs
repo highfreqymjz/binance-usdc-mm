@@ -1455,7 +1455,9 @@ impl State {
             }
             JointObservation::Private { .. } => Some("private-fill".into()),
             JointObservation::Reconciliation { .. } => Some("reconciled-execution".into()),
-            JointObservation::Funding { .. } => Some("funding-settlement".into()),
+            JointObservation::Funding { .. } | JointObservation::SettledFunding { .. } => {
+                Some("funding-settlement".into())
+            }
             JointObservation::NoMessage { .. } | JointObservation::Side { .. } => None,
         };
         let operator_error = transition
@@ -4497,6 +4499,17 @@ impl State {
                     .source_sequences
                     .get(&frame.source)
                     .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
+                let previously_booked_funding: Vec<_> = joint
+                    .iter()
+                    .filter_map(|input| match &input.observation {
+                        crate::joint::belief_qvi::JointObservation::SettledFunding { settlements, .. } => {
+                            Some(settlements)
+                        }
+                        _ => None,
+                    })
+                    .flat_map(|settlements| settlements.keys())
+                    .filter(|id| self.ledger.recorded_cash(id).is_some())
+                    .collect();
                 self.clock_ns = frame.receive_ns;
                 self.apply_scoped(&Event::EvidenceFrame(frame.clone()), joint.is_some())?;
                 if !repeated && joint.is_none() {
@@ -4525,6 +4538,34 @@ impl State {
                             );
                         }
                         frame.validate_joint_public_receipt(&input.observation)?;
+                        let mut new_funding = None;
+                        if let crate::joint::belief_qvi::JointObservation::SettledFunding {
+                            settlements, ..
+                        } = &input.observation
+                        {
+                            if settlements.is_empty()
+                                || frame.settled_funding_cash(self.config.contract.money_decimals)?
+                                    != *settlements
+                            {
+                                return Err("joint funding differs from its canonical cash facts".into());
+                            }
+                            if previously_booked_funding.len() == settlements.len() {
+                                return Ok(());
+                            }
+                            if !previously_booked_funding.is_empty() {
+                                let mut fresh = input.as_ref().clone();
+                                if let crate::joint::belief_qvi::JointObservation::SettledFunding {
+                                    settlements, ..
+                                } = &mut fresh.observation
+                                {
+                                    for id in &previously_booked_funding {
+                                        settlements.remove(*id);
+                                    }
+                                }
+                                new_funding = Some(fresh);
+                            }
+                        }
+                        let input = new_funding.as_ref().unwrap_or(input.as_ref());
                         // Fact application is complete. An inactive posterior
                         // receives neither a likelihood update nor silence.
                         if self.model_unavailable.is_some() || self.model_fault.is_some() {
@@ -4610,9 +4651,10 @@ impl State {
                 if matches!(
                     observation.observation,
                     crate::joint::belief_qvi::JointObservation::Public { .. }
+                        | crate::joint::belief_qvi::JointObservation::SettledFunding { .. }
                 ) {
                     return Err(
-                        "public trade receipt requires an authoritative evidence frame".into(),
+                        "public trade and settled funding receipts require an authoritative evidence frame".into(),
                     );
                 }
                 self.clock(*now_ns)?;
@@ -4731,6 +4773,7 @@ impl State {
                             delta,
                             residual,
                             capital,
+                            ..
                         } => Event::Cash {
                             id: id.clone(),
                             delta: *delta,
@@ -6138,6 +6181,7 @@ impl State {
                 self.position_confirmed = false;
             }
             Event::ClockDiscontinuity { .. } => {
+                self.funding_forecast = None;
                 self.interrupt_observation(
                     "physical time discontinuity requires conditional reconstruction",
                 )?;
@@ -6169,6 +6213,7 @@ impl State {
             }
             Event::Restart => {
                 self.retain_execution_evidence()?;
+                self.funding_forecast = None;
                 for source in self.public_sources.values_mut() {
                     source.gap = Some(crate::input::PublicGap::ProcessRestart);
                     source.history_incomplete = true;

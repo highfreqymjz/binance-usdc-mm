@@ -46,6 +46,8 @@ pub struct Report {
     pub opening_consumed_loss_atoms: i128,
     pub closing_consumed_loss_atoms: i128,
     /// Funding booked between the two WAL cuts, including late bookings.
+    pub booked_funding_receipts: usize,
+    pub funding_receipts_without_reported_income_time: usize,
     pub booked_funding_atoms: i128,
     pub booked_funding_residual_18: i128,
     pub unresolved_evidence: Vec<&'static str>,
@@ -113,6 +115,8 @@ pub fn run(
     let mut opening = None;
     let mut closing = None;
     let mut fills = BTreeMap::<u64, FillTime>::new();
+    let mut booked_funding_receipts = 0usize;
+    let mut funding_receipts_without_reported_income_time = 0usize;
     let mut funding_atoms = 0i128;
     let mut funding_residual = 0i128;
     let mut live_binding = None;
@@ -201,8 +205,8 @@ pub fn run(
             }
 
             record_fill_times(&mut fills, before, event, after)?;
-            let mut record_cash = |id: &str| -> Result<()> {
-                if !(id.contains(":income:FUNDING_FEE:") || id.contains(":income:SPECIAL_FUNDING_FEE:"))
+            let mut record_cash = |id: &str, reported_income_ms: Option<u64>| -> Result<()> {
+                if !mm_core::input::is_funding_cash_identity(id)
                     || before.ledger.recorded_cash(id).is_some()
                 {
                     return Ok(());
@@ -210,6 +214,8 @@ pub fn run(
                 let Some((atoms, residual, false)) = after.ledger.recorded_cash(id) else {
                     return Ok(());
                 };
+                booked_funding_receipts += 1;
+                funding_receipts_without_reported_income_time += usize::from(reported_income_ms.is_none());
                 funding_atoms = funding_atoms.checked_add(atoms).ok_or("funding atoms overflow")?;
                 funding_residual = funding_residual.checked_add(residual).ok_or("funding residual overflow")?;
                 Ok(())
@@ -217,12 +223,12 @@ pub fn run(
             if let Some(frame) = frame {
                 let mut seen = std::collections::BTreeSet::new();
                 for fact in &frame.facts {
-                    if let Fact::Cash { id, .. } = fact && seen.insert(id) {
-                        record_cash(id)?;
+                    if let Fact::Cash { id, reported_income_ms, .. } = fact && seen.insert(id) {
+                        record_cash(id, *reported_income_ms)?;
                     }
                 }
             } else if let Event::Cash { id, .. } = event {
-                record_cash(id)?;
+                record_cash(id, None)?;
             }
 
             if sequence == closing_sequence {
@@ -271,6 +277,9 @@ pub fn run(
     }
     if fills_without_proved_operating_time != 0 {
         unresolved_evidence.push("execution_time_attribution_for_booked_profit");
+    }
+    if booked_funding_receipts != 0 {
+        unresolved_evidence.push("funding_settlement_time_attribution_for_booked_profit");
     }
     if disposal_scope_changed {
         unresolved_evidence.push("operating_disposal_scope_changed");
@@ -324,6 +333,8 @@ pub fn run(
         authorized_maximum_loss_atoms: mandate.maximum_loss_product_atoms,
         opening_consumed_loss_atoms: open.consumed_loss_atoms,
         closing_consumed_loss_atoms: final_state.safety.consumed_loss,
+        booked_funding_receipts,
+        funding_receipts_without_reported_income_time,
         booked_funding_atoms: funding_atoms,
         booked_funding_residual_18: funding_residual,
         unresolved_evidence,

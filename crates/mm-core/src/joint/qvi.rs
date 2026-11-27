@@ -88,11 +88,26 @@ pub struct State {
 /// physical branch would grant information the controller does not have.
 #[derive(Debug, Clone)]
 pub struct SparseOutcome<S> {
+    pub observation: FirstArrivalObservation,
     pub probability: f64,
     pub duration: f64,
     pub state: S,
-    pub reward: f64,
 }
+/// The receipt and its observable coordinate stratum at the outcome's clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstArrivalObservation {
+    pub label: String,
+    pub coordinates: Vec<u64>,
+}
+
+impl FirstArrivalObservation {
+    pub const SILENT: &'static str = "silent";
+
+    pub(super) fn is_silent_timer(&self) -> bool {
+        self.label == Self::SILENT && self.coordinates.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SparseAction<S> {
     pub outcomes: Vec<SparseOutcome<S>>,
@@ -278,9 +293,10 @@ pub struct RootActionComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub represented_wealth_change: Option<cell_enclosure::Interval>,
     /// Booked wealth change since the authorized opening plus represented
-    /// forward wealth when the starting inventory and mark match the ledger
-    /// and the root has no unbooked execution.
-    /// Excludes unreported cash flows, unbooked costs and statistical error.
+    /// forward wealth after reconciling the starting mark and adding any
+    /// enclosed unbooked executions in the root posterior.
+    /// Excludes unreported non-execution cash flows, operating costs,
+    /// rewards outside the ledger and statistical error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub represented_operating_wealth_change: Option<cell_enclosure::Interval>,
     /// Represented operating wealth minus the authorized profit floor, in
