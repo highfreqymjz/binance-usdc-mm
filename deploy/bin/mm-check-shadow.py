@@ -120,6 +120,44 @@ def compare_windows(previous, report):
     }
 
 
+def decision_evidence(status):
+    decision = status.get("last_decision_error_report")
+    if decision is None:
+        return None
+    comparison = decision.get("root_comparison") or {}
+    candidates = comparison.get("candidates")
+    fields = (
+        "action", "review_seconds", "modeled_maker_notional",
+        "represented_maker_notional", "conditioned_maker_notional",
+        "represented_wealth_change", "represented_operating_wealth_change",
+        "represented_operating_profit_margin", "represented_delta", "numerical_delta",
+        "qualified_delta", "calibration_error", "represented_loss_touch",
+        "conditioned_loss_touch", "represented_path_risk", "same_policy_path_risk",
+        "prefix_risk_refusal",
+    )
+    readiness = status.get("last_action_readiness") or {}
+    values = None
+    if candidates is not None:
+        values = []
+        for candidate in candidates:
+            row = {field: candidate.get(field) for field in fields}
+            commands = candidate["plan"]["commands"]
+            row["commands"] = [next(iter(command["action"])) for command in commands]
+            values.append(row)
+    return {
+        "checked_ns": readiness.get("checked_ns"),
+        "expires_ns": readiness.get("expires_ns"),
+        "fact_watermark_hash": readiness.get("fact_watermark_hash"),
+        "policy_sha256": comparison.get("policy_sha256"),
+        "baseline": comparison.get("baseline"),
+        "public_shadow_candidate": comparison.get("public_shadow_candidate"),
+        "booked_operating_wealth_change_18": comparison.get("booked_operating_wealth_change_18"),
+        "posterior_budget": comparison.get("posterior_budget"),
+        "candidates": values,
+        "omissions": decision["omissions"],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("instance")
@@ -157,6 +195,7 @@ def main():
         last_publication = None
         last_ingress_records = None
         model_hashes = set()
+        last_status = None
         while True:
             try:
                 pid, published_ns, status, runtime = snapshot(path, binary, group)
@@ -190,6 +229,7 @@ def main():
                               readiness=status.get("readiness_disposition"))
                 report["last_book"] = [status["book_epoch"], status["book_sequence"]]
                 report.pop("sample_error", None)
+                last_status = status
             except (OSError, ValueError) as error:
                 report.setdefault("first_sample_error", str(error))
                 report["sample_error"] = str(error)
@@ -197,6 +237,8 @@ def main():
             if remaining <= 0:
                 break
             time.sleep(min(1, remaining))
+        if last_status is not None:
+            report["last_decision_evidence"] = decision_evidence(last_status)
         if Path("/opt/mm/current").resolve(strict=True) != release:
             raise ValueError("selected release changed during observation")
         if "sample_error" in report:
