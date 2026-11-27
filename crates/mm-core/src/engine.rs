@@ -2798,8 +2798,8 @@ impl State {
             {
                 // The stored price is a margin bound during an amendment.
                 // The original and requested prices may each still be live.
-                let (previous_price, requested_ticks) = self.commands.values()
-                    .find_map(|intent| match &intent.command.action {
+                let (previous_price, requested_ticks) = self.pending_commands_for_order(id)
+                    .find_map(|(_, intent)| match &intent.command.action {
                         Action::Amend { key, price, .. }
                             if key.id == id && matches!(
                                 intent.status,
@@ -3364,15 +3364,8 @@ impl State {
         if now < self.reduce_retry_ns {
             return Err("reduce_refusal_backoff");
         }
-        if self.commands.values().any(|c| {
-            matches!(c.command.action, Action::Reduce { .. })
-                && matches!(
-                    c.status,
-                    CommandStatus::Waiting
-                        | CommandStatus::Prepared
-                        | CommandStatus::Attempted
-                        | CommandStatus::Unknown
-                )
+        if self.pending_commands().any(|(_, intent)| {
+            matches!(intent.command.action, Action::Reduce { .. })
         }) {
             return Err("reduce_in_flight");
         }
@@ -4932,7 +4925,7 @@ impl State {
                 artifact.validate()?;
                 self.check_artifact_contract(artifact)?;
                 self.check_model_available()?;
-                if self.commands.values().any(|intent| {
+                if self.pending_commands().any(|(_, intent)| {
                     matches!(
                         intent.status,
                         CommandStatus::Waiting | CommandStatus::Prepared
@@ -6083,18 +6076,7 @@ impl State {
                 }
             }
             Event::ClearCleanShutdown { .. } => {
-                let exposed = self.ledger.position != 0
-                    || self.orders.values().any(|o| !o.order.terminal)
-                    || self.commands.values().any(|c| {
-                        matches!(
-                            c.status,
-                            CommandStatus::Waiting
-                                | CommandStatus::Prepared
-                                | CommandStatus::Attempted
-                                | CommandStatus::Unknown
-                        )
-                    });
-                if !self.halted.contains(SHUTDOWN_HALT) || exposed {
+                if !self.halted.contains(SHUTDOWN_HALT) || !self.session_settled() {
                     return Err(
                         "clean-shutdown clear requires a latched shutdown halt and no exposure"
                             .into(),
@@ -8321,9 +8303,9 @@ impl Engine {
         if now_ns < self.state.clock_ns {
             return Err("scheduler clock regression".into());
         }
-        if self.state.commands.values().any(|c| {
-            matches!(c.status, CommandStatus::Waiting | CommandStatus::Prepared)
-                && now_ns >= c.expires_ns
+        if self.state.pending_commands().any(|(_, intent)| {
+            matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)
+                && now_ns >= intent.expires_ns
         }) {
             return Ok(Work::ExpireUnsent { at_ns: now_ns });
         }
