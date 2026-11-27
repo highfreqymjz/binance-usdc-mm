@@ -69,16 +69,13 @@ pub struct CalibrationReport {
 /// origin cannot change the grid and thereby change the Hawkes decay cap.
 /// This observed grid is only a sampling precision estimate; it does not
 /// establish the source clock precision or any statistical qualification.
-pub(crate) fn timestamp_resolution_ns(times: &[u64]) -> Result<f64> {
-    if times.is_empty() {
-        return Err("cannot infer timestamp resolution from an empty dataset".into());
-    }
-    let divisor = times.iter().copied().fold(0_u64, |mut a, mut b| {
+pub(crate) fn timestamp_resolution_ns(times: impl Iterator<Item = u64>) -> Result<f64> {
+    let divisor = times.reduce(|mut a, mut b| {
         while b != 0 {
             (a, b) = (b, a % b);
         }
         a
-    });
+    }).ok_or("cannot infer timestamp resolution from an empty dataset")?;
     Ok(divisor.max(1) as f64 / 1_000_000_000.0)
 }
 

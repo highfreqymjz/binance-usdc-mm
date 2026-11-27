@@ -154,10 +154,9 @@ pub fn fit_public_market(
     .ok_or("window too short for a train/held-out split")?;
     // The integer receipt times describe the recorded observation grid.
     // The pre-sort samples below identify unresolved acquisition times.
-    let times: Vec<u64> = runs.iter()
+    let times = runs.iter()
         .flat_map(|run| run.events.iter())
-        .map(|event| event.receive_ns)
-        .collect();
+        .map(|event| event.receive_ns);
     let mut windows = Vec::new();
     for run in runs {
         let Some(end) = run.events.last().map(|event| event.end) else { continue };
@@ -200,7 +199,7 @@ pub fn fit_public_market(
         cap_multiple: plan.cap_multiple,
         options: plan.options.clone(),
         split_time: split,
-        time_resolution: crate::release_calibration::timestamp_resolution_ns(&times)?,
+        time_resolution: crate::release_calibration::timestamp_resolution_ns(times)?,
         covariates: 1,
         execution_latency: plan.execution_latency_seconds,
     };
@@ -230,9 +229,9 @@ fn rest_round_trip(dataset: &Dataset) -> Option<(f64, u64)> {
     if widths.is_empty() {
         return None;
     }
-    widths.sort_unstable();
-    let median = widths[widths.len() / 2];
-    Some((median as f64 / 1e3, widths.len() as u64))
+    let samples = widths.len();
+    let (_, median, _) = widths.select_nth_unstable(samples / 2);
+    Some((*median as f64 / 1e3, samples as u64))
 }
 pub(crate) fn calibrate(
     plan: &Plan,
