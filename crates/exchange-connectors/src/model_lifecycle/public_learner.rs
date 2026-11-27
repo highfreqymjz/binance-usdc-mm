@@ -1732,7 +1732,6 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 };
                 candidate.training_position = current.wal_position
                     .ok_or("public challenger cut has no WAL bookmark")?;
-                publish_json(&candidate_path(directory, &candidate), &candidate)?;
                 // Freeze the training-count Poisson baseline before any scoring record.
                 let mut poisson = candidate.clone();
                 poisson.parameters = poisson_reference_parameters(
