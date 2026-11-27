@@ -17,16 +17,13 @@ pub struct CoveredBatch {
 /// Each channel's marked count measure is Poisson on the shared left-limit
 /// support. The next memory receives all excitations at the covered endpoint.
 #[derive(Debug, Clone)]
-pub struct Forecast {
+struct Forecast {
     means: Vec<f64>,
+    support_masses: Vec<f64>,
 }
 
 impl Forecast {
-    pub fn channel_means(&self) -> &[f64] {
-        &self.means
-    }
-
-    pub fn log_empty_probability(&self) -> f64 {
+    fn log_empty_probability(&self) -> f64 {
         -self.means.iter().sum::<f64>()
     }
 
@@ -43,7 +40,8 @@ impl Forecast {
                 return Err("observed batch mark has zero probability".into());
             }
             let mark = Mark { quantity, offset };
-            let log_rate = mean.ln() + context.log_probability(law, channel, &mark)?;
+            let log_rate = mean.ln()
+                + context.supported_log_probability(law, channel, &mark, &self.support_masses)?;
             if !log_rate.is_finite() {
                 return Err("observed batch mark lies outside its left-limit support".into());
             }
@@ -64,7 +62,7 @@ impl Forecast {
 impl Memory {
     /// Forecast from already observed features. A covariate driven by the
     /// batch itself only becomes available after this forecast.
-    pub fn batch_forecast(
+    fn batch_forecast(
         &self,
         law: &Parameters,
         features: &[f64],
@@ -80,8 +78,9 @@ impl Memory {
             return Err("batch cancellation requires a joint finite-book mark law".into());
         }
         let mut means = self.channel_compensators(law, features, end)?;
-        for (mean, enabled) in means.iter_mut().zip(context.enabled(law)?) {
-            if !enabled {
+        let support_masses = context.support_masses(law)?;
+        for (mean, mass) in means.iter_mut().zip(&support_masses) {
+            if *mass == 0.0 {
                 *mean = 0.0;
             }
         }
@@ -90,7 +89,7 @@ impl Memory {
         {
             return Err("invalid batch count means".into());
         }
-        Ok(Forecast { means })
+        Ok(Forecast { means, support_masses })
     }
 
     pub fn observe_batch(
@@ -100,17 +99,33 @@ impl Memory {
         context: &MarkContext,
         batch: &CoveredBatch,
     ) -> Result<f64> {
-        let forecast = self.batch_forecast(law, features, context, batch.end)?;
+        self.observe_batch_marks(
+            law,
+            features,
+            context,
+            batch.end,
+            batch.marks.iter().map(|(channel, mark)| (*channel, mark)),
+        )
+    }
+
+    fn observe_batch_marks<'a>(
+        &mut self,
+        law: &Parameters,
+        features: &[f64],
+        context: &MarkContext,
+        end: f64,
+        marks: impl IntoIterator<Item = (usize, &'a Mark)>,
+    ) -> Result<f64> {
+        let forecast = self.batch_forecast(law, features, context, end)?;
         let mut counts = BTreeMap::new();
-        for (channel, mark) in &batch.marks {
-            *counts.entry((*channel, mark.quantity, mark.offset)).or_insert(0usize) += 1;
+        for (channel, mark) in marks {
+            *counts.entry((channel, mark.quantity, mark.offset)).or_insert(0usize) += 1;
         }
         let likelihood = forecast.log_probability(law, context, &counts)?;
         let mut next = self.clone();
-        next.advance(law, batch.end)?;
-        for ((channel, quantity, offset), count) in counts {
-            let mark = Mark { quantity, offset };
-            let gain = law.channels[channel].excitation_strength(mark.quantity)? * count as f64;
+        next.advance(law, end)?;
+        for ((channel, quantity, _), count) in counts {
+            let gain = law.channels[channel].excitation_strength(quantity)? * count as f64;
             for (memory, beta) in next.h[channel].iter_mut().zip(&law.beta) {
                 *memory += beta * gain;
                 if !memory.is_finite() {
@@ -149,13 +164,8 @@ pub(in crate::joint) fn nll(
         if events[event_index..after].iter().any(|event| event.time != end) {
             return Err("trade mark does not belong to an explicit batch endpoint".into());
         }
-        let batch = CoveredBatch {
-            end,
-            marks: events[event_index..after].iter().map(|event| {
-                (event.channel, event.mark.clone())
-            }).collect(),
-        };
-        let ll = memory.observe_batch(law, features, &context, &batch)?;
+        let marks = events[event_index..after].iter().map(|event| (event.channel, &event.mark));
+        let ll = memory.observe_batch_marks(law, features, &context, end, marks)?;
         if end > score_after {
             nll -= ll;
         }

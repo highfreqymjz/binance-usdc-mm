@@ -188,16 +188,6 @@ impl MarkLaw {
                 Ok(mass + self.quantity_interval_mass(offset, 1, Some(hi))?)
             })
     }
-    pub fn bounded_log_probability(&self, mark: &Mark, bounds: &BTreeMap<i64, i64>) -> Result<f64> {
-        let mass = self.bounded_mass(bounds)?;
-        if mass == 0.0
-            || mark.quantity <= 0
-            || mark.quantity > bounds.get(&mark.offset).copied().unwrap_or(0)
-        {
-            return Ok(f64::NEG_INFINITY);
-        }
-        Ok(self.log_probability(mark) - mass.ln())
-    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EventKind {
@@ -652,40 +642,6 @@ impl Memory {
         }
         Ok(out)
     }
-    pub fn integrated_rate(&self, p: &Parameters, features: &[f64], end: f64) -> Result<f64> {
-        self.integrated_rate_enabled(p, features, end, &vec![true; p.channels.len()])
-    }
-    pub fn integrated_rate_enabled(
-        &self,
-        p: &Parameters,
-        features: &[f64],
-        end: f64,
-        enabled: &[bool],
-    ) -> Result<f64> {
-        self.validate(p)?;
-        if !end.is_finite() || end < self.time || enabled.len() != p.channels.len() {
-            return Err("invalid exposure interval".into());
-        }
-        let dt = end - self.time;
-        let mut v = p
-            .baseline(features)?
-            .iter()
-            .zip(enabled)
-            .filter(|(_, on)| **on)
-            .map(|(v, _)| *v)
-            .sum::<f64>()
-            * dt;
-        let integrals: Vec<_> = p.beta.iter().map(|beta| -(-beta * dt).exp_m1()).collect();
-        for (row, on) in p.excitation.iter().zip(enabled) {
-            if *on {
-                v = self.integrate_excitation(p, row, |basis| integrals[basis], v);
-            }
-        }
-        if !v.is_finite() {
-            return Err("integrated intensity overflow".into());
-        }
-        Ok(v)
-    }
     fn integrate_excitation(
         &self,
         p: &Parameters,
@@ -771,14 +727,10 @@ impl Memory {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExactEvent {
+pub(super) struct ExactEvent {
     pub time: f64,
     pub channel: usize,
     pub mark: Mark,
-    pub features_after: Vec<f64>,
-    #[serde(default)]
-    pub mark_context_after: Option<MarkContext>,
 }
 /// Memory at `origin` conditional on the recorded pre-window history:
 ///   h_jk(origin) = sum_{t_i < origin, channel j} beta_k g_i exp(-beta_k (origin - t_i)).
@@ -786,8 +738,13 @@ pub struct ExactEvent {
 /// the first warm-up record is still omitted; its contribution to h decays as
 /// exp(-beta_min * (origin - first warm-up time)), so the warm-up must span
 /// many 1/beta_min (or the window must genuinely start from rest).
-fn warmed_memory(p: &Parameters, origin: f64, warmup: &[ExactEvent]) -> Result<Memory> {
-    let start = warmup.first().map_or(origin, |e| e.time);
+fn warmed_memory<'a>(
+    p: &Parameters,
+    origin: f64,
+    warmup: impl IntoIterator<Item = &'a ExactEvent>,
+) -> Result<Memory> {
+    let mut warmup = warmup.into_iter().peekable();
+    let start = warmup.peek().map_or(origin, |event| event.time);
     let mut memory = Memory::empty(p, start)?;
     for e in warmup {
         if !e.time.is_finite() || e.time < memory.time || e.time >= origin {
@@ -800,19 +757,31 @@ fn warmed_memory(p: &Parameters, origin: f64, warmup: &[ExactEvent]) -> Result<M
     Ok(memory)
 }
 
+pub(super) struct ContinuousHoldout<'a> {
+    pub poisson_rates: &'a [f64],
+    pub poisson_nll: f64,
+    pub residuals: &'a mut Vec<f64>,
+    pub has_left_event: bool,
+}
+
 /// Score the recorded events with predictable intensities and exact compensation
 /// along the covariate path. The supplied prefix warms memory before the window.
-pub(super) fn exact_nll_covariates(
+pub(super) fn exact_nll_covariates<'a>(
     p: &Parameters,
     initial_features: &[f64],
     origin: f64,
     end: f64,
-    warmup: &[ExactEvent],
+    warmup: impl IntoIterator<Item = &'a ExactEvent>,
     events: &[ExactEvent],
     changes: &[(f64, Vec<f64>)],
-    initial_context: Option<&MarkContext>,
+    mut holdout: Option<&mut ContinuousHoldout<'_>>,
 ) -> Result<f64> {
     p.validate(0.0, 10000)?;
+    if p.channels.iter().any(|channel| {
+        matches!(channel.kind, EventKind::RemoveBid | EventKind::RemoveAsk)
+    }) {
+        return Err("cancellation requires physical mark context".into());
+    }
     if changes.windows(2).any(|w| w[1].0 < w[0].0)
         || changes.iter().any(|(t, f)| {
             !t.is_finite() || *t < origin || *t > end || f.len() != initial_features.len()
@@ -821,15 +790,24 @@ pub(super) fn exact_nll_covariates(
         return Err("invalid covariate changes".into());
     }
     let mut next_change = 0usize;
-    let mut context = initial_context.cloned().unwrap_or_else(|| MarkContext {
-        bounds: vec![None; p.channels.len()],
-    });
     let mut memory = warmed_memory(p, origin, warmup)?;
-    let mut features = initial_features.to_vec();
-    // Left-limit baseline features of the current timestamp batch.
-    let mut batch_features = features.clone();
-    let mut pending: Vec<(usize, Mark)> = Vec::new();
+    let mut baseline = p.baseline(initial_features)?;
     let mut nll = 0.0;
+    let mut interval_compensator = 0.0;
+    let mut compensators = Vec::new();
+    let mut compensate = |memory: &mut Memory, baseline: &[f64], end: f64| -> Result<f64> {
+        compensators.clear();
+        compensators.extend_from_slice(baseline);
+        memory.compensate_and_advance(p, end, &mut compensators)?;
+        let total = compensators.iter().sum::<f64>();
+        if !total.is_finite() {
+            return Err("integrated intensity overflow".into());
+        }
+        Ok(total)
+    };
+    if let Some(holdout) = holdout.as_mut() {
+        holdout.poisson_nll = (end - origin) * holdout.poisson_rates.iter().sum::<f64>();
+    }
     for event in events {
         if event.time > end {
             return Err("training event after cutoff".into());
@@ -837,31 +815,25 @@ pub(super) fn exact_nll_covariates(
         if event.time < memory.time {
             return Err("training events are not time ordered".into());
         }
+        if event.time == memory.time && event.time > origin {
+            return Err("same-time observations require a batch likelihood".into());
+        }
         // Covariate changes strictly before this event.
         while let Some((at, new)) = changes.get(next_change)
             && *at < event.time
         {
             if *at > memory.time {
-                for (channel, mark) in pending.drain(..) {
-                    memory.excite(p, channel, &mark)?;
-                }
-                let enabled = context.enabled(p)?;
-                nll += memory.integrated_rate_enabled(p, &features, *at, &enabled)?;
-                memory.advance(p, *at)?;
+                let compensator = compensate(&mut memory, &baseline, *at)?;
+                nll += compensator;
+                interval_compensator += compensator;
             }
-            features = new.clone();
-            batch_features = features.clone();
+            baseline = p.baseline(new)?;
             next_change += 1;
         }
         if event.time > memory.time {
-            // Time moves strictly forward: the previous batch now excites.
-            for (channel, mark) in pending.drain(..) {
-                memory.excite(p, channel, &mark)?;
-            }
-            let enabled = context.enabled(p)?;
-            nll += memory.integrated_rate_enabled(p, &features, event.time, &enabled)?;
-            memory.advance(p, event.time)?;
-            batch_features = features.clone();
+            let compensator = compensate(&mut memory, &baseline, event.time)?;
+            nll += compensator;
+            interval_compensator += compensator;
         }
         if event.mark.quantity <= 0 || event.channel >= p.channels.len() {
             return Err("invalid event mark".into());
@@ -869,36 +841,34 @@ pub(super) fn exact_nll_covariates(
         // Origin events condition memory. The first covariate is already
         // observed at the origin, so it cannot score an event at that instant.
         if event.time > origin {
-            let rate = memory.rates(p, &batch_features)?[event.channel];
-            // Mark support is physical and sequential (a tied cancellation
-            // cannot remove liquidity an earlier tied record already removed).
-            let mark_log_probability = context.log_probability(p, event.channel, &event.mark)?;
+            let rate = memory.rates_from_baseline(p, baseline.clone())?[event.channel];
+            let mark_log_probability = p.channels[event.channel].marks.log_probability(&event.mark);
             if rate <= 0.0 || !mark_log_probability.is_finite() {
                 return Err("unsupported event in likelihood".into());
             }
             nll -= rate.ln() + mark_log_probability;
+            if let Some(holdout) = holdout.as_mut() {
+                let poisson_rate = holdout.poisson_rates[event.channel];
+                if poisson_rate <= 0.0 {
+                    return Err("unsupported event in Poisson likelihood".into());
+                }
+                holdout.poisson_nll -= poisson_rate.ln() + mark_log_probability;
+                if holdout.has_left_event {
+                    holdout.residuals.push(interval_compensator);
+                }
+                holdout.has_left_event = true;
+            }
+            interval_compensator = 0.0;
         }
-        pending.push((event.channel, event.mark.clone()));
-        features = event.features_after.clone();
-        context = event
-            .mark_context_after
-            .clone()
-            .unwrap_or_else(|| MarkContext {
-                bounds: vec![None; p.channels.len()],
-            });
-    }
-    for (channel, mark) in pending.drain(..) {
-        memory.excite(p, channel, &mark)?;
+        memory.excite(p, event.channel, &event.mark)?;
     }
     for (at, new) in &changes[next_change..] {
         if *at > memory.time {
-            let enabled = context.enabled(p)?;
-            nll += memory.integrated_rate_enabled(p, &features, *at, &enabled)?;
-            memory.advance(p, *at)?;
+            nll += compensate(&mut memory, &baseline, *at)?;
         }
-        features = new.clone();
+        baseline = p.baseline(new)?;
     }
-    nll += memory.integrated_rate_enabled(p, &features, end, &context.enabled(p)?)?;
+    nll += compensate(&mut memory, &baseline, end)?;
     Ok(nll)
 }
 
@@ -911,7 +881,7 @@ pub struct MarkContext {
     pub bounds: Vec<Option<BTreeMap<i64, i64>>>,
 }
 impl MarkContext {
-    pub fn enabled(&self, p: &Parameters) -> Result<Vec<bool>> {
+    pub(super) fn support_masses(&self, p: &Parameters) -> Result<Vec<f64>> {
         if self.bounds.len() != p.channels.len() {
             return Err("mark context dimensions".into());
         }
@@ -925,25 +895,36 @@ impl MarkContext {
                     | EventKind::RemoveAsk
                     | EventKind::AddBid
                     | EventKind::AddAsk,
-                ) => Ok(c.marks.bounded_mass(b)? > 0.0),
+                ) => c.marks.bounded_mass(b),
                 (None, EventKind::RemoveBid | EventKind::RemoveAsk) => {
                     Err("cancellation requires physical mark context".into())
                 }
                 // An addition without book context asserts that every offset
                 // of its law is legal (e.g. joining the best quote only).
-                (None, _) => Ok(true),
+                (None, _) => Ok(1.0),
                 (Some(_), _) => Err("unexpected bounded mark channel".into()),
             })
             .collect()
     }
-    pub fn log_probability(&self, p: &Parameters, channel: usize, mark: &Mark) -> Result<f64> {
-        self.enabled(p)?;
-        let c = p.channels.get(channel).ok_or("unknown mark channel")?;
-        match &self.bounds[channel] {
-            Some(b) => c.marks.bounded_log_probability(mark, b),
-            None => Ok(c.marks.log_probability(mark)),
+    pub(super) fn supported_log_probability(
+        &self,
+        p: &Parameters,
+        channel: usize,
+        mark: &Mark,
+        support_masses: &[f64],
+    ) -> Result<f64> {
+        let law = &p.channels.get(channel).ok_or("unknown mark channel")?.marks;
+        let mass = support_masses[channel];
+        if mass == 0.0
+            || self.bounds[channel].as_ref().is_some_and(|bounds| {
+                mark.quantity <= 0 || mark.quantity > bounds.get(&mark.offset).copied().unwrap_or(0)
+            })
+        {
+            return Ok(f64::NEG_INFINITY);
         }
+        Ok(law.log_probability(mark) - mass.ln())
     }
+
 }
 
 #[cfg(test)]

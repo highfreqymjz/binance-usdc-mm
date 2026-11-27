@@ -1,7 +1,7 @@
 //! Chronological fitting and holdout scoring for official-mark increments and
 //! the public marked Hawkes law.
 use super::{
-    hawkes::{Channel, EventKind, ExactEvent, Mark, MarkBin, MarkLaw, Memory, Parameters},
+    hawkes::{Channel, ContinuousHoldout, EventKind, ExactEvent, Mark, MarkBin, MarkLaw, Parameters},
     numeric::{Fit, FitOptions, minimize},
 };
 use crate::Result;
@@ -172,12 +172,6 @@ impl EventWindow {
             })
             .collect()
     }
-    fn with_features(&self, mut events: Vec<ExactEvent>) -> Vec<ExactEvent> {
-        for e in &mut events {
-            e.features_after = self.features_at(e.time);
-        }
-        events
-    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -276,52 +270,8 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
                 quantity: *q,
                 offset: 0,
             },
-            features_after: vec![1.0],
-            mark_context_after: None,
         })
         .collect()
-}
-/// Time-rescaling residuals of the held-out `events` from
-/// `split`, with the memory conditioned on `prior`: every event of
-/// the same stream before `split`, warm-up included.
-fn superposed_residuals(
-    p: &Parameters,
-    window: &EventWindow,
-    split: f64,
-    prior: &[ExactEvent],
-    events: &[ExactEvent],
-) -> Result<Vec<f64>> {
-    let mut memory = Memory::empty(p, prior.first().map_or(split, |e| e.time))?;
-    for e in prior {
-        memory.advance(p, e.time)?;
-        memory.excite(p, e.channel, &e.mark)?;
-    }
-    memory.advance(p, split)?;
-    let mut residuals = Vec::new();
-    let mut has_scored_left_event =
-        split > window.start && prior.last().is_some_and(|event| event.time == split);
-    for e in events {
-        // The compensator along the covariate path between events.
-        let mut integral = 0.0;
-        let mut features = window.features_at(memory.time);
-        for (at, next) in window.changes(memory.time, e.time) {
-            if at >= e.time {
-                break;
-            }
-            integral += memory.integrated_rate(p, &features, at)?;
-            memory.advance(p, at)?;
-            features = next;
-        }
-        integral += memory.integrated_rate(p, &features, e.time)?;
-        // At a split between events, the first interval is only partially observed.
-        if has_scored_left_event {
-            residuals.push(integral);
-        }
-        has_scored_left_event = true;
-        memory.advance(p, e.time)?;
-        memory.excite(p, e.channel, &e.mark)?;
-    }
-    Ok(residuals)
 }
 /// Exponential Hawkes with one decay rate shared by all channels, a
 /// constant baseline per channel (`cap · sigmoid(w)`, feature vector `[1]`),
@@ -448,22 +398,21 @@ fn fit_hawkes_observations(
         window: &'a EventWindow,
         split: f64,
         warmup: Vec<ExactEvent>,
-        before: Vec<ExactEvent>,
-        after: Vec<ExactEvent>,
+        events: Vec<ExactEvent>,
+        training_end: usize,
         initial_features: Vec<f64>,
         training_changes: Vec<(f64, Vec<f64>)>,
         batch_endpoints: Option<&'a [f64]>,
     }
     let parts: Vec<_> = request.windows.iter().enumerate().map(|(index, window)| {
         let split = request.split_time.clamp(window.start, window.end);
-        let at_split = window.events.partition_point(|event| event.0 <= split);
-        let (before, after) = window.events.split_at(at_split);
+        let training_end = window.events.partition_point(|event| event.0 <= split);
         Part {
             window,
             split,
-            warmup: window.with_features(exact_events(&window.warmup)),
-            before: window.with_features(exact_events(before)),
-            after: window.with_features(exact_events(after)),
+            warmup: exact_events(&window.warmup),
+            events: exact_events(&window.events),
+            training_end,
             initial_features: window.features_at(window.start),
             training_changes: window.changes(window.start, split),
             batch_endpoints: batch_endpoints.map(|rows| rows[index].as_slice()),
@@ -475,7 +424,7 @@ fn fit_hawkes_observations(
     let mut counts = vec![0usize; n];
     let mut quantities = vec![Vec::new(); n];
     for part in train() {
-        for event in &part.before {
+        for event in &part.events[..part.training_end] {
             if event.time > part.window.start {
                 counts[event.channel] += 1;
                 quantities[event.channel].push(event.mark.quantity);
@@ -491,10 +440,10 @@ fn fit_hawkes_observations(
         .iter()
         .map(|q| mark_law(q, &request.mark_edges))
         .collect::<Result<Vec<_>>>()?;
-    let median = |q: &[i64]| {
-        let mut v = q.to_vec();
-        v.sort_unstable();
-        v[v.len() / 2].max(1) as f64
+    let median = |quantities: &mut Vec<i64>| {
+        let middle = quantities.len() / 2;
+        let (_, median, _) = quantities.select_nth_unstable(middle);
+        (*median).max(1) as f64
     };
     // x = [w_ck (n·k), ln β, sqrt a_ej (n²), ln scale_c (n)]
     let wn = n * k;
@@ -534,16 +483,17 @@ fn fit_hawkes_observations(
     };
     let train_nll = |p: &Parameters| -> Result<f64> {
         train().try_fold(0.0, |acc, part| {
+            let training_events = &part.events[..part.training_end];
             let nll = if let Some(ends) = part.batch_endpoints {
                 let split = ends.partition_point(|end| *end <= part.split);
                 super::hawkes::batch::nll(
                     p, part.window.start, part.window.start, &part.initial_features,
-                    &part.warmup, &part.before, &ends[..split], &part.training_changes,
+                    &part.warmup, training_events, &ends[..split], &part.training_changes,
                 )?
             } else {
                 super::hawkes::exact_nll_covariates(
                     p, &part.initial_features, part.window.start, part.split,
-                    &part.warmup, &part.before, &part.training_changes, None,
+                    &part.warmup, training_events, &part.training_changes, None,
                 )?
             };
             Ok(acc + nll)
@@ -556,10 +506,10 @@ fn fit_hawkes_observations(
     // Start at beta = 1 or half the cap, whichever is smaller.
     start.push((0.5 * decay_cap).ln().min(0.0));
     start.extend(std::iter::repeat_n((0.1 / n as f64).sqrt(), n * n));
-    start.extend(quantities.iter().map(|q| median(q).ln()));
+    start.extend(quantities.iter_mut().map(|q| median(q).ln()));
     let fit = minimize(&start, &request.options, |x| train_nll(&decode(x)?))?;
     let parameters = decode(&fit.parameters)?;
-    let holdout_events: usize = holdout().map(|h| h.after.len()).sum();
+    let holdout_events: usize = holdout().map(|part| part.events.len() - part.training_end).sum();
     let (holdout_ll, poisson_ll, calibration) = if holdout_events == 0
         && (batch_endpoints.is_none() || holdout().next().is_none())
     {
@@ -575,17 +525,17 @@ fn fit_hawkes_observations(
             c.weights[0] = logit(r / cap);
             c.weights[1..].iter_mut().for_each(|w| *w = 0.0);
         }
+        let poisson_rates = poisson.baseline(&vec![1.0; k])?;
         let mut residuals = Vec::new();
         let mut fitted_ll = 0.0;
         let mut reference_ll = 0.0;
         for h in holdout() {
             if let Some(ends) = h.batch_endpoints {
-                let events: Vec<_> = h.before.iter().chain(&h.after).cloned().collect();
                 let changes = h.window.changes(h.window.start, h.window.end);
                 let nll = |parameters: &Parameters| {
                     super::hawkes::batch::nll(
                         parameters, h.window.start, h.split, &h.initial_features,
-                        &h.warmup, &events, ends, &changes,
+                        &h.warmup, &h.events, ends, &changes,
                     )
                 };
                 fitted_ll -= nll(&parameters)?;
@@ -593,27 +543,22 @@ fn fit_hawkes_observations(
                 continue;
             }
             // Events exactly at the cutoff update memory as unscored origin events.
-            let at_cut = h.before.partition_point(|event| event.time < h.split);
-            let prefix: Vec<_> = h.warmup.iter().chain(&h.before[..at_cut]).cloned().collect();
-            let events: Vec<_> = h.before[at_cut..].iter().chain(&h.after).cloned().collect();
+            let at_cut = h.events[..h.training_end].partition_point(|event| event.time < h.split);
+            let (before_cut, events) = h.events.split_at(at_cut);
             let features = h.window.features_at(h.split);
             let changes = h.window.changes(h.split, h.window.end);
-            let nll = |parameters: &Parameters| {
-                super::hawkes::exact_nll_covariates(
-                    parameters, &features, h.split, h.window.end, &prefix, &events, &changes, None,
-                )
+            let mut comparison = ContinuousHoldout {
+                poisson_rates: &poisson_rates,
+                poisson_nll: 0.0,
+                residuals: &mut residuals,
+                // Only a scored event at the training cutoff is a complete left endpoint.
+                has_left_event: h.split > h.window.start && at_cut < h.training_end,
             };
-            fitted_ll -= nll(&parameters)?;
-            reference_ll -= nll(&poisson)?;
-
-            let prior: Vec<ExactEvent> = h.warmup.iter().chain(&h.before).cloned().collect();
-            residuals.extend(superposed_residuals(
-                &parameters,
-                h.window,
-                h.split,
-                &prior,
-                &h.after,
-            )?);
+            fitted_ll -= super::hawkes::exact_nll_covariates(
+                &parameters, &features, h.split, h.window.end,
+                h.warmup.iter().chain(before_cut), events, &changes, Some(&mut comparison),
+            )?;
+            reference_ll -= comparison.poisson_nll;
         }
         (
             Some(fitted_ll),
