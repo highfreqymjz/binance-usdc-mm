@@ -1470,7 +1470,8 @@ impl State {
             self.continuous_joint = Some(transition.posterior);
             return Ok(());
         }
-        let delivered = crate::contracts::delivered(
+        // Both consumers below read depth from the canonical book.
+        let delivered = crate::contracts::delivered_without_depth(
             self,
             artifact.time_origin_ns,
             now_ns,

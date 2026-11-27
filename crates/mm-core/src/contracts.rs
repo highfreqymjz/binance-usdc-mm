@@ -1269,11 +1269,46 @@ pub fn delivered(
     support: &SupportDomain,
     maximum_market_age_ns: u64,
 ) -> Result<Delivered> {
+    delivered_from(state, time_origin_ns, now_ns, support, maximum_market_age_ns, true)
+}
+
+/// `delivered` without the copy of the public depth: `bids` and `asks` are
+/// empty. For a consumer that reads depth from the canonical book itself
+/// (the joint filter's observed coordinates and projection read
+/// `State::book`), so the per-frame step does not copy the whole book into
+/// a new map. The canonical units of every level are still checked, exactly
+/// as `delivered` checks them.
+pub fn delivered_without_depth(
+    state: &State,
+    time_origin_ns: u64,
+    now_ns: u64,
+    support: &SupportDomain,
+    maximum_market_age_ns: u64,
+) -> Result<Delivered> {
+    delivered_from(state, time_origin_ns, now_ns, support, maximum_market_age_ns, false)
+}
+
+fn delivered_from(
+    state: &State,
+    time_origin_ns: u64,
+    now_ns: u64,
+    support: &SupportDomain,
+    maximum_market_age_ns: u64,
+    depth: bool,
+) -> Result<Delivered> {
     let units = state.config.contract.units();
     let reference = checked_reference(state, now_ns, support, maximum_market_age_ns)?;
     let tick = units.tick;
     let lot = units.lot;
     let levels = |book: &crate::facts::Levels| -> Result<BTreeMap<i64, i64>> {
+        if !depth {
+            for (p, q) in book.iter() {
+                if p % tick != 0 || q % lot != 0 {
+                    return Err("nonintegral canonical model units".into());
+                }
+            }
+            return Ok(BTreeMap::new());
+        }
         book.iter()
             .map(|(p, q)| {
                 if p % tick != 0 || q % lot != 0 {
