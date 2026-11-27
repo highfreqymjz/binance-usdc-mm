@@ -17,6 +17,28 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Default)]
+pub struct IncidentUsage {
+    pub snapshots: usize,
+    pub bytes: u64,
+}
+
+impl IncidentUsage {
+    /// Measure the same files charged against the writer's incident limits.
+    pub fn add_entry(&mut self, entry: &std::fs::DirEntry) -> std::io::Result<()> {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let snapshot = name.starts_with("incident-") && name.ends_with(".json");
+        let sidecar = name.starts_with("incident-") && name.ends_with(".json.after.ndjson");
+        let temporary = name.starts_with(".incident-") && name.ends_with(".json.tmp");
+        if snapshot || sidecar || temporary {
+            self.snapshots = self.snapshots.saturating_add(usize::from(snapshot));
+            self.bytes = self.bytes.saturating_add(entry.metadata()?.len());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -1431,27 +1453,17 @@ impl Writer {
         // Unresolved incidents are evidence: reaching capacity must never
         // delete the oldest one. A separate operator archive can free space.
         let usage = std::fs::read_dir(&self.config.directory).and_then(|entries| {
-            let mut count = 0;
-            let mut bytes = 0u64;
+            let mut usage = IncidentUsage::default();
             for entry in entries {
-                let entry = entry?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                let snapshot = name.starts_with("incident-") && name.ends_with(".json");
-                let sidecar = name.starts_with("incident-") && name.ends_with(".json.after.ndjson");
-                let temporary = name.starts_with(".incident-") && name.ends_with(".json.tmp");
-                if snapshot || sidecar || temporary {
-                    count += usize::from(snapshot);
-                    bytes = bytes.saturating_add(entry.metadata()?.len());
-                }
+                usage.add_entry(&entry?)?;
             }
-            Ok((count, bytes))
+            Ok(usage)
         });
-        let Ok((count, used_bytes)) = usage else {
+        let Ok(usage) = usage else {
             self.incident_failure();
             return;
         };
-        if count >= self.config.maximum_incident_files {
+        if usage.snapshots >= self.config.maximum_incident_files {
             self.incident_failure();
             return;
         }
@@ -1518,7 +1530,7 @@ impl Writer {
             self.config.maximum_file_bytes,
             |reserve, after| reserve.saturating_add(self.config.maximum_file_bytes.saturating_sub(after.bytes)),
         );
-        if used_bytes.saturating_add(body.len() as u64).saturating_add(after_reserve)
+        if usage.bytes.saturating_add(body.len() as u64).saturating_add(after_reserve)
             > self.config.maximum_incident_bytes
         {
             self.incident_failure();

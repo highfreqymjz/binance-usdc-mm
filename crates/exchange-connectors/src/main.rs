@@ -426,6 +426,14 @@ fn run_cli(cli: Cli) -> Result<()> {
             let mut files: Vec<_> = entries
                 .collect::<std::io::Result<_>>()
                 .map_err(|e| format!("runlog entry read: {e}"))?;
+            let mut usage = exchange_connectors::runlog::IncidentUsage::default();
+            for entry in &files {
+                usage.add_entry(entry).map_err(|e| format!("incident usage: {e}"))?;
+            }
+            println!(
+                "incident_snapshots={} incident_bytes={}",
+                usage.snapshots, usage.bytes,
+            );
             files.sort_by_key(|e| e.file_name());
             let snapshots = files.iter().rev().filter(|file| {
                 let name = file.file_name();

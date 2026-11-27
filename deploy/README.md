@@ -125,7 +125,7 @@ v2 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录�
 
 ### mm incidents
 
-列出 Runlog 目录中的 `incident-*.json` 事故快照及可见的后续记录文件，再显示最近十个 `runlog-*` 文件的事件摘要。后续窗口是否完整以附属文件的 `incident_after_closed` 记录为准。缺失附属文件时显示 `Unknown`。
+先报告 `incident_snapshots` 和 `incident_bytes`。字节数按写入器的占用口径统计快照、后续文件与临时文件，配置限额还须覆盖写入器预留的未写后续窗口。随后列出 Runlog 目录中的 `incident-*.json` 事故快照及可见的后续记录文件，再显示最近十个 `runlog-*` 文件的事件摘要。后续窗口是否完整以附属文件的 `incident_after_closed` 记录为准。缺失附属文件时显示 `Unknown`。
 
 ```sh
 /opt/mm/current/bin/exchange-connectors incidents --runlog-dir /var/lib/mm/binance-BTCUSDC/logs/rolling
