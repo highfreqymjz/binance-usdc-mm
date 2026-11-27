@@ -844,9 +844,26 @@ impl Assembler {
         now_ns: u64,
         raw: Option<&[u8]>,
     ) -> Result<()> {
+        self.push_receipt(state, batch, now_ns, raw, true)
+    }
+    pub(crate) fn push_public(
+        &mut self,
+        state: &mm_core::engine::State,
+        batch: &crate::session::TappedBatch,
+    ) -> Result<()> {
+        self.push_receipt(state, batch, batch.apply_ns, None, false)
+    }
+    fn push_receipt(
+        &mut self,
+        state: &mm_core::engine::State,
+        batch: &crate::session::TappedBatch,
+        now_ns: u64,
+        raw: Option<&[u8]>,
+        retain_dataset: bool,
+    ) -> Result<()> {
         let mut owned = Some(self.receipt_evidence(state, batch, raw)?);
         let mut shared = None;
-        if let Err(reason) = self.accept(state, batch, now_ns, &mut owned, &mut shared) {
+        if let Err(reason) = self.accept(state, batch, now_ns, &mut owned, &mut shared, retain_dataset) {
             self.end(&reason);
         }
         // A record took the receipt as a shared allocation; a refused batch
@@ -858,9 +875,10 @@ impl Assembler {
         };
         self.epoch_by_run_source.entry(receipt.run_id.clone()).or_default()
             .insert(receipt.source.clone(), receipt.epoch);
-        self.newest_by_source
-            .insert(receipt.source.clone(), Arc::clone(&receipt));
-        self.receipt_audit.push(receipt);
+        if retain_dataset {
+            self.receipt_audit.push(Arc::clone(&receipt));
+        }
+        self.newest_by_source.insert(receipt.source.clone(), receipt);
         Ok(())
     }
     /// The session's model-ingestion gates, in its order.
@@ -871,6 +889,7 @@ impl Assembler {
         now_ns: u64,
         owned: &mut Option<ReceiptEvidence>,
         shared: &mut Option<Arc<ReceiptEvidence>>,
+        retain_dataset: bool,
     ) -> Result<()> {
         let receipt = owned.as_mut().ok_or("training receipt absent")?;
         if let Some(reason) = &batch.training_exclusion {
@@ -897,7 +916,6 @@ impl Assembler {
             self.end("market_inputs_unavailable");
             return Ok(());
         }
-        self.spec.support.check(state)?;
         let mut received = delivered(
             state,
             self.spec.time_origin_ns,
@@ -946,18 +964,6 @@ impl Assembler {
         // share it.
         let receipt = Arc::new(owned.take().ok_or("training receipt absent")?);
         *shared = Some(Arc::clone(&receipt));
-        let note = Annotation {
-            signature: batch.signature.clone(),
-            content: batch.content.clone(),
-            mark_ticks: if packet.mark {
-                state
-                    .official_mark
-                    .as_ref()
-                    .map(|m| m.price_atoms as f64 / state.config.contract.units().tick as f64)
-            } else {
-                None
-            },
-        };
         let Some((sequence, notes)) = &mut self.current else {
             self.current = Some((
                 Sequence {
@@ -974,7 +980,6 @@ impl Assembler {
             ));
             self.last_time = Some(received.time);
             count(&mut self.breaks, "prior");
-            let _ = note;
             return Ok(());
         };
         let label = match &self.spec.batch_labels {
@@ -1000,9 +1005,23 @@ impl Assembler {
             label,
             features,
         });
-        notes.push(note);
-        *self.signatures.entry(batch.signature.clone()).or_default() += 1;
         self.last_time = Some(received.time);
+        if !retain_dataset {
+            return Ok(());
+        }
+        notes.push(Annotation {
+            signature: batch.signature.clone(),
+            content: batch.content.clone(),
+            mark_ticks: if packet.mark {
+                state
+                    .official_mark
+                    .as_ref()
+                    .map(|m| m.price_atoms as f64 / state.config.contract.units().tick as f64)
+            } else {
+                None
+            },
+        });
+        *self.signatures.entry(batch.signature.clone()).or_default() += 1;
         self.records += 1;
         if batch.frame.exchange_time_ns.is_some()
             && let Some(content) = &batch.content

@@ -458,7 +458,8 @@ impl SupportDomain {
         }
     }
     /// Reusable support-domain admission check. Applied to the committed canonical
-    /// state before any observation label is emitted.
+    /// state before any observation label is emitted. The quantity domain
+    /// applies to current execution obligations, including unsettled reports.
     pub fn check(&self, state: &State) -> Result<()> {
         let units = state.config.contract.units();
         let tick = units.tick;
@@ -508,10 +509,14 @@ impl SupportDomain {
         {
             return Err("inventory outside released support".into());
         }
-        for o in state.orders.values() {
-            if o.order.total % lot != 0
-                || o.order.filled % lot != 0
-                || o.order.total / lot > self.maximum_order_lots
+        let active = state.active_orders().map(|(_, order)| order);
+        let unsettled = state.unsettled_terminal_reports()
+            .filter_map(|(id, _)| state.orders.get(id))
+            .filter(|order| order.order.terminal);
+        for order in active.chain(unsettled) {
+            if order.order.total % lot != 0
+                || order.order.filled % lot != 0
+                || order.order.total / lot > self.maximum_order_lots
             {
                 return Err("order outside released quantity support".into());
             }
