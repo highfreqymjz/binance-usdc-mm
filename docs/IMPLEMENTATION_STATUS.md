@@ -16,7 +16,7 @@
 
 挑战者评分共用一条增量 WAL 消费路径。首次观测先验由生命周期 Learner 持久化，归档保留其锚定帧。评分检查点恢复请求预算就绪状态。Shadow 诊断继续记录阶段耗时和求值来源。同一运行窗口报告吞吐、丢弃、延迟、表示内三项覆盖率、合格的相对比较及经营策略资格。公共条件 Shadow 单独归集。
 
-公共 Learner 冻结在线候选时，从泊松基准的训练计数和暴露中排除尚未应用到估计器的最后一段。前瞻评分仍使用冻结收据切面的共同记忆。同刻消息可继续加入待应用区间。新 WebSocket 聚合成交在原始记录、Core WAL 及公共窗口保留排序前的单调时钟读数。连续拟合拒绝计分区间中采样缺失、并列或倒序的成交，在线重标定遇到这些情况时为 Unknown。归一化批次观测律仍待接入。覆盖段内缺少原始采样的旧记录不重置已知采样上界。
+公共 Learner 冻结在线候选时，从泊松基准的训练计数和暴露中排除尚未应用到估计器的最后一段。前瞻评分仍使用冻结收据切面的共同记忆。同刻消息可继续加入待应用区间。新 WebSocket 聚合成交在原始记录、Core WAL 及公共窗口保留排序前的单调时钟读数。连续拟合拒绝计分区间中采样缺失、并列或倒序的成交，在线重标定遇到这些情况时为 Unknown。显式覆盖拟合已有标记计数批次似然。前瞻、递推、恢复和生产预测仍待使用同一经认证的覆盖边界。覆盖段内缺少原始采样的旧记录不重置已知采样上界。
 
 历史运行结果对应各自的发布与环境。参见[历史东京 Shadow 报告](evidence/2026-11-24-frontier-release-shadow.md)、[Issue #328](https://github.com/highfreqymjz/binance-usdc-mm/issues/328)和[PR #329](https://github.com/highfreqymjz/binance-usdc-mm/pull/329)。
 
@@ -27,6 +27,8 @@ Core 从权威表派生活动订单、待核账终态和未结命令索引。资
 2026 年 11 月 27 日复核。根比较已接通 Maker 成交额排序。授权可指定门槛时刻，由 Core 保存首次符合条件的核账切面、经营起点现金及已提交 WAL 序号和帧哈希。动作证据和只读 `operating-report` 按已提交账本归集交易现金、Funding 和可归属的 Maker 成交额。报告核验所选起点的 WAL 序号与帧哈希、核账身份、时钟和现金，并统计无法证实执行时刻位于起止核账之间的已入账成交。普通 Post 和 Amend 仍缺完整经营利润下界及跨复核和重启继承的后继承诺，因此准备度和发送路径冻结普通增险。报告使用方法见[运行手册](OPERATIONS.md#经济策略切换与当班核对)。
 
 ### 生产路径复核
+
+预测与已观测聚合成交共用扫单分配，检查自身多单成交总量不超过该次公共扫单量。带价格的参考动作使用交易所整数限价、数量和最小名义额规则。公共 Hawkes 热路径读取所选通道的缓存标量。Learner 复用冻结的现任评分和已提交发布。
 
 续行某个首达转移缺少完整数值误差界时，该节点以当前后验中已触及的概率作为全期风险下界，未触及的概率仍可能在后续触及。有完整转移界的前驱按各后继概率汇总风险区间。财富和 Maker 成交额继续各自检查所需的误差界。
 
@@ -68,31 +70,27 @@ Core 从权威表派生活动订单、待核账终态和未结命令索引。资
 - Learner 独立重建 Trader 的交付观测以核验 WAL 身份。经济响应仍按 50 ms 检查是否发布新文件，每个请求对同一份应答只解析一次。实际等待占比与求值耗时待测。
 - 安装器切换后恢复已启用的 Shadow 及同名已启用的 Learner。窗口报告记录发布和模型身份、通过 Post 前缀检查的决策次数、候选区间覆盖及首个阻断。最后一次可读状态包含每个被求值动作的区间、前缀拒绝、比较基准和历史决策有效期。持续吞吐、尾延迟、恢复和发送硬隔离仍需绑定本次发布在目标机取证。
 
+### 订单与命令证据
+
+实时私有回报和历史回补共用每批成交身份暂存。批次内和历史身份冲突均在入账前检查，Core 提交时才登记本批新增身份，已移除每批全量复制。队列观测通过每个订单的最高命令编号查找最近意图，保持原有观测分类和历史数据口径。
+
+私有终态与撤单式改单回报通过 Core 的订单索引查找已尝试且仍未决的命令。检查点恢复从权威命令表重建未结命令索引。Core 在准备委托、放弃委托和应用终态回报的事务中更新索引。激活、过期、重启、保护调度与改单价格投影读取未结范围。Driver 的确认超时检查、历史订单回补、Core 的未决发送检查和监控的 Unknown 计数复用该索引。超时和回补按命令序号应用。
+
+终态记录使用共享有序映射，Core 事务保留按订单核对的历史记录。只有代际、累计量与账本未能核清的终态仍算未结义务。
+
+联合过滤逐帧只构造标量投影，直接读取 Core 深度和订单事实，并一次提取同一收据观测的坐标。Trader 调度只传递共享 Core 状态及 WAL 切面。后台请求线程构造完整决策快照，持久恢复沿用完整交付证据。已封口事故可按名称归档。
+
 ## Issue 跟踪
 
-2026 年 11 月 27 日关闭旧版总索引 [#107](https://github.com/highfreqymjz/binance-usdc-mm/issues/107) 和针对 `b717f193` 的历史诊断 [#222](https://github.com/highfreqymjz/binance-usdc-mm/issues/222)。关闭原因登记为 `not planned`，原讨论保留。
+2026 年 11 月 27 日在 GitHub 核实下列 6 项开放。#56 和 #58 的未结验收已迁入承接 issue，两项均以 `duplicate` 关闭。旧 issue 保留讨论和原始证据。
 
-| 现行跟踪 | 验收范围 | 归并的旧 issue |
+| 现行 issue | 未结验收 | 已承接的旧 issue |
 |---|---|---|
-| [#239](https://github.com/highfreqymjz/binance-usdc-mm/issues/239) | 端到端交付、源码迁移与实机证据汇总 | [#91](https://github.com/highfreqymjz/binance-usdc-mm/issues/91) 的生产迁移与恢复路径验收 |
-| [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96) | 实时过滤、共享外部预测及局部条件执行 | [#328](https://github.com/highfreqymjz/binance-usdc-mm/issues/328) |
-| [#238](https://github.com/highfreqymjz/binance-usdc-mm/issues/238) | 公共输入覆盖、Linux 硬无发送 Shadow、阶段延迟、资源和恢复 | [#55](https://github.com/highfreqymjz/binance-usdc-mm/issues/55)、[#109](https://github.com/highfreqymjz/binance-usdc-mm/issues/109)、[#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) 的 Shadow 部分及 #328 的东京持续吞吐验收及 #91 的目标 Linux 运行和恢复取证 |
-| [#262](https://github.com/highfreqymjz/binance-usdc-mm/issues/262) | 账户事实、执行保护、独立授权与 Real 现场验收 | [#54](https://github.com/highfreqymjz/binance-usdc-mm/issues/54)、[#108](https://github.com/highfreqymjz/binance-usdc-mm/issues/108)、[#112](https://github.com/highfreqymjz/binance-usdc-mm/issues/112) 的 Real 部分 |
-| [#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111) | 真实自身订单的成熟样本和识别证据 | |
+| [#239](https://github.com/highfreqymjz/binance-usdc-mm/issues/239) | 端到端交付、生产迁移、长期历史身份增长及遗留审计 | #91 的生产迁移与恢复路径、#223 的未结审计 |
+| [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96) | 认证公共覆盖、统一批次观测律、跨动作外部路径、条件 FIFO、首达与独立数值复核 | #56、#328 |
+| [#110](https://github.com/highfreqymjz/binance-usdc-mm/issues/110) | 同续策财富及全期风险、库存续值、动作搜索与可恢复承诺 | #58 |
+| [#111](https://github.com/highfreqymjz/binance-usdc-mm/issues/111) | 真实自身订单的前瞻记录、成熟标签、删失及识别覆盖 | |
+| [#238](https://github.com/highfreqymjz/binance-usdc-mm/issues/238) | 东京硬无发送 Shadow、输入覆盖、资源、归档及恢复 | #55、#109、#112 的 Shadow 部分、#91 的目标 Linux 取证及 #328 的性能证据 |
+| [#262](https://github.com/highfreqymjz/binance-usdc-mm/issues/262) | 真实账户事实、执行保护、独立授权与 Real 现场验收 | #54、#108、#112 的 Real 部分 |
 
-2026 年 11 月 27 日以 `duplicate` 关闭上述 7 个旧 issue。#328 归并到 #96，其东京历史性能记录由 #96 和 #238 引用。#91 的迁移验收由 #239 承接，目标 Linux 取证由 #238 承接。
-
-### 当前开放 Issue
-
-2026 年 11 月 27 日在 GitHub 核实以下 8 项仍开放。#223 已以 `duplicate` 关闭，未结审计转入 #239。#56、#58、#110 和 #111 的总索引已改指 #239。#239 和 #110 的经济目标及准入说明已改为引用最终设计和验收清单，#110 继续跟踪动态控制、候选比较和可执行续策。#223 报告的集合约束与前置定义问题已在 [Execution.tla](../verification/tla/Execution.tla) 源码修正。`incidents` 已接入持久事故快照索引，`monitor` 按指定间隔重新连接，状态快照报告发布后的单调时钟年龄。TLC 和运维命令尚未运行。实时私有回报和历史回补共用每批成交身份暂存。批次内和历史身份冲突均在入账前检查，Core 提交时才登记本批新增身份，已移除每批全量复制。队列观测通过每个订单的最高命令编号查找最近意图，保持原有观测分类和历史数据口径。私有终态与撤单式改单回报通过 Core 的订单索引查找已尝试且仍未决的命令。检查点恢复从权威命令表重建未结命令索引。Core 在准备委托、放弃委托和应用终态回报的事务中更新索引。激活、过期、重启、保护调度与改单价格投影读取未结范围。Driver 的确认超时检查、历史订单回补、Core 的未决发送检查和监控的 Unknown 计数复用该索引。超时和回补按命令序号应用。终态记录使用共享有序映射，Core 事务保留按订单核对的历史记录。只有代际、累计量与账本未能核清的终态仍算未结义务。联合过滤逐帧只构造标量投影，直接读取 Core 深度和订单事实，并一次提取同一收据观测的坐标。Trader 调度只传递共享 Core 状态及 WAL 切面。后台请求线程构造完整决策快照，持久恢复沿用完整交付证据。已封口事故可按名称归档。[#223](https://github.com/highfreqymjz/binance-usdc-mm/issues/223) 保留历史审计。其待验收事项随 [#239](https://github.com/highfreqymjz/binance-usdc-mm/issues/239) 跟踪，包括长期历史身份增长、覆盖恢复、Real 准入及当前部署的资源和事故归档。目标机证据为 NotVerified。
-
-| Issue | 责任 |
-|---|---|
-| #239 | 总控｜端到端交付及现行经营目标的生产迁移 |
-| #96 | 联合预测及实时过滤｜共享外部市场、条件 FIFO 与 Fill–Markout–Exit |
-| #58 | 财富与风险｜真实成交额、自融资账务及跨期承诺 |
-| #110 | 控制｜同续策向量 Bellman 与合法动作搜索 |
-| #56 | 数学复核｜新合同的独立数值对照 |
-| #111 | 真实证据｜条件 Alpha、执行识别与含费收益 |
-| #238 | 东京 Shadow｜持续吞吐、有效经济策略及 #328 的历史瓶颈复核 |
-| #262 | 真实授权｜账户事实、识别与 Real 安全验收 |
+#107 和 #222 已以 `not planned` 关闭。#223 保留历史审计，其中集合约束和前置定义已在 [Execution.tla](../verification/tla/Execution.tla) 源码修正。TLC、目标机运维和真实账户结果仍待取证。

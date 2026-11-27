@@ -27,7 +27,7 @@ ssh "$TARGET_HOST" 'python3 -I - binance-BTCUSDC --seconds 60' < deploy/bin/mm-c
 journalctl -u "mm-shadow@${INSTANCE}" -u "mm-learner@${INSTANCE}" --since "$START_TIME"
 ```
 
-公共 Shadow 首装使用 `mm-mkconfig.py --policy` 指定经营和资源策略，`--out` 指定空实例目录。策略的顶层字段为 `deployment`、`account`、`account_policy`、`exit_reserve_numerator`、`exit_reserve_denominator`、`money_decimals`、`core` 和 `runtime`。`core` 提供经营授权、请求预算和安全策略，`runtime` 提供进程与存储预算。WebSocket 使用经营方显式声明的本地限流窗。公共 Shadow 可在 `core.mandate.economic_limits` 指定条件估值使用的利润下限和损失触及概率上限。生成器在首次定标时按结算精度换算利润 atoms，候选的条件损失触及区间须满足配置上限。刷新已安装生命周期的规则时保留原有 T，并校验结算与数量精度。
+公共 Shadow 首装使用 `mm-mkconfig.py --policy` 指定经营和资源策略，`--out` 指定空实例目录。策略的顶层字段为 `deployment`、`account`、`account_policy`、`exit_reserve_numerator`、`exit_reserve_denominator`、`money_decimals`、`core` 和 `runtime`。`core` 提供经营授权、请求预算和安全策略，`runtime` 提供进程与存储预算。WebSocket 使用经营方显式声明的本地限流窗。公共 Shadow 可在 `core.mandate.economic_limits` 指定条件估值使用的利润下限和损失触及概率上限。生成器在首次定标时按结算精度换算利润下限以及可选的 `off_ledger_cash.lower_atoms` 和 `off_ledger_cash.upper_atoms`。账外金额区间覆盖授权起点至处置结束。候选的条件损失触及区间须满足配置上限。刷新已安装生命周期的规则时保留原有 T，并校验结算与数量精度。
 
 生成器通过同目录下的 `exchange-connectors query instruments` 获取实际交易规则和 REST 请求窗，记录响应 SHA-256，再用 `shadow --validate-only` 校验临时配置。校验通过后才原子发布。公共手续费为 null，保证金档位为空；涉及账户保证金的计算需要真实档位。已有实例在核对 WAL 绑定后使用 `--replace`。源码目录运行时可用 `--bin` 指定二进制。
 
