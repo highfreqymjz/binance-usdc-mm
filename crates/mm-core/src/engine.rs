@@ -192,7 +192,7 @@ pub enum CommandStatus {
     Rejected,
     Abandoned,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Intent {
     /// Originating immutable model/value and decision evidence. Required on
     /// the wire; protective commands explicitly carry None.
@@ -223,7 +223,7 @@ fn required_decision_certificate<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<crate::joint::qvi_runtime::ReadinessCertificate>, D::Error> {
     Option::<crate::joint::qvi_runtime::ReadinessCertificate>::deserialize(deserializer)
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagedOrder {
     pub order: Order,
     pub generation: u64,

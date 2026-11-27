@@ -12,7 +12,7 @@ pub enum Pending {
     UnknownCancel,
     UnknownAmend { new_total: i64 },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Order {
     pub side: i64,
     pub total: i64,

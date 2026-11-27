@@ -11,6 +11,7 @@ use crate::{
     engine::{Event, State},
     input::Fact,
 };
+use imbl::ordmap::DiffItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -217,39 +218,40 @@ fn records_with(
         }
         _ => {}
     }
-    // Command lifecycle: every status change (prepared, attempted, unknown,
-    // confirmed, rejected, expired...), with the command itself once.
-    // Persistent maps: unchanged ones are skipped without a scan.
-    let commands_changed = !before.commands.ptr_eq(&after.commands);
-    let orders_changed = !before.orders.ptr_eq(&after.orders);
-    for (id, intent) in after.commands.iter().filter(|_| commands_changed) {
-        let old = before.commands.get(id);
-        if old.is_none_or(|o| o.status != intent.status) {
-            out.push(json!({
-                "kind": "command",
-                "seq": seq,
-                "clock_ns": clock,
-                "command_id": id,
-                "status": intent.status,
-                "command": if old.is_none() { Some(&intent.command) } else { None },
-            }));
-        }
+    // The persistent-map diff skips shared subtrees. Keep the learning
+    // stream keyed to status changes and emit the command body on creation.
+    for change in before.commands.diff(&after.commands) {
+        let (id, intent, command) = match change {
+            DiffItem::Add(id, intent) => (id, intent, Some(&intent.command)),
+            DiffItem::Update { old: (_, old), new: (id, intent) }
+                if old.status != intent.status => (id, intent, None),
+            _ => continue,
+        };
+        out.push(json!({
+            "kind": "command",
+            "seq": seq,
+            "clock_ns": clock,
+            "command_id": id,
+            "status": intent.status,
+            "command": command,
+        }));
     }
-    // Order lifecycle: fills, terminal state, cancel races.
-    for (id, order) in after.orders.iter().filter(|_| orders_changed) {
-        let old = before.orders.get(id);
-        let same = old.is_some_and(|o| {
-            serde_json::to_value(&o.order).ok() == serde_json::to_value(&order.order).ok()
-        });
-        if !same {
-            out.push(json!({
-                "kind": "order",
-                "seq": seq,
-                "clock_ns": clock,
-                "order_id": id,
-                "order": order,
-            }));
-        }
+    // Order records track changes to the order itself. A change confined to
+    // managed metadata does not produce a lifecycle record.
+    for change in before.orders.diff(&after.orders) {
+        let (id, order) = match change {
+            DiffItem::Add(id, order) => (id, order),
+            DiffItem::Update { old: (_, old), new: (id, order) }
+                if old.order != order.order => (id, order),
+            _ => continue,
+        };
+        out.push(json!({
+            "kind": "order",
+            "seq": seq,
+            "clock_ns": clock,
+            "order_id": id,
+            "order": order,
+        }));
     }
     prediction_records(before, event, after, &mut out, memo);
     out
