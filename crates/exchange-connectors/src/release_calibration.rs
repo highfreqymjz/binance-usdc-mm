@@ -954,8 +954,9 @@ fn serialized_sha256(dataset: &impl serde::Serialize) -> Result<String> {
             Ok(())
         }
     }
-    let mut writer = HashWriter(Sha256::new());
+    let mut writer = std::io::BufWriter::with_capacity(1 << 16, HashWriter(Sha256::new()));
     serde_json::to_writer(&mut writer, dataset).map_err(|e| e.to_string())?;
+    let writer = writer.into_inner().map_err(|e| e.to_string())?;
     Ok(format!("{:x}", writer.0.finalize()))
 }
 

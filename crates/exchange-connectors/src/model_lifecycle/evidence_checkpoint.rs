@@ -24,6 +24,7 @@ const MAX_COMPRESSED: u64 = 256 << 20;
 // A full-lifecycle window of ~110k records is over 512 MiB of plain JSON
 // (Tokyo, 2026-11-24); the stream is never held whole.
 const MAX_PLAIN: u64 = 2 << 30;
+const STREAM_BUFFER: usize = 1 << 16;
 
 struct LimitedWriter<W> {
     writer: W,
@@ -75,8 +76,10 @@ pub(super) fn read_state<T: serde::de::DeserializeOwned>(
         return Err("learner checkpoint is not a bounded regular file".into());
     }
     let mut decoder = GzDecoder::new(BufReader::new(file.take(MAX_COMPRESSED))).take(MAX_PLAIN + 1);
+    // serde_json reads byte by byte; buffer the decoded stream.
     let snapshot: Snapshot<T> =
-        serde_json::from_reader(&mut decoder).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_reader(BufReader::with_capacity(STREAM_BUFFER, &mut decoder))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     if decoder.limit() == 0 {
         return Err("decoded learner checkpoint exceeds capacity".into());
     }
@@ -108,10 +111,15 @@ pub(super) fn publish_state<T: Serialize>(
         writer: BufWriter::new(file),
         remaining: MAX_COMPRESSED,
     };
-    let mut encoder = LimitedWriter {
-        writer: GzEncoder::new(sink, Compression::fast()),
-        remaining: MAX_PLAIN,
-    };
+    // serde_json emits one write per token, and every write into the encoder
+    // re-runs the compressor on its output buffer; hand it whole blocks.
+    let mut encoder = BufWriter::with_capacity(
+        STREAM_BUFFER,
+        LimitedWriter {
+            writer: GzEncoder::new(sink, Compression::fast()),
+            remaining: MAX_PLAIN,
+        },
+    );
     serde_json::to_writer(
         &mut encoder,
         &Snapshot {
@@ -121,6 +129,7 @@ pub(super) fn publish_state<T: Serialize>(
         },
     )
     .map_err(|e| e.to_string())?;
+    let encoder = encoder.into_inner().map_err(|e| e.to_string())?;
     let mut writer = encoder.writer.finish().map_err(|e| e.to_string())?.writer;
     writer
         .flush()

@@ -13,7 +13,6 @@ use crate::{
 use mm_core::joint::{hawkes::Parameters, online::OnlineFilter};
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
     os::unix::fs::OpenOptionsExt,
     time::{Duration, Instant},
 };
@@ -445,7 +444,7 @@ fn publish_json(path: &Path, value: &impl Serialize) -> Result<()> {
         .parent()
         .ok_or("public learner path has no directory")?;
     let tmp = path.with_extension("partial");
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
@@ -453,10 +452,10 @@ fn publish_json(path: &Path, value: &impl Serialize) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    serde_json::to_writer(&mut file, value).map_err(|e| e.to_string())?;
-    file.flush()
-        .and_then(|_| file.sync_all())
-        .map_err(|e| e.to_string())?;
+    let mut buffered = std::io::BufWriter::with_capacity(1 << 16, file);
+    serde_json::to_writer(&mut buffered, value).map_err(|e| e.to_string())?;
+    let file = buffered.into_inner().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
     fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     sync_directory(directory)
