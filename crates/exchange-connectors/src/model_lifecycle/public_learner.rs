@@ -28,11 +28,6 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const CANDIDATE_VERSION: u32 = 14;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
-struct VerifiedLineage {
-    release: Option<ReadPosition>,
-    checkpoint: ReadPosition,
-}
-
 /// Verify the evidence cuts against the chain from the earliest retained
 /// training bookmark through the requested checkpoint.
 fn verify_candidate_lineage(
@@ -41,8 +36,7 @@ fn verify_candidate_lineage(
     candidates: &[&MarketCandidate],
     checkpoint_cut: &CoreWatermark,
     release_cut: Option<&CoreWatermark>,
-    verified_prefix: Option<(&CoreWatermark, ReadPosition)>,
-) -> Result<Option<VerifiedLineage>> {
+) -> Result<Option<ReadPosition>> {
     let mut evidence_cuts = Vec::new();
     for candidate in candidates {
         evidence_cuts.push((&candidate.trained_through, Some(candidate.training_position)));
@@ -69,12 +63,6 @@ fn verify_candidate_lineage(
         evidence_cuts.push((cut, None));
     }
     evidence_cuts.push((checkpoint_cut, None));
-    if let Some((prefix, position)) = verified_prefix {
-        // Candidate evidence in this prefix was verified against the same
-        // candidate identity by a prior build. Recheck both requested cuts.
-        evidence_cuts.retain(|(cut, _)| cut.sequence >= prefix.sequence);
-        evidence_cuts.push((prefix, Some(position)));
-    }
     evidence_cuts.sort_unstable_by_key(|(cut, position)| (cut.sequence, position.is_none()));
     let mut cuts = evidence_cuts.into_iter();
     let (anchor, position) = cuts.next().ok_or("candidate lineage has no training cut")?;
@@ -86,20 +74,10 @@ fn verify_candidate_lineage(
         position.ok_or("candidate lineage lacks its training bookmark")?,
         (anchor.sequence, anchor_hash),
     )?;
-    let mut sequence = anchor.sequence;
-    let mut release_position = release_cut
-        .filter(|cut| *cut == anchor)
-        .map(|_| reader.position());
-    let mut checkpoint_position = (checkpoint_cut == anchor).then(|| reader.position());
     for (cut, bookmark) in cuts {
         let expected_hash = mm_core::journal::parse_hex(&cut.chain_hash)
             .ok_or("invalid candidate WAL hash")?;
-        while sequence < cut.sequence {
-            if !reader.verify_successor()? {
-                return Err("candidate WAL ancestry ends before its evidence cut".into());
-            }
-            sequence = reader.head().0 - 1;
-        }
+        advance_lineage(&mut reader, cut.sequence)?;
         if reader.head().1 != expected_hash {
             return Err("candidate WAL cut does not match the retained chain".into());
         }
@@ -107,17 +85,17 @@ fn verify_candidate_lineage(
         if bookmark.is_some_and(|bookmark| bookmark != reached_position) {
             return Err("candidate WAL bookmark does not match the retained frame".into());
         }
-        if release_cut == Some(cut) {
-            release_position = Some(reached_position);
-        }
-        if checkpoint_cut == cut {
-            checkpoint_position = Some(reached_position);
+    }
+    Ok(Some(reader.position()))
+}
+
+fn advance_lineage(reader: &mut mm_core::journal::RecordReader, target: u64) -> Result<()> {
+    while reader.head().0 - 1 < target {
+        if !reader.verify_successor()? {
+            return Err("candidate WAL ancestry ends before its evidence cut".into());
         }
     }
-    Ok(Some(VerifiedLineage {
-        release: release_position,
-        checkpoint: checkpoint_position.ok_or("candidate lineage did not reach its checkpoint")?,
-    }))
+    Ok(())
 }
 
 /// What public market learning observes and how much of it it keeps. Every
@@ -522,6 +500,29 @@ pub(super) struct Committed<C = MarketCandidate> {
     learner_contract: String,
     checkpoint_cut: Option<CoreWatermark>,
     incumbent: Option<C>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<PublicationAnchor>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationAnchor {
+    position: ReadPosition,
+    sha256: String,
+}
+
+impl PublicationAnchor {
+    fn digest(
+        identity: &str,
+        contract: &str,
+        cut: &CoreWatermark,
+        position: ReadPosition,
+        candidate: &MarketCandidate,
+    ) -> Result<String> {
+        mm_core::joint::controller::fingerprint(&(
+            "public-release-anchor-v1", identity, contract, cut, position, candidate,
+        ))
+    }
 }
 
 impl Committed {
@@ -530,9 +531,13 @@ impl Committed {
             .ok_or_else(|| "awaiting a committed public learner publication".into())
     }
 
-    pub(super) fn retention_floor(&self) -> Result<u64> {
+    pub(super) fn retention_floor(&self, request_sequence: Option<u64>) -> Result<u64> {
         let candidate = self.incumbent.as_ref()
             .ok_or("awaiting a qualified public market candidate")?;
+        if let (Some(_), Some(request)) = (&self.anchor, request_sequence) {
+            let checkpoint = self.checkpoint_cut.as_ref().ok_or("public anchor has no WAL cut")?;
+            return Ok(checkpoint.sequence.min(request));
+        }
         Ok(candidate.retention_floor())
     }
 
@@ -560,12 +565,6 @@ impl Committed {
     }
 }
 
-pub(super) struct VerifiedReleaseCut {
-    candidate_sha256: String,
-    release: (CoreWatermark, ReadPosition),
-    checkpoint: (CoreWatermark, ReadPosition),
-}
-
 /// Inputs frozen with a lifecycle build request.
 pub(super) struct ReleaseSource {
     pub policy: PublicLearning,
@@ -573,7 +572,7 @@ pub(super) struct ReleaseSource {
     pub maximum_record_bytes: usize,
     pub cut: CoreWatermark,
     pub published: Committed,
-    pub verified: Arc<std::sync::Mutex<Option<VerifiedReleaseCut>>>,
+    pub request_position: Option<ReadPosition>,
 }
 
 impl ReleaseSource {
@@ -594,31 +593,39 @@ impl ReleaseSource {
         {
             return Err("committed public market candidate has inconsistent identity or evidence".into());
         }
-        let candidate_sha256 = mm_core::joint::controller::fingerprint(&candidate)?;
-        let mut verified = self.verified.lock().map_err(|_| "public release WAL verifier was poisoned")?;
-        let prefix = verified.as_ref()
-            .filter(|known| known.candidate_sha256 == candidate_sha256)
-            .and_then(|known| {
-                [&known.release, &known.checkpoint].into_iter()
-                    .filter(|(cut, _)| {
-                        cut.sequence <= self.cut.sequence && cut.sequence <= checkpoint.sequence
-                    })
-                    .max_by_key(|(cut, _)| cut.sequence)
-            })
-            .map(|(cut, position)| (cut, *position));
-        let lineage = verify_candidate_lineage(
-            &self.wal,
-            self.maximum_record_bytes,
-            &[&candidate],
-            &checkpoint,
-            Some(&self.cut),
-            prefix,
-        )?.ok_or("public release verification ended without its WAL lineage")?;
-        *verified = Some(VerifiedReleaseCut {
-            candidate_sha256,
-            release: (self.cut, lineage.release.ok_or("public release WAL bookmark is absent")?),
-            checkpoint: (checkpoint, lineage.checkpoint),
-        });
+        if let Some(anchor) = published.anchor {
+            let expected = PublicationAnchor::digest(
+                &published.checkpoint_identity,
+                &published.learner_contract,
+                &checkpoint,
+                anchor.position,
+                &candidate,
+            )?;
+            if expected != anchor.sha256 {
+                return Err("public release anchor differs from the committed candidate".into());
+            }
+            let request_position = self.request_position.ok_or("public release lacks its request bookmark")?;
+            let (first, first_position, last, last_position) = if self.cut.sequence < checkpoint.sequence {
+                (&self.cut, request_position, &checkpoint, anchor.position)
+            } else {
+                (&checkpoint, anchor.position, &self.cut, request_position)
+            };
+            let first_hash = mm_core::journal::parse_hex(&first.chain_hash)
+                .ok_or("invalid public release anchor WAL hash")?;
+            let last_hash = mm_core::journal::parse_hex(&last.chain_hash)
+                .ok_or("invalid public release terminal WAL hash")?;
+            let mut reader = mm_core::journal::Journal::reader_after_position(
+                &self.wal, self.maximum_record_bytes, first_position, (first.sequence, first_hash),
+            )?;
+            advance_lineage(&mut reader, last.sequence)?;
+            if reader.head().1 != last_hash || reader.position() != last_position {
+                return Err("public release WAL cuts do not match the same retained chain".into());
+            }
+        } else {
+            verify_candidate_lineage(
+                &self.wal, self.maximum_record_bytes, &[&candidate], &checkpoint, Some(&self.cut),
+            )?.ok_or("public release verification ended without its WAL lineage")?;
+        }
         Ok(candidate)
     }
 }
@@ -1204,22 +1211,12 @@ impl PublicState {
         self.candidate_lineage_sha256 = self.candidate_lineage_digest()?;
         evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
         self.publish_committed(directory, checkpoint, contract)?;
-        // Keep the training cut and its successors available for a release
-        // consumer to authenticate the candidate's evidence chain. Before
-        // warmup there is no cut to anchor, so retain the journal from zero.
-        let floor = if self.incumbent.is_some() {
-            self.checkpoint_candidates()
-                .map(|(candidate, _)| candidate.retention_floor())
-                .min()
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let floor = self.position.as_ref().map(|(sequence, _, _)| *sequence);
         let bookmark = self
             .position
             .as_ref()
             .and_then(|(sequence, hash, _)| Some((*sequence, *hash, self.wal_position?)));
-        learner::acknowledge(directory, contract, bookmark, Some(floor))
+        learner::acknowledge(directory, contract, bookmark, floor)
     }
 
     fn publish_committed(&self, directory: &Path, checkpoint: &str, contract: &str) -> Result<()> {
@@ -1230,13 +1227,23 @@ impl PublicState {
                 sequence: *sequence,
                 chain_hash: mm_core::journal::hex(hash),
             });
+        let incumbent = self.incumbent.as_ref().map(|incumbent| &incumbent.candidate);
+        let anchor = match (incumbent, &checkpoint_cut, self.wal_position) {
+            (Some(candidate), Some(cut), Some(position)) => Some(PublicationAnchor {
+                position,
+                sha256: PublicationAnchor::digest(checkpoint, contract, cut, position, candidate)?,
+            }),
+            (Some(_), _, _) => return Err("public incumbent lacks its checkpoint bookmark".into()),
+            (None, _, _) => None,
+        };
         publish_json(
             &directory.join(COMMITTED),
             &Committed {
                 checkpoint_identity: checkpoint.into(),
                 learner_contract: contract.into(),
                 checkpoint_cut,
-                incumbent: self.incumbent.as_ref().map(|incumbent| &incumbent.candidate),
+                incumbent,
+                anchor,
             },
         )
     }
@@ -1536,12 +1543,11 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 &candidates,
                 &checkpoint_cut,
                 None,
-                None,
             )? {
-                if current.wal_position.is_some_and(|saved| saved != verified.checkpoint) {
+                if current.wal_position.is_some_and(|saved| saved != verified) {
                     return Err("public checkpoint WAL bookmark does not match the retained frame".into());
                 }
-                current.wal_position = Some(verified.checkpoint);
+                current.wal_position = Some(verified);
             }
         }
     }

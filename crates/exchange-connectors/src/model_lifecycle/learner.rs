@@ -42,6 +42,8 @@ struct FitPublicInput {
     contract: String,
     request: String,
     publication: super::public_learner::Committed,
+    #[serde(default)]
+    request_bookmark: Option<(u64, mm_core::journal::ReadPosition)>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -111,12 +113,12 @@ pub(super) fn restore_replay_request_readiness(state: &mut State, [live, configu
 }
 
 pub(super) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    open_control(path)?
-        .map(|(file, _)| decode_control(&file))
+    open_control(path, MAX_CONTROL_BYTES)?
+        .map(|(file, _)| decode_control(&file, MAX_CONTROL_BYTES))
         .transpose()
 }
 
-fn open_control(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>> {
+fn open_control(path: &Path, maximum_bytes: u64) -> Result<Option<(fs::File, fs::Metadata)>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -127,14 +129,14 @@ fn open_control(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>> {
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > MAX_CONTROL_BYTES {
+    if !meta.is_file() || meta.len() > maximum_bytes {
         return Err("invalid learner control file".into());
     }
     Ok(Some((file, meta)))
 }
 
-fn decode_control<T: serde::de::DeserializeOwned>(file: &fs::File) -> Result<T> {
-    let mut input = file.take(MAX_CONTROL_BYTES + 1);
+fn decode_control<T: serde::de::DeserializeOwned>(file: &fs::File, maximum_bytes: u64) -> Result<T> {
+    let mut input = file.take(maximum_bytes.saturating_add(1));
     let value = serde_json::from_reader(std::io::BufReader::new(&mut input))
         .map_err(|e| e.to_string())?;
     if input.limit() == 0 {
@@ -143,8 +145,12 @@ fn decode_control<T: serde::de::DeserializeOwned>(file: &fs::File) -> Result<T> 
     Ok(value)
 }
 fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
+    publish_control(path, data, MAX_CONTROL_BYTES)
+}
+
+fn publish_control(path: &Path, data: &impl Serialize, maximum_bytes: u64) -> Result<()> {
     let tmp = path.with_extension("json.partial");
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .truncate(true)
         .create(true)
@@ -152,12 +158,11 @@ fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)
         .map_err(|e| e.to_string())?;
-    let bytes = serde_json::to_vec(data).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_CONTROL_BYTES {
-        return Err("learner control exceeds capacity".into());
-    }
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer(super::evidence_checkpoint::LimitedWriter::new(&mut writer, maximum_bytes), data)
+        .map_err(|e| e.to_string())?;
+    writer.flush()
+        .and_then(|_| writer.get_ref().sync_all())
         .map_err(|e| e.to_string())?;
     fs::rename(tmp, path).map_err(|e| e.to_string())?;
     sync_directory(path.parent().ok_or("learner control directory missing")?)
@@ -202,6 +207,29 @@ impl ArchiveWatermarks {
     }
 }
 
+fn release_retention_lock(directory: &Path) -> Result<std::fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join("release-retention.lock"))
+        .map_err(|error| format!("public release retention lock: {error}"))
+}
+
+/// Hold through the archive operation so a new pin cannot acquire a dependency
+/// on a segment after the archive watermarks have been read.
+pub(crate) fn try_lock_archive(config: &ConfigFile) -> Result<Option<std::fs::File>> {
+    let Some(policy) = &config.model_lifecycle else {
+        return Ok(None);
+    };
+    let lock = release_retention_lock(&policy.learner_directory)?;
+    lock.try_lock()
+        .map_err(|error| format!("public release retention lock: {error}"))?;
+    Ok(Some(lock))
+}
+
 pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermarks> {
     let mut watermarks = ArchiveWatermarks::default();
     if let Some(public) = &config.public_learning {
@@ -219,7 +247,7 @@ pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermark
                 (sequence, hash),
             )?;
             // The cut is inclusive. Keep the segment containing the first
-            // frame still needed by the committed candidate.
+            // frame still needed by public checkpoint recovery.
             watermarks.public_learner =
                 Some(floor.map_or(0, |floor| sequence.min(floor.saturating_sub(1))));
         }
@@ -243,15 +271,14 @@ pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermark
         pos,
         (sequence, hash),
     )?;
-    // A score at the prior itself authenticates that retained frame directly.
-    watermarks.lifecycle_learner =
-        Some(refilter_floor.map_or(sequence, |floor| sequence.min(floor.saturating_sub(1))));
+    // Retain both the checkpoint frame and any earlier scoring prior.
+    watermarks.lifecycle_learner = Some(sequence.min(refilter_floor.unwrap_or(sequence)).saturating_sub(1));
     if let Some(input) = read::<FitPublicInput>(&dir.join(FIT_PUBLIC_INPUT))?
         && input.contract == contract
         && read::<Answer>(&dir.join(RESPONSE))?.is_none_or(|answer| answer.request != input.request)
     {
-        // A resumed request may still need the previously selected candidate.
-        watermarks.pending_release = Some(input.publication.retention_floor()?.saturating_sub(1));
+        let request_sequence = input.request_bookmark.map(|(sequence, _)| sequence);
+        watermarks.pending_release = Some(input.publication.retention_floor(request_sequence)?.saturating_sub(1));
     }
     Ok(watermarks)
 }
@@ -507,7 +534,6 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     let mut economic_value = economic_value::Evaluator::default();
     let mut previous_economic_cut = None;
     let mut fit: Option<(String, std::thread::JoinHandle<Result<BuildOutcome>>)> = None;
-    let verified_public_release = Arc::new(std::sync::Mutex::new(None));
     let mut saved_at = Instant::now();
     let index = crate::daemon::state_dir(config).join("learning");
     loop {
@@ -620,6 +646,8 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     if !historical {
                         input.save(directory, policy, &contract)?;
                     }
+                    let retention_lock = release_retention_lock(directory)?;
+                    retention_lock.lock().map_err(|error| error.to_string())?;
                     let pinned = match read::<FitPublicInput>(&pin_path)? {
                         Some(pinned) if pinned.request == id && pinned.contract == contract => pinned,
                         _ => {
@@ -629,10 +657,18 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                                 contract: contract.clone(),
                                 request: id.clone(),
                                 publication,
+                                request_bookmark: Some((cut.sequence, input.wal_position
+                                    .ok_or("learner release cut lacks a WAL bookmark")?)),
                             };
                             publish(&pin_path, &pinned)?;
                             pinned
                         }
+                    };
+                    drop(retention_lock);
+                    let request_position = match pinned.request_bookmark {
+                        Some((sequence, position)) if sequence == cut.sequence => Some(position),
+                        Some(_) => return Err("pinned public release bookmark has a different sequence".into()),
+                        None => None,
                     };
                     let public_market = super::public_learner::ReleaseSource {
                         policy: public_policy.clone(),
@@ -640,7 +676,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         maximum_record_bytes: config.maximum_record_bytes,
                         cut: cut.clone(),
                         published: pinned.publication,
-                        verified: Arc::clone(&verified_public_release),
+                        request_position,
                     };
                     input.collection.window.rotate(
                         "fit_cut",

@@ -20,6 +20,7 @@ pub(crate) struct Client {
     trader: std::path::PathBuf,
     learner: std::path::PathBuf,
     contract: String,
+    maximum_response_bytes: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -74,6 +75,7 @@ impl Client {
                 .unwrap_or_else(|| crate::daemon::state_dir(config).join("model")),
             learner: policy.learner_directory.clone(),
             contract: identity(policy, &config.binding)?,
+            maximum_response_bytes: config.maximum_record_bytes as u64,
         }))
     }
 
@@ -106,12 +108,12 @@ impl Client {
         let mut ignored_response = None;
         while started.elapsed() < CLIENT_DEADLINE {
             qvi::check_decision_cancellation()?;
-            let response = open_control(&response_path)
+            let response = open_control(&response_path, self.maximum_response_bytes)
                 .map_err(|reason| transport_deadline("open response", &reason))?;
             if let Some((file, metadata)) = response {
                 let identity = (metadata.dev(), metadata.ino());
                 if ignored_response.as_ref().is_none_or(|(old, _)| *old != identity) {
-                    let (answer_key, sample): (String, Sample) = decode_control(&file)
+                    let (answer_key, sample): (String, Sample) = decode_control(&file, self.maximum_response_bytes)
                         .map_err(|reason| transport_deadline("read response", &reason))?;
                     if answer_key == key {
                         if let Ok(proposal) = &sample.proposal {
@@ -264,13 +266,13 @@ impl Evaluator {
                     elapsed_ns,
                     stages: qvi::profile::take_stages(),
                 };
-                if let Err(reason) = publish(&response, &(&job_key, sample)) {
-                    publish(&response, &(&job_key, Sample {
+                if let Err(reason) = publish_control(&response, &(&job_key, sample), max_record as u64) {
+                    publish_control(&response, &(&job_key, Sample {
                         proposal: Err(format!("{}: economic valuation publication failed: {reason}",
                             qvi::COMPUTE_DEADLINE)),
                         elapsed_ns,
                         stages: Vec::new(),
-                    }))?;
+                    }), max_record as u64)?;
                 }
                 Ok(())
             });

@@ -3530,7 +3530,12 @@ pub(crate) fn run_stoppable(
                 let mut watermarks = None;
                 let finished = match result {
                     Ok(file) => {
-                        let limit = match crate::model_lifecycle::learner::archive_watermarks(&config) {
+                        let retention = crate::model_lifecycle::learner::try_lock_archive(&config);
+                        let limits = match &retention {
+                            Ok(_) => crate::model_lifecycle::learner::archive_watermarks(&config),
+                            Err(reason) => Err(reason.clone()),
+                        };
+                        let limit = match limits {
                             Ok(cuts) => {
                                 let limit = cuts.limit();
                                 watermarks = Some(cuts);
@@ -3543,7 +3548,9 @@ pub(crate) fn run_stoppable(
                                 0
                             }
                         };
-                        engine.checkpoint_finish_through(file, limit)
+                        let result = engine.checkpoint_finish_through(file, limit);
+                        drop(retention);
+                        result
                     }
                     Err(reason) => {
                         let _ = engine.checkpoint_failed();

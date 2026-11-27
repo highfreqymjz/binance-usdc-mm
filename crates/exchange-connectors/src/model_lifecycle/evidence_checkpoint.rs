@@ -18,15 +18,21 @@ const MAX_COMPRESSED: u64 = 256 << 20;
 const MAX_PLAIN: u64 = 2 << 30;
 const STREAM_BUFFER: usize = 1 << 16;
 
-struct LimitedWriter<W> {
+pub(super) struct LimitedWriter<W> {
     writer: W,
     remaining: u64,
+}
+
+impl<W> LimitedWriter<W> {
+    pub(super) fn new(writer: W, remaining: u64) -> Self {
+        Self { writer, remaining }
+    }
 }
 
 impl<W: Write> Write for LimitedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::other("learner checkpoint exceeds capacity"));
+            return Err(io::Error::other("learner output exceeds byte capacity"));
         }
         let written = self.writer.write(bytes)?;
         self.remaining -= written as u64;
@@ -93,18 +99,12 @@ pub(super) fn publish_state<T: Serialize>(
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)
         .map_err(|e| e.to_string())?;
-    let sink = LimitedWriter {
-        writer: BufWriter::new(file),
-        remaining: MAX_COMPRESSED,
-    };
+    let sink = LimitedWriter::new(BufWriter::new(file), MAX_COMPRESSED);
     // serde_json emits one write per token, and every write into the encoder
     // re-runs the compressor on its output buffer; hand it whole blocks.
     let mut encoder = BufWriter::with_capacity(
         STREAM_BUFFER,
-        LimitedWriter {
-            writer: GzEncoder::new(sink, Compression::fast()),
-            remaining: MAX_PLAIN,
-        },
+        LimitedWriter::new(GzEncoder::new(sink, Compression::fast()), MAX_PLAIN),
     );
     serde_json::to_writer(
         &mut encoder,
