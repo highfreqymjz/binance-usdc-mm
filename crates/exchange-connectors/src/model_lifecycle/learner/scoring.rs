@@ -222,13 +222,10 @@ impl ReplayState {
             let (core, cut, bookmark) = if let Some(point) = Self::resume(directory, req, &mut f)? {
                 (point.core, point.request.cut, point.position)
             } else if let Some(prior) = prior.filter(|anchor| anchor.sequence <= req.cut.0) {
-                let bookmark = prior.position.ok_or("challenger prior lacks its WAL position")?;
                 let mut core = (*prior.state).clone();
-                if let Some(readiness) = prior.requests_ready {
-                    restore_replay_request_readiness(&mut core, readiness);
-                }
+                restore_replay_request_readiness(&mut core, prior.requests_ready);
                 f.visit(prior.sequence, &core, &prior.prior, &core)?;
-                (core, (prior.sequence, prior.hash), bookmark)
+                (core, (prior.sequence, prior.hash), prior.position)
             } else {
                 return Err("challenger requires a durable observed-prior anchor".into());
             };

@@ -243,16 +243,12 @@ pub(super) fn evaluate(
         let depth = node.depth;
         let time = state.time;
         let operating = time < business_end;
-        let settled = !operating && policy.exit().resolved(&state)?;
-        let flat_gain = if index > 0 && operating {
-            continuation_bound::flat_wait_wealth(&policy.exit(), &state)?
-        } else {
-            None
-        };
+        // Child states have already been checked for a certified closure.
+        let settled = index == 0 && !operating && policy.exit().resolved(&state)?;
         let disposal_cut = !operating
             && (time >= policy.contract.dispose_until || depth >= options.maximum_depth);
-        if flat_gain.is_some() || settled || node.review_cut || disposal_cut {
-            node.value = leaf(policy, &state, settled, flat_gain)?;
+        if settled || node.review_cut || disposal_cut {
+            node.value = leaf(policy, &state, settled, None)?;
             continue;
         }
 
@@ -297,7 +293,8 @@ pub(super) fn evaluate(
         outcomes.sort_by(|a, b| b.probability.total_cmp(&a.probability));
         let next_depth = depth.checked_add(1).ok_or("continuation depth overflow")?;
         let first_pending = pending.len();
-        for (ordinal, outcome) in outcomes.into_iter().enumerate() {
+        let mut open_outcomes = 0;
+        for outcome in outcomes {
             qvi::check_decision_cancellation()?;
             let state = outcome.state;
             if state.time <= time {
@@ -324,7 +321,9 @@ pub(super) fn evaluate(
                 continue;
             }
 
-            if ordinal < options.maximum_outcomes {
+            let can_expand = open_outcomes < options.maximum_outcomes;
+            open_outcomes += 1;
+            if can_expand {
                 let key = (next_depth, last_review, controller::fingerprint(&state)?);
                 if let Some(&child) = successors.get(&key) {
                     nodes[child].predecessors.push((index, probability));

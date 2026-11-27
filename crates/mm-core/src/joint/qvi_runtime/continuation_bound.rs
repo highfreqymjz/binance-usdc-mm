@@ -65,12 +65,18 @@ pub(super) fn flat_wait_wealth(
         return Ok(None);
     }
     let kernel = &policy.kernel;
+    let release_kernel = std::ptr::eq(kernel.law, &policy.artifact.joint.law)
+        && std::ptr::eq(kernel.model, &policy.artifact.model);
+    let cache = if release_kernel {
+        Some(&policy.artifact.flat_wait_cache)
+    } else {
+        policy.flat_wait_cache
+    };
     let local;
-    let coefficients = if std::ptr::eq(kernel.law, &policy.artifact.joint.law)
-        && std::ptr::eq(kernel.model, &policy.artifact.model)
-    {
-        match policy.artifact.flat_wait_cache.get_or_init(|| {
-            if matches!(policy.artifact.validation_cache.get(), Some(Ok(())))
+    let coefficients = if let Some(cache) = cache {
+        match cache.get_or_init(|| {
+            if release_kernel
+                && matches!(policy.artifact.validation_cache.get(), Some(Ok(())))
                 && let Some(released) = &policy.artifact.flat_wait_certificate
             {
                 return Ok(Some(released.clone()));
@@ -101,7 +107,12 @@ pub(super) fn flat_wait_wealth(
 impl super::Artifact {
     pub(crate) fn compile_flat_continuation(&self) -> Result<Option<super::FlatWaitCertificate>> {
         let Some(contract) = self.joint.exit.as_ref() else { return Ok(None) };
-        flat_coefficients(&JointExitPolicy { artifact: self, contract, kernel: self.joint_kernel(&self.joint) })
+        flat_coefficients(&JointExitPolicy {
+            artifact: self,
+            contract,
+            kernel: self.joint_kernel(&self.joint),
+            flat_wait_cache: None,
+        })
     }
 }
 

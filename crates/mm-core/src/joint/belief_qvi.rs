@@ -1751,6 +1751,15 @@ fn project_theta(state: &mut State, theta: &ThetaMeasure) -> Result<()> {
     qvi::project_posterior_prefix(prefix)
 }
 impl JointBranch {
+    pub(in crate::joint) fn has_unbooked_fill(&self) -> Result<bool> {
+        for fill in self.pending.iter().flat_map(|notification| &notification.fills) {
+            if available_fill_atoms(fill)? != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn load_execution(&mut self, law: &JointLaw) -> Result<()> {
         let mode = law.catalog.get(self.state.mode).ok_or("physical execution mode absent")?;
         self.execution = Some(std::sync::Arc::new(super::parametric::catalog_mode_state(mode)));

@@ -67,14 +67,12 @@ struct LearnerState {
 
 #[derive(Serialize, Deserialize)]
 struct PriorAnchor {
-    #[serde(default)]
-    position: Option<mm_core::journal::ReadPosition>,
+    position: mm_core::journal::ReadPosition,
     sequence: u64,
     hash: [u8; 32],
     state: Box<State>,
     prior: Event,
-    #[serde(default)]
-    requests_ready: Option<[bool; 2]>,
+    requests_ready: [bool; 2],
 }
 
 impl PriorAnchor {
@@ -89,12 +87,12 @@ impl PriorAnchor {
         match event {
             Event::ObservedPrior { .. } => {
                 *anchor = Some(Arc::new(Self {
-                    position: Some(position),
+                    position,
                     sequence,
                     hash,
                     state: Box::new(after.clone()),
                     prior: event.clone(),
-                    requests_ready: Some(replay_request_readiness(after)),
+                    requests_ready: replay_request_readiness(after),
                 }));
             }
             _ if after.continuous_since_ns.is_none() => *anchor = None,
@@ -332,29 +330,6 @@ impl LearnerState {
         }
         Ok(current)
     }
-    fn restore_missing_prior(&mut self, config: &ConfigFile) -> Result<bool> {
-        let Some((sequence, hash, state)) = &self.position else {
-            return Ok(false);
-        };
-        if self.prior.is_some() || state.continuous_since_ns.is_none() {
-            return Ok(false);
-        }
-        let mut prior = None;
-        Engine::inspect_history_through_bookmarks(
-            &config.core_wal,
-            config.maximum_record_bytes,
-            *sequence,
-            Some(*hash),
-            &mut None,
-            |sequence, hash, position, _, event, after| {
-                PriorAnchor::observe(&mut prior, sequence, hash, position, event, after);
-                Ok(())
-            },
-        )?;
-        self.prior = Some(prior.ok_or("active learner checkpoint has no retained observed prior")?);
-        Ok(true)
-    }
-
     fn save(&mut self, directory: &Path, policy: &Policy, contract: &str) -> Result<()> {
         self.requests_ready = self
             .position
@@ -501,13 +476,6 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         .map_err(|e| format!("learner state already in use: {e}"))?;
     let contract = identity(policy, &config.binding)?;
     let mut current = LearnerState::restore(directory, &contract)?;
-    if policy.upgrade.is_some() {
-        match current.restore_missing_prior(config) {
-            Ok(true) => current.save(directory, policy, &contract)?,
-            Ok(false) => {}
-            Err(reason) => eprintln!("learner observed-prior anchor recovery unavailable: {reason}"),
-        }
-    }
     let mut answered = read::<Answer>(&directory.join(RESPONSE))?.map(|a| a.request);
     let pin_path = directory.join(FIT_PUBLIC_INPUT);
     if let Some(pinned) = read::<FitPublicInput>(&pin_path)?

@@ -804,6 +804,29 @@ fn hypothesis_marginal(
     }
     Ok(masses.into_iter().map(|mass| mass / total).collect())
 }
+#[derive(Debug, Clone, Default)]
+struct PendingCommandIndex {
+    ids: imbl::OrdSet<u64>,
+    by_order: imbl::OrdMap<u64, imbl::OrdSet<u64>>,
+}
+
+impl PendingCommandIndex {
+    fn insert(&mut self, command_id: u64, order_id: u64) {
+        self.ids.insert(command_id);
+        self.by_order.entry(order_id).or_default().insert(command_id);
+    }
+
+    fn remove(&mut self, command_id: u64, order_id: u64) {
+        self.ids.remove(&command_id);
+        if let Some(ids) = self.by_order.get_mut(&order_id) {
+            ids.remove(&command_id);
+            if ids.is_empty() {
+                self.by_order.remove(&order_id);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -841,7 +864,7 @@ pub struct State {
     pub commands: imbl::OrdMap<u64, Intent>,
     /// Derived from the durable command table. A decoded checkpoint rebuilds it once.
     #[serde(skip)]
-    attempted_by_order: OnceLock<imbl::OrdMap<u64, imbl::OrdSet<u64>>>,
+    pending_command_index: OnceLock<PendingCommandIndex>,
     #[serde(deserialize_with = "required_option")]
     pub health: Option<AccountHealth>,
     #[serde(deserialize_with = "required_option")]
@@ -1549,7 +1572,7 @@ impl State {
             orders: imbl::OrdMap::new(),
             terminal_reports: imbl::OrdMap::new(),
             commands: imbl::OrdMap::new(),
-            attempted_by_order: OnceLock::from(imbl::OrdMap::new()),
+            pending_command_index: OnceLock::from(PendingCommandIndex::default()),
             health: None,
             system_health: None,
             continuous: None,
@@ -2287,19 +2310,7 @@ impl State {
     /// Every new command occupies a pending record, including commands that
     /// will wait for an acknowledgement before activation.
     pub(crate) fn pending_command_headroom(&self) -> Result<usize> {
-        let pending = self
-            .commands
-            .values()
-            .filter(|intent| {
-                matches!(
-                    intent.status,
-                    CommandStatus::Waiting
-                        | CommandStatus::Prepared
-                        | CommandStatus::Attempted
-                        | CommandStatus::Unknown
-                )
-            })
-            .count();
+        let pending = self.pending_command_index().ids.len();
         self.config
             .maximum_commands
             .checked_sub(pending)
@@ -2355,6 +2366,9 @@ impl State {
             }) {
                 return Err("dependency definitively failed".into());
             }
+            if let Some(index) = self.pending_command_index.get_mut() {
+                index.insert(command.id, Self::command_order_id(command));
+            }
             self.commands.insert(
                 command.id,
                 Intent {
@@ -2388,7 +2402,10 @@ impl State {
         self.activate_ready_prefix(now, None)
     }
     fn activate_ready_prefix(&mut self, now: u64, valuation_plan: Option<&Plan>) -> Result<()> {
-        let ids: Vec<_> = self.commands.keys().copied().collect();
+        let ids: Vec<_> = self.pending_commands()
+            .filter(|(_, intent)| intent.status == CommandStatus::Waiting)
+            .map(|(id, _)| id)
+            .collect();
         for id in ids {
             let intent = self.commands[&id].clone();
             if intent.status != CommandStatus::Waiting {
@@ -2401,6 +2418,7 @@ impl State {
             }) {
                 self.commands.get_mut(&id).ok_or("missing intent")?.status =
                     CommandStatus::Abandoned;
+                self.remove_pending_command(id);
                 continue;
             }
             if !intent.command.after_ack.iter().all(|d| {
@@ -2424,6 +2442,7 @@ impl State {
                     let item = self.commands.get_mut(&id).ok_or("missing intent")?;
                     item.status = CommandStatus::Abandoned;
                     item.resolved_evidence = Some(reason);
+                    self.remove_pending_command(id);
                     continue;
                 }
             } else if (maker
@@ -2447,6 +2466,7 @@ impl State {
                     let item = self.commands.get_mut(&id).ok_or("missing intent")?;
                     item.status = CommandStatus::Abandoned;
                     item.resolved_evidence = Some(reason);
+                    self.remove_pending_command(id);
                 }
             }
         }
@@ -3264,12 +3284,7 @@ impl State {
         self.ledger.position == 0
             && self.orders.values().all(|o| o.order.terminal)
             && !self.has_unsettled_terminal_reports()
-            && self.commands.values().all(|c| {
-                matches!(
-                    c.status,
-                    CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned
-                )
-            })
+            && self.pending_command_index().ids.is_empty()
     }
     fn capture_operating_opening(
         &mut self,
@@ -3581,48 +3596,63 @@ impl State {
         }
         Ok(Some((exit, Plan { commands })))
     }
-    fn attempted_by_order(&self) -> &imbl::OrdMap<u64, imbl::OrdSet<u64>> {
-        self.attempted_by_order.get_or_init(|| {
-            let mut by_order = imbl::OrdMap::<u64, imbl::OrdSet<u64>>::new();
-            for (&command_id, intent) in &self.commands {
-                if matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown) {
-                    by_order
-                        .entry(Self::command_order_id(&intent.command))
-                        .or_default()
-                        .insert(command_id);
+    fn pending_command_index(&self) -> &PendingCommandIndex {
+        self.pending_command_index.get_or_init(|| {
+            let mut index = PendingCommandIndex::default();
+            for (&id, intent) in &self.commands {
+                if matches!(
+                    intent.status,
+                    CommandStatus::Waiting | CommandStatus::Prepared
+                        | CommandStatus::Attempted | CommandStatus::Unknown
+                ) {
+                    index.insert(id, Self::command_order_id(&intent.command));
                 }
             }
-            by_order
+            index
         })
     }
 
-    /// Unresolved send attempts for this managed order, ordered by command ID.
-    pub fn attempted_commands_for_order(&self, order_id: u64) -> impl Iterator<Item = u64> + '_ {
-        self.attempted_by_order()
-            .get(&order_id)
-            .into_iter()
-            .flatten()
-            .copied()
+    fn remove_pending_command(&mut self, id: u64) {
+        if let Some(index) = self.pending_command_index.get_mut() {
+            index.remove(id, Self::command_order_id(&self.commands[&id].command));
+        }
     }
 
-    /// Active and unknown send attempts, grouped by target order.
-    pub fn outstanding_attempts(&self) -> impl Iterator<Item = (u64, &Intent)> + '_ {
-        self.attempted_by_order()
-            .values()
+    /// Unresolved commands in ascending command ID order.
+    pub fn pending_commands(&self) -> impl Iterator<Item = (u64, &Intent)> + '_ {
+        self.pending_command_index().ids.iter().map(|&id| (id, &self.commands[&id]))
+    }
+
+    pub(crate) fn pending_commands_for_order(&self, order_id: u64) -> impl Iterator<Item = (u64, &Intent)> + '_ {
+        self.pending_command_index()
+            .by_order
+            .get(&order_id)
+            .into_iter()
             .flatten()
             .map(|&id| (id, &self.commands[&id]))
     }
 
+    /// Unresolved send attempts for this managed order, ordered by command ID.
+    pub fn attempted_commands_for_order(&self, order_id: u64) -> impl Iterator<Item = u64> + '_ {
+        self.pending_commands_for_order(order_id)
+            .filter(|(_, intent)| matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown))
+            .map(|(id, _)| id)
+    }
+
+    /// Active and unknown send attempts in ascending command ID order.
+    pub fn outstanding_attempts(&self) -> impl Iterator<Item = (u64, &Intent)> + '_ {
+        self.pending_commands()
+            .filter(|(_, intent)| matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown))
+    }
+
     /// Attempts whose acknowledgement deadline elapsed, in command order.
     pub fn expired_attempts(&self, now_ns: u64) -> Vec<u64> {
-        let mut expired: Vec<_> = self.outstanding_attempts()
+        self.outstanding_attempts()
             .filter(|(_, intent)| {
                 intent.status == CommandStatus::Attempted && now_ns >= intent.expires_ns
             })
             .map(|(id, _)| id)
-            .collect();
-        expired.sort_unstable();
-        expired
+            .collect()
     }
 
     fn command_order_id(command: &Command) -> u64 {
@@ -4137,12 +4167,11 @@ impl State {
                     );
                 }
                 let ids: Vec<_> = self
-                    .commands
-                    .iter()
+                    .pending_commands()
                     .filter(|(_, i)| {
                         matches!(i.status, CommandStatus::Waiting | CommandStatus::Prepared)
                     })
-                    .map(|(id, _)| *id)
+                    .map(|(id, _)| id)
                     .collect();
                 for id in ids {
                     let intent = self
@@ -4162,6 +4191,7 @@ impl State {
                         .get_mut(&id)
                         .ok_or("missing stale command")?
                         .status = CommandStatus::Abandoned;
+                    self.remove_pending_command(id);
                 }
                 Arc::make_mut(&mut self.config).contract = (**contract).clone();
                 self.health = None;
@@ -4331,8 +4361,7 @@ impl State {
                 }
                 self.retain_execution_evidence()?;
                 let unsent: Vec<_> = self
-                    .commands
-                    .iter()
+                    .pending_commands()
                     .filter(|(_, i)| {
                         matches!(i.status, CommandStatus::Waiting | CommandStatus::Prepared)
                             && matches!(
@@ -4340,7 +4369,7 @@ impl State {
                                 Action::Post { .. } | Action::Amend { .. }
                             )
                     })
-                    .map(|(id, _)| *id)
+                    .map(|(id, _)| id)
                     .collect();
                 for id in unsent {
                     let intent = self
@@ -4359,6 +4388,7 @@ impl State {
                     let item = self.commands.get_mut(&id).ok_or("missing unsent command")?;
                     item.status = CommandStatus::Abandoned;
                     item.resolved_evidence = Some(reason.clone());
+                    self.remove_pending_command(id);
                 }
                 self.activate_ready(*now_ns)?;
                 self.last_continuous = None;
@@ -5405,7 +5435,7 @@ impl State {
                         .health
                         .as_ref()
                         .is_some_and(|old| h.facts_version <= old.facts_version)
-                    || !self.attempted_by_order().is_empty()
+                    || self.outstanding_attempts().next().is_some()
                 {
                     return Err("incomplete or stale reconciliation evidence".into());
                 }
@@ -5606,13 +5636,12 @@ impl State {
             Event::ExpireUnsent { now_ns } => {
                 self.clock(*now_ns)?;
                 let expired: Vec<_> = self
-                    .commands
-                    .iter()
+                    .pending_commands()
                     .filter(|(_, c)| {
                         matches!(c.status, CommandStatus::Waiting | CommandStatus::Prepared)
                             && *now_ns >= c.expires_ns
                     })
-                    .map(|(id, _)| *id)
+                    .map(|(id, _)| id)
                     .collect();
                 for id in expired {
                     let intent = self
@@ -5635,6 +5664,7 @@ impl State {
                         .get_mut(&id)
                         .ok_or("expired command missing")?
                         .status = CommandStatus::Abandoned;
+                    self.remove_pending_command(id);
                 }
                 self.activate_ready(*now_ns)?;
             }
@@ -5674,6 +5704,7 @@ impl State {
                     .ok_or("withdrawn command missing")?;
                 item.status = CommandStatus::Abandoned;
                 item.resolved_evidence = Some(reason);
+                self.remove_pending_command(*command_id);
                 self.activate_ready(*now_ns)?;
             }
             Event::CompleteSession => {
@@ -5767,12 +5798,6 @@ impl State {
                     serial,
                     *accounting_time,
                 )?;
-                if let Some(by_order) = self.attempted_by_order.get_mut() {
-                    by_order
-                        .entry(Self::command_order_id(&intent.command))
-                        .or_default()
-                        .insert(*command_id);
-                }
                 let command = self.commands.get_mut(command_id).ok_or("missing command")?;
                 command.status = CommandStatus::Attempted;
                 command.attempted_ns = Some(*now_ns);
@@ -5917,14 +5942,7 @@ impl State {
                 }
                 item.resolved_evidence = Some(receipt.evidence.clone());
                 item.receipt = Some(receipt.clone());
-                if let Some(by_order) = self.attempted_by_order.get_mut()
-                    && let Some(attempts) = by_order.get_mut(&id)
-                {
-                    attempts.remove(&receipt.command_id);
-                    if attempts.is_empty() {
-                        by_order.remove(&id);
-                    }
-                }
+                self.remove_pending_command(receipt.command_id);
                 self.requests.budget.resolve(
                     &format!("core/{}", receipt.command_id),
                     intent
@@ -6094,7 +6112,7 @@ impl State {
                     source.gap = Some(crate::input::PublicGap::ProcessRestart);
                     source.history_incomplete = true;
                 }
-                let command_ids: Vec<_> = self.commands.keys().copied().collect();
+                let command_ids: Vec<_> = self.pending_commands().map(|(id, _)| id).collect();
                 for id in command_ids {
                     let intent = self
                         .commands
@@ -6119,6 +6137,7 @@ impl State {
                             }
                         }
                         intent.status = CommandStatus::Abandoned;
+                        self.remove_pending_command(id);
                     } else if intent.status == CommandStatus::Attempted {
                         intent.status = CommandStatus::Unknown;
                         let id = Self::target(&intent.command)?;
@@ -6934,7 +6953,7 @@ impl Replay {
         let sequence = checkpoint.header.sequence;
         // Runtime lookup indexes are deliberately absent from serialization.
         // Rebuild and verify them once before any restored value is queried.
-        checkpoint.state.attempted_by_order();
+        checkpoint.state.pending_command_index();
         if let Some(artifact) = &checkpoint.state.continuous {
             artifact.validate()?;
             checkpoint.state.check_artifact_contract(artifact)?;

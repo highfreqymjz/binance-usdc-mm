@@ -83,6 +83,12 @@ def window_metrics(first, last, elapsed_ns, lags):
         "conditional_represented_comparison_ratio": ratio(
             shadow["conditional_represented_comparisons"],
             shadow["conditional_checked_post_decisions"]),
+        "conditioned_maker_comparison_ratio": ratio(
+            shadow["conditioned_maker_comparisons"], shadow["checked_post_decisions"]),
+        "calibrated_profit_comparison_ratio": ratio(
+            shadow["calibrated_profit_comparisons"], shadow["checked_post_decisions"]),
+        "loss_limit_comparison_ratio": ratio(
+            shadow["loss_limit_comparisons"], shadow["checked_post_decisions"]),
         "qualified_comparison_ratio": ratio(
             shadow["qualified_comparisons"], shadow["checked_post_decisions"]),
         "qualified_operating_strategy_ratio": ratio(
@@ -98,6 +104,8 @@ def compare_windows(previous, report):
     old, new = previous["metrics"], report["metrics"]
     keys = ("ingress_per_second", "completed_evaluations_per_second",
             "represented_comparison_ratio", "conditional_represented_comparison_ratio",
+            "conditioned_maker_comparison_ratio", "calibrated_profit_comparison_ratio",
+            "loss_limit_comparison_ratio",
             "qualified_comparison_ratio", "qualified_operating_strategy_ratio")
     return {
         "previous_release": previous["release"],
@@ -127,7 +135,7 @@ def main():
         "unit": unit,
         "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "window_seconds": args.seconds,
-        "measurement_schema": "shadow-keep-post-v2",
+        "measurement_schema": "shadow-keep-post-v3",
     }
     try:
         release = Path("/opt/mm/current").resolve(strict=True)

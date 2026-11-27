@@ -1300,10 +1300,9 @@ fn fit(
     last_run_serial: Option<u64>,
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
-    let window_sha256 = crate::hash(
-        &serde_json::to_vec(&(WINDOW_FORMAT, policy.time_origin_ns, &runs))
-            .map_err(|e| e.to_string())?,
-    );
+    let window_sha256 = mm_core::joint::controller::fingerprint(
+        &(WINDOW_FORMAT, policy.time_origin_ns, &runs),
+    )?;
     let fitted = crate::release_builder::fit_public_market(
         &runs,
         &policy.schema.trade_lots,

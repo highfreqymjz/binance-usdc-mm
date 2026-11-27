@@ -80,7 +80,17 @@ cleanup_upload() {
   ssh -o BatchMode=yes "$host" "rm -rf -- '$(dirname "$dest")'" >/dev/null 2>&1 || true
 }
 trap cleanup_upload EXIT
-ssh -o BatchMode=yes "$host" "bash '$dest/bin/mm-release-install.sh' --release '$dest' $activate"
+if ssh -o BatchMode=yes "$host" "bash '$dest/bin/mm-release-install.sh' --release '$dest' $activate"; then
+  :
+else
+  install_status=$?
+  # Activation can fail after the installed release has become current.
+  # Capture the selected release and any usable Shadow status in that case.
+  if [[ -n $instance ]]; then
+    check_shadow "$release" || true
+  fi
+  exit "$install_status"
+fi
 if [[ -n $activate ]]; then
   check_shadow "$release"
 fi

@@ -813,15 +813,11 @@ pub struct ReadPosition {
 }
 
 impl ReadPosition {
-    /// Equality of physical cuts, including when an older checkpoint omitted
-    /// the redundant start offset.
+    /// Equality of both physical frame boundaries.
     pub fn same_cut(self, other: Self) -> bool {
         self.segment == other.segment
             && self.offset == other.offset
-            && match (self.frame_start, other.frame_start) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            }
+            && self.frame_start == other.frame_start
     }
 }
 
@@ -902,22 +898,7 @@ impl RecordReader {
                 }
                 Some(start)
             }
-            (true, None) => {
-                // Upgrade an old end-only bookmark by locating its exact
-                // frame once, starting at this segment's header.
-                let mut segment = FileReader::open(path, scan.max_record)?;
-                let mut start = segment.offset;
-                while segment.offset < pos.offset {
-                    start = segment.offset;
-                    segment.step()?.ok_or("checkpoint WAL frame is incomplete")?;
-                }
-                let next = cut.0.checked_add(1).ok_or("journal sequence overflow")?;
-                if segment.offset != pos.offset || segment.head() != (next, cut.1) {
-                    return Err("checkpoint WAL frame does not match committed cut".into());
-                }
-                file.seek(SeekFrom::Start(pos.offset)).map_err(err)?;
-                Some(start)
-            }
+            (true, None) => return Err("checkpoint WAL bookmark lacks the frame start".into()),
         };
         scan.current = index;
         scan.first = first;

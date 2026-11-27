@@ -256,7 +256,7 @@ pub(crate) fn calibrate(
     if dataset.spec.schema != g.schema {
         return Err("dataset was not exported with this generator's observation schema".into());
     }
-    let plan_sha256 = crate::hash(&serde_json::to_vec(plan).map_err(|e| e.to_string())?);
+    let plan_sha256 = fingerprint(plan)?;
     let split = split_time(dataset, g.holdout_fraction)?
         .ok_or("dataset too short for a train/held-out split")?;
     let mut caveats = vec![

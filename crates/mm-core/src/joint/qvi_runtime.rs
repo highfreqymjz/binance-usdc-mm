@@ -1432,6 +1432,7 @@ struct JointExitPolicy<'a> {
     kernel: JointKernel<'a>,
     artifact: &'a Artifact,
     contract: &'a JointExitContract,
+    flat_wait_cache: Option<&'a std::sync::OnceLock<Result<Option<FlatWaitCertificate>>>>,
 }
 impl JointExitPolicy<'_> {
     fn flat_mode(&self, mode: usize) -> Result<bool> {
@@ -2145,6 +2146,7 @@ impl Artifact {
             kernel: self.joint_kernel(&self.joint),
             artifact: self,
             contract,
+            flat_wait_cache: None,
         };
         let action = contract
             .rules

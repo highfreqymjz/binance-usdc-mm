@@ -131,6 +131,7 @@ struct WindowPolicy<'a> {
     prefix_checks: Option<RootPrefixChecks>,
     root_omissions: std::cell::RefCell<RootOmissions>,
     public_forecast_cache: Option<std::sync::Arc<crate::joint::market::PublicForecastCache>>,
+    flat_wait_cache: std::sync::OnceLock<Result<Option<FlatWaitCertificate>>>,
 }
 
 impl<'a> WindowPolicy<'a> {
@@ -139,11 +140,12 @@ impl<'a> WindowPolicy<'a> {
         kernel.public_forecast_cache = self.public_forecast_cache.clone();
         kernel
     }
-    fn exit(&self) -> JointExitPolicy<'a> {
+    fn exit(&self) -> JointExitPolicy<'_> {
         JointExitPolicy {
             kernel: self.kernel(),
             artifact: self.artifact,
             contract: self.contract,
+            flat_wait_cache: Some(&self.flat_wait_cache),
         }
     }
     fn paired_row(
@@ -795,6 +797,77 @@ fn ranked_maker_action<'a>(
     }).then_some(candidate)
 }
 
+/// The ledger prefix and the forecast can be joined only if they refer to
+/// the same starting inventory and mark. A live order may still contribute
+/// future wealth, and that contribution belongs to the forecast.
+fn booked_execution_mark_adjustment(
+    policy: &WindowPolicy<'_>,
+    core: &EngineState,
+    rooted: &JointPosterior,
+    now_ns: u64,
+) -> Result<Option<Interval>> {
+    let Ok(health) = core.reconciled(now_ns) else {
+        return Ok(None);
+    };
+    if !core.position_confirmed
+        || now_ns >= health.private_valid_until_ns
+        || core.has_unsettled_terminal_reports()
+        || !rooted.terminal_claims.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let inventory = core.ledger.position;
+    let (mark, mark_adjustment) = if inventory == 0 {
+        (None, Interval::point(0.0))
+    } else {
+        let (Some(official), Some(model)) = (&core.official_mark, &policy.runtime.mark_wealth)
+        else {
+            return Ok(None);
+        };
+        let contract = &core.config.contract;
+        let tick = contract.units().tick;
+        let Some(&known) = rooted.known_coordinates.get(model.mark_axis) else {
+            return Ok(None);
+        };
+        if known != official.price_atoms as f64 / tick as f64 {
+            return Ok(None);
+        }
+        let price = crate::risk::integer_interval(i128::from(official.price_atoms));
+        let tick_bounds = crate::risk::integer_interval(i128::from(tick));
+        let tick_bounds = Interval { lower: tick_bounds.lower, upper: tick_bounds.upper };
+        let price = Interval { lower: price.lower, upper: price.upper };
+        let mark_difference = Interval::point(known).mul(tick_bounds)?.sub(price)?;
+        // Use the ledger's signed exposure per price atom to enclose the
+        // difference between the exact booked mark and its model coordinate.
+        let exposure = i128::from(inventory)
+            .checked_mul(contract.notional_multiplier()?)
+            .ok_or("booked mark exposure overflow")?;
+        let exposure = crate::risk::integer_interval(exposure);
+        let exposure = Interval { lower: exposure.lower, upper: exposure.upper };
+        let money_scale = 10_i128.pow(u32::from(contract.money_decimals));
+        let money_scale = crate::risk::integer_interval(money_scale);
+        let mark_adjustment = mark_difference.mul(exposure)?
+            .div_positive(Interval { lower: money_scale.lower, upper: money_scale.upper })?;
+        (Some((model.mark_axis, known)), mark_adjustment)
+    };
+    for branch in &rooted.branches {
+        if branch.mass == 0.0 {
+            continue;
+        }
+        if branch.physical_quantity(&policy.runtime.law)? != inventory
+            || branch.has_unbooked_fill()?
+            || mark.is_some_and(|(axis, known)| {
+                branch.state.coordinates.get(axis) != Some(&known)
+                    || branch.covariance.as_ref().is_some_and(|cov| cov.axes.contains(&axis))
+            })
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(mark_adjustment))
+}
+
 /// Rank against an executable reference under the same continuation class,
 /// joint kernel, absolute T and disposal g.
 fn root_comparison(
@@ -839,14 +912,15 @@ fn root_comparison(
         }
     };
     let core_has_no_exit_targets = continuation_bound::core_has_no_exit_targets(core, now_ns);
-    let settled_prefix = match booked_operating_wealth_change_18 {
-        Some(booked) if core_has_no_exit_targets
-            && policy.exit().resolved(rooted)?
-            && core.check_exact_joint_support().is_ok() =>
-        {
+    let exact_root = budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
+    let represented_operating_prefix = match booked_operating_wealth_change_18 {
+        Some(booked) if exact_root && rows.iter().any(|row| row.bounds.is_some()) => {
             let integer = crate::risk::integer_interval(booked);
-            Some(Interval { lower: integer.lower, upper: integer.upper }
-                .div_positive(Interval::point(10_f64.powi(i32::from(crate::RESIDUAL_DECIMALS))))?)
+            let booked = Interval { lower: integer.lower, upper: integer.upper }
+                .div_positive(Interval::point(10_f64.powi(i32::from(crate::RESIDUAL_DECIMALS))))?;
+            booked_execution_mark_adjustment(policy, core, rooted, now_ns)?
+                .map(|adjustment| booked.add(adjustment))
+                .transpose()?
         }
         _ => None,
     };
@@ -877,7 +951,6 @@ fn root_comparison(
     } else {
         None
     };
-    let exact_root = budget.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
     let command_free_maker_is_zero = budget.is_some()
         && core_has_no_exit_targets
         && continuation_bound::flat_wait_wealth(&policy.exit(), rooted).is_ok_and(|bound| {
@@ -914,7 +987,7 @@ fn root_comparison(
                         upper: 1.0,
                     })
             });
-        let represented_operating_wealth_change = settled_prefix.zip(row.bounds)
+        let represented_operating_wealth_change = represented_operating_prefix.zip(row.bounds)
             .map(|(booked, continuation)| booked.add(continuation))
             .transpose()?;
         let represented_operating_profit_margin = represented_operating_wealth_change
@@ -1405,6 +1478,7 @@ pub(super) fn decision(
         public_forecast_cache: runtime.law.fifo.as_ref().and_then(|params| {
             crate::joint::market::PublicForecastCache::new(params, contract.options.maximum_states)
         }).map(std::sync::Arc::new),
+        flat_wait_cache: std::sync::OnceLock::new(),
     };
     policy.prefix_checks = Some(check_root_prefixes(
         &policy,

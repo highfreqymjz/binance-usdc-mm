@@ -117,6 +117,9 @@ pub(crate) struct ShadowCoverage {
     conditional_checked_post_decisions: u64,
     represented_comparisons: u64,
     conditional_represented_comparisons: u64,
+    conditioned_maker_comparisons: u64,
+    calibrated_profit_comparisons: u64,
+    loss_limit_comparisons: u64,
     qualified_comparisons: u64,
     qualified_operating_strategies: u64,
     first_blockers: BTreeMap<&'static str, u64>,
@@ -197,18 +200,21 @@ impl ShadowCoverage {
         if keep.conditioned_maker_notional.is_none() || posts.is_empty() {
             return Some("conditioned_maker_notional_unavailable");
         }
+        self.conditioned_maker_comparisons += 1;
         let calibrated: Vec<_> = posts.into_iter().filter(|post| {
             root.qualified_improvement(post).is_some()
         }).collect();
         if calibrated.is_empty() {
             return Some("calibrated_profit_comparison_unavailable");
         }
+        self.calibrated_profit_comparisons += 1;
         let loss_eligible = calibrated.into_iter().filter(|post| {
             post.meets_modeled_loss_limit(evaluation.economic_limits)
         }).collect::<Vec<_>>();
         if loss_eligible.is_empty() {
             return Some("conditioned_loss_touch_unqualified");
         }
+        self.loss_limit_comparisons += 1;
         let mut path_eligible = loss_eligible.into_iter().filter(|post| {
             [keep, *post].iter().all(|row| {
                 row.same_policy_path_risk.is_some_and(|risk| risk.upper == 0.0)

@@ -278,7 +278,8 @@ pub struct RootActionComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub represented_wealth_change: Option<cell_enclosure::Interval>,
     /// Booked wealth change since the authorized opening plus represented
-    /// forward wealth when the root has no outstanding execution claims.
+    /// forward wealth when the starting inventory and mark match the ledger
+    /// and the root has no unbooked execution.
     /// Excludes unreported cash flows, unbooked costs and statistical error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub represented_operating_wealth_change: Option<cell_enclosure::Interval>,
