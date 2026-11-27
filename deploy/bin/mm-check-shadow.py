@@ -136,7 +136,7 @@ def decision_evidence(status):
     comparison = decision.get("root_comparison") or {}
     candidates = comparison.get("candidates")
     fields = (
-        "action", "review_seconds", "modeled_maker_notional",
+        "action", "continuation_sha256", "review_seconds", "modeled_maker_notional",
         "represented_maker_notional", "conditioned_maker_notional",
         "represented_wealth_change", "represented_operating_wealth_change",
         "represented_operating_profit_margin", "represented_adjusted_profit_margin",

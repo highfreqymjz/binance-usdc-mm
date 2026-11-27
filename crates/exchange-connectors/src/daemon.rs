@@ -132,14 +132,7 @@ fn emit_shadow_evaluations(
         diagnostic["readiness"] = json!(proposal.readiness);
         // The economic response carries the selected graph. The run log
         // records the candidate summaries and graph identities.
-        if let Some(comparison) = &mut decision.error_report.root_comparison {
-            for candidate in &mut comparison.candidates {
-                candidate.modeled_continuation = None;
-                if let Some(commitments) = candidate.represented_commitments.as_mut() {
-                    commitments.truncate(1);
-                }
-            }
-        }
+        decision.error_report.retain_diagnostic_summary();
         diagnostic["error_report"] = json!(decision.error_report);
 
         let mut details = Vec::new();

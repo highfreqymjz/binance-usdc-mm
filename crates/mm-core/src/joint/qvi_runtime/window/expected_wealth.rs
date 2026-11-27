@@ -448,6 +448,9 @@ pub(super) fn evaluate(
             let child_graph;
             let mut frozen_maker_notional = None;
             if let Some((value, boundary)) = terminal {
+                if capture_maker_at_end {
+                    frozen_maker_notional = Some(value.maker_notional);
+                }
                 let mut child = graph_node(policy, &state, fingerprint, &value)?;
                 child.boundary = Some(boundary);
                 child_graph = graph.nodes.len();
@@ -491,6 +494,9 @@ pub(super) fn evaluate(
                     }
                 } else {
                     let value = leaf(policy, &state, false, None, capture_maker_at_end)?;
+                    if capture_maker_at_end {
+                        frozen_maker_notional = Some(value.maker_notional);
+                    }
                     let mut child = graph_node(policy, &state, fingerprint, &value)?;
                     child.boundary = Some(qvi::ContinuationBoundary::ResourceCut);
                     child_graph = graph.nodes.len();

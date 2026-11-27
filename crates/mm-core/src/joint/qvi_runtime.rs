@@ -1314,7 +1314,9 @@ impl Proposal {
                 posterior,
                 window::server_accounting_time_range(state, self.now_ns),
             )?;
-            graph.check_observable_graph(|time| artifact.model_deadline_ns(time))?;
+            graph.check_observable_graph(artifact.joint.options.end, |time| {
+                artifact.model_deadline_ns(time)
+            })?;
             if root.model_time != self.decision.time
                 || root.action.as_ref() != Some(selected)
                 || root.posterior_sha256 != controller::fingerprint(&forecast)?

@@ -396,6 +396,7 @@ impl ModeledContinuation {
 
     pub(crate) fn check_observable_graph(
         &self,
+        business_end: f64,
         absolute_deadline: impl Fn(f64) -> crate::Result<u64>,
     ) -> crate::Result<()> {
         use cell_enclosure::Interval;
@@ -434,6 +435,19 @@ impl ModeledContinuation {
                     || !duration_matches || edge.probability.lower < 0.0
                 {
                     return Err("invalid continuation edge clock or probability".into());
+                }
+                let crosses_business_end = node.model_time < business_end
+                    && child.model_time >= business_end;
+                if edge.frozen_maker_notional.is_some() != crosses_business_end {
+                    return Err("continuation must freeze Maker notional at the operating boundary".into());
+                }
+                if let Some(frozen_maker) = edge.frozen_maker_notional {
+                    frozen_maker.validate()?;
+                    if frozen_maker.lower < 0.0
+                        || (child.successors.is_empty() && frozen_maker != child.value.maker_notional)
+                    {
+                        return Err("invalid continuation Maker notional at the operating boundary".into());
+                    }
                 }
                 mass = mass.add(edge.probability)?;
                 incoming[edge.successor].push(parent);
@@ -484,14 +498,14 @@ impl RootActionComparison {
             graph.nodes[right].model_time.total_cmp(&graph.nodes[left].model_time)
         });
         let zero = Interval::point(0.0);
-        let mut values = vec![RepresentedCommitment {
-            expected_net_profit: zero,
-            loss_touch_probability: zero,
-        }; graph.nodes.len()];
+        let mut values = vec![(zero, zero); graph.nodes.len()];
         for index in order {
             check_decision_cancellation()?;
             let node = &graph.nodes[index];
-            let (expected_net_profit, mut loss_touch_probability) = if node.successors.is_empty() {
+            if node.value.transition_error_unresolved || node.value.approximated_mass.upper != 0.0 {
+                return Ok(None);
+            }
+            let (wealth, mut loss_touch_probability) = if node.successors.is_empty() {
                 if !matches!(
                     &node.boundary,
                     Some(ContinuationBoundary::Settled | ContinuationBoundary::FlatWait { .. })
@@ -501,13 +515,17 @@ impl RootActionComparison {
                 let Some(loss_touch) = node.value.loss_touch else {
                     return Ok(None);
                 };
-                (offset.add(node.value.wealth)?, loss_touch)
+                node.value.wealth.validate()?;
+                if loss_touch.lower < 0.0 || loss_touch.upper > 1.0 {
+                    return Err("terminal continuation risk is outside the probability domain".into());
+                }
+                (node.value.wealth, loss_touch)
             } else {
                 if !node.first_arrival_law.is_some_and(FirstArrivalLaw::numerically_exact) {
                     return Ok(None);
                 }
                 let mut mass = zero;
-                let mut profit = zero;
+                let mut wealth = zero;
                 let mut loss_touch = zero;
                 for edge in &node.successors {
                     let child = graph.nodes.get(edge.successor).ok_or("unknown continuation node")?;
@@ -518,21 +536,29 @@ impl RootActionComparison {
                         return Err("negative continuation probability".into());
                     }
                     mass = mass.add(edge.probability)?;
-                    let child = &values[edge.successor];
-                    profit = profit.add(edge.probability.mul(child.expected_net_profit)?)?;
-                    loss_touch = loss_touch.add(edge.probability.mul(child.loss_touch_probability)?)?;
+                    let (child_wealth, child_loss_touch) = values[edge.successor];
+                    wealth = wealth.add(edge.probability.mul(child_wealth)?)?;
+                    loss_touch = loss_touch.add(edge.probability.mul(child_loss_touch)?)?;
                 }
                 if mass.lower > 1.0 || mass.upper < 1.0 {
                     return Err("continuation probabilities do not enclose unit mass".into());
                 }
-                (profit, loss_touch)
+                (wealth, loss_touch)
             };
             loss_touch_probability.lower = loss_touch_probability.lower.max(0.0);
             loss_touch_probability.upper = loss_touch_probability.upper.min(1.0);
             loss_touch_probability.validate()?;
-            values[index] = RepresentedCommitment { expected_net_profit, loss_touch_probability };
+            values[index] = (wealth, loss_touch_probability);
         }
-        Ok(Some(values))
+        // The opening-to-root cash enclosure applies under every downstream
+        // observation. Add it once per conditional value after integration.
+        values.into_iter().map(|(wealth, loss_touch_probability)| {
+            check_decision_cancellation()?;
+            Ok(RepresentedCommitment {
+                expected_net_profit: offset.add(wealth)?,
+                loss_touch_probability,
+            })
+        }).collect::<crate::Result<Vec<_>>>().map(Some)
     }
 }
 
@@ -625,6 +651,20 @@ pub struct DecisionErrorReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_comparison: Option<RootComparison>,
     pub omissions: Vec<String>,
+}
+
+impl DecisionErrorReport {
+    /// Keep root values and graph identities for operator diagnostics.
+    pub fn retain_diagnostic_summary(&mut self) {
+        if let Some(comparison) = &mut self.root_comparison {
+            for candidate in &mut comparison.candidates {
+                candidate.modeled_continuation = None;
+                if let Some(commitments) = &mut candidate.represented_commitments {
+                    commitments.truncate(1);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

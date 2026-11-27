@@ -1191,32 +1191,6 @@ pub struct SweepQuantity {
     pub lower: i64,
     pub upper: Option<i64>,
 }
-impl SweepQuantity {
-    fn conditional_mass(
-        self,
-        law: &JointLaw,
-        lo: i64,
-        hi: Option<i64>,
-        forecast: Option<&super::market::PublicForecastCache>,
-    ) -> Result<f64> {
-        if lo == self.lower && hi == self.upper {
-            return Ok(1.0);
-        }
-        let params = law.fifo.as_ref().ok_or("missing physical sweep law")?;
-        let marks = &params.hawkes_channel(self.channel)?.marks;
-        // A sub-cell deep in the tail can be below the f64 range while the
-        // released interval is not; it is a zero row the caller drops.
-        let point = match forecast {
-            Some(forecast) => forecast.interval_probability(self.channel, marks, lo, hi)?,
-            None => marks.quantity_interval_mass_below_range(0, lo, hi)?,
-        };
-        let total = marks.quantity_interval_mass(0, self.lower, self.upper)?;
-        if total <= 0.0 {
-            return Err("empty released sweep interval".into());
-        }
-        Ok((point / total).min(1.0))
-    }
-}
 /// References the physical K, wealth and reset rather than creating another
 /// independent fill law. Slot transport preserves stable order identities.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6200,20 +6174,43 @@ impl JointKernel<'_> {
             };
             let (_, cuts) = &cells[&(label.clone(), sweep.side)];
             let mut bounds = cuts.range(sweep.lower..).copied().peekable();
+            let mut parent_mass = None;
             while let Some(lo) = bounds.next() {
-                if sweep.upper.is_some_and(|hi| lo > hi) { break; }
-                let hi = bounds.peek().map(|b| *b - 1).or(sweep.upper);
-                let probability = sweep.conditional_mass(
-                    self.law, lo, hi, self.public_forecast_cache.as_deref(),
-                )?;
-                if probability == 0.0 { continue; }
-                let key = serde_json::to_string(&("public-quantity", &label, sweep.side, lo, hi))
-                    .map_err(|e| e.to_string())?;
-                let group = groups.entry(key).or_default();
-                if lo == sweep.lower && hi == sweep.upper {
-                    group.extend(rows);
+                if sweep.upper.is_some_and(|hi| lo > hi) {
                     break;
                 }
+                let hi = bounds.peek().map(|b| *b - 1).or(sweep.upper);
+                let observation_key = || {
+                    serde_json::to_string(&("public-quantity", &label, sweep.side, lo, hi))
+                        .map_err(|e| e.to_string())
+                };
+                if lo == sweep.lower && hi == sweep.upper {
+                    groups.entry(observation_key()?).or_default().extend(rows);
+                    break;
+                }
+                let (marks, total) = match parent_mass {
+                    Some(parent) => parent,
+                    None => {
+                        let params = self.law.fifo.as_ref().ok_or("missing physical sweep law")?;
+                        let marks = &params.hawkes_channel(sweep.channel)?.marks;
+                        let total = marks.quantity_interval_mass(0, sweep.lower, sweep.upper)?;
+                        if total <= 0.0 {
+                            return Err("empty released sweep interval".into());
+                        }
+                        parent_mass = Some((marks, total));
+                        (marks, total)
+                    }
+                };
+                // A tail sub-cell can be below the f64 range while its parent is not.
+                let mass = match &self.public_forecast_cache {
+                    Some(cache) => cache.interval_probability(sweep.channel, marks, lo, hi)?,
+                    None => marks.quantity_interval_mass_below_range(0, lo, hi)?,
+                };
+                let probability = (mass / total).min(1.0);
+                if probability == 0.0 {
+                    continue;
+                }
+                let group = groups.entry(observation_key()?).or_default();
                 for row in &rows {
                     qvi::check_decision_cancellation()?;
                     let mut branch = row.clone();

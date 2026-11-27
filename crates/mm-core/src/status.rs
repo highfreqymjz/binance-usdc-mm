@@ -378,7 +378,11 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         last_decision_error_report: state
             .last_action_assessment
             .as_ref()
-            .map(|proposal| proposal.decision.error_report.clone()),
+            .map(|proposal| {
+                let mut report = proposal.decision.error_report.clone();
+                report.retain_diagnostic_summary();
+                report
+            }),
         readiness_disposition: state.last_action_assessment.as_ref().and_then(|proposal| {
             if !assessment_current(state, proposal, now_ns).unwrap_or(false) {
                 return None;
