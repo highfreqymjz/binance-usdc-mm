@@ -608,6 +608,50 @@ impl JointBranch {
         ).collect())
     }
 
+    /// The FIFO positions an observed public aggregate trade can serve
+    /// (final design §4, §5.2). A Binance aggregate trade executes at one
+    /// price, so it is served only by this side's orders resting exactly at
+    /// that price; orders at any other price take nothing from it. Ahead of
+    /// them is that price level's own external queue (the released queue
+    /// hypothesis at the order's distance), not the depth of better levels:
+    /// better prices were consumed by earlier aggregate messages or are not
+    /// part of this one. Own orders at the price share the service in their
+    /// time priority.
+    pub(super) fn observed_trade_positions(
+        &self, law: &JointLaw, params: &super::super::market::FifoParameters,
+        side: i8, theta: usize, price_ticks: i64,
+    ) -> Result<Vec<SweepPosition>> {
+        use super::super::parametric::{SideState, physical_quantity};
+        let (sides, _) = self.orders_and_commands(law)?;
+        let touch = self.state.coordinates[params.touch_axes[usize::from(side > 0)]];
+        let queue = params.queues.get(theta).ok_or("FIFO queue hypothesis absent")?;
+        let mut orders = Vec::new();
+        let mut keys = Vec::new();
+        for (slot, price, _) in self.ordered_prices(law, side)? {
+            if price.round() as i64 != price_ticks {
+                continue;
+            }
+            let state = sides.get(slot).ok_or("FIFO order terms absent")?.1;
+            let SideState::Order { reduce_only, .. } = state else {
+                return Err("FIFO order has no physical quantity".into());
+            };
+            let effective = self.commands.iter().enumerate().position(|(index, command)| {
+                self.command_effects[index] == CommandEffect::Effective
+                    && command.result.is_some() && command.result == self.order_keys[slot]
+            });
+            let (remaining, command) = physical_quantity(state, effective, effective.is_some());
+            if remaining == 0 { continue; }
+            let distance = (f64::from(side) * (touch - price)).round().clamp(0.0, params.depth_ahead.len() as f64) as usize;
+            let external = *queue.get(distance).ok_or("FIFO queue hypothesis absent")?;
+            orders.push(Ok((external, remaining, reduce_only)));
+            keys.push((slot, command));
+        }
+        let positions = super::super::market::fifo_positions(side, self.inventory_lots(law)?, orders)?;
+        Ok(keys.into_iter().zip(positions).map(|((slot, command), (ahead, remaining))|
+            SweepPosition { slot, command, ahead, remaining }
+        ).collect())
+    }
+
     fn matches_fifo(&self, law: &JointLaw, guard: &[usize], ordered: &mut [Option<Vec<usize>>; 2]) -> Result<bool> {
         let Some(first) = guard.first() else { return Ok(true) };
         let Some(order) = self.order_keys.get(*first).and_then(Option::as_ref) else { return Ok(false) };
