@@ -345,8 +345,8 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
 }
 
 /// Fit on explicitly covered intervals. Endpoints are parallel to windows
-/// and include every covered empty interval. The cut must coincide with a
-/// boundary, and events carry their actual batch endpoint.
+/// and include every covered empty interval. The training cut, observations
+/// and covariate changes inside a covered window must lie on batch endpoints.
 pub fn fit_hawkes_batches(
     request: &HawkesRequest,
     endpoints: &[Vec<f64>],
@@ -364,8 +364,12 @@ pub fn fit_hawkes_batches(
             || window.events.iter().any(|event| {
                 event.0 != window.start && ends.binary_search_by(|end| end.total_cmp(&event.0)).is_err()
             })
+            || window.covariates.iter().any(|(time, _)| {
+                *time > window.start && *time <= window.end
+                    && ends.binary_search_by(|end| end.total_cmp(time)).is_err()
+            })
         {
-            return Err("invalid covered batch endpoints or fit cutoff".into());
+            return Err("invalid covered batch endpoints, fit cutoff or covariate boundary".into());
         }
     }
     fit_hawkes_observations(request, Some(endpoints))
