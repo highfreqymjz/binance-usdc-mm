@@ -68,37 +68,6 @@ pub fn equivalent_cash_agrees(state: &State, money_decimals: u8, cash: i128, tol
         _ => false,
     }
 }
-/// Whether the order is a placement no send was ever attempted for: still
-/// pending placement, and every command placing it (a post of its key, or
-/// the reduce that is it) prepared or waiting, with no request admitted.
-/// Such an order cannot be at the venue, so a listing without it is no
-/// difference. Once an attempt is durable (`Attempted`, `Unknown` or later,
-/// or an admitted request) the order may have reached the venue and must be
-/// found there; an unknown outcome is never taken as absence.
-fn never_sent(state: &State, order_id: u64) -> bool {
-    let Some(order) = state.orders.get(&order_id) else {
-        return false;
-    };
-    if order.order.pending != Pending::Place || order.order.filled != 0 {
-        return false;
-    }
-    let mut placing = state
-        .commands
-        .iter()
-        .filter(|(id, intent)| match &intent.command.action {
-            Action::Post { key, .. } => key.id == order_id,
-            Action::Reduce { .. } => **id == order_id,
-            Action::Cancel { .. } | Action::Amend { .. } => false,
-        })
-        .peekable();
-    placing.peek().is_some()
-        && placing.all(|(_, intent)| {
-            matches!(
-                intent.status,
-                CommandStatus::Prepared | CommandStatus::Waiting
-            ) && intent.request_serial.is_none()
-        })
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub snapshot_hash: String,
@@ -177,8 +146,30 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
             issues.push(format!("command_uncertainty:{}", fact.id));
         }
     }
+    let missing_orders = state.active_orders().filter(|(id, _)| !seen.contains_key(*id));
+    let mut unsent_placements: BTreeMap<u64, Option<bool>> = missing_orders
+        .filter(|(_, order)| order.order.pending == Pending::Place && order.order.filled == 0)
+        .map(|(&id, _)| (id, None))
+        .collect();
+    if !unsent_placements.is_empty() {
+        // All historical placements must agree that no request was admitted.
+        // No placement evidence, or any conflicting placement, leaves the order unresolved.
+        for (&id, intent) in &state.commands {
+            let order_id = match &intent.command.action {
+                Action::Post { key, .. } => key.id,
+                Action::Reduce { .. } => id,
+                Action::Cancel { .. } | Action::Amend { .. } => continue,
+            };
+            if let Some(evidence) = unsent_placements.get_mut(&order_id) {
+                *evidence.get_or_insert(true) &= matches!(
+                    intent.status,
+                    CommandStatus::Prepared | CommandStatus::Waiting
+                ) && intent.request_serial.is_none();
+            }
+        }
+    }
     for (id, _) in state.active_orders() {
-        if !seen.contains_key(id) && !never_sent(state, *id) {
+        if !seen.contains_key(id) && unsent_placements.get(id) != Some(&Some(true)) {
             issues.push(format!("missing_known_order:{id}"));
         }
     }
