@@ -1,8 +1,8 @@
 //! The Trader's model lifecycle (final design §10, §11): install the model
 //! and the control snapshot the independent control Learner publishes,
 //! retire a faulted epoch after its obligations settle, re-form the market
-//! memory when coverage returns, and report the phase. No fit, solve or
-//! valuation runs in this process.
+//! memory when coverage returns, and report the phase. The Trader evaluates
+//! actions against the installed local continuation bound.
 pub mod learner;
 pub mod public_learner;
 mod evidence_checkpoint;
@@ -39,10 +39,9 @@ pub struct Policy {
     pub directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ModelRecovery>,
-    /// Smallest number of real aggregate trades the re-formed memory needs
-    /// after a coverage loss before the market state may support a decision,
-    /// besides the law's declared warm-up time.
-    pub minimum_warmup_trades: u64,
+    /// Optional externally evidenced upper bound on omitted public history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_initialization_bound: Option<mm_core::control::model::MemoryInitializationBound>,
 }
 impl Policy {
     pub fn validate(&self) -> Result<()> {
@@ -51,6 +50,9 @@ impl Policy {
         }
         if self.recovery.as_ref().is_some_and(|r| r.cancel_ttl_ns == 0) {
             return Err("model recovery cancel lifetime must be positive".into());
+        }
+        if let Some(bound) = &self.memory_initialization_bound {
+            bound.validate()?;
         }
         Ok(())
     }
@@ -64,7 +66,7 @@ pub enum Phase {
     /// A model is published or installed; its market memory is warming or
     /// no control snapshot binds it yet.
     Warming,
-    /// A model and a control snapshot are installed and the market state is covered.
+    /// Market state is covered and current local continuation is installed.
     Active,
     /// The installed model cannot decide (coverage lost or a fault latched).
     Degraded,
@@ -82,6 +84,7 @@ pub struct Status {
     pub control_published_ns: Option<u64>,
     pub control_valid_until_ns: Option<u64>,
     pub control_eligibility: Option<mm_core::control::snapshot::OperatingEligibility>,
+    pub continuation_evidence_sha256: Option<String>,
     pub published_model_sha256: Option<String>,
     pub published_control_sha256: Option<String>,
     pub installs: u64,
@@ -173,6 +176,7 @@ impl Lifecycle {
                 control_published_ns: None,
                 control_valid_until_ns: None,
                 control_eligibility: None,
+                continuation_evidence_sha256: None,
                 published_model_sha256: None,
                 published_control_sha256: None,
                 installs: 0,
@@ -220,11 +224,19 @@ impl Lifecycle {
             .market
             .as_ref()
             .is_some_and(|market| market.degraded.is_none());
-        if covered && state.control.is_some() {
+        if covered && Self::memory_readiness(state).is_ok() && state.control.as_ref().is_some_and(|control| {
+            control.covers(state.clock_ns)
+        }) {
             Phase::Active
         } else {
             Phase::Warming
         }
+    }
+    fn memory_readiness(state: &State) -> Result<()> {
+        let model = state.model.as_ref().ok_or("no installed model")?;
+        let error_by_decay = model.market.memory_error_at(state.model_since_ns, state.clock_ns)?;
+        model.market.validate_memory_tolerance(&error_by_decay)?;
+        Ok(())
     }
     /// Whether the installed epoch cannot continue: a latched model fault.
     fn unrecoverable(state: &State) -> Option<String> {
@@ -366,20 +378,16 @@ impl Lifecycle {
                 }
             }
             Some(current) if &current != model_sha256 => {
+                let current_snapshot = snapshot.as_ref().filter(|snapshot| {
+                    &snapshot.model_sha256 == model_sha256 && snapshot.covers(now_ns)
+                });
+                if engine.state().awaits_local_operating_publication(model, current_snapshot, now_ns) {
+                    self.status.refusal = Some("qualified replacement awaits local operating evidence".into());
+                    return Ok(());
+                }
                 if engine.state().model.as_ref().is_some_and(|installed| {
                     model.market.shares_memory_basis(&installed.market)
                 }) {
-                    let current_snapshot = snapshot.as_ref().filter(|snapshot| {
-                        &snapshot.model_sha256 == model_sha256 && snapshot.covers(now_ns)
-                    });
-                    let both_identified = model.execution.qualified_at(now_ns)
-                        && engine.state().model.as_ref().is_some_and(|previous| {
-                            previous.execution.qualified_at(now_ns)
-                        });
-                    if current_snapshot.is_none() && both_identified {
-                        self.status.refusal = Some("qualified model awaits a current matching control snapshot".into());
-                        return Ok(());
-                    }
                     let path = self.directory.join(format!(
                         "model-{:06}-{model_sha256}.json",
                         engine.state().model_epoch + 1
@@ -388,7 +396,7 @@ impl Lifecycle {
                     let control_sha = if let Some(snapshot) = current_snapshot {
                         let sha = snapshot_sha256.as_ref().ok_or("published snapshot lacks an identity")?;
                         let path = self.directory.join(format!("control-{sha}.json"));
-                        learner::publish_control(&path, snapshot, learner::MAX_PUBLICATION_BYTES)?;
+                        learner::publish_control(&path, snapshot, learner::MAX_CONTROL_BYTES)?;
                         Some(sha.clone())
                     } else {
                         None
@@ -402,7 +410,7 @@ impl Lifecycle {
                             self.status.refusal = None;
                             notes.push(Note {
                                 phase: self.phase(engine.state()),
-                                detail: "model switched using its current execution qualification and snapshot".into(),
+                                detail: "model switched on the current market memory basis".into(),
                                 model_sha256: Some(model_sha256.clone()),
                             });
                         }
@@ -450,7 +458,7 @@ impl Lifecycle {
                 return Ok(());
             }
             let path = self.directory.join(format!("control-{sha}.json"));
-            learner::publish_control(&path, snapshot, learner::MAX_PUBLICATION_BYTES)?;
+            learner::publish_control(&path, snapshot, learner::MAX_CONTROL_BYTES)?;
             match engine.install_control(snapshot.clone(), now_ns) {
                 Ok(_) => {
                     self.status.control_installs += 1;
@@ -484,13 +492,20 @@ impl Lifecycle {
             self.status.control_published_ns = Some(control.published_at_ns);
             self.status.control_valid_until_ns = Some(control.valid_until_ns);
             self.status.control_eligibility = Some(control.eligibility);
+            self.status.continuation_evidence_sha256 = control.covers(state.clock_ns)
+                .then(|| control.continuation.evidence_sha256.clone());
         } else {
             self.status.control_published_ns = None;
             self.status.control_valid_until_ns = None;
             self.status.control_eligibility = None;
+            self.status.continuation_evidence_sha256 = None;
         }
         if phase == Phase::Active {
             self.status.refusal = None;
+        } else if phase == Phase::Warming && state.model.is_some()
+            && let Err(reason) = Self::memory_readiness(state)
+        {
+            self.status.refusal = Some(reason);
         }
     }
     pub fn publish_status(&mut self) {

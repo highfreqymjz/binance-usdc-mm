@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 
 const MAGIC: &[u8; 8] = b"MMLRNZ01";
@@ -12,6 +13,10 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn open(path: &Path) -> Result<Self> {
+        Self::open_at(path, 0)
+    }
+
+    pub(super) fn open_at(path: &Path, offset: u64) -> Result<Self> {
         let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
         let stored_bytes = metadata.len();
@@ -27,6 +32,14 @@ impl Reader {
             .map_err(|e| e.to_string())?
             .starts_with(MAGIC)
         {
+            if offset > stored_bytes {
+                return Err("learning bookmark outside the segment".into());
+            }
+            if offset != 0 {
+                let mut file = input.into_inner().into_inner();
+                file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                input = BufReader::new(file.take(stored_bytes - offset));
+            }
             return Ok(Self {
                 input: Box::new(input),
                 logical_bytes: stored_bytes,
@@ -66,8 +79,13 @@ impl Reader {
                 path.display()
             ));
         }
+        if offset > logical_bytes {
+            return Err("learning bookmark outside the segment".into());
+        }
+        let mut cursor = ByteCursor::new(decoded);
+        cursor.set_position(offset);
         Ok(Self {
-            input: Box::new(ByteCursor::new(decoded)),
+            input: Box::new(cursor),
             logical_bytes,
             stored_bytes,
             compressed: true,

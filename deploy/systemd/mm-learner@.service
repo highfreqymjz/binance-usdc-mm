@@ -1,9 +1,9 @@
 # Learning Core of one instance: the `learner-evidence` entry of the same
 # config. Two workers in one process read the Trader's committed Core WAL:
 # the public market Learner keeps the QR-Hawkes law (public-committed.json)
-# and the control Learner calibrates the execution law, solves the relative
-# value under core.mandate.operating and publishes control-model.json and
-# control-snapshot.json in its state directory, which the Trader installs
+# and the control Learner calibrates the execution law and qualifies finite
+# local continuation evidence under core.mandate.operating. It publishes
+# control-publication.json in its state directory, which the Trader installs
 # through the shared mm group. Both write only their own state directory.
 # The worker has no account, credentials or IP network. Killing it, or its
 # memory limit doing so, leaves the Trader running on its installed snapshot

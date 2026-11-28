@@ -1102,6 +1102,14 @@ pub struct ReadPosition {
     frame_start: Option<u64>,
 }
 
+impl ReadPosition {
+    /// A segment transition also warrants persisting a consumer's bookmark.
+    pub fn checkpoint_due_after(self, prior: Self, bytes: u64) -> bool {
+        self.segment > prior.segment
+            || (self.segment == prior.segment && self.offset.saturating_sub(prior.offset) >= bytes)
+    }
+}
+
 impl RecordReader {
     /// Verify the same chain used to read the archived records up through
     /// the first live segment, even if a requested cut precedes it.

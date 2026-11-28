@@ -4,6 +4,11 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Empty probability of a Poisson count with this integrated mean.
+pub(crate) fn empty_probability(mean: f64) -> f64 {
+    (-mean).exp()
+}
+
 type MarkCounts = BTreeMap<(usize, i64, i64), usize>;
 
 fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCounts {
@@ -90,7 +95,7 @@ impl CountCalibration {
         if !log_empty.is_finite() {
             return Err("total batch count mean overflows".into());
         }
-        let empty = log_empty.exp();
+        let empty = empty_probability(-log_empty);
         next.batches = next.batches.checked_add(1).ok_or("batch count overflows")?;
         if next.channels.len() != means.len() {
             return Err("batch calibration channel count changed".into());

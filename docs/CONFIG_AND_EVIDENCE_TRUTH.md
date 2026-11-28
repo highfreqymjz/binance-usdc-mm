@@ -4,7 +4,7 @@
 
 | 来源 | 最终字段及责任 |
 |---|---|
-| 用户授权 | 合约和账户、资本范围（`capital_authorization`）、最大损失、亏损预算权益锚 `loss_reference_equity_product_atoms`、受保护权益、方向限制、净/总敞口限制、绝对 T（`expires_ns`）、处置政策 `exit_policy`、经营授权 `operating`（利润率底线、运行风险率/请求率/资本占用上限、ρ_max、约束影子价格步长、上限、单窗口最大步长、信号噪声下界与初始约束影子价格、证据窗口与最少成交数、复核时长、库存网格、允许连续未达底线的窗口数）、独立识别授权 `identification`（截止、最少成交数与延迟样本数）及实验损失预算 |
+| 用户授权 | 合约和账户、资本范围（`capital_authorization`）、最大损失、亏损预算权益锚 `loss_reference_equity_product_atoms`、受保护权益、方向限制、净/总敞口限制、绝对 T（`expires_ns`）、处置政策 `exit_policy`、经营授权 `operating`（利润率底线、运行风险率/请求率/资本占用上限、ρ_max、约束影子价格步长、上限、单窗口最大步长、信号噪声下界与初始约束影子价格、证据窗口与最少成交数、复核时长、局部续值证据、允许连续未达底线的窗口数）、独立识别授权 `identification`（截止、最少成交数与延迟样本数）及实验损失预算 |
 | 实时交易所事实 | tick、lot、数量与价格过滤、余额、保证金档位、仓位模式、实际有符号费率、Mark、Funding、活动订单、请求窗和私有成交 |
 | 工程预算 | CPU、内存、WAL 分段与留存、诊断日志及磁盘预算、Learner 轮询间隔 |
 | 在线识别 | 公共标记强度与记忆、队列前方深度、触价迁移、自身服务比例、激活延迟、成交/终态与盯市 Markout |
@@ -13,7 +13,12 @@
 
 真实公共行情用于外部预测；自身尝试、确认、成交与终态按实际订单生命周期进入执行律。学习进程持久保存统计、水位和待成熟标签。证据缺口保留 Unknown，重新收集实时观测。启用模型生命周期时必须同时配置 `public_learning` 和 `model_lifecycle.learner_directory`；两个 Learner 工作器在同一进程读取同一份已提交 Core WAL。公共 Learner 的现任候选和控制 Learner 的发布见[参数来源](PARAMETER_PROVENANCE.md)及[运行手册](OPERATIONS.md)。
 
-资本来源必须通过 `capital_authorization` 明确选择 `account_equity` 或 `dedicated_amount`。前者按每次核账的账户权益和可用保证金动态定域，后者继续执行单独授权的资本上限。两者都受保护权益、最大损失、费用、未决命令和交易规则约束。授权可省略 `max_absolute_quantity_atoms`；显式净仓上限进入候选数量上界与可达库存。省略 `max_gross_quantity_atoms` 时从账户资源推导总敞口，显式正整数保留额外总量上限，显式 null 关闭新增风险。公共 Shadow 没有账户事实和官方费率：控制 Learner 发布模型但拒绝求解快照，Trader 的决策因缺少可用费率被拒绝并计数；缺失依赖不自动补默认值，账户 Shadow 才能验证完整决策链。
+资本来源必须通过 `capital_authorization` 明确选择 `account_equity` 或 `dedicated_amount`。前者按每次核账的账户权益和可用保证金动态定域，后者继续执行单独授权的资本上限。两者都受保护权益、最大损失、费用、未决命令和交易规则约束。授权可省略 `max_absolute_quantity_atoms`；显式净仓上限进入候选数量上界与可达库存。省略 `max_gross_quantity_atoms` 时从账户资源推导总敞口，显式正整数保留额外总量上限，显式 null 关闭新增风险。公共 Shadow 没有账户事实和官方费率：Trader 因缺少可用费率记录决策拒绝；缺失依赖不自动补默认值，账户 Shadow 才能验证完整决策链。
+
+`core.mandate.operating.local_continuation` 引用经授权的联合包络证据。证据身份 `evidence_sha256` 和 `market_parameters_sha256` 使用 SHA-256 十六进制字符串。 `operating_end_ns` 与授权 T 一致，`valid_from_ns` 和 `valid_until_ns` 指定有效单调时钟域。`maximum_remaining_seconds`、`maximum_gross_lots` 及已安装市场模型的支持决定局部评价范围。`mark_variance_ticks2_per_second` 是条件方差率区间。
+
+`long_inventory`、`short_inventory`、`resting_bid` 和 `resting_ask` 各给出 `per_second`、`before_end_jumps`、`disposal` 三个每 lot 向量。`maker_notional`、`profit`、`running_risk` 及按 `venue_requests`、`capital_money_seconds` 顺序排列的 `resources` 均使用 `{lower, upper}` 区间。区间需覆盖同一局部续策的联合条件值，包括费用、Funding、误差和独立处置政策对应的残余义务。`pending_command` 和 `uncovered_command` 使用相同的向量结构，量纲为整条命令路径的回报，排除当前初始请求。两项无界时显式填写 null，对应有正概率质量的候选分支返回 Unknown。没有适用证据时，普通经济评价为 Unknown。
+
 
 普通增险的经营资格由快照资格四项共同确定：统计适用域（市场律已合格且执行律已识别）、经营预算（最近完成窗口未连续低于底线）、独立的有限期模型风险评估与快照有效性。当前缺少条件财富界，损失触及概率为 Unknown，模型风险资格关闭。独立硬风控继续处理敞口、压力风险和保护义务。默认授权不允许用累计盈余补贴完整条件经济价值为负的独立交易。单步奖励向量、续策价值、终端修正和乘子共同评价当前主动集，分值下界超过基准上界才选中。
 
@@ -35,7 +40,7 @@
 |---|---|
 | 真实识别授权 | 账户、实际合法动作域、损失与资本上限（实验预算）、时段（`identification.expires_ns`）、识别样本要求和停止条件；识别单为最小合法量 Post，按成交结果信息选择。 |
 | 主机及保护配置 | 权威事实龄期（`maximum_market_age_ns`）、WAL 预算与分段、Learner 轮询与资源限制、接管围栏及恢复证据。增险 Attempt 的异步 WAL 回执与发送前复验已接通，保护计划身份复用仍未授权。 |
-| 模型及控制 | 公共与私有证据版本、δ 收缩尺度（识别样本要求 n₀）、指数基底、价值合同（平均收益或有限期限）与适用期限、误差放大与残差、乘子窗口、归一化尺度和限幅。可选参考特征未接线。 |
+| 模型及控制 | 公共与私有证据版本、δ 收缩尺度（识别样本要求 n₀）、指数基底、有限期局部续值合同、适用期限及向量误差包络、乘子窗口、归一化尺度和限幅。可选参考特征未接线。 |
 | 经营报告 | 外部对手方 Maker 资格（自成交剔除）、真实费用、Funding、资本占用均值和单位时间资本收益。 |
 
 ## 经营输入合同

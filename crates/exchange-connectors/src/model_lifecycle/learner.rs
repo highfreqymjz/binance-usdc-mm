@@ -1,11 +1,9 @@
-//! The independent control Learner (final design §10, §11, §14.2): it tails
-//! the Trader's committed Core WAL, consumes the public Learner's committed
-//! market law and the Trader's own-order learning records, keeps the
-//! evidence-backed reduced state space, calibrates the execution law, solves
-//! the relative value of the continuation policy under the operating
-//! authorization, updates the constraints on completed evidence windows, and
-//! publishes the model and the immutable control snapshot. It has no send
-//! permission and never decides an order.
+//! The independent control Learner tails the committed Core WAL and consumes
+//! the public Learner's market law and own-order evidence. It calibrates the
+//! execution law, updates constraint prices on completed windows and publishes
+//! the model and local operating contract for the Trader.
+mod fill_learning;
+
 use super::*;
 use crate::{
     daemon::ConfigFile,
@@ -14,19 +12,18 @@ use crate::{
 use mm_core::{
     control::{
         interval::Interval,
-        kernel::{self, KernelInput, KernelOrder},
-        market::{MarketState, Touch, depth_imbalance},
+        kernel,
+        fill::FillCell,
+        market::Touch,
         model::{
-            CommandOperation, ExecutionEvidence, ExecutionLaw, MarketFeature, MarketLaw, MarketQualification,
-            Model, Watermark,
+            CommandEffectCell, CommandEffectKey, CommandFillOutcome, CommandFillShape,
+            CommandGeometry, CommandOperation, CommandQuote,
+            ExecutionEvidence, ExecutionLaw,
+            ExecutionQualification, MarketFeature, MarketLaw, MarketQualification,
+            MarketSupport, Model, Watermark,
         },
-        reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS, ValueVector},
-        snapshot::{
-            COMPONENTS, CalibrationEvidence, ControlSnapshot, OperatingEligibility,
-            SNAPSHOT_SCHEMA_VERSION, ValueTable,
-        },
-        solve::{Chain, ChainAction, ChainRow, Point, Solution},
-        space::{Bins, InventoryAxis, MarketBins, MarketRepresentative, QueueClasses, ReducedState, StateSpace},
+        reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
+        snapshot::{ControlSnapshot, OperatingEligibility, SNAPSHOT_SCHEMA_VERSION},
     },
     joint::controller::fingerprint,
     risk::OperatingAuthorization,
@@ -37,21 +34,16 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-const CHECKPOINT: &str = "control-learner-v1.json.gz";
-const MODEL_FILE: &str = "control-model.json";
-const SNAPSHOT_FILE: &str = "control-snapshot.json";
+const CHECKPOINT: &str = "control-learner-v3.json.gz";
+const PUBLICATION_FILE: &str = "control-publication.json";
 const STATUS_FILE: &str = "control-learner.json";
 const RETENTION: &str = "retention-v3.json";
-const MAX_CONTROL_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_CONTROL_BYTES: u64 = 1 << 20;
 pub(crate) const MAX_PUBLICATION_BYTES: u64 = 256 << 20;
-/// Market samples kept for the state space, uniformly over the law's epoch.
-const RESERVOIR: usize = 40_000;
-/// Fewest market samples before a snapshot is solved.
-const MINIMUM_SAMPLES: usize = 2_000;
-const LEARNING_POLL: Duration = Duration::from_secs(30);
+const MAX_BUNDLE_BYTES: u64 = MAX_PUBLICATION_BYTES + MAX_CONTROL_BYTES;
 
 // ---------------------------------------------------------------- control files
 
@@ -111,21 +103,15 @@ fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
     publish_control(path, data, MAX_CONTROL_BYTES)
 }
 
-/// The model the Learner publishes, with its identity, so a reader checks
-/// the bytes it read before installing them.
+/// One atomic publication of the model and its operating evidence.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PublishedModel {
-    contract: String,
-    model_sha256: String,
-    model: Model,
-}
-
-/// What the Trader's lifecycle reads from the Learner directory.
 pub struct Publication {
     pub model: Model,
     pub model_sha256: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub snapshot: Option<ControlSnapshot>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub snapshot_sha256: Option<String>,
 }
 
@@ -139,13 +125,13 @@ struct PublicationFile {
 }
 
 impl PublicationFile {
-    fn read(path: &Path) -> Result<Option<Self>> {
+    fn read(path: &Path, maximum_bytes: u64) -> Result<Option<Self>> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("{}: {error}", path.display())),
         };
-        if !meta.is_file() || meta.len() > MAX_PUBLICATION_BYTES {
+        if !meta.is_file() || meta.len() > maximum_bytes {
             return Err(format!("{}: not a bounded regular file", path.display()));
         }
         Ok(Some(Self {
@@ -158,55 +144,47 @@ impl PublicationFile {
     }
 }
 
-type PublicationFiles = [Option<PublicationFile>; 2];
-
 #[derive(Default)]
 pub(super) struct PublicationReader {
-    files: Option<PublicationFiles>,
+    file: Option<PublicationFile>,
     publication: Option<Arc<Publication>>,
 }
 
 impl PublicationReader {
     pub(super) fn read(&mut self, directory: &Path) -> Result<Option<Arc<Publication>>> {
-        let files = || -> Result<PublicationFiles> {
-            Ok([
-                PublicationFile::read(&directory.join(MODEL_FILE))?,
-                PublicationFile::read(&directory.join(SNAPSHOT_FILE))?,
-            ])
-        };
-        let current = files()?;
-        if self.files.as_ref() == Some(&current) {
+        let path = directory.join(PUBLICATION_FILE);
+        let current = PublicationFile::read(&path, MAX_BUNDLE_BYTES)?;
+        if self.file == current {
             return Ok(self.publication.clone());
         }
-        let publication = read_publication(directory)?.map(Arc::new);
-        if files()? != current {
+        let publication = read_publication(&path)?.map(Arc::new);
+        if PublicationFile::read(&path, MAX_BUNDLE_BYTES)? != current {
             return Err("learner publication changed while being read".into());
         }
-        self.files = Some(current);
+        self.file = current;
         self.publication = publication.clone();
         Ok(publication)
     }
 }
 
-fn read_publication(directory: &Path) -> Result<Option<Publication>> {
-    let Some(published) = read_bounded::<PublishedModel>(&directory.join(MODEL_FILE), MAX_PUBLICATION_BYTES)? else {
+fn read_publication(path: &Path) -> Result<Option<Publication>> {
+    let Some(published) = read_bounded::<Publication>(path, MAX_BUNDLE_BYTES)? else {
         return Ok(None);
     };
     published.model.validate()?;
     if published.model.sha256()? != published.model_sha256 {
         return Err("published model identity differs from its content".into());
     }
-    let snapshot = read_bounded::<ControlSnapshot>(&directory.join(SNAPSHOT_FILE), MAX_PUBLICATION_BYTES)?;
-    if let Some(snapshot) = &snapshot {
+    if let Some(snapshot) = &published.snapshot {
         snapshot.validate()?;
+        if snapshot.model_sha256 != published.model_sha256 {
+            return Err("published snapshot belongs to another model".into());
+        }
     }
-    let snapshot = snapshot.filter(|snapshot| snapshot.model_sha256 == published.model_sha256);
-    Ok(Some(Publication {
-        model: published.model,
-        model_sha256: published.model_sha256,
-        snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
-        snapshot,
-    }))
+    if published.snapshot.as_ref().map(ControlSnapshot::sha256).transpose()? != published.snapshot_sha256 {
+        return Err("published snapshot identity differs from its content".into());
+    }
+    Ok(Some(published))
 }
 
 // ---------------------------------------------------------------- retention
@@ -302,7 +280,10 @@ pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermark
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v8", policy, binding))
+    // The bound affects publication, not consumption of committed evidence.
+    let mut checkpoint_policy = policy.clone();
+    checkpoint_policy.memory_initialization_bound = None;
+    fingerprint(&("control-learner-v22", checkpoint_policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -316,225 +297,107 @@ pub(super) fn restore_replay_request_readiness(state: &mut State, [live, configu
 
 // ---------------------------------------------------------------- market statistics
 
-/// One observed market state under the current law.
-#[derive(Clone, Serialize, Deserialize)]
-struct MarketSample {
-    receive_ns: u64,
-    imbalance: f64,
-    rates: Vec<f64>,
-    spread_ticks: i64,
-    mark_ticks: i64,
-    depth_lots: [i64; 2],
-    next_gap_ticks: [i64; 2],
-    next_depth_lots: [i64; 2],
-    memory_h: Vec<Vec<f64>>,
-    features: Vec<f64>,
-}
-
-/// Uniform reservoir over the epoch's samples (Algorithm R).
-#[derive(Serialize, Deserialize)]
-struct Reservoir<T> {
-    items: Vec<T>,
-    seen: u64,
-}
-impl<T> Default for Reservoir<T> {
-    fn default() -> Self {
-        Self { items: Vec::new(), seen: 0 }
-    }
-}
-impl<T> Reservoir<T> {
-    fn push(&mut self, item: T, capacity: usize) {
-        self.seen = self.seen.saturating_add(1);
-        if self.items.len() < capacity {
-            self.items.push(item);
-            return;
-        }
-        // Deterministic hash-based replacement: reproducible across restarts
-        // for the same evidence order, without a random source.
-        let slot = (self.seen.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) % self.seen;
-        if (slot as usize) < self.items.len() {
-            self.items[slot as usize] = item;
-        }
-    }
-}
-
+/// Incremental public observations needed by the local execution kernel.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MarketStatistics {
-    /// The market law the samples were taken under; a new law restarts them.
     law_sha256: Option<String>,
-    market: Option<MarketState>,
-    samples: Reservoir<MarketSample>,
-    /// (imbalance now, imbalance one review later).
-    imbalance_pairs: Reservoir<(f64, f64)>,
-    pending_pairs: VecDeque<(u64, f64)>,
-    /// (sample coordinates, Δmark², Δt) for the conditional mark variance.
-    mark_increments: Reservoir<(f64, f64, f64, i64, f64, f64)>,
-    last_mark: Option<(u64, i64)>,
     last_ticker: Option<mm_core::facts::Ticker>,
     touch_shifts: [u64; 2],
     touch_shift_up: [u64; 2],
     touch_exposure_seconds: f64,
-    last_sample_ns: Option<u64>,
 }
 
 impl MarketStatistics {
-    fn reset(&mut self, law_sha256: String) {
-        *self = Self::default();
-        self.law_sha256 = Some(law_sha256);
-    }
-    /// Follow the Trader's committed facts under the current law.
-    fn observe(
-        &mut self,
-        model: &Model,
-        model_sha256: &str,
-        before: &State,
-        after: &State,
-        event: &Event,
-        review_seconds: Option<f64>,
-        imbalance_levels: usize,
-    ) -> Result<()> {
+    fn observe(&mut self, law_sha256: &str, before: &State, after: &State, event: &Event) {
+        if self.law_sha256.as_deref() != Some(law_sha256) {
+            *self = Self { law_sha256: Some(law_sha256.to_owned()), ..Self::default() };
+        }
+        let covered = |state: &State| {
+            state.book.invalid.is_none()
+                && !state.public_sources.values().any(|source| source.identified_gap())
+        };
+        if !covered(before) || !covered(after) || after.clock_ns < before.clock_ns
+            || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+        {
+            self.last_ticker = None;
+            return;
+        }
         let Event::EvidenceApplied { frame, .. } = event else {
-            return Ok(());
+            return;
         };
         if frame.source.starts_with("private/") || frame.source.ends_with("/transport") {
-            return Ok(());
+            return;
         }
-        let units = after.config.contract.units();
-        let gap = after.public_sources.values().any(|s| s.identified_gap());
-        let covered = after.book.invalid.is_none() && !gap && before.book.invalid.is_none();
-        if !covered {
-            self.last_ticker = None;
-        }
-        let market = match &mut self.market {
-            Some(market) => market,
-            None => self.market.insert(MarketState::new(model, model_sha256.to_owned(), frame.receive_ns)?),
-        };
         for fact in &frame.facts {
-            match fact {
-                mm_core::input::Fact::PublicTrade(trade) => {
-                    market.observe_trade(&model.market, trade, units.lot)?;
+            let mm_core::input::Fact::Ticker(ticker) = fact else {
+                continue;
+            };
+            if let Some(last) = &self.last_ticker
+                && ticker.receive_ns > last.receive_ns
+            {
+                self.touch_exposure_seconds += (ticker.receive_ns - last.receive_ns) as f64 / 1e9;
+                if ticker.bid != last.bid {
+                    self.touch_shifts[0] += 1;
+                    self.touch_shift_up[0] += u64::from(ticker.bid > last.bid);
                 }
-                mm_core::input::Fact::Ticker(ticker) if covered => {
-                    if let Some(last) = &self.last_ticker
-                        && ticker.receive_ns > last.receive_ns
-                    {
-                        let dt = (ticker.receive_ns - last.receive_ns) as f64 / 1e9;
-                        self.touch_exposure_seconds += dt;
-                        if ticker.bid != last.bid {
-                            self.touch_shifts[0] += 1;
-                            if ticker.bid > last.bid {
-                                self.touch_shift_up[0] += 1;
-                            }
-                        }
-                        if ticker.ask != last.ask {
-                            self.touch_shifts[1] += 1;
-                            if ticker.ask < last.ask {
-                                self.touch_shift_up[1] += 1;
-                            }
-                        }
-                    }
-                    self.last_ticker = Some(ticker.clone());
+                if ticker.ask != last.ask {
+                    self.touch_shifts[1] += 1;
+                    self.touch_shift_up[1] += u64::from(ticker.ask < last.ask);
                 }
-                _ => {}
             }
+            self.last_ticker = Some(ticker.clone());
         }
-        if !covered {
-            market.degrade("coverage");
-            self.pending_pairs.clear();
-            return Ok(());
-        }
-        let own = after.own_displayed_bounds()?;
-        market.advance(&model.market, frame.receive_ns)?;
-        market.observe_book(&model.market, &after.book, own)?;
-        let Some(mark) = &after.official_mark else {
-            return Ok(());
-        };
-        if market.degraded.is_some() {
-            return Ok(());
-        }
-        let Ok(touch) = Touch::of_book(&after.book, own, mark.price_atoms, units.tick, units.lot) else {
-            return Ok(());
-        };
-        let Some(imbalance) = depth_imbalance(&after.book, imbalance_levels, own)? else {
-            return Ok(());
-        };
-        let rates = market.rates(&model.market)?;
-        let now_ns = frame.receive_ns;
-        // At most one sample per receive millisecond: the reservoir weighs
-        // time, not message bursts.
-        if self.last_sample_ns.is_some_and(|last| now_ns < last.saturating_add(1_000_000)) {
-            return Ok(());
-        }
-        self.last_sample_ns = Some(now_ns);
-        if let Some((mark_ns, mark_ticks)) = self.last_mark
-            && now_ns > mark_ns
-        {
-            let dt = (now_ns - mark_ns) as f64 / 1e9;
-            let d = (touch.mark_ticks - mark_ticks) as f64;
-            self.mark_increments.push(
-                (imbalance, rates[0], rates[1], touch.spread_ticks(), d * d, dt),
-                RESERVOIR,
-            );
-        }
-        self.last_mark = Some((now_ns, touch.mark_ticks));
-        if let Some(review_seconds) = review_seconds {
-            let review_ns = (review_seconds * 1e9) as u64;
-            while let Some((t, imb)) = self.pending_pairs.front().copied() {
-                if now_ns < t.saturating_add(review_ns) {
-                    break;
-                }
-                self.pending_pairs.pop_front();
-                self.imbalance_pairs.push((imb, imbalance), RESERVOIR);
-            }
-            if self.pending_pairs.len() < 4096 {
-                self.pending_pairs.push_back((now_ns, imbalance));
-            }
-        }
-        self.samples.push(
-            MarketSample {
-                receive_ns: now_ns,
-                imbalance,
-                rates: rates.clone(),
-                spread_ticks: touch.spread_ticks(),
-                mark_ticks: touch.mark_ticks,
-                depth_lots: touch.depth_lots,
-                next_gap_ticks: touch.next_gap_ticks,
-                next_depth_lots: touch.next_depth_lots,
-                memory_h: market.memory.h.clone(),
-                features: market.features.clone(),
-            },
-            RESERVOIR,
-        );
-        Ok(())
     }
+}
+
+// The existing command-effect family spends 2.5% across its cells,
+// outcomes and two tails. Use the same nominal budget per touch regime.
+const COVERAGE_MISSES: f64 = 0.025;
+
+fn touch_log_threshold(count: u64) -> f64 {
+    let n = count as f64;
+    // Four touch estimands, two tails each, and telescoping count weights
+    // 1 / ((n + 1)(n + 2)). The weights sum to one over all looks.
+    (8.0 / COVERAGE_MISSES).ln() + (n + 1.0).ln() + (n + 2.0).ln()
+}
+
+fn touch_rate(count: u64, exposure_seconds: f64) -> Result<Interval> {
+    let n = count as f64;
+    let limit = touch_log_threshold(count);
+    let deviation = (2.0 * n * limit).sqrt();
+    // Invert the counting-process exponential bound. The Poisson
+    // divergence is at least (n - a)^2 / (2 max(n, a)), for compensator a.
+    Interval::new(
+        ((n - deviation) / exposure_seconds).next_down().max(0.0),
+        ((n + deviation + 2.0 * limit) / exposure_seconds).next_up(),
+    )
+}
+
+fn touch_direction(up: u64, total: u64) -> Result<Interval> {
+    if up > total {
+        return Err("touch improvements exceed observed shifts".into());
+    }
+    if total == 0 {
+        return Interval::new(0.0, 1.0);
+    }
+    let n = total as f64;
+    let point = up as f64 / n;
+    let margin = (touch_log_threshold(total) / (2.0 * n)).sqrt();
+    Interval::new(
+        (point - margin).next_down().max(0.0),
+        (point + margin).next_up().min(1.0),
+    )
 }
 
 // ---------------------------------------------------------------- execution statistics
 
 #[derive(Clone, Serialize, Deserialize)]
 struct OrderTrack {
-    side: i8,
-    price_ticks: i64,
-    initial_ahead: Option<Interval>,
-    served_lots: f64,
     resting_ns: Option<u64>,
-    attempted_ns: Option<u64>,
-    total_lots: i64,
-    #[serde(default)]
-    filled: bool,
+    total_atoms: i64,
 }
 
-/// One terminal own order: the external lots initially ahead of it, the
-/// lots the public stream served at its price while it rested, and whether
-/// it really filled. The structural FIFO prediction of the fill is
-/// `served × service_fraction ≥ ahead`; the correction δ is the shrunk log
-/// ratio of observed to structurally predicted fills (final design §6).
-#[derive(Clone, Serialize, Deserialize)]
-struct FillOutcome {
-    ahead_lots: f64,
-    served_lots: f64,
-    filled: bool,
-}
 const MAX_FILL_OUTCOMES: usize = 20_000;
 
 fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
@@ -552,207 +415,6 @@ fn execution_quantiles(samples: &VecDeque<f64>) -> Option<Interval> {
     sorted.sort_by(f64::total_cmp);
     let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
     Some(Interval { lower: at(0.1), upper: at(0.9) })
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct MarkoutFill {
-    order_id: u64,
-    side: i64,
-    quantity: i64,
-    price: i64,
-    mark_before: i64,
-    received_ns: u64,
-    earliest_ns: u64,
-    maker: Option<bool>,
-    fee: Option<i128>,
-    fee_residual: i128,
-    origin: MarkoutOrigin,
-    remaining: u8,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct MarkoutOrigin {
-    model_sha256: String,
-    basis_sha256: String,
-    decision_sha256: String,
-    predicted_fill: Interval,
-}
-
-/// Observed Maker marks with fixed-window timing and known fees. Totals
-/// remain in official price and quantity atoms until normalization.
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct MarkoutSummary {
-    fills: u64,
-    quantity_atoms: f64,
-    signed_mark_move_price_quantity_atoms: f64,
-    gross_edge_price_quantity_atoms: f64,
-    fee_money_atoms: f64,
-    fee_residual_atoms: f64,
-    maximum_excess_ns: u64,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct MarkoutStatistics {
-    origins: BTreeMap<u64, BTreeMap<u64, MarkoutOrigin>>,
-    pending: BTreeMap<u64, MarkoutFill>,
-    by_side_and_horizon: [[MarkoutSummary; 4]; 2],
-    unavailable: [u64; 4],
-}
-
-impl MarkoutStatistics {
-    fn consume(&mut self, kind: &str, record: &serde_json::Value) {
-        let horizons = mm_core::learning::MARKOUT_HORIZONS_S;
-        match kind {
-            "decision" => {
-                use mm_core::joint::control::Action;
-                let Ok(decision) = serde_json::from_value::<mm_core::engine::DecisionRecord>(
-                    record["record"].clone(),
-                ) else {
-                    return;
-                };
-                let Some(certificate) = decision.certificate.as_ref() else {
-                    return;
-                };
-                let Some(predicted_fill) = decision.decision.chosen().and_then(|e| e.fill_probability) else {
-                    return;
-                };
-                for command in &decision.plan.commands {
-                    let (id, generation) = match &command.action {
-                        Action::Post { key, .. } => (key.id, key.generation),
-                        Action::Amend { key, new_generation, .. } => (key.id, *new_generation),
-                        _ => continue,
-                    };
-                    if self.origins.len() < mm_core::learning::MAX_PENDING_MARKOUTS || self.origins.contains_key(&id) {
-                        self.origins.entry(id).or_default().insert(generation, MarkoutOrigin {
-                            model_sha256: certificate.model_sha256.clone(),
-                            basis_sha256: certificate.basis_sha256.clone(),
-                            decision_sha256: certificate.decision_sha256.clone(),
-                            predicted_fill,
-                        });
-                    }
-                }
-            }
-            "order" => {
-                let Some(id) = record["order_id"].as_u64() else {
-                    return;
-                };
-                if record["order"]["order"]["terminal"].as_bool() == Some(true) {
-                    self.origins.remove(&id);
-                } else if let Some(generation) = record["order"]["generation"].as_u64()
-                    && let Some(origins) = self.origins.get_mut(&id)
-                {
-                    origins.retain(|key, _| *key >= generation);
-                }
-            }
-            "command" => {
-                if matches!(record["status"].as_str(), Some("Rejected" | "Abandoned"))
-                    && let Some(command) = record.get("resolved_command")
-                    && let Some(action) = command["action"].get("Post")
-                    && let Some(id) = action["key"]["id"].as_u64()
-                {
-                    self.origins.remove(&id);
-                } else if matches!(record["status"].as_str(), Some("Rejected" | "Abandoned"))
-                    && let Some(action) = record["resolved_command"]["action"].get("Amend")
-                    && let Some(id) = action["key"]["id"].as_u64()
-                    && let Some(generation) = action["new_generation"].as_u64()
-                    && let Some(origins) = self.origins.get_mut(&id)
-                {
-                    origins.remove(&generation);
-                }
-            }
-            "fill" => {
-                let trade = &record["trade"];
-                let (Some(id), Some(order_id), Some(side @ (-1 | 1)), Some(quantity), Some(price),
-                    Some(received_ns), Some(earliest_ns), Some(mark_before), Some(mark_ns)) = (
-                    trade["id"].as_u64(), record["order_id"].as_u64(), trade["side"].as_i64(),
-                    trade["quantity"].as_i64(), trade["price"].as_i64(), record["receive_ns"].as_u64(),
-                    record["fill_time_lower_ns"].as_u64(), record["mark_before"]["price_atoms"].as_i64(),
-                    record["mark_before"]["receive_ns"].as_u64(),
-                ) else {
-                    return;
-                };
-                let maker = trade["maker"].as_bool();
-                if quantity <= 0 || price <= 0 || mark_before <= 0
-                    || mark_ns > earliest_ns || earliest_ns > received_ns
-                    || earliest_ns - mark_ns > 1_000_000_000 || maker == Some(false)
-                    || record["order"]["reduce_only"].as_bool() != Some(false)
-                    || self.pending.len() >= mm_core::learning::MAX_PENDING_MARKOUTS
-                {
-                    return;
-                }
-                let Some(origin) = record["order_before"]["generation"].as_u64()
-                    .or_else(|| record["order"]["generation"].as_u64())
-                    .and_then(|generation| self.origins.get(&order_id)?.get(&generation))
-                    .cloned()
-                else {
-                    return;
-                };
-                self.pending.entry(id).or_insert(MarkoutFill {
-                    order_id, side, quantity, price, mark_before, received_ns, earliest_ns, maker,
-                    fee: serde_json::from_value(trade["fee"].clone()).ok(),
-                    fee_residual: serde_json::from_value(trade["fee_residual"].clone()).unwrap_or(0),
-                    origin,
-                    remaining: (1 << horizons.len()) - 1,
-                });
-            }
-            "fill_fee" | "fill_metadata" => {
-                let trade = &record["trade"];
-                if let Some(id) = trade["id"].as_u64()
-                    && let Some(fill) = self.pending.get_mut(&id)
-                    && record["order_id"].as_u64() == Some(fill.order_id)
-                {
-                    fill.maker = trade["maker"].as_bool();
-                    fill.fee = serde_json::from_value(trade["fee"].clone()).ok();
-                    fill.fee_residual = serde_json::from_value(trade["fee_residual"].clone()).unwrap_or(0);
-                }
-            }
-            "markout" | "markout_unavailable" => {
-                let (Some(id), Some(horizon)) = (record["trade_id"].as_u64(), record["horizon_s"].as_u64()) else {
-                    return;
-                };
-                let Some(index) = horizons.iter().position(|&value| value == horizon) else {
-                    return;
-                };
-                let Some(fill) = self.pending.get_mut(&id) else {
-                    self.unavailable[index] = self.unavailable[index].saturating_add(1);
-                    return;
-                };
-                let bit = 1 << index;
-                if fill.remaining & bit == 0 || record["order_id"].as_u64() != Some(fill.order_id) {
-                    return;
-                }
-                fill.remaining &= !bit;
-                let elapsed = record["mark_receive_ns"].as_u64().and_then(|mark_ns| {
-                    let due = fill.received_ns.checked_add(horizon * 1_000_000_000)?;
-                    (mark_ns >= due && record["due_ns"].as_u64() == Some(due))
-                        .then_some(mark_ns.saturating_sub(fill.earliest_ns))
-                });
-                if kind == "markout" && fill.maker == Some(true)
-                    && let Some(fee) = fill.fee
-                    && let Some(mark) = record["mark_price_atoms"].as_i64().filter(|&price| price > 0)
-                    && let Some(excess) = elapsed.and_then(|ns| ns.checked_sub(horizon * 1_000_000_000))
-                    && excess <= 100_000_000 + horizon * 1_000_000_000 / 10
-                {
-                    let summary = &mut self.by_side_and_horizon[usize::from(fill.side == -1)][index];
-                    let quantity = fill.quantity as f64;
-                    let signed = quantity * fill.side as f64;
-                    summary.fills = summary.fills.saturating_add(1);
-                    summary.quantity_atoms += quantity;
-                    summary.signed_mark_move_price_quantity_atoms += signed * (mark - fill.mark_before) as f64;
-                    summary.gross_edge_price_quantity_atoms += signed * (mark - fill.price) as f64;
-                    summary.fee_money_atoms += fee as f64;
-                    summary.fee_residual_atoms += fill.fee_residual as f64;
-                    summary.maximum_excess_ns = summary.maximum_excess_ns.max(excess);
-                } else {
-                    self.unavailable[index] = self.unavailable[index].saturating_add(1);
-                }
-                if fill.remaining == 0 {
-                    self.pending.remove(&id);
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -795,41 +457,29 @@ struct ExecutionStatistics {
     tracks: BTreeMap<u64, OrderTrack>,
     /// Command id → order id for attempted posts awaiting their acknowledgement.
     attempts: BTreeMap<u64, (u64, u64)>,
-    service_samples: VecDeque<f64>,
-    #[serde(default)]
     amendments_terminated: u64,
-    #[serde(default)]
     unresolved_attempts: u64,
-    #[serde(default)]
     timed_post_confirmations: VecDeque<f64>,
-    #[serde(default)]
     timed_cancel_confirmations: VecDeque<f64>,
-    #[serde(default)]
     timed_amend_confirmations: VecDeque<f64>,
-    #[serde(default)]
     confirmations_without_acquisition_time: u64,
     /// Post, Cancel, Amend. Sample enclosures describe individual outcomes.
-    #[serde(default)]
-    command_effects: [CommandEffectObservations; 3],
+    command_races: [CommandEffectObservations; 3],
     fills: u64,
     partial_fills: u64,
     cancels: u64,
     rejections: u64,
     attempts_total: u64,
     exposure_seconds: f64,
-    #[serde(default)]
-    outcomes: VecDeque<FillOutcome>,
-    #[serde(default)]
-    markouts: MarkoutStatistics,
+    tracked_orders: u64,
     through: Option<CoreWatermark>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     learning_bookmark: Option<RecordBookmark>,
 }
 
 impl ExecutionStatistics {
-    fn consume(&mut self, record: &serde_json::Value, tick: i64, lot: i64) {
+    fn consume(&mut self, record: &serde_json::Value) {
         let kind = record["kind"].as_str().unwrap_or("");
-        self.markouts.consume(kind, record);
         let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
         match kind {
             "command" => {
@@ -842,7 +492,7 @@ impl ExecutionStatistics {
                     if let Some(operation) = ["Post", "Cancel", "Amend"].iter()
                         .position(|name| action.get(*name).is_some())
                     {
-                        self.command_effects[operation].consume(status, record);
+                        self.command_races[operation].consume(status, record);
                     }
                 }
                 if status == "Confirmed" && let Some(attempted) = record["attempted_ns"].as_u64() {
@@ -912,130 +562,63 @@ impl ExecutionStatistics {
                 let terminal = managed["terminal"].as_bool().unwrap_or(false);
                 let total = managed["total"].as_i64().unwrap_or(0);
                 let filled = managed["filled"].as_i64().unwrap_or(0);
-                let side = managed["side"].as_i64().unwrap_or(0) as i8;
-                let price = order["price"].as_i64().unwrap_or(0);
-                let reduce_only = order["reduce_only"].as_bool().unwrap_or(false);
-                if reduce_only || tick <= 0 || lot <= 0 {
+                if order["reduce_only"].as_bool() != Some(false) {
                     return;
                 }
-                if !self.tracks.contains_key(&id) && !terminal {
-                    let ahead = record["belief"]["queue_ahead_lots"].clone();
-                    let initial_ahead = match (ahead["lower"].as_f64(), ahead["upper"].as_f64()) {
-                        (Some(lo), Some(hi)) if lo <= hi => Some(Interval { lower: lo, upper: hi }),
-                        _ => None,
-                    };
-                    self.tracks.insert(
-                        id,
-                        OrderTrack {
-                            side,
-                            price_ticks: price / tick,
-                            initial_ahead,
-                            served_lots: 0.0,
-                            resting_ns: None,
-                            attempted_ns: None,
-                            total_lots: total / lot,
-                            filled: false,
-                        },
-                    );
-                }
-                if terminal && let Some(track) = self.tracks.remove(&id) {
+                if !terminal {
+                    self.tracks.entry(id).or_insert(OrderTrack {
+                        resting_ns: None,
+                        total_atoms: total,
+                    }).total_atoms = total;
+                } else if let Some(track) = self.tracks.remove(&id) {
                     if let Some(resting) = track.resting_ns
                         && clock_ns >= resting
                     {
                         self.exposure_seconds += (clock_ns - resting) as f64 / 1e9;
-                        // Only an order that rested at the venue is evidence
-                        // about the structural fill law.
-                        if let Some(ahead) = track.initial_ahead {
-                            if self.outcomes.len() >= MAX_FILL_OUTCOMES {
-                                self.outcomes.pop_front();
-                            }
-                            self.outcomes.push_back(FillOutcome {
-                                ahead_lots: ahead.midpoint(),
-                                served_lots: track.served_lots,
-                                filled: track.filled || filled > 0,
-                            });
-                        }
+                        self.tracked_orders = self.tracked_orders.saturating_add(1);
                     }
                     if filled < total {
-                        self.cancels += 1;
+                        self.cancels = self.cancels.saturating_add(1);
                     }
                 }
             }
-            "public_trade_service" => {
-                let trade = &record["trade"];
-                let side = trade["side"].as_i64().unwrap_or(0) as i8;
-                let price = trade["price"].as_i64().unwrap_or(0);
-                let Some(served) = trade["normal_quantity"].as_i64() else {
-                    return;
-                };
-                if tick <= 0 || lot <= 0 {
-                    return;
-                }
-                let passive = -side;
-                for track in self.tracks.values_mut() {
-                    if track.side == passive && track.price_ticks == price / tick && track.resting_ns.is_some() {
-                        track.served_lots += (served / lot) as f64;
-                    }
-                }
-            }
-            "fill" => {
+            "fill" if record["order"]["reduce_only"].as_bool() == Some(false) => {
                 let id = record["order_id"].as_u64().unwrap_or(0);
                 let quantity = record["trade"]["quantity"].as_i64().unwrap_or(0);
-                self.fills += 1;
-                if let Some(track) = self.tracks.get_mut(&id) {
-                    track.filled = true;
-                    if quantity < track.total_lots * lot {
-                        self.partial_fills += 1;
-                    }
-                    if let Some(initial) = track.initial_ahead.map(|ahead| ahead.midpoint())
-                        && track.served_lots > 0.0 && initial > 0.0
-                    {
-                        retain_execution_sample(
-                            &mut self.service_samples,
-                            (initial / track.served_lots).clamp(0.0, 1.0),
-                        );
-                    }
+                self.fills = self.fills.saturating_add(1);
+                if let Some(track) = self.tracks.get(&id)
+                    && quantity < track.total_atoms
+                {
+                    self.partial_fills = self.partial_fills.saturating_add(1);
                 }
             }
             _ => {}
         }
     }
-    fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
+    fn law(
+        &self, market: &MarketStatistics, market_sha256: &str, through: Watermark,
+        qualification: Option<ExecutionQualification>,
+        fill_cells: Vec<FillCell>,
+    ) -> Result<ExecutionLaw> {
         let service_fraction = Interval { lower: 0.0, upper: 1.0 };
         let exposure = market.touch_exposure_seconds;
-        let rate = |count: u64| -> Interval {
-            if exposure <= 0.0 {
-                return Interval { lower: 0.0, upper: 1.0 };
-            }
-            let point = count as f64 / exposure;
-            // Poisson standard error of the count.
-            let half = (count.max(1) as f64).sqrt() / exposure;
-            Interval {
-                lower: (point - 2.0 * half).max(0.0),
-                upper: point + 2.0 * half,
-            }
-        };
-        let fraction = |up: u64, total: u64| -> Interval {
-            if total == 0 {
-                return Interval { lower: 0.0, upper: 1.0 };
-            }
-            let p = up as f64 / total as f64;
-            let half = (p * (1.0 - p) / total as f64).sqrt();
-            Interval {
-                lower: (p - 2.0 * half).max(0.0),
-                upper: (p + 2.0 * half).min(1.0),
-            }
-        };
+        if market.law_sha256.as_deref() != Some(market_sha256)
+            || !exposure.is_finite() || exposure <= 0.0
+        {
+            return Err("touch statistics lack covered exposure for the market law".into());
+        }
         Ok(ExecutionLaw {
             service_fraction,
-            touch_shift_rates: [rate(market.touch_shifts[0]), rate(market.touch_shifts[1])],
-            touch_shift_up_fraction: [
-                fraction(market.touch_shift_up[0], market.touch_shifts[0]),
-                fraction(market.touch_shift_up[1], market.touch_shifts[1]),
+            fill_cells,
+            touch_shift_rates: [
+                touch_rate(market.touch_shifts[0], exposure)?,
+                touch_rate(market.touch_shifts[1], exposure)?,
             ],
-            // Counts and central quantiles are diagnostic. Conditional
-            // coverage and the execution tail still require qualification.
-            qualification: None,
+            touch_shift_up_fraction: [
+                touch_direction(market.touch_shift_up[0], market.touch_shifts[0])?,
+                touch_direction(market.touch_shift_up[1], market.touch_shifts[1])?,
+            ],
+            qualification,
             evidence: ExecutionEvidence {
                 attempts: self.attempts_total,
                 fills: self.fills,
@@ -1046,7 +629,7 @@ impl ExecutionStatistics {
                 touch_shifts: market.touch_shifts,
                 touch_shift_up: market.touch_shift_up,
                 touch_exposure_seconds: exposure,
-                tracked_orders: self.outcomes.len() as u64,
+                tracked_orders: self.tracked_orders,
                 through,
             },
         })
@@ -1205,7 +788,6 @@ struct OperatingWindows {
     window_start_ns: Option<u64>,
     start_wealth: Option<i128>,
     start_trades: usize,
-    #[serde(default)]
     attempted_requests: u64,
     maker_notional_atoms: i128,
     quadratic_variation: f64,
@@ -1214,16 +796,10 @@ struct OperatingWindows {
     last_clock_ns: Option<u64>,
     completed: Vec<CompletedWindow>,
     missed_in_a_row: u32,
-    /// Running mean square of each constraint's violation signal over
-    /// sufficient windows (profit, risk, requests, capital): the
-    /// normalising scale v of final design §9.
-    #[serde(default)]
+    /// Decayed second moment of the risk, request, and capital violations.
     signal_variance: [f64; 3],
-    #[serde(default)]
-    signal_windows: u64,
     /// Windows in a row each constraint was violated while its multiplier
     /// sat at its cap.
-    #[serde(default)]
     saturated_violations: [u32; 3],
 }
 
@@ -1242,9 +818,7 @@ struct CompletedWindow {
     sufficient: bool,
     /// The normalising signal scale √(v + ε) and the saturation of each
     /// multiplier after this window, in `CONSTRAINTS` order.
-    #[serde(default)]
     signal_scale: [f64; 3],
-    #[serde(default)]
     saturated: [bool; 3],
 }
 
@@ -1355,12 +929,13 @@ impl OperatingWindows {
                 authorization.request_multiplier_cap,
                 authorization.capital_multiplier_cap,
             ];
-            // Running mean square of the signal: the scale the feedback is
-            // normalised by, with the authorization's noise floor.
-            self.signal_windows = self.signal_windows.saturating_add(1);
-            let weight = 1.0 / self.signal_windows.min(64) as f64;
-            for (variance, e) in self.signal_variance.iter_mut().zip(&violations) {
-                *variance = (1.0 - weight) * *variance + weight * e * e;
+            let previous = self.completed.iter().rfind(|window| window.sufficient);
+            let weight = previous.map_or(1.0, |window| {
+                let elapsed_seconds = now_ns.saturating_sub(window.end_ns) as f64 / 1e9;
+                -(-elapsed_seconds / authorization.evidence_window_seconds).exp_m1()
+            });
+            for (second_moment, violation) in self.signal_variance.iter_mut().zip(violations) {
+                *second_moment = (1.0 - weight) * *second_moment + weight * violation.powi(2);
             }
             let mut values = [
                 constraints.running_risk,
@@ -1453,6 +1028,8 @@ struct AttemptPublicSample {
     public_event: AttemptPublicEvent,
     event_delay_bounds_ns: Option<(u64, u64)>,
     matched_result: Option<AttemptPublicResult>,
+    first_execution: Option<AttemptExecution>,
+    intervening_cut: bool,
     origin: AttemptOrigin,
     event_through: Watermark,
     retained_through: Watermark,
@@ -1465,7 +1042,47 @@ struct AttemptOrigin {
     action: mm_core::joint::control::Action,
     previous_order: Option<AttemptOrder>,
     certificate: Option<mm_core::engine::DecisionCertificate>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    command_fill_forecast: Option<mm_core::control::fill::FillMoments>,
     market_parameters_sha256: Option<String>,
+    ticker: mm_core::facts::Ticker,
+    #[serde(deserialize_with = "Option::deserialize")]
+    external_touch: Option<Touch>,
+}
+
+impl AttemptOrigin {
+    fn command_geometry(&self, units: &mm_core::rules::Units) -> Option<CommandGeometry> {
+        use mm_core::joint::control::Action;
+        let touch = self.external_touch.as_ref()?;
+        units.validate().ok()?;
+        let existing = || {
+            let old = self.previous_order.as_ref()?;
+            if old.price_atoms % units.tick != 0 || old.total_atoms % units.lot != 0
+                || old.filled_atoms < 0 || old.filled_atoms % units.lot != 0
+            {
+                return None;
+            }
+            let filled_lots = old.filled_atoms / units.lot;
+            let remaining_lots = (old.total_atoms / units.lot).checked_sub(filled_lots)?;
+            let quote = CommandQuote::from_ticks(
+                i8::try_from(old.side).ok()?, old.price_atoms / units.tick, remaining_lots, touch,
+            ).ok()?;
+            Some((quote, filled_lots))
+        };
+        let (previous, requested) = match self.action {
+            Action::Post { side, price, lots, .. } => (
+                None, Some(CommandQuote::from_ticks(side, price, lots, touch).ok()?),
+            ),
+            Action::Cancel { .. } => (Some(existing()?.0), None),
+            Action::Amend { price, total_lots, .. } => {
+                let (old, filled_lots) = existing()?;
+                let remaining = total_lots.checked_sub(filled_lots)?;
+                (Some(old), Some(CommandQuote::from_ticks(old.side, price, remaining, touch).ok()?))
+            }
+            Action::Reduce { .. } => return None,
+        };
+        Some(CommandGeometry { spread_ticks: touch.spread_ticks(), previous, requested })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1484,28 +1101,180 @@ struct PendingPublicAttempt {
     attempted_ns: u64,
     deadline_ns: u64,
     origin: AttemptOrigin,
+    intervening_cut: bool,
+    first_execution: Option<AttemptExecution>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptExecution {
+    order: mm_core::joint::control::OrderKey,
+    trade: mm_core::ledger::Trade,
+    received_ns: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    execution_time_bounds_ns: Option<(u64, u64)>,
+    through: Watermark,
+    inventory_before_atoms: i64,
+    inventory_after_atoms: i64,
+    remaining_atoms: i64,
+    successor_price_atoms: i64,
+    successor_terminal: bool,
+    successor_pending: mm_core::orders::Pending,
+    #[serde(deserialize_with = "Option::deserialize")]
+    settled_result: Option<mm_core::engine::ReceiptOutcome>,
+    mark_before_atoms: Option<i64>,
+    mark_after_atoms: Option<i64>,
+    net_edge_18: Option<i128>,
+    isolated_cut: bool,
+}
+
+impl AttemptExecution {
+    fn occurred_during(&self, attempted_ns: u64, deadline_ns: u64) -> bool {
+        self.execution_time_bounds_ns.is_some_and(|(lower, upper)| {
+            attempted_ns <= lower && lower <= upper && upper < deadline_ns
+        })
+    }
+
+    fn observe(
+        command_id: u64, pending: &PendingPublicAttempt, before: &State, after: &State, event: &Event,
+        through: Watermark,
+    ) -> Option<Self> {
+        use mm_core::{engine::CommandStatus, input::Fact, joint::control::Action, orders::Pending};
+        let Event::EvidenceApplied { frame, .. } = event else { return None };
+        if !matches!(frame.source.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE")
+            || !(pending.attempted_ns..pending.deadline_ns).contains(&frame.receive_ns)
+        {
+            return None;
+        }
+        let key = match &pending.origin.action {
+            Action::Post { key, .. } | Action::Amend { key, .. } | Action::Cancel { key } => key,
+            Action::Reduce { .. } => return None,
+        };
+        let old = before.orders.get(&key.id)?;
+        let new = after.orders.get(&key.id)?;
+        if old.generation != key.generation || old.reduce_only || new.reduce_only {
+            return None;
+        }
+        let mut booked = frame.facts.iter().filter_map(|fact| {
+            let Fact::Fill { order_id, generation, trade } = fact else { return None };
+            (before.ledger.recorded_trade(trade.id).is_none())
+                .then(|| after.ledger.recorded_trade(trade.id).map(|trade| (*order_id, *generation, trade)))?
+        });
+        let (order_id, generation, trade) = booked.next()?;
+        if order_id != key.id || generation != Some(key.generation)
+            || booked.any(|(id, other_generation, other)| {
+                id != order_id || other_generation != generation || other.id != trade.id
+            })
+        {
+            return None;
+        }
+        // A same-frame amendment can change the displayed generation. Attribute
+        // the fill only while its generation is the same on both sides of the cut.
+        if new.generation != old.generation
+            || !new.order.trades_in(trade.id, trade.id).any(|(_, quantity)| quantity == trade.quantity)
+            || new.order.filled.checked_sub(old.order.filled)? != trade.quantity
+            || after.ledger.position.checked_sub(before.ledger.position)? != trade.side.checked_mul(trade.quantity)?
+            || trade.maker == Some(false)
+        {
+            return None;
+        }
+        let maximum_age = before.model.as_ref()?.support.maximum_market_age_ns;
+        let execution_time_bounds_ns = trade.execution_ms.and_then(|exchange_ms| {
+            if before.authority_faults.contains_key("/fapi/v1/time") {
+                return None;
+            }
+            before.authority_sources.get("/fapi/v1/time")?
+                .exchange_transaction_time_range(exchange_ms, frame.receive_ns)
+        });
+        let mark = |state: &State| {
+            let mark = state.official_mark.as_ref()?;
+            let age = frame.receive_ns.checked_sub(mark.receive_ns)?;
+            (age <= maximum_age).then_some(mark.price_atoms)
+        };
+        let settled_result = after.commands.get(&command_id).and_then(|intent| {
+            let receipt = intent.receipt.as_ref()?;
+            (matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected)
+                && mm_core::learning::command_result_receive_ns(event, command_id) == Some(frame.receive_ns)
+                && new.order.pending == Pending::None
+                && receipt.command_id == command_id
+                && receipt.total == new.order.total
+                && receipt.filled == new.order.filled
+                && receipt.terminal == new.order.terminal
+                && after.terminal_reports.get(&key.id).is_none_or(|report| {
+                    report.order == *key && report.total == new.order.total
+                        && report.filled == new.order.filled && new.order.terminal
+                }))
+                .then_some(receipt.outcome)
+        });
+        let mut execution = Self {
+            order: key.clone(), trade: trade.clone(), received_ns: frame.receive_ns,
+            execution_time_bounds_ns, through,
+            inventory_before_atoms: before.ledger.position, inventory_after_atoms: after.ledger.position,
+            remaining_atoms: new.order.total.checked_sub(new.order.filled)?,
+            successor_price_atoms: new.price,
+            successor_terminal: new.order.terminal,
+            successor_pending: new.order.pending,
+            settled_result,
+            mark_before_atoms: mark(before), mark_after_atoms: mark(after),
+            net_edge_18: None,
+            isolated_cut: !market_inputs_except_trade_changed(before, after)
+                && before.last_public_trade == after.last_public_trade
+                && before.ledger.trade_count().checked_add(1) == Some(after.ledger.trade_count())
+                && before.ledger.cash_event_count() == after.ledger.cash_event_count()
+                && before.orders.iter().filter(|(id, _)| **id != key.id)
+                    .eq(after.orders.iter().filter(|(id, _)| **id != key.id)),
+        };
+        execution.net_edge_18 = execution.net_edge(after);
+        Some(execution)
+    }
+
+    fn enrich(&mut self, state: &State) -> bool {
+        if let Some(trade) = state.ledger.recorded_trade(self.trade.id)
+            && self.trade != *trade
+        {
+            self.trade = trade.clone();
+            self.net_edge_18 = self.net_edge(state);
+            return true;
+        }
+        false
+    }
+
+    fn net_edge(&self, state: &State) -> Option<i128> {
+        if self.trade.maker != Some(true) || self.trade.execution_ms.is_none() {
+            return None;
+        }
+        let contract = &state.config.contract;
+        let scale = 10_i128.checked_pow(u32::from(18_u8.checked_sub(contract.money_decimals)?))?;
+        let mark = self.mark_after_atoms?;
+        self.mark_before_atoms?;
+        let movement = i128::from(mark).checked_sub(i128::from(self.trade.price))?;
+        let fill_value = movement.checked_mul(i128::from(self.trade.quantity))?
+            .checked_mul(i128::from(self.trade.side))?
+            .checked_mul(contract.notional_multiplier().ok()?)?;
+        fill_value.checked_sub(self.trade.fee?)?.checked_mul(scale)?.checked_sub(self.trade.fee_residual)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct AttemptPublicResult {
     receive_delay_ns: u64,
+    commit_delay_ns: u64,
+    clean: bool,
     outcome: mm_core::engine::ReceiptOutcome,
     through: Watermark,
 }
 
 impl AttemptPublicSample {
     fn confirmed_ordering(&self) -> Option<mm_core::engine::ReceiptOutcome> {
-        use mm_core::engine::ReceiptOutcome;
         let review_duration_ns = self.review_deadline_ns.checked_sub(self.attempted_ns)?;
         let result = self.matched_result.as_ref()?;
-        if result.receive_delay_ns >= review_duration_ns
+        if !result.clean
+            || result.receive_delay_ns >= review_duration_ns
             || result.through.sequence <= self.origin.through.sequence
+            || result.through.sequence >= self.event_through.sequence
             || result.through.sequence > self.retained_through.sequence
         {
             return None;
-        }
-        if result.outcome == ReceiptOutcome::Rejected {
-            return Some(ReceiptOutcome::Rejected);
         }
         let (lower, upper) = self.event_delay_bounds_ns?;
         (lower <= upper && upper <= review_duration_ns && result.receive_delay_ns < lower)
@@ -1517,9 +1286,7 @@ impl AttemptPublicSample {
 #[serde(deny_unknown_fields)]
 struct AttemptPublicEvidence {
     pending: BTreeMap<u64, PendingPublicAttempt>,
-    #[serde(default)]
     results_before_event: BTreeMap<u64, AttemptPublicResult>,
-    #[serde(default)]
     awaiting_result: BTreeMap<u64, (u64, u64, AttemptPublicSample)>,
     samples: VecDeque<AttemptPublicSample>,
     censored: u64,
@@ -1527,24 +1294,324 @@ struct AttemptPublicEvidence {
     regime: u64,
 }
 
+#[derive(Clone, Copy)]
+struct AttemptEvidenceWindow<'a> {
+    now_ns: u64,
+    age_ns: u64,
+    through_sequence: u64,
+    units: &'a mm_core::rules::Units,
+    minimum_effect_samples: u64,
+}
+
+impl AttemptPublicSample {
+    fn settled_fill(
+        &self, key: CommandEffectKey, units: &mm_core::rules::Units,
+        contract: &mm_core::contracts::Contract, fees: &mm_core::contracts::FeeSchedule,
+    ) -> Option<CommandFillShape> {
+        use mm_core::engine::ReceiptOutcome;
+        use mm_core::joint::control::Action;
+        let fill = self.first_execution.as_ref()?;
+        let result = self.matched_result.as_ref()?;
+        let touch = self.origin.external_touch.as_ref()?;
+        let cutoff = self.attempted_ns.checked_add(self.delay_ns)?;
+        let mark = fill.mark_before_atoms?;
+        if self.intervening_cut || !fill.isolated_cut || result.clean
+            || fill.settled_result.is_none() || fill.net_edge_18.is_none()
+            || fill.through != result.through || fill.through.sequence >= self.event_through.sequence
+            || fill.received_ns > cutoff || result.commit_delay_ns > self.delay_ns
+            || !fill.occurred_during(self.attempted_ns, cutoff)
+            || fill.mark_after_atoms != Some(mark)
+            || touch.mark_ticks.checked_mul(units.tick) != Some(mark)
+            || !fees.usable_at(self.attempted_ns / 1_000_000)
+            || !fees.usable_at(fill.received_ns / 1_000_000)
+        {
+            return None;
+        }
+        let quote = key.geometry.previous.or(key.geometry.requested)?;
+        let price = match self.origin.action {
+            Action::Post { price, .. } if result.outcome == ReceiptOutcome::Accepted =>
+                price.checked_mul(units.tick)?,
+            Action::Cancel { .. } | Action::Amend { .. }
+                if result.outcome != ReceiptOutcome::Accepted
+                    || matches!(self.origin.action, Action::Cancel { .. }) =>
+                self.origin.previous_order.as_ref()?.price_atoms,
+            _ => return None,
+        };
+        if !fill.successor_terminal && matches!(key.operation, CommandOperation::Cancel)
+            && result.outcome == ReceiptOutcome::Accepted
+        {
+            return None;
+        }
+        let lots = fill.trade.quantity / units.lot;
+        let residual = quote.remaining_lots.checked_sub(lots)?;
+        if fill.trade.price != price || fill.trade.side != i64::from(quote.side)
+            || fill.trade.quantity % units.lot != 0
+            || !(1..=mm_core::control::fill::MAX_CALIBRATED_FILL_LOTS).contains(&lots)
+            || residual < 0 || fill.remaining_atoms != residual.checked_mul(units.lot)?
+            || (!fill.successor_terminal && (residual == 0 || fill.successor_price_atoms != price))
+        {
+            return None;
+        }
+        let scale = 10_i128.checked_pow(u32::from(18_u8.checked_sub(contract.money_decimals)?))?;
+        let fee = fill.trade.fee?.checked_mul(scale)?.checked_add(fill.trade.fee_residual)?;
+        let notional = contract.notional(price, fill.trade.quantity).ok()?.checked_mul(scale)?;
+        let denominator = mm_core::contracts::FEE_RATE_DENOMINATOR;
+        let residual = fee.checked_mul(denominator)?
+            .checked_sub(notional.checked_mul(i128::from(fees.maker_fee_millibp))?)?;
+        let quantum = 10_i128.checked_pow(u32::from(18_u8.checked_sub(fees.rounding_scale)?))?;
+        if residual.unsigned_abs() > quantum.checked_mul(denominator)? as u128 {
+            return None;
+        }
+        Some(CommandFillShape { lots, terminal: fill.successor_terminal })
+    }
+
+    fn stratum(&self, units: &mm_core::rules::Units) -> Option<CommandEffectKey> {
+        use kernel::EventTag;
+        let checked_ns = self.origin.certificate.as_ref()?.checked_ns;
+        let send_delay = self.attempted_ns.checked_sub(checked_ns)?;
+        let horizon = self.review_deadline_ns.checked_sub(checked_ns)?;
+        let delay = self.delay_ns.checked_add(send_delay)?;
+        if delay > horizon {
+            return None;
+        }
+        let operation = [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend]
+            .get(usize::from(self.operation)).copied()?;
+        let geometry = self.origin.command_geometry(units)?;
+        let (event, trade_lots) = match &self.public_event {
+            AttemptPublicEvent::Trade(trade) => {
+                if trade.quantity <= 0 || trade.quantity % units.lot != 0 {
+                    return None;
+                }
+                let lots = trade.quantity / units.lot;
+                let edges = kernel::TRADE_LOT_BOUNDARIES;
+                let index = edges.partition_point(|&edge| edge <= lots).checked_sub(1)?;
+                (EventTag::AggregateTrade { aggressor: trade.side },
+                    Some((edges[index], edges.get(index + 1).map(|&edge| edge - 1))))
+            }
+            AttemptPublicEvent::Touch { bid_improved: Some(up), ask_improved: None } =>
+                (EventTag::TouchShift { side: 1, up: *up }, None),
+            AttemptPublicEvent::Touch { bid_improved: None, ask_improved: Some(up) } =>
+                (EventTag::TouchShift { side: -1, up: *up }, None),
+            AttemptPublicEvent::ReviewDeadline => (EventTag::Horizon, None),
+            _ => return None,
+        };
+        let (start_ns, end_ns) = if event == EventTag::Horizon {
+            (horizon, horizon)
+        } else {
+            let edges = kernel::ARRIVAL_BOUNDARIES_NS;
+            let index = edges.partition_point(|&edge| edge <= delay);
+            (index.checked_sub(1).map_or(0, |index| edges[index]),
+                edges.get(index).copied().unwrap_or(horizon).min(horizon))
+        };
+        (end_ns > 0 && (event == EventTag::Horizon || start_ns < end_ns))
+            .then_some(CommandEffectKey { operation, geometry, event, start_ns, end_ns, trade_lots })
+    }
+
+    /// First committed decision input after the attempt. A late result says
+    /// nothing about physical execution before the public cut.
+    fn outcome_index(&self, operation: CommandOperation) -> usize {
+        use mm_core::engine::ReceiptOutcome;
+        if self.intervening_cut {
+            return 4;
+        }
+        let Some(result) = self.matched_result.as_ref() else {
+            return 3;
+        };
+        if result.through.sequence > self.event_through.sequence {
+            return 3;
+        }
+        let Some(outcome) = self.confirmed_ordering() else {
+            // A result was committed before the cut, but its outcome cannot
+            // be assigned to the physical event ordering with current evidence.
+            return 4;
+        };
+        match outcome {
+            ReceiptOutcome::Accepted => 0,
+            ReceiptOutcome::Rejected => 1,
+            ReceiptOutcome::AmendCancelled if operation == CommandOperation::Amend => 2,
+            ReceiptOutcome::AmendCancelled => 4,
+        }
+    }
+}
+
+/// Fixed-cut marginal intervals, intersected with the probability simplex.
+fn effect_bounds(
+    samples: &[&AttemptPublicSample],
+    operation: CommandOperation,
+    cells: usize,
+    shapes: &[CommandFillShape],
+    label: impl Fn(&AttemptPublicSample) -> Option<CommandFillShape>,
+) -> Result<Vec<Interval>> {
+    let n = samples.len() as f64;
+    // Include every possible training-selected subset absorbed by unresolved.
+    let fill_categories = 2.0 * mm_core::control::fill::MAX_CALIBRATED_FILL_LOTS as f64;
+    let selections = if shapes.is_empty() { 1.0 } else { fill_categories.exp2() };
+    let margin = ((4.0 * (5.0 + fill_categories + selections) * cells as f64
+        / COVERAGE_MISSES).ln() / (2.0 * n)).sqrt();
+    let mut counts = vec![0_u64; 5 + shapes.len()];
+    for sample in samples {
+        let index = match label(sample) {
+            Some(shape) => shapes.binary_search(&shape).map_or(4, |index| 5 + index),
+            None if sample.first_execution.is_some() => 4,
+            None => sample.outcome_index(operation),
+        };
+        counts[index] += 1;
+    }
+    let marginal: Vec<_> = counts.into_iter().enumerate().map(|(index, count)| {
+        if index == 2 && operation != CommandOperation::Amend {
+            return Interval::point(0.0);
+        }
+        let frequency = count as f64 / n;
+        Interval {
+            lower: (frequency - margin).next_down().max(0.0),
+            upper: (frequency + margin).next_up().min(1.0),
+        }
+    }).collect();
+    let mut bounds = marginal.clone();
+    for (index, bound) in bounds.iter_mut().enumerate() {
+        let others = Interval::sum(marginal.iter().enumerate()
+            .filter_map(|(other, &value)| (other != index).then_some(value)))?;
+        let implied = Interval::point(1.0).sub(others)?;
+        *bound = bound.clamp(implied.lower, implied.upper)?;
+    }
+    Ok(bounds)
+}
+
 impl AttemptPublicEvidence {
-    fn ordering_counts(&self, window: Option<(u64, u64, u64)>) -> [[[u64; 4]; 3]; 4] {
+    fn qualify(
+        &self, window: AttemptEvidenceWindow<'_>, market: &MarketLaw, support: &MarketSupport,
+        expires_ns: u64, contract: &mm_core::contracts::Contract,
+    ) -> Option<ExecutionQualification> {
+        let mut groups = BTreeMap::<CommandEffectKey, Vec<&AttemptPublicSample>>::new();
+        for sample in &self.samples {
+            if sample.regime != self.regime
+                || sample.review_deadline_ns > window.now_ns
+                || sample.retained_through.sequence > window.through_sequence
+                || sample.origin.through.sequence <= market.trained_through.sequence
+                || sample.attempted_ns < market.time_origin_ns
+                || sample.origin.market_parameters_sha256.as_deref() != Some(market.parameters_sha256.as_str())
+                || window.now_ns.checked_sub(sample.attempted_ns).is_none_or(|age| age >= window.age_ns)
+            {
+                continue;
+            }
+            if let Some(stratum) = sample.stratum(window.units) {
+                let touch = sample.origin.external_touch.as_ref()?;
+                if !(support.minimum_mark_ticks..=support.maximum_mark_ticks).contains(&touch.mark_ticks)
+                    || !(support.minimum_spread_ticks..=support.maximum_spread_ticks).contains(&stratum.geometry.spread_ticks)
+                    || stratum.geometry.previous.into_iter().chain(stratum.geometry.requested)
+                        .any(|quote| quote.remaining_lots > support.maximum_order_lots)
+                {
+                    continue;
+                }
+                groups.entry(stratum).or_default().push(sample);
+            }
+        }
+        let mut attempts: Vec<_> = groups.values().flatten()
+            .map(|sample| sample.origin.through.sequence).collect();
+        if attempts.is_empty() {
+            return None;
+        }
+        let midpoint = attempts.len() / 2;
+        let split = *attempts.select_nth_unstable(midpoint).1;
+        let minimum = window.minimum_effect_samples.max(1);
+        let mut trained_through: Option<Watermark> = None;
+        let mut first_scored_attempt: Option<Watermark> = None;
+        let mut scored_through: Option<Watermark> = None;
+        let mut qualified_at_ns = 0;
+        let mut valid_until_ns = expires_ns;
+        let mut command_effects = Vec::new();
+        let cells = groups.len();
+        for (stratum, samples) in groups {
+            let mut train = Vec::new();
+            let mut score = Vec::new();
+            for sample in samples {
+                if sample.retained_through.sequence < split {
+                    train.push(sample);
+                } else if sample.origin.through.sequence >= split {
+                    score.push(sample);
+                }
+            }
+            if (train.len() as u64) < minimum || (score.len() as u64) < minimum {
+                continue;
+            }
+            let fees = contract.fee_schedule.as_ref();
+            let label = |sample: &AttemptPublicSample| sample.settled_fill(stratum, window.units, contract, fees?);
+            let mut shapes: Vec<_> = train.iter().filter_map(|sample| label(sample)).collect();
+            shapes.sort_unstable();
+            shapes.dedup();
+            let prediction = effect_bounds(&train, stratum.operation, cells, &shapes, label).ok()?;
+            let observed = effect_bounds(&score, stratum.operation, cells, &shapes, label).ok()?;
+            if prediction.iter().zip(observed).any(|(predicted, actual)| {
+                predicted.upper < actual.lower || actual.upper < predicted.lower
+            }) {
+                continue;
+            }
+            let settled_fills = shapes.into_iter().zip(prediction[5..].iter().copied())
+                .map(|(shape, probability)| {
+                    let fees = fees?;
+                    Some(CommandFillOutcome {
+                        shape, probability, maker_fee_millibp: fees.maker_fee_millibp,
+                        fee_rounding_scale: fees.rounding_scale,
+                    })
+                }).collect::<Option<Vec<_>>>()?;
+            command_effects.push(CommandEffectCell {
+                key: stratum, probabilities: prediction[..5].try_into().ok()?, settled_fills,
+            });
+            for sample in &train {
+                if trained_through.as_ref().is_none_or(|cut| cut.sequence < sample.retained_through.sequence) {
+                    trained_through = Some(sample.retained_through.clone());
+                }
+            }
+            for sample in &score {
+                if first_scored_attempt.as_ref().is_none_or(|cut| cut.sequence > sample.origin.through.sequence) {
+                    first_scored_attempt = Some(sample.origin.through.clone());
+                }
+                if scored_through.as_ref().is_none_or(|cut| cut.sequence < sample.retained_through.sequence) {
+                    scored_through = Some(sample.retained_through.clone());
+                }
+            }
+            for sample in train.iter().chain(&score) {
+                qualified_at_ns = qualified_at_ns.max(sample.review_deadline_ns);
+                valid_until_ns = valid_until_ns.min(sample.attempted_ns.saturating_add(window.age_ns));
+            }
+        }
+        if command_effects.is_empty() || qualified_at_ns >= valid_until_ns || window.now_ns >= valid_until_ns {
+            return None;
+        }
+        Some(ExecutionQualification {
+            qualified_at_ns, valid_until_ns,
+            market_parameters_sha256: market.parameters_sha256.clone(),
+            trained_through: trained_through?,
+            first_scored_attempt: first_scored_attempt?,
+            scored_through: scored_through?,
+            command_effects,
+        })
+    }
+
+    fn ordering_counts(&self, window: Option<AttemptEvidenceWindow<'_>>) -> ([[[u64; 4]; 3]; 4], Option<[bool; 3]>) {
         use mm_core::engine::ReceiptOutcome;
         let mut counts = [[[0; 4]; 3]; 4];
+        let mut confirmed_trade_counts = BTreeMap::<(usize, CommandGeometry), u64>::new();
         for sample in &self.samples {
-            if window.is_some_and(|(now, age, through_sequence)| {
-                sample.regime != self.regime || sample.review_deadline_ns > now
-                    || sample.retained_through.sequence > through_sequence
+            let geometry = if let Some(window) = window {
+                let now = window.now_ns;
+                if sample.regime != self.regime || sample.review_deadline_ns > now
+                    || sample.retained_through.sequence > window.through_sequence
                     || sample.event_through.sequence <= sample.origin.through.sequence
                     || sample.event_through.sequence > sample.retained_through.sequence
-                    || now.checked_sub(sample.attempted_ns).is_none_or(|elapsed| elapsed >= age)
+                    || now.checked_sub(sample.attempted_ns).is_none_or(|elapsed| elapsed >= window.age_ns)
                     || sample.matched_result.as_ref().is_some_and(|result| {
                         sample.attempted_ns.checked_add(result.receive_delay_ns)
                             .is_none_or(|received| received > now)
                     })
-            }) {
-                continue;
-            }
+                {
+                    continue;
+                }
+                let Some(geometry) = sample.origin.command_geometry(window.units) else { continue };
+                Some(geometry)
+            } else {
+                None
+            };
             let outcome = match sample.confirmed_ordering() {
                 Some(ReceiptOutcome::Accepted) => 0,
                 Some(ReceiptOutcome::Rejected) => 1,
@@ -1557,11 +1624,22 @@ impl AttemptPublicEvidence {
                 AttemptPublicEvent::CoincidentTradeAndTouch => 2,
                 AttemptPublicEvent::ReviewDeadline => 3,
             };
-            if let Some(operation) = counts[event].get_mut(usize::from(sample.operation)) {
-                operation[outcome] += 1;
+            let operation = usize::from(sample.operation);
+            if let Some(operation_counts) = counts[event].get_mut(operation) {
+                operation_counts[outcome] += 1;
+                if event == 0 && outcome != 3 && let Some(geometry) = geometry {
+                    *confirmed_trade_counts.entry((operation, geometry)).or_default() += 1;
+                }
             }
         }
-        counts
+        let minimum_met = window.map(|window| {
+            let mut met = [false; 3];
+            for ((operation, _), count) in confirmed_trade_counts {
+                met[operation] |= count >= window.minimum_effect_samples;
+            }
+            met
+        });
+        (counts, minimum_met)
     }
 
     fn observe(&mut self, sequence: u64, hash: [u8; 32], before: &State, event: &Event, after: &State) {
@@ -1602,8 +1680,23 @@ impl AttemptPublicEvidence {
             return;
         }
         let samples = &mut self.samples;
+        let private_execution_update = matches!(event, Event::EvidenceApplied { frame, .. }
+            if frame.facts.iter().any(|fact| matches!(fact, Fact::Fill { .. })))
+            && before.ledger != after.ledger;
+        if private_execution_update {
+            for sample in samples.iter_mut() {
+                if sample.first_execution.as_mut().is_some_and(|execution| execution.enrich(after)) {
+                    sample.retained_through = watermark();
+                }
+            }
+        }
         self.awaiting_result.retain(|&command_id, entry| {
             let (attempted, deadline, sample) = entry;
+            if private_execution_update
+                && sample.first_execution.as_mut().is_some_and(|execution| execution.enrich(after))
+            {
+                sample.retained_through = watermark();
+            }
             if let Some(intent) = after.commands.get(&command_id)
                 && matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected)
                 && let Some(receipt) = intent.receipt.as_ref()
@@ -1613,6 +1706,8 @@ impl AttemptPublicEvidence {
             {
                 sample.matched_result = Some(AttemptPublicResult {
                     receive_delay_ns,
+                    commit_delay_ns: after.clock_ns.max(received) - *attempted,
+                    clean: false,
                     outcome: receipt.outcome,
                     through: watermark(),
                 });
@@ -1627,6 +1722,11 @@ impl AttemptPublicEvidence {
             && let Some(intent) = after.commands.get(command_id)
             && intent.status == CommandStatus::Attempted
         {
+            let decision_ns = intent.decision_certificate.as_ref().map_or(*now_ns, |certificate| certificate.checked_ns);
+            let Some(ticker) = before.last_ticker.as_ref().filter(|ticker| ticker.receive_ns <= decision_ns) else {
+                self.censored = self.censored.saturating_add(1);
+                return;
+            };
             let (operation, previous_order) = match &intent.command.action {
                 Action::Post { .. } => (0, None),
                 Action::Cancel { key } | Action::Amend { key, .. } => {
@@ -1658,16 +1758,33 @@ impl AttemptPublicEvidence {
                 self.censored = self.censored.saturating_add(1);
                 return;
             }
+            let command_fill_forecast = (|| {
+                let record = before.last_decision.as_ref()?;
+                let certificate = intent.decision_certificate.as_ref()?;
+                if record.certificate.as_ref() != Some(certificate) {
+                    return None;
+                }
+                record.decision.chosen()?.command_fill_forecast
+            })();
             self.pending.insert(*command_id, PendingPublicAttempt {
                 operation,
                 attempted_ns: *now_ns,
                 deadline_ns: intent.expires_ns,
+                first_execution: None,
+                intervening_cut: before.last_public_trade.as_ref().is_none_or(|trade| trade.receive_ns > decision_ns)
+                    || before.book.receive_ns > decision_ns
+                    || before.official_mark.as_ref().is_some_and(|mark| mark.receive_ns > decision_ns)
+                    || before.last_reference_ticker.as_ref().is_some_and(|ticker| ticker.receive_ns > decision_ns)
+                    || before.health.as_ref().is_some_and(|health| health.observed_ns > decision_ns),
                 origin: AttemptOrigin {
                     through: watermark(),
                     action: intent.command.action.clone(),
                     previous_order,
                     certificate: intent.decision_certificate.clone(),
+                    command_fill_forecast,
                     market_parameters_sha256: before.model.as_ref().map(|model| model.market.parameters_sha256.clone()),
+                    ticker: ticker.clone(),
+                    external_touch: before.external_touch().ok(),
                 },
             });
             return;
@@ -1733,24 +1850,44 @@ impl AttemptPublicEvidence {
             }
             (None, None) => None,
         };
-        let clock = arrival.as_ref().map_or(after.clock_ns, |(received, _, _)| *received);
+        let clock = arrival.as_ref().map_or(after.clock_ns, |(received, _, _)| after.clock_ns.max(*received));
         let (samples, censored) = (&mut self.samples, &mut self.censored);
         let regime = self.regime;
         let awaiting_result = &mut self.awaiting_result;
         let results_before_event = &mut self.results_before_event;
         self.pending.retain(|&command_id, pending| {
             let PendingPublicAttempt { operation, attempted_ns: attempted, deadline_ns: deadline, .. } = *pending;
+            if private_execution_update {
+                if let Some(execution) = pending.first_execution.as_mut() {
+                    execution.enrich(after);
+                } else if clock < deadline && !pending.intervening_cut
+                    && !results_before_event.contains_key(&command_id)
+                    && before.commands.get(&command_id)
+                        .is_some_and(|intent| intent.status == CommandStatus::Attempted)
+                {
+                    pending.first_execution = AttemptExecution::observe(command_id, pending, before, after, event, watermark());
+                }
+            }
+            let mut recorded_result = false;
             if let Some(intent) = after.commands.get(&command_id)
                 && matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected)
                 && let Some(receipt) = intent.receipt.as_ref()
                 && let Some(received) = mm_core::learning::command_result_receive_ns(event, command_id)
-                && received < deadline
+                && clock < deadline
                 && let Some(receive_delay_ns) = received.checked_sub(attempted)
+                && let Some(commit_delay_ns) = clock.max(received).checked_sub(attempted)
             {
+                recorded_result = true;
+                let clean = clean_command_cut(before, after, &pending.origin, receipt);
+                let outcome = if receipt.outcome == mm_core::engine::ReceiptOutcome::Rejected
+                    && receipt.terminal && matches!(pending.origin.action, Action::Amend { .. })
+                {
+                    mm_core::engine::ReceiptOutcome::AmendCancelled
+                } else {
+                    receipt.outcome
+                };
                 results_before_event.entry(command_id).or_insert(AttemptPublicResult {
-                    receive_delay_ns,
-                    outcome: receipt.outcome,
-                    through: watermark(),
+                    receive_delay_ns, commit_delay_ns, clean, outcome, through: watermark(),
                 });
             }
             if clock >= deadline {
@@ -1765,15 +1902,23 @@ impl AttemptPublicEvidence {
                     public_event: AttemptPublicEvent::ReviewDeadline,
                     event_delay_bounds_ns: Some((delay_ns, delay_ns)),
                     matched_result: results_before_event.remove(&command_id),
+                    first_execution: pending.first_execution.take(),
+                    intervening_cut: pending.intervening_cut,
                     origin: pending.origin.clone(),
                     event_through: watermark(),
                     retained_through: watermark(),
                 });
                 return false;
             }
-            let Some((public_event, physical_range, delay_ns)) = arrival.as_ref().and_then(|(received, event, range)| {
-                received.checked_sub(attempted).map(|delay_ns| (event, *range, delay_ns))
+            let Some((public_event, physical_range, delay_ns)) = arrival.as_ref().and_then(|(_, event, range)| {
+                clock.checked_sub(attempted).map(|delay_ns| (event, *range, delay_ns))
             }) else {
+                if !recorded_result && !results_before_event.contains_key(&command_id) {
+                    pending.intervening_cut |= before.orders != after.orders
+                        || reference_inputs_changed(before, after)
+                        || before.commands.get(&command_id).map(|intent| intent.status)
+                            != after.commands.get(&command_id).map(|intent| intent.status);
+                }
                 return true;
             };
             let Some(intent) = before.commands.get(&command_id) else {
@@ -1793,6 +1938,8 @@ impl AttemptPublicEvidence {
                     Some((lower.checked_sub(attempted)?, upper.checked_sub(attempted)?))
                 }),
                 matched_result: results_before_event.remove(&command_id),
+                first_execution: pending.first_execution.take(),
+                intervening_cut: pending.intervening_cut,
                 origin: pending.origin.clone(),
                 event_through: watermark(),
                 retained_through: watermark(),
@@ -1807,6 +1954,85 @@ impl AttemptPublicEvidence {
             }
             false
         });
+    }
+}
+
+fn reference_inputs_changed(before: &State, after: &State) -> bool {
+    before.last_public_trade != after.last_public_trade
+        || reference_inputs_except_trade_changed(before, after)
+}
+
+fn reference_inputs_except_trade_changed(before: &State, after: &State) -> bool {
+    before.ledger != after.ledger || market_inputs_except_trade_changed(before, after)
+}
+
+fn market_inputs_except_trade_changed(before: &State, after: &State) -> bool {
+    let mark = |value: &Option<mm_core::facts::OfficialMark>| {
+        value.as_ref().map(|mark| (mark.price_atoms, mark.receive_ns))
+    };
+    let ticker = |value: &Option<mm_core::facts::Ticker>| value.as_ref().map(|t| {
+        (t.bid, t.ask, t.bid_quantity, t.ask_quantity, t.receive_ns)
+    });
+    ticker(&before.last_ticker) != ticker(&after.last_ticker)
+        || ticker(&before.last_reference_ticker) != ticker(&after.last_reference_ticker)
+        || mark(&before.official_mark) != mark(&after.official_mark)
+        || mark(&before.reference_price) != mark(&after.reference_price)
+        || before.funding_forecast != after.funding_forecast
+        || (before.book.epoch, before.book.sequence, before.book.receive_ns)
+            != (after.book.epoch, after.book.sequence, after.book.receive_ns)
+        || before.book.invalid != after.book.invalid
+        || before.health.as_ref().map(|health| (health.facts_version, health.observed_ns))
+            != after.health.as_ref().map(|health| (health.facts_version, health.observed_ns))
+        || before.system_health != after.system_health
+        || before.halted != after.halted
+        || before.model_unavailable != after.model_unavailable
+        || before.model_fault != after.model_fault
+}
+
+fn clean_command_cut(
+    before: &State, after: &State, origin: &AttemptOrigin, receipt: &mm_core::engine::Receipt,
+) -> bool {
+    use mm_core::{engine::ReceiptOutcome, joint::control::Action};
+    // A combined execution and result requires its own calibrated private mark.
+    if reference_inputs_changed(before, after) {
+        return false;
+    }
+    let (key, generation, filled) = match &origin.action {
+        Action::Post { key, .. } => (key, key.generation, 0),
+        Action::Cancel { key } => (key, key.generation, origin.previous_order.as_ref().map_or(-1, |o| o.filled_atoms)),
+        Action::Amend { key, new_generation, .. } => (
+            key,
+            if receipt.outcome == ReceiptOutcome::Accepted { *new_generation } else { key.generation },
+            origin.previous_order.as_ref().map_or(-1, |o| o.filled_atoms),
+        ),
+        Action::Reduce { .. } => return false,
+    };
+    if before.orders.iter().filter(|(id, _)| **id != key.id)
+        .ne(after.orders.iter().filter(|(id, _)| **id != key.id))
+    {
+        return false;
+    }
+    let Some(order) = after.orders.get(&key.id) else { return false; };
+    if order.generation != generation
+        || order.order.filled != filled
+        || receipt.filled != filled
+        || order.order.pending != mm_core::orders::Pending::None
+        || after.terminal_reports.get(&key.id).is_some_and(|report| {
+            report.order.generation == generation
+                && (report.total != order.order.total || report.filled != order.order.filled)
+        })
+    {
+        return false;
+    }
+    match (&origin.action, receipt.outcome) {
+        (Action::Post { .. }, ReceiptOutcome::Accepted) | (Action::Amend { .. }, ReceiptOutcome::Accepted) =>
+            !receipt.terminal && !order.order.terminal,
+        (Action::Cancel { .. }, ReceiptOutcome::Accepted) | (Action::Amend { .. }, ReceiptOutcome::AmendCancelled) =>
+            receipt.terminal && order.order.terminal,
+        (Action::Post { .. }, ReceiptOutcome::Rejected) => order.order.terminal,
+        (Action::Cancel { .. }, ReceiptOutcome::Rejected) => !order.order.terminal,
+        (Action::Amend { .. }, ReceiptOutcome::Rejected) => order.order.terminal == receipt.terminal,
+        _ => false,
     }
 }
 
@@ -1828,24 +2054,21 @@ struct PublishedIdentity {
 #[serde(deny_unknown_fields)]
 struct LearnerState {
     position: Option<(u64, [u8; 32], Arc<State>)>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     requests_ready: Option<[bool; 2]>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     wal_position: Option<mm_core::journal::ReadPosition>,
     statistics: MarketStatistics,
     execution: ExecutionStatistics,
-    #[serde(default)]
+    fill_learning: fill_learning::FillLearning,
     attempt_public_evidence: AttemptPublicEvidence,
     windows: OperatingWindows,
-    #[serde(default)]
     inventory_exits: InventoryExitStatistics,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     terminal_disposal: Option<TerminalDisposalObservation>,
     constraints: Option<OperatingConstraints>,
     published: Option<PublishedIdentity>,
-    #[serde(default)]
-    solution: Option<Solution>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
 }
 
@@ -1875,9 +2098,8 @@ impl LearnerState {
         &mut self,
         config: &ConfigFile,
         cut: &CoreWatermark,
-        law: Option<(&Model, &str)>,
+        law_sha256: Option<&str>,
         authorization: Option<&OperatingAuthorization>,
-        imbalance_levels: usize,
         money_scale: f64,
     ) -> Result<()> {
         let hash = mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid learner WAL hash")?;
@@ -1886,23 +2108,18 @@ impl LearnerState {
         let statistics = &mut self.statistics;
         let windows = &mut self.windows;
         let attempt_public_evidence = &mut self.attempt_public_evidence;
+        let fill_learning = &mut self.fill_learning;
         let inventory_exits = &mut self.inventory_exits;
         let terminal_disposal = &mut self.terminal_disposal;
         let constraints = &mut self.constraints;
         let mut failure = None;
-        let review_seconds = authorization.map(|a| a.review_seconds);
         let mut visit = |sequence: u64, hash: [u8; 32], _pos, before: &State, event: &Event, after: &State| -> Result<()> {
             attempt_public_evidence.observe(sequence, hash, before, event, after);
+            fill_learning.observe(sequence, hash, before, event, after);
             inventory_exits.observe(before, after, event);
             TerminalDisposalObservation::observe(terminal_disposal, before, after, event);
-            if let Some((model, _)) = law {
-                let sha = model.market.parameters_sha256.as_str();
-                if statistics.law_sha256.as_deref() != Some(sha) {
-                    statistics.reset(sha.to_owned());
-                }
-                if let Err(reason) = statistics.observe(model, sha, before, after, event, review_seconds, imbalance_levels) {
-                    failure.get_or_insert(reason);
-                }
+            if let Some(law_sha256) = law_sha256 {
+                statistics.observe(law_sha256, before, after, event);
             }
             if let Some(authorization) = authorization {
                 let m = constraints.get_or_insert_with(|| OperatingConstraints {
@@ -1953,13 +2170,12 @@ impl LearnerState {
         Ok(())
     }
     /// Consume the Trader's learning records after the stored watermark.
-    fn consume_learning(&mut self, directory: &Path, tick: i64, lot: i64) -> Result<()> {
-        let previous = self.execution.through.clone();
-        let mut reader = match (&previous, &self.execution.learning_bookmark) {
+    fn consume_learning(&mut self, directory: &Path) -> Result<()> {
+        let mut reader = match (&self.execution.through, &self.execution.learning_bookmark) {
             (Some(through), Some(bookmark)) => RecordReader::resume(directory, bookmark, through)?,
-            _ => RecordReader::open(directory)?,
+            (None, None) => RecordReader::open(directory)?,
+            _ => return Err("learning checkpoint watermark and bookmark must be present together".into()),
         };
-        let mut anchored = previous.is_none() || reader.watermark() == previous.as_ref();
         let Some((wal_sequence, wal_hash, _)) = &self.position else {
             return Ok(());
         };
@@ -1970,49 +2186,27 @@ impl LearnerState {
             if through.sequence == *wal_sequence && through.chain_hash != mm_core::journal::hex(wal_hash) {
                 return Err("learning batch differs from the Core checkpoint".into());
             }
-            if let Some(previous) = &previous {
-                if through.sequence <= previous.sequence {
-                    if through.sequence == previous.sequence {
-                        if through != *previous {
-                            return Err("learning checkpoint lineage differs from the archive".into());
-                        }
-                        anchored = true;
-                        self.execution.learning_bookmark = reader.bookmark().cloned();
-                    }
-                    continue;
-                }
-            }
-            if !anchored {
-                return Err("learning archive lacks the checkpoint batch".into());
-            }
-            if self.execution.through.as_ref() == Some(&through) {
-                continue;
-            }
+            let bookmark = reader.bookmark().cloned().ok_or("learning batch lacks its bookmark")?;
             for record in &records {
-                self.execution.consume(record, tick, lot);
+                self.execution.consume(record);
             }
             self.execution.through = Some(through);
-            self.execution.learning_bookmark = reader.bookmark().cloned();
+            self.execution.learning_bookmark = Some(bookmark);
+            if self.execution.through.as_ref().is_some_and(|cut| cut.sequence == *wal_sequence) {
+                return Ok(());
+            }
         }
-        if !anchored {
-            return Err("learning archive ends before the checkpoint batch".into());
-        }
-        Ok(())
+        Err("published learning evidence has not reached the verified Core cut".into())
     }
 }
 
 // ---------------------------------------------------------------- model and snapshot
 
-fn market_law(candidate: &super::public_learner::MarketCandidate, imbalance_levels: usize) -> Result<MarketLaw> {
-    let beta_min = candidate
-        .parameters
-        .beta
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    if !beta_min.is_finite() || beta_min <= 0.0 {
-        return Err("market law has no finite decay".into());
-    }
+fn market_law(
+    candidate: &super::public_learner::MarketCandidate,
+    imbalance_levels: usize,
+    policy: &Policy,
+) -> Result<MarketLaw> {
     let qualification = candidate.prospective.as_ref().map(|p| MarketQualification {
         records: p.records,
         events: p.events,
@@ -2022,6 +2216,7 @@ fn market_law(candidate: &super::public_learner::MarketCandidate, imbalance_leve
         count_calibration: p.count_calibration.clone(),
         candidate_log_likelihood: p.candidate_log_likelihood,
         reference_log_likelihood: p.reference_log_likelihood,
+        without_btcusdt_log_likelihood: p.without_btcusdt_log_likelihood,
         scored_through: Watermark {
             sequence: p.scored_through.sequence,
             chain_sha256: p.scored_through.chain_hash.clone(),
@@ -2032,899 +2227,29 @@ fn market_law(candidate: &super::public_learner::MarketCandidate, imbalance_leve
         instrument: candidate.instrument.clone(),
         parameters: candidate.parameters.clone(),
         parameters_sha256: candidate.parameters_sha256.clone(),
-        features: vec![MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels }],
-        // Five decay times of the slowest kernel: the memory from rest is
-        // then within e^{-5} of the full-history memory.
-        memory_warmup_seconds: 5.0 / beta_min,
+        features: vec![
+            MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels },
+            MarketFeature::ReferenceImbalance,
+        ],
         trained_through: Watermark {
             sequence: candidate.trained_through.sequence,
             chain_sha256: candidate.trained_through.chain_hash.clone(),
         },
         qualification,
+        memory_initialization_bound: policy.memory_initialization_bound.as_ref()
+            .filter(|proof| proof.parameters_sha256 == candidate.parameters_sha256)
+            .cloned(),
     };
     law.validate()?;
     Ok(law)
-}
-
-fn quantile_edges(values: &mut Vec<f64>, bins: usize) -> Vec<f64> {
-    values.sort_by(f64::total_cmp);
-    let mut edges = Vec::new();
-    for k in 1..bins {
-        let index = ((values.len() - 1) as f64 * k as f64 / bins as f64).round() as usize;
-        let edge = values[index];
-        if edges.last().is_none_or(|last: &f64| edge > *last) {
-            edges.push(edge);
-        }
-    }
-    edges
-}
-
-/// The reduced state space from the sampled market states.
-fn build_space(stats: &MarketStatistics, authorization: &OperatingAuthorization, remaining_seconds: f64) -> Result<StateSpace> {
-    let samples = &stats.samples.items;
-    if samples.len() < MINIMUM_SAMPLES {
-        return Err(format!("{} market samples; {MINIMUM_SAMPLES} needed", samples.len()));
-    }
-    let mut imbalance: Vec<f64> = samples.iter().map(|s| s.imbalance).collect();
-    let mut buy: Vec<f64> = samples.iter().map(|s| s.rates[0]).collect();
-    let mut sell: Vec<f64> = samples.iter().map(|s| s.rates[1]).collect();
-    let mut spread: Vec<f64> = samples.iter().map(|s| s.spread_ticks as f64).collect();
-    let space_bins = |values: &mut Vec<f64>, n: usize| Bins { edges: quantile_edges(values, n) };
-    let imbalance_bins = space_bins(&mut imbalance, 5);
-    let buy_bins = space_bins(&mut buy, 4);
-    let sell_bins = space_bins(&mut sell, 4);
-    let spread_bins = Bins {
-        edges: quantile_edges(&mut spread, 3).into_iter().map(|e| e.floor() + 0.5).collect(),
-    };
-    let coordinates = |imbalance, buy, sell, spread: i64| -> Result<MarketBins> {
-        Ok(MarketBins {
-            imbalance: imbalance_bins.bin(imbalance)?,
-            buy_rate: buy_bins.bin(buy)?,
-            sell_rate: sell_bins.bin(sell)?,
-            spread: spread_bins.bin(spread as f64)?,
-        })
-    };
-    // Means per bin.
-    struct Accumulator {
-        n: u64,
-        h: Vec<Vec<f64>>,
-        features: Vec<f64>,
-        spread: f64,
-        mark: f64,
-        depth: [f64; 2],
-        gap: [f64; 2],
-        next_depth: [f64; 2],
-    }
-    let mut bins = BTreeMap::new();
-    for s in samples {
-        let cell = coordinates(s.imbalance, s.rates[0], s.rates[1], s.spread_ticks)?;
-        let slot = bins.entry(cell).or_insert_with(|| Accumulator {
-            n: 0,
-            h: s.memory_h.iter().map(|row| vec![0.0; row.len()]).collect(),
-            features: vec![0.0; s.features.len()],
-            spread: 0.0,
-            mark: 0.0,
-            depth: [0.0; 2],
-            gap: [0.0; 2],
-            next_depth: [0.0; 2],
-        });
-        slot.n += 1;
-        for (row, source) in slot.h.iter_mut().zip(&s.memory_h) {
-            for (v, x) in row.iter_mut().zip(source) {
-                *v += x;
-            }
-        }
-        for (v, x) in slot.features.iter_mut().zip(&s.features) {
-            *v += x;
-        }
-        slot.spread += s.spread_ticks as f64;
-        slot.mark += s.mark_ticks as f64;
-        for k in 0..2 {
-            slot.depth[k] += s.depth_lots[k] as f64;
-            slot.gap[k] += s.next_gap_ticks[k] as f64;
-            slot.next_depth[k] += s.next_depth_lots[k] as f64;
-        }
-    }
-    // Mark variance per bin.
-    let mut variance = BTreeMap::<MarketBins, (f64, f64, u64)>::new();
-    for (imb, b, c, sp, d2, dt) in &stats.mark_increments.items {
-        if *dt > 0.0 {
-            let cell = variance.entry(coordinates(*imb, *b, *c, *sp)?).or_default();
-            cell.0 += d2;
-            cell.1 += dt;
-            cell.2 += 1;
-        }
-    }
-    let representative = |acc: &Accumulator, (d2, dt, increments): (f64, f64, u64)| -> MarketRepresentative {
-        let n = acc.n as f64;
-        let rate = d2 / dt;
-        // Poisson-style relative uncertainty of a variance estimate from the
-        // increments counted in the bin.
-        let half = rate * (2.0 / increments as f64).sqrt();
-        MarketRepresentative {
-            memory_h: acc.h.iter().map(|row| row.iter().map(|v| v / n).collect()).collect(),
-            features: acc.features.iter().map(|v| v / n).collect(),
-            spread_ticks: (acc.spread / n).round().max(1.0) as i64,
-            mark_ticks: (acc.mark / n).round().max(1.0) as i64,
-            depth_lots: [(acc.depth[0] / n).round() as i64, (acc.depth[1] / n).round() as i64],
-            next_gap_ticks: [(acc.gap[0] / n).round().max(1.0) as i64, (acc.gap[1] / n).round().max(1.0) as i64],
-            next_depth_lots: [(acc.next_depth[0] / n).round() as i64, (acc.next_depth[1] / n).round() as i64],
-            mark_variance_ticks2_per_second: Interval { lower: (rate - half).max(0.0), upper: rate + half },
-            observations: acc.n,
-        }
-    };
-    let mut transition_covered = vec![false; imbalance_bins.count()];
-    for (before, _) in &stats.imbalance_pairs.items {
-        transition_covered[imbalance_bins.bin(*before)?] = true;
-    }
-    let mut observed_market_bins = Vec::new();
-    let mut representatives = Vec::new();
-    for (cell, accumulator) in bins {
-        if transition_covered[cell.imbalance] && let Some(mark) = variance.get(&cell) {
-            observed_market_bins.push(cell);
-            representatives.push(representative(&accumulator, *mark));
-        }
-    }
-    if observed_market_bins.is_empty() {
-        return Err("no joint market cell has market, mark and transition evidence".into());
-    }
-    // Queue classes: the external depth at the touch gives the ahead buckets.
-    let mut depths: Vec<f64> = samples
-        .iter()
-        .flat_map(|s| [s.depth_lots[0] as f64, s.depth_lots[1] as f64])
-        .filter(|d| *d > 0.0)
-        .collect();
-    let ahead_edges: Vec<i64> = quantile_edges(&mut depths, 3)
-        .into_iter()
-        .map(|e| e.ceil() as i64)
-        .filter(|e| *e > 0)
-        .collect();
-    let mut ahead_edges = ahead_edges;
-    ahead_edges.dedup();
-    let mut representative_ahead = Vec::with_capacity(ahead_edges.len() + 1);
-    let mut lower = 0i64;
-    for edge in &ahead_edges {
-        representative_ahead.push((lower + edge) / 2);
-        lower = *edge;
-    }
-    representative_ahead.push(lower + (lower / 2).max(1));
-    // The representative resting order: the inventory grid step.
-    let queue = QueueClasses {
-        ahead_edges_lots: ahead_edges,
-        representative_ahead_lots: representative_ahead,
-        representative_order_lots: authorization.inventory_grid_lots,
-    };
-    // Terminal grid: geometric from one review up to the remaining time.
-    let mut grid = vec![0.0];
-    let mut t = authorization.review_seconds;
-    while t < remaining_seconds && grid.len() < 24 {
-        grid.push(t);
-        t *= 2.0;
-    }
-    if remaining_seconds > *grid.last().expect("origin") {
-        grid.push(remaining_seconds);
-    }
-    let space = StateSpace {
-        inventory: InventoryAxis {
-            step_lots: authorization.inventory_grid_lots,
-            half_points: authorization.inventory_grid_half_points,
-        },
-        imbalance: imbalance_bins,
-        buy_rate: buy_bins,
-        sell_rate: sell_bins,
-        spread: spread_bins,
-        queue,
-        observed_market_bins,
-        representatives,
-        review_seconds: authorization.review_seconds,
-        terminal_grid_seconds: grid,
-    };
-    space.validate()?;
-    Ok(space)
-}
-
-/// Imbalance transition weights per bin after one review.
-fn imbalance_transitions(stats: &MarketStatistics, space: &StateSpace) -> Result<Vec<Vec<f64>>> {
-    let n = space.imbalance.count();
-    let mut counts = vec![vec![0.0f64; n]; n];
-    for (before, after) in &stats.imbalance_pairs.items {
-        counts[space.imbalance.bin(*before)?][space.imbalance.bin(*after)?] += 1.0;
-    }
-    counts
-        .into_iter()
-        .map(|row| {
-            let total: f64 = row.iter().sum();
-            if total <= 0.0 {
-                return Err("imbalance transition row has no covered observations".into());
-            }
-            Ok(row.into_iter().map(|c| c / total).collect())
-        })
-        .collect()
-}
-
-struct ChainContext<'a> {
-    model: &'a Model,
-    space: &'a StateSpace,
-    transitions: Vec<Vec<f64>>,
-    money_per_lot_tick: f64,
-    maker_fee_rate: f64,
-    margin_rate: f64,
-    buy_channel: usize,
-    sell_channel: usize,
-    amend_loses_priority: bool,
-}
-
-struct AbstractAction {
-    label: String,
-    orders: Vec<KernelOrder>,
-    requests: f64,
-    operation: Option<CommandOperation>,
-    amend_target_side: Option<i8>,
-}
-
-impl ChainContext<'_> {
-    fn touch(&self, representative: &MarketRepresentative) -> Touch {
-        let bid = representative.mark_ticks - representative.spread_ticks / 2;
-        Touch {
-            bid_ticks: bid,
-            ask_ticks: bid + representative.spread_ticks,
-            depth_lots: representative.depth_lots,
-            next_gap_ticks: representative.next_gap_ticks,
-            next_depth_lots: representative.next_depth_lots,
-            mark_ticks: representative.mark_ticks,
-        }
-    }
-    /// The representative orders of the queue classes.
-    fn orders(&self, state: &ReducedState, touch: &Touch) -> Vec<KernelOrder> {
-        let mut orders = Vec::new();
-        for (side, class) in [(1i8, state.bid_class), (-1i8, state.ask_class)] {
-            if class == QueueClasses::NONE {
-                continue;
-            }
-            let side_index = if side > 0 { 0 } else { 1 };
-            let touch_price = if side > 0 { touch.bid_ticks } else { touch.ask_ticks };
-            let (price, ahead) = match self.space.queue.ahead_of(class) {
-                Some(ahead) => (touch_price, ahead as f64),
-                None => (
-                    touch_price - i64::from(side) * touch.next_gap_ticks[side_index],
-                    touch.next_depth_lots[side_index] as f64,
-                ),
-            };
-            orders.push(KernelOrder {
-                order_id: Some(if side > 0 { 1 } else { 2 }),
-                side,
-                price_ticks: price,
-                remaining_lots: self.space.queue.representative_order_lots,
-                ahead_lots: Interval::point(ahead),
-                active_after_seconds: 0.0,
-                inactive_from_seconds: None,
-            });
-        }
-        orders
-    }
-    fn abstract_actions(&self, state: &ReducedState, touch: &Touch, orders: &[KernelOrder]) -> Vec<AbstractAction> {
-        let mut actions = vec![AbstractAction {
-            label: "keep".into(),
-            orders: orders.to_vec(),
-            requests: 0.0,
-            operation: None,
-            amend_target_side: None,
-        }];
-        for (side, class) in [(1i8, state.bid_class), (-1i8, state.ask_class)] {
-            let side_index = if side > 0 { 0 } else { 1 };
-            let touch_price = if side > 0 { touch.bid_ticks } else { touch.ask_ticks };
-            let name = if side > 0 { "bid" } else { "ask" };
-            if class == QueueClasses::NONE {
-                let mut with_post = orders.to_vec();
-                with_post.push(KernelOrder {
-                    order_id: None,
-                    side,
-                    price_ticks: touch_price,
-                    remaining_lots: self.space.queue.representative_order_lots,
-                    ahead_lots: Interval::point(touch.depth_lots[side_index] as f64),
-                    active_after_seconds: 0.0,
-                    inactive_from_seconds: None,
-                });
-                actions.push(AbstractAction {
-                    label: format!("post-{name}-join"),
-                    orders: with_post,
-                    requests: 1.0,
-                    operation: Some(CommandOperation::Post),
-                    amend_target_side: None,
-                });
-                let mut behind = orders.to_vec();
-                behind.push(KernelOrder {
-                    order_id: None,
-                    side,
-                    price_ticks: touch_price - i64::from(side) * touch.next_gap_ticks[side_index],
-                    remaining_lots: self.space.queue.representative_order_lots,
-                    ahead_lots: Interval::point(touch.next_depth_lots[side_index] as f64),
-                    active_after_seconds: 0.0,
-                    inactive_from_seconds: None,
-                });
-                actions.push(AbstractAction {
-                    label: format!("post-{name}-behind"),
-                    orders: behind,
-                    requests: 1.0,
-                    operation: Some(CommandOperation::Post),
-                    amend_target_side: None,
-                });
-            } else {
-                let mut without = orders.to_vec();
-                if let Some(order) = without.iter_mut().find(|order| order.side == side) {
-                    order.inactive_from_seconds = Some(0.0);
-                }
-                if self.amend_loses_priority
-                    && let Some(existing) = orders.iter().find(|order| order.side == side)
-                {
-                    let behind_price = touch_price - i64::from(side) * touch.next_gap_ticks[side_index];
-                    for (target, price, depth) in [
-                        ("join", touch_price, touch.depth_lots[side_index]),
-                        ("behind", behind_price, touch.next_depth_lots[side_index]),
-                    ] {
-                        if price <= 0 || price == existing.price_ticks {
-                            continue;
-                        }
-                        let mut amended: Vec<_> = orders.iter().filter(|order| order.side != side).cloned().collect();
-                        amended.push(KernelOrder {
-                            price_ticks: price,
-                            ahead_lots: Interval::point(depth as f64),
-                            ..existing.clone()
-                        });
-                        actions.push(AbstractAction {
-                            label: format!("amend-{name}-{target}"),
-                            orders: amended,
-                            requests: 1.0,
-                            operation: Some(CommandOperation::Amend),
-                            amend_target_side: Some(side),
-                        });
-                    }
-                }
-                actions.push(AbstractAction {
-                    label: format!("cancel-{name}"),
-                    orders: without,
-                    requests: 1.0,
-                    operation: Some(CommandOperation::Cancel),
-                    amend_target_side: None,
-                });
-            }
-        }
-        actions
-    }
-    fn classify(&self, orders: &[KernelOrder], side: i8, touch_ticks: i64) -> std::ops::RangeInclusive<usize> {
-        self.space.classify(
-            side,
-            touch_ticks,
-            orders.iter().filter(|o| o.side == side && o.remaining_lots > 0).map(|o| (o.price_ticks, o.ahead_lots)),
-        )
-    }
-    fn chain_action(
-        &self,
-        evaluator: &mut kernel::Evaluator,
-        action: AbstractAction,
-        state: &ReducedState,
-        touch: &Touch,
-        representative: &MarketRepresentative,
-        inventory_lots: i64,
-        horizon_seconds: f64,
-    ) -> Result<ChainAction> {
-        let AbstractAction { label, orders, requests, operation, amend_target_side } = action;
-        let order_lots: i64 = orders.iter().map(|o| o.remaining_lots).sum();
-        let capital_money = (inventory_lots.abs() + order_lots) as f64 * representative.mark_ticks as f64 * self.money_per_lot_tick * self.margin_rate;
-        let input = KernelInput {
-            law: &self.model.market,
-            execution: &self.model.execution,
-            memory_h: &representative.memory_h,
-            features: &representative.features,
-            inventory_lots,
-            touch: touch.clone(),
-            orders: orders.clone(),
-            horizon_seconds,
-            funding_at_horizon: None,
-            money_per_lot_tick: self.money_per_lot_tick,
-            maker_fee_rate: self.maker_fee_rate,
-            mark_variance_ticks2_per_second: representative.mark_variance_ticks2_per_second,
-            capital_money,
-            requests,
-        };
-        let mut inputs = vec![input];
-        if requests > 0.0 {
-            let mut unchanged = inputs[0].clone();
-            unchanged.orders = self.orders(state, touch);
-            let open_lots: i64 = unchanged.orders.iter().map(|order| order.remaining_lots).sum();
-            unchanged.capital_money = (inventory_lots.abs() + open_lots) as f64
-                * representative.mark_ticks as f64 * self.money_per_lot_tick * self.margin_rate;
-            if let Some(side) = amend_target_side {
-                let mut terminated = unchanged.clone();
-                terminated.orders.retain(|order| order.side != side);
-                let open_lots: i64 = terminated.orders.iter().map(|order| order.remaining_lots).sum();
-                terminated.capital_money = (inventory_lots.abs() + open_lots) as f64
-                    * representative.mark_ticks as f64 * self.money_per_lot_tick * self.margin_rate;
-                inputs.push(terminated);
-            }
-            inputs.push(unchanged);
-        }
-        let partition = evaluator.evaluate_alternatives(&inputs, false)?;
-        let rows = &partition[0];
-        let imbalance_bin = self.space.market_bins(state.market).imbalance;
-        let mut reward = [0.0; COMPONENTS];
-        let mut reward_half = [0.0; COMPONENTS];
-        let mut holding = 0.0;
-        let mut chain_rows = Vec::with_capacity(rows.len());
-        for (row_index, row) in rows.iter().enumerate() {
-            let p = row.probability.midpoint();
-            if p <= 0.0 {
-                continue;
-            }
-            let mut weights = vec![Interval::point(1.0)];
-            if let Some(operation) = operation {
-                let effect = self.model.execution.command_effect(operation, row)?;
-                weights[0] = effect.applied;
-                if operation == CommandOperation::Amend {
-                    weights.push(effect.old_generation_terminated);
-                }
-                weights.push(effect.rejected);
-            }
-            if weights.len() != partition.len()
-                || weights.iter().any(|weight| weight.lower != weight.upper)
-            {
-                return Err("Unknown: point SMDP requires identified conditional command weights".into());
-            }
-            // Successor market bin from the memory after the step.
-            let rates = row.successor_rates(&inputs[0])?;
-            let spread_after = row.ask_after_ticks - row.bid_after_ticks;
-            let spread = self.space.spread.bin(spread_after as f64)?;
-            let buy_bins = self.space.buy_rate.support(rates[self.buy_channel])?;
-            let sell_bins = self.space.sell_rate.support(rates[self.sell_channel])?;
-            let mut market_distributions = Vec::new();
-            for buy_rate in buy_bins {
-                for sell_rate in sell_bins.clone() {
-                    let mut distribution = Vec::new();
-                    for (imbalance_after, &weight) in self.transitions[imbalance_bin].iter().enumerate() {
-                        if weight <= 0.0 {
-                            continue;
-                        }
-                        let market = self.space.market_index_from_bins(MarketBins {
-                            imbalance: imbalance_after, buy_rate, sell_rate, spread,
-                        })?;
-                        distribution.push((market, weight));
-                    }
-                    market_distributions.push(distribution);
-                }
-            }
-            holding += p * row.elapsed_seconds.midpoint();
-            for ((branch, input), weight) in partition.iter().zip(&inputs).zip(weights) {
-                let alternative = branch.get(row_index).ok_or("command branches differ in public support")?;
-                if alternative.probability != row.probability
-                    || alternative.event != row.event
-                    || alternative.trade_lot_support != row.trade_lot_support
-                    || alternative.time_support_seconds != row.time_support_seconds
-                {
-                    return Err("command branches differ in public support".into());
-                }
-                if weight.upper == 0.0 {
-                    continue;
-                }
-                let probability = p * weight.lower;
-                let mid = alternative.reward.midpoints();
-                let half = alternative.reward.half_widths();
-                for c in 0..COMPONENTS {
-                    reward[c] += probability * mid[c];
-                    reward_half[c] += probability * half[c];
-                }
-                let mut alternatives = Vec::new();
-                for (inventory_after, orders_after) in alternative.successors(inventory_lots, &input.orders)? {
-                let bids = self.classify(&orders_after, 1, row.bid_after_ticks);
-                let asks = self.classify(&orders_after, -1, row.ask_after_ticks);
-                let (q_index, inventory_weight) = self.space.inventory.position(inventory_after)?;
-                for bid_class in bids {
-                    for ask_class in asks.clone() {
-                        for market_distribution in &market_distributions {
-                            let mut distribution = Vec::new();
-                            for (q, fraction) in [(q_index, 1.0 - inventory_weight), (q_index + 1, inventory_weight)] {
-                                if fraction <= 0.0 {
-                                    continue;
-                                }
-                                for &(market, weight) in market_distribution {
-                                    let state = self.space.index(&ReducedState {
-                                        inventory: q, market, bid_class, ask_class,
-                                    })?;
-                                    distribution.push((state, weight * fraction));
-                                }
-                            }
-                            let total: f64 = distribution.iter().map(|&(_, weight)| weight).sum();
-                            if total <= 0.0 {
-                                return Err("successor has no reduced transition mass".into());
-                            }
-                            for (_, weight) in &mut distribution {
-                                *weight /= total;
-                            }
-                            if !alternatives.contains(&distribution) {
-                                alternatives.push(distribution);
-                            }
-                        }
-                    }
-                }
-                }
-                let successors = alternatives.pop().ok_or("empty successor support")?;
-                chain_rows.push(ChainRow {
-                    probability,
-                    successors,
-                    alternative_successors: alternatives,
-                    elapsed_seconds: row.time_support_seconds,
-                    reward: mid,
-                    reward_half: half,
-                });
-            }
-        }
-        let mass: f64 = chain_rows.iter().map(|r| r.probability).sum();
-        if mass <= 0.0 {
-            return Err("chain action without probability mass".into());
-        }
-        for r in &mut chain_rows {
-            r.probability /= mass;
-        }
-        Ok(ChainAction {
-            label,
-            reward,
-            reward_half,
-            holding_seconds: holding.max(1e-6),
-            rows: chain_rows,
-        })
-    }
-}
-
-struct Solved {
-    space: StateSpace,
-    solution: Solution,
-    /// Terminal correction b_T per grid point.
-    terminal: Vec<Vec<Option<Point>>>,
-    residual: Point,
-    /// Largest expected number of steps to the reference state (average
-    /// reward).
-    amplification: f64,
-    inventory_exit_seconds: Option<f64>,
-}
-
-#[derive(Default)]
-struct ChainCache {
-    basis: Option<String>,
-    markets: Vec<Option<CachedMarketRows>>,
-}
-
-struct CachedMarketRows {
-    representative: MarketRepresentative,
-    imbalance_weights: Vec<f64>,
-    actions: Vec<Vec<ChainAction>>,
-}
-
-fn solve_snapshot(
-    model: &Model,
-    stats: &MarketStatistics,
-    authorization: &OperatingAuthorization,
-    constraints: &OperatingConstraints,
-    contract: &mm_core::contracts::Contract,
-    remaining_seconds: f64,
-    previous: Option<&Solution>,
-    cache: &mut ChainCache,
-) -> Result<Solved> {
-    let space = build_space(stats, authorization, remaining_seconds)?;
-    let transitions = imbalance_transitions(stats, &space)?;
-    let units = contract.units();
-    let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
-    let fee = contract.fee_schedule.as_ref().ok_or("contract lacks a fee schedule")?;
-    let (margin_numerator, margin_denominator) = contract.initial_margin_rate();
-    let context = ChainContext {
-        model,
-        space: &space,
-        transitions,
-        money_per_lot_tick: contract.notional(units.tick, units.lot)? as f64 / money_scale,
-        maker_fee_rate: fee.maker_fee_millibp as f64 / mm_core::contracts::FEE_RATE_DENOMINATOR as f64,
-        margin_rate: margin_numerator as f64 / margin_denominator as f64,
-        buy_channel: model.market.channel_for_aggressor(1)?,
-        sell_channel: model.market.channel_for_aggressor(-1)?,
-        amend_loses_priority: contract.capabilities.amend_loses_priority,
-    };
-    let states = space.count();
-    let execution_basis = &model.execution;
-    let basis = fingerprint(&(
-        SNAPSHOT_SCHEMA_VERSION,
-        &space.inventory, &space.imbalance, &space.buy_rate, &space.sell_rate,
-        &space.spread, &space.queue, &space.observed_market_bins, space.review_seconds, &model.market.parameters_sha256,
-        execution_basis.service_fraction,
-        execution_basis.touch_shift_rates, execution_basis.touch_shift_up_fraction,
-        contract,
-    ))?;
-    let reuse_policy = cache.basis.as_deref() == Some(basis.as_str());
-    if !reuse_policy {
-        cache.basis = Some(basis);
-        cache.markets = (0..space.market_count()).map(|_| None).collect();
-    }
-    let mut chain = Chain { actions: Vec::with_capacity(states) };
-    let mut terminal = Vec::with_capacity(states);
-    let mut evaluators: Vec<Option<kernel::Evaluator>> = (0..space.market_count()).map(|_| None).collect();
-    let reusable_markets: Vec<bool> = cache.markets.iter().enumerate().map(|(market, cached)| {
-        let imbalance = space.market_bins(market).imbalance;
-        cached.as_ref().is_some_and(|rows| {
-            rows.representative == space.representatives[market]
-                && rows.imbalance_weights == context.transitions[imbalance]
-        })
-    }).collect();
-    let mut market_offsets = vec![0; space.market_count()];
-    for index in 0..states {
-        let state = space.decode(index);
-        let representative = &space.representatives[state.market];
-        let touch = context.touch(representative);
-        let orders = context.orders(&state, &touch);
-        let inventory_lots = space.inventory.lots_at(state.inventory);
-        let probe = KernelInput {
-            law: &model.market,
-            execution: &model.execution,
-            memory_h: &representative.memory_h,
-            features: &representative.features,
-            inventory_lots,
-            touch: touch.clone(),
-            orders: Vec::new(),
-            horizon_seconds: space.review_seconds,
-            funding_at_horizon: None,
-            money_per_lot_tick: context.money_per_lot_tick,
-            maker_fee_rate: context.maker_fee_rate,
-            mark_variance_ticks2_per_second: representative.mark_variance_ticks2_per_second,
-            capital_money: 0.0,
-            requests: 0.0,
-        };
-        let evaluator = match &mut evaluators[state.market] {
-            Some(evaluator) => evaluator,
-            slot @ None => slot.insert(kernel::Evaluator::new(&probe)?),
-        };
-        // The reduced market representative has no qualified disposal law.
-        // Only flat inventory with no modeled order obligation settles here.
-        terminal.push(
-            (inventory_lots == 0
-                && state.bid_class == QueueClasses::NONE
-                && state.ask_class == QueueClasses::NONE)
-                .then_some([0.0; COMPONENTS]),
-        );
-        if reusable_markets[state.market] {
-            let rows = cache.markets[state.market].as_ref().ok_or("missing cached market rows")?;
-            let offset = &mut market_offsets[state.market];
-            chain.actions.push(rows.actions.get(*offset).ok_or("incomplete cached market rows")?.clone());
-            *offset += 1;
-            continue;
-        }
-        let mut actions = Vec::new();
-        for action in context.abstract_actions(&state, &touch, &orders) {
-            let keep = action.requests == 0.0;
-            match context.chain_action(evaluator, action, &state, &touch, representative, inventory_lots, space.review_seconds) {
-                Ok(action) => actions.push(action),
-                Err(reason) => {
-                    if keep {
-                        return Err(format!("state {index} keep action: {reason}"));
-                    }
-                }
-            }
-        }
-        chain.actions.push(actions);
-    }
-    // Reference state: flat inventory, the most observed market bin, no orders.
-    let reference_market = space
-        .representatives
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, r)| r.observations)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let reference = space.index(&ReducedState {
-        inventory: space.inventory.half_points,
-        market: reference_market,
-        bid_class: QueueClasses::NONE,
-        ask_class: QueueClasses::NONE,
-    })?;
-    if chain.actions.iter().flatten()
-        .flat_map(|action| &action.rows)
-        .any(|row| !row.alternative_successors.is_empty())
-    {
-        return Err("continuation transition probabilities are unresolved".into());
-    }
-    let previous = if reuse_policy { previous } else { None };
-    let solution = mm_core::control::solve::solve(&chain, constraints, reference, 1e-6, 400, 30, previous)?;
-    if !solution.converged {
-        return Err("relative-value solve did not converge".into());
-    }
-    let steps = mm_core::control::solve::reference_hitting_steps(
-        &chain, &solution.policy, reference, 4000,
-    )?.ok_or("reference hitting-time bound unavailable")?;
-    let flat = space.inventory.half_points;
-    let exit = mm_core::control::solve::expected_seconds_to(
-        &chain, &solution.policy, |state| space.decode(state).inventory == flat, 4000,
-    )?;
-    let extreme = |t: &Vec<f64>| -> f64 {
-        (0..states)
-            .filter(|s| {
-                let q = space.decode(*s).inventory;
-                q == 0 || q + 1 == space.inventory.count()
-            })
-            .map(|s| t[s])
-            .fold(0.0, f64::max)
-    };
-    let inventory_exit_seconds = exit.as_ref().map(extreme);
-    let mut actions_at = |index, remaining: f64| -> Result<Vec<ChainAction>> {
-        let state = space.decode(index);
-        let representative = &space.representatives[state.market];
-        let touch = context.touch(representative);
-        let orders = context.orders(&state, &touch);
-        let inventory_lots = space.inventory.lots_at(state.inventory);
-        let evaluator = evaluators[state.market].as_mut().ok_or("missing market evaluator")?;
-        chain.actions[index].iter().map(|available| {
-            if remaining >= space.review_seconds {
-                return Ok(available.clone());
-            }
-            let action = context.abstract_actions(&state, &touch, &orders)
-                .into_iter().find(|action| action.label == available.label)
-                .ok_or("finite-horizon action missing from the active set")?;
-            context.chain_action(
-                evaluator, action, &state, &touch, representative, inventory_lots,
-                remaining.min(space.review_seconds),
-            )
-        }).collect()
-    };
-    let (mut values, approximation) = mm_core::control::solve::evaluate_terminal_grid(
-        states, &space.terminal_grid_seconds, &terminal, &solution.policy, &mut actions_at,
-    )?;
-    if values.iter().skip(1).flatten().all(Option::is_none) {
-        return Err("terminal correction has no supported positive-time states".into());
-    }
-    for (layer, time) in values.iter_mut().zip(&space.terminal_grid_seconds) {
-        for (point, relative) in layer.iter_mut().zip(&solution.relative) {
-            let Some(point) = point else { continue };
-            for component in 0..COMPONENTS {
-                point[component] -= solution.gain[component] * time + relative[component];
-            }
-        }
-    }
-    let amplification = steps.iter().copied().fold(1.0, f64::max);
-    let residual = std::array::from_fn(|c| solution.residual[c] + approximation[c]);
-    // Keep at most this one review chain. Large spaces use the existing
-    // uncached solve to avoid doubling resident transition memory.
-    let cached_weight_limit = 500_000;
-    let mut successor_weights = 0;
-    let too_large = chain.actions.iter().flatten().flat_map(|action| &action.rows).any(|row| {
-        successor_weights += row.successors.len()
-            + row.alternative_successors.iter().map(Vec::len).sum::<usize>();
-        successor_weights > cached_weight_limit
-    });
-    if too_large {
-        cache.markets.iter_mut().for_each(|slot| *slot = None);
-    } else {
-        let mut updated: Vec<CachedMarketRows> = space.representatives.iter().enumerate().map(|(market, representative)| {
-            let imbalance = space.market_bins(market).imbalance;
-            CachedMarketRows {
-                representative: representative.clone(),
-                imbalance_weights: context.transitions[imbalance].clone(),
-                actions: Vec::new(),
-            }
-        }).collect();
-        for (index, actions) in chain.actions.into_iter().enumerate() {
-            updated[space.decode(index).market].actions.push(actions);
-        }
-        cache.markets = updated.into_iter().map(Some).collect();
-    }
-    Ok(Solved {
-        space,
-        solution,
-        terminal: values,
-        residual,
-        amplification,
-        inventory_exit_seconds,
-    })
-}
-
-
-fn snapshot_from(
-    solved: &Solved,
-    model_sha256: &str,
-    authorization_sha256: &str,
-    constraints: &OperatingConstraints,
-    eligibility: OperatingEligibility,
-    now_ns: u64,
-    valid_seconds: f64,
-    expires_ns: u64,
-    evidence_through: Watermark,
-    notes: Vec<String>,
-    coverage: (u64, usize),
-) -> Result<ControlSnapshot> {
-    let space = &solved.space;
-    let states = space.count();
-    let half = [0.0; COMPONENTS];
-    let classes = space.queue.count();
-    let mut amplified = solved.residual;
-    for component in &mut amplified {
-        *component *= solved.amplification;
-    }
-    let relative = ValueTable::new(&solved.solution.relative, &vec![amplified; states])?;
-    // Record an empirical interpolation diagnostic over every published layer.
-    let mut interpolation = [0.0f64; COMPONENTS];
-    let relative_points: Vec<_> = solved.solution.relative.iter().copied().map(Some).collect();
-    for grid in std::iter::once(&relative_points).chain(&solved.terminal) {
-        for q in 1..space.inventory.count().saturating_sub(1) {
-            for market in 0..space.market_count() {
-                for bid_class in 0..classes {
-                    for ask_class in 0..classes {
-                        let at = |inventory| space.index(&ReducedState { inventory, market, bid_class, ask_class });
-                        let (lo, mid, hi) = (at(q - 1)?, at(q)?, at(q + 1)?);
-                        let (Some(lo), Some(mid), Some(hi)) = (grid[lo], grid[mid], grid[hi]) else {
-                            continue;
-                        };
-                        for c in 0..COMPONENTS {
-                            let second = (hi[c] - 2.0 * mid[c] + lo[c]).abs();
-                            interpolation[c] = interpolation[c].max(second / 8.0);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let terminal_half = vec![solved.residual; states];
-    let mut terminal_tables = Vec::with_capacity(solved.terminal.len());
-    let mut terminal_unknown = Vec::with_capacity(solved.terminal.len());
-    for layer in &solved.terminal {
-        let mut unknown = Vec::new();
-        let points: Vec<_> = layer.iter().enumerate().map(|(index, point)| {
-            point.unwrap_or_else(|| {
-                unknown.push(index);
-                [0.0; COMPONENTS]
-            })
-        }).collect();
-        terminal_tables.push(ValueTable::new(&points, &terminal_half)?);
-        terminal_unknown.push(unknown);
-    }
-    let gain = ValueVector::from_midpoints(&solved.solution.gain, &half)?;
-    let policy: Vec<u8> = solved.solution.policy.iter().map(|a| (*a).min(255) as u8).collect();
-    let snapshot = ControlSnapshot {
-        sha256_cache: std::sync::OnceLock::new(),
-        schema_version: SNAPSHOT_SCHEMA_VERSION,
-        model_sha256: model_sha256.to_owned(),
-        authorization_sha256: authorization_sha256.to_owned(),
-        published_at_ns: now_ns,
-        valid_until_ns: now_ns.saturating_add((valid_seconds * 1e9) as u64).min(expires_ns),
-        expires_ns,
-        evidence_through,
-        space: solved.space.clone(),
-        gain,
-        relative,
-        terminal: terminal_tables,
-        terminal_unknown,
-        policy_sha256: fingerprint(&policy)?,
-        policy,
-        constraints: constraints.clone(),
-        calibration: CalibrationEvidence {
-            residual: solved.residual,
-            interpolation_half_widths: interpolation,
-            coverage_observations: coverage.0,
-            market_bins_observed: coverage.1,
-            improvements: solved.solution.improvements,
-            converged: solved.solution.converged,
-            error_amplification: solved.amplification,
-            reference_reachable: true,
-            inventory_exit_seconds: solved.inventory_exit_seconds,
-            notes,
-        },
-        eligibility,
-    };
-    snapshot.validate()?;
-    let _ = snapshot.sha256()?;
-    Ok(snapshot)
 }
 
 #[derive(Serialize)]
 struct Status<'a> {
     contract: &'a str,
     wal_sequence: Option<u64>,
-    market_samples: usize,
-    market_samples_seen: u64,
     law_sha256: Option<&'a str>,
     execution_fills: u64,
-    execution_service_samples: usize,
     execution_latency_samples: usize,
     cancel_confirmation_samples: usize,
     amend_confirmation_samples: usize,
@@ -2934,6 +2259,15 @@ struct Status<'a> {
     confirmations_without_acquisition_time: u64,
     command_effect_counts: [[u64; 5]; 3],
     attempt_public_samples: usize,
+    attempt_first_execution_samples: usize,
+    attempt_first_execution_mature: usize,
+    attempt_first_execution_clock_qualified: usize,
+    attempt_first_execution_settled: usize,
+    attempt_command_forecasts: usize,
+    attempt_command_forecasts_with_exact_label: usize,
+    /// Mean squared error at forecast midpoints on the exactly labelled subset.
+    /// Components: any fill, lots, and lots times Mark move.
+    attempt_command_forecast_exact_label_mse: Option<[f64; 3]>,
     attempt_public_censored: u64,
     attempt_public_locally_not_sent: u64,
     // Post, Cancel, Amend. Columns: applied before event, rejected,
@@ -2952,16 +2286,19 @@ struct Status<'a> {
     windows_completed: usize,
     constraints: Option<&'a OperatingConstraints>,
     operating_constraints_persistently_violated: Vec<&'static str>,
-    fill_outcomes: usize,
-    pending_markout_fills: usize,
-    maker_markouts_by_side_and_horizon: &'a [[MarkoutSummary; 4]; 2],
-    unavailable_markouts_by_horizon: [u64; 4],
+    joint_fill_labels: u64,
+    joint_fill_censored: u64,
+    interrupted_fill_exposures: u64,
+    pending_fill_labels: usize,
+    fill_diagnostic_exposures_evicted: u64,
+    fill_labels_untracked_at_capacity: u64,
+    fill_forecast_errors: &'a fill_learning::ForecastErrors,
+    published_fill_cells: usize,
     inventory_exits: &'a InventoryExitStatistics,
     terminal_disposal: Option<&'a TerminalDisposalObservation>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
     last_refusal: Option<&'a str>,
-    last_solve_seconds: Option<f64>,
 }
 
 /// The control Learner. Returns when a failure ends this worker.
@@ -2983,10 +2320,19 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     let index = crate::daemon::state_dir(config).join("learning");
     let units = *config.binding.contract.units();
     let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
-    let mut learning_at = Instant::now() - LEARNING_POLL;
-    let mut saved_at = Instant::now();
-    let mut last_solve_seconds = None;
-    let mut chain_cache = ChainCache::default();
+    let progress = |learner: &LearnerState| {
+        let sequence = learner.position.as_ref().map_or(0, |(sequence, _, _)| *sequence);
+        let learning = learner.execution.through.as_ref().map_or(0, |cut| cut.sequence);
+        (sequence, learning, learner.wal_position)
+    };
+    let mut saved_progress = progress(&current);
+    let mut previous_progress = saved_progress;
+    let checkpoint_records = config.core_wal_checkpoint.every_records;
+    let checkpoint_bytes = match config.core_wal_checkpoint.every_bytes {
+        0 => config.core_wal_reserves().0.max(config.maximum_record_bytes as u64),
+        bytes => bytes,
+    };
+    let mut last_publication = read_publication(&directory.join(PUBLICATION_FILE)).ok().flatten().map(Arc::new);
     let mut model: Option<(Model, String)> = None;
     loop {
         let authorization = config.core.mandate.operating.as_ref();
@@ -2997,10 +2343,10 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             let needs_model = model.as_ref().is_none_or(|(m, _)| m.market.parameters_sha256 != candidate.parameters_sha256);
             if needs_model {
                 let built = (|| -> Result<Model> {
-                    let market = market_law(candidate, public.imbalance_levels)?;
+                    let market = market_law(candidate, public.imbalance_levels, policy)?;
                     let (seq, hash) = current.position.as_ref().map(|p| (p.0, mm_core::journal::hex(&p.1))).unwrap_or((0, "0".repeat(64)));
                     let through = Watermark { sequence: seq, chain_sha256: hash };
-                    let execution = current.execution.law(&current.statistics, through.clone())?;
+                    let execution = current.execution.law(&current.statistics, &market.parameters_sha256, through.clone(), None, Vec::new())?;
                     let expires_ns = config.core.mandate.expires_ns.ok_or("mandate lacks the authorization end T")?;
                     let m = Model::new(contract_sha256.clone(), market, execution, public.support.clone(), expires_ns, through);
                     m.validate()?;
@@ -3018,24 +2364,47 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         // Follow the Trader's committed cut.
         if let Some(cut) = PendingIndex::published_cut(&index)? {
             if current.position.as_ref().is_none_or(|p| p.0 < cut.sequence) {
-                let law = model.as_ref().map(|(m, sha)| (m, sha.as_str()));
-                if let Err(reason) = current.advance(config, &cut, law, authorization, public.imbalance_levels, money_scale) {
+                let law_sha256 = candidate.map(|candidate| candidate.parameters_sha256.as_str())
+                    .or_else(|| model.as_ref().map(|(m, _)| m.market.parameters_sha256.as_str()));
+                if let Err(reason) = current.advance(config, &cut, law_sha256, authorization, money_scale) {
                     current.last_refusal = Some(format!("advance: {reason}"));
                 }
             }
         }
-        if learning_at.elapsed() >= LEARNING_POLL && index.is_dir() {
-            if let Err(reason) = current.consume_learning(&index, units.tick, units.lot) {
+        if current.position.as_ref().is_some_and(|(sequence, _, _)| {
+            current.execution.through.as_ref().is_none_or(|through| through.sequence < *sequence)
+        }) {
+            if let Err(reason) = current.consume_learning(&index) {
                 current.last_refusal = Some(format!("learning records: {reason}"));
             }
-            learning_at = Instant::now();
         }
         // Publish the model (with the current execution law) and the snapshot.
         if let Some((m, _)) = &mut model
-            && let Some((seq, hash, _)) = &current.position
+            && let Some((seq, hash, state)) = &current.position
         {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-            match current.execution.law(&current.statistics, through.clone()) {
+            let window = config.core.mandate.identification.as_ref()
+                .map(|scope| (scope.evidence_window_ns, scope.minimum_effect_samples))
+                .or_else(|| authorization.map(|scope| ((scope.evidence_window_seconds * 1e9) as u64, 1)))
+                .map(|(age_ns, minimum_effect_samples)| AttemptEvidenceWindow {
+                    now_ns: state.clock_ns, age_ns, through_sequence: *seq,
+                    units: &units, minimum_effect_samples,
+                });
+            let qualification = window.and_then(|window| {
+                current.attempt_public_evidence.qualify(
+                    window, &m.market, &m.support, m.expires_ns, &state.config.contract,
+                )
+            });
+            let minimum_fills = config.core.mandate.identification.as_ref()
+                .map(|scope| scope.minimum_fills)
+                .or_else(|| authorization.map(|_| 2));
+            let fill_cells = minimum_fills.map_or_else(Vec::new, |minimum_fills| {
+                current.fill_learning.qualify(
+                    state.clock_ns, minimum_fills, &m.support,
+                    &m.market.parameters_sha256, m.expires_ns,
+                )
+            });
+            match current.execution.law(&current.statistics, &m.market.parameters_sha256, through.clone(), qualification, fill_cells) {
                 Ok(mut execution) => {
                     // Changes to the publication cut alone carry no new
                     // execution evidence and must not churn model identity.
@@ -3043,9 +2412,12 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     if execution != m.execution {
                         execution.evidence.through = through.clone();
                         let rebuilt = Model::new(contract_sha256.clone(), m.market.clone(), execution, m.support.clone(), m.expires_ns, through);
-                        if rebuilt.validate().is_ok() {
-                            let sha = rebuilt.sha256()?;
-                            model = Some((rebuilt, sha));
+                        match rebuilt.validate() {
+                            Ok(()) => {
+                                let sha = rebuilt.sha256()?;
+                                model = Some((rebuilt, sha));
+                            }
+                            Err(reason) => current.last_refusal = Some(format!("model refresh: {reason}")),
                         }
                     }
                 }
@@ -3053,145 +2425,149 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             }
         }
         if let Some((m, sha)) = &model {
-            let published_model = current.published.as_ref().map(|p| p.model_sha256.as_str());
-            if published_model != Some(sha.as_str()) {
-                publish_control(
-                    &directory.join(MODEL_FILE),
-                    &PublishedModel { contract: contract.clone(), model_sha256: sha.clone(), model: m.clone() },
-                    MAX_PUBLICATION_BYTES,
-                )?;
-                current.published = Some(PublishedIdentity {
-                    model_sha256: sha.clone(),
-                    snapshot_sha256: None,
-                });
-            }
-            // The snapshot: solved when the evidence and the authorization allow.
-            if let (Some(authorization), Some((seq, hash, state))) = (authorization, &current.position)
-                && current.statistics.law_sha256.as_deref() == Some(m.market.parameters_sha256.as_str())
-                && current.statistics.samples.items.len() >= MINIMUM_SAMPLES
-                && current.published.as_ref().is_some_and(|p| p.snapshot_sha256.is_none() || saved_at.elapsed() >= poll.max(Duration::from_secs(60)))
+            let previous = last_publication.as_deref();
+            let same_model = previous.filter(|publication| publication.model_sha256 == *sha);
+            let last_snapshot = same_model.and_then(|publication| publication.snapshot.as_ref());
+            let mut snapshot = last_snapshot.cloned();
+            if let Some((authorization, (seq, hash, state), continuation)) = authorization
+                .zip(current.position.as_ref())
+                .and_then(|(authorization, cut)| {
+                    let continuation = authorization.local_continuation.as_ref().filter(|value| {
+                        value.applies(&m.market.parameters_sha256, m.expires_ns, cut.2.clock_ns)
+                    })?;
+                    Some((authorization, cut, continuation))
+                })
             {
                 let now_ns = state.clock_ns;
-                let remaining = m.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
-                if remaining > 0.0 {
-                    let constraints = current.constraints.clone().unwrap_or(OperatingConstraints {
-                        running_risk: authorization.initial_risk_multiplier,
-                        resources: vec![0.0; RESOURCE_DIMENSIONS.len()],
+                let evidence_through = Watermark {
+                    sequence: *seq,
+                    chain_sha256: mm_core::journal::hex(hash),
+                };
+                let constraints = current.constraints.clone().unwrap_or(OperatingConstraints {
+                    running_risk: authorization.initial_risk_multiplier,
+                    resources: vec![0.0; RESOURCE_DIMENSIONS.len()],
+                });
+                let operating_risk_status = state.operating_risk_status(now_ns);
+                let statistical_until =
+                    ControlSnapshot::statistical_valid_until(m, continuation, now_ns);
+                let eligibility = OperatingEligibility {
+                    statistical_scope_valid: statistical_until.is_some(),
+                    operating_budget_valid: current.windows.budget_valid(authorization),
+                    model_risk_valid: operating_risk_status.refusal().is_none(),
+                    operating_risk_status,
+                    constraint_infeasible: false,
+                };
+                let valid_until_ns = statistical_until
+                    .unwrap_or_else(|| m.expires_ns.min(continuation.valid_until_ns));
+                let refresh = last_snapshot.is_none_or(|previous| {
+                    previous.authorization_sha256 != authorization_sha256
+                        || (now_ns > previous.published_at_ns
+                            && (previous.eligibility != eligibility
+                                || previous.constraints != constraints
+                                || &previous.continuation != continuation
+                                || previous.valid_until_ns != valid_until_ns))
+                });
+                if refresh && m.evidence_covered_by(&evidence_through) {
+                    snapshot = Some(ControlSnapshot {
+                        sha256_cache: Default::default(),
+                        schema_version: SNAPSHOT_SCHEMA_VERSION,
+                        model_sha256: sha.clone(),
+                        authorization_sha256: authorization_sha256.clone(),
+                        published_at_ns: now_ns,
+                        valid_until_ns,
+                        expires_ns: m.expires_ns,
+                        evidence_through,
+                        review_seconds: authorization.review_seconds,
+                        continuation: continuation.clone(),
+                        constraints,
+                        eligibility,
                     });
-                    let started = Instant::now();
-                    let solved = solve_snapshot(
-                        m, &current.statistics, authorization, &constraints, &config.binding.contract,
-                        remaining, current.solution.as_ref(), &mut chain_cache,
-                    );
-                    last_solve_seconds = Some(started.elapsed().as_secs_f64());
-                    match solved {
-                        Ok(solved) => {
-                            let observed_bins = solved.space.representatives.iter().filter(|r| r.observations > 0).count();
-                            let coverage = (current.statistics.samples.seen, observed_bins);
-                            let mut notes = vec![
-                                "imbalance transitions: empirical per review from covered sampled pairs".into(),
-                                "terminal boundary: zero only for flat inventory with no modeled order obligation".into(),
-                                "aggregate trade price-conditional fill law is unidentified; same-price FIFO alternatives include no fill".into(),
-                                "observable touch changes are modeled separately from aggregate quantity".into(),
-                            ];
-                            if observed_bins < solved.space.market_count() {
-                                notes.push(format!(
-                                    "{} of {} market bins unobserved: excluded from Trader decision support",
-                                    solved.space.market_count() - observed_bins,
-                                    solved.space.market_count()
-                                ));
-                            }
-                            notes.push("finite-horizon loss-touch risk: Unknown (no qualifying conditional wealth bound)".into());
-                            let operating_risk_status = state.operating_risk_status(now_ns);
-                            if authorization.operating_stress.is_some() {
-                                notes.push(format!("authorized operating stress: {operating_risk_status:?}"));
-                            }
-                            let unsupported_terminal_states = solved.terminal[0]
-                                .iter()
-                                .filter(|point| point.is_none())
-                                .count();
-                            if unsupported_terminal_states > 0 {
-                                notes.push(format!(
-                                    "terminal disposal: Unknown for {unsupported_terminal_states} states with unresolved inventory or order obligations"
-                                ));
-                            }
-                            notes.push(format!(
-                                "expected steps to reference: at most {:.1}", solved.amplification
-                            ));
-                            if let Some(seconds) = solved.inventory_exit_seconds {
-                                notes.push(format!("expected inventory exit from the grid edge: {seconds:.1} s"));
-                            } else {
-                                notes.push("inventory exit from the grid edge unresolved under the policy".into());
-                            }
-                            for constraint in current.windows.persistently_violated(authorization) {
-                                notes.push(format!("Current policy persistently violates {constraint} at the multiplier cap"));
-                            }
-                            let eligibility = OperatingEligibility {
-                                statistical_scope_valid: m.market.qualification.is_some()
-                                    && m.execution.qualified_at(now_ns),
-                                operating_budget_valid: current.windows.budget_valid(authorization),
-                                model_risk_valid: operating_risk_status.refusal().is_none(),
-                                operating_risk_status,
-                                snapshot_valid: true,
-                                constraint_infeasible: false,
-                            };
-                            let snapshot = snapshot_from(
-                                &solved,
-                                sha,
-                                &authorization_sha256,
-                                &constraints,
-                                eligibility,
-                                now_ns,
-                                authorization.evidence_window_seconds.max(60.0) * 4.0,
-                                m.expires_ns,
-                                Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) },
-                                notes,
-                                coverage,
-                            );
-                            match snapshot {
-                                Ok(snapshot) => {
-                                    let snapshot_sha = snapshot.sha256()?;
-                                    publish_control(&directory.join(SNAPSHOT_FILE), &snapshot, MAX_PUBLICATION_BYTES)?;
-                                    current.solution = Some(solved.solution);
-                                    current.published = Some(PublishedIdentity {
-                                        model_sha256: sha.clone(),
-                                        snapshot_sha256: Some(snapshot_sha),
-                                    });
-                                    current.last_refusal = None;
-                                }
-                                Err(reason) => current.last_refusal = Some(format!("snapshot: {reason}")),
-                            }
-                        }
-                        Err(reason) => current.last_refusal = Some(format!("solve: {reason}")),
-                    }
-                    current.save(directory, &contract)?;
-                    saved_at = Instant::now();
+                }
+                current.last_refusal = if snapshot.is_some() {
+                    eligibility.refusal().map(str::to_owned)
+                } else {
+                    Some("Unknown: the local operating evidence cut does not cover the model evidence".into())
+                };
+            } else {
+                snapshot = None;
+                if authorization.is_some() {
+                    current.last_refusal = Some("Unknown: no authorized local continuation evidence covers the current cut".into());
                 }
             }
+            if same_model.is_none() || snapshot.as_ref() != last_snapshot {
+                if let Some(snapshot) = &snapshot {
+                    snapshot.validate()?;
+                }
+                let publication = Publication {
+                    model: m.clone(),
+                    model_sha256: sha.clone(),
+                    snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
+                    snapshot,
+                };
+                publish_control(&directory.join(PUBLICATION_FILE), &publication, MAX_BUNDLE_BYTES)?;
+                last_publication = Some(Arc::new(publication));
+            }
+            current.published = last_publication.as_ref().map(|publication| PublishedIdentity {
+                model_sha256: publication.model_sha256.clone(),
+                snapshot_sha256: publication.snapshot_sha256.clone(),
+            });
         }
-        if saved_at.elapsed() >= poll.max(Duration::from_secs(30)) {
+        let current_progress = progress(&current);
+        let (sequence, learned, position) = current_progress;
+        let (saved_sequence, _, saved_position) = saved_progress;
+        let wal_budget_reached = (checkpoint_records > 0
+            && sequence.saturating_sub(saved_sequence) >= checkpoint_records)
+            || position.zip(saved_position).is_some_and(|(position, saved)| {
+                position.checkpoint_due_after(saved, checkpoint_bytes)
+            });
+        let settled = learned == sequence && current_progress == previous_progress;
+        if current_progress != saved_progress && (saved_sequence == 0 || wal_budget_reached || settled) {
             current.save(directory, &contract)?;
-            saved_at = Instant::now();
+            saved_progress = current_progress;
         }
+        previous_progress = current_progress;
         let scope = config.core.mandate.identification.as_ref();
-        let [trade_effects, touch_effects, coincident_effects, review_effects] =
+        let ([trade_effects, touch_effects, coincident_effects, review_effects], _) =
             current.attempt_public_evidence.ordering_counts(None);
-        let recent = scope.zip(current.position.as_ref()).map(|(scope, (sequence, _, state))| {
-            current.attempt_public_evidence.ordering_counts(Some((
-                state.clock_ns, scope.evidence_window_ns, *sequence,
-            )))
-        });
+        let (recent, minimum_effect_sample_count_met) = scope.zip(current.position.as_ref())
+            .map_or((None, None), |(scope, (sequence, _, state))| {
+                let (counts, minimum_met) = current.attempt_public_evidence.ordering_counts(Some(AttemptEvidenceWindow {
+                    now_ns: state.clock_ns, age_ns: scope.evidence_window_ns, through_sequence: *sequence,
+                    units: &units, minimum_effect_samples: scope.minimum_effect_samples,
+                }));
+                (Some(counts), minimum_met)
+            });
         let recent_effects = recent.map(|[trade, ..]| trade);
+        let mut command_forecasts = 0;
+        let mut command_forecasts_with_exact_label = 0;
+        let mut command_forecast_squared_error = [0.0; 3];
+        for sample in &current.attempt_public_evidence.samples {
+            let Some(forecast) = sample.origin.command_fill_forecast else { continue };
+            command_forecasts += 1;
+            let Some(key) = sample.stratum(&units) else { continue };
+            let contract = &config.core.contract;
+            let exact_lots = contract.fee_schedule.as_ref()
+                .and_then(|fees| sample.settled_fill(key, &units, contract, fees))
+                .map(|shape| shape.lots)
+                .or_else(|| (sample.outcome_index(key.operation) < 3).then_some(0));
+            let Some(lots) = exact_lots else { continue };
+            let Some(joint) = forecast.lot_mark_ticks else { continue };
+            command_forecasts_with_exact_label += 1;
+            for ((error, predicted), observed) in command_forecast_squared_error.iter_mut()
+                .zip([forecast.probability, forecast.lots, joint])
+                .zip([f64::from(u8::from(lots > 0)), lots as f64, 0.0])
+            {
+                let midpoint = predicted.lower * 0.5 + predicted.upper * 0.5;
+                *error += (midpoint - observed).powi(2);
+            }
+        }
         publish(
             &directory.join(STATUS_FILE),
             &Status {
                 contract: &contract,
                 wal_sequence: current.position.as_ref().map(|p| p.0),
-                market_samples: current.statistics.samples.items.len(),
-                market_samples_seen: current.statistics.samples.seen,
                 law_sha256: current.statistics.law_sha256.as_deref(),
                 execution_fills: current.execution.fills,
-                execution_service_samples: current.execution.service_samples.len(),
                 execution_latency_samples: current.execution.timed_post_confirmations.len(),
                 cancel_confirmation_samples: current.execution.timed_cancel_confirmations.len(),
                 amend_confirmation_samples: current.execution.timed_amend_confirmations.len(),
@@ -3200,7 +2576,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 amend_confirmation_quantiles_seconds: execution_quantiles(&current.execution.timed_amend_confirmations),
                 confirmations_without_acquisition_time: current.execution.confirmations_without_acquisition_time,
                 command_effect_counts: std::array::from_fn(|operation| {
-                    let effects = &current.execution.command_effects[operation];
+                    let effects = &current.execution.command_races[operation];
                     [
                         effects.accepted.len() as u64,
                         effects.terminated.len() as u64,
@@ -3210,6 +2586,27 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     ]
                 }),
                 attempt_public_samples: current.attempt_public_evidence.samples.len(),
+                attempt_first_execution_samples: current.attempt_public_evidence.samples.iter()
+                    .filter(|sample| sample.first_execution.is_some()).count(),
+                attempt_first_execution_mature: current.attempt_public_evidence.samples.iter()
+                    .filter(|sample| sample.first_execution.as_ref().is_some_and(|fill| fill.net_edge_18.is_some()))
+                    .count(),
+                attempt_first_execution_clock_qualified: current.attempt_public_evidence.samples.iter()
+                    .filter(|sample| sample.first_execution.as_ref().is_some_and(|fill| {
+                        fill.occurred_during(sample.attempted_ns, sample.review_deadline_ns)
+                    })).count(),
+                attempt_first_execution_settled: current.attempt_public_evidence.samples.iter()
+                    .filter(|sample| sample.first_execution.as_ref().is_some_and(|fill| {
+                        fill.settled_result.is_some() && fill.net_edge_18.is_some()
+                            && fill.occurred_during(sample.attempted_ns, sample.review_deadline_ns)
+                            && fill.through.sequence < sample.event_through.sequence
+                    })).count(),
+                attempt_command_forecasts: command_forecasts,
+                attempt_command_forecasts_with_exact_label: command_forecasts_with_exact_label,
+                attempt_command_forecast_exact_label_mse: (command_forecasts_with_exact_label > 0)
+                    .then(|| command_forecast_squared_error.map(|error| {
+                        error / command_forecasts_with_exact_label as f64
+                    })),
                 attempt_public_censored: current.attempt_public_evidence.censored,
                 attempt_public_locally_not_sent: current.attempt_public_evidence.locally_not_sent,
                 attempt_public_ordering_counts: trade_effects,
@@ -3220,11 +2617,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 recent_attempt_touch_ordering_counts: recent.map(|[_, touch, ..]| touch),
                 recent_attempt_coincident_ordering_counts: recent.map(|[_, _, coincident, _]| coincident),
                 recent_attempt_review_ordering_counts: recent.map(|[_, _, _, review]| review),
-                minimum_effect_sample_count_met: scope.zip(recent_effects).map(|(scope, counts)| {
-                    counts.map(|[accepted, rejected, terminated, _]| {
-                        accepted + rejected + terminated >= scope.minimum_effect_samples
-                    })
-                }),
+                minimum_effect_sample_count_met,
                 amendments_terminated: current.execution.amendments_terminated,
                 unresolved_attempts: current.execution.unresolved_attempts,
                 windows_completed: current.windows.completed.len(),
@@ -3233,16 +2626,19 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     .as_ref()
                     .map(|authorization| current.windows.persistently_violated(authorization).collect())
                     .unwrap_or_default(),
-                fill_outcomes: current.execution.outcomes.len(),
-                pending_markout_fills: current.execution.markouts.pending.len(),
-                maker_markouts_by_side_and_horizon: &current.execution.markouts.by_side_and_horizon,
-                unavailable_markouts_by_horizon: current.execution.markouts.unavailable,
+                joint_fill_labels: current.fill_learning.settled_labels,
+                joint_fill_censored: current.fill_learning.censored_labels,
+                interrupted_fill_exposures: current.fill_learning.interrupted_exposures,
+                pending_fill_labels: current.fill_learning.pending(),
+                fill_diagnostic_exposures_evicted: current.fill_learning.diagnostic_exposures_evicted,
+                fill_labels_untracked_at_capacity: current.fill_learning.labels_untracked_at_capacity,
+                fill_forecast_errors: &current.fill_learning.forecast_errors,
+                published_fill_cells: model.as_ref().map_or(0, |(model, _)| model.execution.fill_cells.len()),
                 inventory_exits: &current.inventory_exits,
                 terminal_disposal: current.terminal_disposal.as_ref(),
                 published_model: current.published.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: current.published.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
                 last_refusal: current.last_refusal.as_deref(),
-                last_solve_seconds,
             },
         )?;
         std::thread::sleep(poll.min(Duration::from_secs(5)));

@@ -38,6 +38,7 @@ timeout. Runtime official reads still fetch and validate the current rules.
 """
 import argparse
 import decimal
+import math
 import re
 import subprocess
 import json
@@ -366,7 +367,7 @@ OPERATING_NONNEGATIVE = ("risk_multiplier_step", "request_multiplier_step",
                         "capital_multiplier_step", "initial_risk_multiplier")
 OPERATING_FIELDS = set(OPERATING_RATES) | set(OPERATING_NONNEGATIVE) | {
     "minimum_profit_rate", "maximum_loss_touch_probability", "minimum_window_fills",
-    "inventory_grid_lots", "inventory_grid_half_points", "maximum_missed_windows",
+    "maximum_missed_windows",
 }
 
 
@@ -376,8 +377,10 @@ def check_operating_authorization(value):
     Rates are per second of real elapsed time in the settlement currency's
     money units (not atoms): they are not rescaled with money_decimals.
     """
-    if not isinstance(value, dict) or set(value) != OPERATING_FIELDS:
-        raise Refused("core.mandate.operating must give exactly " + ", ".join(sorted(OPERATING_FIELDS)))
+    optional = {"operating_stress", "local_continuation"}
+    if not isinstance(value, dict) or not OPERATING_FIELDS <= set(value) <= OPERATING_FIELDS | optional:
+        raise Refused("core.mandate.operating must give " + ", ".join(sorted(OPERATING_FIELDS))
+                      + " (optionally operating_stress, local_continuation)")
 
     def number(key):
         x = value[key]
@@ -396,41 +399,32 @@ def check_operating_authorization(value):
         raise Refused("operating.maximum_loss_touch_probability must be in [0, 1]")
     if value["initial_risk_multiplier"] > value["risk_multiplier_cap"]:
         raise Refused("operating risk/resource shadow prices must not exceed their caps")
-    for key in ("minimum_window_fills", "inventory_grid_lots", "inventory_grid_half_points",
-                "maximum_missed_windows"):
+    for key in ("minimum_window_fills", "maximum_missed_windows"):
         x = value[key]
         if isinstance(x, bool) or not isinstance(x, int) or x <= 0 or x > U64:
             raise Refused("operating.%s must be a positive integer" % key)
     return dict(value)
 
 
-LIFECYCLE_FIELDS = {"learner_directory", "minimum_warmup_trades"}
-LIFECYCLE_OPTIONAL = {"directory", "recovery"}
+LIFECYCLE_FIELDS = {"learner_directory"}
+LIFECYCLE_OPTIONAL = {"directory", "recovery", "memory_initialization_bound"}
 
 
 def lifecycle_policy(policy, out):
     """The model_lifecycle policy of an instance (model_lifecycle::Policy).
 
-    The policy names the independent control Learner's absolute state
-    directory and the fewest real aggregate trades the re-formed market
-    memory needs after a coverage loss. Everything the model consists of
-    (the market law, the execution law, the reduced state space, the
-    relative value, the constraint shadow prices) is learned from this instance's
-    committed Core WAL and published by that Learner; nothing of it is
-    declared here. The authorization end T and the operating authorization
-    live in core.mandate.
+    The policy names the Learner's state directory and can bind external
+    deterministic bounds on omitted public history. The authorization end,
+    local continuation evidence and operating limits live in core.mandate.
     """
     if not isinstance(policy, dict) or not LIFECYCLE_FIELDS <= set(policy) <= LIFECYCLE_FIELDS | LIFECYCLE_OPTIONAL:
-        raise Refused("lifecycle policy must give learner_directory and minimum_warmup_trades"
-                      " (optionally directory, recovery)")
+        raise Refused("lifecycle policy must give learner_directory"
+                      " (optionally directory, recovery, memory_initialization_bound)")
     directory = policy["learner_directory"]
     if not isinstance(directory, str) or not os.path.isabs(directory):
         raise Refused("lifecycle learner_directory must be an absolute path")
     if os.path.abspath(directory) == os.path.abspath(out):
         raise Refused("the Learner's state directory must not be the Trader's instance directory")
-    trades = policy["minimum_warmup_trades"]
-    if isinstance(trades, bool) or not isinstance(trades, int) or not 0 <= trades <= U64:
-        raise Refused("lifecycle minimum_warmup_trades must be a u64 integer")
     if "directory" in policy and (not isinstance(policy["directory"], str) or not os.path.isabs(policy["directory"])):
         raise Refused("lifecycle directory must be an absolute path")
     recovery = policy.get("recovery")
@@ -438,6 +432,30 @@ def lifecycle_policy(policy, out):
         ttl = recovery.get("cancel_ttl_ns") if isinstance(recovery, dict) else None
         if set(recovery) != {"cancel_ttl_ns"} or isinstance(ttl, bool) or not isinstance(ttl, int) or not 0 < ttl <= U64:
             raise Refused("lifecycle recovery requires a positive cancel_ttl_ns")
+    bound = policy.get("memory_initialization_bound")
+    if bound is not None:
+        fields = {"parameters_sha256", "evidence_sha256", "formed_from_ns", "formed_through_ns", "upper_by_decay", "absolute_tolerance_by_decay"}
+        if not isinstance(bound, dict) or set(bound) != fields:
+            raise Refused("invalid memory_initialization_bound fields")
+        for key in ("parameters_sha256", "evidence_sha256"):
+            if not isinstance(bound[key], str) or not re.fullmatch(r"[0-9a-fA-F]{64}", bound[key]):
+                raise Refused("memory_initialization_bound.%s requires a SHA-256" % key)
+        for key in ("formed_from_ns", "formed_through_ns"):
+            if type(bound[key]) is not int or not 0 <= bound[key] <= U64:
+                raise Refused("memory_initialization_bound.%s requires a u64" % key)
+        if bound["formed_from_ns"] > bound["formed_through_ns"]:
+            raise Refused("memory_initialization_bound formation interval is reversed")
+        upper = bound["upper_by_decay"]
+        if (not isinstance(upper, list) or not upper
+                or any(type(value) not in (int, float) or not 0 <= value <= sys.float_info.max
+                       or not math.isfinite(value) for value in upper)):
+            raise Refused("memory_initialization_bound.upper_by_decay requires finite nonnegative bounds")
+        tolerance = bound["absolute_tolerance_by_decay"]
+        if (not isinstance(tolerance, list) or not tolerance
+                or any(type(value) not in (int, float) or not 0 < value <= sys.float_info.max
+                       or not math.isfinite(value) for value in tolerance)
+                or len(tolerance) != len(upper)):
+            raise Refused("memory_initialization_bound.absolute_tolerance_by_decay requires positive finite bounds matching upper_by_decay")
     return json.loads(json.dumps(policy))
 
 

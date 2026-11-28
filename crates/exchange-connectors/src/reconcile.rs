@@ -162,6 +162,7 @@ fn matched_receipt(
         total: order.total,
         filled: order.filled,
         terminal: order.terminal,
+        effective_ms: None,
         evidence: order.evidence_hash.clone(),
     })
 }

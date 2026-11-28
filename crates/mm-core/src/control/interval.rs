@@ -182,3 +182,25 @@ impl Interval {
         self.clamp(0.0, 1.0)
     }
 }
+
+
+/// A feasible nominal point of a bounded simplex. Every coordinate uses the
+/// same interpolation fraction so the result preserves total unit mass.
+pub fn nominal_probabilities(bounds: &[Interval]) -> Result<Vec<f64>> {
+    let mut lower = 0.0;
+    let mut upper = 0.0;
+    for bound in bounds {
+        bound.validate()?;
+        if bound.lower < 0.0 || bound.upper > 1.0 {
+            return Err("nominal probability outside unit interval".into());
+        }
+        lower += bound.lower;
+        upper += bound.upper;
+    }
+    if bounds.is_empty() || lower > 1.0 + 1e-9 || upper < 1.0 - 1e-9 {
+        return Err("probability bounds do not enclose unit mass".into());
+    }
+    let width = upper - lower;
+    let fraction = if width > 0.0 { ((1.0 - lower) / width).clamp(0.0, 1.0) } else { 0.0 };
+    Ok(bounds.iter().map(|bound| bound.width().mul_add(fraction, bound.lower)).collect())
+}

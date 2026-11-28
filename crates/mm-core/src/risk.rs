@@ -114,7 +114,7 @@ pub struct RiskMandate {
     pub identification: Option<IdentificationScope>,
 }
 
-/// The operating authorization the Learner solves and updates the
+/// The operating authorization the Learner evaluates and updates the
 /// constraints under. Every rate is per second of real elapsed time in the
 /// settlement currency (money units, not atoms).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -158,10 +158,9 @@ pub struct OperatingAuthorization {
     pub minimum_window_fills: u64,
     /// Review horizon of one decision step (s).
     pub review_seconds: f64,
-    /// Inventory grid step of the reduced state (lots) and its half extent
-    /// in steps.
-    pub inventory_grid_lots: i64,
-    pub inventory_grid_half_points: usize,
+    /// Evidence for the finite local continuation authorized for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_continuation: Option<crate::control::snapshot::LocalContinuation>,
     /// How many completed windows in a row may miss the profit floor before
     /// the operating eligibility is withdrawn.
     pub maximum_missed_windows: u32,
@@ -199,11 +198,12 @@ impl OperatingAuthorization {
             || !(finite(self.evidence_window_seconds) && self.evidence_window_seconds > 0.0)
             || self.minimum_window_fills == 0
             || !(finite(self.review_seconds) && self.review_seconds > 0.0)
-            || self.inventory_grid_lots <= 0
-            || self.inventory_grid_half_points == 0
             || self.maximum_missed_windows == 0
         {
             return Err("invalid operating authorization".into());
+        }
+        if let Some(continuation) = &self.local_continuation {
+            continuation.validate()?;
         }
         Ok(())
     }
@@ -285,6 +285,11 @@ impl RiskMandate {
     pub fn validate(&self) -> Result<()> {
         if let Some(operating) = &self.operating {
             operating.validate()?;
+            if operating.local_continuation.as_ref().is_some_and(|continuation| {
+                self.expires_ns != Some(continuation.operating_end_ns) || self.exit_policy.is_none()
+            }) {
+                return Err("local continuation must bind the mandate end and disposal policy".into());
+            }
         }
         if self.provenance.is_empty()
             || self

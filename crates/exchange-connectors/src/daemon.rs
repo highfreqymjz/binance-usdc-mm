@@ -109,7 +109,6 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
                         "value": evaluated.value,
                         "elapsed_seconds": evaluated.elapsed_seconds,
                         "rows": evaluated.rows,
-                        "state_index": evaluated.state_index,
                     });
                     if diagnostic_fits(&row) {
                         runlog.emit(log(Reason::DecisionCandidate).diagnostic(row));

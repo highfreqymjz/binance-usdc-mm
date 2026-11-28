@@ -28,7 +28,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 111;
+pub const STATE_VERSION: u32 = 116;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -332,6 +332,9 @@ pub struct Receipt {
     pub total: i64,
     pub filled: i64,
     pub terminal: bool,
+    /// Exchange transaction time at which the command became effective.
+    /// Absent when the evidence does not establish that boundary.
+    pub effective_ms: Option<u64>,
     pub evidence: String,
 }
 /// An authoritative terminal may precede individual execution notifications.
@@ -399,6 +402,7 @@ pub enum Event {
     /// Full late public trade evidence for statistical reconstruction only.
     HistoricalPublicTrade(crate::facts::PublicTrade),
     Ticker(crate::facts::Ticker),
+    ReferenceTicker(crate::facts::Ticker),
     ServiceRenewed {
         id: u64,
         now_ns: u64,
@@ -665,6 +669,7 @@ pub enum Event {
     },
     Fill {
         order_id: u64,
+        generation: Option<u64>,
         trade: Trade,
     },
     Cash {
@@ -950,6 +955,8 @@ pub struct State {
     pub last_public_trade: Option<crate::facts::PublicTrade>,
     #[serde(deserialize_with = "required_option")]
     pub last_ticker: Option<crate::facts::Ticker>,
+    #[serde(default)]
+    pub last_reference_ticker: Option<crate::facts::Ticker>,
     /// The ledger position agreed with a complete account snapshot and no
     /// trip, timeout, restart or rule change has cast doubt on it since.
     /// Own fills keep it true: they move ledger and account together.
@@ -1275,6 +1282,7 @@ impl State {
             requests,
             last_public_trade: None,
             last_ticker: None,
+            last_reference_ticker: None,
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
             reduce_refusals: 0,
@@ -1987,19 +1995,51 @@ impl State {
         if snapshot.authorization_sha256
             != crate::joint::controller::fingerprint(&self.config.mandate)?
         {
-            return Err("control snapshot was solved under another authorization".into());
+            return Err("control snapshot belongs to another authorization".into());
         }
         if snapshot.expires_ns != model.expires_ns {
             return Err("control snapshot anchors another authorization end".into());
         }
+        if !model.evidence_covered_by(&snapshot.evidence_through) {
+            return Err("control snapshot does not cover the model evidence cut".into());
+        }
+        let operating = self.config.mandate.operating.as_ref()
+            .ok_or("control snapshot without operating authorization")?;
+        let continuation = operating.local_continuation.as_ref().filter(|value| {
+            value.applies(&model.market.parameters_sha256, model.expires_ns, snapshot.published_at_ns)
+        });
+        if snapshot.review_seconds != operating.review_seconds
+            || Some(&snapshot.continuation) != continuation
+        {
+            return Err("control snapshot differs from the authorized local continuation".into());
+        }
         if snapshot.eligibility.statistical_scope_valid
-            && !(model.market.qualification.is_some()
-                && model.execution.qualified_at(snapshot.published_at_ns))
+            && ControlSnapshot::statistical_valid_until(model, &snapshot.continuation, snapshot.published_at_ns)
+                .is_none_or(|until| snapshot.valid_until_ns > until)
         {
             return Err("control snapshot claims unsupported statistical qualification".into());
         }
         Ok(())
     }
+    /// Keep the incumbent while a qualified replacement lacks a usable
+    /// operating publication. Loss of execution qualification can still
+    /// switch the installed model and invalidate the old decision basis.
+    pub fn awaits_local_operating_publication(
+        &self,
+        replacement: &Model,
+        publication: Option<&ControlSnapshot>,
+        now_ns: u64,
+    ) -> bool {
+        self.model.as_ref().is_some_and(|model| model.execution.qualified_at(now_ns))
+            && replacement.execution.qualified_at(now_ns)
+            && self.economic_control(now_ns).is_ok_and(|control| {
+                control.eligibility.statistical_scope_valid
+            })
+            && !publication.is_some_and(|control| {
+                control.covers(now_ns) && control.eligibility.statistical_scope_valid
+            })
+    }
+
     /// Official eligibility and execution safety for a quote, rechecked at
     /// activation and send. Economic action selection belongs to the controller.
     pub(crate) fn check_model_available(&self) -> Result<()> {
@@ -2039,6 +2079,7 @@ impl State {
             .any(|source| source.identified_gap());
         let book_invalid = self.book.invalid.is_some();
         let own = self.own_displayed_index()?.totals.clone();
+        let reference = self.reference_imbalance(now_ns, model.support.maximum_market_age_ns);
         let market = self.market.as_mut().ok_or("market state missing")?;
         market.advance(&model.market, now_ns)?;
         if book_invalid {
@@ -2049,7 +2090,9 @@ impl State {
             market.degrade("identified public history gap");
             return Ok(());
         }
-        market.observe_book(&model.market, &self.book, &own)?;
+        market.observe_book(
+            &model.market, &self.book, &own, reference,
+        )?;
         Ok(())
     }
     /// `ExecutionBelief::condition` on the authoritative order and command
@@ -2078,7 +2121,7 @@ impl State {
     }
     /// The model's calibrated market support (final design §14.3): a post or
     /// amend outside it is `OutOfDomain`.
-    fn support_gate(&self, action: &Action) -> Result<()> {
+    fn support_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         let model = self
             .model
             .as_ref()
@@ -2094,6 +2137,11 @@ impl State {
                 "OutOfDomain: {kind} of {lots} lots outside the model support"
             ));
         }
+        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
+            && self.reference_imbalance(now_ns, support.maximum_market_age_ns).is_none()
+        {
+            return Err("BTCUSDT reference ticker outside the model freshness".into());
+        }
         let touch = self.external_touch()?;
         let spread = touch.spread_ticks();
         if spread < support.minimum_spread_ticks || spread > support.maximum_spread_ticks {
@@ -2104,8 +2152,30 @@ impl State {
         }
         Ok(())
     }
+    /// Fresh BTCUSDT futures top-of-book quantity imbalance.
+    pub fn reference_imbalance(&self, now_ns: u64, maximum_age_ns: u64) -> Option<f64> {
+        use crate::input::PublicStream;
+        let (ticker, stream) = if self.config.contract.identity.instrument == "BTCUSDT" {
+            (self.last_ticker.as_ref()?, PublicStream::BookTicker)
+        } else {
+            (self.last_reference_ticker.as_ref()?, PublicStream::ReferenceBookTicker)
+        };
+        let cursor = self.public_sources.get(stream.source())?;
+        if cursor.identified_gap() || cursor.last_receive_ns != ticker.receive_ns {
+            return None;
+        }
+        if now_ns.checked_sub(ticker.receive_ns)? > maximum_age_ns
+            || ticker.bid_quantity <= 0 || ticker.ask_quantity <= 0
+        {
+            return None;
+        }
+        let bid = ticker.bid_quantity as f64;
+        let ask = ticker.ask_quantity as f64;
+        Some((bid - ask) / (bid + ask))
+    }
+
     /// The external touch of the canonical book at the latest official mark.
-    fn external_touch(&self) -> Result<Touch> {
+    pub fn external_touch(&self) -> Result<Touch> {
         let units = self.config.contract.units();
         let mark = self
             .official_mark
@@ -2138,11 +2208,13 @@ impl State {
                 return Err(format!("canonical {name} outside the model freshness"));
             }
         }
-        if let Some(formed) = self.model_since_ns
-            && (now_ns.saturating_sub(formed) as f64 / 1e9) < model.market.memory_warmup_seconds
+        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
+            && self.reference_imbalance(now_ns, age).is_none()
         {
-            return Err("market memory still warming up from rest".into());
+            return Err("BTCUSDT reference ticker outside the model freshness".into());
         }
+        let memory_error_by_decay = model.market.memory_error_at(self.model_since_ns, now_ns)?;
+        model.market.validate_memory_tolerance(&memory_error_by_decay)?;
         let touch = self.external_touch()?;
         let spread = touch.spread_ticks();
         let support = &model.support;
@@ -2155,18 +2227,11 @@ impl State {
         }
         let mut memory = market.memory.clone();
         memory.advance(&model.market.parameters, model.model_time(now_ns)?)?;
-        let imbalance_index = model
-            .market
-            .features
-            .iter()
-            .position(|f| matches!(f, crate::control::model::MarketFeature::DepthImbalance { .. }))
-            .ok_or("market law has no depth imbalance covariate")?;
-        let imbalance = market.features[imbalance_index];
         if self.ledger.position % units.lot != 0 {
             return Err("position is not a lot multiple".into());
         }
         let inventory_lots = self.ledger.position / units.lot;
-        if inventory_lots.abs() > support.maximum_inventory_lots {
+        if inventory_lots.unsigned_abs() > support.maximum_inventory_lots as u64 {
             return Err("inventory outside the model support".into());
         }
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
@@ -2177,18 +2242,14 @@ impl State {
             .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
             .ok_or("no eligible official fee schedule")?;
         let maker_fee_rate = fee.maker_fee_millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
-        // Legal new lots per side: the venue's LOT_SIZE and MIN_NOTIONAL at
-        // the touch, the model support, the mandate's reachable exposure and
-        // the account's free margin. None when the side may not add risk.
+        // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = self.reachable_inventory()?;
         let margin_lots = self.margin_headroom_lots(now_ns, touch.mark_ticks * units.tick)?;
-        let legal = |side: i8| -> Result<Option<(i64, i64)>> {
+        let legal = |side: i8| -> Result<Option<i64>> {
             if !self.config.mandate.allows_side(i64::from(side)) {
                 return Ok(None);
             }
-            let price = if side > 0 { touch.bid_ticks } else { touch.ask_ticks } * units.tick;
             let limits = &contract.limits;
-            let min_lots = contract.minimum_post_lots(price)?;
             let mut max_lots = (limits.max_quantity / units.lot).min(support.maximum_order_lots);
             // Reachable exposure within the mandate and the support.
             let reach = if side > 0 {
@@ -2211,10 +2272,7 @@ impl State {
             if let Some(margin) = margin_lots {
                 max_lots = max_lots.min(margin);
             }
-            if max_lots <= 0 || (!identification_only && max_lots < min_lots) {
-                return Ok(None);
-            }
-            Ok(Some((min_lots, max_lots)))
+            Ok(Some(max_lots.max(0)))
         };
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
@@ -2259,9 +2317,10 @@ impl State {
             tick_atoms: units.tick,
             lot_atoms: units.lot,
             memory_h: memory.h.clone(),
+            memory_error_by_decay,
             features: market.features.clone(),
-            imbalance,
             orders: self.execution.orders.values().cloned().collect(),
+            pending_execution: self.pending_commands().next().is_some() || self.has_unsettled_terminal_reports(),
             bid_lots,
             ask_lots,
             amend_allowed: contract.capabilities.amend_loses_priority,
@@ -2320,15 +2379,25 @@ impl State {
             crate::control::select::identify(
                 &inputs, model, self.decision_basis_sha256(true, now_ns)?, review,
                 |plan| {
-                    let [command] = plan.commands.as_slice() else { return Ok(false); };
-                    Ok(self.quote_gate(&command.action, now_ns).is_ok()
-                        && self.identification_admits(plan, now_ns)?)
+                    let [command] = plan.commands.as_slice() else { return Ok(None); };
+                    if self.quote_gate(&command.action, now_ns).is_err() {
+                        return Ok(None);
+                    }
+                    self.admitted_identification_reserve(plan, now_ns)
                 },
             )?
         } else {
-            let control = self.control.as_ref().ok_or("no control snapshot")?;
-            self.check_control_contract(control)?;
-            crate::control::select::decide(&inputs, model, control)?
+            let control = self.economic_control(now_ns)?;
+            crate::control::select::decide(&inputs, model, crate::control::select::EconomicInputs {
+                continuation: &control.continuation,
+                constraints: &control.constraints,
+                basis_sha256: control.sha256()?,
+                review_seconds: control.review_seconds,
+                valid_until_ns: control.valid_until_ns,
+            }, |action| {
+                self.passive_quote_eligibility(action, now_ns)?;
+                self.price_band_gate(action, now_ns)
+            })?
         };
         let review_ns = decision.review_ns.min(model.expires_ns);
         let mut plan = Plan::default();
@@ -2342,7 +2411,7 @@ impl State {
             } else {
                 !chosen.candidate.risk_increasing
                     || model.execution.qualified_at(now_ns)
-                        && self.control.as_ref().is_some_and(|control| control.eligibility.allows_economic_action())
+                        && self.economic_control(now_ns).is_ok_and(|control| control.eligibility.allows_economic_action())
                         && self.preview_plan(&chosen.candidate.plan, now_ns, review_ns)
                             .is_ok_and(|projected| projected.operating_risk_status(now_ns).refusal().is_none())
             };
@@ -2371,11 +2440,26 @@ impl State {
     }
     pub fn active_identification_scope(&self, now_ns: u64) -> Option<&crate::risk::IdentificationScope> {
         let model = self.model.as_ref()?;
+        let continuation = self.config.mandate.operating.as_ref()
+            .and_then(|authorization| authorization.local_continuation.as_ref());
+        let ready = continuation.is_some_and(|value| {
+            value.applies(&model.market.parameters_sha256, model.expires_ns, now_ns)
+                && model.execution.has_live_fill_evidence(now_ns)
+                && value.covers_command_paths(now_ns)
+        });
         self.config.mandate.identification.as_ref().filter(|scope| {
-            !model.execution.qualified_at(now_ns)
+            !ready
                 && now_ns < scope.expires_ns.min(model.expires_ns)
                 && self.config.mandate.experiment_loss_product_atoms > 0
         })
+    }
+
+    fn economic_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
+        let control = self.control.as_deref().ok_or("Unknown: no published local continuation evidence")?;
+        if !control.covers(now_ns) {
+            return Err("Unknown: local operating publication expired or not yet active".into());
+        }
+        Ok(control)
     }
 
     pub(crate) fn decision_basis_sha256(&self, identification: bool, now_ns: u64) -> Result<String> {
@@ -2383,30 +2467,30 @@ impl State {
             self.active_identification_scope(now_ns).ok_or("identification scope is inactive")?;
             crate::joint::controller::fingerprint(&self.config.mandate)
         } else {
-            let control = self.control.as_ref().ok_or("decision without a control snapshot")?;
-            if !control.covers(now_ns) {
-                return Err("control snapshot outside its validity".into());
-            }
-            control.sha256()
+            self.economic_control(now_ns)?.sha256()
         }
     }
     /// Whether the independent identification authorization admits `plan`:
     /// one post of the venue's smallest legal size while the execution law
     /// is not identified, inside the scope and funded by the experiment budget.
     fn identification_admits(&self, plan: &Plan, now_ns: u64) -> Result<bool> {
+        Ok(self.admitted_identification_reserve(plan, now_ns)?.is_some())
+    }
+
+    fn admitted_identification_reserve(&self, plan: &Plan, now_ns: u64) -> Result<Option<i128>> {
         if self.active_identification_scope(now_ns).is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let [command] = plan.commands.as_slice() else {
-            return Ok(false);
+            return Ok(None);
         };
         let Action::Post { price, lots, .. } = &command.action else {
-            return Ok(false);
+            return Ok(None);
         };
         let contract = &self.config.contract;
         let (price_atoms, quantity) = self.units(*price, *lots)?;
         if *lots != contract.minimum_post_lots(price_atoms)? {
-            return Ok(false);
+            return Ok(None);
         }
         let reserve = self.identification_reserve(price_atoms, quantity, now_ns)?;
         let mut safety = self.safety.clone();
@@ -2419,7 +2503,7 @@ impl State {
                 margin: 0,
             },
         )?;
-        Ok(safety.check_budget(&self.config.mandate).is_ok())
+        Ok(safety.check_budget(&self.config.mandate).is_ok().then_some(reserve))
     }
     /// Worst-case cost of an identification order: its notional at the
     /// contract's exit reserve plus the Maker and Taker fees it can incur.
@@ -2446,6 +2530,8 @@ impl State {
                 && self.active_identification_scope(now_ns).is_none_or(|scope| {
                     record.review_ns > now_ns.saturating_add(scope.review_ns).min(scope.expires_ns)
                 })
+            || !record.decision.identification
+                && record.review_ns > self.economic_control(now_ns)?.valid_until_ns
             || record.review_ns <= now_ns
             || record.review_ns > model.expires_ns
             || record.execution_signature != self.execution_signature()?
@@ -2524,8 +2610,7 @@ impl State {
                         {
                             return Err("economic decision exceeds its execution qualification".into());
                         }
-                        if let Some(refusal) = self.control.as_ref()
-                            .ok_or("economic decision without a control snapshot")?.eligibility.refusal()
+                        if let Some(refusal) = self.economic_control(now_ns)?.eligibility.refusal()
                         {
                             return Err(format!("economic action without eligibility: {refusal}"));
                         }
@@ -2573,7 +2658,7 @@ impl State {
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
-            self.support_gate(action)?;
+            self.support_gate(action, now_ns)?;
             self.authority_rate_gate(now_ns)?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
@@ -2977,6 +3062,9 @@ impl State {
             Action::Post { .. } | Action::Amend { .. } => {}
         }
         self.check_intent_model(intent, now_ns)?;
+        let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
+        let memory_error_by_decay = model.market.memory_error_at(self.model_since_ns, now_ns)?;
+        model.market.validate_memory_tolerance(&memory_error_by_decay)?;
         self.check_live_operating_commitment(intent, now_ns)?;
         self.check_risk(now_ns)?;
         self.quote_gate(action, now_ns)?;
@@ -3046,15 +3134,14 @@ impl State {
             return Err("Maker intent lacks a decision certificate".into());
         };
         if !certificate.identification {
-            if !self.model.as_ref().is_some_and(|model| model.execution.qualified_at(now_ns)) {
+            if !self.model.as_ref().is_some_and(|model| {
+                model.execution.qualified_at(now_ns) && model.execution.has_live_fill_evidence(now_ns)
+            }) {
                 return Err("operating execution qualification is absent or expired".into());
             }
             // Ordinary operating risk: the snapshot's eligibility must still
             // hold and be the one the decision was taken under.
-            let control = self
-                .control
-                .as_ref()
-                .ok_or("operating intent lacks its control snapshot")?;
+            let control = self.economic_control(now_ns)?;
             if control.sha256()? != certificate.basis_sha256 {
                 return Err("operating intent was decided under another control snapshot".into());
             }
@@ -3152,6 +3239,7 @@ impl State {
         Ok(intent
             .expires_ns
             .min(self.risk_send_deadline_ns()?)
+            .min(certificate.expires_ns)
             .min(record.review_ns))
     }
     pub fn safety_sendable(&self, command_id: u64, now: u64) -> bool {
@@ -4328,13 +4416,15 @@ impl State {
                             }
                             Event::Ticker(ticker.clone())
                         }
+                        Fact::ReferenceTicker(ticker) => Event::ReferenceTicker(ticker.clone()),
                         Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
                         Fact::BookDelta(d) => Event::BookDelta(d.clone()),
                         Fact::BookInvalid(reason) => Event::BookInvalid {
                             reason: reason.clone(),
                         },
-                        Fact::Fill { order_id, trade } => Event::Fill {
+                        Fact::Fill { order_id, generation, trade } => Event::Fill {
                             order_id: *order_id,
+                            generation: *generation,
                             trade: trade.clone(),
                         },
                         Fact::Receipt(r) => Event::Receipt(r.clone()),
@@ -4586,6 +4676,16 @@ impl State {
                 // Kept in the WAL for conditional reconstruction; never
                 // replace the latest causally available market trade.
             }
+            Event::ReferenceTicker(ticker) => {
+                if ticker.bid <= 0 || ticker.ask <= ticker.bid
+                    || ticker.bid_quantity <= 0 || ticker.ask_quantity <= 0
+                    || self.last_reference_ticker.as_ref().is_some_and(|old| old.receive_ns > ticker.receive_ns)
+                {
+                    return Err("invalid or backward BTCUSDT reference ticker".into());
+                }
+                self.clock(ticker.receive_ns)?;
+                self.last_reference_ticker = Some(ticker.clone());
+            }
             Event::Ticker(ticker) => {
                 self.clock(ticker.receive_ns)?;
                 if self
@@ -4646,16 +4746,17 @@ impl State {
                 let mut formed_ns = *now_ns;
                 if let Some(carried) = self.carried_memory.take()
                     && carried.matches(&model.market)
-                    && carried.at_ns <= *now_ns
+                    && carried.at_ns == *now_ns
+                    && carried.last_trade_receive_ns == self.last_public_trade.as_ref().map(|trade| trade.receive_ns)
                 {
-                    // Same basis: the memory carries over and decays to now.
+                    // Reuse only at the same cut. There is no filter for trades
+                    // between retirement and a later installation.
                     let time = model.model_time(carried.at_ns)?;
                     market.memory = crate::joint::hawkes::Memory::from_state(
                         &model.market.parameters,
                         time,
                         carried.h,
                     )?;
-                    market.advance(&model.market, *now_ns)?;
                     market.trades = carried.trades;
                     market.last_trade_receive_ns = carried.last_trade_receive_ns;
                     formed_ns = carried.formed_ns.min(*now_ns);
@@ -4676,8 +4777,14 @@ impl State {
             Event::InstallControl { snapshot, now_ns } => {
                 self.clock(*now_ns)?;
                 self.check_control_contract(snapshot)?;
-                if !snapshot.covers(*now_ns) {
-                    return Err("control snapshot is not valid at installation".into());
+                if !snapshot.covers(*now_ns)
+                    || snapshot.evidence_through.sequence > self.sequence
+                    || self.control.as_ref().is_some_and(|installed| {
+                        snapshot.published_at_ns <= installed.published_at_ns
+                            || snapshot.evidence_through.sequence < installed.evidence_through.sequence
+                    })
+                {
+                    return Err("control snapshot is stale or uncommitted".into());
                 }
                 self.control = Some(Arc::from(snapshot.clone()));
                 self.last_decision = None;
@@ -4689,21 +4796,20 @@ impl State {
                     return Err("model switch requires a healthy epoch".into());
                 }
                 let previous = self.model.as_ref().ok_or("model switch lacks an installed model")?;
+                if self.awaits_local_operating_publication(model, snapshot.as_deref(), *now_ns) {
+                    return Err("qualified replacement awaits local operating evidence".into());
+                }
                 if let Some(snapshot) = snapshot {
                     self.check_control_binding(model, snapshot)?;
                     if !snapshot.covers(*now_ns)
                         || snapshot.evidence_through.sequence > self.sequence
                         || self.control.as_ref().is_some_and(|installed| {
-                            snapshot.published_at_ns <= installed.published_at_ns
+                            snapshot.published_at_ns < installed.published_at_ns
                                 || snapshot.evidence_through.sequence < installed.evidence_through.sequence
                         })
                     {
                         return Err("model switch snapshot is stale or uncommitted".into());
                     }
-                } else if previous.execution.qualified_at(*now_ns)
-                    && model.execution.qualified_at(*now_ns)
-                {
-                    return Err("qualified model replacement requires its current snapshot".into());
                 }
                 let previous_law = &previous.market;
                 let law = &model.market;
@@ -5188,7 +5294,47 @@ impl State {
                 {
                     return Err("receipt acquisition precedes its durable attempt".into());
                 }
-                if intent.receipt.as_ref() == Some(receipt) {
+                if intent.receipt.as_ref() == Some(receipt)
+                    && intent.resolved_evidence.is_some()
+                {
+                    return Ok(());
+                }
+                if intent.status == CommandStatus::Confirmed {
+                    let Action::Amend { key, new_generation, total_lots, .. } = &intent.command.action else {
+                        return Err("only a confirmed amendment can receive later evidence".into());
+                    };
+                    let prior = intent.receipt.as_ref().ok_or("confirmed command lacks receipt")?;
+                    let expected_total = total_lots
+                        .checked_mul(self.config.contract.units().lot)
+                        .ok_or("receipt quantity overflow")?;
+                    let order = self.orders.get(&key.id).ok_or("receipt order absent")?;
+                    if receipt.evidence.trim().is_empty()
+                        || receipt.outcome != ReceiptOutcome::Accepted
+                        || prior.outcome != ReceiptOutcome::Accepted
+                        || receipt.total != expected_total
+                        || prior.total != receipt.total
+                        || receipt.terminal != prior.terminal
+                        || receipt.effective_ms.is_none()
+                        || prior.effective_ms.is_some_and(|time| Some(time) != receipt.effective_ms)
+                        || order.generation != *new_generation
+                        || key.generation >= order.generation
+                        || receipt.filled < prior.filled
+                    {
+                        return Err("later amendment evidence conflicts with confirmed command".into());
+                    }
+                    if receipt.filled > order.order.filled {
+                        let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
+                        item.receipt = Some(receipt.clone());
+                        item.resolved_evidence = Some(receipt.evidence.clone());
+                        self.position_confirmed = false;
+                        self.health = None;
+                        self.safety.health = None;
+                        self.halted.insert("account_refresh_required".into());
+                        return Ok(());
+                    }
+                    let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
+                    item.receipt = Some(receipt.clone());
+                    item.resolved_evidence = Some(receipt.evidence.clone());
                     return Ok(());
                 }
                 if !matches!(
@@ -5198,8 +5344,53 @@ impl State {
                 {
                     return Err("receipt lacks attempt or authoritative evidence".into());
                 }
+                if receipt.effective_ms.is_some()
+                    && (!matches!(intent.command.action, Action::Amend { .. })
+                        || receipt.outcome != ReceiptOutcome::Accepted)
+                {
+                    return Err("effective time belongs only to an accepted amendment".into());
+                }
                 let id = Self::target(&intent.command)?;
+                let booked_filled = self
+                    .orders
+                    .get(&id)
+                    .ok_or("receipt order absent")?
+                    .order
+                    .filled;
+                if receipt.filled > booked_filled {
+                    let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
+                    if let Some(prior) = item.receipt.as_mut() {
+                        if prior.command_id != receipt.command_id
+                            || prior.outcome != receipt.outcome
+                            || prior.total != receipt.total
+                            || prior.effective_ms.is_some()
+                                && receipt.effective_ms.is_some()
+                                && prior.effective_ms != receipt.effective_ms
+                            || prior.filled > receipt.filled
+                        {
+                            return Err("conflicting deferred command receipt".into());
+                        }
+                        prior.filled = receipt.filled;
+                        prior.terminal |= receipt.terminal;
+                        prior.effective_ms = prior.effective_ms.or(receipt.effective_ms);
+                        prior.evidence = receipt.evidence.clone();
+                    } else {
+                        item.receipt = Some(receipt.clone());
+                    }
+                    self.position_confirmed = false;
+                    self.health = None;
+                    self.safety.health = None;
+                    self.halted.insert("account_refresh_required".into());
+                    return Ok(());
+                }
                 let order = self.orders.get_mut(&id).ok_or("receipt order absent")?;
+                let order_key = match &intent.command.action {
+                    Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => Some(key),
+                    Action::Reduce { .. } => None,
+                };
+                if order_key.is_some_and(|key| key.generation != order.generation) {
+                    return Err("receipt targets a stale order generation".into());
+                }
                 if receipt.outcome == ReceiptOutcome::Accepted {
                     let expected_total = match &intent.command.action {
                         Action::Post { lots, .. } | Action::Reduce { lots, .. } => lots
@@ -5216,9 +5407,11 @@ impl State {
                     if matches!(intent.command.action, Action::Cancel { .. }) && !receipt.terminal {
                         return Err("cancel receipt is not terminal".into());
                     }
+                    let cumulative_filled = order.order.filled.max(receipt.filled);
+                    let terminal = receipt.terminal || cumulative_filled == receipt.total;
                     order
                         .order
-                        .reconcile(receipt.total, receipt.filled, receipt.terminal)?;
+                        .reconcile(receipt.total, cumulative_filled, terminal)?;
                     if let Action::Amend {
                         new_generation,
                         price,
@@ -5249,7 +5442,8 @@ impl State {
                     // This confirms the command's cancellation effect, without
                     // installing its requested price, total or new generation.
                     // reconcile requires every individual execution to be booked.
-                    order.order.reconcile(receipt.total, receipt.filled, true)?;
+                    let cumulative_filled = order.order.filled.max(receipt.filled);
+                    order.order.reconcile(receipt.total, cumulative_filled, true)?;
                     order.price = intent
                         .previous_price
                         .ok_or("amendment cancellation lacks original price")?;
@@ -5278,7 +5472,8 @@ impl State {
                         order.price = price;
                     }
                     if receipt.terminal {
-                        order.order.reconcile(receipt.total, receipt.filled, true)?;
+                        let cumulative_filled = order.order.filled.max(receipt.filled);
+                        order.order.reconcile(receipt.total, cumulative_filled, true)?;
                     }
                 }
                 self.refresh_order_indexes(id);
@@ -5369,7 +5564,7 @@ impl State {
                     self.safety.emergency_reason = Some(REDUCE_REFUSED_HALT.into());
                 }
             }
-            Event::Fill { order_id, trade } => {
+            Event::Fill { order_id, generation, trade } => {
                 let order = self.orders.get_mut(order_id).ok_or("orphan execution")?;
                 if trade.side != order.order.side {
                     return Err("execution side mismatch".into());
@@ -5382,7 +5577,25 @@ impl State {
                 }
                 self.health = None;
                 self.safety.health = None;
+                if generation.is_none() {
+                    self.position_confirmed = false;
+                    self.halted.insert("account_refresh_required".into());
+                }
                 self.settle_terminal_after_fact(*order_id, joint_frame)?;
+                let deferred: Vec<_> = self
+                    .commands
+                    .iter()
+                    .filter_map(|(command_id, intent)| {
+                        let receipt = intent.receipt.as_ref()?;
+                        (intent.resolved_evidence.is_none()
+                            && Self::target(&intent.command).ok() == Some(*order_id)
+                            && receipt.filled <= self.orders.get(order_id)?.order.filled)
+                            .then(|| (*command_id, receipt.clone()))
+                    })
+                    .collect();
+                for (_, receipt) in deferred {
+                    self.apply_inner(&Event::Receipt(receipt))?;
+                }
             }
             Event::Cash {
                 id,
@@ -5796,7 +6009,7 @@ fn timed_fact(fact: &mut serde_json::Value) -> Option<&mut Object> {
     let (tag, body) = object.iter_mut().next()?;
     matches!(
         tag.as_str(),
-        "OfficialMark" | "ReferencePrice" | "PublicTrade" | "Ticker" | "BookSnapshot" | "BookDelta"
+        "OfficialMark" | "ReferencePrice" | "PublicTrade" | "Ticker" | "ReferenceTicker" | "BookSnapshot" | "BookDelta"
     )
     .then(|| body.as_object_mut())
     .flatten()
@@ -6689,6 +6902,7 @@ impl Engine {
                 | Event::PublicTrade(_)
                 | Event::HistoricalPublicTrade(_)
                 | Event::Ticker(_)
+                | Event::ReferenceTicker(_)
                 | Event::BookSnapshot(_)
                 | Event::BookDelta(_)
                 | Event::HealthSystem { .. } => true,
@@ -6726,6 +6940,7 @@ impl Engine {
                             | Fact::PublicTrade(_)
                             | Fact::HistoricalPublicTrade(_)
                             | Fact::Ticker(_)
+                            | Fact::ReferenceTicker(_)
                             | Fact::BookSnapshot(_)
                             | Fact::BookDelta(_)
                     )
@@ -6759,6 +6974,7 @@ impl Engine {
             | Event::PublicTrade(_)
             | Event::HistoricalPublicTrade(_)
             | Event::Ticker(_)
+                | Event::ReferenceTicker(_)
             | Event::BookSnapshot(_)
             | Event::BookDelta(_) => Class::Routine,
             _ => Class::Safety,

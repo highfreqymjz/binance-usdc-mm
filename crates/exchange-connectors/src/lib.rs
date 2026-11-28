@@ -72,10 +72,11 @@ impl Venue {
     ) -> Result<Vec<(&'static str, String)>> {
         validate_symbol(symbol)?;
         let s = symbol.to_ascii_lowercase();
+        let reference = if s == "btcusdt" { "" } else { "/btcusdt@bookTicker" };
         Ok(vec![
             (
                 self.websocket_host(env),
-                format!("/public/stream?streams={s}@depth@100ms/{s}@bookTicker"),
+                format!("/public/stream?streams={s}@depth@100ms/{s}@bookTicker{reference}"),
             ),
             (
                 self.websocket_host(env),

@@ -122,6 +122,7 @@ def control_evidence(status):
         "market_trades": status.get("market_trades"),
         "control_sha256": status.get("control_sha256"),
         "control_valid_until_ns": status.get("control_valid_until_ns"),
+        "control_continuation_evidence_sha256": status.get("control_continuation_evidence_sha256"),
         "control_eligibility": status.get("control_eligibility"),
         "control_constraints": status.get("control_constraints"),
         "semantic": status.get("semantic"),
@@ -155,9 +156,7 @@ def main():
     parser.add_argument("--require-decision", action="store_true",
                         help="require at least one completed decision in the window")
     parser.add_argument("--require-control", action="store_true",
-                        help="require an installed control snapshot (an account Shadow or Real: a public "
-                             "Shadow has no official fee schedule, so its Learner publishes the model "
-                             "but refuses to solve a snapshot)")
+                        help="require an installed control publication with current local continuation evidence")
     parser.add_argument("--seconds", type=int, help="observation window in seconds (default: 20)")
     args = parser.parse_args()
     if args.compare_reports is not None:
@@ -277,8 +276,8 @@ def main():
         control = report["control"]
         if control["model_fault"] or control["model_unavailable"] or control["model_sha256"] is None:
             raise ValueError("model unavailable; inspect model fields and the Learner's control-learner.json")
-        if args.require_control and control["control_sha256"] is None:
-            raise ValueError("no control snapshot installed; inspect control-learner.json and model_lifecycle.json")
+        if args.require_control and not control["control_continuation_evidence_sha256"]:
+            raise ValueError("no current local continuation installed; inspect control-learner.json and model_lifecycle.json")
         report["result"] = "observed_progress"
         if args.require_decision and not metrics["decisions"]:
             raise ValueError("no completed decision in the observation window")

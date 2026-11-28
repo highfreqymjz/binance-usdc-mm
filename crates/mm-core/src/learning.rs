@@ -167,7 +167,8 @@ fn records_with(
                     "kind": "control_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
                     "snapshot_sha256": snapshot.sha256().ok(), "model_sha256": snapshot.model_sha256,
                     "evidence_through": snapshot.evidence_through, "constraints": snapshot.constraints,
-                    "eligibility": snapshot.eligibility, "gain": snapshot.gain,
+                    "eligibility": snapshot.eligibility,
+                    "continuation_evidence_sha256": snapshot.continuation.evidence_sha256,
                 }));
             }
         }
@@ -182,7 +183,7 @@ fn records_with(
         Event::MarketRecovered { now_ns } => out.push(json!({
             "kind": "market_recovered", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
         })),
-        Event::Fill { order_id, trade } => {
+        Event::Fill { order_id, trade, .. } => {
             fill_records(before, after, *order_id, trade.id, None, false, pending, &mut out)
         }
         Event::Cash { id, .. } => cash_record(before, after, id, None, None, &mut out),
@@ -195,7 +196,7 @@ fn records_with(
             let mut seen_cash = std::collections::BTreeSet::new();
             for fact in &frame.facts {
                 match fact {
-                    Fact::Fill { order_id, trade } if seen_trades.insert(trade.id) => {
+                    Fact::Fill { order_id, trade, .. } if seen_trades.insert(trade.id) => {
                         fill_records(
                             before,
                             after,
@@ -218,17 +219,6 @@ fn records_with(
                         );
                     }
                     Fact::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
-                    // The public aggregate trade as the execution belief saw
-                    // it: the queue-ahead enclosures before and after it are
-                    // the Learner's service-fraction evidence.
-                    Fact::PublicTrade(trade) if !before.execution.orders.is_empty() => {
-                        out.push(json!({
-                            "kind": "public_trade_service", "seq": seq, "clock_ns": clock,
-                            "receive_ns": frame.receive_ns, "trade": trade,
-                            "orders_before": before.execution.orders,
-                            "orders_after": after.execution.orders,
-                        }));
-                    }
                     _ => {}
                 }
             }
@@ -287,7 +277,7 @@ fn records_with(
             "clock_ns": clock,
             "order_id": id,
             "order": order,
-            "belief": after.execution.orders.get(id),
+            "belief": after.execution.orders.get(&crate::joint::control::OrderKey { id: *id, generation: order.generation }),
         }));
     }
     out
@@ -361,7 +351,7 @@ fn fill_records(
         "mark_before": before.official_mark,
         // The queue-ahead enclosure the belief held just before the fill:
         // the Learner's evidence for the FIFO service model.
-        "belief_before": before.execution.orders.get(&order_id),
+        "belief_before": before.orders.get(&order_id).and_then(|order| before.execution.orders.get(&crate::joint::control::OrderKey { id: order_id, generation: order.generation })),
     }));
     if previous.is_some() {
         return;

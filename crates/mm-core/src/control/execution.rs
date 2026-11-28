@@ -8,6 +8,7 @@
 use super::interval::Interval;
 use crate::Result;
 use crate::facts::Book;
+use crate::joint::control::OrderKey;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -23,7 +24,6 @@ pub struct OrderBelief {
     pub remaining_lots: i64,
     /// External lots ahead of the order at its price: an enclosure.
     pub queue_ahead_lots: Option<Interval>,
-    #[serde(default)]
     pub filled_lots: i64,
     /// The order is confirmed resting at the venue (a placement that is
     /// still pending or unknown is reachable exposure, not a resting quote).
@@ -37,8 +37,33 @@ pub struct OrderBelief {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBelief {
-    pub orders: BTreeMap<u64, OrderBelief>,
+    #[serde(with = "order_beliefs")]
+    pub orders: BTreeMap<OrderKey, OrderBelief>,
     pub updated_ns: u64,
+}
+
+mod order_beliefs {
+    use super::{OrderBelief, OrderKey};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(orders: &BTreeMap<OrderKey, OrderBelief>, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        orders.values().collect::<Vec<_>>().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<OrderKey, OrderBelief>, D::Error>
+    where D: Deserializer<'de> {
+        let values = Vec::<OrderBelief>::deserialize(deserializer)?;
+        let mut orders = BTreeMap::new();
+        for order in values {
+            let key = OrderKey { id: order.order_id, generation: order.generation };
+            if orders.insert(key, order).is_some() {
+                return Err(serde::de::Error::custom("duplicate execution order generation"));
+            }
+        }
+        Ok(orders)
+    }
 }
 
 /// The authoritative order facts the belief is conditioned on, read from
@@ -71,6 +96,7 @@ impl ExecutionBelief {
             return Err("invalid units".into());
         }
         let mut seen = std::collections::BTreeSet::new();
+        let mut unresolved_ids = std::collections::BTreeSet::new();
         for fact in facts {
             if fact.price_atoms <= 0
                 || fact.price_atoms % tick != 0
@@ -82,7 +108,11 @@ impl ExecutionBelief {
             {
                 return Err("order fact off tick or lot".into());
             }
-            seen.insert(fact.order_id);
+            let key = OrderKey { id: fact.order_id, generation: fact.generation };
+            seen.insert(key.clone());
+            if fact.command_pending {
+                unresolved_ids.insert(fact.order_id);
+            }
             let price_ticks = fact.price_atoms / tick;
             let remaining_lots = fact.remaining_atoms / lot;
             let displayed = covered_depth_lots(book, fact.side, fact.price_atoms, lot);
@@ -90,7 +120,7 @@ impl ExecutionBelief {
             // The public book cannot identify the order's exact priority.
             let ahead = displayed.map(|lots| Interval::new(0.0, lots as f64)).transpose()?;
             self.orders.insert(
-                fact.order_id,
+                key,
                 OrderBelief {
                     order_id: fact.order_id,
                     generation: fact.generation,
@@ -105,7 +135,7 @@ impl ExecutionBelief {
                 },
             );
         }
-        self.orders.retain(|id, _| seen.contains(id));
+        self.orders.retain(|key, _| seen.contains(key) || unresolved_ids.contains(&key.id));
         self.updated_ns = now_ns;
         Ok(())
     }

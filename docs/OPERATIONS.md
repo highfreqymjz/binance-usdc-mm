@@ -2,13 +2,13 @@
 
 本页记录操作与核账流程，目标数学及生产行为统一遵守[最终设计](FINAL_SYSTEM_DESIGN.md) §11–13。具体 CLI/服务操作须与已安装版本核对；源码基线和未完成事项见[实现状态](IMPLEMENTATION_STATUS.md)。现有依赖 WAL 的恢复尚未迁移前，不得删除其输入。
 
-**启动与预热。** 核对构建身份、账户授权、时钟、合约规则、请求额度、逐仓单向 5× 设置与实际费率。读取当前持久状态，获取盘口快照并桥接增量，核对仓位、活动订单、未决意图和私有成交。Trader 从 Core 检查点与 WAL 恢复已安装的模型与控制快照、最近决策和市场记忆形成时刻；Learner 从自己的检查点恢复市场样本、执行统计、已完成证据窗口与乘子。准备度按模块判定：市场律由公共 Learner 的现任候选资格给出，执行律以真实自身订单识别，快照资格四项随发布，Trader 在覆盖缺口后等待 `minimum_warmup_trades` 笔成交和市场律声明的预热时长。公共 Shadow 不发送；Real 自身参数未知时仅允许独立授权且风险有界的识别单。策略覆盖、事实新鲜度或授权不足时关闭相关新增风险。
+**启动与预热。** 核对构建身份、账户授权、时钟、合约规则、请求额度、逐仓单向 5× 设置与实际费率。读取当前持久状态，获取盘口快照并桥接增量，核对仓位、活动订单、未决意图和私有成交。Trader 从 Core 检查点与 WAL 恢复已安装的模型与控制快照、最近决策和市场记忆形成时刻；Learner 从自己的检查点恢复市场样本、执行统计、已完成证据窗口与乘子。准备度按模块判定：市场律由公共 Learner 的现任候选资格给出，执行律以真实自身订单识别，快照资格四项随发布，Trader 在覆盖缺口后按新形成切面核对绝对初始记忆上界，将其衰减残余传播到当前决策。公共 Shadow 不发送；Real 自身参数未知时仅允许独立授权且风险有界的识别单。策略覆盖、事实新鲜度或授权不足时关闭相关新增风险。
 
-**运行。** Trader 持续提交真实事实，每个事件后在当前快照下决策：`control_inputs` 从已提交事实构造外部触价、推进到当下的 Hawkes 记忆、协变量、自身订单信念、双边合法手数（LOT_SIZE、MIN_NOTIONAL、支持域、授权敞口、可用保证金）、可用官方费率、资本占用、请求余量、下一次 Funding 与剩余授权时长；`select::decide` 生成主动集（基准 Keep、每笔可撤单、每侧 join/improve/behind 价位 × 最小/最大/归零/现任手数的 Post、现任单改价），对每个候选用局部核算一步转移行，按 E[r − gτ + H_T(t′,s′)] − H_T(t,s) 得到向量值并按乘子标量化；分值下界超过基准上界的候选中取下界最高者，没有时若有候选上界仍高于基准则返回 Unknown，否则选基准。复核期限取复核时长、剩余授权和下一次 Funding 结算中最早者。决策作为 Core 事件 `Decision` 持久化，证书绑定模型、快照、决策指纹、状态序号、执行签名和期限；增险候选只有在快照资格允许经济动作或识别授权准入时才准备命令。Keep/Unknown 时若独立风险检查不再接受活动单的可达敞口，按生命周期的 `cancel_ttl_ns` 排定保护撤单。Shadow 禁止发送；Real 使用独立授权、租约、watchdog 与交易所撤单保护。
+**现有版本的运行诊断。** 以下描述当前源码中的逐事件评价，供排障和读旧日志使用。目标版本的求值触发、候选生成与排序见[最终设计](FINAL_SYSTEM_DESIGN.md) §9、§14.2。当前 Trader 持续提交真实事实，并在已安装快照下评价候选：`control_inputs` 从已提交事实构造外部触价、推进到当下的 Hawkes 记忆、协变量、自身订单信念、双边合法手数（LOT_SIZE、MIN_NOTIONAL、支持域、授权敞口、可用保证金）、可用官方费率、资本占用、请求余量、下一次 Funding 与剩余授权时长；`select::decide` 生成主动集（基准 Keep、每笔可撤单、每侧 join/improve/behind 价位 × 最小/最大/归零/现任手数的 Post、现任单改价），对每个候选用局部核算一步转移行，按 E[r − gτ + H_T(t′,s′)] − H_T(t,s) 得到向量值并按乘子标量化；分值下界超过基准上界的候选中取下界最高者，没有时若有候选上界仍高于基准则返回 Unknown，否则选基准。复核期限取复核时长、剩余授权和下一次 Funding 结算中最早者。决策作为 Core 事件 `Decision` 持久化，证书绑定模型、快照、决策指纹、状态序号、执行签名和期限；增险候选只有在快照资格允许经济动作或识别授权准入时才准备命令。Keep/Unknown 时若独立风险检查不再接受活动单的可达敞口，按生命周期的 `cancel_ttl_ns` 排定保护撤单。Shadow 禁止发送；Real 使用独立授权、租约、watchdog 与交易所撤单保护。
 
-Learner 两个工作器在 `learner-evidence` 进程内按 `--poll-seconds` 轮询同一份已提交 Core WAL。公共 Learner 维护 QR-Hawkes 候选并提交 `public-committed.json`。控制 Learner 读取现任候选与 Trader 的自身订单学习记录，维护市场样本水库与执行统计，在 `core.mandate.operating` 下构造约化状态空间、求解相对值和终端修正、更新乘子，发布 `control-model.json` 与 `control-snapshot.json`，状态写入 `control-learner.json`。Trader 的生命周期 tick 读取发布：模型须绑定当前合同指纹、合约和授权终点 T；快照须绑定已安装模型和经营授权指纹；安装以 `InstallModel`/`InstallControl` 事件持久化，`model_lifecycle.json` 记录阶段、安装次数、记忆重形成次数和拒绝原因。模型故障锁存后，在库存平、无未结义务并完成账户核账时以 `RetireModel` 结束 epoch，等待新的发布。快照过有效期时 Trader 不再新增风险，继续保护与核账。
+Learner 两个工作器在 `learner-evidence` 进程内按 `--poll-seconds` 轮询同一份已提交 Core WAL。公共 Learner 维护 QR-Hawkes 候选并提交 `public-committed.json`。控制 Learner 读取现任候选与 Trader 的自身订单学习记录，维护触价与执行增量，在 `core.mandate.operating` 下核对局部续值证据、更新乘子，在 `control-publication.json` 中原子发布模型和适用的 `ControlSnapshot`，状态写入 `control-learner.json`。Trader 的生命周期 tick 读取发布：模型须绑定当前合同指纹、合约和授权终点 T；快照须绑定已安装模型和经营授权指纹；安装以 `InstallModel`/`InstallControl` 事件持久化，`model_lifecycle.json` 记录阶段、安装次数、记忆重形成次数和拒绝原因。模型故障锁存后，在库存平、无未结义务并完成账户核账时以 `RetireModel` 结束 epoch，等待新的发布。局部证据缺失或过期时，普通经济求值返回 Unknown，独立授权识别、保护与核账按各自合同运行。
 
-账户 Shadow 用交易所能力和真实账户事实评估与 Real 相同的决策。其运行配置须指定 `account_observation`，REST transport 在驱动内限制为 GET，执行配置、交易租约和控制 socket 均禁止。公共 Shadow 仍要求禁用下单、撤单和减仓能力；它没有官方费率，Learner 发布模型但不求解快照，决策以拒绝计数。
+账户 Shadow 用交易所能力和真实账户事实评估与 Real 相同的决策。其运行配置须指定 `account_observation`，REST transport 在驱动内限制为 GET，执行配置、交易租约和控制 socket 均禁止。公共 Shadow 仍要求禁用下单、撤单和减仓能力；它没有官方费率，Trader 缺少官方费率时记录决策拒绝。
 
 **无回放恢复。** 原子提交当前账户/订单状态、去重水位与未决命令索引。发单前持久化唯一意图和命令身份。重启获取新租约并隔离旧发送者，逐个向交易所查询未决订单，按真实成交身份核销。针对断流窗口查询成交及费用，按去重身份补记缺失事实。请求结果不明时保持 UNKNOWN 并占资，禁止盲目重发。快照损坏或账户无法对齐时冻结增险，保留撤单与核账，报告未结义务。当前格式 WAL 和检查点共同恢复已提交事实及未结义务。Learner 从已提交检查点及消费水位继续处理必要增量。
 
@@ -22,7 +22,7 @@ Learner 两个工作器在 `learner-evidence` 进程内按 `--poll-seconds` 轮�
 
 事故证据按已封口的快照及后续窗口成对归档，`mm incidents` 报告活动占用。归档后的证据仍占用现场磁盘。停机和恢复时继续核对待入账成交、终态与在途命令，订单终态须和权威账本一致后才计为已结清。WAL 留存水位按消费者报告：`core_checkpoint` 记录 `public_learner_through`、`control_learner_through`、`archive_through`、`first_retained_sequence`、`retained_sealed_segments` 和 `wal_budget_used_bytes`。见[事故归档与配额](../deploy/README.md#归档已封口事故)。
 
-**聚合成交时钟与覆盖。** 原始单调采样缺失、与排序接收时间不同或接收时间未严格递增时，Trader 把市场状态标记为降级并拒绝决策，权威收据仍入账。公共源出现已识别缺口或盘口失效也使市场降级。覆盖恢复后以 `MarketRecovered` 事件从静止重新形成记忆，累计 `minimum_warmup_trades` 笔成交并超过市场律声明的预热时长后恢复决策。运维在 WAL 中核对降级、恢复和期间的拒绝计数。
+**聚合成交时钟与覆盖。** 原始单调采样缺失、与排序接收时间不同或接收时间未严格递增时，Trader 把市场状态标记为降级并拒绝决策，权威收据仍入账。公共源出现已识别缺口或盘口失效也使市场降级。覆盖恢复后以 `MarketRecovered` 事件从静止重新形成记忆。Trader 要求发布的初始记忆上界涵盖该形成切面，通过首达概率和成交分支传播残余误差。缺失上界时记录拒绝，有界时按当前动作的价值区间判断。运维在 WAL 和生命周期状态中核对降级、恢复及拒绝原因。
 
 **公共候选评分。** 公共 Learner 按接收时刻将原生聚合成交归入批次，数量以整数 lot 保存，窗口身份为 `public-runs-v3`。覆盖段的首个有效协变量边界用于初始化记忆。后续相邻端点构成覆盖区间，计数似然使用区间起点的状态积分，同刻标记按无序多重集合评分，空批次也计入。标记在端点共同激励记忆，端点盘口协变量从下一段生效。采样时钟倒退或因排序更改的成交收据结束覆盖。预热和前瞻评分都要求候选通过分通道计数与空批次的校准诊断。前瞻晋升还要求现任、候选与泊松基准使用相同覆盖和标记，且候选似然高于两方。检查点身份为 `public-market-checkpoint-v15`，候选版本为 14。检查点保存计数诊断。控制 Learner 从 `public-committed.json` 读取已提交的现任候选。目标机验收状态为 `NotVerified`。
 
@@ -92,7 +92,7 @@ $BIN --venue binance --environment live --symbol BTCUSDC query mark --state-dir 
 
 模型生命周期要求公共学习和绝对的 `learner_directory`。`learner-evidence` 在同一进程运行两个工作器，各有自己的状态目录；配置生成器把公共工作器的目录默认设为 `learner_directory/public`。任一工作器失败结束 Learner 进程以便服务监督。WAL 留存取两个工作器已验证确认中的较低者：公共 Learner 保留包含其持久检查点帧的分段及其后继，首个候选前保留整份日志；控制 Learner 在 `retention-v3.json` 确认它已消费的水位。Trader 在 `core_checkpoint` 记录两处水位、允许归档的上限、保留分段数和 WAL 预算占用，归档保留最早有效检查点所在的分段。Trader 和 Learner 以文件锁串行化归档与留存登记；Trader 不能立即取锁时该次检查点跳过归档。
 
-公共 Learner 在检查点持久后写 `public-committed.json`，记录检查点身份、学习合同、WAL 切面和现任候选（含前瞻证据）。重启时从已验证检查点重建该发布。候选文件可能包含未晋升的挑战者，不构成晋升。评分前先认证新提交的 WAL 记录。控制 Learner 的检查点 `control-learner-v1.json.gz` 保存市场样本水库、执行统计、已完成窗口、乘子与已发布身份；恢复后继续从持久水位消费。
+公共 Learner 在检查点持久后写 `public-committed.json`，记录检查点身份、学习合同、WAL 切面和现任候选（含前瞻证据）。重启时从已验证检查点重建该发布。候选文件可能包含未晋升的挑战者，不构成晋升。评分前先认证新提交的 WAL 记录。控制 Learner 的检查点 `control-learner-v3.json.gz` 保存触价增量、执行统计、已完成窗口、乘子与已发布身份；恢复后继续从持久水位消费。
 
 ## 经营切换与当班核对
 

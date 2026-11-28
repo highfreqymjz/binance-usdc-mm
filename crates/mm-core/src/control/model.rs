@@ -1,13 +1,13 @@
 //! The released model: the public market law, the own-execution law and the
 //! market support they were calibrated on. A model is data the Learner
 //! publishes and the Trader installs; it authorizes no send by itself.
-use super::interval::Interval;
+use super::{fill::{FillCell, FillCellKey}, interval::Interval};
 use crate::Result;
 use crate::joint::hawkes::{EventKind, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 4;
+pub const MODEL_SCHEMA_VERSION: u32 = 14;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +17,11 @@ pub struct Watermark {
     pub chain_sha256: String,
 }
 impl Watermark {
+    /// Compare cuts already established to belong to the same WAL.
+    pub fn covers(&self, evidence: &Self) -> bool {
+        self.sequence > evidence.sequence || self == evidence
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !is_sha256(&self.chain_sha256) {
             return Err("watermark lacks a chain hash".into());
@@ -38,6 +43,7 @@ pub enum MarketFeature {
     /// Signed depth imbalance of the canonical book over `levels` price
     /// levels per side, without own orders: (bid − ask) / (bid + ask).
     DepthImbalance { levels: usize },
+    ReferenceImbalance,
 }
 
 /// Prospective evidence of the market law on real observations after it was
@@ -56,7 +62,37 @@ pub struct MarketQualification {
     pub count_calibration: Option<crate::joint::hawkes::batch::CountCalibration>,
     pub candidate_log_likelihood: f64,
     pub reference_log_likelihood: f64,
+    pub without_btcusdt_log_likelihood: f64,
     pub scored_through: Watermark,
+}
+
+/// A supplied deterministic bound on omitted prehistory, on the model's
+/// receipt clock. Each entry bounds every source channel for that decay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryInitializationBound {
+    pub parameters_sha256: String,
+    pub evidence_sha256: String,
+    pub formed_from_ns: u64,
+    pub formed_through_ns: u64,
+    pub upper_by_decay: Vec<f64>,
+    /// Required absolute residual-error tolerance in the same decay order.
+    pub absolute_tolerance_by_decay: Vec<f64>,
+}
+impl MemoryInitializationBound {
+    pub fn validate(&self) -> Result<()> {
+        if !is_sha256(&self.parameters_sha256)
+            || !is_sha256(&self.evidence_sha256)
+            || self.formed_from_ns > self.formed_through_ns
+            || self.upper_by_decay.is_empty()
+            || self.upper_by_decay.iter().any(|bound| !bound.is_finite() || *bound < 0.0)
+            || self.absolute_tolerance_by_decay.len() != self.upper_by_decay.len()
+            || self.absolute_tolerance_by_decay.iter().any(|tolerance| !tolerance.is_finite() || *tolerance <= 0.0)
+        {
+            return Err("invalid initial market memory bound evidence".into());
+        }
+        Ok(())
+    }
 }
 
 /// The public market law: the BTCUSDC aggressor stream as a marked
@@ -70,12 +106,10 @@ pub struct MarketLaw {
     pub parameters: Parameters,
     pub parameters_sha256: String,
     pub features: Vec<MarketFeature>,
-    /// Seconds a memory formed from rest needs on real trades before its
-    /// intensities are within the law's qualified error of the memory the
-    /// full history would give (a multiple of 1/min β, declared by the Learner).
-    pub memory_warmup_seconds: f64,
     pub trained_through: Watermark,
     pub qualification: Option<MarketQualification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_initialization_bound: Option<MemoryInitializationBound>,
 }
 impl MarketLaw {
     pub fn shares_memory_basis(&self, previous: &Self) -> bool {
@@ -97,8 +131,14 @@ impl MarketLaw {
             return Err("invalid market law identity or covariates".into());
         }
         self.parameters.validate(0.0, 10_000)?;
-        if !self.memory_warmup_seconds.is_finite() || self.memory_warmup_seconds < 0.0 {
-            return Err("invalid memory warm-up".into());
+        if let Some(bound) = &self.memory_initialization_bound {
+            bound.validate()?;
+            if bound.parameters_sha256 != self.parameters_sha256
+                || bound.upper_by_decay.len() != self.parameters.beta.len()
+                || bound.absolute_tolerance_by_decay.len() != self.parameters.beta.len()
+            {
+                return Err("initial memory bound does not match the market law".into());
+            }
         }
         if self.parameters.channels[0].weights.len() != self.features.len() {
             return Err("market law weights do not match its covariates".into());
@@ -113,6 +153,8 @@ impl MarketLaw {
                 || q.exposure_seconds < 0.0
                 || !q.candidate_log_likelihood.is_finite()
                 || !q.reference_log_likelihood.is_finite()
+                || !q.without_btcusdt_log_likelihood.is_finite()
+                || q.candidate_log_likelihood <= q.without_btcusdt_log_likelihood
                 || q.count_calibration.as_ref().is_some_and(|counts| {
                     !counts.is_calibrated()
                         || counts.channels.len() != self.parameters.channels.len()
@@ -151,6 +193,76 @@ impl MarketLaw {
     pub fn model_time(&self, at_ns: u64) -> Result<f64> {
         model_time(self.time_origin_ns, at_ns)
     }
+
+    /// Upper residual in each decay coordinate at this cut. The memory was
+    /// formed from rest, so omitted history contributes only nonnegative mass.
+    pub fn memory_error_at(&self, formed_ns: Option<u64>, now_ns: u64) -> Result<Vec<f64>> {
+        let p = &self.parameters;
+        let formed_ns = formed_ns.ok_or("market memory formation cut is unknown")?;
+        let proof = self.memory_initialization_bound.as_ref()
+            .filter(|proof| (proof.formed_from_ns..=proof.formed_through_ns).contains(&formed_ns))
+            .ok_or("market memory has no absolute initialization bound at its formation cut")?;
+        if now_ns < formed_ns {
+            return Err("decision precedes market memory formation".into());
+        }
+        self.model_time(now_ns)?;
+        self.model_time(formed_ns)?;
+        let age_ns = now_ns.checked_sub(formed_ns)
+            .ok_or("decision precedes market memory formation")?;
+        let age = if age_ns == 0 {
+            Interval::point(0.0)
+        } else {
+            // Enclose division rounding so the residual bound stays conservative.
+            let seconds = age_ns as f64 / 1e9;
+            Interval::new(seconds.next_down().max(0.0), seconds.next_up())?
+        };
+        proof.upper_by_decay.iter().zip(&p.beta).map(|(&bound, &beta)| {
+            if bound == 0.0 || now_ns == formed_ns {
+                return Ok(bound);
+            }
+            let decay = age.scale(-beta)?.exp()?.probability()?;
+            Ok(decay.scale(bound)?.upper.min(bound))
+        }).collect()
+    }
+
+    /// The earliest elapsed time at which every residual coordinate meets
+    /// its configured absolute tolerance.
+    pub fn memory_warmup_seconds(&self) -> Result<f64> {
+        let proof = self.memory_initialization_bound.as_ref()
+            .ok_or("market memory has no absolute initialization bound")?;
+        proof.upper_by_decay.iter().zip(&proof.absolute_tolerance_by_decay)
+            .zip(&self.parameters.beta)
+            .try_fold(0.0f64, |duration, ((&bound, &tolerance), &beta)| {
+                if !beta.is_finite() || beta <= 0.0 {
+                    return Err("market memory decay rate must be positive".into());
+                }
+                let coordinate = if bound <= tolerance {
+                    0.0
+                } else {
+                    ((bound.ln() - tolerance.ln()) / beta).max(0.0)
+                };
+                if !coordinate.is_finite() {
+                    return Err("market memory warmup duration overflows".into());
+                }
+                Ok(duration.max(coordinate))
+            })
+    }
+
+    /// Enforce the absolute residual tolerance without discarding the residual
+    /// vector, which callers still propagate into rates and action values.
+    pub fn validate_memory_tolerance(&self, error_by_decay: &[f64]) -> Result<()> {
+        let proof = self.memory_initialization_bound.as_ref()
+            .ok_or("market memory has no absolute initialization bound")?;
+        if error_by_decay.len() != proof.absolute_tolerance_by_decay.len() {
+            return Err("market memory residual does not match its tolerance coordinates".into());
+        }
+        if error_by_decay.iter().zip(&proof.absolute_tolerance_by_decay)
+            .any(|(&error, &tolerance)| error > tolerance)
+        {
+            return Err("market memory residual exceeds its absolute error tolerance".into());
+        }
+        Ok(())
+    }
 }
 
 /// Seconds since the model's fixed time origin, exact to f64 over 2^53 ns.
@@ -162,6 +274,71 @@ pub fn model_time(time_origin_ns: u64, at_ns: u64) -> Result<f64> {
         return Err("model timestamp exceeds fixed-origin precision domain".into());
     }
     Ok(offset as f64 / 1e9)
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use crate::joint::hawkes::{Channel, MarkBin, MarkLaw};
+
+    #[test]
+    fn absolute_error_needs_evidence_for_the_actual_formation_cut() -> Result<()> {
+        let origin = 1_000_000_000;
+        let formed = origin + 1_000_000_000;
+        let parameters_sha256 = "1".repeat(64);
+        let mut law = MarketLaw {
+            time_origin_ns: origin,
+            instrument: "BTCUSDC".into(),
+            parameters: Parameters {
+                beta: vec![0.5, 2.0],
+                excitation: vec![vec![vec![0.1, 0.1]; 2]; 2],
+                channels: [EventKind::ConsumeBid, EventKind::ConsumeAsk]
+                    .map(|kind| Channel {
+                        kind,
+                        cap: 1.0,
+                        weights: vec![0.0],
+                        mark_scale: 1.0,
+                        marks: MarkLaw {
+                            bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 1.0 }],
+                            tail_start: 2,
+                            tail_probability: 0.0,
+                            tail_success: 0.5,
+                            tail_offset: 0,
+                        },
+                    })
+                    .to_vec(),
+            },
+            parameters_sha256: parameters_sha256.clone(),
+            features: vec![MarketFeature::Intercept],
+            trained_through: Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
+            qualification: None,
+            memory_initialization_bound: None,
+        };
+        law.validate()?;
+        let late = formed + 60_000_000_000;
+        assert!(law.memory_error_at(Some(formed), late).is_err());
+
+        law.memory_initialization_bound = Some(MemoryInitializationBound {
+            parameters_sha256: "3".repeat(64),
+            evidence_sha256: "4".repeat(64),
+            formed_from_ns: formed,
+            formed_through_ns: formed,
+            upper_by_decay: vec![2.0, 4.0],
+            absolute_tolerance_by_decay: vec![1.0, 1.0],
+        });
+        assert!(law.validate().is_err());
+        law.memory_initialization_bound.as_mut().unwrap().parameters_sha256 = parameters_sha256;
+        law.validate()?;
+        assert!(law.memory_error_at(Some(formed + 1), late).is_err());
+        assert_eq!(law.memory_error_at(Some(formed), formed)?, vec![2.0, 4.0]);
+
+        // With eps = (1, 1), the slow decay dominates at 2 ln 2 seconds.
+        for (elapsed, ready) in [(1_380_000_000, false), (1_390_000_000, true)] {
+            let residual = law.memory_error_at(Some(formed), formed + elapsed)?;
+            assert_eq!(residual.iter().all(|&upper| upper <= 1.0), ready);
+        }
+        Ok(())
+    }
 }
 
 /// Own-order lifecycle evidence the execution law rests on.
@@ -185,16 +362,56 @@ pub struct ExecutionEvidence {
     pub through: Watermark,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionQualification {
     pub qualified_at_ns: u64,
     pub valid_until_ns: u64,
+    pub market_parameters_sha256: String,
+    pub trained_through: Watermark,
+    pub first_scored_attempt: Watermark,
     pub scored_through: Watermark,
     pub command_effects: Vec<CommandEffectCell>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandEffectKey {
+    pub operation: CommandOperation,
+    pub geometry: CommandGeometry,
+    pub event: super::kernel::EventTag,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub trade_lots: Option<(i64, Option<i64>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandEffectCell {
+    pub key: CommandEffectKey,
+    /// Clean accepted, clean rejected, amend cancelled, result outstanding,
+    /// and unresolved paths conditional on this public row.
+    pub probabilities: [Interval; 5],
+    pub settled_fills: Vec<CommandFillOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandFillShape {
+    pub lots: i64,
+    pub terminal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandFillOutcome {
+    pub shape: CommandFillShape,
+    pub probability: Interval,
+    pub maker_fee_millibp: i64,
+    pub fee_rounding_scale: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandOperation {
     Post,
@@ -202,62 +419,68 @@ pub enum CommandOperation {
     Amend,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CommandEffectCell {
-    pub operation: CommandOperation,
-    pub event: super::kernel::EventTag,
-    pub time_support_seconds: Interval,
-    pub trade_lot_support: Option<(i64, Option<i64>)>,
-    pub applied: Interval,
-    pub rejected: Interval,
-    pub old_generation_terminated: Interval,
-    pub unresolved: Interval,
+pub struct CommandQuote {
+    pub side: i8,
+    pub passive_offset_ticks: i64,
+    pub remaining_lots: i64,
 }
 
-impl CommandEffectCell {
-    fn validate(&self) -> Result<()> {
-        self.time_support_seconds.validate()?;
-        use super::kernel::EventTag;
-        let valid_event = match (&self.event, self.trade_lot_support) {
-            (EventTag::AggregateTrade { aggressor }, Some((first, last))) => {
-                matches!(*aggressor, -1 | 1) && first > 0 && last.is_none_or(|last| last >= first)
-            }
-            (EventTag::TouchShift { side, .. }, None) => matches!(*side, -1 | 1),
-            (EventTag::Horizon, None) => {
-                self.time_support_seconds.lower == self.time_support_seconds.upper
-            }
-            _ => false,
-        };
-        let mut mass = Interval::point(0.0);
-        let probabilities = [
-            self.applied, self.rejected, self.old_generation_terminated, self.unresolved,
-        ];
-        for probability in probabilities {
-            probability.validate()?;
-            if probability.lower < 0.0 || probability.upper > 1.0 {
-                return Err("invalid command outcome probability".into());
-            }
-            mass = mass.add(probability)?;
-        }
-        if !valid_event || !mass.contains(1.0) || self.time_support_seconds.lower < 0.0
-            || (self.operation != CommandOperation::Amend && self.old_generation_terminated.upper > 0.0)
-        {
-            return Err("invalid conditional command effect support".into());
-        }
-        if probabilities.iter().filter(|probability| probability.upper > 0.0)
-            .all(|probability| probability.lower == 0.0 && probability.upper == 1.0)
-        {
-            return Err("conditional command effect has no probability evidence".into());
-        }
-        Ok(())
+impl CommandQuote {
+    pub fn at_touch(order: &super::kernel::KernelOrder, touch: &super::market::Touch) -> Result<Self> {
+        Self::from_ticks(order.side, order.price_ticks, order.remaining_lots, touch)
     }
 
-    fn matches(&self, operation: CommandOperation, row: &super::kernel::StepRow) -> bool {
-        self.operation == operation
-            && self.event == row.event
-            && self.time_support_seconds == row.time_support_seconds
-            && self.trade_lot_support == row.trade_lot_support
+    pub fn from_ticks(side: i8, price_ticks: i64, remaining_lots: i64, touch: &super::market::Touch) -> Result<Self> {
+        if price_ticks <= 0 || remaining_lots <= 0 {
+            return Err("invalid command quote price or quantity".into());
+        }
+        let passive_offset_ticks = match side {
+            1 => touch.bid_ticks.checked_sub(price_ticks),
+            -1 => price_ticks.checked_sub(touch.ask_ticks),
+            _ => return Err("invalid command quote side".into()),
+        }.ok_or("command quote offset overflow")?;
+        Ok(Self { side, passive_offset_ticks, remaining_lots })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandGeometry {
+    pub spread_ticks: i64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub previous: Option<CommandQuote>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub requested: Option<CommandQuote>,
+}
+
+impl CommandGeometry {
+    pub fn at_touch(
+        touch: &super::market::Touch,
+        previous: Option<&super::kernel::KernelOrder>,
+        requested: Option<&super::kernel::KernelOrder>,
+    ) -> Result<Self> {
+        Ok(Self {
+            spread_ticks: touch.spread_ticks(),
+            previous: previous.map(|order| CommandQuote::at_touch(order, touch)).transpose()?,
+            requested: requested.map(|order| CommandQuote::at_touch(order, touch)).transpose()?,
+        })
+    }
+
+    fn validate(self, operation: CommandOperation) -> Result<()> {
+        let shape_matches = match (operation, self.previous, self.requested) {
+            (CommandOperation::Post, None, Some(_)) | (CommandOperation::Cancel, Some(_), None) => true,
+            (CommandOperation::Amend, Some(old), Some(new)) => old.side == new.side,
+            _ => false,
+        };
+        if self.spread_ticks <= 0 || !shape_matches
+            || self.previous.into_iter().chain(self.requested)
+                .any(|quote| !matches!(quote.side, -1 | 1) || quote.remaining_lots <= 0)
+        {
+            return Err("invalid command geometry".into());
+        }
+        Ok(())
     }
 }
 
@@ -271,6 +494,8 @@ pub struct ExecutionLaw {
     /// Share of the aggregate quantity at an own order's price that served
     /// the queue ahead of it and then the order: [0, 1] while unidentified.
     pub service_fraction: Interval,
+    /// Chronologically scored joint execution/Mark cells, sorted by key.
+    pub fill_cells: Vec<FillCell>,
     /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
     pub touch_shift_rates: [Interval; 2],
     /// Share of those shifts that improve the touch (a better-priced
@@ -289,28 +514,28 @@ fn required_execution_qualification<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ExecutionLaw {
-    pub fn command_effect(
-        &self,
-        operation: CommandOperation,
-        row: &super::kernel::StepRow,
-    ) -> Result<&CommandEffectCell> {
-        let proof = self.qualification.as_ref()
-            .ok_or("Unknown: command effects lack prospective execution qualification")?;
-        let mut matching = proof.command_effects.iter().filter(|cell| cell.matches(operation, row));
-        let cell = matching.next().ok_or("Unknown: command effects lack coverage of this public event cell")?;
-        if matching.next().is_some() {
-            return Err("ambiguous conditional command effect coverage".into());
-        }
-        if cell.unresolved.upper > 0.0 {
-            return Err("Unknown: successor support must retain an unresolved command obligation".into());
-        }
-        Ok(cell)
+    pub fn has_live_fill_evidence(&self, now_ns: u64) -> bool {
+        self.fill_cells.iter().any(|cell| now_ns < cell.valid_until_ns)
+    }
+
+    pub fn fill_cell(&self, key: FillCellKey, now_ns: u64) -> Option<&FillCell> {
+        let index = self.fill_cells.binary_search_by_key(&key, |cell| cell.key).ok()?;
+        let cell = &self.fill_cells[index];
+        (now_ns < cell.valid_until_ns).then_some(cell)
     }
 
     pub fn qualified_at(&self, now_ns: u64) -> bool {
         self.qualification.as_ref().is_some_and(|proof| {
             (proof.qualified_at_ns..proof.valid_until_ns).contains(&now_ns)
         })
+    }
+
+    pub(super) fn command_effect(&self, key: CommandEffectKey, now_ns: u64) -> Option<&CommandEffectCell> {
+        let proof = self.qualification.as_ref().filter(|proof| {
+            (proof.qualified_at_ns..proof.valid_until_ns).contains(&now_ns)
+        })?;
+        let index = proof.command_effects.binary_search_by_key(&key, |cell| cell.key).ok()?;
+        proof.command_effects.get(index)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -338,20 +563,65 @@ impl ExecutionLaw {
             return Err("invalid execution evidence".into());
         }
         self.evidence.through.validate()?;
+        if self.fill_cells.windows(2).any(|cells| cells[0].key >= cells[1].key) {
+            return Err("conditional Maker fill cells are duplicated or unsorted".into());
+        }
+        for cell in &self.fill_cells {
+            cell.validate(&self.evidence.through)?;
+        }
         if let Some(proof) = &self.qualification {
+            proof.trained_through.validate()?;
+            proof.first_scored_attempt.validate()?;
             proof.scored_through.validate()?;
-            for cell in &proof.command_effects {
-                cell.validate()?;
-            }
             if proof.qualified_at_ns >= proof.valid_until_ns
-                || proof.scored_through.sequence == 0
+                || !is_sha256(&proof.market_parameters_sha256)
+                || proof.trained_through.sequence == 0
+                || proof.first_scored_attempt.sequence <= proof.trained_through.sequence
+                || proof.first_scored_attempt.sequence >= proof.scored_through.sequence
                 || proof.scored_through.sequence > self.evidence.through.sequence
                 || (proof.scored_through.sequence == self.evidence.through.sequence
                     && proof.scored_through != self.evidence.through)
-                || self.service_fraction == Interval::new(0.0, 1.0)?
-                || proof.command_effects.is_empty()
             {
                 return Err("invalid execution qualification".into());
+            }
+            if proof.command_effects.is_empty()
+                || proof.command_effects.windows(2).any(|cells| cells[0].key >= cells[1].key)
+            {
+                return Err("command effect cells are empty, duplicated or unsorted".into());
+            }
+            for cell in &proof.command_effects {
+                let key = cell.key;
+                key.geometry.validate(key.operation)?;
+                use super::kernel::EventTag;
+                let valid_row = match (key.event, key.trade_lots) {
+                    (EventTag::Horizon, None) => key.start_ns == key.end_ns,
+                    (EventTag::TouchShift { side: -1 | 1, .. }, None) => key.start_ns < key.end_ns,
+                    (EventTag::AggregateTrade { aggressor: -1 | 1 }, Some((lo, hi))) => {
+                        key.start_ns < key.end_ns && lo > 0 && hi.is_none_or(|hi| hi >= lo)
+                    }
+                    _ => false,
+                };
+                if key.end_ns == 0 || !valid_row
+                    || (key.operation != CommandOperation::Amend && cell.probabilities[2].upper != 0.0)
+                {
+                    return Err("invalid conditional command effect row".into());
+                }
+                let fill_quote = key.geometry.previous.or(key.geometry.requested)
+                    .ok_or("command effect lacks a fill quote")?;
+                if cell.settled_fills.windows(2).any(|pair| pair[0].shape >= pair[1].shape)
+                    || cell.settled_fills.iter().any(|fill| {
+                        let shape = fill.shape;
+                        shape.lots <= 0
+                            || shape.lots > fill_quote.remaining_lots.min(super::fill::MAX_CALIBRATED_FILL_LOTS)
+                            || (!shape.terminal && shape.lots == fill_quote.remaining_lots)
+                            || fill.fee_rounding_scale > 18
+                    })
+                {
+                    return Err("invalid settled command fill support".into());
+                }
+                let mut probabilities = cell.probabilities.to_vec();
+                probabilities.extend(cell.settled_fills.iter().map(|fill| fill.probability));
+                super::interval::nominal_probabilities(&probabilities)?;
             }
         }
         Ok(())
@@ -417,6 +687,15 @@ impl PartialEq for Model {
     }
 }
 impl Model {
+    /// The publication cut must include the model's training and scoring cuts.
+    pub fn evidence_covered_by(&self, cut: &Watermark) -> bool {
+        cut.covers(&self.built_through)
+            && cut.covers(&self.market.trained_through)
+            && self.market.qualification.as_ref().is_none_or(|proof| {
+                cut.covers(&proof.scored_through)
+            })
+    }
+
     /// Assemble a model; the identity is computed on first use.
     pub fn new(
         contract_sha256: String,
@@ -448,10 +727,20 @@ impl Model {
         if self.expires_ns <= self.market.time_origin_ns {
             return Err("model authorization end precedes its clock origin".into());
         }
+        if self.execution.fill_cells.iter().any(|cell| {
+            cell.valid_until_ns > self.expires_ns || cell.scored_through.sequence > self.built_through.sequence
+                || (cell.scored_through.sequence == self.built_through.sequence
+                    && cell.scored_through != self.built_through)
+        }) {
+            return Err("conditional Maker fill law is outside model scope".into());
+        }
         if self.execution.qualification.as_ref().is_some_and(|proof| {
-            proof.qualified_at_ns < self.market.time_origin_ns
+            proof.market_parameters_sha256 != self.market.parameters_sha256
+                || proof.qualified_at_ns < self.market.time_origin_ns
                 || proof.valid_until_ns > self.expires_ns
                 || proof.scored_through.sequence > self.built_through.sequence
+                || (proof.scored_through.sequence == self.built_through.sequence
+                    && proof.scored_through != self.built_through)
         }) {
             return Err("execution qualification is outside model scope".into());
         }

@@ -95,7 +95,6 @@ impl CoreBatch {
                             | "markout"
                             | "markout_unavailable"
                             | "learning_gap"
-                            | "public_trade_service"
                             | "model_installed"
                             | "control_installed"
                             | "model_retired"
@@ -552,14 +551,9 @@ impl RecordReader {
         let path = reader.paths.by_ref()
             .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(bookmark.file.as_str()))
             .ok_or("learning bookmark segment is unavailable")?;
-        let mut segment = segment::Reader::open(&path)?;
+        let mut segment = segment::Reader::open_at(&path, bookmark.start)?;
         if bookmark.end <= bookmark.start || bookmark.end > segment.logical_bytes {
             return Err("learning bookmark outside the segment".into());
-        }
-        let skipped = std::io::copy(&mut segment.input.by_ref().take(bookmark.start), &mut std::io::sink())
-            .map_err(|e| e.to_string())?;
-        if skipped != bookmark.start {
-            return Err("learning segment shortened before the bookmark".into());
         }
         let mut line = Vec::new();
         segment.input.by_ref().take(bookmark.end - bookmark.start)

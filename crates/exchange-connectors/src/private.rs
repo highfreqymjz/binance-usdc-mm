@@ -1,7 +1,12 @@
 //! Private evidence preserves external identifiers and unknown fees. Normalization
 //! does not claim REST snapshots are atomic or historical pages are complete.
 use crate::{Result, decimal, execution::Binding, hash};
-use mm_core::{engine::State, input::Fact, ledger::Trade};
+use mm_core::{
+    engine::{CommandStatus, ReceiptOutcome, State},
+    input::Fact,
+    joint::control::Action,
+    ledger::Trade,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -264,6 +269,7 @@ pub(crate) struct FillBatch {
     pub(crate) facts: Vec<Fact>,
     pub(crate) external: usize,
     pub(crate) new_identities: BTreeMap<u64, String>,
+    pub(crate) requires_account_refresh: bool,
 }
 
 impl FillRegistry {
@@ -310,6 +316,7 @@ impl FillRegistry {
             }
             facts.push(Fact::Fill {
                 order_id: id,
+                generation: fill_generation(state, id, f.event_ms),
                 trade: Trade {
                     symbol: f.symbol.clone(),
                     id: trade_id,
@@ -327,6 +334,7 @@ impl FillRegistry {
             facts,
             external,
             new_identities,
+            requires_account_refresh: false,
         })
     }
 
@@ -335,6 +343,55 @@ impl FillRegistry {
             self.ids.insert(id, identity);
         }
     }
+}
+
+pub(crate) fn fill_generation(state: &State, order_id: u64, event_ms: u64) -> Option<u64> {
+    let mut first_generation = None;
+    let mut amendments = Vec::new();
+    for intent in state.commands.values() {
+        match &intent.command.action {
+            Action::Post { key, .. } if key.id == order_id => {
+                first_generation = Some(first_generation.map_or(key.generation, |old: u64| old.min(key.generation)));
+            }
+            Action::Amend { key, new_generation, .. } if key.id == order_id => {
+                first_generation = Some(first_generation.map_or(key.generation, |old: u64| old.min(key.generation)));
+                match intent.status {
+                    CommandStatus::Confirmed => {
+                        let receipt = intent.receipt.as_ref()?;
+                        if receipt.outcome != ReceiptOutcome::Accepted {
+                            continue;
+                        }
+                        amendments.push((receipt.effective_ms?, key.generation, *new_generation));
+                    }
+                    CommandStatus::Attempted | CommandStatus::Unknown => {
+                        let Some(receipt) = intent.receipt.as_ref().filter(|receipt| {
+                            receipt.outcome == ReceiptOutcome::Accepted
+                        }) else {
+                            return None;
+                        };
+                        amendments.push((receipt.effective_ms?, key.generation, *new_generation));
+                    }
+                    CommandStatus::Rejected | CommandStatus::Abandoned | CommandStatus::Waiting | CommandStatus::Prepared => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut generation = first_generation?;
+    amendments.sort_unstable_by_key(|(effective_ms, _, _)| *effective_ms);
+    for (effective_ms, from_generation, new_generation) in amendments {
+        if from_generation != generation || new_generation <= from_generation {
+            return None;
+        }
+        if event_ms < effective_ms {
+            return Some(generation);
+        }
+        if event_ms == effective_ms {
+            return None;
+        }
+        generation = new_generation;
+    }
+    Some(generation)
 }
 
 #[cfg(test)]

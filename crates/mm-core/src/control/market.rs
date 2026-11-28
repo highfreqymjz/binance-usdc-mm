@@ -84,11 +84,19 @@ impl MarketState {
         law: &MarketLaw,
         book: &Book,
         own_displayed: &BTreeMap<(i64, i64), i128>,
+        reference_imbalance: Option<f64>,
     ) -> Result<()> {
         let mut features = Vec::with_capacity(law.features.len());
         for feature in &law.features {
             match feature {
                 MarketFeature::Intercept => features.push(1.0),
+                MarketFeature::ReferenceImbalance => match reference_imbalance {
+                    Some(value) => features.push(value),
+                    None => {
+                        self.degraded = Some("BTCUSDT reference ticker unavailable".into());
+                        return Ok(());
+                    }
+                },
                 MarketFeature::DepthImbalance { levels } => {
                     match depth_imbalance(book, *levels, own_displayed)? {
                         Some(value) => features.push(value),

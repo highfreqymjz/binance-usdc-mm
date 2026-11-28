@@ -25,46 +25,14 @@ impl ValueVector {
     /// Enclose a mixture whose branch probabilities sum to one. Probability
     /// intervals are conditional on the same market cell for every branch.
     pub fn conditional_mixture(branches: &[(Interval, Self)]) -> Result<Self> {
-        let mut mass = Interval::point(0.0);
-        let mut supported = Vec::new();
-        for (probability, value) in branches {
-            probability.validate()?;
+        validate_mixture_mass(branches)?;
+        for (_, value) in branches {
             value.validate()?;
-            if probability.lower < 0.0 || probability.upper > 1.0 {
-                return Err("invalid conditional branch probability".into());
-            }
-            mass = mass.add(*probability)?;
-            if probability.upper > 0.0 {
-                supported.push((*probability, value));
-            }
         }
-        if !mass.contains(1.0) {
-            return Err("conditional branch probabilities cannot sum to one".into());
-        }
-        if let [(_, value)] = supported.as_slice() {
-            return Ok((**value).clone());
-        }
-        let unconstrained = supported.iter().all(|(p, _)| p.lower == 0.0 && p.upper == 1.0);
-        if unconstrained {
-            let mut values = supported.into_iter().map(|(_, value)| value);
-            let first = values.next().ok_or("conditional mixture has no supported outcome")?;
-            return values.try_fold(first.clone(), |range, value| range.hull(value));
-        }
-        let mut endpoints = Vec::with_capacity(supported.len());
-        let mut suffix_mass = vec![0.0; supported.len()];
-        let mut mix = |component: &dyn Fn(&Self) -> Interval| -> Result<Interval> {
-            let support = supported.iter().map(|(_, value)| component(value))
-                .reduce(Interval::hull).ok_or("conditional mixture has no supported outcome")?;
-            if support.lower == support.upper {
-                return Ok(support);
-            }
-            endpoints.clear();
-            endpoints.extend(supported.iter().map(|(p, value)| (*p, component(value).lower)));
-            let lower = minimum_mixture(&mut endpoints, &mut suffix_mass)?;
-            endpoints.clear();
-            endpoints.extend(supported.iter().map(|(p, value)| (*p, -component(value).upper)));
-            let upper = -minimum_mixture(&mut endpoints, &mut suffix_mass)?;
-            Interval::new(lower.max(support.lower), upper.min(support.upper))
+        let mut endpoints = Vec::with_capacity(branches.len());
+        let mut suffix_mass = vec![0.0; branches.len()];
+        let mut mix = |component: &dyn Fn(&Self) -> Interval| {
+            mixture_component(branches, component, &mut endpoints, &mut suffix_mass)
         };
         Ok(Self {
             maker_notional: mix(&|value| value.maker_notional)?,
@@ -147,47 +115,51 @@ impl ValueVector {
                 .collect(),
         })
     }
-    /// Midpoints, for the Learner's point-valued linear algebra.
-    pub fn midpoints(&self) -> [f64; 3 + RESOURCE_DIMENSIONS.len()] {
-        let mut out = [0.0; 3 + RESOURCE_DIMENSIONS.len()];
-        out[0] = self.maker_notional.midpoint();
-        out[1] = self.profit.midpoint();
-        out[2] = self.running_risk.midpoint();
-        for (slot, resource) in out[3..].iter_mut().zip(&self.resources) {
-            *slot = resource.midpoint();
-        }
-        out
+}
+
+pub(super) fn conditional_interval_mixture(branches: &[(Interval, Interval)]) -> Result<Interval> {
+    validate_mixture_mass(branches)?;
+    for (_, value) in branches {
+        value.validate()?;
     }
-    /// Half-widths, in the same order as `midpoints`.
-    pub fn half_widths(&self) -> [f64; 3 + RESOURCE_DIMENSIONS.len()] {
-        let mut out = [0.0; 3 + RESOURCE_DIMENSIONS.len()];
-        out[0] = 0.5 * self.maker_notional.width();
-        out[1] = 0.5 * self.profit.width();
-        out[2] = 0.5 * self.running_risk.width();
-        for (slot, resource) in out[3..].iter_mut().zip(&self.resources) {
-            *slot = 0.5 * resource.width();
+    mixture_component(branches, |value| *value, &mut Vec::with_capacity(branches.len()),
+        &mut vec![0.0; branches.len()])
+}
+
+fn validate_mixture_mass<T>(branches: &[(Interval, T)]) -> Result<()> {
+    let mut mass = Interval::point(0.0);
+    for (probability, _) in branches {
+        probability.validate()?;
+        if probability.lower < 0.0 || probability.upper > 1.0 {
+            return Err("invalid conditional branch probability".into());
         }
-        out
+        mass = mass.add(*probability)?;
     }
-    /// An enclosure from midpoints and half-widths (the inverse of the two
-    /// above, used when a solved point value is widened by its error).
-    pub fn from_midpoints(mid: &[f64], half: &[f64]) -> Result<Self> {
-        if mid.len() != 3 + RESOURCE_DIMENSIONS.len() || half.len() != mid.len() {
-            return Err("value vector dimension mismatch".into());
-        }
-        let interval = |i: usize| -> Result<Interval> {
-            if !half[i].is_finite() || half[i] < 0.0 {
-                return Err("invalid value half-width".into());
-            }
-            Interval::new(mid[i] - half[i], mid[i] + half[i])
-        };
-        Ok(Self {
-            maker_notional: interval(0)?,
-            profit: interval(1)?,
-            running_risk: interval(2)?,
-            resources: (3..mid.len()).map(interval).collect::<Result<_>>()?,
-        })
+    if !mass.contains(1.0) {
+        return Err("conditional branch probabilities cannot sum to one".into());
     }
+    Ok(())
+}
+
+fn mixture_component<T>(
+    branches: &[(Interval, T)],
+    component: impl Fn(&T) -> Interval,
+    endpoints: &mut Vec<(Interval, f64)>,
+    suffix_mass: &mut [f64],
+) -> Result<Interval> {
+    let supported = || branches.iter().filter(|(probability, _)| probability.upper > 0.0);
+    let support = supported().map(|(_, value)| component(value)).reduce(Interval::hull)
+        .ok_or("conditional mixture has no supported outcome")?;
+    if support.lower == support.upper || supported().count() == 1 {
+        return Ok(support);
+    }
+    endpoints.clear();
+    endpoints.extend(supported().map(|(p, value)| (*p, component(value).lower)));
+    let lower = minimum_mixture(endpoints, suffix_mass)?;
+    endpoints.clear();
+    endpoints.extend(supported().map(|(p, value)| (*p, -component(value).upper)));
+    let upper = -minimum_mixture(endpoints, suffix_mass)?;
+    Interval::new(lower.max(support.lower), upper.min(support.upper))
 }
 
 /// For sorted endpoints, the minimum allocates as much mass as feasible
@@ -249,21 +221,5 @@ impl OperatingConstraints {
             score = score.sub(cost.scale(weight)?)?;
         }
         Ok(score)
-    }
-    /// The same profit-first scalarization of a point vector.
-    pub fn score_point(&self, point: &[f64]) -> f64 {
-        let mut score = point[1] - self.running_risk * point[2];
-        for (weight, cost) in self.resources.iter().zip(&point[3..]) {
-            score -= weight * cost;
-        }
-        score
-    }
-
-    pub(super) fn score_error(&self, half_widths: &[f64; 3 + RESOURCE_DIMENSIONS.len()]) -> f64 {
-        half_widths[1]
-            + self.running_risk * half_widths[2]
-            + self.resources.iter().zip(&half_widths[3..])
-                .map(|(weight, width)| weight * width)
-                .sum::<f64>()
     }
 }

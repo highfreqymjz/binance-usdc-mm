@@ -169,6 +169,8 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
             }
             let order = state.orders.get(&key.id).ok_or("missing amend order")?;
             p.insert("origClientOrderId".into(), binding.client_id(key.id)?);
+            let modify_id = i64::try_from(command.id).map_err(|_| "modifyId exceeds venue integer range")?;
+            p.insert("modifyId".into(), modify_id.to_string());
             order_fields(
                 &mut p,
                 binding,
@@ -354,6 +356,7 @@ fn refusal(command_id: u64, evidence: String) -> Receipt {
         total: 0,
         filled: 0,
         terminal: false,
+        effective_ms: None,
         evidence,
     }
 }

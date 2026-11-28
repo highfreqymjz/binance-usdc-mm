@@ -263,7 +263,8 @@ impl MarketAdapter {
     }
     pub(crate) fn observation(&self, packet: &PublicPacket<'_>) -> Result<PublicObservation> {
         let v = packet.payload()?;
-        if v["s"]
+        let reference = self.is_reference_ticker(v);
+        if !reference && v["s"]
             .as_str()
             .is_some_and(|s| s != self.identity.instrument)
         {
@@ -313,7 +314,7 @@ impl MarketAdapter {
                     Some("bookTicker") | None if v["u"].is_u64() => {
                         let id = v["u"].as_u64().ok_or("missing ticker update identity")?;
                         (
-                            PublicStream::BookTicker,
+                            if reference { PublicStream::ReferenceBookTicker } else { PublicStream::BookTicker },
                             Some(id),
                             None,
                             None,
@@ -395,6 +396,13 @@ impl MarketAdapter {
         self.book.snapshot(&s)?;
         Ok(Fact::BookSnapshot(s))
     }
+    fn is_reference_ticker(&self, payload: &Value) -> bool {
+        self.identity.instrument != "BTCUSDT"
+            && payload["s"].as_str() == Some("BTCUSDT")
+            && matches!(payload["e"].as_str(), Some("bookTicker") | None)
+            && payload["u"].is_u64()
+    }
+
     fn decode_facts(
         &mut self,
         v: &Value,
@@ -486,6 +494,18 @@ impl MarketAdapter {
         let is_book_ticker = v.get("u").is_some_and(|v| v.is_u64())
             && v.get("s").is_some_and(|v| v.as_str().is_some());
         if is_book_ticker {
+            if self.is_reference_ticker(v) {
+                // Reference atoms have a dedicated fixed scale. They never
+                // enter the order book, quantity grid or execution ledger.
+                let ticker = Ticker {
+                    bid: frame(decimal(&v["b"], 8))?,
+                    bid_quantity: frame(decimal(&v["B"], 8))?,
+                    ask: frame(decimal(&v["a"], 8))?,
+                    ask_quantity: frame(decimal(&v["A"], 8))?,
+                    receive_ns,
+                };
+                return Ok(vec![Fact::ReferenceTicker(ticker)]);
+            }
             if v["s"].as_str() != Some(&self.identity.instrument) {
                 return Err("foreign Binance book ticker".into());
             }

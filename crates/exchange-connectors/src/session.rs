@@ -945,11 +945,72 @@ impl Session {
         // its last TRADE. The joint law consumes one notification, not two
         // independent hazards; the ledger still books only the actual fill.
         if v["e"] == "ORDER_TRADE_UPDATE" {
+            if v["o"]["x"] == "AMENDMENT" {
+                let raw_id = v["o"]["M"]
+                    .as_u64()
+                    .or_else(|| v["o"]["M"].as_str()?.parse().ok())
+                    .ok_or("amendment lacks modifyId")?;
+                let observed = evidence.orders.first().ok_or("amendment lacks order state")?;
+                if evidence.orders.len() != 1 {
+                    return Err("amendment has ambiguous order state".into());
+                }
+                let order_id = observed
+                    .client_id
+                    .as_deref()
+                    .and_then(|client_id| self.binding.order_id(client_id).ok())
+                    .ok_or("amendment has unknown client order identity")?;
+                let intent = state.commands.get(&raw_id).ok_or("unknown amendment modifyId")?;
+                let (key, new_generation, expected_price, expected_total) = match &intent.command.action {
+                    Action::Amend { key, new_generation, price, total_lots } => (
+                        key,
+                        *new_generation,
+                        price.checked_mul(self.binding.contract.units().tick).ok_or("amendment price overflow")?,
+                        total_lots.checked_mul(self.binding.contract.units().lot).ok_or("amendment quantity overflow")?,
+                    ),
+                    _ => return Err("modifyId identifies a non-amendment command".into()),
+                };
+                let effective_ms = v["o"]["T"].as_u64().ok_or("amendment lacks transaction time")?;
+                let current_generation = state.orders.get(&order_id).ok_or("unknown amended order")?.generation;
+                let unresolved = matches!(
+                    intent.status,
+                    mm_core::engine::CommandStatus::Attempted
+                        | mm_core::engine::CommandStatus::Unknown
+                );
+                let confirmed_replay = intent.status == mm_core::engine::CommandStatus::Confirmed
+                    && intent.receipt.as_ref().is_some_and(|receipt| {
+                        receipt.outcome == ReceiptOutcome::Accepted
+                            && receipt.effective_ms.is_none_or(|time| time == effective_ms)
+                    })
+                    && current_generation == new_generation;
+                if key.id != order_id
+                    || unresolved && key.generation != current_generation
+                    || new_generation <= key.generation
+                    || !unresolved && !confirmed_replay
+                    || observed.total != expected_total
+                    || observed.price != Some(expected_price)
+                {
+                    return Err("amendment event conflicts with durable command".into());
+                }
+                let needs_effective_time = confirmed_replay
+                    && intent.receipt.as_ref().is_some_and(|receipt| receipt.effective_ms.is_none());
+                if unresolved || needs_effective_time {
+                    batch.facts.push(mm_core::input::Fact::Receipt(Receipt {
+                        command_id: raw_id,
+                        outcome: ReceiptOutcome::Accepted,
+                        total: observed.total,
+                        filled: observed.filled,
+                        terminal: observed.terminal,
+                        effective_ms: Some(effective_ms),
+                        evidence: evidence.evidence_hash.clone(),
+                    }));
+                }
+            }
             let status = v["o"]["X"].as_str().ok_or("private order status absent")?;
             if matches!(
                 status,
                 "FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED"
             ) {
+                let event_ms = v["o"]["T"].as_u64().ok_or("terminal lacks transaction time")?;
                 for observed in &evidence.orders {
                     let Some(id) = observed
                         .client_id
@@ -964,6 +1025,25 @@ impl Session {
                         .ok_or("terminal for unknown managed order")?;
                     if observed.side != managed.order.side {
                         return Err("terminal side conflicts with managed order".into());
+                    }
+                    let cancelled_amendment = correlated_cancelled_amendment(
+                        &self.binding,
+                        state,
+                        receive_ns,
+                        evidence,
+                    )?;
+                    let generation = if cancelled_amendment.is_some() {
+                        Some(managed.generation)
+                    } else {
+                        private::fill_generation(state, id, event_ms)
+                    };
+                    let Some(generation) = generation else {
+                        batch.requires_account_refresh = true;
+                        continue;
+                    };
+                    if generation != managed.generation {
+                        batch.requires_account_refresh = true;
+                        continue;
                     }
                     let mut receipts =
                         state
@@ -987,18 +1067,14 @@ impl Session {
                         return Err("ambiguous private terminal command".into());
                     }
                     if receipt.is_none() {
-                        if let Some((command_id, total, filled)) = correlated_cancelled_amendment(
-                            &self.binding,
-                            state,
-                            receive_ns,
-                            evidence,
-                        )? {
+                        if let Some((command_id, total, filled)) = cancelled_amendment {
                             receipt = Some(Receipt {
                                 command_id,
                                 outcome: ReceiptOutcome::AmendCancelled,
                                 total,
                                 filled,
                                 terminal: true,
+                                effective_ms: None,
                                 evidence: evidence.evidence_hash.clone(),
                             });
                         }
@@ -1011,7 +1087,7 @@ impl Session {
                     batch.facts.push(mm_core::input::Fact::OrderTerminal {
                         order: OrderKey {
                             id,
-                            generation: managed.generation,
+                            generation,
                         },
                         total: observed.total,
                         filled: observed.filled,
@@ -1040,6 +1116,7 @@ impl Session {
             facts,
             external,
             new_identities,
+            requires_account_refresh: terminal_generation_unknown,
         } = self.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = v["e"].as_str();
         let foreign_contract_event = private::is_foreign_trade_event(
@@ -1066,7 +1143,8 @@ impl Session {
                 .and_then(|client| self.binding.order_id(client).ok())
                 .is_none_or(|id| !engine.state().orders.contains_key(&id))
         });
-        let requires_account_refresh = foreign_contract_event || external > 0 || unknown_order
+        let requires_account_refresh = terminal_generation_unknown
+            || foreign_contract_event || external > 0 || unknown_order
             // Fully identified managed-order updates are applied through the
             // same frame and do not require a full account read. A removal
             // carries no quantities or executions, so recovery must verify it.
@@ -1274,6 +1352,7 @@ impl Session {
             mut facts,
             external,
             new_identities,
+            ..
         } = self.fills.stage(&self.binding, engine.state(), evidence)?;
         let carried_facts = !extra.is_empty();
         extra.retain(|fact| match fact {

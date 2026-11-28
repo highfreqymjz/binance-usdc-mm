@@ -97,6 +97,10 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
             .get(source)
             .is_some_and(|cursor| cursor.last_receive_ns <= now_ns && !cursor.identified_gap())
     }) && state.book.invalid.is_none()
+        && state.model.as_ref().is_none_or(|model| {
+            !model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
+                || state.reference_imbalance(now_ns, model.support.maximum_market_age_ns).is_some()
+        })
         && state
             .public_sources
             .get("public/depth")
@@ -195,6 +199,7 @@ pub struct Status {
     pub execution_qualification_valid_until_ns: Option<u64>,
     pub control_sha256: Option<String>,
     pub control_valid_until_ns: Option<u64>,
+    pub control_continuation_evidence_sha256: Option<String>,
     pub control_eligibility: Option<crate::control::snapshot::OperatingEligibility>,
     pub control_constraints: Option<crate::control::reward::OperatingConstraints>,
     pub authority_faults: std::collections::BTreeMap<String, String>,
@@ -295,6 +300,9 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .map(|proof| proof.valid_until_ns),
         control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,
         control_valid_until_ns: state.control.as_ref().map(|control| control.valid_until_ns),
+        control_continuation_evidence_sha256: state.control.as_ref()
+            .filter(|control| control.covers(now_ns))
+            .map(|control| control.continuation.evidence_sha256.clone()),
         control_eligibility: state.control.as_ref().map(|control| control.eligibility),
         control_constraints: state.control.as_ref().map(|control| control.constraints.clone()),
         authority_faults: state.authority_faults.clone(),
@@ -306,6 +314,8 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             "public/markPrice",
         ]
         .into_iter()
+        .chain((state.config.contract.identity.instrument != "BTCUSDT")
+            .then_some(crate::input::PublicStream::ReferenceBookTicker.source()))
         .filter(|source| !state.public_sources.contains_key(*source))
         .map(str::to_owned)
         .collect(),

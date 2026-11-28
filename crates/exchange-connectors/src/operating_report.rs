@@ -202,7 +202,7 @@ pub fn run(
             };
             for fact in facts {
                 match fact {
-                    Fact::Fill { order_id, trade } => {
+                    Fact::Fill { order_id, trade, .. } => {
                         let Some(confirmed) = after.ledger.recorded_trade(trade.id) else { continue };
                         if before.ledger.recorded_trade(trade.id).is_some() || !booked_fills.insert(trade.id) {
                             // A late fee completes the fill: count the fee difference once.

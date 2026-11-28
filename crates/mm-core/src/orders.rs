@@ -39,6 +39,10 @@ impl Order {
     pub fn has_trade(&self, id: u64) -> bool {
         self.trades.contains_key(&id)
     }
+    pub fn trades_in(&self, first: u64, last: u64) -> impl Iterator<Item = (u64, i64)> + '_ {
+        self.trades.range(first..=last).map(|(&id, &quantity)| (id, quantity))
+    }
+
     pub fn fill(&mut self, id: u64, qty: i64) -> Result<i64> {
         if let Some(old) = self.trades.get(&id) {
             return if *old == qty {

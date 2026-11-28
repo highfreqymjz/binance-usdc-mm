@@ -97,7 +97,7 @@ pub struct PublicEvent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub core_trade_clock_rejected: bool,
     pub trade: Option<PublicTradeMark>,
-    pub imbalance: Option<f64>,
+    pub covariates: [f64; 2],
 }
 impl PublicEvent {
     /// Batch-qualified trade time. Equal sampled receive times remain in the
@@ -130,7 +130,7 @@ pub struct PublicRun {
     pub start: f64,
     /// Last observed covariate at the left edge after trimming.
     #[serde(default)]
-    pub start_imbalance: Option<f64>,
+    pub start_covariates: Option<[f64; 2]>,
     /// Largest known pre-sort trade time before the retained receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_sampled_trade_ns: Option<u64>,
@@ -219,7 +219,7 @@ impl Assembler {
             }
         };
         self.epoch_by_source.insert(frame.source.clone(), frame.epoch);
-        let Some((start, end, imbalance, continues)) = sample else {
+        let Some((start, end, covariates, continues)) = sample else {
             return Ok(None);
         };
         let trade = if let Some(trade) = frame.joint_aggregate_trade()? {
@@ -256,7 +256,7 @@ impl Assembler {
                 sampled_receive_ns: observation.and_then(|public| public.sampled_receive_ns),
                 core_trade_clock_rejected: trade.is_some() && core_trade_clock_rejected,
                 trade,
-                imbalance,
+                covariates,
             },
         }))
     }
@@ -266,7 +266,7 @@ impl Assembler {
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
-    ) -> Result<Option<(f64, f64, Option<f64>, bool)>> {
+    ) -> Result<Option<(f64, f64, [f64; 2], bool)>> {
         let frame = batch.frame;
         if let Some(reason) = &batch.training_exclusion {
             return Err(format!("training receipt excluded: {reason}"));
@@ -335,20 +335,15 @@ impl Assembler {
             return Err("backward public observation time".into());
         }
         self.last_time = Some(time);
-        // The imbalance is a covariate observed from the depth stream only.
-        let depth_packet = frame.facts.iter().any(|fact| {
-            matches!(fact, mm_core::input::Fact::BookSnapshot(_) | mm_core::input::Fact::BookDelta(_))
-        });
-        let imbalance = if depth_packet {
-            depth_imbalance(&state.book, self.spec.imbalance_levels, own)?
-        } else {
-            None
-        };
+        let imbalance = depth_imbalance(&state.book, self.spec.imbalance_levels, own)?
+            .ok_or("traded market depth imbalance unavailable")?;
+        let reference = state.reference_imbalance(frame.receive_ns, self.spec.maximum_market_age_ns)
+            .ok_or("BTCUSDT reference ticker unavailable")?;
         let continues = self.public_start.is_some();
         let start = *self.public_start.get_or_insert(time);
         if !continues {
             count(&mut self.breaks, "prior");
         }
-        Ok(Some((start, time, imbalance, continues)))
+        Ok(Some((start, time, [imbalance, reference], continues)))
     }
 }

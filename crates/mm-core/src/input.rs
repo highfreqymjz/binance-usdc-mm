@@ -25,11 +25,13 @@ pub enum Fact {
     /// market view or a decision that was already made.
     HistoricalPublicTrade(facts::PublicTrade),
     Ticker(facts::Ticker),
+    ReferenceTicker(facts::Ticker),
     BookSnapshot(facts::Snapshot),
     BookDelta(facts::Delta),
     BookInvalid(String),
     Fill {
         order_id: u64,
+        generation: Option<u64>,
         trade: Trade,
     },
     Receipt(Receipt),
@@ -211,6 +213,7 @@ pub enum PublicStream {
     DepthDelta,
     AggregateTrade,
     BookTicker,
+    ReferenceBookTicker,
     Mark,
 }
 impl PublicStream {
@@ -219,6 +222,7 @@ impl PublicStream {
             Self::DepthSnapshot | Self::DepthDelta => "public/depth",
             Self::AggregateTrade => "public/aggTrade",
             Self::BookTicker => "public/bookTicker",
+            Self::ReferenceBookTicker => "public/btcusdt/bookTicker",
             Self::Mark => "public/markPrice",
         }
     }
@@ -291,6 +295,7 @@ impl PublicObservation {
                 self.stream == PublicStream::AggregateTrade && self.historical
             }
             Fact::Ticker(_) => self.stream == PublicStream::BookTicker,
+            Fact::ReferenceTicker(_) => self.stream == PublicStream::ReferenceBookTicker,
             Fact::OfficialMark(_) | Fact::ReferencePrice(_) | Fact::FundingForecast(_) => {
                 self.stream == PublicStream::Mark
             }
@@ -732,7 +737,7 @@ impl Frame {
             Fact::PublicTrade(value) | Fact::HistoricalPublicTrade(value) => {
                 value.receive_ns != self.receive_ns
             }
-            Fact::Ticker(value) => value.receive_ns != self.receive_ns,
+            Fact::Ticker(value) | Fact::ReferenceTicker(value) => value.receive_ns != self.receive_ns,
             Fact::FundingForecast(value) => value.receive_ns != self.receive_ns,
             Fact::AuthorityObservation(value) => {
                 value.receive_ns != self.receive_ns || value.evidence_hash != self.evidence_hash
