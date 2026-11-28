@@ -387,7 +387,7 @@ pub(super) fn evaluate(
                 action: action.to_owned(), row, total, closed: None,
             }),
             None if operating => baseline(policy, &state),
-            None => policy.modeled_disposal_row(time, policy.contract.dispose_until - time, &state)
+            None => policy.modeled_disposal_row(&state)
                 .and_then(|(action, row)| mass(&row).map(|total| Continuation {
                     action, row, total, closed: None,
                 })),

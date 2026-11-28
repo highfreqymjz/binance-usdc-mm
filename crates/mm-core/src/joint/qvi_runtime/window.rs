@@ -153,14 +153,13 @@ impl<'a> WindowPolicy<'a> {
     }
     fn paired_row(
         &self,
-        time: f64,
-        remaining: f64,
         state: &JointPosterior,
         id: &str,
         flow: bool,
         root: bool,
         review: f64,
     ) -> Result<(qvi::SparseAction<JointPosterior>, f64)> {
+        let time = state.time;
         let kernel = self.kernel();
         let next = if flow {
             state.clone()
@@ -197,17 +196,23 @@ impl<'a> WindowPolicy<'a> {
             |_| {},
         )?;
         let next = ready_attempts(self.artifact, self.runtime, next, |_| {})?;
-        let remaining = self.funding_review
-            .filter(|boundary| *boundary > time)
-            .map_or(remaining, |boundary| {
-                let until_review = boundary - time;
-                let until_review = if time + until_review > boundary {
-                    until_review.next_down()
-                } else {
-                    until_review
-                };
-                remaining.min(until_review)
-            });
+        let horizon = if time >= self.business_end() {
+            self.contract.dispose_until
+        } else if root {
+            self.end
+        } else {
+            self.business_end()
+        };
+        let boundary = self.funding_review.filter(|boundary| *boundary > time)
+            .map_or(horizon, |boundary| horizon.min(boundary));
+        let until_boundary = boundary - time;
+        // Rounding the duration must not advance the modeled row past a
+        // fixed authorization, disposal, or Funding boundary.
+        let remaining = if time + until_boundary > boundary {
+            until_boundary.next_down()
+        } else {
+            until_boundary
+        };
         let duration = kernel.selected_review_duration(time, remaining, &next, held, review)?;
         // Rows are not memoized: a row holds every outcome posterior, and on
         // the b12 window a 256-row memo held 1.4 GB without saving time.
@@ -312,7 +317,7 @@ impl<'a> WindowPolicy<'a> {
             .any(|flow| flow.id == id);
         let review_flow = if flow { id } else { &self.artifact.baseline_action };
         let review = self.pre_command_review(state, remaining, review_flow, baseline_review)?;
-        self.paired_row(state.time, remaining, state, id, flow, false, review)
+        self.paired_row(state, id, flow, false, review)
             .map(|(row, _)| row)
     }
 
@@ -406,8 +411,6 @@ impl<'a> WindowPolicy<'a> {
 
     fn modeled_disposal_row(
         &self,
-        time: f64,
-        remaining: f64,
         state: &JointPosterior,
     ) -> Result<(String, qvi::SparseAction<JointPosterior>)> {
         let state = withdraw_unsent_maker(
@@ -429,8 +432,6 @@ impl<'a> WindowPolicy<'a> {
             .iter()
             .any(|flow| flow.id == rule.action_id);
         self.paired_row(
-            time,
-            remaining,
             &state,
             &rule.action_id,
             flow,
@@ -1071,16 +1072,19 @@ pub(super) fn check_commitment_funding(
     graph: &qvi::ModeledContinuation,
 ) -> Result<()> {
     let contract = artifact.validate_joint_exit_contract(&artifact.joint)?;
-    let before = before_next_funding(core, now_ns);
-    if before(artifact.model_deadline_ns(contract.dispose_until)?) {
-        return Ok(());
-    }
     // Commitment integration has already required every leaf to settle or
     // enter a certified flat wait. Recover the latest such time from the graph.
+    let root = graph.nodes.first().ok_or("continuation commitments lack a root node")?;
     let latest_flat = graph.nodes.iter().filter(|node| node.successors.is_empty())
         .map(|node| node.model_time).max_by(f64::total_cmp)
         .ok_or("continuation commitments lack a terminal node")?;
-    if artifact.model_deadline_ns(latest_flat.next_up()).is_ok_and(before) {
+    if root.value.latest_flat_time != Some(latest_flat) || latest_flat > contract.dispose_until {
+        return Err("continuation commitments differ from the authorized closure clock".into());
+    }
+    let before = before_next_funding(core, now_ns);
+    if before(artifact.model_deadline_ns(contract.dispose_until)?)
+        || artifact.model_deadline_ns(latest_flat.next_up()).is_ok_and(before)
+    {
         return Ok(());
     }
     let exit = JointExitPolicy {
@@ -1550,7 +1554,7 @@ fn paired_decision(
         let base = policy.pre_command_review(rooted, remaining, held, &mut baseline_review)?;
         let mut evaluate = || -> Result<_> {
             let (row, review_seconds) =
-                policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, base)?;
+                policy.paired_row(rooted, &id, flow, true, base)?;
             let result = expected_wealth::evaluate(policy, rooted, &id, row, &mut closed_outcomes)?;
             Ok((result, review_seconds))
         };
