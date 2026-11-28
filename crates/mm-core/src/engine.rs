@@ -7033,11 +7033,13 @@ impl Engine {
         } = file;
         let retained = self.checkpoints.map(|p| p.retained);
         self.update_companion_bytes()?;
-        self.verified.retain(|v| v.sequence != sequence);
-        self.verified.push(VerifiedCheckpoint {
+        let verified = VerifiedCheckpoint {
             sequence,
             path: path.clone(),
-        });
+        };
+        self.open_verified_checkpoint(&verified)?;
+        self.verified.retain(|v| v.sequence != sequence);
+        self.verified.push(verified);
         // Without a policy (a manual call) nothing is retired: only a
         // configured retention may end the full-replay path.
         let Some(retained) = retained else {
@@ -7056,6 +7058,9 @@ impl Engine {
             });
         };
         let keep = self.verified.len().saturating_sub(retained);
+        for checkpoint in &self.verified[keep..self.verified.len() - 1] {
+            self.open_verified_checkpoint(checkpoint)?;
+        }
         self.verified.drain(..keep);
         let oldest_sequence = self.verified[0].sequence;
         let removed: Vec<PathBuf> = crate::checkpoint::list(&self.path)?
@@ -7088,6 +7093,24 @@ impl Engine {
             removed_temporaries,
         })
     }
+
+    fn open_verified_checkpoint(
+        &self,
+        verified: &VerifiedCheckpoint,
+    ) -> Result<crate::journal::RecordReader> {
+        let checkpoint = crate::checkpoint::load(&verified.path)?;
+        if checkpoint.header.sequence != verified.sequence {
+            return Err("retained checkpoint sequence changed".into());
+        }
+        let position = checkpoint.header.wal_position.ok_or("retained checkpoint lacks a WAL bookmark")?;
+        Journal::reader_after_position(
+            &self.path,
+            self.journal.maximum_record_bytes(),
+            position,
+            (verified.sequence, checkpoint.chain_hash()?),
+        )
+    }
+
     /// Delete the oldest archived core segments beyond `limit`, but only
     /// while at least the retained number of checkpoints this engine has
     /// verified against its chain, each covering every archived record,
@@ -7120,24 +7143,9 @@ impl Engine {
             .iter()
             .filter(|verified| {
                 verified.sequence >= covered
-                    && crate::checkpoint::load(&verified.path).is_ok_and(|checkpoint| {
-                        if checkpoint.header.sequence != verified.sequence {
-                            return false;
-                        }
-                        let Some(position) = checkpoint.header.wal_position else {
-                            return false;
-                        };
-                        let Ok(hash) = checkpoint.chain_hash() else {
-                            return false;
-                        };
-                        Journal::verify_read_position(
-                            &self.path,
-                            self.journal.maximum_record_bytes(),
-                            position,
-                            (verified.sequence, hash),
-                        )
-                        .is_ok()
-                    })
+                    && self.open_verified_checkpoint(verified)
+                        .and_then(|mut reader| reader.verify_successor())
+                        .is_ok_and(|has_successor| has_successor)
             })
             .count();
         if valid < policy.retained {
