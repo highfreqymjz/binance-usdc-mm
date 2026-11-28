@@ -548,6 +548,9 @@ impl RootActionComparison {
             loss_touch_probability.lower = loss_touch_probability.lower.max(0.0);
             loss_touch_probability.upper = loss_touch_probability.upper.min(1.0);
             loss_touch_probability.validate()?;
+            if wealth != node.value.wealth || Some(loss_touch_probability) != node.value.loss_touch {
+                return Err("continuation node value differs from its integrated commitment".into());
+            }
             values[index] = (wealth, loss_touch_probability);
         }
         // The opening-to-root cash enclosure applies under every downstream
