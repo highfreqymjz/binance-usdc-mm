@@ -2273,7 +2273,7 @@ impl Artifact {
             .iter()
             .find(|rule| rule.mode == information.mode)
             .ok_or("fixed disposal lacks the observed mode")?;
-        policy.check_action(prior, &action.action_id)?;
+        policy.check_action(prior, &action.action_id, &state.config.contract.limits)?;
         let plan = self.compile_action_plan(information.mode, &action.action_id, information, state)?;
         if Self::adds_risk(&plan) {
             return Err("disposal requires a protective action".into());

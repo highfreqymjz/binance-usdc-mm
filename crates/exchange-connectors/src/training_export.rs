@@ -701,9 +701,6 @@ impl Assembler {
     pub(crate) fn has_open_run(&self) -> bool {
         self.current.is_some()
     }
-    pub fn note(&mut self, reason: &str) {
-        count(&mut self.breaks, reason);
-    }
     pub fn end(&mut self, reason: &str) {
         count(&mut self.breaks, reason);
         if let Some((sequence, notes)) = self.current.take() {
@@ -850,30 +847,28 @@ impl Assembler {
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::TappedBatch,
-        now_ns: u64,
         raw: Option<&[u8]>,
     ) -> Result<()> {
-        self.push_receipt(state, batch, now_ns, raw, true)
+        self.push_receipt(state, batch, raw, true)
     }
     pub(crate) fn push_public(
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::TappedBatch,
     ) -> Result<()> {
-        self.push_receipt(state, batch, batch.apply_ns, None, false)
+        self.push_receipt(state, batch, None, false)
     }
     fn push_receipt(
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::TappedBatch,
-        now_ns: u64,
         raw: Option<&[u8]>,
         retain_dataset: bool,
     ) -> Result<()> {
         let mut owned = Some(self.receipt_evidence(state, batch, raw)?);
         let mut shared = None;
         if let Err(reason) =
-            self.accept(state, batch, now_ns, &mut owned, &mut shared, retain_dataset)
+            self.accept(state, batch, &mut owned, &mut shared, retain_dataset)
         {
             self.end(&reason);
         }
@@ -897,7 +892,6 @@ impl Assembler {
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::TappedBatch,
-        now_ns: u64,
         owned: &mut Option<ReceiptEvidence>,
         shared: &mut Option<Arc<ReceiptEvidence>>,
         retain_dataset: bool,
@@ -919,7 +913,7 @@ impl Assembler {
         let inputs = state.reference_price.is_some()
             && state.official_mark.is_some()
             && match &state.system_health {
-                Some(h) => h.book.is_healthy(now_ns),
+                Some(h) => h.book.is_healthy(batch.apply_ns),
                 None => state.book.invalid.is_none(),
             };
         if !inputs {

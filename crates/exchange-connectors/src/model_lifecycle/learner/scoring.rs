@@ -4,13 +4,13 @@ use super::*;
 use mm_core::engine::{Refilter, ScoredPosterior};
 use mm_core::journal::{Journal, ReadPosition};
 
-const SCORE_VERSION: u32 = 5;
-const RESUME: &str = "score-resume-v5.json.gz";
-const RESUME_KEY: &str = "score-resume-key-v5.json";
+const SCORE_VERSION: u32 = 6;
+const RESUME: &str = "score-resume-v6.json.gz";
+const RESUME_KEY: &str = "score-resume-key-v6.json";
 
-const SCORE: &str = "score-request-v5.json";
-const DONE: &str = "score-response-v5.json";
-const POSTERIOR: &str = "score-posterior-v5.json.gz";
+const SCORE: &str = "score-request-v6.json";
+const DONE: &str = "score-response-v6.json";
+const POSTERIOR: &str = "score-posterior-v6.json.gz";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ScoreRequest {

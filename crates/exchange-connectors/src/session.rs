@@ -1440,13 +1440,7 @@ impl Session {
             && engine.state().model_fault.is_none()
         {
             let state = engine.state();
-            let resolved_trade_time = frame.source != mm_core::input::PublicStream::AggregateTrade.source()
-                || (state.last_public_trade.as_ref().is_none_or(|trade| trade.receive_ns < frame.receive_ns)
-                    && frame.facts.iter().any(|fact| {
-                        matches!(fact, mm_core::input::Fact::PublicObservation(observation)
-                            if observation.sampled_receive_ns == Some(frame.receive_ns))
-                    }));
-            let input = if resolved_trade_time {
+            let input = if frame.continuous_trade_time_qualified(state.last_public_trade.as_ref()) {
                 self.joint_frame(state, &frame, signature.as_deref())
             } else {
                 Err(UNRESOLVED_PUBLIC_TRADE_TIME.into())

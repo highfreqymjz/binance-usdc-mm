@@ -6764,6 +6764,11 @@ impl Refilter {
                     self.evidence_records += 1;
                     Ok(())
                 }
+                Event::EvidenceApplied { frame, joint: Some(_), .. }
+                    if !frame.continuous_trade_time_qualified(before.last_public_trade.as_ref()) =>
+                {
+                    Err("refilter aggregate trade lacks a qualified continuous receive time".into())
+                }
                 Event::EvidenceApplied { .. } | Event::EvidenceFrame(_) => {
                     context.apply_inner(event)?;
                     context.check_model_available()?;
@@ -8062,6 +8067,15 @@ impl Engine {
     }
     fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
         check_refilter_boundary(&event, self.journal.head().0)?;
+        if let Event::EvidenceApplied { joint: Some(input), .. }
+            | Event::JointEvidence { observation: input, .. } = &event
+            && matches!(
+                &input.observation,
+                crate::joint::belief_qvi::JointObservation::Funding { .. }
+            )
+        {
+            return Err("new funding evidence requires canonical settled cash facts".into());
+        }
         if let Event::Attempt { command_id, .. } = &event
             && let Some(intent) = self.state.commands.get(command_id)
         {

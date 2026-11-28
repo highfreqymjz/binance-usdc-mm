@@ -1285,7 +1285,7 @@ impl Collection {
             let pushed = if current.receipt_count() >= policy.receipt_capacity() {
                 Err(crate::training_export::WIRE_CAPACITY_EXCEEDED.to_string())
             } else {
-                current.push(state, batch, batch.apply_ns, raw)
+                current.push(state, batch, raw)
             };
             match pushed {
                 Ok(()) => {
@@ -1304,7 +1304,7 @@ impl Collection {
                         Err(reason) => self.refusal = Some(reason),
                         Ok(()) => {
                             if let Some(next) = &mut self.window.current {
-                                match next.push(state, batch, batch.apply_ns, raw) {
+                                match next.push(state, batch, raw) {
                                     Ok(()) => {
                                         self.collected = self.collected.saturating_add(next.records());
                                     }
