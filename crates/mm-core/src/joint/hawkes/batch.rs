@@ -116,38 +116,6 @@ impl Forecast {
 }
 
 impl Memory {
-    /// Forecast from already observed features. A covariate driven by the
-    /// batch itself only becomes available after this forecast.
-    fn batch_forecast(
-        &self,
-        law: &Parameters,
-        features: &[f64],
-        context: &MarkContext,
-        end: f64,
-    ) -> Result<Forecast> {
-        if !end.is_finite() || end <= self.time {
-            return Err("batch requires a positive covered interval".into());
-        }
-        if law.channels.iter().any(|channel| {
-            matches!(channel.kind, EventKind::RemoveBid | EventKind::RemoveAsk)
-        }) {
-            return Err("batch cancellation requires a joint finite-book mark law".into());
-        }
-        let mut means = self.channel_compensators(law, features, end)?;
-        let support_masses = context.support_masses(law)?;
-        for (mean, mass) in means.iter_mut().zip(&support_masses) {
-            if *mass == 0.0 {
-                *mean = 0.0;
-            }
-        }
-        if means.iter().any(|mean| !mean.is_finite() || *mean < 0.0)
-            || !means.iter().sum::<f64>().is_finite()
-        {
-            return Err("invalid batch count means".into());
-        }
-        Ok(Forecast { means, support_masses })
-    }
-
     pub fn observe_batch(
         &mut self,
         law: &Parameters,
@@ -173,18 +141,35 @@ impl Memory {
         if start != self.time {
             return Err("covered batch does not begin at the filtered endpoint".into());
         }
-        let forecast = self.batch_forecast(law, features, context, end)?;
-        let likelihood = forecast.log_probability(law, context, counts)?;
+        if !end.is_finite() || end <= start {
+            return Err("batch requires a positive covered interval".into());
+        }
+        if law.channels.iter().any(|channel| {
+            matches!(channel.kind, EventKind::RemoveBid | EventKind::RemoveAsk)
+        }) {
+            return Err("batch cancellation requires a joint finite-book mark law".into());
+        }
+        // Score using the common pre-batch features and support. Keep the
+        // projected endpoint private until all marks have been validated.
         let mut next = self.clone();
-        next.advance(law, end)?;
+        let mut means = law.baseline(features)?;
+        next.compensate_and_advance(law, end, &mut means)?;
+        let support_masses = context.support_masses(law)?;
+        for (mean, mass) in means.iter_mut().zip(&support_masses) {
+            if *mass == 0.0 {
+                *mean = 0.0;
+            }
+        }
+        if means.iter().any(|mean| !mean.is_finite() || *mean < 0.0)
+            || !means.iter().sum::<f64>().is_finite()
+        {
+            return Err("invalid batch count means".into());
+        }
+        let forecast = Forecast { means, support_masses };
+        let likelihood = forecast.log_probability(law, context, counts)?;
         for (&(channel, quantity, _), &count) in counts {
             let gain = law.channels[channel].excitation_strength(quantity)? * count as f64;
-            for (memory, beta) in next.h[channel].iter_mut().zip(&law.beta) {
-                *memory += beta * gain;
-                if !memory.is_finite() {
-                    return Err("batch excitation overflows".into());
-                }
-            }
+            next.add_excitation(law, channel, gain)?;
         }
         *self = next;
         Ok((likelihood, forecast))

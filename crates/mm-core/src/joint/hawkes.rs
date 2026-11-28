@@ -657,20 +657,9 @@ impl Memory {
         value
     }
 
-    /// Integrate each channel over the same interval using one baseline and decay basis.
-    pub fn channel_compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
+    #[cfg(test)]
+    fn channel_compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
         let mut values = p.baseline(features)?;
-        self.channel_compensators_into(p, end, &mut values)?;
-        Ok(values)
-    }
-
-    /// Reuse a baseline evaluated under the same law and left-limit features.
-    fn channel_compensators_into(
-        &self,
-        p: &Parameters,
-        end: f64,
-        values: &mut [f64],
-    ) -> Result<()> {
         self.validate(p)?;
         if !end.is_finite() || end < self.time {
             return Err("invalid exposure interval".into());
@@ -683,7 +672,7 @@ impl Memory {
                 return Err("integrated intensity overflow".into());
             }
         }
-        Ok(())
+        Ok(values)
     }
 
     /// Use the same interval for the left-state compensator and the
@@ -716,9 +705,12 @@ impl Memory {
     pub fn excite(&mut self, p: &Parameters, event: usize, mark: &Mark) -> Result<()> {
         self.validate(p)?;
         let c = p.channels.get(event).ok_or("unknown event channel")?;
-        let g = c.excitation_strength(mark.quantity)?;
-        for (h, b) in self.h[event].iter_mut().zip(&p.beta) {
-            *h += b * g;
+        self.add_excitation(p, event, c.excitation_strength(mark.quantity)?)
+    }
+
+    fn add_excitation(&mut self, p: &Parameters, channel: usize, gain: f64) -> Result<()> {
+        for (h, beta) in self.h[channel].iter_mut().zip(&p.beta) {
+            *h += beta * gain;
             if !h.is_finite() {
                 return Err("memory overflow".into());
             }
