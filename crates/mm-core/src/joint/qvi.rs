@@ -91,6 +91,9 @@ pub struct SparseOutcome<S> {
     pub observation: FirstArrivalObservation,
     pub probability: f64,
     pub duration: f64,
+    /// Open lower endpoint of the numerical receipt cell, in model seconds.
+    /// The state time is its closed upper endpoint. Review atoms have no cell.
+    pub integration_start: Option<f64>,
     pub state: S,
 }
 /// The receipt and its observable coordinate stratum at the outcome's clock.
@@ -106,12 +109,71 @@ impl FirstArrivalObservation {
     pub(super) fn is_silent_timer(&self) -> bool {
         self.label == Self::SILENT && self.coordinates.is_empty()
     }
+
+    pub(super) fn public_quantity_label(
+        label: &str,
+        side: i8,
+        lower: i64,
+        upper: Option<i64>,
+    ) -> crate::Result<String> {
+        serde_json::to_string(&("public-quantity", label, side, lower, upper))
+            .map_err(|error| error.to_string())
+    }
+
+    fn public_quantity(&self) -> crate::Result<Option<PublicArrivalQuantity>> {
+        if !self.label.trim_start().starts_with('[') {
+            return Ok(None);
+        }
+        let elements: Vec<serde_json::Value> =
+            serde_json::from_str(&self.label).map_err(|error| error.to_string())?;
+        if elements.first().and_then(serde_json::Value::as_str) != Some("public-quantity") {
+            return Ok(None);
+        }
+        let (_, label, side, lower, upper): (String, String, i8, i64, Option<i64>) =
+            serde_json::from_value(serde_json::Value::Array(elements))
+                .map_err(|error| error.to_string())?;
+        if label.is_empty() || !matches!(side, -1 | 1) || lower <= 0
+            || upper.is_some_and(|upper| upper < lower)
+        {
+            return Err("invalid continuation public quantity cell".into());
+        }
+        Ok(Some(PublicArrivalQuantity { label, side, lower, upper }))
+    }
+}
+
+struct PublicArrivalQuantity {
+    label: String,
+    side: i8,
+    lower: i64,
+    upper: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SparseAction<S> {
     pub outcomes: Vec<SparseOutcome<S>>,
     pub first_arrival_law: FirstArrivalLaw,
+    pub projection: Option<FirstArrivalProjection>,
+}
+
+/// Separate projection contributions measured on the represented stopped row.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirstArrivalProjection {
+    pub omitted_probability_upper: f64,
+    pub pooled_l1_upper: f64,
+}
+
+impl FirstArrivalProjection {
+    pub(crate) fn l1_upper(self) -> crate::Result<f64> {
+        use super::numeric::{nonnegative_add_upper, nonnegative_product_upper};
+        if !(0.0..=1.0).contains(&self.omitted_probability_upper)
+            || !(0.0..=2.0).contains(&self.pooled_l1_upper)
+        {
+            return Err("invalid first-arrival projection contribution".into());
+        }
+        let omitted_l1 = nonnegative_product_upper(2.0, self.omitted_probability_upper)?;
+        Ok(nonnegative_add_upper(omitted_l1, self.pooled_l1_upper)?.min(2.0))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -304,6 +366,7 @@ impl ConditionedBellmanBudget {
 /// A pairwise comparison in joint-kernel wealth units. `None` denotes
 /// unavailable evidence. These fields never authorize a send.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RootActionComparison {
     pub action: String,
     /// Identity of the selected modeled graph, including unresolved bounds.
@@ -316,10 +379,6 @@ pub struct RootActionComparison {
     /// successor. Add this to decision-root wealth, including at terminal nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub represented_operating_profit_offset: Option<cell_enclosure::Interval>,
-    /// Modeled cumulative profit and risk bounds indexed by continuation node.
-    /// Available on the selected action when the entire graph encloses them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub represented_commitments: Option<Vec<RepresentedCommitment>>,
     pub plan: super::control::Plan,
     pub review_seconds: f64,
     pub model_value: f64,
@@ -391,35 +450,102 @@ pub struct ModeledContinuation {
 
 impl ModeledContinuation {
     pub(crate) fn fingerprint(&self) -> crate::Result<String> {
-        super::controller::fingerprint(&("selected-observable-continuation-v1", self))
+        super::controller::fingerprint(&("selected-observable-continuation-v2", self))
+    }
+
+    pub(super) fn check_root_review(
+        &self,
+        duration: f64,
+        review_time: f64,
+        review_ns: u64,
+    ) -> crate::Result<()> {
+        let root = self.nodes.first().ok_or("missing continuation root")?;
+        if !duration.is_finite() || duration <= 0.0
+            || root.successors.iter().any(|edge| edge.duration > duration)
+        {
+            return Err("selected continuation differs from the proposed review duration".into());
+        }
+        if root.first_arrival_law == Some(FirstArrivalLaw::ExactTimer) {
+            let timer = root.exact_timer_successor()?;
+            if timer.duration != duration
+                || self.exact_silent_successor(0, review_time, review_ns)? != Some(timer.successor)
+            {
+                return Err("exact continuation timer differs from the scheduled review".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Match a certified timer to the receipt time, without snapping a live
+    /// receipt to a nearby model node.
+    pub(crate) fn exact_silent_successor(
+        &self,
+        parent: usize,
+        time: f64,
+        at_ns: u64,
+    ) -> crate::Result<Option<usize>> {
+        let parent = self.nodes.get(parent).ok_or("unknown continuation parent")?;
+        if parent.first_arrival_law != Some(FirstArrivalLaw::ExactTimer) {
+            return Ok(None);
+        }
+        let edge = parent.exact_timer_successor()?;
+        let child = self.nodes.get(edge.successor).ok_or("unknown continuation timer node")?;
+        Ok((child.at_ns == at_ns && child.model_time == time).then_some(edge.successor))
     }
 
     pub(crate) fn check_observable_graph(
         &self,
         business_end: f64,
+        request_ns: u64,
+        fifo: Option<&super::market::FifoParameters>,
         absolute_deadline: impl Fn(f64) -> crate::Result<u64>,
     ) -> crate::Result<()> {
         use cell_enclosure::Interval;
         let mut incoming = vec![Vec::new(); self.nodes.len()];
         for (parent, node) in self.nodes.iter().enumerate() {
             check_decision_cancellation()?;
-            if absolute_deadline(node.model_time)? != node.at_ns {
+            // The request root is already a received integer instant.
+            // Only modeled successors use the ceiling used for scheduling.
+            let expected_ns = if parent == 0 {
+                request_ns
+            } else {
+                absolute_deadline(node.model_time)?
+            };
+            if expected_ns != node.at_ns {
                 return Err("continuation node has a mismatched absolute clock".into());
             }
             if node.successors.is_empty() {
-                if node.action.is_some() || node.first_arrival_law.is_some() || node.boundary.is_none() {
+                if node.action.is_some() || node.first_arrival_law.is_some()
+                    || node.first_arrival_projection.is_some() || node.boundary.is_none()
+                {
                     return Err("continuation leaf lacks a terminal boundary".into());
                 }
                 continue;
             }
-            if node.action.as_ref().is_none_or(String::is_empty)
-                || node.first_arrival_law.is_none() || node.boundary.is_some()
-            {
+            let Some(law) = node.first_arrival_law else {
                 return Err("continuation transition lacks an action or arrival law".into());
+            };
+            if node.action.as_ref().is_none_or(String::is_empty) || node.boundary.is_some() {
+                return Err("invalid continuation transition action or terminal boundary".into());
             }
-            if node.first_arrival_law == Some(FirstArrivalLaw::ExactTimer) {
+            if law.numerically_exact() {
                 node.exact_timer_successor()?;
+            } else if !node.value.transition_error_unresolved
+                || (node.model_time < business_end && !node.value.maker_bound_unresolved)
+            {
+                return Err("continuation value omits unresolved first-arrival error".into());
             }
+            if let FirstArrivalLaw::ProjectionError(error) = law
+                && !(0.0..=2.0).contains(&error)
+            {
+                return Err("invalid continuation projection L1 error".into());
+            }
+            if let Some(projection) = node.first_arrival_projection
+                && law != FirstArrivalLaw::ProjectionError(projection.l1_upper()?)
+            {
+                return Err("continuation projection components differ from their L1 bound".into());
+            }
+            node.check_successor_observations(&self.nodes, fifo)?;
             let mut mass = Interval::point(0.0);
             for edge in &node.successors {
                 let child = self.nodes.get(edge.successor).ok_or("unknown continuation node")?;
@@ -435,6 +561,12 @@ impl ModeledContinuation {
                 }
                 let crosses_business_end = node.model_time < business_end
                     && child.model_time >= business_end;
+                if (child.value.transition_error_unresolved && !node.value.transition_error_unresolved)
+                    || (!crosses_business_end && child.value.maker_bound_unresolved
+                        && !node.value.maker_bound_unresolved)
+                {
+                    return Err("continuation value omits unresolved successor error".into());
+                }
                 if edge.frozen_maker_notional.is_some() != crosses_business_end {
                     return Err("continuation must freeze Maker notional at the operating boundary".into());
                 }
@@ -466,89 +598,6 @@ impl ModeledContinuation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RepresentedCommitment {
-    pub expected_net_profit: cell_enclosure::Interval,
-    pub loss_touch_probability: cell_enclosure::Interval,
-}
-
-impl RootActionComparison {
-    /// Integrate the same conditional profit and absorbing risk bounds through
-    /// every modeled node. Unreported cash and calibration remain separate.
-    pub(crate) fn integrate_represented_commitments(
-        &self,
-    ) -> crate::Result<Option<Vec<RepresentedCommitment>>> {
-        use cell_enclosure::Interval;
-        let Some((graph, offset)) = self.modeled_continuation.as_ref()
-            .zip(self.represented_operating_profit_offset)
-        else {
-            return Ok(None);
-        };
-        let Some(root) = graph.nodes.first() else {
-            return Err("missing continuation root".into());
-        };
-        if root.value.transition_error_unresolved || root.value.approximated_mass.upper != 0.0 {
-            return Ok(None);
-        }
-
-        let mut order: Vec<_> = (0..graph.nodes.len()).collect();
-        order.sort_unstable_by(|&left, &right| {
-            graph.nodes[right].model_time.total_cmp(&graph.nodes[left].model_time)
-        });
-        let zero = Interval::point(0.0);
-        let mut values = vec![(zero, zero); graph.nodes.len()];
-        for index in order {
-            check_decision_cancellation()?;
-            let node = &graph.nodes[index];
-            if node.value.transition_error_unresolved || node.value.approximated_mass.upper != 0.0 {
-                return Ok(None);
-            }
-            let (wealth, mut loss_touch_probability) = if node.successors.is_empty() {
-                if !matches!(
-                    &node.boundary,
-                    Some(ContinuationBoundary::Settled | ContinuationBoundary::FlatWait { .. })
-                ) {
-                    return Ok(None);
-                }
-                let Some(loss_touch) = node.value.loss_touch else {
-                    return Ok(None);
-                };
-                node.value.wealth.validate()?;
-                if loss_touch.lower < 0.0 || loss_touch.upper > 1.0 {
-                    return Err("terminal continuation risk is outside the probability domain".into());
-                }
-                (node.value.wealth, loss_touch)
-            } else {
-                if !node.first_arrival_law.is_some_and(FirstArrivalLaw::numerically_exact) {
-                    return Ok(None);
-                }
-                let edge = node.exact_timer_successor()?;
-                let child = graph.nodes.get(edge.successor).ok_or("unknown continuation node")?;
-                if child.model_time <= node.model_time {
-                    return Err("invalid exact commitment timer successor".into());
-                }
-                values[edge.successor]
-            };
-            loss_touch_probability.lower = loss_touch_probability.lower.max(0.0);
-            loss_touch_probability.upper = loss_touch_probability.upper.min(1.0);
-            loss_touch_probability.validate()?;
-            if wealth != node.value.wealth || Some(loss_touch_probability) != node.value.loss_touch {
-                return Err("continuation node value differs from its integrated commitment".into());
-            }
-            values[index] = (wealth, loss_touch_probability);
-        }
-        // The opening-to-root cash enclosure applies under every downstream
-        // observation. Add it once per conditional value after integration.
-        values.into_iter().map(|(wealth, loss_touch_probability)| {
-            check_decision_cancellation()?;
-            Ok(RepresentedCommitment {
-                expected_net_profit: offset.add(wealth)?,
-                loss_touch_probability,
-            })
-        }).collect::<crate::Result<Vec<_>>>().map(Some)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContinuationNode {
     pub posterior_sha256: String,
     pub model_time: f64,
@@ -556,12 +605,72 @@ pub struct ContinuationNode {
     pub action: Option<String>,
     pub boundary: Option<ContinuationBoundary>,
     pub first_arrival_law: Option<FirstArrivalLaw>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_arrival_projection: Option<FirstArrivalProjection>,
     pub value: ContinuationValue,
     pub predecessors: Vec<usize>,
     pub successors: Vec<ContinuationEdge>,
 }
 
 impl ContinuationNode {
+    pub(super) fn check_successor_observations(
+        &self,
+        nodes: &[Self],
+        fifo: Option<&super::market::FifoParameters>,
+    ) -> crate::Result<()> {
+        let mut observations = std::collections::BTreeSet::new();
+        let mut public_cells = Vec::new();
+        let mut receipt_cells = Vec::new();
+        for edge in &self.successors {
+            check_decision_cancellation()?;
+            let child = nodes.get(edge.successor).ok_or("unknown continuation node")?;
+            if self.first_arrival_law == Some(FirstArrivalLaw::ExactTimer) && child.at_ns <= self.at_ns {
+                return Err("exact continuation timer does not advance the scheduling clock".into());
+            }
+            if edge.observation.label.is_empty()
+                || !observations.insert((
+                    child.at_ns,
+                    edge.observation.label.as_str(),
+                    edge.observation.coordinates.as_slice(),
+                ))
+            {
+                return Err("continuation has an empty or ambiguous successor observation".into());
+            }
+            if let Some(start) = edge.integration_start {
+                if !start.is_finite() || start < self.model_time || start >= child.model_time
+                    || edge.observation.label == FirstArrivalObservation::SILENT
+                {
+                    return Err("invalid continuation receipt integration cell".into());
+                }
+                receipt_cells.push((start, child.model_time));
+            }
+            if let Some(cell) = edge.observation.public_quantity()? {
+                if !fifo.is_some_and(|fifo| {
+                    fifo.supports_public_quantity(&cell.label, cell.side, cell.lower, cell.upper)
+                }) {
+                    return Err("continuation public quantity cell is outside its released label".into());
+                }
+                let source = (child.at_ns, cell.label, cell.side, edge.observation.coordinates.as_slice());
+                public_cells.push((source, cell.lower, cell.upper));
+            }
+        }
+        receipt_cells.sort_unstable_by(|(start, end), (other_start, other_end)| {
+            start.total_cmp(other_start).then_with(|| end.total_cmp(other_end))
+        });
+        receipt_cells.dedup();
+        if receipt_cells.windows(2).any(|cells| cells[0].1 > cells[1].0) {
+            return Err("continuation has overlapping receipt integration cells".into());
+        }
+        public_cells.sort_unstable();
+        if public_cells.iter().zip(public_cells.iter().skip(1)).any(|current_and_next| {
+            let ((source, _, upper), (next_source, next_lower, _)) = current_and_next;
+            source == next_source && upper.is_none_or(|upper| upper >= *next_lower)
+        }) {
+            return Err("continuation has overlapping public quantity cells".into());
+        }
+        Ok(())
+    }
+
     fn exact_timer_successor(&self) -> crate::Result<&ContinuationEdge> {
         match self.successors.as_slice() {
             [edge] if edge.observation.is_silent_timer()
@@ -572,10 +681,13 @@ impl ContinuationNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContinuationEdge {
     pub observation: FirstArrivalObservation,
     pub probability: cell_enclosure::Interval,
     pub duration: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_start: Option<f64>,
     /// When present, Maker is frozen on this T-crossing edge. The successor
     /// value carries only disposal wealth and risk.
     pub frozen_maker_notional: Option<cell_enclosure::Interval>,
@@ -608,6 +720,7 @@ pub struct ContinuationValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RootComparison {
     pub policy_sha256: String,
     pub baseline: String,
@@ -655,9 +768,6 @@ impl DecisionErrorReport {
         if let Some(comparison) = &mut self.root_comparison {
             for candidate in &mut comparison.candidates {
                 candidate.modeled_continuation = None;
-                if let Some(commitments) = &mut candidate.represented_commitments {
-                    commitments.truncate(1);
-                }
             }
         }
     }

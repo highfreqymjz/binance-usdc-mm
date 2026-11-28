@@ -39,7 +39,6 @@ pub struct Counts {
     pub selected_other: u64,
     pub unsettled: u64,
     pub protection_overrides: u64,
-    pub missing_exact_wealth: u64,
     #[serde(default)]
     pub represented_forecasts: u64,
     #[serde(default)]
@@ -111,20 +110,14 @@ impl ObservedCash {
     fn record(
         slot: &mut Option<Self>,
         decimals: u8,
-        atoms: i128,
         exact_change: i128,
         mature_ns: u64,
     ) -> Result<Interval> {
-        let booked_lower = atoms.checked_sub(1).ok_or("paired cash lower bound overflow")?;
-        let booked_upper = atoms.checked_add(1).ok_or("paired cash upper bound overflow")?;
         let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(decimals)
             .ok_or("paired cash money unit finer than its residual unit")?;
         let factor = 10i128.pow(u32::from(scale));
         let lower = exact_change.div_euclid(factor);
         let upper = lower + i128::from(exact_change.rem_euclid(factor) != 0);
-        if lower < booked_lower || upper > booked_upper {
-            return Err("exact paired cash disagrees with its booked change".into());
-        }
         if let Some(cash) = slot {
             if cash.money_decimals != decimals {
                 return Err("paired cycle cohort uses inconsistent cash units".into());
@@ -188,20 +181,17 @@ fn record_forward_wealth(
     cash: &mut Option<ObservedCash>,
     marked_wealth: &mut Option<ObservedCash>,
     discrepancy: &mut Option<Interval>,
-) -> Result<bool> {
-    let (slot, atoms, exact) = match row.observed_marked_wealth_change_atoms {
-        Some(atoms) => (marked_wealth, atoms, row.exact_marked_wealth_change),
-        None => (cash, row.observed_trading_cash_change_atoms, row.exact_trading_cash_change),
+) -> Result<()> {
+    let (slot, exact) = match row.exact_marked_wealth_change {
+        Some(exact) => (marked_wealth, exact),
+        None => (cash, row.exact_trading_cash_change),
     };
-    let Some(exact) = exact else {
-        return Ok(false);
-    };
-    let observed = ObservedCash::record(slot, row.money_decimals, atoms, exact, row.reconciliation_ns)?;
+    let observed = ObservedCash::record(slot, row.money_decimals, exact, row.reconciliation_ns)?;
     if let Some(forecast) = pair.represented_wealth_change_forecasts.get(&pair.selected) {
         let atoms_per_unit = Interval::point(10_f64.powi(i32::from(row.money_decimals)));
         hull(discrepancy, observed.sub(forecast.mul(atoms_per_unit)?)?)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<Vec<Group>> {
@@ -324,20 +314,18 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
                 Some(row) if row.used_unbound_exit => counts.protection_overrides += 1,
                 Some(row) if &pair.selected == candidate => {
                     if row.root_commands == row.attempted_root_commands {
-                        let recorded = record_forward_wealth(pair, row, &mut totals.candidate_cash,
+                        record_forward_wealth(pair, row, &mut totals.candidate_cash,
                             &mut totals.candidate_marked_wealth, &mut totals.candidate_wealth_discrepancy)?;
-                        counts.observed_candidate += u64::from(recorded);
-                        counts.missing_exact_wealth += u64::from(!recorded);
+                        counts.observed_candidate += 1;
                     } else {
                         counts.selected_candidate_without_complete_attempt += 1;
                     }
                 }
                 Some(row) if pair.selected == pair.baseline => {
                     if row.root_commands == row.attempted_root_commands {
-                        let recorded = record_forward_wealth(pair, row, &mut totals.baseline_cash,
+                        record_forward_wealth(pair, row, &mut totals.baseline_cash,
                             &mut totals.baseline_marked_wealth, &mut totals.baseline_wealth_discrepancy)?;
-                        counts.observed_baseline += u64::from(recorded);
-                        counts.missing_exact_wealth += u64::from(!recorded);
+                        counts.observed_baseline += 1;
                     } else {
                         counts.selected_baseline_without_complete_attempt += 1;
                     }
@@ -355,9 +343,7 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
                 || outcome.observed_maker_notional_atoms < 0
                 || outcome.possible_external_maker_notional_atoms < outcome.observed_maker_notional_atoms
                 || pair.selected != outcome.action_id
-                || outcome.initial_exposure.is_some() != outcome.observed_marked_wealth_change_atoms.is_some()
-                || outcome.exact_marked_wealth_change.is_some()
-                    != outcome.initial_exposure.as_ref().is_some_and(|initial| initial.exact_marked_trading_wealth.is_some())
+                || outcome.initial_exposure.is_some() != outcome.exact_marked_wealth_change.is_some()
                 || outcome.initial_exposure.as_ref().is_some_and(|initial| initial.money_decimals != outcome.money_decimals)
                 || outcome.root_commands.windows(2).any(|ids| ids[0] >= ids[1])
                 || outcome.attempted_root_commands.windows(2).any(|ids| ids[0] >= ids[1])
@@ -406,7 +392,6 @@ pub(crate) fn summarize(dataset: &Dataset, plan: &QualificationPlan) -> Result<V
             gaps.push(BaselineCoverage);
         }
         if counts.unsettled > 0 || counts.protection_overrides > 0 || counts.selected_other > 0
-            || counts.missing_exact_wealth > 0
             || counts.selected_candidate_without_complete_attempt > 0
             || counts.selected_baseline_without_complete_attempt > 0
         {

@@ -413,17 +413,9 @@ impl Program {
             action_support: self.action_support.clone(),
             lineage: None,
         });
-        let runtime = &artifact.joint;
-        artifact.model.validate_live_joint(&runtime.law, &runtime.rooted_window.seed)?;
-        super::build_stage::enter("ArtifactValidate");
-        artifact.validate()?;
-        super::build_stage::enter("CompileContinuation");
-        if let Some(coefficients) = artifact.compile_flat_continuation()? {
-            artifact.flat_wait_certificate = Some(coefficients);
-        }
+        artifact.seal_flat_continuation()?;
         super::build_stage::enter("ReleaseValidate");
         self.check_risk_release(&artifact)?;
-        artifact.validate()?;
         Ok(artifact)
     }
 }

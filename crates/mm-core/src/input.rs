@@ -708,6 +708,142 @@ impl Frame {
             })
     }
 
+    pub fn joint_observation_identity(&self) -> crate::joint::belief_qvi::ObservationIdentity {
+        crate::joint::belief_qvi::ObservationIdentity {
+            source: format!("{}/{}", self.run_id, self.source),
+            epoch: self.epoch,
+            sequence: self.sequence,
+            receive_ns: self.receive_ns,
+            evidence_sha256: self.evidence_hash.clone(),
+        }
+    }
+
+    /// Derive private execution from canonical facts against the order
+    /// generations visible before applying the packet.
+    pub fn joint_private_observation(
+        &self,
+        state: &crate::engine::State,
+    ) -> Result<Option<crate::joint::belief_qvi::JointObservation>> {
+        use crate::engine::ReceiptOutcome;
+        use crate::joint::belief_qvi::{
+            CommandCompletionKind, DeliveredCommandCompletion, DeliveredFillLeg, JointObservation,
+        };
+        let legs = self
+            .facts
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::Fill { order_id, trade } => Some((order_id, trade)),
+                _ => None,
+            })
+            .map(|(id, trade)| {
+                let order = state
+                    .orders
+                    .get(id)
+                    .ok_or("delivered fill lacks stable canonical order")?;
+                Ok(DeliveredFillLeg {
+                    order: crate::joint::market::OrderKey {
+                        id: *id,
+                        generation: order.generation,
+                    },
+                    trade_id: trade.id,
+                    quantity_atoms: trade.quantity,
+                    price_atoms: trade.price,
+                    fee_atoms: trade.fee,
+                    fee_residual: trade.fee_residual,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let completions = self
+            .facts
+            .iter()
+            .filter_map(|fact| {
+                let Fact::OrderTerminal {
+                    order,
+                    total,
+                    filled,
+                    status,
+                    receipt,
+                } = fact
+                else {
+                    return None;
+                };
+                let amend_cancelled = receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.outcome == ReceiptOutcome::AmendCancelled);
+                if amend_cancelled {
+                    // The outcome is correlated to the old target, never the
+                    // amendment's uninstalled result generation. The model
+                    // supplies the observation label; does not infer a generic ACK.
+                    let Some(artifact) = &state.continuous else {
+                        return Some(Err("amend cancellation lacks a joint release".into()));
+                    };
+                    let labels: std::collections::BTreeSet<_> = artifact.joint.law.events
+                        .iter()
+                        .filter_map(|event| event.completion.as_ref())
+                        .filter(|completion| {
+                            matches!(completion.kind, CommandCompletionKind::AmendCancelled)
+                        })
+                        .map(|completion| completion.label.as_str())
+                        .collect();
+                    if labels.len() != 1 {
+                        return Some(Err(
+                            "amend cancellation lacks a unique released completion label".into(),
+                        ));
+                    }
+                    return Some(Ok(DeliveredCommandCompletion {
+                        order: order.clone(),
+                        label: (*labels.first().expect("one completion label")).to_owned(),
+                        total_atoms: *total,
+                        filled_atoms: *filled,
+                    }));
+                }
+                state
+                    .orders
+                    .get(&order.id)
+                    .filter(|managed| managed.reduce_only)
+                    .map(|_| {
+                        Ok(DeliveredCommandCompletion {
+                            order: order.clone(),
+                            label: status.clone(),
+                            total_atoms: *total,
+                            filled_atoms: *filled,
+                        })
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if legs.is_empty() && completions.is_empty() {
+            return Ok(None);
+        }
+        let identity = self.joint_observation_identity();
+        Ok(Some(match self.source.as_str() {
+            "private/history" | "private/order-query" => JointObservation::Reconciliation {
+                identity, legs, completions,
+            },
+            _ => JointObservation::Private { identity, legs, completions },
+        }))
+    }
+
+    pub(crate) fn validate_joint_execution_receipt(
+        &self,
+        state: &crate::engine::State,
+        observation: &crate::joint::belief_qvi::JointObservation,
+    ) -> Result<()> {
+        use crate::joint::belief_qvi::JointObservation::{Private, Reconciliation};
+        match (self.joint_private_observation(state)?, observation) {
+            (
+                Some(Private { legs, completions, .. }),
+                Private { legs: reported_legs, completions: reported_completions, .. },
+            ) | (
+                Some(Reconciliation { legs, completions, .. }),
+                Reconciliation { legs: reported_legs, completions: reported_completions, .. },
+            ) if &legs == reported_legs && &completions == reported_completions => Ok(()),
+            (None, Private { .. } | Reconciliation { .. }) | (Some(_), _) => {
+                Err("joint execution receipt differs from canonical frame facts".into())
+            }
+            (None, _) => Ok(()),
+        }
+    }
+
     pub(crate) fn validate_joint_public_receipt(
         &self,
         observation: &crate::joint::belief_qvi::JointObservation,

@@ -482,9 +482,44 @@ fn snapshot_predictor(
 pub struct ActionForecastOutcome {
     pub probability: f64,
     pub duration: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<crate::joint::qvi::FirstArrivalObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_start: Option<f64>,
     pub expected_incremental_wealth: f64,
     pub posterior: crate::joint::belief_qvi::JointPosterior,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptedReceiptProbability {
+    pub bound: crate::joint::belief_qvi::ForwardReceiptProbability,
+    /// Absolute error bound for the represented boundary's event mass.
+    pub nominal_error_upper: f64,
+}
+
+impl AttemptedReceiptProbability {
+    fn nominal_error(
+        bound: &crate::joint::belief_qvi::ForwardReceiptProbability,
+        outcomes: &[ActionForecastOutcome],
+    ) -> crate::Result<f64> {
+        use crate::joint::qvi::{FirstArrivalObservation, cell_enclosure::Interval};
+        let mut receipt = Interval::point(0.0);
+        let mut total = Interval::point(0.0);
+        for outcome in outcomes {
+            let observation = outcome.observation.as_ref()
+                .ok_or("durable-attempt observation is missing")?;
+            let probability = Interval::point(outcome.probability);
+            total = total.add(probability)?;
+            if observation.label != FirstArrivalObservation::SILENT {
+                receipt = receipt.add(probability)?;
+            }
+        }
+        let difference = bound.probability.sub(receipt.div_positive(total)?)?;
+        Ok(difference.lower.abs().max(difference.upper.abs()).min(1.0))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttemptedActionForecast {
@@ -496,6 +531,10 @@ pub struct AttemptedActionForecast {
     pub review_time: f64,
     pub outcomes: Vec<ActionForecastOutcome>,
     pub first_arrival_numerical_error: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_arrival_projection: Option<crate::joint::qvi::FirstArrivalProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub any_receipt_by_review: Option<AttemptedReceiptProbability>,
     /// Zero when the complete stopped row matches the deterministic timer.
     /// Kept in exported Attempt evidence for its existing readers.
     pub local_error: Option<f64>,
@@ -505,6 +544,7 @@ pub struct AttemptedActionForecast {
 impl AttemptedActionForecast {
     pub fn validate(&self, attempt_ns: u64, command_id: u64) -> crate::Result<()> {
         use crate::joint::belief_qvi::{JointCommandIdentity, model_time};
+        use crate::joint::{controller::fingerprint, qvi::cell_enclosure::Interval};
         self.predictor.validate()?;
         self.input_operator_error.validate()?;
         if let Some(projection) = self.input_support_projection {
@@ -530,6 +570,12 @@ impl AttemptedActionForecast {
         {
             return Err("invalid durable-attempt forecast boundary or error record".into());
         }
+        if let Some(projection) = self.first_arrival_projection
+            && (self.first_arrival_numerical_error != Some(projection.l1_upper()?)
+                || self.local_error.is_some())
+        {
+            return Err("durable-attempt projection components differ from their L1 bound".into());
+        }
         let duration = self.review_time - prior.time;
         let mut probability = 0.0;
         for outcome in &self.outcomes {
@@ -542,6 +588,12 @@ impl AttemptedActionForecast {
                 || !outcome.posterior.time.is_finite()
                 || outcome.posterior.time <= prior.time
                 || outcome.posterior.time > self.review_time
+                || outcome.integration_start.is_some_and(|start| {
+                    !start.is_finite() || start < prior.time || start >= outcome.posterior.time
+                        || outcome.observation.as_ref().is_none_or(|observation| {
+                            observation.label == crate::joint::qvi::FirstArrivalObservation::SILENT
+                        })
+                })
             {
                 return Err("invalid durable-attempt forecast outcome".into());
             }
@@ -549,6 +601,19 @@ impl AttemptedActionForecast {
         }
         if !probability.is_finite() || (probability - 1.0).abs() > 1e-9 {
             return Err("durable-attempt predictive distribution lost probability".into());
+        }
+        if let Some(receipt) = &self.any_receipt_by_review {
+            let clock = &receipt.bound;
+            clock.validate()?;
+            let elapsed = Interval::point(self.review_time).sub(Interval::point(prior.time))?;
+            if clock.prior_fingerprint != fingerprint(prior)?
+                || clock.flow != self.predictor.flow_id
+                || clock.origin_seconds != prior.time
+                || clock.duration_seconds != elapsed
+                || receipt.nominal_error_upper != AttemptedReceiptProbability::nominal_error(clock, &self.outcomes)?
+            {
+                return Err("durable-attempt receipt bound differs from its forecast boundary".into());
+            }
         }
         Ok(())
     }
@@ -643,17 +708,26 @@ pub fn expand_attempted_action(
     if action.outcomes.len() > runtime.law.maximum_observations {
         return Err("durable-attempt forecast exceeds the released observation capacity".into());
     }
+    use crate::joint::qvi::cell_enclosure::Interval;
+    let elapsed = Interval::point(review_time).sub(Interval::point(prior.time))?;
+    let receipt_bound = kernel.forward_receipt_probability(prior, &predictor.flow_id, elapsed).ok();
     let prior_wealth = joint_wealth(prior);
-    let outcomes = action
+    let outcomes: Vec<_> = action
         .outcomes
         .into_iter()
         .map(|outcome| ActionForecastOutcome {
             probability: outcome.probability,
             duration: outcome.duration,
+            observation: Some(outcome.observation),
+            integration_start: outcome.integration_start,
             expected_incremental_wealth: joint_wealth(&outcome.state) - prior_wealth,
             posterior: outcome.state,
         })
         .collect();
+    let any_receipt_by_review = receipt_bound.map(|bound| {
+        let nominal_error_upper = AttemptedReceiptProbability::nominal_error(&bound, &outcomes)?;
+        Ok::<_, String>(AttemptedReceiptProbability { bound, nominal_error_upper })
+    }).transpose()?;
     let forecast = AttemptedActionForecast {
         predictor,
         time_origin_ns: artifact.time_origin_ns,
@@ -663,6 +737,8 @@ pub fn expand_attempted_action(
         review_time,
         outcomes,
         first_arrival_numerical_error: action.first_arrival_law.numerical_error(),
+        first_arrival_projection: action.projection,
+        any_receipt_by_review,
         local_error: action.first_arrival_law.numerically_exact().then_some(0.0),
         coverage: "Numerical next-observation/review law from the durable Attempt, conditional on no intervening local command or control change".into(),
     };
@@ -770,7 +846,7 @@ fn prediction_records(
                 JointObservation::NoMessage { .. } => "covered_no_message",
                 JointObservation::Side { .. } => "received_side_evidence",
                 JointObservation::Reconciliation { .. } => "exogenous_reconciliation",
-                JointObservation::Funding { .. } | JointObservation::SettledFunding { .. } => {
+                JointObservation::SettledFunding { .. } => {
                     "funding_settlement"
                 }
             };

@@ -70,6 +70,7 @@ struct Continuation {
     closed: Option<ClosedContinuation>,
 }
 
+#[derive(Clone)]
 struct ClosedContinuation {
     value: Evaluation,
     boundary: qvi::ContinuationBoundary,
@@ -81,17 +82,22 @@ struct ClosedContinuation {
 fn baseline(
     policy: &WindowPolicy<'_>,
     state: &JointPosterior,
-) -> Result<Continuation> {
+) -> Result<(Continuation, bool, f64)> {
     let end = policy.business_end();
     let time = state.time;
     let remaining = end - time;
     let exit = policy.exit();
-    let mut best = None::<Continuation>;
+    let mut best = None::<(Continuation, bool, f64)>;
     let mut baseline_review = None;
     for id in policy.paired_menu(state, false)? {
         qvi::check_decision_cancellation()?;
-        let row = match policy.paired_action(remaining, state, &id, &mut baseline_review) {
-            Ok(row) => row,
+        let row = policy.reference_review(remaining, state, &id, &mut baseline_review)
+            .and_then(|(flow, review)| {
+                let (row, _) = policy.paired_row(state, &id, flow, false, review)?;
+                Ok((row, flow, review))
+            });
+        let (row, flow, review) = match row {
+            Ok(result) => result,
             Err(reason) if qvi::outside_value_support(&reason) => continue,
             Err(reason) => return Err(reason),
         };
@@ -121,7 +127,7 @@ fn baseline(
             let value = leaf(policy, state, settled, gain, true)?;
             Ok(value.loss_touch.is_some().then_some(ClosedContinuation { value, boundary }))
         })()?;
-        let improve = best.as_ref().is_none_or(|old| {
+        let improve = best.as_ref().is_none_or(|(old, _, _)| {
             closed.as_ref().zip(old.closed.as_ref()).is_some_and(|(new, old)| {
                 let value = &new.value;
                 let old = &old.value;
@@ -137,9 +143,9 @@ fn baseline(
         if improve {
             let selected = Continuation { action: id, row, total, closed };
             if selected.closed.is_none() {
-                return Ok(selected);
+                return Ok((selected, flow, review));
             }
-            best = Some(selected);
+            best = Some((selected, flow, review));
         }
     }
     best.ok_or_else(|| qvi::OUTSIDE_SUPPORT.into())
@@ -271,14 +277,53 @@ fn certified_closure(
     }
 }
 
-/// Closed outcome values shared by root alternatives in the same decision.
+/// Share values of closed outcomes and selected reference actions at the
+/// exact same posterior. Transition rows carry full successor posteriors and
+/// are rebuilt within the receiving candidate's own expansion budget.
 #[derive(Default)]
-pub(super) struct ClosedOutcomes {
+pub(super) struct SharedContinuations {
     values: BTreeMap<(String, bool), (Evaluation, qvi::ContinuationBoundary)>,
+    references: BTreeMap<String, ReferenceAction>,
 }
 
-impl ClosedOutcomes {
-    fn get(
+struct ReferenceAction {
+    id: String,
+    flow: bool,
+    review: f64,
+    closed: Option<ClosedContinuation>,
+}
+
+impl SharedContinuations {
+    fn reference(
+        &mut self,
+        policy: &WindowPolicy<'_>,
+        state: &JointPosterior,
+        posterior_sha256: &str,
+    ) -> Result<Continuation> {
+        if let Some(reference) = self.references.get(posterior_sha256) {
+            let (row, _) = policy.paired_row(
+                state, &reference.id, reference.flow, false, reference.review,
+            )?;
+            return Ok(Continuation {
+                action: reference.id.clone(),
+                total: mass(&row)?,
+                row,
+                closed: reference.closed.clone(),
+            });
+        }
+        let (selected, flow, review) = baseline(policy, state)?;
+        if self.references.len() < policy.contract.options.maximum_states {
+            self.references.insert(posterior_sha256.to_owned(), ReferenceAction {
+                id: selected.action.clone(),
+                flow,
+                review,
+                closed: selected.closed.clone(),
+            });
+        }
+        Ok(selected)
+    }
+
+    fn closed_outcome(
         &mut self,
         policy: &WindowPolicy<'_>,
         exit: &JointExitPolicy<'_>,
@@ -308,22 +353,23 @@ impl ClosedOutcomes {
 }
 
 fn graph_node(
-    policy: &WindowPolicy<'_>,
     state: &JointPosterior,
+    at_ns: u64,
     posterior_sha256: String,
     value: &Evaluation,
-) -> Result<qvi::ContinuationNode> {
-    Ok(qvi::ContinuationNode {
+) -> qvi::ContinuationNode {
+    qvi::ContinuationNode {
         posterior_sha256,
         model_time: state.time,
-        at_ns: policy.artifact.model_deadline_ns(state.time)?,
+        at_ns,
         action: None,
         boundary: None,
         first_arrival_law: None,
+        first_arrival_projection: None,
         value: value.snapshot(),
         predecessors: Vec::new(),
         successors: Vec::new(),
-    })
+    }
 }
 
 /// Build the selected observable graph within the released expansion budgets,
@@ -331,16 +377,18 @@ fn graph_node(
 pub(super) fn evaluate(
     policy: &WindowPolicy<'_>,
     state: &JointPosterior,
+    now_ns: u64,
+    root_posterior_sha256: &str,
     action: &str,
     first: qvi::SparseAction<JointPosterior>,
-    closed_outcomes_cache: &mut ClosedOutcomes,
+    shared: &mut SharedContinuations,
 ) -> Result<EvaluatedContinuation> {
     let business_end = policy.business_end();
     let exit = policy.exit();
     let options = &policy.contract.options;
     let mut nodes = vec![Node::new(policy, 0, false, 0)];
     let mut graph = qvi::ModeledContinuation {
-        nodes: vec![graph_node(policy, state, controller::fingerprint(state)?, &nodes[0].value)?],
+        nodes: vec![graph_node(state, now_ns, root_posterior_sha256.to_owned(), &nodes[0].value)],
     };
     let mut successors = BTreeMap::<(usize, bool, String), usize>::new();
     let mut pending = vec![(0, state.clone())];
@@ -372,7 +420,9 @@ pub(super) fn evaluate(
             Some(row) => mass(&row).map(|total| Continuation {
                 action: action.to_owned(), row, total, closed: None,
             }),
-            None if operating => baseline(policy, &state),
+            None if operating => shared.reference(
+                policy, &state, &graph.nodes[graph_index].posterior_sha256,
+            ),
             None => policy.modeled_disposal_row(&state)
                 .and_then(|(action, row)| mass(&row).map(|total| Continuation {
                     action, row, total, closed: None,
@@ -390,6 +440,7 @@ pub(super) fn evaluate(
         };
         graph.nodes[graph_index].action = Some(action);
         graph.nodes[graph_index].first_arrival_law = Some(row.first_arrival_law);
+        graph.nodes[graph_index].first_arrival_projection = row.projection;
         let unresolved_transition = !row.first_arrival_law.numerically_exact();
         nodes[index].value.transition_error_unresolved = unresolved_transition;
         nodes[index].value.maker_bound_unresolved = operating && unresolved_transition;
@@ -417,11 +468,12 @@ pub(super) fn evaluate(
                 return Err("wealth reference failed to advance".into());
             }
             let probability = Interval::point(outcome.probability).div_positive(total)?;
+            let at_ns = policy.artifact.model_deadline_ns(state.time)?;
             let capture_maker_at_end = operating && state.time >= business_end;
             let fingerprint = controller::fingerprint(&state)?;
             let terminal = match closed.take() {
                 Some(ClosedContinuation { value, boundary }) => Some((value, boundary)),
-                None => closed_outcomes_cache.get(
+                None => shared.closed_outcome(
                     policy, &exit, &state, &fingerprint, capture_maker_at_end,
                 )?,
             };
@@ -431,7 +483,7 @@ pub(super) fn evaluate(
                 if capture_maker_at_end {
                     frozen_maker_notional = Some(value.maker_notional);
                 }
-                let mut child = graph_node(policy, &state, fingerprint, &value)?;
+                let mut child = graph_node(&state, at_ns, fingerprint, &value);
                 child.boundary = Some(boundary);
                 child_graph = graph.nodes.len();
                 graph.nodes.push(child);
@@ -447,7 +499,7 @@ pub(super) fn evaluate(
                             let child = nodes.len();
                             let graph_slot = graph.nodes.len();
                             let node = Node::new(policy, next_depth, last_review, graph_slot);
-                            graph.nodes.push(graph_node(policy, &state, fingerprint.clone(), &node.value)?);
+                            graph.nodes.push(graph_node(&state, at_ns, fingerprint.clone(), &node.value));
                             nodes.push(node);
                             successors.insert(key, child);
                             Some((child, true))
@@ -475,7 +527,7 @@ pub(super) fn evaluate(
                     if capture_maker_at_end {
                         frozen_maker_notional = Some(value.maker_notional);
                     }
-                    let mut child = graph_node(policy, &state, fingerprint, &value)?;
+                    let mut child = graph_node(&state, at_ns, fingerprint, &value);
                     child.boundary = Some(qvi::ContinuationBoundary::ResourceCut);
                     child_graph = graph.nodes.len();
                     graph.nodes.push(child);
@@ -487,10 +539,12 @@ pub(super) fn evaluate(
                 observation: outcome.observation,
                 probability,
                 duration: outcome.duration,
+                integration_start: outcome.integration_start,
                 frozen_maker_notional,
                 successor: child_graph,
             });
         }
+        graph.nodes[graph_index].check_successor_observations(&graph.nodes, policy.runtime.law.fifo.as_ref())?;
         pending[first_pending..].reverse();
     }
 

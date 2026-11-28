@@ -21,13 +21,7 @@ pub(super) fn supports_receipt(
     // (`Model::live_sweep_jumps`), labelled `tb:v{bin}` (channel 0) and
     // `ts:v{bin}` (channel 1) over its own quantity bins, in its flow.
     let fifo_label = law.fifo.as_ref().is_some_and(|fifo| {
-        fifo.flow == flow.id
-            && [("tb:v", 0usize), ("ts:v", 1usize)].iter().any(|(prefix, channel)| {
-                label
-                    .strip_prefix(prefix)
-                    .and_then(|bin| bin.parse::<usize>().ok())
-                    .is_some_and(|bin| fifo.cells.get(*channel).is_some_and(|cells| bin < cells.len()))
-            })
+        fifo.flow == flow.id && fifo.public_trade_bin(label).is_some()
     });
     match kinds.split('+').filter(|k| *k == "trade").count() {
         1 => fifo_label,

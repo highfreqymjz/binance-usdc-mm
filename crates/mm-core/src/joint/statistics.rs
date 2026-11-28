@@ -1,4 +1,4 @@
-//! Descriptive statistics for offline fitting and economic evidence.
+//! Descriptive statistics for fitting and economic evidence.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +31,17 @@ pub struct Calibration {
     pub standard_error: f64,
     pub pit_ks: f64,
 }
+
+/// Compare the held-out mean of nonnegative compensator increments to the
+/// unit mean of Exp(1) within two standard errors.
+pub fn rescaled_mean_calibrated(mean: f64, standard_error: f64) -> bool {
+    mean.is_finite()
+        && mean >= 0.0
+        && standard_error.is_finite()
+        && standard_error > 0.0
+        && (mean - 1.0).abs() <= 2.0 * standard_error
+}
+
 /// Time-rescaled interarrival integrals should be Exp(1); the PIT statistic is
 /// descriptive unless dependence and parameter fitting are accounted for.
 pub fn time_rescaling(integrals: &[f64]) -> Result<Calibration> {

@@ -3296,7 +3296,7 @@ pub struct SeedJoint {
 /// The actual causal posterior seed at the end of a real Core WAL (#96):
 /// every bound coordinate is the live session's own observed feature at the
 /// recorded state (`observed_values`, the same values online conditioning
-/// and the training export use); Hawkes memory starts from rest and the
+/// and the Learner use); Hawkes memory starts from rest and the
 /// path-loss resource from its budget, as online; Θ carries the mandate's
 /// prior. The account's real inventory sets the seed mode. A live order or
 /// an unresolved command is hidden execution state no snapshot can stand

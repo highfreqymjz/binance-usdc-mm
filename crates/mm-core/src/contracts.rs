@@ -162,6 +162,18 @@ impl Contract {
     pub fn units(&self) -> &Units {
         &self.limits.units
     }
+    /// Rule and fee updates may change order admission while leaving booked
+    /// prices, quantities, cash and notionals in the same units.
+    pub fn same_accounting_basis(&self, other: &Self) -> Result<bool> {
+        Ok(self.identity.venue == other.identity.venue
+            && self.identity.account == other.identity.account
+            && self.identity.instrument == other.identity.instrument
+            && self.identity.settlement_currency == other.identity.settlement_currency
+            && self.units().price_decimals == other.units().price_decimals
+            && self.units().quantity_decimals == other.units().quantity_decimals
+            && self.money_decimals == other.money_decimals
+            && self.notional_multiplier()? == other.notional_multiplier()?)
+    }
     pub fn notional_multiplier(&self) -> Result<i128> {
         let scale =
             u32::from(self.units().price_decimals) + u32::from(self.units().quantity_decimals);
@@ -606,11 +618,8 @@ pub struct ComponentQualification {
     pub source_sha256: String,
     /// Model time span (s) of the held-out data.
     pub holdout_seconds: f64,
-    /// For a point process: the held-out time-rescaling check (compensator
-    /// increments are Exp(1) under the fitted law): their mean and its
-    /// standard error. Required for `market:hawkes`; the mean must be within
-    /// two standard errors of 1, or the fitted law is rejected on its own
-    /// held-out data whatever its likelihood against the baseline.
+    /// Held-out event-time rescaling mean and standard error, required for
+    /// the continuous-time `market:hawkes` release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holdout_rescaled_mean: Option<(f64, f64)>,
     /// Model time (s) of the train / held-out split.
@@ -662,16 +671,16 @@ impl ComponentQualification {
                 return Err("component qualification market:hawkes: missing parameter identity".into());
             }
             match self.holdout_rescaled_mean {
-                Some((mean, se)) if mean.is_finite() && se.is_finite() && se > 0.0 => {
-                    if (mean - 1.0).abs() > 2.0 * se {
+                Some((mean, se)) => {
+                    if !crate::joint::statistics::rescaled_mean_calibrated(mean, se) {
                         return Err(format!(
-                            "component qualification {what}: held-out time-rescaled mean {mean} is not within two standard errors ({se}) of 1; the fitted law is rejected"
+                            "component qualification {what}: invalid held-out rescaled mean {mean} or standard error {se}"
                         ));
                     }
                 }
                 _ => {
                     return Err(format!(
-                        "component qualification {what}: no held-out time-rescaling check (Unknown)"
+                        "component qualification {what}: valid held-out time rescaling is required"
                     ));
                 }
             }
@@ -752,7 +761,7 @@ pub struct ModelRecovery {
     pub cancel_ttl_ns: u64,
 }
 /// Current [`ModelRelease`] format for the joint release and its source program.
-pub const RELEASE_SCHEMA_VERSION: u32 = 45;
+pub const RELEASE_SCHEMA_VERSION: u32 = 46;
 impl ModelRelease {
     /// Verify that the released artifact agrees with the source program.
     fn validate_provenance(&self) -> Result<()> {
@@ -783,8 +792,14 @@ impl ModelRelease {
         if fingerprint(&program.joint)? != fingerprint(&artifact.joint)? {
             return Err("joint kernel, numerical contract or causal seed differ from program".into());
         }
-        if let Some(accounting) = &program.edge_accounting {
-            let tick = program
+        Ok(())
+    }
+
+    fn validate_support(&self) -> Result<()> {
+        self.support
+            .validate_release(&self.artifact, self.program.contract.as_ref())?;
+        if let Some(accounting) = &self.program.edge_accounting {
+            let tick = self.program
                 .contract
                 .as_ref()
                 .ok_or("edge accounting requires the contract")?
@@ -882,11 +897,19 @@ impl ModelRelease {
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
+        if self.artifact.lineage.is_some() {
+            return Err("a model release must contain the original compiled artifact".into());
+        }
         self.artifact.validate()?;
         if self.joint_kernel_version != self.artifact.current_joint_kernel_version()? {
             return Err("release joint kernel version differs from the current operators; rebuild the release".into());
         }
-        self.support.validate_release(&self.artifact, None)?;
+        self.validate_envelope()?;
+        self.validate_provenance()
+    }
+
+    fn validate_envelope(&self) -> Result<()> {
+        self.validate_support()?;
         if self.schema_version != RELEASE_SCHEMA_VERSION
             || self.artifact_hash != self.artifact.identity()?.0
             || self.artifact.contract_hash.is_none()
@@ -902,15 +925,12 @@ impl ModelRelease {
         {
             return Err("incomplete or incompatible fixed model release".into());
         }
-        let seed = &self.program.joint.rooted_window.seed;
-        self.artifact.check_joint_value_support(seed)?;
         self.artifact.initial_risk_resources()?;
         self.observation_schema.validate()?;
         // A public gap or a delayed historical trade needs no released law:
         // without one the session freezes the posterior and re-filters (gap
         // = unknown), which is the safe reading; an artificial rate would be
         // an unidentified missingness law (review of #132).
-        self.validate_provenance()?;
         for (mode_index, mode) in self.artifact.model.modes.iter().enumerate() {
             let flow = mode
                 .flows
@@ -1004,24 +1024,16 @@ impl ReleaseBuild {
     /// Builds and checks once: a diagnostic build is validated and reports
     /// whether it would also be admitted; a production build is admitted.
     pub fn build_checked(self, diagnostic_only: bool) -> Result<CheckedRelease> {
-        let release = self.build_unchecked()?;
-        if diagnostic_only {
-            CheckedRelease::validated(release)
-        } else {
-            CheckedRelease::admitted(release)
-        }
-    }
-    fn build_unchecked(self) -> Result<ModelRelease> {
         if self.program.contract.is_none() {
             return Err("release requires explicit contract and units".into());
         }
+        // Compilation validates the artifact derived directly from this
+        // program. Files received across a process boundary use validate().
         let artifact = self.program.compile_release()?;
-        self.support
-            .validate_release(&artifact, self.program.contract.as_ref())?;
         let release = ModelRelease {
             schema_version: RELEASE_SCHEMA_VERSION,
             program: self.program,
-            artifact_hash: crate::joint::controller::fingerprint(&artifact)?,
+            artifact_hash: artifact.identity()?.0,
             joint_kernel_version: artifact.current_joint_kernel_version()?,
             artifact,
             prior_evidence_hash: self.prior_evidence_hash,
@@ -1033,7 +1045,14 @@ impl ReleaseBuild {
             observation_schema: self.observation_schema,
             qualifications: self.qualifications,
         };
-        Ok(release)
+        release.validate_envelope()?;
+        let admitted = if diagnostic_only {
+            release.admission_of_validated().is_ok()
+        } else {
+            release.admission_of_validated()?;
+            true
+        };
+        Ok(CheckedRelease { release, admitted })
     }
 }
 

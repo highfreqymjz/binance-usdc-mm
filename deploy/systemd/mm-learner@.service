@@ -1,7 +1,7 @@
 # Learning Core of one instance: the `learner-evidence` entry of the same
 # config. It reads the Trader's committed Core WAL and published cut, and
-# writes only its own state directory. No account, no credentials, no
-# network, no control socket: it cannot send an order or change the Core.
+# writes only its own state directory. The local economic socket serves
+# valuation requests. The worker has no account, credentials or IP network.
 # Killing it, or its memory limit doing so, leaves the Trader running; the
 # Trader keeps the WAL the learner has not acknowledged.
 #

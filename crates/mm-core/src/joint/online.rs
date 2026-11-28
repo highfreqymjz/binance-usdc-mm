@@ -19,7 +19,7 @@ use super::hawkes::{Mark, Memory, Parameters};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 8;
+pub const ONLINE_STATS_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -383,6 +383,16 @@ pub struct OnlineStats {
     pub at_initial_boundary: bool,
     #[serde(default)]
     pub estimator: Option<ProjectedNaturalGradient>,
+    /// Log multiplicity correction for unordered marks sharing one observed
+    /// endpoint. The correction is accumulated incrementally so separately
+    /// delivered records at the same endpoint have the same batch law.
+    #[serde(default)]
+    pub unordered_batch_log_factorial: f64,
+    /// Endpoint and per-channel mark multiplicities for the open batch.
+    #[serde(default)]
+    pub batch_time: Option<f64>,
+    #[serde(default)]
+    pub batch_marks: Vec<Vec<(i64, u64)>>,
 }
 impl OnlineStats {
     /// Log-likelihood of the covered marked stream under the law.
@@ -390,7 +400,8 @@ impl OnlineStats {
         self.channels
             .iter()
             .map(|c| c.log_intensity + c.log_mark_probability - c.compensator)
-            .sum()
+            .sum::<f64>()
+            - self.unordered_batch_log_factorial
     }
 }
 
@@ -513,6 +524,9 @@ impl OnlineFilter {
                 left_rates: Vec::new(),
                 at_initial_boundary: false,
                 estimator: None,
+                unordered_batch_log_factorial: 0.0,
+                batch_time: None,
+                batch_marks: Vec::new(),
             },
             pending_learning: None,
             baseline: BaselineCache::default(),
@@ -558,6 +572,16 @@ impl OnlineFilter {
             || stats.rescaling.squared_deviations < 0.0
             || !stats.rescaling.pending_compensator.is_finite()
             || stats.rescaling.pending_compensator < 0.0
+            || !stats.unordered_batch_log_factorial.is_finite()
+            || stats.unordered_batch_log_factorial < 0.0
+            || stats.batch_time.is_some_and(|time| !time.is_finite())
+            || stats.batch_marks.len() > stats.channels.len()
+            || (stats.batch_time.is_none()
+                && (!stats.batch_marks.is_empty() || stats.unordered_batch_log_factorial != 0.0))
+            || (stats.batch_time.is_some() && stats.batch_marks.len() != stats.channels.len())
+            || stats.batch_marks.iter().flatten().any(|(quantity, count)| {
+                *quantity <= 0 || *count == 0
+            })
             || stats.rescaling.last_event_time.is_some_and(|time| !time.is_finite())
             || stats.rescaling.last_event_time.is_some_and(|time| {
                 stats.time.is_none_or(|current| time > current) || self.stats.memory.is_none()
@@ -750,6 +774,9 @@ impl OnlineFilter {
         self.stats.at_initial_boundary = false;
         self.stats.features.clear();
         self.stats.left_rates.clear();
+        self.stats.batch_time = None;
+        self.stats.batch_marks.clear();
+        self.stats.unordered_batch_log_factorial = 0.0;
     }
     /// One observation of the stream at model time `time`: the events at
     /// that instant as (channel, quantity in lots), and the baseline
@@ -837,6 +864,8 @@ impl OnlineFilter {
             self.stats.at_initial_boundary = false;
             self.stats.left_rates.clear();
             self.stats.time = Some(time);
+            self.stats.batch_time = None;
+            self.stats.batch_marks.clear();
         }
         if !self.stats.at_initial_boundary
             && self.stats.left_rates.is_empty()
@@ -881,6 +910,26 @@ impl OnlineFilter {
                             self.stats.channels[*channel].events += 1;
                             self.stats.channels[*channel].log_intensity += rate.ln();
                             self.stats.channels[*channel].log_mark_probability += mark_log_probability;
+                            if self.stats.batch_time != Some(time) {
+                                self.stats.batch_time = Some(time);
+                                self.stats.batch_marks = vec![Vec::new(); self.stats.channels.len()];
+                            }
+                            let marks = self.stats.batch_marks
+                                .get_mut(*channel)
+                                .ok_or("online statistics: batch channel mismatch")?;
+                            let count = if let Some((_, count)) = marks.iter_mut()
+                                .find(|(observed, _)| *observed == *quantity)
+                            {
+                                *count = count.checked_add(1)
+                                    .ok_or("online statistics: batch multiplicity overflow")?;
+                                *count
+                            } else {
+                                marks.push((*quantity, 1));
+                                1
+                            };
+                            if count > 1 {
+                                self.stats.unordered_batch_log_factorial += (count as f64).ln();
+                            }
                         } else {
                             self.stats.unsupported_events = self.stats.unsupported_events.saturating_add(1);
                         }

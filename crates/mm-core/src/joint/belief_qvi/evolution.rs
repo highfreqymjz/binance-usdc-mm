@@ -231,9 +231,7 @@ impl JointKernel<'_> {
                     | JointObservation::NoMessage { .. } => Some("silent".into()),
                     JointObservation::Side { .. } => None,
                     JointObservation::SettledFunding { .. } => None,
-                    JointObservation::Funding { .. } => {
-                        Some("funding".into())
-                    }
+
                 };
                 if let Some(label) = source_label {
                     let allowed = self.observation.axes_for_source(
@@ -642,20 +640,14 @@ impl JointKernel<'_> {
                 .0;
                 let difference = true_silence.sub(reported)?;
                 let likelihood_error = difference.lower.abs().max(difference.upper.abs()).min(1.0);
-                let receipt_probability = execution_bounds::probability(
-                    Interval::point(1.0).sub(true_silence)?,
+                let receipt_probability = first_arrival::ForwardReceiptProbability::from_silence(
+                    prior, flow, receipt_time, true_silence,
                 )?;
                 Ok((likelihood_error, receipt_probability))
             }) {
                 Ok((bound, receipt_probability)) => {
                     operator_error.observation_likelihood = Some(bound);
-                    operator_error.any_receipt_by_end = Some(first_arrival::ForwardReceiptProbability {
-                        prior_fingerprint: crate::joint::controller::fingerprint(prior)?,
-                        flow: flow.to_owned(),
-                        origin_seconds: prior.time,
-                        duration_seconds: receipt_time,
-                        probability: receipt_probability,
-                    });
+                    operator_error.any_receipt_by_end = Some(receipt_probability);
                 }
                 Err(reason) => operator_error = operator_error.with_unknown_reason(reason),
             }

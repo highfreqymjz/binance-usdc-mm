@@ -21,7 +21,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 106;
+pub const STATE_VERSION: u32 = 107;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -981,12 +981,12 @@ pub struct OperatingOpening {
     pub trading_cash_18: i128,
     /// Assigned from the committed reconciliation frame, including on replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wal_anchor: Option<OperatingOpeningAnchor>,
+    pub wal_anchor: Option<OperatingWalAnchor>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OperatingOpeningAnchor {
+pub struct OperatingWalAnchor {
     pub sequence: u64,
     pub chain_sha256: String,
 }
@@ -1067,6 +1067,30 @@ pub const REDUCE_REFUSED_HALT: &str = "reduce_refused_repeatedly";
 pub const MAXIMUM_REDUCE_REFUSALS: u32 = 3;
 /// Backoff after the first refusal, doubled for each further one.
 pub const REDUCE_REFUSAL_BACKOFF_NS: u64 = 1_000_000_000;
+/// Account records captured at the source cut of a model release.
+pub struct ReleaseSeedAccount {
+    ledger: Ledger,
+    orders: imbl::OrdMap<u64, ManagedOrder>,
+    commands: imbl::OrdMap<u64, Intent>,
+}
+
+impl ReleaseSeedAccount {
+    pub fn capture(state: &State) -> Self {
+        Self {
+            ledger: state.ledger.clone(),
+            orders: state.orders.clone(),
+            commands: state.commands.clone(),
+        }
+    }
+
+    pub fn matches(&self, state: &State) -> bool {
+        // The persistent collections skip shared tree nodes during equality.
+        self.ledger == state.ledger
+            && self.orders == state.orders
+            && self.commands == state.commands
+    }
+}
+
 impl State {
     fn record_terminal_report(&mut self, report: TerminalReport, joint_frame: bool) -> Result<()> {
         let id = report.order.id;
@@ -1376,14 +1400,6 @@ impl State {
         if joint_evidence_already_consumed(prior, &input.observation, artifact.time_origin_ns)? {
             return Ok(());
         }
-        if let JointObservation::Funding { settlement_id, .. } = &input.observation
-            && prior
-                .funding_settlements
-                .iter()
-                .any(|old| old == settlement_id)
-        {
-            return Ok(());
-        }
         if crate::joint::belief_qvi::private_notification_consumed(prior, &input.observation)? {
             // Preserve new fee metadata and source IDs without treating a
             // retransmission as another survival or continuous observation.
@@ -1455,7 +1471,7 @@ impl State {
             }
             JointObservation::Private { .. } => Some("private-fill".into()),
             JointObservation::Reconciliation { .. } => Some("reconciled-execution".into()),
-            JointObservation::Funding { .. } | JointObservation::SettledFunding { .. } => {
+            JointObservation::SettledFunding { .. } => {
                 Some("funding-settlement".into())
             }
             JointObservation::NoMessage { .. } | JointObservation::Side { .. } => None,
@@ -1774,6 +1790,13 @@ impl State {
         let posterior = self.continuous_joint.as_ref().ok_or("economic result lacks an installed posterior")?;
         self.check_delivered(delivered, proposal.now_ns)?;
         self.check_assessment_scope(artifact, proposal, true)?;
+        let adds_risk = crate::joint::qvi_runtime::Artifact::adds_risk(&proposal.plan);
+        if adds_risk != proposal.readiness.risk_increasing {
+            return Err("economic readiness does not describe the proposed order risk".into());
+        }
+        if adds_risk && proposal.readiness.admits_send() && !proposal.readiness.identification {
+            return Err(crate::joint::qvi_runtime::OPERATING_PROFIT_UNVERIFIED.into());
+        }
         if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION
             || proposal.engine_sequence != self.sequence
             || proposal.now_ns != delivered.received_ns
@@ -1788,15 +1811,15 @@ impl State {
         {
             return Err("economic proposal does not bind the evaluated Trader state".into());
         }
-        proposal.check_modeled_continuation(artifact, self, posterior)?;
         if let Some(comparison) = &proposal.decision.error_report.root_comparison
             && (comparison.operating_opening_sha256
                 != self.committed_operating_opening_sha256(proposal.now_ns)?
                 || comparison.booked_operating_wealth_change_18
                     != self.booked_operating_wealth_change_18(proposal.now_ns).ok().flatten())
         {
-            return Err("economic proposal differs from the committed operating wealth cut".into());
+            return Err("economic proposal differs from the committed operating cut".into());
         }
+        proposal.check_modeled_continuation(artifact, self, posterior)?;
         Ok(())
     }
     /// Retry the decision under the release's recipe when its execution
@@ -2875,35 +2898,45 @@ impl State {
             .as_ref()
             .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
             .ok_or("no eligible official fee schedule: new quotes withheld")?;
-        self.check_passive_geometry(side, price_ticks)
+        self.check_passive_geometry(side, price_ticks, now_ns)
     }
     fn valuation_quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         self.action_support_gate(action)?;
         let (side, price) = self
             .quote_side_price(action)?
             .ok_or("missing passive quote")?;
-        self.check_passive_geometry(side, price)?;
+        self.check_passive_geometry(side, price, now_ns)?;
         self.price_band_gate(action, now_ns)
     }
-    fn check_passive_geometry(&self, side: i64, price_ticks: i64) -> Result<()> {
+    fn check_passive_geometry(&self, side: i64, price_ticks: i64, now_ns: u64) -> Result<()> {
         let price = price_ticks
             .checked_mul(self.config.contract.units().tick)
             .ok_or("quote price overflow")?;
         if self.book.invalid.is_some() {
             return Err("passive quote requires valid canonical book".into());
         }
-        let bid = *self
+        let depth_bid = *self
             .book
             .bids
             .last_key_value()
             .ok_or("missing canonical bid")?
             .0;
-        let ask = *self
+        let depth_ask = *self
             .book
             .asks
             .first_key_value()
             .ok_or("missing canonical ask")?
             .0;
+        let source = crate::input::PublicStream::BookTicker.source();
+        let ttl_ns = self.config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
+            .ok_or("public health TTL overflow")?;
+        let (bid, ask) = self.last_ticker.as_ref().filter(|ticker| {
+            ticker.receive_ns >= self.book.receive_ns
+                && now_ns.checked_sub(ticker.receive_ns).is_some_and(|age| age < ttl_ns)
+                && self.public_sources.get(source).is_some_and(|cursor| {
+                    !cursor.identified_gap() && cursor.last_receive_ns == ticker.receive_ns
+                })
+        }).map_or((depth_bid, depth_ask), |ticker| (ticker.bid, ticker.ask));
         if bid >= ask || (side > 0 && price >= ask) || (side < 0 && price <= bid) {
             return Err("post-only quote at or through opposite touch".into());
         }
@@ -2930,23 +2963,9 @@ impl State {
                 {
                     return Err("unsupported post or reused order identity".into());
                 }
+                self.check_passive_geometry(i64::from(*side), *price, now)?;
                 let (price, quantity) = self.units(*price, *lots)?;
                 self.config.contract.limits.check(price, quantity, false)?;
-                let bid = *self
-                    .book
-                    .bids
-                    .last_key_value()
-                    .ok_or("missing canonical bid")?
-                    .0;
-                let ask = *self
-                    .book
-                    .asks
-                    .first_key_value()
-                    .ok_or("missing canonical ask")?
-                    .0;
-                if (*side == 1 && price >= ask) || (*side == -1 && price <= bid) {
-                    return Err("post-only command crosses canonical book".into());
-                }
                 self.orders.insert(
                     key.id,
                     ManagedOrder {
@@ -3121,30 +3140,9 @@ impl State {
             Action::Post { .. } | Action::Amend { .. } => {}
         }
         self.check_intent_model(intent, now_ns)?;
-        self.check_live_operating_commitment(intent)?;
+        self.check_live_operating_commitment(intent, now_ns)?;
         self.check_risk(now_ns)?;
         self.quote_gate(action, now_ns)?;
-        let (side, price) = self
-            .quote_side_price(action)?
-            .ok_or("quote without side or price")?;
-        let price = price
-            .checked_mul(self.config.contract.units().tick)
-            .ok_or("price overflow")?;
-        let bid = *self
-            .book
-            .bids
-            .last_key_value()
-            .ok_or("missing canonical bid")?
-            .0;
-        let ask = *self
-            .book
-            .asks
-            .first_key_value()
-            .ok_or("missing canonical ask")?
-            .0;
-        if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
-            return Err("post-only write would cross the current canonical book".into());
-        }
         let mut safety = self.safety.clone();
         safety.tick(now_ns / 1_000_000)?;
         if !safety.healthy(self.config.contract.identity.rules_version) || !safety.armed() {
@@ -3160,11 +3158,11 @@ impl State {
         if intent.status == CommandStatus::Prepared {
             self.quote_gate(&intent.command.action, now_ns)?;
         }
-        self.check_live_operating_commitment(intent)
+        self.check_live_operating_commitment(intent, now_ns)
     }
     fn check_intent_model(&self, intent: &Intent, now_ns: u64) -> Result<()> {
         if now_ns < intent.created_ns
-            || now_ns >= self.feedback_send_deadline_ns(intent.command.id)?
+            || now_ns >= self.feedback_review_deadline_ns(intent.command.id)?
         {
             return Err("Maker attempt is outside its originating feedback review".into());
         }
@@ -3191,28 +3189,49 @@ impl State {
         }
         Ok(())
     }
-    fn check_live_operating_commitment(&self, intent: &Intent) -> Result<()> {
-        if matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
-            && !intent
-                .decision_certificate
-                .as_ref()
-                .is_some_and(|certificate| certificate.identification)
-        {
+    fn check_live_operating_commitment(&self, intent: &Intent, now_ns: u64) -> Result<()> {
+        if !matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. }) {
+            return Ok(());
+        }
+        if !intent.decision_certificate.as_ref().is_some_and(|certificate| certificate.identification) {
             return Err(crate::joint::qvi_runtime::OPERATING_PROFIT_UNVERIFIED.into());
+        }
+        let scope = self.config.mandate.identification.as_ref()
+            .ok_or("identification order lacks independent authorization")?;
+        let id = format!("identification:{}", intent.command.id);
+        if !matches!(intent.command.action, Action::Post { .. })
+            || now_ns >= scope.expires_ns
+            || !self.safety.identification_cycles.get(&id).is_some_and(|cycle| cycle.0 == intent.command.id)
+            || !self.safety.reservations.contains_key(&id)
+        {
+            return Err("identification order lacks an active scope and committed experiment reserve".into());
         }
         Ok(())
     }
-    fn feedback_fact_watermark_hash(&self) -> Result<String> {
+    pub(crate) fn feedback_fact_watermark_hash(&self) -> Result<String> {
         crate::joint::controller::fingerprint(&(
             &self.source_sequences,
             &self.public_sources,
             &self.continuous_sources,
         ))
     }
-    /// The first of the selected review, absolute T, and command expiry. Do
-    /// not transfer authorization between plans sharing a flow/template name.
-    /// Fresh evidence requires revaluation; it is not a new dispatch right.
+    /// Exclusive deadline for a live write, including the independent scope
+    /// when the plan is funded by the identification budget.
     pub fn feedback_send_deadline_ns(&self, id: u64) -> Result<u64> {
+        let deadline = self.feedback_review_deadline_ns(id)?;
+        let certificate = self.commands.get(&id)
+            .and_then(|intent| intent.decision_certificate.as_ref())
+            .ok_or("missing Maker certificate")?;
+        if certificate.identification {
+            let scope = self.config.mandate.identification.as_ref()
+                .ok_or("identification order lacks independent authorization")?;
+            return Ok(deadline.min(scope.expires_ns));
+        }
+        Ok(deadline)
+    }
+    /// The committed review, absolute T and command expiry used to recover
+    /// historical attempts. Live admission also checks the identification scope.
+    fn feedback_review_deadline_ns(&self, id: u64) -> Result<u64> {
         use crate::joint::controller::fingerprint;
         let intent = self.commands.get(&id).ok_or("missing feedback intent")?;
         let certificate = intent
@@ -3371,7 +3390,7 @@ impl State {
     }
     fn bind_operating_opening(&mut self, sequence: u64, frame_hash: [u8; 32]) {
         if let Some(opening) = &mut self.operating_opening {
-            opening.wal_anchor = Some(OperatingOpeningAnchor {
+            opening.wal_anchor = Some(OperatingWalAnchor {
                 sequence,
                 chain_sha256: crate::journal::hex(&frame_hash),
             });
@@ -4234,15 +4253,8 @@ impl State {
             Event::ContractChanged { contract } => {
                 contract.validate()?;
                 let old = &self.config.contract;
-                if old.identity.venue != contract.identity.venue
-                    || old.identity.account != contract.identity.account
-                    || old.identity.instrument != contract.identity.instrument
-                    || old.identity.settlement_currency != contract.identity.settlement_currency
-                    || contract.identity.rules_version <= old.identity.rules_version
-                    || old.units().price_decimals != contract.units().price_decimals
-                    || old.units().quantity_decimals != contract.units().quantity_decimals
-                    || old.money_decimals != contract.money_decimals
-                    || old.notional_multiplier()? != contract.notional_multiplier()?
+                if contract.identity.rules_version <= old.identity.rules_version
+                    || !old.same_accounting_basis(contract)?
                 {
                     return Err(
                         "rule change alters accounting identity or does not advance version".into(),
@@ -4514,6 +4526,9 @@ impl State {
                     .source_sequences
                     .get(&frame.source)
                     .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
+                let execution_receipt = joint.as_ref().filter(|_| !repeated).map_or(Ok(()), |input| {
+                    frame.validate_joint_execution_receipt(self, &input.observation)
+                });
                 let previously_booked_funding: Vec<_> = joint
                     .iter()
                     .filter_map(|input| match &input.observation {
@@ -4542,17 +4557,13 @@ impl State {
                             .observation
                             .identity()
                             .ok_or("frame cannot assert silence")?;
-                        if identity.receive_ns != frame.receive_ns
-                            || identity.epoch != frame.epoch
-                            || identity.sequence != frame.sequence
-                            || identity.evidence_sha256 != frame.evidence_hash
-                            || identity.source != format!("{}/{}", frame.run_id, frame.source)
-                        {
+                        if identity != &frame.joint_observation_identity() {
                             return Err(
                                 "joint observation does not identify its canonical frame".into()
                             );
                         }
                         frame.validate_joint_public_receipt(&input.observation)?;
+                        execution_receipt?;
                         let mut new_funding = None;
                         if let crate::joint::belief_qvi::JointObservation::SettledFunding {
                             settlements, ..
@@ -7304,68 +7315,25 @@ impl Engine {
         }
         Ok(())
     }
-    /// Recover only learning evidence missed after a verified durable cursor.
-    /// This reuses canonical WAL application and never replays external sends.
-    pub fn recover_learning<F>(
-        &mut self,
+    fn audit_learning_recovery(
+        audit_reader: &mut crate::journal::RecordReader,
+        mut audit: Replay,
+        mut reconstructed: Vec<crate::learning::PendingMarkout>,
         from: Option<(u64, &str)>,
-        mut pending: Vec<crate::learning::PendingMarkout>,
-        mut append: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&[serde_json::Value], u64, &str) -> Result<()>,
-    {
-        self.journal.commit()?;
+        pending: &[crate::learning::PendingMarkout],
+        head: Option<(u64, [u8; 32])>,
+    ) -> Result<Option<(Replay, crate::journal::ReadPosition, (u64, [u8; 32]))>> {
         let start_sequence = from.map_or(0, |(sequence, _)| sequence);
-        // Audit coverage and outstanding labels before the sink may append.
-        // Checkpoints with current learning evidence bound the audited prefix.
-        let path = &self.path;
-        let maximum = self.journal.maximum_record_bytes();
-        let head = self.journal.head();
-        if from.is_none() && !pending.is_empty() {
-            return Err("learning pending labels lack a durable cursor".into());
-        }
-        let anchor = if let Some(verified) = self
-            .verified
-            .iter()
-            .rev()
-            .find(|verified| verified.learning && verified.sequence <= start_sequence)
-        {
-            let mut checkpoint = crate::checkpoint::load(&verified.path)?;
-            if checkpoint.header.sequence != verified.sequence
-                || !checkpoint.header.has_current_learning()
-            {
-                return Err("verified checkpoint lost its current learning anchor".into());
-            }
-            let learning = checkpoint.header.learning.take().ok_or("missing learning anchor")?;
-            let cut = (checkpoint.header.sequence, checkpoint.chain_hash()?);
-            Some((Replay::from(checkpoint)?, learning, cut))
-        } else {
-            None
-        };
-        let bookmark = anchor.as_ref().map(|(_, learning, cut)| (learning.position, *cut));
-        let open = || {
-            if let Some((position, cut)) = bookmark {
-                Journal::reader_after_position(path, maximum, position, cut)
-            } else {
-                Journal::learning_reader(path, maximum, from.is_some())
-            }
-        };
-        let mut audit_reader = open()?;
-        let (mut audit, mut reconstructed) = match anchor {
-            Some((replay, learning, _)) => (replay, learning.pending),
-            None => (Replay::scratch(), Vec::new()),
-        };
         let mut audit_predictor = crate::learning::PredictorMemo::default();
         let mut verified_cursor = None;
-        if let Some((position, cut)) = bookmark
+        if let Some(cut) = audit.base
             && cut.0 == start_sequence
         {
             if from.is_some_and(|(_, expected)| expected != crate::journal::hex(&cut.1)) {
                 return Err("learning cursor does not belong to the canonical WAL chain".into());
             }
-            Self::verify_pending_markouts(&reconstructed, &pending)?;
-            verified_cursor = Some((audit.resume_at(cut), position, cut));
+            Self::verify_pending_markouts(&reconstructed, pending)?;
+            verified_cursor = Some((audit.resume_at(cut), audit_reader.position(), cut));
         }
         while let Some(row) = audit_reader.next() {
             let row = row?;
@@ -7418,15 +7386,75 @@ impl Engine {
                 if from.is_some_and(|(_, expected)| expected != crate::journal::hex(&hash)) {
                     return Err("learning cursor does not belong to the canonical WAL chain".into());
                 }
-                Self::verify_pending_markouts(&reconstructed, &pending)?;
+                Self::verify_pending_markouts(&reconstructed, pending)?;
                 let cut = (row.sequence, hash);
                 verified_cursor = Some((audit.resume_at(cut), audit_reader.position(), cut));
             }
         }
-        if (from.is_some() && verified_cursor.is_none()) || audit_reader.head() != head {
+        if (from.is_some() && verified_cursor.is_none())
+            || head.is_some_and(|head| audit_reader.head() != head)
+        {
             return Err("learning recovery did not verify the complete canonical WAL".into());
         }
-        audit.finish(head)?;
+        audit.finish(audit_reader.head())?;
+        Ok(verified_cursor)
+    }
+
+    /// Recover only learning evidence missed after a verified durable cursor.
+    /// This reuses canonical WAL application and never replays external sends.
+    pub fn recover_learning<F>(
+        &mut self,
+        from: Option<(u64, &str)>,
+        mut pending: Vec<crate::learning::PendingMarkout>,
+        mut append: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[serde_json::Value], u64, &str) -> Result<()>,
+    {
+        self.journal.commit()?;
+        let start_sequence = from.map_or(0, |(sequence, _)| sequence);
+        // Audit coverage and outstanding labels before the sink may append.
+        // Checkpoints with current learning evidence bound the audited prefix.
+        let path = &self.path;
+        let maximum = self.journal.maximum_record_bytes();
+        let head = self.journal.head();
+        if from.is_none() && !pending.is_empty() {
+            return Err("learning pending labels lack a durable cursor".into());
+        }
+        let anchor = if let Some(verified) = self
+            .verified
+            .iter()
+            .rev()
+            .find(|verified| verified.learning && verified.sequence <= start_sequence)
+        {
+            let mut checkpoint = crate::checkpoint::load(&verified.path)?;
+            if checkpoint.header.sequence != verified.sequence
+                || !checkpoint.header.has_current_learning()
+            {
+                return Err("verified checkpoint lost its current learning anchor".into());
+            }
+            let learning = checkpoint.header.learning.take().ok_or("missing learning anchor")?;
+            let cut = (checkpoint.header.sequence, checkpoint.chain_hash()?);
+            Some((Replay::from(checkpoint)?, learning, cut))
+        } else {
+            None
+        };
+        let bookmark = anchor.as_ref().map(|(_, learning, cut)| (learning.position, *cut));
+        let open = || {
+            if let Some((position, cut)) = bookmark {
+                Journal::reader_after_position(path, maximum, position, cut)
+            } else {
+                Journal::learning_genesis_reader(path, maximum)
+            }
+        };
+        let mut audit_reader = open()?;
+        let (audit, reconstructed) = match anchor {
+            Some((replay, learning, _)) => (replay, learning.pending),
+            None => (Replay::scratch(), Vec::new()),
+        };
+        let verified_cursor = Self::audit_learning_recovery(
+            &mut audit_reader, audit, reconstructed, from, &pending, Some(head),
+        )?;
         if verified_cursor
             .as_ref()
             .is_some_and(|(replay, _, _)| replay.expected == head.0)
@@ -7438,15 +7466,7 @@ impl Engine {
         }
         drop(audit_reader);
         let (mut replay, mut reader) = if let Some((replay, position, cut)) = verified_cursor {
-            let reader = if bookmark.is_some() {
-                Journal::reader_after_position(path, maximum, position, cut)?
-            } else {
-                let mut reader = open()?;
-                if !reader.seek_after(position, cut)? {
-                    return Err("verified learning cursor no longer retained".into());
-                }
-                reader
-            };
+            let reader = Journal::reader_after_position(path, maximum, position, cut)?;
             (replay, reader)
         } else {
             (Replay::scratch(), open()?)
@@ -7768,6 +7788,52 @@ impl Engine {
         }
         crate::journal::prune_archive(&self.path, limit).map(Ok)
     }
+
+    /// Authenticate an independent audit copy while holding the Core writer
+    /// fence. Local copies can be released only with current recovery anchors.
+    pub fn handoff_core_audit(
+        path: &Path,
+        max_record: usize,
+        destination: &Path,
+        release: Option<(usize, (u64, &str), &[crate::learning::PendingMarkout])>,
+        verify_scope: impl FnOnce(&State) -> Result<()>,
+        verify_consumers: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<crate::journal::AuditHandoff> {
+        crate::journal::handoff_audit_prefix(
+            path, max_record, destination, release.is_some(),
+            || verify_scope(&Self::inspect_state(path, max_record, TailPolicy::Strict)?),
+            |through| {
+                verify_consumers(through)?;
+                let (required, learning_cut, pending) = release.filter(|(count, _, _)| *count > 0)
+                    .ok_or("Core audit release requires current checkpoints")?;
+                let checkpoints = crate::checkpoint::list(path)?;
+                if checkpoints.len() < required {
+                    return Err(format!(
+                        "Core audit release has {} of {required} required checkpoints",
+                        checkpoints.len(),
+                    ));
+                }
+                for (sequence, file) in checkpoints.into_iter().take(required) {
+                    if sequence <= through || sequence > learning_cut.0 {
+                        return Err("Core checkpoint falls outside the retained learning range".into());
+                    }
+                    let mut checkpoint = crate::checkpoint::load(&file)?;
+                    if checkpoint.header.sequence != sequence || !checkpoint.header.has_current_learning() {
+                        return Err("Core audit release requires current learning anchors".into());
+                    }
+                    let learning = checkpoint.header.learning.take()
+                        .ok_or("Core checkpoint is missing its learning anchor")?;
+                    let cut = (sequence, checkpoint.chain_hash()?);
+                    let replay = Replay::from(checkpoint)?;
+                    let mut reader = Journal::reader_after_position(path, max_record, learning.position, cut)?;
+                    Self::audit_learning_recovery(
+                        &mut reader, replay, learning.pending, Some(learning_cut), pending, None,
+                    )?;
+                }
+                Ok(())
+            },
+        )
+    }
     /// Count this journal's checkpoint files against its byte budget.
     fn update_companion_bytes(&mut self) -> Result<()> {
         let bytes = crate::checkpoint::companion_bytes(&self.path)?;
@@ -8074,19 +8140,18 @@ impl Engine {
         {
             return Err("new aggregate trade joint evidence requires a qualified continuous receive time".into());
         }
-        if let Event::EvidenceApplied { joint: Some(input), .. }
-            | Event::JointEvidence { observation: input, .. } = &event
-            && matches!(
-                &input.observation,
-                crate::joint::belief_qvi::JointObservation::Funding { .. }
+        if let Event::JointEvidence { observation, .. } = &event
+            && !matches!(
+                &observation.observation,
+                crate::joint::belief_qvi::JointObservation::NoMessage { .. }
             )
         {
-            return Err("new funding evidence requires canonical settled cash facts".into());
+            return Err("new received observations require an authoritative evidence frame".into());
         }
-        if let Event::Attempt { command_id, .. } = &event
+        if let Event::Attempt { command_id, now_ns, .. } = &event
             && let Some(intent) = self.state.commands.get(command_id)
         {
-            self.state.check_live_operating_commitment(intent)?;
+            self.state.check_live_operating_commitment(intent, *now_ns)?;
         }
         let mut next = self.state.as_ref().clone();
         if let Some(snapshot) = assessed {
@@ -8320,7 +8385,7 @@ impl Engine {
             ));
         }
         let reader = Journal::reader(path, max_record)?;
-        Self::inspect_history_from_genesis(reader, sequence, chain_hash, position, &mut visit)
+        Self::inspect_history_from_genesis(reader, sequence, chain_hash, position, &mut visit, None)
     }
 
     fn inspect_history_from_genesis<F>(
@@ -8329,6 +8394,7 @@ impl Engine {
         chain_hash: Option<[u8; 32]>,
         position: &mut Option<crate::journal::ReadPosition>,
         visit: &mut F,
+        archive_boundary: Option<u64>,
     ) -> Result<State>
     where
         F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
@@ -8344,6 +8410,11 @@ impl Engine {
             if at_cut {
                 let (state, _) = replay.finish(reader.head())?;
                 *position = Some(reader.position());
+                if let Some(boundary) = archive_boundary
+                    && !reader.has_reached_segment(boundary)
+                {
+                    reader.authenticate_archive_boundary(boundary)?;
+                }
                 return Ok(state);
             }
         }
@@ -8358,6 +8429,7 @@ impl Engine {
         max_record: usize,
         first: u64,
         last: u64,
+        audit_archive: Option<&Path>,
         mut visit: F,
     ) -> Result<State>
     where
@@ -8365,6 +8437,10 @@ impl Engine {
     {
         if first < 2 || first > last {
             return Err("invalid retained Core WAL range".into());
+        }
+        if audit_archive.is_some() {
+            let (reader, boundary) = Journal::original_history_reader(path, max_record, audit_archive)?;
+            return Self::inspect_history_from_genesis(reader, last, None, &mut None, &mut visit, boundary);
         }
         let Some(gap) = crate::journal::gap(path)? else {
             return Self::inspect_history_through_bookmarks(
@@ -8402,13 +8478,13 @@ impl Engine {
                 record = reader.next().ok_or("closing Core WAL frame is not retained")??;
             }
         }
-        let reader = Journal::original_history_reader(path, max_record).map_err(|reason| {
+        let (reader, boundary) = Journal::original_history_reader(path, max_record, None).map_err(|reason| {
             format!(
                 "no retained checkpoint anchors the requested Core WAL range: {}. {reason}",
                 gap.describe(path)
             )
         })?;
-        Self::inspect_history_from_genesis(reader, last, None, &mut None, &mut visit)
+        Self::inspect_history_from_genesis(reader, last, None, &mut None, &mut visit, boundary)
     }
     /// Resume from a verified cut and expose each successor's physical boundary.
     pub fn inspect_history_after_bookmarks<F>(
@@ -8501,10 +8577,23 @@ impl Engine {
                 .filter(|_| learning)
                 .map(|anchor| anchor.position);
             let checkpoint_hash = checkpoint.chain_hash()?;
+            if let Some(position) = learning_position
+                && let Err(reason) = Journal::reader_after_position(
+                    path, max_record, position, (sequence, checkpoint_hash),
+                )
+            {
+                rejected.push(format!("{}: learning WAL bookmark: {reason}", candidate.display()));
+                continue;
+            }
             let mut replay = Replay::from(checkpoint)?;
-            let attempt = Journal::resume_with_policy(path, max_record, policy, |record| {
-                replay.visit(record).map(|_| ())
-            });
+            let visit = |record: &crate::journal::Record| replay.visit(record).map(|_| ());
+            let attempt = if let Some(position) = learning_position {
+                Journal::resume_after_position(
+                    path, max_record, policy, position, (sequence, checkpoint_hash), visit,
+                )
+            } else {
+                Journal::resume_with_policy(path, max_record, policy, visit)
+            };
             let outcome = attempt.map(|(journal, torn)| {
                 repaired = repaired.take().or(torn);
                 let head = journal.head();
@@ -8513,17 +8602,6 @@ impl Engine {
             match outcome {
                 Ok((journal, head)) => match replay.finish(head) {
                     Ok((state, mut origin)) => {
-                        if let Some(position) = learning_position
-                            && let Err(reason) = Journal::reader_after_position(
-                                path,
-                                max_record,
-                                position,
-                                (sequence, checkpoint_hash),
-                            )
-                        {
-                            rejected.push(format!("{}: learning WAL bookmark: {reason}", candidate.display()));
-                            continue;
-                        }
                         origin.rejected = rejected;
                         let mut engine = Self::assemble(state, journal, path);
                         engine.verified.push(VerifiedCheckpoint {

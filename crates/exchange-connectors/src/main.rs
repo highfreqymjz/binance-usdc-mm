@@ -57,11 +57,6 @@ enum Mode {
         #[arg(long, default_value_t = 30)]
         poll_seconds: u64,
     },
-    /// Seal the retained public Learner checkpoint before upgrading.
-    MigratePublicCheckpoint {
-        #[arg(long)]
-        config: PathBuf,
-    },
     /// Independently fence and recover a failed owner into separate emergency WALs.
     Watchdog {
         #[arg(long)]
@@ -229,9 +224,20 @@ enum Mode {
         #[arg(long)]
         wal: PathBuf,
         #[arg(long)]
+        audit_archive: Option<PathBuf>,
+        #[arg(long)]
         opening_sequence: u64,
         #[arg(long)]
         closing_sequence: u64,
+    },
+    /// Copy and authenticate the archived Core WAL prefix while the writer is stopped.
+    HandoffCoreAudit {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        audit_archive: PathBuf,
+        #[arg(long)]
+        release_local_copies: bool,
     },
     /// Compress sealed learning segments while preserving every canonical batch.
     CompactLearning {
@@ -545,16 +551,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::MigratePublicCheckpoint { config } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if cli.venue != config.binding.venue
-                || cli.environment != config.binding.environment
-                || cli.symbol != config.binding.contract.identity.instrument
-            {
-                return Err("learner deployment identity mismatch".into());
-            }
-            exchange_connectors::model_lifecycle::public_learner::migrate_checkpoint(&config)
-        }
         Mode::LearnerEvidence {
             config,
             poll_seconds,
@@ -805,12 +801,26 @@ fn run_cli(cli: Cli) -> Result<()> {
             let report = exchange_connectors::learning_store::compact(dir)?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::OperatingReport { wal, opening_sequence, closing_sequence } => {
+        Mode::HandoffCoreAudit { config, audit_archive, release_local_copies } => {
+            use exchange_connectors::daemon;
+            let config = daemon::load(config, cli.maximum_bytes)?;
+            config.validate()?;
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("Core audit handoff scope differs from the service configuration".into());
+            }
+            let report = daemon::handoff_core_audit(&config, audit_archive, *release_local_copies)?;
+            write_json(&mut std::io::stdout().lock(), &report)
+        }
+        Mode::OperatingReport { wal, audit_archive, opening_sequence, closing_sequence } => {
             if cli.environment != Environment::Live {
                 return Err("operating report requires a live account scope".into());
             }
             let report = exchange_connectors::action_evidence::operating::run(
                 wal, cli.maximum_bytes, *opening_sequence, *closing_sequence, &cli.symbol,
+                audit_archive.as_deref(),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }

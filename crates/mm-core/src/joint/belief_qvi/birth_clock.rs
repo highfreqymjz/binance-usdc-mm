@@ -1,54 +1,11 @@
 use super::{qvi, Result};
 use crate::joint::numeric::nonnegative_product_upper;
 
-/// Evaluate a local chain once. The consumer retains its own path labels and
-/// projection error, while all consumers use the same occupation weights.
-pub(super) fn propagate<S, Output>(
-    mut state: S,
-    mut rate: f64,
-    duration: f64,
-    tail_limit: f64,
-    output: &mut Output,
-    mut collect: impl FnMut(&mut Output, &S, f64, f64, bool, f64) -> Result<()>,
-    mut advance: impl FnMut(&mut Output, S, f64, f64) -> Result<Option<(S, f64)>>,
-) -> Result<()> {
-    if !duration.is_finite() || duration < 0.0 {
-        return Err("invalid birth clock duration".into());
-    }
-    if !tail_limit.is_finite() || tail_limit < 0.0 {
-        return Err("invalid birth clock tail limit".into());
-    }
-    if duration == 0.0 || rate == 0.0 {
-        return collect(output, &state, 1.0, 0.0, true, 0.0);
-    }
-    let mut clock = BirthClock::default();
-    loop {
-        let (endpoint, departed) = clock.weights(rate, duration)?;
-        let departure_upper = clock.departure_upper();
-        let stop = departure_upper <= tail_limit;
-        qvi::profile::tally(qvi::profile::Stage::UniformTerm);
-        let occupation = if clock.rates.len() == 1 && rate * duration == 0.0 {
-            duration
-        } else {
-            departed / rate
-        };
-        collect(output, &state, endpoint, occupation, stop, departure_upper)?;
-        if stop {
-            return Ok(());
-        }
-        let Some((next, next_rate)) = advance(output, state, rate, departure_upper)? else {
-            return Ok(());
-        };
-        state = next;
-        rate = rate.max(next_rate);
-    }
-}
-
 /// Birth-process stage probabilities on a single interval. Only the scalar
 /// clock is uniformized at its largest rate. Increasing that rate replays
 /// scalar probabilities, never physical transitions.
 #[derive(Default)]
-struct BirthClock {
+pub(super) struct BirthClock {
     rates: Vec<f64>,
     poisson: Vec<f64>,
     tails: Vec<f64>,
@@ -58,11 +15,17 @@ struct BirthClock {
 }
 
 impl BirthClock {
-    /// Upper bound on departure from the last evaluated stage. Integrating
-    /// the first n+1 jump densities over their ordered times and bounding
-    /// each survival factor by one gives h^(n+1) prod(rate_i)/(n+1)!.
-    fn departure_upper(&self) -> f64 {
-        self.integrated_rate_product.min(1.0)
+    /// Return the endpoint weight, integrated occupation and departure bound.
+    /// Integrating the first n+1 jump densities with survival bounded by
+    /// one gives h^(n+1) prod(rate_i)/(n+1)! for the departure bound.
+    pub(super) fn stage_weights(&mut self, rate: f64, duration: f64) -> Result<(f64, f64, f64)> {
+        let (endpoint, departed) = self.weights(rate, duration)?;
+        let occupation = if self.rates.len() == 1 && rate * duration == 0.0 {
+            duration
+        } else {
+            departed / rate
+        };
+        Ok((endpoint, occupation, self.integrated_rate_product.min(1.0)))
     }
 
     /// P(N(t)=n), P(N(t)>n) for stage n. Dividing the second by the

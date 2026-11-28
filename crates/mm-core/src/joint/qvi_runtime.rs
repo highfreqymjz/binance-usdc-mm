@@ -1237,7 +1237,7 @@ impl ReadinessCertificate {
     }
 }
 /// Binds durable decisions to the readiness and joint valuation semantics.
-pub const PROPOSAL_REPLAY_VERSION: u32 = 86;
+pub const PROPOSAL_REPLAY_VERSION: u32 = 87;
 
 fn deserialize_proposal_replay_version<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -1305,6 +1305,8 @@ impl Proposal {
         };
         let mut actions = std::collections::BTreeSet::new();
         let mut found = false;
+        let has_off_ledger_cash_bound = state.config.mandate.economic_limits
+            .is_some_and(|limits| limits.off_ledger_cash.is_some());
         for candidate in &comparison.candidates {
             if candidate.action.is_empty() || !actions.insert(candidate.action.as_str()) {
                 return Err("root comparison has an empty or duplicate action".into());
@@ -1312,8 +1314,11 @@ impl Proposal {
             if candidate.action == comparison.baseline && Artifact::adds_risk(&candidate.plan) {
                 return Err("root comparison baseline adds new risk".into());
             }
+            if candidate.qualified_delta.is_some() && !has_off_ledger_cash_bound {
+                return Err("qualified paired profit lacks an authorized off-ledger cash bound".into());
+            }
             if &candidate.action != selected {
-                if candidate.modeled_continuation.is_some() || candidate.represented_commitments.is_some() {
+                if candidate.modeled_continuation.is_some() {
                     return Err("unselected action carried continuation evidence".into());
                 }
                 continue;
@@ -1330,22 +1335,28 @@ impl Proposal {
                 posterior,
                 window::server_accounting_time_range(state, self.now_ns),
             )?;
-            graph.check_observable_graph(artifact.joint.options.end, |time| {
-                artifact.model_deadline_ns(time)
-            })?;
+            graph.check_observable_graph(
+                artifact.joint.options.end,
+                self.now_ns,
+                artifact.joint.law.fifo.as_ref(),
+                |time| artifact.model_deadline_ns(time),
+            )?;
             let review_seconds = candidate.review_seconds;
             let review_time = (root.model_time + review_seconds)
                 .min(artifact.decision_window_end(root.model_time)?);
-            if !review_seconds.is_finite() || review_seconds <= 0.0
-                || review_time != self.decision.next_review
-                || root.successors.iter().any(|edge| edge.duration > review_seconds
-                    || (root.first_arrival_law == Some(qvi::FirstArrivalLaw::ExactTimer)
-                        && edge.duration != review_seconds))
-            {
+            if review_time != self.decision.next_review {
                 return Err("selected continuation differs from the proposed review clock".into());
             }
+            graph.check_root_review(review_seconds, review_time, artifact.model_deadline_ns(review_time)?)?;
+            root.value.wealth.validate()?;
+            root.value.approximated_mass.validate()?;
+            let root_estimate = root.value.wealth.lower * 0.5 + root.value.wealth.upper * 0.5;
+            let root_has_wealth_bound = root.value.approximated_mass.upper == 0.0
+                && !root.value.transition_error_unresolved;
             let root_maker = (!root.value.maker_bound_unresolved).then_some(root.value.maker_notional);
-            if candidate.modeled_maker_notional != root.value.maker_notional
+            if candidate.model_value != root_estimate
+                || (root_has_wealth_bound && candidate.represented_wealth_change != Some(root.value.wealth))
+                || candidate.modeled_maker_notional != root.value.maker_notional
                 || candidate.represented_maker_notional != root_maker
                 || candidate.represented_path_risk != root.value.hard_breach
                 || candidate.represented_loss_touch != root.value.loss_touch
@@ -1353,18 +1364,15 @@ impl Proposal {
                 return Err("selected continuation differs from its reported root values".into());
             }
             if root.model_time != self.decision.time
+                || root.model_time != artifact.model_time(self.now_ns)?
                 || root.action.as_ref() != Some(selected)
                 || root.posterior_sha256 != controller::fingerprint(&forecast)?
                 || candidate.continuation_sha256.as_ref() != Some(&graph.fingerprint()?)
-                || candidate.represented_commitments != candidate.integrate_represented_commitments()?
             {
-                return Err("selected continuation differs from its action, digest or modeled commitments".into());
+                return Err("selected continuation differs from its action or digest".into());
             }
             if let Some(offset) = candidate.represented_operating_profit_offset {
                 window::check_operating_profit_offset(artifact, state, &forecast, self.now_ns, offset)?;
-            }
-            if candidate.represented_commitments.is_some() {
-                window::check_commitment_funding(artifact, state, &forecast, self.now_ns, &self.plan, graph)?;
             }
         }
         if !found || !actions.contains(comparison.baseline.as_str()) {
@@ -2868,9 +2876,7 @@ impl Artifact {
                         JointObservation::Private { .. } | JointObservation::Reconciliation { .. }
                         | JointObservation::NoMessage { .. } => Some("silent".into()),
                         JointObservation::SettledFunding { .. } => None,
-                        JointObservation::Funding { .. } => {
-                            Some("funding".into())
-                        }
+
                     };
                     if let Some(source) = source {
                         let expected = self.joint_observation_map(runtime)
@@ -3839,7 +3845,7 @@ impl Artifact {
         }
         Ok(false)
     }
-    fn adds_risk(plan: &Plan) -> bool {
+    pub(crate) fn adds_risk(plan: &Plan) -> bool {
         plan.commands.iter().any(|c| {
             matches!(
                 c.action,
@@ -3984,8 +3990,7 @@ impl Artifact {
                 reason: "same-policy modeled loss touch is not bounded by the operating limit".into(),
             }
         } else if risk_increasing {
-            // A decision-cut wealth change and a paired advantage do not
-            // establish the cumulative operating commitment in §8.
+            // Ordinary Maker dispatch requires the authorization-level control qualification in §8.
             ReadinessConclusion::Unknown {
                 reason: OPERATING_PROFIT_UNVERIFIED.into(),
             }
@@ -4277,6 +4282,21 @@ impl Artifact {
         self.validation_cache
             .get_or_init(|| self.validate_data())
             .clone()
+    }
+
+    /// Seal a new artifact with its own derived continuation certificate.
+    /// Loaded certificates still pass the independent check in validate_data.
+    pub(crate) fn seal_flat_continuation(&mut self) -> Result<()> {
+        super::build_stage::enter("ArtifactValidate");
+        self.validate()?;
+        super::build_stage::enter("CompileContinuation");
+        if let Some(certificate) = self.compile_flat_continuation()? {
+            self.flat_wait_certificate = Some(certificate);
+            // Mutation clears the caches. The only changed field is the
+            // exact certificate that validation would derive again.
+            let _ = self.validation_cache.set(Ok(()));
+        }
+        Ok(())
     }
     /// The local invariants of an online extension of an artifact that
     /// validated whole (`extend_frontier`): the rows of the `changed` modes

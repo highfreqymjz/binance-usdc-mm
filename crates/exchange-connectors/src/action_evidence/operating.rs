@@ -3,13 +3,23 @@ use super::{
     Engine, Event, Result, State, controller,
     settled_cycle::{FillTime, booked_maker_notional, flat_and_settled, record_fill_times},
 };
-use mm_core::{input::Fact, joint::controller::Identity, recovery::Snapshot};
+use mm_core::{
+    engine::Config,
+    input::Fact,
+    joint::{control::Action, controller::Identity},
+    recovery::Snapshot,
+};
 use serde::Serialize;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 #[derive(Serialize)]
 pub struct Report {
     pub identity: Identity,
+    pub closing_rules_version: u64,
     pub mandate_sha256: String,
     pub opening_wal_sequence: u64,
     pub opening_chain_sha256: String,
@@ -34,6 +44,7 @@ pub struct Report {
     pub booked_gross_execution_cash_18: i128,
     pub observed_maker_notional_atoms: i128,
     pub possible_external_maker_notional_atoms: i128,
+    pub identification_orders: IdentificationOrders,
     pub exact_booked_trading_profit_18: i128,
     pub booked_trading_profit_floor_atoms: i128,
     pub booked_trading_profit_ceiling_atoms: i128,
@@ -61,11 +72,66 @@ pub struct Report {
     pub unresolved_evidence: Vec<&'static str>,
 }
 
+#[derive(Default, Serialize)]
+pub struct IdentificationOrders {
+    pub distinct_booked_fills: usize,
+    pub observed_maker_notional_atoms: i128,
+    pub possible_external_maker_notional_atoms: i128,
+    /// Fills on an identification-origin order with an amendment attempt.
+    /// The trade record does not bind an execution generation.
+    pub fills_with_unresolved_generation: usize,
+}
+
+fn identification_orders(
+    state: &State,
+    fills: &BTreeMap<u64, FillTime>,
+    window: Option<(u64, u64)>,
+) -> Result<IdentificationOrders> {
+    let filled_orders: BTreeSet<_> = fills.values().filter_map(|fill| fill.order_id).collect();
+    if filled_orders.is_empty() {
+        return Ok(IdentificationOrders::default());
+    }
+    let mut identification = BTreeSet::new();
+    let mut amended = BTreeSet::new();
+    for intent in state.commands.values().filter(|intent| intent.attempted_ns.is_some()) {
+        match &intent.command.action {
+            Action::Post { key, .. }
+                if filled_orders.contains(&key.id)
+                    && intent.decision_certificate.as_ref()
+                        .is_some_and(|certificate| certificate.identification) =>
+            {
+                identification.insert(key.id);
+            }
+            Action::Amend { key, .. } if filled_orders.contains(&key.id) => {
+                amended.insert(key.id);
+            }
+            _ => {}
+        }
+    }
+    let mut result = IdentificationOrders::default();
+    let attributed = fills.iter().filter(|(_, fill)| {
+        let Some(order_id) = fill.order_id.filter(|id| identification.contains(id)) else {
+            return false;
+        };
+        if amended.contains(&order_id) {
+            result.fills_with_unresolved_generation += 1;
+            return false;
+        }
+        result.distinct_booked_fills += 1;
+        true
+    });
+    let (observed, possible) = booked_maker_notional(state, attributed, window)?;
+    result.observed_maker_notional_atoms = observed;
+    result.possible_external_maker_notional_atoms = possible;
+    Ok(result)
+}
+
 struct Opening {
     chain_hash: [u8; 32],
     snapshot_hash: String,
     mandate_hash: String,
     identity: Identity,
+    config: Arc<Config>,
     adapter_binding: String,
     start: u64,
     end: u64,
@@ -119,6 +185,7 @@ pub fn run(
     opening_sequence: u64,
     closing_sequence: u64,
     expected_identity: &str,
+    audit_archive: Option<&Path>,
 ) -> Result<Report> {
     if opening_sequence < 2 || opening_sequence >= closing_sequence {
         return Err("operating report requires ordered opening and closing reconciliation cuts".into());
@@ -141,6 +208,7 @@ pub fn run(
         maximum_record_bytes,
         opening_sequence,
         closing_sequence,
+        audit_archive,
         |sequence, chain_hash, _, before, event, after| {
             let frame = super::evidence_frame(event).filter(|frame| {
                 before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
@@ -178,6 +246,7 @@ pub fn run(
                     snapshot_hash,
                     mandate_hash: controller::fingerprint(&after.config.mandate)?,
                     identity: snap.identity,
+                    config: Arc::clone(&after.config),
                     adapter_binding: after.adapter_binding.clone().ok_or("missing adapter binding")?,
                     start: snap.completed_ns,
                     end,
@@ -199,16 +268,16 @@ pub fn run(
             if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
                 continuous_clock_coverage = false;
             }
-            if after.config.contract.money_decimals != open.decimals
-                || !after.config.contract.identity.same_market_rules(&open.identity)
-                || after.adapter_binding.as_deref() != Some(open.adapter_binding.as_str())
-                || (!std::sync::Arc::ptr_eq(&before.config, &after.config)
-                    && controller::fingerprint(&after.config.mandate)? != open.mandate_hash)
+            if after.adapter_binding.as_deref() != Some(open.adapter_binding.as_str())
+                || (!Arc::ptr_eq(&before.config, &after.config)
+                    && (!open.config.contract.same_accounting_basis(&after.config.contract)?
+                        || after.config.contract.identity.mandate_version != open.identity.mandate_version
+                        || controller::fingerprint(&after.config.mandate)? != open.mandate_hash))
             {
                 return Err("operating period crosses a change to account, mandate, or money units".into());
             }
             let model_changed = match (&before.continuous, &after.continuous) {
-                (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
                 (None, None) => false,
                 _ => true,
             };
@@ -283,6 +352,7 @@ pub fn run(
     let closing_reconciliation_sha256 = controller::fingerprint(&close)?;
     let verified_window = continuous_clock_coverage.then_some((open.start, open.end));
     let (observed, possible) = booked_maker_notional(&final_state, &fills, verified_window)?;
+    let identification_orders = identification_orders(&final_state, &fills, verified_window)?;
     let fills_without_proved_operating_time = fills.values().filter(|time| {
         !continuous_clock_coverage || !time.inside(open.start, close.completed_ns)
     }).count();
@@ -325,6 +395,9 @@ pub fn run(
     let floor = booked.div_euclid(units_per_atom);
     let ceiling = floor + i128::from(booked.rem_euclid(units_per_atom) != 0);
     let mut unresolved_evidence = vec!["external_counterparty_qualification"];
+    if identification_orders.fills_with_unresolved_generation != 0 {
+        unresolved_evidence.push("identification_order_generation_attribution");
+    }
     if !open.authorized {
         unresolved_evidence.push("authorization_start_binding");
     }
@@ -378,6 +451,7 @@ pub fn run(
     }
     Ok(Report {
         identity: open.identity,
+        closing_rules_version: final_state.config.contract.identity.rules_version,
         mandate_sha256: open.mandate_hash,
         opening_wal_sequence: opening_sequence,
         opening_chain_sha256: mm_core::journal::hex(&open.chain_hash),
@@ -399,6 +473,7 @@ pub fn run(
         booked_gross_execution_cash_18,
         observed_maker_notional_atoms: observed,
         possible_external_maker_notional_atoms: possible,
+        identification_orders,
         exact_booked_trading_profit_18: booked,
         booked_trading_profit_floor_atoms: floor,
         booked_trading_profit_ceiling_atoms: ceiling,

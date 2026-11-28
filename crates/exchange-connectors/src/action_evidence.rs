@@ -22,7 +22,7 @@ pub mod paired_coverage;
 mod settled_cycle;
 pub use settled_cycle::{FrozenPair, InitialExposure, Outcome as SettledCycleOutcome, UnsettledPair};
 
-pub const FORMAT: &str = "mm-action-evidence-v14";
+pub const FORMAT: &str = "mm-action-evidence-v15";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrivateFillSource {

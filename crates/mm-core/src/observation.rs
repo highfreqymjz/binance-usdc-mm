@@ -27,9 +27,8 @@
 //!
 //! The content is computed from the canonical state BEFORE the batch is
 //! applied (the book the trades hit, the queue the order was in) and the
-//! batch's own facts. The same function runs online in the session and
-//! offline in the training exporter, so the labels of a recording are the
-//! ones the live session would have produced.
+//! batch's own facts. The live session and Learner use the same signature
+//! when they consume the receipt.
 //!
 //! A label is still a finite name: the release maps every complete
 //! quantized signature it supports to a label of its observation law

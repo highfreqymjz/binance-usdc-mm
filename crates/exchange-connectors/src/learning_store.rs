@@ -182,7 +182,7 @@ fn number(record: &serde_json::Value, name: &str) -> Result<u64> {
         .ok_or_else(|| format!("learning record missing or invalid {name}"))
 }
 impl PendingIndex {
-    pub(crate) fn published_cut(directory: &Path) -> Result<Option<CoreWatermark>> {
+    pub fn published_cut(directory: &Path) -> Result<Option<CoreWatermark>> {
         Ok(Self::load(directory)?.and_then(|index| index.core_watermark))
     }
     fn load(directory: &Path) -> Result<Option<Self>> {
@@ -391,6 +391,16 @@ pub(crate) fn files(directory: &Path) -> Result<Vec<PathBuf>> {
     entries.sort_by_key(|(key, _)| *key);
     Ok(entries.into_iter().map(|(_, path)| path).collect())
 }
+pub(crate) fn audit_recovery_cut(
+    directory: &Path,
+) -> Result<(File, CoreWatermark, Vec<mm_core::learning::PendingMarkout>)> {
+    let lock = segment::lock(directory)?;
+    let index = recover(directory, &files(directory)?)?;
+    let watermark = index.core_watermark.clone()
+        .ok_or("Core audit release requires a durable learning watermark")?;
+    Ok((lock, watermark, index.pending()))
+}
+
 fn recover(directory: &Path, paths: &[PathBuf]) -> Result<PendingIndex> {
     let mut index = PendingIndex::load(directory)?.unwrap_or_default();
     let checkpoint = index.cursor.clone();

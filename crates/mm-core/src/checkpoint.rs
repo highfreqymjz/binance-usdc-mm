@@ -279,13 +279,14 @@ fn parse_state(header: &Header, body: &[u8]) -> std::result::Result<State, Refus
             .budget
             .ready,
     ] = header.requests_ready;
-    if let Some(opening) = &state.operating_opening
-        && let Some(anchor) = &opening.wal_anchor
-        && (anchor.sequence < 2
-            || anchor.sequence > header.sequence
-            || parse_hex(&anchor.chain_sha256).is_none()
-            || (anchor.sequence == header.sequence && anchor.chain_sha256 != header.chain_hash))
-    {
+    let valid_operating_anchor = |anchor: &crate::engine::OperatingWalAnchor| {
+        (2..=header.sequence).contains(&anchor.sequence)
+            && parse_hex(&anchor.chain_sha256).is_some()
+            && (anchor.sequence != header.sequence || anchor.chain_sha256 == header.chain_hash)
+    };
+    let opening_anchor = state.operating_opening.as_ref()
+        .and_then(|opening| opening.wal_anchor.as_ref());
+    if opening_anchor.is_some_and(|anchor| !valid_operating_anchor(anchor)) {
         return Err(invalid("checkpoint operating opening disagrees with its WAL anchor"));
     }
     // Anything the state does not deserialize faithfully shows up here.

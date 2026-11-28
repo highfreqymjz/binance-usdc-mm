@@ -65,10 +65,6 @@ pub struct Session {
     decision_opportunities: std::cell::Cell<u64>,
     superseded_snapshots: std::cell::Cell<u64>,
     proposals: std::cell::Cell<u64>,
-    /// Let the kernel refresh derived health from each public frame, so
-    /// `HealthSystem` is logged only when the derivation here differs.
-    #[serde(skip, default = "enabled")]
-    pub(crate) kernel_health: bool,
     /// The previous run stopped cleanly: a complete reconciliation also
     /// clears the `shutdown_requested` halt it left. Set at startup only,
     /// and dropped when this run's own shutdown begins.
@@ -387,27 +383,15 @@ impl Clone for DecisionJobs {
     fn clone(&self) -> Self { Self::default() }
 }
 
-#[derive(Clone, Debug)]
-pub struct TappedBatch {
-    /// State immediately after this exact EvidenceApplied WAL record.
-    pub applied_state: Box<mm_core::engine::State>,
-    /// The actual canonical packet that produced this observation. Training
-    /// must retain its source/receive/coverage identity alongside the features.
-    pub frame: mm_core::input::Frame,
+pub(crate) struct LearningReceipt<'a> {
+    /// Exact canonical state and receipt at the EvidenceApplied record.
+    before: &'a mm_core::engine::State,
+    pub applied_state: &'a mm_core::engine::State,
+    pub frame: &'a Frame,
     pub training_exclusion: Option<String>,
-    pub signature: String,
-    /// None when the batch content could not be quantized.
-    pub content: Option<mm_core::observation::Content>,
     pub apply_ns: u64,
     pub causal_gap: Option<String>,
-    /// The Core journal record of this batch's `EvidenceApplied`.
     pub record_sequence: u64,
-    /// The last journal record `applied_state` includes and the chain hash
-    /// after it: where a reader of the committed journal continues from
-    /// this state. Usually the batch's own record; later when applying it
-    /// made the kernel append another (a latched halt).
-    pub wal_sequence: u64,
-    pub chain_hash: [u8; 32],
 }
 /// Signature and content of a batch as the model is handed them: read from
 /// the canonical state before the batch (the book its trades hit, the queue
@@ -473,36 +457,38 @@ fn causal_gap(after: &mm_core::engine::State) -> Option<String> {
         .find(|(_, cursor)| cursor.identified_gap())
         .map(|(source, cursor)| format!("{source}: {:?}", cursor.gap))
 }
-impl TappedBatch {
+impl<'a> LearningReceipt<'a> {
     /// Reconstruct a Learner observation from one committed EvidenceApplied record.
     pub(crate) fn from_history(
-        schema: &mm_core::observation::Schema,
-        before: &mm_core::engine::State,
-        frame: &Frame,
+        before: &'a mm_core::engine::State,
+        frame: &'a Frame,
         apply_ns: u64,
-        after: &mm_core::engine::State,
-        wal: (u64, [u8; 32]),
+        after: &'a mm_core::engine::State,
+        record_sequence: u64,
     ) -> Result<Option<Self>> {
-        if matches!(frame.source.as_str(), "private/transport" | "public/transport") {
+        // The own-order learner consumes private facts separately.
+        if frame.source.starts_with("private/") || frame.source == "public/transport" {
             return Ok(None);
         }
-        let (signature, content) = batch_content(schema, before, frame);
         Ok(Some(Self {
-            applied_state: Box::new(after.clone()),
-            frame: frame.clone(),
+            before,
+            applied_state: after,
+            frame,
             training_exclusion: training_exclusion(
                 unsupported_query(before, frame),
                 metadata_only(before, frame)?,
                 frame,
             ),
-            signature,
-            content,
             apply_ns,
             causal_gap: causal_gap(after),
-            record_sequence: wal.0,
-            wal_sequence: wal.0,
-            chain_hash: wal.1,
+            record_sequence,
         }))
+    }
+    pub(crate) fn classification(
+        &self,
+        schema: &mm_core::observation::Schema,
+    ) -> (String, Option<mm_core::observation::Content>) {
+        batch_content(schema, self.before, self.frame)
     }
 }
 /// Halt of a Binance MARGIN_CALL. Not cleared by reconciliation.
@@ -538,9 +524,6 @@ pub const ACCOUNT_MODE_HALT: &str = "account_mode_unproven";
 pub const EXTERNAL_ALGO_HALT: &str = "external_algo_order";
 /// Private source of Binance ACCOUNT_CONFIG_UPDATE frames.
 pub const ACCOUNT_CONFIG_SOURCE: &str = "private/ACCOUNT_CONFIG_UPDATE";
-fn enabled() -> bool {
-    true
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ModelIngress {
@@ -644,7 +627,6 @@ impl Session {
             decision_opportunities: std::cell::Cell::new(0),
             superseded_snapshots: std::cell::Cell::new(0),
             proposals: std::cell::Cell::new(0),
-            kernel_health: true,
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
             fee_schedule_expired: None,
@@ -975,6 +957,29 @@ impl Session {
         self.observe_model(engine, None, None, now_ns)?;
         self.refresh_health(engine, now_ns)
     }
+
+    fn apply_silence(
+        engine: &mut Engine,
+        config: &ModelIngress,
+        flow_id: String,
+        now_ns: u64,
+        coverage_complete: bool,
+    ) -> Result<()> {
+        engine.apply(Event::JointEvidence {
+            observation: Box::new(mm_core::input::JointFrame {
+                observation: mm_core::joint::belief_qvi::JointObservation::NoMessage {
+                    receive_ns: now_ns,
+                    coverage_complete,
+                },
+                flow_id,
+                support: config.support.clone(),
+                maximum_market_age_ns: config.maximum_market_age_ns,
+            }),
+            now_ns,
+        })?;
+        Ok(())
+    }
+
     /// Filtering is atomic with Canonical facts. Timers supply verified
     /// no-message evidence; this layer never delays or invents an own Fill.
     fn observe_model(
@@ -1105,18 +1110,7 @@ impl Session {
                                 && health.trade.is_healthy(now_ns)
                                 && (self.public_shadow() || health.private.is_healthy(now_ns))
                         });
-                    engine.apply(Event::JointEvidence {
-                        observation: Box::new(mm_core::input::JointFrame {
-                            observation: mm_core::joint::belief_qvi::JointObservation::NoMessage {
-                                receive_ns: now_ns,
-                                coverage_complete,
-                            },
-                            flow_id,
-                            support: config.support.clone(),
-                            maximum_market_age_ns: config.maximum_market_age_ns,
-                        }),
-                        now_ns,
-                    })?;
+                    Self::apply_silence(engine, config, flow_id, now_ns, coverage_complete)?;
                 }
             }
             if self.decision_shadow && signature.is_none()
@@ -1184,23 +1178,31 @@ impl Session {
             }
         }
         if let Err(reason) = result {
-            if mm_core::joint::qvi::compute_deadline(&reason) {
-                self.compute_deadlines.set(self.compute_deadlines.get() + 1);
-            } else if mm_core::joint::qvi::outside_value_support(&reason) {
+            self.handle_observation_failure(engine, config, now_ns, reason)?;
+        }
+        Ok(())
+    }
+
+    fn handle_observation_failure(
+        &self,
+        engine: &mut Engine,
+        config: &ModelIngress,
+        now_ns: u64,
+        reason: String,
+    ) -> Result<()> {
+        if mm_core::joint::qvi::compute_deadline(&reason) {
+            self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+        } else if mm_core::joint::qvi::outside_value_support(&reason) {
+            engine.apply(Event::ModelUnavailable { reason, now_ns })?;
+        } else if mm_core::contracts::market_evidence_unavailable(&reason) {
+            if engine.state().continuous_state.is_some() && engine.state().model_unavailable.is_none() {
                 engine.apply(Event::ModelUnavailable { reason, now_ns })?;
-            } else if mm_core::contracts::market_evidence_unavailable(&reason) {
-                // Missing or stale market evidence is an observation gap:
-                // freeze an active posterior; without one, wait for fresh
-                // evidence to form the prior. Never a model fault.
-                if engine.state().continuous_state.is_some() && engine.state().model_unavailable.is_none() {
-                    engine.apply(Event::ModelUnavailable { reason, now_ns })?;
-                }
-            } else {
-                engine.apply(Event::ModelFault { reason })?;
             }
-            if !self.decision_shadow {
-                engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
-            }
+        } else {
+            engine.apply(Event::ModelFault { reason })?;
+        }
+        if !self.decision_shadow {
+            engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
         }
         Ok(())
     }
@@ -1240,134 +1242,26 @@ impl Session {
         frame: &Frame,
         signature: Option<&str>,
     ) -> Result<mm_core::input::JointFrame> {
-        use mm_core::joint::belief_qvi::{
-            CommandCompletionKind, DeliveredCommandCompletion, DeliveredFillLeg, JointObservation,
-            ObservationIdentity,
-        };
+        use mm_core::joint::belief_qvi::JointObservation;
         let config = self
             .model
             .as_ref()
             .ok_or("joint input lacks release ingress")?;
         let artifact = state.continuous.as_ref().ok_or("joint artifact missing")?;
-        let identity = ObservationIdentity {
-            source: format!("{}/{}", frame.run_id, frame.source),
-            epoch: frame.epoch,
-            sequence: frame.sequence,
-            receive_ns: frame.receive_ns,
-            evidence_sha256: frame.evidence_hash.clone(),
-        };
         let funding = frame.settled_funding_cash(state.config.contract.money_decimals)?;
-        let legs = frame
-            .facts
-            .iter()
-            .filter_map(|fact| match fact {
-                mm_core::input::Fact::Fill { order_id, trade } => Some((order_id, trade)),
-                _ => None,
-            })
-            .map(|(id, trade)| {
-                let order = state
-                    .orders
-                    .get(id)
-                    .ok_or("delivered fill lacks stable canonical order")?;
-                Ok(DeliveredFillLeg {
-                    order: mm_core::joint::market::OrderKey {
-                        id: *id,
-                        generation: order.generation,
-                    },
-                    trade_id: trade.id,
-                    quantity_atoms: trade.quantity,
-                    price_atoms: trade.price,
-                    fee_atoms: trade.fee,
-                    fee_residual: trade.fee_residual,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if unsupported_query(state, frame) {
-            return Err(
-                "historical query is not a live notification or a no-fill observation".into(),
-            );
-        }
-        let completions = frame
-            .facts
-            .iter()
-            .filter_map(|fact| {
-                let mm_core::input::Fact::OrderTerminal {
-                    order,
-                    total,
-                    filled,
-                    status,
-                    receipt,
-                } = fact
-                else {
-                    return None;
-                };
-                let amend_cancelled = receipt
-                    .as_ref()
-                    .is_some_and(|receipt| receipt.outcome == ReceiptOutcome::AmendCancelled);
-                if amend_cancelled {
-                    // The outcome is correlated to the old target, never the
-                    // amendment's uninstalled result generation. The model
-                    // supplies the observation label; does not infer a generic ACK.
-                    let labels: std::collections::BTreeSet<_> = artifact
-                        .joint
-                        .law
-                        .events
-                        .iter()
-                        .filter_map(|event| event.completion.as_ref())
-                        .filter(|completion| {
-                            matches!(completion.kind, CommandCompletionKind::AmendCancelled)
-                        })
-                        .map(|completion| completion.label.as_str())
-                        .collect();
-                    if labels.len() != 1 {
-                        return Some(Err(
-                            "amend cancellation lacks a unique released completion label".into(),
-                        ));
-                    }
-                    return Some(Ok(DeliveredCommandCompletion {
-                        order: order.clone(),
-                        label: (*labels.first().expect("one completion label")).to_owned(),
-                        total_atoms: *total,
-                        filled_atoms: *filled,
-                    }));
-                }
-                state
-                    .orders
-                    .get(&order.id)
-                    .filter(|managed| managed.reduce_only)
-                    .map(|_| {
-                        Ok(DeliveredCommandCompletion {
-                            order: order.clone(),
-                            label: status.clone(),
-                            total_atoms: *total,
-                            filled_atoms: *filled,
-                        })
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let execution = frame.joint_private_observation(state)?;
         let observation = if !funding.is_empty() {
+            if execution.is_some() {
+                return Err("joint frame mixes Funding and execution receipts".into());
+            }
             JointObservation::SettledFunding {
-                identity,
+                identity: frame.joint_observation_identity(),
                 settlements: funding,
             }
-        } else if !legs.is_empty() || !completions.is_empty() {
-            if matches!(
-                frame.source.as_str(),
-                "private/history" | "private/order-query"
-            ) {
-                JointObservation::Reconciliation {
-                    identity,
-                    legs,
-                    completions,
-                }
-            } else {
-                JointObservation::Private {
-                    identity,
-                    legs,
-                    completions,
-                }
-            }
+        } else if let Some(observation) = execution {
+            observation
         } else {
+            let identity = frame.joint_observation_identity();
             let base = config
                 .batch_labels
                 .get(signature.ok_or("joint batch lacks observation signature")?)
@@ -1764,13 +1658,12 @@ impl Session {
             // core even when the statistical observation is unsupported. A
             // frame without Delivered remains a canonical-only frame.
             // Commit adapter cursors only after the core accepts the frame.
-            let kernel_health = self.kernel_health;
             let (source, sequence, hash) = (
                 frame.source.clone(),
                 frame.sequence,
                 frame.evidence_hash.clone(),
             );
-            let result = self.apply_frame(engine, frame, apply_ns, kernel_health);
+            let result = self.apply_frame(engine, frame, apply_ns, true);
             facts_committed = engine
                 .state()
                 .source_sequences
@@ -2113,9 +2006,6 @@ impl Session {
             self.last_public_transport_ns.checked_add(ttl_ns)?,
             self.last_private_transport_ns.checked_add(ttl_ns)?,
         ))
-    }
-    pub fn transport(&mut self, engine: &mut Engine, private: bool, now_ns: u64) -> Result<u64> {
-        self.transport_at(engine, private, now_ns, now_ns)
     }
     pub fn transport_at(
         &mut self,

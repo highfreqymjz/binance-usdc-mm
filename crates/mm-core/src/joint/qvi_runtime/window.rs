@@ -9,8 +9,8 @@ use super::*;
 use super::super::action_domain::{PortfolioLeg, portfolio_distance, portfolio_legs};
 use std::collections::BTreeMap;
 
-pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v11";
-pub(super) const ONLINE_POLICY_VERSION: &str = "local-maker-notional-v1";
+pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v13";
+pub(super) const ONLINE_POLICY_VERSION: &str = "local-maker-notional-v2";
 
 /// Counterfactual dispatch at the review boundary. The release's venue
 /// activation and delivery laws run after this local phase change. The
@@ -304,21 +304,20 @@ impl<'a> WindowPolicy<'a> {
         self.kernel().review_duration(state, remaining, flow)
     }
 
-    fn paired_action(
+    fn reference_review(
         &self,
         remaining: f64,
         state: &JointPosterior,
         id: &str,
         baseline_review: &mut Option<Result<f64>>,
-    ) -> Result<qvi::SparseAction<JointPosterior>> {
+    ) -> Result<(bool, f64)> {
         let flow = self.artifact.model.modes[state.known_mode]
             .flows
             .iter()
             .any(|flow| flow.id == id);
         let review_flow = if flow { id } else { &self.artifact.baseline_action };
         let review = self.pre_command_review(state, remaining, review_flow, baseline_review)?;
-        self.paired_row(state, id, flow, false, review)
-            .map(|(row, _)| row)
+        Ok((flow, review))
     }
 
     fn business_end(&self) -> f64 {
@@ -1018,7 +1017,7 @@ fn represented_operating_prefix(
     }))
 }
 
-fn operating_money_bounds(core: &EngineState, lower: i128, upper: i128) -> Result<Interval> {
+pub(super) fn operating_money_bounds(core: &EngineState, lower: i128, upper: i128) -> Result<Interval> {
     let lower = crate::risk::integer_interval(lower).lower;
     let upper = crate::risk::integer_interval(upper).upper;
     let scale = crate::risk::integer_interval(10_i128.pow(u32::from(core.config.contract.money_decimals)));
@@ -1050,44 +1049,6 @@ pub(super) fn check_operating_profit_offset(
         return Err("continuation profit offset differs from the Trader wealth cut".into());
     }
     Ok(())
-}
-
-pub(super) fn check_commitment_funding(
-    artifact: &Artifact,
-    core: &EngineState,
-    rooted: &JointPosterior,
-    now_ns: u64,
-    plan: &Plan,
-    graph: &qvi::ModeledContinuation,
-) -> Result<()> {
-    let contract = artifact.validate_joint_exit_contract(&artifact.joint)?;
-    // Commitment integration has already required every leaf to settle or
-    // enter a certified flat wait. Recover the latest such time from the graph.
-    let root = graph.nodes.first().ok_or("continuation commitments lack a root node")?;
-    let latest_flat = graph.nodes.iter().filter(|node| node.successors.is_empty())
-        .map(|node| node.model_time).max_by(f64::total_cmp)
-        .ok_or("continuation commitments lack a terminal node")?;
-    if root.value.latest_flat_time != Some(latest_flat) || latest_flat > contract.dispose_until {
-        return Err("continuation commitments differ from the authorized closure clock".into());
-    }
-    let before = before_next_funding(core, now_ns);
-    if before(artifact.model_deadline_ns(contract.dispose_until)?)
-        || artifact.model_deadline_ns(latest_flat.next_up()).is_ok_and(before)
-    {
-        return Ok(());
-    }
-    let exit = JointExitPolicy {
-        artifact,
-        contract,
-        kernel: artifact.joint_kernel(&artifact.joint),
-        flat_wait_cache: None,
-    };
-    if plan.commands.is_empty() && continuation_bound::core_has_no_exit_targets(core, now_ns)
-        && continuation_bound::flat_wait_wealth(&exit, rooted)?.is_some()
-    {
-        return Ok(());
-    }
-    Err("continuation commitments lack Funding coverage at the Trader cut".into())
 }
 
 /// Rank against an executable reference under the same continuation class,
@@ -1288,7 +1249,6 @@ fn root_comparison(
             modeled_continuation: row.modeled_continuation.clone(),
             represented_operating_profit_offset: funding_covered_for_plan
                 .then_some(represented_operating_profit_offset).flatten(),
-            represented_commitments: None,
             plan,
             review_seconds: row.review_seconds,
             model_value: row.estimate,
@@ -1427,8 +1387,15 @@ fn root_comparison(
         )?;
         candidate.numerical_delta = numerical;
         candidate.qualified_delta = calibrated
-            .map(|value| value.add(off_ledger_delta.unwrap_or(Interval::point(0.0))))
+            .zip(off_ledger_delta)
+            .map(|(value, cash)| value.add(cash))
             .transpose()?;
+        if calibrated.is_some() && off_ledger_delta.is_none() {
+            policy.root_omissions.borrow_mut().diagnostics.push(format!(
+                "{} vs {baseline_id}: paired profit lacks an authorized off-ledger cash bound",
+                candidate.action,
+            ));
+        }
         let unavailable = match (
             candidate.represented_delta,
             budget,
@@ -1523,7 +1490,8 @@ fn paired_decision(
     }).collect::<Result<BTreeMap<_, _>>>()?;
     let remaining = policy.end - rooted.time;
     let mut baseline_review = None;
-    let mut closed_outcomes = expected_wealth::ClosedOutcomes::default();
+    let root_posterior_sha256 = controller::fingerprint(rooted)?;
+    let mut shared = expected_wealth::SharedContinuations::default();
     while !menu.is_empty() && rows.len() < policy.window.options.maximum_actions {
         if qvi::check_decision_cancellation().is_err() {
             break;
@@ -1542,9 +1510,15 @@ fn paired_decision(
         };
         let mut evaluate = || -> Result<_> {
             let base = policy.pre_command_review(rooted, remaining, held, &mut baseline_review)?;
-            let (row, review_seconds) =
-                policy.paired_row(rooted, &id, flow, true, base)?;
-            let result = expected_wealth::evaluate(policy, rooted, &id, row, &mut closed_outcomes)?;
+            let (row, review_seconds) = policy.paired_row(rooted, &id, flow, true, base)?;
+            let result =
+                expected_wealth::evaluate(
+                    policy, rooted, now_ns, &root_posterior_sha256, &id, row, &mut shared,
+                )?;
+            let review_time = (rooted.time + review_seconds).min(policy.end);
+            result.graph.check_root_review(
+                review_seconds, review_time, policy.artifact.model_deadline_ns(review_time)?,
+            )?;
             Ok((result, review_seconds))
         };
         match evaluate() {
@@ -1601,11 +1575,14 @@ fn paired_decision(
         {
             continue;
         }
-        if Artifact::adds_risk(&candidate.plan) && !candidate.meets_modeled_loss_limit(operating_limits) {
-            policy.root_omissions.borrow_mut().diagnostics.push(format!(
-                "{}: modeled loss-touch bound does not establish the authorized limit",
-                candidate.action,
-            ));
+        if Artifact::adds_risk(&candidate.plan) {
+            let mut omissions = policy.root_omissions.borrow_mut();
+            if !candidate.meets_modeled_loss_limit(operating_limits) {
+                omissions.diagnostics.push(format!(
+                    "{}: modeled loss-touch bound does not establish the authorized limit",
+                    candidate.action,
+                ));
+            }
         }
         if comparison.eligible_improvement(candidate, operating_limits).is_some()
             && let Some(profit) = candidate.qualified_delta
@@ -1678,9 +1655,7 @@ fn paired_decision(
         }
         let mut selected_comparison = comparison.clone();
         for row in &mut selected_comparison.candidates {
-            if row.action == candidate.action {
-                row.represented_commitments = row.integrate_represented_commitments()?;
-            } else {
+            if row.action != candidate.action {
                 row.modeled_continuation = None;
             }
         }

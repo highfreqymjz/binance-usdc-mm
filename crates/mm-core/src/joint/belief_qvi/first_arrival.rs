@@ -11,14 +11,8 @@ use crate::{
     },
 };
 
-pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v10-risk-timer";
+pub(super) const WAIT_PROOF_VERSION: &str = "joint-wait-stopped-reward-v11";
 mod mark_gain;
-
-struct DeterministicTimer {
-    // Exact endpoint except for accrued wealth, which is integrated separately.
-    endpoint: JointPosterior,
-    reward: Interval,
-}
 
 /// Oriented, inclusive coordinate barrier. The endpoint interval (when used)
 /// is in the original coordinate units, not in signed distance to the barrier.
@@ -257,7 +251,24 @@ pub struct ForwardReceiptProbability {
 }
 
 impl ForwardReceiptProbability {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn from_silence(
+        prior: &JointPosterior,
+        flow: &str,
+        duration_seconds: Interval,
+        silence: Interval,
+    ) -> Result<Self> {
+        let evidence = Self {
+            prior_fingerprint: crate::joint::controller::fingerprint(prior)?,
+            flow: flow.to_owned(),
+            origin_seconds: prior.time,
+            duration_seconds,
+            probability: super::execution_bounds::probability(Interval::point(1.0).sub(silence)?)?,
+        };
+        evidence.validate()?;
+        Ok(evidence)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
         self.duration_seconds.validate()?;
         self.probability.validate()?;
         if self.prior_fingerprint.is_empty()
@@ -330,6 +341,16 @@ enum ReceiptWeight<'a> {
 }
 
 impl JointKernel<'_> {
+    pub(crate) fn forward_receipt_probability(
+        &self,
+        prior: &JointPosterior,
+        flow: &str,
+        duration: Interval,
+    ) -> Result<ForwardReceiptProbability> {
+        let silence = self.silent_pdmp_enclosure(prior, flow, duration)?;
+        ForwardReceiptProbability::from_silence(prior, flow, duration, silence)
+    }
+
     /// Bracket silence without freezing Hawkes rates at the mesh endpoint.
     /// Before the first hidden jump, deterministic coordinates have path
     /// tubes; stochastic baseline features use uniform bounds on all paths.
@@ -1509,37 +1530,26 @@ impl JointKernel<'_> {
         {
             return Ok(false);
         }
-        let Some(mut timer) = self.deterministic_timer(state, flow, duration)? else {
+        let Some(endpoint) = self.deterministic_timer_endpoint(state, flow, duration)? else {
             return Ok(false);
         };
-        let reward = super::joint_wealth(&outcome.state) - super::joint_wealth(state);
-        if timer.reward != Interval::point(reward) {
-            return Ok(false);
-        }
-        let Some(wealth) = exact_sum(timer.endpoint.branches[0].accrued_wealth, reward) else {
-            return Ok(false);
-        };
-        timer.endpoint.branches[0].add_accrued_wealth(reward)?;
-        if timer.endpoint.branches[0].accrued_wealth != wealth {
-            return Ok(false);
-        }
         // Match the entire successor (clock, physical coordinates, posterior,
         // and cash), not just its projection. This is valid for arbitrary
         // continuations, without a continuity or Lipschitz assumption on V.
         let encode = |state: &JointPosterior| serde_json::to_vec(state).map_err(|e| e.to_string());
-        Ok(encode(&timer.endpoint)? == encode(&outcome.state)?)
+        Ok(encode(&endpoint)? == encode(&outcome.state)?)
     }
 
     /// Resting orders and inventory are constant if every transition rate vanishes.
     /// The physical path stays fixed except on explicit unit-speed clocks.
     /// Check zero hazards over the whole swept box, not just the timer or
     /// the observed mesh row: either can miss an earlier physical event.
-    fn deterministic_timer(
+    fn deterministic_timer_endpoint(
         &self,
         state: &JointPosterior,
         flow: &str,
         duration: f64,
-    ) -> Result<Option<DeterministicTimer>> {
+    ) -> Result<Option<JointPosterior>> {
         if state.branches.len() != 1 {
             return Ok(None);
         }
@@ -1707,9 +1717,12 @@ impl JointKernel<'_> {
         let Some(cash) = super::gaussian::exact_product(duration, running) else {
             return Ok(None);
         };
-        let reward = Interval::point(cash);
+        if exact_sum(branch.accrued_wealth, cash).is_none() {
+            return Ok(None);
+        }
         let mut endpoint = state.clone();
         endpoint.time = end;
+        endpoint.branches[0].add_accrued_wealth(cash)?;
         for &axis in clocks {
             endpoint.known_coordinates[axis] = tube[axis].upper;
             endpoint.branches[0].state.coordinates[axis] = tube[axis].upper;
@@ -1745,7 +1758,7 @@ impl JointKernel<'_> {
             risk.advance_enclosed_segment(contract, &proof)?;
             risk.physical_coordinate_reference = Some(successor.state.coordinates.clone());
         }
-        Ok(Some(DeterministicTimer { endpoint, reward }))
+        Ok(Some(endpoint))
     }
 }
 

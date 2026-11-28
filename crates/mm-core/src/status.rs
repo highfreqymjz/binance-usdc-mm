@@ -68,7 +68,10 @@ fn assessment_current(
     proposal: &crate::joint::qvi_runtime::Proposal,
     now_ns: u64,
 ) -> Result<bool> {
-    use crate::joint::{controller::fingerprint, qvi_runtime::mode_signature};
+    use crate::joint::{
+        controller::fingerprint,
+        qvi_runtime::{Artifact, feedback_authorization_hash, mode_signature},
+    };
     let Some(artifact) = &state.continuous else {
         return Ok(false);
     };
@@ -81,13 +84,7 @@ fn assessment_current(
         Some(posterior) => fingerprint(posterior)?,
         None => fingerprint(information)?,
     };
-    let risk_increasing = proposal.plan.commands.iter().any(|command| {
-        matches!(
-            command.action,
-            crate::joint::control::Action::Post { .. }
-                | crate::joint::control::Action::Amend { .. }
-        )
-    });
+    let risk_increasing = Artifact::adds_risk(&proposal.plan);
     Ok(proposal.identity == artifact.model.identity
         && proposal.feedback_cancel_ttl_ns == state.feedback_cancel_ttl_ns
         && proposal.artifact_hash == artifact_hash
@@ -98,16 +95,14 @@ fn assessment_current(
         && now_ns < proposal.expires_ns
         && proposal.expires_ns == artifact.expires_ns
         && certificate.expires_ns == proposal.expires_ns
+        && (!certificate.identification
+            || state.config.mandate.identification.as_ref()
+                .is_some_and(|scope| now_ns < scope.expires_ns))
         && proposal.decision.next_review.is_finite()
         && now_ns < artifact.model_deadline_ns(proposal.decision.next_review)?
         && certificate.risk_increasing == risk_increasing
         && certificate.posterior_hash == posterior_hash
-        && certificate.fact_watermark_hash
-            == fingerprint(&(
-                &state.source_sequences,
-                &state.public_sources,
-                &state.continuous_sources,
-            ))?
+        && certificate.fact_watermark_hash == state.feedback_fact_watermark_hash()?
         && certificate.execution_hash == mode_signature(state)?
         && certificate.resource_hash
             == fingerprint(&(
@@ -120,13 +115,7 @@ fn assessment_current(
         && certificate.candidate_hash == proposal.feedback_candidate_hash()?
         && certificate.terminal_hash
             == fingerprint(&(&artifact_hash, artifact.value_terminal_time()?))?
-        && certificate.authorization_hash
-            == fingerprint(&(
-                &state.config.contract,
-                &state.config.mandate,
-                state.health.as_ref().map(|h| h.facts_version),
-                state.requests.budget.version,
-            ))?)
+        && certificate.authorization_hash == feedback_authorization_hash(state)?)
 }
 
 fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {

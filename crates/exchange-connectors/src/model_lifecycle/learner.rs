@@ -38,12 +38,20 @@ struct Answer {
     outcome: std::result::Result<BuildOutcome, String>,
 }
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FitPublicInput<C = super::public_learner::MarketCandidate> {
     contract: String,
     request: String,
     publication: super::public_learner::Committed<C>,
-    #[serde(default)]
-    request_bookmark: Option<(u64, mm_core::journal::ReadPosition)>,
+    request_bookmark: (u64, mm_core::journal::ReadPosition),
+}
+
+// Read only the envelope before discarding a completed or foreign pin.
+// Active build inputs still require the complete current schema below.
+#[derive(Deserialize)]
+struct FitPublicIdentity {
+    contract: String,
+    request: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -280,7 +288,7 @@ pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermark
     {
         // The worker clears the pin after its answer is durable, including
         // on startup if it stopped between those steps.
-        let request_sequence = input.request_bookmark.map(|(sequence, _)| sequence);
+        let (request_sequence, _) = input.request_bookmark;
         watermarks.pending_release = Some(input.publication.retention_floor(request_sequence)?.saturating_sub(1));
     }
     Ok(watermarks)
@@ -418,7 +426,6 @@ impl LearnerState {
     fn advance(&mut self, config: &ConfigFile, policy: &Policy, cut: &CoreWatermark) -> Result<()> {
         let hash =
             mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid learner WAL hash")?;
-        let schema = policy.schema()?;
         let position = self.position.take();
         let joint_maturity = policy.own_orders.as_ref().filter(|own| {
             let expected = position
@@ -434,17 +441,16 @@ impl LearnerState {
             if let Event::EvidenceApplied {
                 frame, applied_ns, ..
             } = event
-                && let Some(batch) = TappedBatch::from_history(
-                    &schema,
+                && let Some(batch) = LearningReceipt::from_history(
                     before,
                     frame,
                     *applied_ns,
                     after,
-                    (sequence, chain_hash),
+                    sequence,
                 )?
             {
                 self.collection
-                    .consume(policy, &config.binding, &batch, None);
+                    .consume(policy, &config.binding, &batch);
             }
             Ok(())
         };
@@ -499,49 +505,6 @@ impl LearnerState {
     }
 }
 
-pub(super) fn migrate_pinned_public_input(
-    config: &ConfigFile,
-    public_policy: &super::public_learner::PublicLearning,
-) -> Result<()> {
-    let Some(policy) = &config.model_lifecycle else {
-        return Ok(());
-    };
-    let directory = &policy.learner_directory;
-    let _worker_lock = super::public_learner::lock_checkpoint(directory)?;
-    let retention_lock = release_retention_lock(directory)?;
-    retention_lock.lock().map_err(|error| error.to_string())?;
-    let path = directory.join(FIT_PUBLIC_INPUT);
-    let Some(mut pinned) = read::<FitPublicInput>(&path)? else {
-        return Ok(());
-    };
-    let contract = identity(policy, &config.binding)?;
-    if pinned.contract != contract
-        || read::<Answer>(&directory.join(RESPONSE))?.is_some_and(|answer| answer.request == pinned.request)
-        || pinned.publication.has_anchor() && pinned.request_bookmark.is_some()
-    {
-        return Ok(());
-    }
-    let trader = policy.directory.clone()
-        .unwrap_or_else(|| crate::daemon::state_dir(config).join("model"));
-    let Some(request) = read::<Request>(&trader.join(REQUEST))? else {
-        return Ok(());
-    };
-    if request.contract != contract
-        || request.release_schema != mm_core::contracts::RELEASE_SCHEMA_VERSION
-        || mm_core::joint::controller::fingerprint(&request)? != pinned.request
-    {
-        return Ok(());
-    }
-    let saved = match pinned.request_bookmark {
-        Some((sequence, position)) if sequence == request.cut.sequence => Some(position),
-        Some(_) => return Err("pinned public release bookmark has a different sequence".into()),
-        None => None,
-    };
-    let position = pinned.publication.migrate_release_anchor(config, public_policy, &request.cut, saved)?;
-    pinned.request_bookmark = Some((request.cut.sequence, position));
-    publish(&path, &pinned)
-}
-
 pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     config.validate()?;
     let policy = config
@@ -561,20 +524,17 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     let mut current = LearnerState::restore(directory, &contract)?;
     let mut answered = read::<Answer>(&directory.join(RESPONSE))?.map(|a| a.request);
     let pin_path = directory.join(FIT_PUBLIC_INPUT);
-    if let Some(pinned) = read::<FitPublicInput>(&pin_path)? {
+    if let Some(pinned) = read::<FitPublicIdentity>(&pin_path)? {
         if pinned.contract != contract || answered.as_ref() == Some(&pinned.request) {
             clear_control_file(&pin_path)?;
-        } else if (!pinned.publication.has_anchor() || pinned.request_bookmark.is_none())
-            && let Some(request) = read::<Request>(&trader.join(REQUEST))?
-            && request.contract == contract
-            && request.release_schema == mm_core::contracts::RELEASE_SCHEMA_VERSION
-            && mm_core::joint::controller::fingerprint(&request)? == pinned.request
-        {
-            return Err("pinned public release requires migrate-public-checkpoint before startup".into());
+        } else {
+            let pinned = read::<FitPublicInput<serde::de::IgnoredAny>>(&pin_path)?
+                .ok_or("active public build input disappeared during recovery")?;
+            pinned.publication.retention_floor(pinned.request_bookmark.0)?;
         }
     }
     let mut scorer = scoring::Scorer::open(directory)?;
-    let mut economic_value = economic_value::Evaluator::default();
+    let mut economic_value = economic_value::Evaluator::bind(directory)?;
     let mut previous_economic_cut = None;
     let mut fit: Option<(String, std::thread::JoinHandle<Result<BuildOutcome>>)> = None;
     let mut saved_at = Instant::now();
@@ -604,19 +564,19 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             .map(|r| mm_core::joint::controller::fingerprint(&r).map(|id| (id, r)))
             .transpose()?
             .filter(|(id, _)| fit.is_none() && !scorer.busy() && Some(id) != answered.as_ref());
+        economic_value.receive(&contract)?;
         let published = PendingIndex::published_cut(&index)?;
-        let economic_request = economic_value.request(&trader, &contract, published.as_ref());
-        if economic_request.as_ref().is_some_and(|(_, request)| {
-            current.position.as_ref().is_some_and(|p| p.0 >= request.cut.sequence)
+        let economic_cut = economic_value.eligible_cut(published.as_ref());
+        if economic_cut.as_ref().is_some_and(|cut| {
+            current.position.as_ref().is_some_and(|p| p.0 >= cut.sequence)
         }) {
-            economic_value.poll(config, directory, &economic_request, &current, previous_economic_cut.as_ref());
+            economic_value.poll(config, true, &current, previous_economic_cut.as_ref());
         }
         // Pin the earlier requested cut before passing it. A valuation
         // already behind the cursor can use the retained snapshot and does
         // not need to defer a release build.
-        let economic_target = economic_request
+        let economic_target = economic_cut
             .as_ref()
-            .map(|(_, request)| &request.cut)
             .filter(|cut| current.position.as_ref().is_none_or(|p| p.0 < cut.sequence));
         let build_target = request.as_ref().map(|(_, request)| &request.cut);
         let target = build_target
@@ -696,26 +656,22 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         _ => {
                             let publication = super::public_learner::Committed::read(public_policy)?;
                             publication.check_request(public_policy, &config.binding, &cut)?;
-                            if !publication.has_anchor() {
-                                return Err("awaiting a public publication with a committed WAL anchor".into());
-                            }
                             let pinned = FitPublicInput {
                                 contract: contract.clone(),
                                 request: id.clone(),
                                 publication,
-                                request_bookmark: Some((cut.sequence, input.wal_position
-                                    .ok_or("learner release cut lacks a WAL bookmark")?)),
+                                request_bookmark: (cut.sequence, input.wal_position
+                                    .ok_or("learner release cut lacks a WAL bookmark")?),
                             };
                             publish(&pin_path, &pinned)?;
                             pinned
                         }
                     };
                     drop(retention_lock);
-                    let request_position = match pinned.request_bookmark {
-                        Some((sequence, position)) if sequence == cut.sequence => position,
-                        Some(_) => return Err("pinned public release bookmark has a different sequence".into()),
-                        None => return Err("pinned public release requires migrate-public-checkpoint".into()),
-                    };
+                    let (request_sequence, request_position) = pinned.request_bookmark;
+                    if request_sequence != cut.sequence {
+                        return Err("pinned public release bookmark has a different sequence".into());
+                    }
                     let public_market = super::public_learner::ReleaseSource {
                         policy: public_policy.clone(),
                         wal: config.core_wal.clone(),
@@ -726,8 +682,6 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     };
                     input.collection.window.rotate(
                         "fit_cut",
-                        policy.window_wire_bytes,
-                        policy.window_wire_bytes.saturating_mul(2),
                         policy.receipt_capacity().saturating_mul(2),
                     )?;
                     let own = own_evidence_at(
@@ -788,7 +742,6 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 let info = Progress {
                     collected: c.collected,
                     records: c.window.records(),
-                    wire_bytes: c.window.wire_bytes(),
                     breaks: c.window.breaks(),
                     refusal: c.refusal.clone(),
                     aggressor_events: c.window.aggressor_events(),
@@ -796,7 +749,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 publish(&directory.join(PROGRESS), &(&contract, info))?;
             }
         }
-        economic_value.poll(config, directory, &economic_request, &current, previous_economic_cut.as_ref());
+        economic_value.poll(config, economic_cut.is_some(), &current, previous_economic_cut.as_ref());
         if fit.is_none() && let Some((_, _, state)) = &current.position {
             scorer.poll(
                 &trader,
@@ -807,6 +760,6 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 current.prior.as_ref(),
             )?;
         }
-        std::thread::sleep(poll.min(Duration::from_millis(50)));
+        economic_value.wait(poll.min(Duration::from_millis(250)))?;
     }
 }

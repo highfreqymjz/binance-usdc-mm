@@ -389,6 +389,61 @@ pub(super) fn valid_cumulative_depth([asks, bids]: &[Vec<i64>; 2]) -> bool {
 }
 
 impl FifoParameters {
+    pub(crate) fn public_trade_bin(&self, label: &str) -> Option<(usize, usize)> {
+        let (channel, suffix) = match label.strip_prefix("tb:v") {
+            Some(suffix) => (0, suffix),
+            None => (1, label.strip_prefix("ts:v")?),
+        };
+        if suffix.is_empty()
+            || !suffix.bytes().all(|digit| digit.is_ascii_digit())
+            || (suffix.len() > 1 && suffix.starts_with('0'))
+        {
+            return None;
+        }
+        let bin = suffix.parse::<usize>().ok()?;
+        self.cells.get(channel)?.get(bin)?;
+        Some((channel, bin))
+    }
+
+    pub(super) fn supports_public_quantity(
+        &self,
+        label: &str,
+        aggressor_side: i8,
+        lower: i64,
+        upper: Option<i64>,
+    ) -> bool {
+        let Some((channel, bin)) = self.public_trade_bin(label) else {
+            return false;
+        };
+        if !matches!((channel, aggressor_side), (0, 1) | (1, -1)) {
+            return false;
+        }
+        let cells = &self.cells[channel][bin];
+        let Some(start) = cells.partition_point(|cell| cell.lower <= lower).checked_sub(1) else {
+            return false;
+        };
+        let mut next = lower;
+        for cell in &cells[start..] {
+            if next < cell.lower {
+                return false;
+            }
+            let Some(end) = cell.upper else {
+                return true;
+            };
+            if next > end {
+                return false;
+            }
+            if upper.is_some_and(|upper| end >= upper) {
+                return true;
+            }
+            let Some(after_end) = end.checked_add(1) else {
+                return false;
+            };
+            next = after_end;
+        }
+        false
+    }
+
     pub fn hawkes_parameters(&self) -> Result<&super::shared::Shared<super::hawkes::Parameters>> {
         self.channel_parameters(0)
     }

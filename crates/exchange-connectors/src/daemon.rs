@@ -4398,6 +4398,39 @@ fn write_status(path: &Path, state: &mm_core::engine::State) -> Result<()> {
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
+pub fn handoff_core_audit(
+    config: &ConfigFile,
+    audit_archive: &Path,
+    release_local_copies: bool,
+) -> Result<mm_core::journal::AuditHandoff> {
+    let checkpoints = config.core_wal_checkpoint;
+    let (_retention, learning) = if release_local_copies {
+        if !checkpoints.enabled {
+            return Err("Core audit release requires enabled checkpoints".into());
+        }
+        (
+            crate::model_lifecycle::learner::try_lock_archive(config)?,
+            Some(crate::learning_store::audit_recovery_cut(&state_dir(config).join("learning"))?),
+        )
+    } else {
+        (None, None)
+    };
+    let release = learning.as_ref().map(|(_, cut, pending)| {
+        (checkpoints.retained, (cut.sequence, cut.chain_hash.as_str()), pending.as_slice())
+    });
+    Engine::handoff_core_audit(
+        &config.core_wal, config.maximum_record_bytes, audit_archive, release,
+        |state| config.binding.check_state(state),
+        |through| {
+            let retained = crate::model_lifecycle::learner::archive_watermarks(config)?.limit();
+            if retained < through {
+                return Err(format!("a Learner still requires Core WAL after record {retained}"));
+            }
+            Ok(())
+        },
+    )
+}
+
 pub fn state_dir(config: &ConfigFile) -> PathBuf {
     match config.core_wal.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),

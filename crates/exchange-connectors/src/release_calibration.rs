@@ -1,35 +1,12 @@
 //! Calibrate the generated release against a common held-out window and attach
 //! evidence from committed observations and own-order records.
 use crate::Result;
-use crate::training_export::Dataset;
+use crate::learning_window::FitWindow;
 use mm_core::{
     contracts::ReleaseBuild,
-    joint::{
-        controller::fingerprint,
-        fitting::DiffusionFit,
-        hawkes::EventKind,
-        numeric::FitOptions,
-    },
+    joint::{controller::fingerprint, fitting::DiffusionFit},
 };
 use serde::{Deserialize, Serialize};
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HawkesChannelPlan {
-    pub kind: EventKind,
-    /// Public trades of this aggressor side (1 buy, -1 sell) are its events.
-    pub aggressor_side: i8,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HawkesPlan {
-    pub channels: Vec<HawkesChannelPlan>,
-    pub mark_edges: Vec<i64>,
-    pub cap_multiple: f64,
-    pub options: FitOptions,
-    /// Execution latency in seconds of the deployment: the fitted decay is
-    /// capped at 1 / max(timestamp resolution, latency).
-    pub execution_latency_seconds: f64,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
@@ -79,18 +56,6 @@ pub(crate) fn timestamp_resolution_ns(times: impl Iterator<Item = u64>) -> Resul
     Ok(divisor.max(1) as f64 / 1_000_000_000.0)
 }
 
-/// The calibration's time split: the `holdout_fraction` quantile of every
-/// record's end time over all sequences (`None` without records).
-pub fn split_time(dataset: &Dataset, holdout_fraction: f64) -> Result<Option<f64>> {
-    split_of(
-        dataset
-            .sequences
-            .iter()
-            .flat_map(|s| s.received.iter().map(|r| r.end))
-            .collect(),
-        holdout_fraction,
-    )
-}
 /// The `holdout_fraction` quantile of the record end times `times`.
 pub fn split_of(mut times: Vec<f64>, holdout_fraction: f64) -> Result<Option<f64>> {
     if !(holdout_fraction > 0.0 && holdout_fraction < 1.0) {
@@ -169,47 +134,34 @@ pub(crate) fn finalize_report(
     );
     Ok((report, digest))
 }
-/// Generated calibration of a live window checked and identified where it
-/// was assembled. The dataset may come
-/// without its retained wire payloads (no fit reads them; they belong to
-/// the identity already taken), so it is not validated again here.
+/// Generate calibration from a projection of the validated live evidence.
 pub(crate) fn calibrate_prepared_window(
     plan: &Plan,
-    dataset: &Dataset,
+    window: &FitWindow,
     dataset_sha256: String,
     evidence: Option<&crate::action_evidence::Dataset>,
-    public_market: &crate::model_lifecycle::public_learner::MarketCandidate,
+    public_market: crate::model_lifecycle::public_learner::MarketCandidate,
 ) -> Result<(ReleaseBuild, CalibrationReport)> {
-    if dataset.format != crate::training_export::FORMAT
-        || dataset_sha256.len() != 64
+    if dataset_sha256.len() != 64
         || !dataset_sha256.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err("expected an identified live-window calibration".into());
     }
     let (mut build, report, report_sha256) =
-        crate::release_builder::calibrate(plan, dataset, dataset_sha256, evidence, public_market)?;
-    let source_sha256 = fingerprint(&(&dataset.inputs, public_market))?;
+        crate::release_builder::calibrate(plan, window, dataset_sha256, evidence, public_market)?;
+    let holdout_seconds = window.last_record_time - report.split_time;
+    if !holdout_seconds.is_finite() || holdout_seconds <= 0.0 {
+        return Err("calibration has no held-out records after its split".into());
+    }
     build.qualifications = qualifications(
         &report,
         &report_sha256,
-        &source_sha256,
-        holdout_span(dataset, report.split_time)?,
+        &window.source_sha256,
+        holdout_seconds,
     )?;
     Ok((build, report))
 }
 
-/// Model time (s) from the train/held-out split to the last record.
-fn holdout_span(dataset: &Dataset, split: f64) -> Result<f64> {
-    let last = dataset
-        .sequences
-        .iter()
-        .flat_map(|sequence| sequence.received.iter().map(|r| r.end))
-        .fold(f64::NEG_INFINITY, f64::max);
-    if !(last.is_finite() && last > split) {
-        return Err("calibration has no held-out records after its split".into());
-    }
-    Ok(last - split)
-}
 
 /// Held-out qualification for the official-mark and public Hawkes fits.
 fn qualifications(
@@ -246,19 +198,20 @@ fn qualifications(
                 (CandidateEvidence::Warmup {
                     split_time, holdout_exposure_seconds, holdout_events,
                     holdout_log_likelihood, holdout_poisson_log_likelihood,
-                    holdout_rescaled_mean, holdout_rescaled_standard_error,
+                    holdout_rescaled_mean: mean, holdout_rescaled_standard_error: error,
                     holdout_rescaled_samples, ..
                 }, None) if *holdout_rescaled_samples >= 2 => (
                     *split_time, *holdout_exposure_seconds, *holdout_events as u64,
                     *holdout_log_likelihood, *holdout_poisson_log_likelihood,
-                    Some((*holdout_rescaled_mean, *holdout_rescaled_standard_error)),
+                    Some((*mean, *error)),
                 ),
                 (CandidateEvidence::Online { .. }, Some(score))
                     if score.rescaled_samples >= 2
                         && score.reference_log_likelihood.is_finite()
                         && score.candidate_log_likelihood > score.reference_log_likelihood => (
                     score.scoring_origin_time, score.exposure_seconds, score.events,
-                    score.candidate_log_likelihood, score.poisson_log_likelihood, score.rescaled_mean,
+                    score.candidate_log_likelihood, score.poisson_log_likelihood,
+                    score.rescaled_mean,
                 ),
                 _ => return Err("public candidate lacks qualified scoring evidence".into()),
             };

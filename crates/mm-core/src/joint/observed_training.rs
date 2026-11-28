@@ -130,10 +130,6 @@ pub struct CoverageEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum SourceEncoding {
-    /// Content-addressed original UTF-8 bytes in Dataset.wire_payloads.
-    /// Their original decimal strings, timestamp meanings and batch structure
-    /// are preserved; no inferred floating precision is substituted.
-    RawJson { sha256: String },
     /// Canonical frames retain atom units but cannot recover the source's
     /// original decimal strings. Explicitly unavailable, not exact precision.
     CanonicalOnly { reason: String },
@@ -183,16 +179,9 @@ impl ReceiptEvidence {
         } else if self.source.starts_with("public/") && self.causal_gap.is_none() {
             return Err("training public receipt lacks typed provenance".into());
         }
-        match &self.encoding {
-            SourceEncoding::RawJson { sha256 }
-                if !hash(sha256) || *sha256 != self.evidence_sha256 =>
-            {
-                return Err("training wire evidence hash mismatch".into());
-            }
-            SourceEncoding::CanonicalOnly { reason } if reason.trim().is_empty() => {
-                return Err("training canonical encoding lacks unavailable reason".into());
-            }
-            _ => {}
+        let SourceEncoding::CanonicalOnly { reason } = &self.encoding;
+        if reason.trim().is_empty() {
+            return Err("training canonical encoding lacks unavailable reason".into());
         }
         for cursor in self.public_coverage.values() {
             if cursor.epoch == 0 || cursor.last_receive_ns > self.applied_ns {

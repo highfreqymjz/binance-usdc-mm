@@ -14,19 +14,10 @@ fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCo
     counts
 }
 
-/// Complete contents of one covered interval (start, end].
-/// Even an empty record requires coverage from the caller.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CoveredBatch {
-    pub start: f64,
-    pub end: f64,
-    pub marks: Vec<(usize, Mark)>,
-}
-
 /// Observed totals and sums of their predictable means and variances.
 /// These diagnostics describe the held-out count law without rescaling times.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CountCalibration {
     pub batches: usize,
     pub channels: Vec<ChannelCountCalibration>,
@@ -35,7 +26,7 @@ pub struct CountCalibration {
     pub empty_batch_variance: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChannelCountCalibration {
     pub observed_marks: usize,
     /// Also the sum of conditional count variances under the Poisson law.
@@ -43,28 +34,70 @@ pub struct ChannelCountCalibration {
 }
 
 impl CountCalibration {
+    pub fn is_calibrated(&self) -> bool {
+        self.is_valid()
+            && self.batches >= 2
+            && self.channels.iter().all(|channel| {
+                channel.expected_marks.is_finite()
+                    && channel.expected_marks > 0.0
+                    && (channel.observed_marks as f64 - channel.expected_marks).abs()
+                        <= 2.0 * channel.expected_marks.sqrt()
+            })
+            && (self.empty_batches as f64 - self.expected_empty_batches).abs()
+                <= 2.0 * self.empty_batch_variance.sqrt()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let batch_count = self.batches as f64;
+        let roundoff = batch_count.max(1.0) * 1e-12;
+        self.empty_batches <= self.batches
+            && self.expected_empty_batches.is_finite()
+            && self.expected_empty_batches >= 0.0
+            && self.expected_empty_batches <= batch_count + roundoff
+            && self.empty_batch_variance.is_finite()
+            && self.empty_batch_variance >= 0.0
+            && self.empty_batch_variance <= batch_count * 0.25 + roundoff
+            && (self.batches == 0 || !self.channels.is_empty())
+            && (self.batches != 0 || self.channels.is_empty()
+                && self.empty_batches == 0
+                && self.expected_empty_batches == 0.0
+                && self.empty_batch_variance == 0.0)
+            && self.channels.iter().all(|channel| {
+                channel.expected_marks.is_finite()
+                    && channel.expected_marks >= 0.0
+            })
+    }
+
     fn observe(&mut self, counts: &MarkCounts, forecast: &Forecast) -> Result<()> {
-        if self.channels.is_empty() {
-            self.channels.resize_with(forecast.means.len(), ChannelCountCalibration::default);
+        let mut next = self.clone();
+        if next.channels.is_empty() {
+            next.channels.resize_with(forecast.means.len(), ChannelCountCalibration::default);
         }
         let log_empty = forecast.log_empty_probability();
         let empty = log_empty.exp();
-        self.batches = self.batches.checked_add(1).ok_or("batch count overflows")?;
+        next.batches = next.batches.checked_add(1).ok_or("batch count overflows")?;
         for (&(channel, _, _), &count) in counts {
-            let summary = &mut self.channels[channel];
+            let summary = next.channels.get_mut(channel).ok_or("batch calibration channel missing")?;
             summary.observed_marks = summary.observed_marks.checked_add(count).ok_or("mark count overflows")?;
         }
-        for (summary, mean) in self.channels.iter_mut().zip(&forecast.means) {
+        if next.channels.len() != forecast.means.len() {
+            return Err("batch calibration channel count changed".into());
+        }
+        for (summary, mean) in next.channels.iter_mut().zip(&forecast.means) {
             summary.expected_marks += mean;
             if !summary.expected_marks.is_finite() {
                 return Err("expected batch mark count overflows".into());
             }
         }
         if counts.is_empty() {
-            self.empty_batches += 1;
+            next.empty_batches = next.empty_batches.checked_add(1).ok_or("empty batch count overflows")?;
         }
-        self.expected_empty_batches += empty;
-        self.empty_batch_variance += empty * -log_empty.exp_m1();
+        next.expected_empty_batches += empty;
+        next.empty_batch_variance += empty * -log_empty.exp_m1();
+        if !next.is_valid() {
+            return Err("invalid batch calibration update".into());
+        }
+        *self = next;
         Ok(())
     }
 }
@@ -116,19 +149,6 @@ impl Forecast {
 }
 
 impl Memory {
-    pub fn observe_batch(
-        &mut self,
-        law: &Parameters,
-        features: &[f64],
-        context: &MarkContext,
-        batch: &CoveredBatch,
-    ) -> Result<f64> {
-        let counts = mark_counts(batch.marks.iter().map(|(channel, mark)| (*channel, mark)));
-        let (likelihood, _) =
-            self.observe_batch_counts(law, features, context, batch.start, batch.end, &counts)?;
-        Ok(likelihood)
-    }
-
     fn observe_batch_counts(
         &mut self,
         law: &Parameters,

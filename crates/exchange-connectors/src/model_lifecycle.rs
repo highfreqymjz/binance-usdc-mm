@@ -21,7 +21,7 @@
 //!   Core events (`InstallContinuous`, `ObservedPrior`, `RetireContinuous`,
 //!   `PublicHistoryOrigin`).
 //! - The collector thread assembles the training window from those batches
-//!   with the exporter's own gates ([`Assembler`]).
+//!   with the learning window's receipt gates ([`Assembler`]).
 //! - A fit thread, at most one at a time, runs the existing calibration and
 //!   release construction (`release_calibration::calibrate`,
 //!   `ReleaseBuild::build`) on an immutable snapshot of the window and the
@@ -40,8 +40,8 @@ use crate::{
     execution::Binding,
     release_builder::{Generator, SeedRequest, training_spec},
     release_calibration::Plan,
-    session::{Session, TappedBatch},
-    training_export::{Assembler, Dataset, handoff},
+    session::{Session, LearningReceipt},
+    learning_window::{Assembler, Dataset, FitWindow, handoff},
 };
 use mm_core::{
     contracts::ModelRelease,
@@ -73,9 +73,6 @@ pub struct Policy {
     /// often the fit thread runs, not a claim that so many records suffice:
     /// a fit that cannot qualify fails and the window keeps growing.
     pub minimum_records: u64,
-    /// Retained wire bytes of one window generation. The window holds the
-    /// current generation and the one before it.
-    pub window_wire_bytes: usize,
     /// Maximum audited receipts per generation, including canonical-only replay.
     /// Defaults to the window needed for one fit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,15 +181,12 @@ impl Policy {
             || !(self.execution_latency_seconds.is_finite()
                 && self.execution_latency_seconds > 0.0)
             || self.minimum_records == 0
-            || self.window_wire_bytes == 0
-            || self.window_wire_bytes > crate::training_export::MAXIMUM_DATASET_WIRE_BYTES / 3
             || self.builder_memory_bytes == Some(0)
             || self.builder_seconds == Some(0)
         {
             return Err(
                 "invalid model lifecycle policy: mandate object, positive latency and record \
-                 bound, a window generation of at most a third of the dataset wire bound, and \
-                 a positive builder memory limit and build wait when one is given"
+                 bound, and a positive builder memory limit and build wait when one is given"
                     .into(),
             );
         }
@@ -279,7 +273,6 @@ pub struct Status {
     pub window_records: u64,
     #[serde(default)]
     pub collected_records: u64,
-    pub window_wire_bytes: u64,
     /// Why committed batches ended an evidence sequence instead of becoming
     /// records, by reason (the most frequent). A window that receives batches
     /// and holds no records says here which gate refused them.
@@ -329,8 +322,7 @@ pub struct Candidate {
     pub dataset_sha256: String,
     /// Core sequence of the seed state.
     pub watermark: u64,
-    /// Fingerprint of ledger, orders and commands at the seed state.
-    pub account: String,
+    account: mm_core::engine::ReleaseSeedAccount,
     pub diagnostic_only: bool,
     /// Memory and time of the build process by stage.
     pub stages: Vec<mm_core::joint::build_stage::StageRecord>,
@@ -357,7 +349,6 @@ struct ScoredCandidate {
 struct Progress {
     collected: u64,
     records: u64,
-    wire_bytes: u64,
     breaks: std::collections::BTreeMap<String, u64>,
     refusal: Option<String>,
     aggressor_events: [u64; 2],
@@ -374,10 +365,6 @@ enum Report {
     FitFailed(String),
     Scored(Box<ScoredCandidate>),
     ScoreFailed(String),
-}
-
-fn account_fingerprint(state: &State) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&(&state.ledger, &state.orders, &state.commands))
 }
 
 /// The mandate completed by the bound contract and the actual seed at `state`.
@@ -559,13 +546,12 @@ fn fit_own_exit_cost(g: &mut Generator, own: &crate::action_evidence::Dataset) -
         .filter_map(|cycle| {
             let start = cycle.initial_exposure.as_ref()?;
             let lots = (start.position_atoms.unsigned_abs() / units.lot.unsigned_abs()) as f64;
-            let change = cycle.observed_marked_wealth_change_atoms?;
+            let change = cycle.exact_marked_wealth_change?;
             if cycle.money_decimals != g.contract.money_decimals {
                 return None;
             }
             let residual_exponent = mm_core::RESIDUAL_DECIMALS.checked_sub(cycle.money_decimals)?;
-            let change_atoms = cycle.exact_marked_wealth_change
-                .map_or(change as f64, |exact| exact as f64 / 10f64.powi(i32::from(residual_exponent)));
+            let change_atoms = change as f64 / 10f64.powi(i32::from(residual_exponent));
             (lots > 0.0 && start.open_orders.is_empty() && start.unresolved_commands.is_empty())
                 .then(|| -change_atoms / (lots * tick_lot))
         })
@@ -683,32 +669,14 @@ fn cumulative_depth_lots(state: &State, distance: usize) -> Result<[Vec<i64>; 2]
     Ok([side_depth(-1, ask, &book.asks)?, side_depth(1, bid, &book.bids)?])
 }
 
-/// Build job header. The window follows it as a stream of audit receipts
-/// and annotated records under the seed's prior.
-#[derive(Serialize)]
-struct BuildJobRef<'a> {
-    policy: &'a Policy,
-    generator: &'a Generator,
-    shadow: bool,
-    directory: &'a Path,
-    /// Own-order evidence of the Core journal through the seed's cut, when
-    /// the policy asks for it and the instance has any.
-    #[serde(skip)]
-    own_orders: Option<crate::action_evidence::Dataset>,
-    /// SHA-256 of the dataset's full encoding, taken where it was assembled
-    /// and validated before handing it to the build process.
-    dataset_sha256: String,
-    public_market: public_learner::MarketCandidate,
-}
-#[derive(Deserialize)]
+/// Build job header followed by own-order evidence and the prepared fit window.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuildJob {
-    policy: Policy,
-    generator: Generator,
+    plan: Plan,
     shadow: bool,
     directory: PathBuf,
-    #[serde(skip)]
-    own_orders: Option<crate::action_evidence::Dataset>,
+    /// Identity of the validated evidence, calculated before projection.
     dataset_sha256: String,
     public_market: public_learner::MarketCandidate,
 }
@@ -750,49 +718,39 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     mm_core::joint::build_stage::start();
     mm_core::joint::build_stage::enter("DatasetDecode");
     let mut stream = handoff::Reader::new(std::io::BufReader::with_capacity(1 << 20, input));
-    let mut job: BuildJob = stream.read_frame("job header")?;
-    job.own_orders = stream.read_own_orders()?;
-    job.policy.validate()?;
     let BuildJob {
-        policy,
-        generator,
+        mut plan,
         shadow,
         directory,
-        own_orders,
         dataset_sha256,
         public_market,
-    } = job;
-    let dataset = stream.read_dataset()?;
-    mm_core::joint::build_stage::count("sequences", dataset.sequences.len());
-    mm_core::joint::build_stage::count(
-        "records",
-        dataset.sequences.iter().map(|s| s.received.len()).sum(),
-    );
-    mm_core::joint::build_stage::count("receipts", dataset.receipt_audit.len());
-    let mut generator = generator;
-    if let Some(own) = own_orders.as_ref() {
-        fit_command_delays(&mut generator, own)?;
-        fit_own_exit_cost(&mut generator, own)?;
+    } = stream.read_frame("job header")?;
+    if !plan.execution_latency_seconds.is_finite() || plan.execution_latency_seconds <= 0.0 {
+        return Err("model build requires a positive execution latency".into());
     }
-    let plan = Plan {
-        qualification: policy
-            .own_orders
-            .as_ref()
-            .map(|own| own.qualification.clone()),
-        execution_latency_seconds: policy.execution_latency_seconds,
-        generate: generator,
+    let own_orders = stream.read_own_orders()?;
+    let window = stream.read_fit_window()?;
+    mm_core::joint::build_stage::count("sequences", window.mark_series.len());
+    mm_core::joint::build_stage::count("records", window.record_count);
+    mm_core::joint::build_stage::count("receipts", window.receipt_count);
+    if let Some(own) = own_orders.as_ref() {
+        fit_command_delays(&mut plan.generate, own)?;
+        fit_own_exit_cost(&mut plan.generate, own)?;
+    }
+    let (request, calibration_version, dataset_sha256) = {
+        let (request, report) = crate::release_calibration::calibrate_prepared_window(
+            &plan,
+            &window,
+            dataset_sha256,
+            own_orders.as_ref(),
+            public_market,
+        )?;
+        (request, report.calibration_version, report.dataset_sha256)
     };
-    let (request, report) = crate::release_calibration::calibrate_prepared_window(
-        &plan,
-        &dataset,
-        dataset_sha256,
-        own_orders.as_ref(),
-        &public_market,
-    )?;
     drop(own_orders);
     // The fits are done: the window and the plan's generator are not read
     // by the solve, which is the other large allocation of a build.
-    drop(dataset);
+    drop(window);
     drop(plan);
     return_freed_memory();
     // Real requires production admission. Shadow may inspect a structurally
@@ -803,8 +761,8 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
     Ok(BuildOutcome {
         staged,
         artifact_hash: release.artifact_hash.clone(),
-        calibration_version: report.calibration_version.clone(),
-        dataset_sha256: report.dataset_sha256.clone(),
+        calibration_version,
+        dataset_sha256,
         stages: mm_core::joint::build_stage::finish(),
     })
 }
@@ -817,8 +775,10 @@ pub fn run_build_job(input: impl std::io::Read) -> Result<BuildOutcome> {
 /// with the model it has.
 fn build_in_process(
     binding: &Binding,
-    mut job: BuildJobRef<'_>,
-    dataset: Dataset,
+    policy: &Policy,
+    job: BuildJob,
+    own_orders: Option<crate::action_evidence::Dataset>,
+    window: FitWindow,
     state: &State,
 ) -> Result<Candidate> {
     use std::io::Write;
@@ -845,13 +805,13 @@ fn build_in_process(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    if let Some(cgroup) = &job.policy.builder_cgroup {
+    if let Some(cgroup) = &policy.builder_cgroup {
         command.env(BUILD_CGROUP_VARIABLE, cgroup);
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let memory = job.policy.builder_memory_bytes;
+        let memory = policy.builder_memory_bytes;
         // Runs in the child between fork and exec: only async-signal-safe
         // system calls.
         unsafe {
@@ -882,15 +842,15 @@ fn build_in_process(
     // and a job this side could not encode is reported with it.
     let sent = match child.stdin.take() {
         None => {
-            drop(dataset);
+            drop(own_orders);
+            drop(window);
             Err("model build process has no input".to_string())
         }
         Some(stdin) => {
             let mut writer = std::io::BufWriter::with_capacity(1 << 20, stdin);
-            let own_orders = job.own_orders.take();
             handoff::write_frame(&mut writer, &job)
                 .and_then(|()| handoff::write_own_orders(&mut writer, own_orders))
-                .and_then(|()| handoff::write_dataset(&mut writer, dataset))
+                .and_then(|()| handoff::write_fit_window(&mut writer, window))
                 .and_then(|()| writer.flush().map_err(|e| e.to_string()))
         }
     };
@@ -993,8 +953,7 @@ fn load_candidate(directory: &Path, outcome: BuildOutcome, expected_dataset: &st
         return Err("staged release is not the one the build process reported".into());
     }
     // What the installation would otherwise compute on the single writer:
-    // the artifact's identity and its embedded journal encoding.
-    release.artifact.identity()?;
+    // the embedded journal encoding. Validation has already cached the identity.
     release.artifact.prepare_wire()?;
     let diagnostic_only = !release.is_admitted();
     Ok(Candidate {
@@ -1003,7 +962,7 @@ fn load_candidate(directory: &Path, outcome: BuildOutcome, expected_dataset: &st
         calibration_version: outcome.calibration_version,
         dataset_sha256: outcome.dataset_sha256,
         watermark: state.sequence,
-        account: account_fingerprint(state)?,
+        account: mm_core::engine::ReleaseSeedAccount::capture(state),
         diagnostic_only,
         stages: outcome.stages,
     })
@@ -1048,6 +1007,7 @@ fn fit_frozen_window(policy: &Policy, binding: &Binding, state: &State, generati
     public_source: public_learner::ReleaseSource,
     shadow: bool, directory: &Path,
 ) -> Result<Candidate> {
+    policy.validate()?;
     let public_market = public_source.candidate(binding)?;
     let g = generator(policy, binding, state)?;
     let spec = training_spec(&g)?;
@@ -1057,15 +1017,8 @@ fn fit_frozen_window(policy: &Policy, binding: &Binding, state: &State, generati
         (spec.prior_time, spec.initial),
     )?;
     drop(generations);
-    if mm_core::joint::controller::fingerprint(&dataset.spec.features)?
-        != mm_core::joint::controller::fingerprint(&g.features())?
-    {
-        return Err("evidence window was collected under other features".into());
-    }
-    // The window is checked and identified
-    // here, once; the build process gets
-    // it without the raw payloads.
-    let mut dataset = dataset;
+    // Keep the identity of the complete validated evidence window. The
+    // child receives only the fields used in calibration.
     let window_sha256 = mm_core::joint::controller::fingerprint(&dataset)?;
     let own_cut = own_orders.as_ref().map(|own| {
         (&own.format, &own.wal_sha256, own.last_wal_sequence, own.maturity_ns,
@@ -1074,38 +1027,34 @@ fn fit_frozen_window(policy: &Policy, binding: &Binding, state: &State, generati
     let dataset_sha256 = mm_core::joint::controller::fingerprint(&(
         "release-evidence-v2", &window_sha256, &public_market, own_cut,
     ))?;
-    dataset.wire_payloads.clear();
+    let window = dataset.into_fit_window(g.holdout_fraction, &public_market)?;
     // Calibration and the solve run in
     // their own process: this thread
     // streams the job and loads the
     // staged release.
     build_in_process(
         binding,
-        BuildJobRef {
-            policy,
-            generator: &g,
+        policy,
+        BuildJob {
+            plan: Plan {
+                generate: g,
+                execution_latency_seconds: policy.execution_latency_seconds,
+                qualification: policy.own_orders.as_ref().map(|own| own.qualification.clone()),
+            },
             shadow,
-            directory,
-            own_orders,
+            directory: directory.to_owned(),
             dataset_sha256,
             public_market,
         },
-        dataset,
+        own_orders,
+        window,
         state,
     )
 }
 
-/// The evidence window: closed, immutable generations and the one being
-/// filled. A generation is closed (its open sequence ends there) when it is
-/// full or when a fit is cut, and the collector then only shares it: the fit
-/// thread reads the closed generations itself while collection continues in
-/// a new one. Closed generations are kept, newest first, while their
-/// retained wire bytes fit the rotation's budget (always at least one): one
-/// capacity when a generation filled, as before, and two when a fit was cut,
-/// so that the cut does not discard the full generation the fit is about to
-/// read. Retained wire bytes are therefore bounded by three capacities, and
-/// the only artificial sequence boundaries are one per generation and one
-/// per fit.
+/// The collector seals the current generation when it fills or a build
+/// takes a cut. The builder shares the sealed generations while the
+/// collector admits new receipts into a fresh generation.
 #[derive(Serialize, Deserialize, Default)]
 struct Window {
     closed: Vec<Arc<Assembler>>,
@@ -1114,28 +1063,25 @@ struct Window {
 impl Window {
     /// Closes the generation being filled and starts the next under the same
     /// observation contract.
-    fn rotate(&mut self, reason: &str, capacity: usize, budget: usize, receipt_budget: usize) -> Result<()> {
+    fn rotate(&mut self, reason: &str, receipt_budget: usize) -> Result<()> {
         let Some(mut full) = self.current.take() else {
             return Ok(());
         };
         let spec = full.spec().clone();
         full.end(reason);
         self.closed.push(Arc::new(full));
-        let mut kept = 0usize;
         let mut receipts = 0usize;
         let mut first = self.closed.len();
         while first > 0 {
-            let bytes = self.closed[first - 1].wire_bytes();
             let count = self.closed[first - 1].receipt_count();
-            if first < self.closed.len() && (kept.saturating_add(bytes) > budget || receipts.saturating_add(count) > receipt_budget) {
+            if first < self.closed.len() && receipts.saturating_add(count) > receipt_budget {
                 break;
             }
             receipts = receipts.saturating_add(count);
-            kept = kept.saturating_add(bytes);
             first -= 1;
         }
         self.closed.drain(..first);
-        self.current = Some(Assembler::with_capacity(spec, capacity)?);
+        self.current = Some(Assembler::new(spec)?);
         Ok(())
     }
     fn records(&self) -> u64 {
@@ -1164,10 +1110,6 @@ impl Window {
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(16);
         ranked.into_iter().collect()
-    }
-    fn wire_bytes(&self) -> u64 {
-        (self.closed.iter().map(|g| g.wire_bytes()).sum::<usize>()
-            + self.current.as_ref().map_or(0, Assembler::wire_bytes)) as u64
     }
 }
 /// The dataset of closed generations, oldest first, under the prior of the
@@ -1254,18 +1196,13 @@ struct Collection {
 impl Collection {
     /// Takes one committed batch, with the Core state it left, into the
     /// window. Public observations remain observable while orders are live.
-    /// Private reports are consumed by the own-order evidence path and do
-    /// not interrupt the public observation interval.
-    fn consume(&mut self, policy: &Policy, binding: &Binding, batch: &TappedBatch, raw: Option<&[u8]>) {
-        let state = &batch.applied_state;
-        if batch.frame.source.starts_with("private/") {
-            return;
-        }
+    fn consume(&mut self, policy: &Policy, binding: &Binding, batch: &LearningReceipt<'_>) {
+        let state = batch.applied_state;
         if self.window.current.is_none() {
             // The window's observation contract is the mandate's;
             // its prior is provisional until a fit names the seed.
             match generator(policy, binding, state).and_then(|g| training_spec(&g)) {
-                Ok(spec) => match Assembler::with_capacity(spec, policy.window_wire_bytes) {
+                Ok(spec) => match Assembler::new(spec) {
                     Ok(assembler) => {
                         self.window.current = Some(assembler);
                         self.refusal = None;
@@ -1281,43 +1218,20 @@ impl Collection {
             if receive_ns < self.last_receive_ns {
                 current.end("receive_clock_regressed");
             }
+            if current.receipt_count() >= policy.receipt_capacity()
+                && let Err(reason) = self.window.rotate("window_generation_full", policy.receipt_capacity())
+            {
+                self.refusal = Some(reason);
+                self.last_receive_ns = receive_ns;
+                return;
+            }
+        }
+        if let Some(current) = &mut self.window.current {
             let before = current.records();
-            let pushed = if current.receipt_count() >= policy.receipt_capacity() {
-                Err(crate::training_export::WIRE_CAPACITY_EXCEEDED.to_string())
-            } else {
-                current.push(state, batch, raw)
-            };
-            match pushed {
+            match current.push(state, batch) {
                 Ok(()) => {
                     self.collected = self.collected.saturating_add(current.records() - before);
                 }
-                Err(reason) if reason == crate::training_export::WIRE_CAPACITY_EXCEEDED => {
-                    // The generation is full: close it, start the
-                    // next, and give it the batch that did not fit,
-                    // which the full one refused before taking it.
-                    match self.window.rotate(
-                        "window_generation_full",
-                        policy.window_wire_bytes,
-                        policy.window_wire_bytes,
-                        policy.receipt_capacity(),
-                    ) {
-                        Err(reason) => self.refusal = Some(reason),
-                        Ok(()) => {
-                            if let Some(next) = &mut self.window.current {
-                                match next.push(state, batch, raw) {
-                                    Ok(()) => {
-                                        self.collected = self.collected.saturating_add(next.records());
-                                    }
-                                    // A single packet larger than a
-                                    // whole generation is not a record.
-                                    Err(reason) => next.end(&format!("rejected batch: {reason}")),
-                                }
-                            }
-                        }
-                    }
-                }
-                // The batch's own evidence identity is bad: it ends
-                // the sequence and is not a record.
                 Err(reason) => current.end(&format!("rejected batch: {reason}")),
             }
         }
@@ -1632,7 +1546,6 @@ impl Lifecycle {
                 evidence_watermark: None,
                 window_records: 0,
                 collected_records: 0,
-                window_wire_bytes: 0,
                 window_breaks: Default::default(),
                 window_aggressor_events: [0; 2],
                 fits_started: 0,
@@ -1756,7 +1669,6 @@ impl Lifecycle {
                 Report::Progress(progress) => {
                     self.status.window_records = progress.records;
                     self.status.collected_records = progress.collected;
-                    self.status.window_wire_bytes = progress.wire_bytes;
                     self.status.window_breaks = progress.breaks;
                     self.status.window_aggressor_events = progress.aggressor_events;
                     // The collector's own refusal (it could not open a
@@ -2230,7 +2142,7 @@ impl Lifecycle {
         session: &mut Session,
         candidate: Candidate,
     ) -> Result<ModelRelease> {
-        if candidate.account != account_fingerprint(engine.state())? {
+        if !candidate.account.matches(engine.state()) {
             return Err(
                 "ledger, orders or commands changed since the seed state: the candidate is stale"
                     .into(),

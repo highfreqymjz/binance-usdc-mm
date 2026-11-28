@@ -12,15 +12,6 @@ pub const FITTED: &str = "fitted";
 
 // ---------------------------------------------------------------- diffusion
 
-/// Observed values of one feature over time, one series per sequence.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiffusionRequest {
-    pub series: Vec<Vec<(f64, f64)>>,
-    /// Shared calibration time cutoff. Only increments strictly after it
-    /// contribute to the held-out score.
-    pub split_time: f64,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffusionFit {
     pub status: String,
@@ -46,19 +37,29 @@ fn gaussian_ll(dx: f64, dt: f64, drift: f64, variance: f64) -> f64 {
 }
 /// Brownian increments dx ~ N(μ dt, σ² dt) between consecutive observations,
 /// fitted by maximum likelihood on the increments before the time cutoff.
-pub fn fit_diffusion(request: &DiffusionRequest) -> Result<DiffusionFit> {
-    if !request.split_time.is_finite() {
+pub fn fit_diffusion(series: &[Vec<(f64, f64)>], split_time: f64) -> Result<DiffusionFit> {
+    if !split_time.is_finite() {
         return Err("invalid diffusion calibration time cutoff".into());
     }
-    let mut increments = Vec::new();
-    for series in &request.series {
-        for w in series.windows(2) {
-            let ((t0, x0), (t1, x1)) = (w[0], w[1]);
-            if !(t0.is_finite() && t1.is_finite() && x0.is_finite() && x1.is_finite()) {
-                return Err("nonfinite diffusion observation".into());
-            }
-            if t1 > t0 {
-                increments.push((t1, t1 - t0, x1 - x0));
+    let pairs = || series.iter().flat_map(|sequence| sequence.windows(2));
+    let increments = || pairs().filter_map(|pair| {
+        let ((t0, x0), (t1, x1)) = (pair[0], pair[1]);
+        (t1 > t0).then(|| (t1, t1 - t0, x1 - x0))
+    });
+    let (mut train_increments, mut holdout_increments) = (0, 0);
+    let (mut total_dt, mut total_dx) = (-0.0, -0.0);
+    for pair in pairs() {
+        let ((t0, x0), (t1, x1)) = (pair[0], pair[1]);
+        if !(t0.is_finite() && t1.is_finite() && x0.is_finite() && x1.is_finite()) {
+            return Err("nonfinite diffusion observation".into());
+        }
+        if t1 > t0 {
+            if t1 <= split_time {
+                train_increments += 1;
+                total_dt += t1 - t0;
+                total_dx += x1 - x0;
+            } else {
+                holdout_increments += 1;
             }
         }
     }
@@ -74,48 +75,47 @@ pub fn fit_diffusion(request: &DiffusionRequest) -> Result<DiffusionFit> {
         holdout_coverage_2sd: None,
         holdout_zero_share: None,
     };
-    if increments.len() < 3 {
+    let training = || increments().filter(|&(end, _, _)| end <= split_time);
+    let holdout = || increments().filter(|&(end, _, _)| end > split_time);
+    if train_increments + holdout_increments < 3 {
         return Ok(empty);
     }
-    let (train, holdout): (Vec<&(f64, f64, f64)>, Vec<_>) =
-        increments.iter().partition(|i| i.0 <= request.split_time);
-    let total_dt: f64 = train.iter().map(|i| i.1).sum();
-    let drift = train.iter().map(|i| i.2).sum::<f64>() / total_dt;
-    let variance = train
-        .iter()
+    if train_increments < 2 {
+        return Ok(DiffusionFit { train_increments, ..empty });
+    }
+    let drift = total_dx / total_dt;
+    let variance = training()
         .map(|(_, dt, dx)| (dx - drift * dt).powi(2) / dt)
         .sum::<f64>()
-        / train.len() as f64;
-    if train.len() < 2 || variance <= 0.0 || !variance.is_finite() {
-        return Ok(DiffusionFit {
-            train_increments: train.len(),
-            ..empty
-        });
+        / train_increments as f64;
+    if variance <= 0.0 || !variance.is_finite() {
+        return Ok(DiffusionFit { train_increments, ..empty });
     }
-    let ll = |set: &[&(f64, f64, f64)]| {
-        set.iter()
-            .map(|(_, dt, dx)| gaussian_ll(*dx, *dt, drift, variance))
-            .sum::<f64>()
-    };
-    let z: Vec<f64> = holdout
-        .iter()
-        .map(|(_, dt, dx)| (dx - drift * dt) / (variance * dt).sqrt())
-        .collect();
-    let share = |f: &dyn Fn(f64) -> bool| {
-        (!z.is_empty()).then(|| z.iter().filter(|x| f(**x)).count() as f64 / z.len() as f64)
+    let train_log_likelihood = training()
+        .map(|(_, dt, dx)| gaussian_ll(dx, dt, drift, variance))
+        .sum::<f64>();
+    let (mut likelihood, mut within_one, mut within_two, mut zero) = (-0.0, 0, 0, 0);
+    for (_, dt, dx) in holdout() {
+        likelihood += gaussian_ll(dx, dt, drift, variance);
+        let z = (dx - drift * dt).abs() / (variance * dt).sqrt();
+        within_one += usize::from(z <= 1.0);
+        within_two += usize::from(z <= 1.96);
+        zero += usize::from(dx == 0.0);
+    }
+    let share = |count: usize| {
+        (holdout_increments > 0).then(|| count as f64 / holdout_increments as f64)
     };
     Ok(DiffusionFit {
         status: FITTED.into(),
         drift,
         variance,
-        train_increments: train.len(),
-        holdout_increments: holdout.len(),
-        train_log_likelihood: ll(&train),
-        holdout_log_likelihood: (!holdout.is_empty()).then(|| ll(&holdout)),
-        holdout_coverage_1sd: share(&|x| x.abs() <= 1.0),
-        holdout_coverage_2sd: share(&|x| x.abs() <= 1.96),
-        holdout_zero_share: (!holdout.is_empty())
-            .then(|| holdout.iter().filter(|i| i.2 == 0.0).count() as f64 / holdout.len() as f64),
+        train_increments,
+        holdout_increments,
+        train_log_likelihood,
+        holdout_log_likelihood: (holdout_increments > 0).then_some(likelihood),
+        holdout_coverage_1sd: share(within_one),
+        holdout_coverage_2sd: share(within_two),
+        holdout_zero_share: share(zero),
     })
 }
 
