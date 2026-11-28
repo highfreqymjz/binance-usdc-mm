@@ -698,6 +698,9 @@ impl Assembler {
     pub fn breaks(&self) -> &BTreeMap<String, u64> {
         &self.breaks
     }
+    pub(crate) fn has_open_run(&self) -> bool {
+        self.current.is_some()
+    }
     pub fn note(&mut self, reason: &str) {
         count(&mut self.breaks, reason);
     }

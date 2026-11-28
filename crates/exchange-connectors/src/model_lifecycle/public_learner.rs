@@ -307,6 +307,21 @@ impl ProspectiveScore {
         }
     }
 
+    fn interrupt(&mut self, learned: Option<&mut Parameters>) {
+        if self.failure.is_some() {
+            return;
+        }
+        if let Some(parameters) = learned
+            && let Err(reason) = self.filter.finish_learning_interval(parameters)
+        {
+            self.failure = Some(reason);
+            return;
+        }
+        self.filter.interrupt();
+        self.ordinal = None;
+        self.last_sampled_trade_ns = None;
+    }
+
     fn observe(
         &mut self,
         law: &Parameters,
@@ -319,15 +334,11 @@ impl ProspectiveScore {
             return;
         }
         if self.ordinal != Some(ordinal) {
-            if let Some(parameters) = learned.as_deref_mut()
-                && let Err(reason) = self.filter.finish_learning_interval(parameters)
-            {
-                self.failure = Some(reason);
+            self.interrupt(learned.as_deref_mut());
+            if self.failure.is_some() {
                 return;
             }
-            self.filter.interrupt();
             self.ordinal = Some(ordinal);
-            self.last_sampled_trade_ns = None;
         }
         let time = record.end;
         let event = if let Some(trade) = record.trade {
@@ -696,6 +707,24 @@ fn publish_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 impl PublicState {
+    fn interrupt_book_coverage(&mut self) -> Result<()> {
+        if let Some(gate) = &mut self.gate {
+            gate.end("canonical_book_invalid");
+        }
+        if let Some((trainer, learned)) = &mut self.trainer {
+            trainer.score.interrupt(Some(learned));
+            if let Some(reason) = &trainer.score.failure {
+                return Err(reason.clone());
+            }
+        }
+        if let Some(challenge) = &mut self.challenger {
+            challenge.scored.score.interrupt(None);
+            challenge.incumbent_reference.interrupt(None);
+            challenge.poisson_reference.score.interrupt(None);
+        }
+        Ok(())
+    }
+
     fn checkpoint_candidates(
         &self,
     ) -> impl Iterator<Item = (&MarketCandidate, Option<&OnlineFilter>)> {
@@ -885,6 +914,12 @@ impl PublicState {
                              event: &Event,
                              after: &State|
              -> Result<()> {
+                if matches!(event, Event::BookInvalid { .. }) {
+                    if let Err(reason) = self.interrupt_book_coverage() {
+                        failure.get_or_insert(reason);
+                    }
+                    return Ok(());
+                }
                 if let Event::EvidenceApplied {
                     frame, applied_ns, ..
                 } = event
@@ -1792,7 +1827,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             let last_run_serial = current
                 .runs
                 .back()
-                .filter(|run| !run.events.is_empty())
+                .filter(|run| {
+                    !run.events.is_empty() && current.gate.as_ref().is_some_and(Assembler::has_open_run)
+                })
                 .map(|_| current.run_serial);
             let cut = CoreWatermark {
                 sequence,
@@ -1820,7 +1857,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             && current.collected >= current.fitted_at.saturating_add(policy.minimum_records)
             && let (Some(incumbent), Some((seed, learned)), Some((sequence, hash, _))) =
                 (&current.incumbent, &current.trainer, &current.position)
-            && let Some(scoring_origin_time) = seed.score.filter.stats.time
+            && let Some(memory) = &seed.score.filter.stats.memory
             && let Some(estimator) = &seed.score.filter.stats.estimator
             && let Some((poisson_training_events, poisson_training_exposure)) =
                 seed.score.filter.completed_learning_sample()
@@ -1869,7 +1906,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     },
                     incumbent_reference: ProspectiveScore::from_seed(incumbent_filter, &seed.score),
                     collected_start: current.collected,
-                    scoring_origin_time,
+                    scoring_origin_time: memory.time,
                     scored: Scored {
                         candidate,
                         score: ProspectiveScore::from_seed(challenger_filter, &seed.score),
