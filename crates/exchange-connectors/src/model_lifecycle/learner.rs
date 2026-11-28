@@ -1346,7 +1346,7 @@ impl AttemptPublicSample {
         let residual = quote.remaining_lots.checked_sub(lots)?;
         if fill.trade.price != price || fill.trade.side != i64::from(quote.side)
             || fill.trade.quantity % units.lot != 0
-            || !(1..=mm_core::control::fill::MAX_CALIBRATED_FILL_LOTS).contains(&lots)
+            || lots <= 0
             || residual < 0 || fill.remaining_atoms != residual.checked_mul(units.lot)?
             || (!fill.successor_terminal && (residual == 0 || fill.successor_price_atoms != price))
         {
@@ -1439,15 +1439,22 @@ fn effect_bounds(
     samples: &[&AttemptPublicSample],
     operation: CommandOperation,
     cells: usize,
+    maximum_fill_lots: i64,
     shapes: &[CommandFillShape],
     label: impl Fn(&AttemptPublicSample) -> Option<CommandFillShape>,
 ) -> Result<Vec<Interval>> {
     let n = samples.len() as f64;
     // Include every possible training-selected subset absorbed by unresolved.
-    let fill_categories = 2.0 * mm_core::control::fill::MAX_CALIBRATED_FILL_LOTS as f64;
-    let selections = if shapes.is_empty() { 1.0 } else { fill_categories.exp2() };
-    let margin = ((4.0 * (5.0 + fill_categories + selections) * cells as f64
-        / COVERAGE_MISSES).ln() / (2.0 * n)).sqrt();
+    let fill_categories = 2.0 * maximum_fill_lots as f64;
+    let log_selections = if shapes.is_empty() {
+        0.0
+    } else {
+        fill_categories * std::f64::consts::LN_2
+    };
+    let log_categories = (5.0 + fill_categories).ln();
+    let larger = log_categories.max(log_selections);
+    let log_comparisons = larger + (log_categories.min(log_selections) - larger).exp().ln_1p();
+    let margin = (((4.0 * cells as f64 / COVERAGE_MISSES).ln() + log_comparisons) / (2.0 * n)).sqrt();
     let mut counts = vec![0_u64; 5 + shapes.len()];
     for sample in samples {
         let index = match label(sample) {
@@ -1467,14 +1474,14 @@ fn effect_bounds(
             upper: (frequency + margin).next_up().min(1.0),
         }
     }).collect();
-    let mut bounds = marginal.clone();
-    for (index, bound) in bounds.iter_mut().enumerate() {
-        let others = Interval::sum(marginal.iter().enumerate()
-            .filter_map(|(other, &value)| (other != index).then_some(value)))?;
-        let implied = Interval::point(1.0).sub(others)?;
-        *bound = bound.clamp(implied.lower, implied.upper)?;
-    }
-    Ok(bounds)
+    let lower_total = Interval::sum(marginal.iter().map(|bound| Interval::point(bound.lower)))?;
+    let upper_total = Interval::sum(marginal.iter().map(|bound| Interval::point(bound.upper)))?;
+    marginal.into_iter().map(|bound| {
+        let other_lower = lower_total.sub(Interval::point(bound.lower))?.lower;
+        let other_upper = upper_total.sub(Interval::point(bound.upper))?.upper;
+        let implied = Interval::point(1.0).sub(Interval::new(other_lower, other_upper)?)?;
+        bound.clamp(implied.lower, implied.upper)
+    }).collect()
 }
 
 impl AttemptPublicEvidence {
@@ -1539,8 +1546,9 @@ impl AttemptPublicEvidence {
             let mut shapes: Vec<_> = train.iter().filter_map(|sample| label(sample)).collect();
             shapes.sort_unstable();
             shapes.dedup();
-            let prediction = effect_bounds(&train, stratum.operation, cells, &shapes, label).ok()?;
-            let observed = effect_bounds(&score, stratum.operation, cells, &shapes, label).ok()?;
+            let maximum_fill_lots = stratum.geometry.previous.or(stratum.geometry.requested)?.remaining_lots;
+            let prediction = effect_bounds(&train, stratum.operation, cells, maximum_fill_lots, &shapes, label).ok()?;
+            let observed = effect_bounds(&score, stratum.operation, cells, maximum_fill_lots, &shapes, label).ok()?;
             if prediction.iter().zip(observed).any(|(predicted, actual)| {
                 predicted.upper < actual.lower || actual.upper < predicted.lower
             }) {

@@ -612,7 +612,7 @@ impl ExecutionLaw {
                     || cell.settled_fills.iter().any(|fill| {
                         let shape = fill.shape;
                         shape.lots <= 0
-                            || shape.lots > fill_quote.remaining_lots.min(super::fill::MAX_CALIBRATED_FILL_LOTS)
+                            || shape.lots > fill_quote.remaining_lots
                             || (!shape.terminal && shape.lots == fill_quote.remaining_lots)
                             || fill.fee_rounding_scale > 18
                     })

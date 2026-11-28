@@ -88,7 +88,7 @@ pub struct Evaluated {
     pub score: Interval,
     pub elapsed_seconds: Interval,
     pub rows: usize,
-    /// Next public step for the requested resting order generations.
+    /// Next public step for the observed resting orders or an identification probe.
     pub resting_forecasts: Vec<OrderForecast>,
     /// Fill forecast from the same command branches used to compute value.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -689,7 +689,7 @@ pub(crate) fn decide(
             let mut value = ValueVector::zero();
             let mut score = Interval::point(0.0);
             let mut elapsed = baseline_elapsed;
-            let mut resting_forecasts = baseline_forecasts.clone();
+            let mut resting_forecasts = Vec::new();
             let mut command_fill_forecast = None;
             if !matches!(candidate.kind, CandidateKind::Keep) {
                 quote_legal(&candidate.plan.commands[0].action)?;
@@ -697,23 +697,13 @@ pub(crate) fn decide(
                 let path_bound = continuation.evaluate_unsettled(
                     probe.inventory_lots, &probe.orders, &command, inputs.seconds_to_expiry,
                 )?;
-                let requested = KernelInput {
-                    orders: command.requested_at_cut(&probe.orders)?,
-                    ..probe.clone()
-                };
-                let requested_rows = evaluator.evaluate(&requested)?;
-                evidence_until = evidence_until.min(used_fill_evidence_until(&requested, &requested_rows)?);
-                resting_forecasts = (0..requested.orders.len())
-                    .map(|index| order_forecast(&requested, &requested_rows, index))
-                    .collect::<Result<Vec<_>>>()?;
+                let requested_orders = command.requested_at_cut(&probe.orders)?;
                 if candidate.risk_increasing
                     && let Some(order) = &command.requested
                 {
-                    let forecast = resting_forecasts.iter().find(|forecast| forecast.order == order.key)
-                        .ok_or("Unknown: requested order lacks a fill forecast")?;
-                    if forecast.calibrated_rows == 0 {
-                        return Err("Unknown: requested order lacks qualified conditional fill and Mark evidence".into());
-                    }
+                    let expires = evaluator.requested_fill_valid_until(&probe, &rows, order, &requested_orders)?
+                        .ok_or("Unknown: requested order lacks qualified conditional fill and Mark evidence")?;
+                    evidence_until = evidence_until.min(expires);
                 }
                 let mut event_values = Vec::new();
                 let mut event_scores = Vec::new();
@@ -747,7 +737,7 @@ pub(crate) fn decide(
                     if let Some(cell) = probe.execution.command_effect(key, probe.now_ns) {
                         let cut_reward = kernel::clean_command_reward(&probe, elapsed_support)?;
                         let remaining = remaining_after(elapsed_support)?;
-                        let successors = [&requested.orders, &probe.orders, &closed_orders];
+                        let successors = [&requested_orders, &probe.orders, &closed_orders];
                         for (orders, probability) in successors.into_iter().zip(cell.probabilities) {
                             if probability.upper == 0.0 {
                                 continue;
@@ -831,6 +821,8 @@ pub(crate) fn decide(
                 value.resources[REQUESTS] = value.resources[REQUESTS].add(request_count)?;
                 let request_cost = request_count.scale(economic.constraints.resources[REQUESTS])?;
                 score = conditional_interval_mixture(&event_scores)?.sub(request_cost)?;
+            } else {
+                resting_forecasts.clone_from(&baseline_forecasts);
             }
             Ok((Evaluated {
                 candidate: candidate.clone(),

@@ -110,6 +110,7 @@ pub struct StepRow {
     pub fills: Vec<Fill>,
     execution: Option<(usize, Vec<FillOutcome>)>,
     exact_execution: bool,
+    trade_channel_mass: Option<(usize, f64)>,
     service_lots_upper: Option<i64>,
     /// Mark change over the step, ticks.
     pub mark_change_ticks: Interval,
@@ -403,6 +404,59 @@ impl Evaluator {
         self.cache.insert(key, integrals.clone());
         Ok(integrals)
     }
+
+    /// Check the post-activation fill law on the already computed public rows.
+    /// An individual fill cell qualifies only when the joint service allocation
+    /// reduces to one own order on the passive side.
+    pub(super) fn requested_fill_valid_until(
+        &mut self,
+        input: &KernelInput<'_>,
+        rows: &[StepRow],
+        target: &KernelOrder,
+        orders: &[KernelOrder],
+    ) -> Result<Option<u64>> {
+        if orders.iter().filter(|order| order.side == target.side && order.remaining_lots > 0).count() != 1 {
+            return Ok(None);
+        }
+        let context = FillContext::new(&input.touch, target, &input.law.features, input.features)?;
+        let service = input.execution.service_fraction.upper;
+        let mut valid_until = None::<u64>;
+        for row in rows {
+            if !matches!(row.event, EventTag::AggregateTrade { aggressor } if aggressor == -target.side)
+                || row.probability.upper <= 0.0
+            {
+                continue;
+            }
+            let (Some((channel, mass)), Some(support)) = (row.trade_channel_mass, row.trade_lot_support) else {
+                continue;
+            };
+            let key = FillCellKey::for_trade(context, support.0, row.time_support_seconds)?;
+            let Some(evidence) = input.execution.fill_cell(key, input.now_ns) else {
+                continue;
+            };
+            let upper_service = if service == 0.0 {
+                0.0
+            } else {
+                support.1.map_or(f64::INFINITY, |last| last as f64 * service)
+            };
+            let maximum = ((upper_service - target.ahead_lots.lower).floor()
+                .clamp(0.0, target.remaining_lots as f64) as usize)
+                .min(evidence.outcomes.len().saturating_sub(1));
+            let marks = &self.mark_laws[channel];
+            let key = ServiceTailKey {
+                channel,
+                quantity_support: support,
+                front_bits: target.ahead_lots.lower.to_bits(),
+                service_bits: service.to_bits(),
+            };
+            let caps = self.service_tails.entry(key).or_insert_with(|| vec![1.0]);
+            extend_fill_tail_caps(support, mass, marks, target.ahead_lots.lower, service, maximum, caps)?;
+            if evidence.outcomes_with_service(&caps[..=maximum]).is_some() {
+                valid_until = Some(valid_until.map_or(evidence.valid_until_ns, |until| until.min(evidence.valid_until_ns)));
+            }
+        }
+        Ok(valid_until)
+    }
     pub fn evaluate(&mut self, input: &KernelInput<'_>) -> Result<Vec<StepRow>> {
         input.validate()?;
         if !self.matches(input) {
@@ -471,7 +525,10 @@ impl Evaluator {
                                 service_bits: service_upper.to_bits(),
                             };
                             let caps = self.service_tails.entry(key).or_insert_with(|| vec![1.0]);
-                            cell.extend_fill_tail_caps(marks, *ahead, service_upper, maximum, caps)?;
+                            extend_fill_tail_caps(
+                                cell.quantity_support, cell.probability.lower, marks,
+                                ahead.lower, service_upper, maximum, caps,
+                            )?;
                             evidence.outcomes_with_service(&caps[..=maximum]).map(|outcomes| (*order, outcomes))
                         } else {
                             None
@@ -515,6 +572,7 @@ impl Evaluator {
                         fills,
                         execution,
                         exact_execution: false,
+                        trade_channel_mass: Some((channel, cell.probability.lower)),
                         service_lots_upper: cell.service_lots_upper,
                         mark_change_ticks: mark_change,
                         trade_lot_support: Some(cell.quantity_support),
@@ -581,6 +639,7 @@ impl Evaluator {
                         fills: Vec::new(),
                         execution: None,
                         exact_execution: false,
+                        trade_channel_mass: None,
                         service_lots_upper: None,
                         mark_change_ticks: mark_change,
                         trade_lot_support: None,
@@ -612,6 +671,7 @@ impl Evaluator {
             fills: Vec::new(),
             execution: None,
             exact_execution: false,
+            trade_channel_mass: None,
             service_lots_upper: None,
             mark_change_ticks: Interval::point(0.0),
             trade_lot_support: None,
@@ -821,27 +881,31 @@ struct LadderCell {
     service_lots_upper: Option<i64>,
 }
 
-impl LadderCell {
-    fn extend_fill_tail_caps(
-        &self, marks: &crate::joint::hawkes::MarkLaw, ahead: Interval, service_upper: f64,
-        maximum: usize, caps: &mut Vec<f64>,
-    ) -> Result<()> {
-        let (first, last) = self.quantity_support;
-        for lots in caps.len()..=maximum {
-            let required = ((ahead.lower + lots as f64).next_down() / service_upper)
-                .next_down().ceil();
-            let cap = if service_upper <= 0.0 || last.is_some_and(|last| required > last as f64) {
-                0.0
-            } else if required <= first as f64 || !required.is_finite() || required >= i64::MAX as f64 {
-                1.0
-            } else {
-                let mass = marks.quantity_interval_mass_below_range(0, required as i64, last)?;
-                (mass.next_up() / self.probability.lower.next_down()).next_up().min(1.0)
-            };
-            caps.push(cap);
-        }
-        Ok(())
+fn extend_fill_tail_caps(
+    (first, last): (i64, Option<i64>),
+    cell_mass: f64,
+    marks: &crate::joint::hawkes::MarkLaw,
+    ahead: f64,
+    service_upper: f64,
+    maximum: usize,
+    caps: &mut Vec<f64>,
+) -> Result<()> {
+    for lots in caps.len()..=maximum {
+        let required = ((ahead + lots as f64).next_down() / service_upper)
+            .next_down().ceil();
+        let cap = if service_upper <= 0.0 || last.is_some_and(|last| required > last as f64) {
+            0.0
+        } else if required <= first as f64 || !required.is_finite() || required >= i64::MAX as f64
+            || cell_mass.next_down() <= 0.0
+        {
+            1.0
+        } else {
+            let mass = marks.quantity_interval_mass_below_range(0, required as i64, last)?;
+            (mass.next_up() / cell_mass.next_down()).next_up().min(1.0)
+        };
+        caps.push(cap);
     }
+    Ok(())
 }
 
 impl Ladder {
@@ -1079,6 +1143,7 @@ mod tests {
             reward: ValueVector::zero(),
             execution: None,
             exact_execution: false,
+            trade_channel_mass: Some((0, 1.0)),
             service_lots_upper: None,
             fills: vec![
                 Fill {
