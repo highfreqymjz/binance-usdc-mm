@@ -172,4 +172,6 @@ Trader 与 Learner 全程并行，后者不持有交易发送权限。监控须�
 
 ## 东京主机新合同验收
 
+使用[分阶段放行](../docs/MATHEMATICAL_ACCEPTANCE.md#分阶段放行)记录实测负载、事件率、延迟分位、积压与资源占用。阶段回执绑定构建、模式、配置、模型和 WAL 水位。Real Identification 与 Real Operating 各自核对有效发送及处置授权，再启用对应阶段。文档中的 CPU 时间估算仅用于制定测量预算。
+
 每次 Shadow 绑定干净源码 SHA、二进制与配置摘要、模型身份、启动和结束水位。按同一连续窗口记录输入及消费速率、积压趋势、CPU/steal、RSS、磁盘、端到端延迟分位数、实际适用策略比例及四类订单候选的成交额、净利润和触及概率。核对发送计数为零。另行记录重启后的分支承诺、未决命令与学习水位，以及公共发布构建中断时在途 WAL 切面的保留和释放。普通 Post 和 Amend 缺少授权期净利润证明时记录未取得合格下界的原因。当前发布分支的东京持续运行、重启恢复和真实账户证据分别按冻结的运行身份登记，状态见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。现场证据按 [#238](https://github.com/highfreqymjz/binance-usdc-mm/issues/238) 跟踪，联合核代码进度见 [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96)。历史吞吐与当前未验收项见[实现状态](../docs/IMPLEMENTATION_STATUS.md#issue-跟踪)。

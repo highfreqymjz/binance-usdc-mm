@@ -140,16 +140,21 @@ impl Scorer {
                 .name("learner-score".into())
                 .spawn(move || {
                     lower_priority();
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay.run(
-                        &directory,
-                        &wal,
-                        maximum_record_bytes,
-                        &state,
-                        prior.as_deref(),
-                        &req,
-                        &key,
-                    ))).unwrap_or_else(|_| Err("learner score thread panicked".into()));
-                    if result.is_err() { replay = ReplayState::default(); }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        replay.run(
+                            &directory,
+                            &wal,
+                            maximum_record_bytes,
+                            &state,
+                            prior.as_deref(),
+                            &req,
+                            &key,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err("learner score thread panicked".into()));
+                    if result.is_err() {
+                        replay = ReplayState::default();
+                    }
                     publish(&directory.join(DONE), &(&key, result))?;
                     Ok(replay)
                 })
@@ -177,8 +182,9 @@ impl ReplayState {
         if read::<(String, Result<()>)>(&directory.join(DONE))? != Some((key.clone(), Ok(()))) {
             return Ok(None);
         }
-        let mut point: ResumePoint<State> = evidence_checkpoint::read_state(directory, RESUME, &key)?
-            .ok_or("missing score resume state")?;
+        let mut point: ResumePoint<State> =
+            evidence_checkpoint::read_state(directory, RESUME, &key)?
+                .ok_or("missing score resume state")?;
         if mm_core::joint::controller::fingerprint(&point.request)? != key
             || point.core.model_epoch != req.epoch
         {
@@ -200,7 +206,10 @@ impl ReplayState {
         req: &ScoreRequest,
         id: &str,
     ) -> Result<()> {
-        let previous = self.flight.take().filter(|(_, point)| point.request.precedes(req));
+        let previous = self
+            .flight
+            .take()
+            .filter(|(_, point)| point.request.precedes(req));
         let (mut filter, core, cut, bookmark) = if let Some((filter, point)) = previous {
             (filter, point.core, point.request.cut, point.position)
         } else {
@@ -234,7 +243,8 @@ impl ReplayState {
         // When the prior is already at the requested cut, replay will not
         // read a successor that proves the link to this checkpoint.
         let mut position = Some(if cut.0 == req.cut.0 {
-            Journal::reader_after_position(wal, maximum_record_bytes, bookmark, cut)?.position()
+            Journal::reader_after_position(wal, maximum_record_bytes, bookmark, cut)?
+                .read_position()
         } else {
             bookmark
         });
@@ -273,7 +283,12 @@ impl ReplayState {
         publish(&resume_key, req)?;
         self.flight = Some((
             filter,
-            ResumePoint { request: req.clone(), core, position, requests_ready },
+            ResumePoint {
+                request: req.clone(),
+                core,
+                position,
+                requests_ready,
+            },
         ));
         Ok(())
     }

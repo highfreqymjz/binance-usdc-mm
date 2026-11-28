@@ -180,8 +180,9 @@ pub fn reads_commission(binding: &Binding) -> bool {
     binding.contract.fee_schedule.is_some()
 }
 /// The `query` requests one light refresh sends (`Refresh::step`): account,
-/// positions, ordinary/algo orders, mark and account/symbol configuration.
-pub const LIGHT_QUERIES_PER_REFRESH: u64 = 7;
+/// positions, ordinary/algo orders, mark, account/symbol configuration and
+/// Binance quantitative-trading status.
+pub const LIGHT_QUERIES_PER_REFRESH: u64 = 8;
 pub trait Io {
     fn query(
         &mut self,
@@ -802,6 +803,8 @@ impl Recovery {
                 if binding.contract.fee_schedule.is_some() && self.read_commission {
                     queries.push((Query::Commission, None));
                 }
+                queries.push((Query::ApiTradingStatus, None));
+                queries.push((Query::OrderRateLimit, None));
                 let done =
                     match read_wave(engine, binding, io, &queries, &mut self.proof, |_| false) {
                         Ok(done) => done,
@@ -824,6 +827,22 @@ impl Recovery {
                     binance_account::symbol_mode(
                         binding,
                         &answered(&self.proof, mode_at + 1)?.body,
+                    )?;
+                }
+                let status_at = queries.len() - 2;
+                if self.proof.get(status_at).is_some_and(Option::is_some)
+                    && binance_account::api_trading_status(&answered(&self.proof, status_at)?.body)?
+                {
+                    return Err("Binance account quantitative-trading status is locked".into());
+                }
+                let order_limits_at = queries.len() - 1;
+                if self.proof.get(order_limits_at).is_some_and(Option::is_some) {
+                    let order_limits = crate::binance_request_load::parse_order_rate_limits(
+                        &answered(&self.proof, order_limits_at)?.body,
+                    )?;
+                    crate::binance_request_load::validate_order_rate_limits(
+                        &order_limits,
+                        &engine.state().requests,
                     )?;
                 }
                 if !done {
@@ -1358,7 +1377,8 @@ enum RefreshStage {
     Done,
 }
 /// One light refresh: the current-state reads only (account, positions,
-/// ordinary/algo orders, mark and account/symbol configuration;
+/// ordinary/algo orders, mark, account/symbol configuration and Binance
+/// quantitative-trading status;
 /// `LIGHT_QUERIES_PER_REFRESH`), compared with the kernel. No history, fees,
 /// funding or exchange rules are read, and
 /// nothing is applied to the kernel but the renewed health or the latch.
@@ -1488,6 +1508,7 @@ impl Refresh {
                     // auto-add margin: re-read these facts on every grant.
                     (Query::AccountConfig, None),
                     (Query::SymbolConfig, None),
+                    (Query::ApiTradingStatus, None),
                 ];
                 let done = read_wave(engine, binding, io, &queries, &mut self.answers, |_| false)?;
                 if self.answers[1].is_some() {
@@ -1520,6 +1541,24 @@ impl Refresh {
                     {
                         self.stage = RefreshStage::Done;
                         return Self::escalate(engine, reason);
+                    }
+                }
+                if self.answers[7].is_some() {
+                    let status = match binance_account::api_trading_status(
+                        &answered(&self.answers, 7)?.body,
+                    ) {
+                        Ok(status) => status,
+                        Err(reason) => {
+                            self.stage = RefreshStage::Done;
+                            return Self::escalate(engine, reason);
+                        }
+                    };
+                    if status {
+                        self.stage = RefreshStage::Done;
+                        return Self::escalate(
+                            engine,
+                            "Binance account quantitative-trading status is locked".into(),
+                        );
                     }
                 }
                 // The private transport cursor once the account reads are

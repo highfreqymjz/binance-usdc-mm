@@ -6,6 +6,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub(crate) const SNAPSHOT_CHANGED: &str =
     "account and position snapshots disagree; re-read required";
+
+/// Validate Binance's account quantitative-trading status response.
+pub(crate) fn api_trading_status(raw: &[u8]) -> Result<bool> {
+    let value: Value = serde_json::from_slice(raw)
+        .map_err(|_| "invalid Binance apiTradingStatus JSON")?;
+    value["isLocked"]
+        .as_bool()
+        .ok_or_else(|| "Binance apiTradingStatus omitted boolean isLocked".into())
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
     pub position: i64,
@@ -161,6 +170,19 @@ fn validated_positions(binding: &Binding, positions_raw: &[u8]) -> Result<Value>
         }
     }
     Ok(positions)
+}
+
+#[cfg(test)]
+mod trading_status_tests {
+    use super::api_trading_status;
+
+    #[test]
+    fn api_trading_status_requires_a_boolean_lock_flag() {
+        assert!(!api_trading_status(br#"{"isLocked":false,"indicators":[]}"#).unwrap());
+        assert!(api_trading_status(br#"{"isLocked":true}"#).unwrap());
+        assert!(api_trading_status(br#"{"indicators":[]}"#).is_err());
+        assert!(api_trading_status(br#"{"isLocked":"false"}"#).is_err());
+    }
 }
 
 pub(crate) fn position_mode(binding: &Binding, positions_raw: &[u8]) -> Result<()> {

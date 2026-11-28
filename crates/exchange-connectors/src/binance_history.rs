@@ -15,6 +15,138 @@ pub enum Kind {
     Cash,
     Orders,
 }
+
+/// Pagination proof for public `GET /fapi/v1/fundingRate` observations.
+/// These rows describe exchange funding rates and settlement times. They are
+/// calibration evidence only and must never be booked as account cash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FundingPager {
+    pub symbol: String,
+    pub since_ms: u64,
+    pub before_ms: u64,
+    pub maximum_pages: usize,
+    pub pages: usize,
+    pub complete: bool,
+    pub evidence_hashes: Vec<String>,
+    next_start_ms: u64,
+    seen: BTreeMap<String, String>,
+}
+
+impl FundingPager {
+    pub fn new(
+        symbol: String,
+        since_ms: u64,
+        before_ms: u64,
+        maximum_pages: usize,
+    ) -> Result<Self> {
+        crate::validate_symbol(&symbol)?;
+        if since_ms > before_ms || maximum_pages == 0 {
+            return Err("invalid funding history interval".into());
+        }
+        Ok(Self {
+            symbol,
+            since_ms,
+            before_ms,
+            maximum_pages,
+            pages: 0,
+            complete: false,
+            evidence_hashes: vec![],
+            next_start_ms: since_ms,
+            seen: BTreeMap::new(),
+        })
+    }
+
+    pub fn request(&self) -> Result<WireRequest> {
+        if self.complete || self.pages >= self.maximum_pages {
+            return Err("funding history complete or page budget exhausted".into());
+        }
+        let mut parameters = BTreeMap::new();
+        parameters.insert("symbol".into(), self.symbol.clone());
+        parameters.insert("startTime".into(), self.next_start_ms.to_string());
+        parameters.insert("endTime".into(), self.before_ms.to_string());
+        parameters.insert("limit".into(), "1000".into());
+        Ok(WireRequest {
+            method: "GET".into(),
+            path: "/fapi/v1/fundingRate".into(),
+            parameters,
+        })
+    }
+
+    /// Accept one ascending Binance page. A full page advances from the last
+    /// fundingTime with inclusive overlap, so same-time records are deduped.
+    /// If the API cannot prove further progress, the pager refuses completion.
+    pub fn accept(&mut self, response: &Response) -> Result<Vec<Value>> {
+        self.request()?;
+        if !response.complete || response.status != 200 {
+            return Err("incomplete/rejected funding history response".into());
+        }
+        let value: Value =
+            serde_json::from_slice(&response.body).map_err(|_| "invalid funding history JSON")?;
+        let rows = value.as_array().ok_or("missing funding history records")?;
+        if rows.len() > 1000 {
+            return Err("funding history page exceeds requested count".into());
+        }
+
+        let mut next = self.clone();
+        let mut output = Vec::new();
+        let mut previous_time = None;
+        let mut last_time = None;
+        for row in rows {
+            if row["symbol"].as_str() != Some(self.symbol.as_str()) {
+                return Err("foreign funding history symbol".into());
+            }
+            let funding_time = row["fundingTime"].as_u64().ok_or("missing fundingTime")?;
+            if funding_time < self.next_start_ms || funding_time > self.before_ms {
+                return Err("funding history outside requested range".into());
+            }
+            if previous_time.is_some_and(|previous| funding_time < previous) {
+                return Err("funding history is not ascending".into());
+            }
+            previous_time = Some(funding_time);
+            last_time = Some(funding_time);
+            let rate_type = row["rateType"].as_str().ok_or("missing funding rateType")?;
+            if !matches!(rate_type, "Regular" | "Special") {
+                return Err("unsupported funding rateType".into());
+            }
+            if row["fundingRate"].as_str().is_none() {
+                return Err("missing fundingRate".into());
+            }
+            if row["markPrice"].as_str().is_none() {
+                return Err("missing funding markPrice".into());
+            }
+            let identity = format!("{}:{}:{}", self.symbol, funding_time, rate_type);
+            let digest = hash(
+                serde_json::to_string(row)
+                    .map_err(|error| error.to_string())?
+                    .as_bytes(),
+            );
+            if let Some(previous) = next.seen.get(&identity) {
+                if previous != &digest {
+                    return Err("conflicting funding history identity".into());
+                }
+            } else {
+                next.seen.insert(identity, digest);
+                output.push(row.clone());
+            }
+        }
+
+        next.pages += 1;
+        next.evidence_hashes.push(hash(&response.body));
+        if rows.len() < 1000 || last_time.is_some_and(|time| time >= self.before_ms) {
+            next.complete = true;
+        } else {
+            let last_time = last_time.ok_or("full funding page has no rows")?;
+            if last_time < self.next_start_ms
+                || (output.is_empty() && last_time == self.next_start_ms)
+            {
+                return Err("funding history pagination made no progress".into());
+            }
+            next.next_start_ms = last_time;
+        }
+        *self = next;
+        Ok(output)
+    }
+}
 /// Longest Binance time-range query (userTrades, allOrders).
 /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Account-Trade-List>
 pub const BINANCE_MAX_RANGE_MS: u64 = 7 * 86_400_000;
@@ -257,5 +389,110 @@ impl Pager {
         next.evidence_hashes.push(hash(&response.body));
         *self = next;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod funding_tests {
+    use super::FundingPager;
+    use crate::rest::Response;
+    use std::collections::BTreeMap;
+
+    fn response(body: &str) -> Response {
+        Response {
+            complete: true,
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            retry_after_seconds: None,
+            counters: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn funding_pager_uses_bounded_inclusive_query_and_completes_short_page() {
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let request = pager.request().unwrap();
+        assert_eq!(request.path, "/fapi/v1/fundingRate");
+        assert_eq!(request.parameters["startTime"], "100");
+        assert_eq!(request.parameters["endTime"], "200");
+        assert_eq!(request.parameters["limit"], "1000");
+
+        let rows = pager
+            .accept(&response(
+                r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"Regular"}]"#,
+            ))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(pager.complete);
+        assert_eq!(pager.evidence_hashes.len(), 1);
+    }
+
+    #[test]
+    fn funding_pager_overlaps_the_boundary_and_deduplicates_by_rate_identity() {
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 1200, 2).unwrap();
+        let first_page = serde_json::Value::Array(
+            (100..1100)
+                .map(|funding_time| {
+                    serde_json::json!({
+                        "symbol": "BTCUSDC",
+                        "fundingTime": funding_time,
+                        "fundingRate": "0.0001",
+                        "markPrice": "50000.0",
+                        "rateType": "Regular"
+                    })
+                })
+                .collect(),
+        );
+        let first_body = serde_json::to_string(&first_page).unwrap();
+        assert_eq!(pager.accept(&response(&first_body)).unwrap().len(), 1000);
+        assert!(!pager.complete);
+        assert_eq!(pager.request().unwrap().parameters["startTime"], "1099");
+
+        let second = response(
+            r#"[{"symbol":"BTCUSDC","fundingTime":1099,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"Regular"},{"symbol":"BTCUSDC","fundingTime":1200,"fundingRate":"0.0002","markPrice":"50000.0","rateType":"Regular"}]"#,
+        );
+        let rows = pager.accept(&second).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["fundingTime"], 1200);
+        assert!(pager.complete);
+        assert_eq!(pager.evidence_hashes.len(), 2);
+    }
+
+    #[test]
+    fn funding_pager_rejects_conflicting_identity_without_advancing() {
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        pager
+            .accept(&response(
+                r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"Regular"}]"#,
+            ))
+            .unwrap();
+        let conflict = response(
+            r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0002","markPrice":"50000.0","rateType":"Regular"}]"#,
+        );
+        assert!(pager.accept(&conflict).is_err());
+        assert_eq!(pager.pages, 1);
+    }
+
+    #[test]
+    fn funding_pager_rejects_unknown_rate_type_without_advancing() {
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let unknown_type = response(
+            r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"NORMAL"}]"#,
+        );
+        assert!(pager.accept(&unknown_type).is_err());
+        assert_eq!(pager.pages, 0);
+        assert!(pager.evidence_hashes.is_empty());
+    }
+
+    #[test]
+    fn funding_rate_type_is_part_of_the_identity_at_the_same_settlement_time() {
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let rows = pager
+            .accept(&response(
+                r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"Regular"},{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"-0.0002","markPrice":"50000.0","rateType":"Special"}]"#,
+            ))
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(pager.complete);
     }
 }

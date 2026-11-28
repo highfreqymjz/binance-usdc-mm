@@ -21,6 +21,8 @@ pub mod belief_qvi;
 
 pub mod qvi_runtime;
 
+pub mod relative_value;
+
 pub mod wealth;
 
 

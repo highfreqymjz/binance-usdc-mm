@@ -119,6 +119,88 @@ pub fn parse_limits(raw: &[u8]) -> Result<BTreeMap<String, Limit>> {
     Ok(limits)
 }
 
+/// Parse the account-specific `/fapi/v1/rateLimit/order` response into the
+/// same counter dimensions used by Binance's `X-MBX-ORDER-COUNT-*` headers.
+pub fn parse_order_rate_limits(raw: &[u8]) -> Result<BTreeMap<String, Limit>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        rate_limit_type: String,
+        interval: String,
+        interval_num: u64,
+        limit: u64,
+    }
+
+    let rows: Vec<Row> = serde_json::from_slice(raw)
+        .map_err(|e| format!("invalid Binance order rate limits: {e}"))?;
+    if rows.is_empty() || rows.len() > 16 {
+        return Err("Binance order rate limits absent or excessive".into());
+    }
+
+    let mut limits = BTreeMap::new();
+    for row in rows {
+        if row.rate_limit_type != "ORDERS" || row.interval_num == 0 || row.limit == 0 {
+            return Err("invalid Binance user order rate limit".into());
+        }
+        let (unit, milliseconds) = match row.interval.as_str() {
+            "SECOND" => ("s", 1_000u64),
+            "MINUTE" => ("m", 60_000u64),
+            "HOUR" => ("h", 3_600_000u64),
+            "DAY" => ("d", 86_400_000u64),
+            other => return Err(format!("unsupported order rate limit interval {other}")),
+        };
+        let window_ms = row
+            .interval_num
+            .checked_mul(milliseconds)
+            .ok_or("Binance order rate limit interval overflow")?;
+        let dimension = format!("x-mbx-order-count-{}{unit}", row.interval_num);
+        if limits
+            .insert(
+                dimension.clone(),
+                Limit {
+                    window_ms,
+                    capacity: row.limit,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!("duplicate Binance order rate limit {dimension}"));
+        }
+    }
+    Ok(limits)
+}
+
+/// Require local admission budgets to cover every account-specific order
+/// counter dimension without configuring a larger capacity than Binance.
+pub fn validate_order_rate_limits(
+    live: &BTreeMap<String, Limit>,
+    requests: &ManagedRequests,
+) -> Result<()> {
+    for (dimension, actual) in live {
+        let configured = requests
+            .budget
+            .limits
+            .get(dimension)
+            .ok_or_else(|| format!("Binance user order limit {dimension} is not budgeted"))?;
+        if configured.window_ms != actual.window_ms
+            || configured.capacity == 0
+            || configured.capacity > actual.capacity
+        {
+            return Err(format!(
+                "configured order rate limit {dimension} exceeds or differs from Binance"
+            ));
+        }
+    }
+    for dimension in requests.budget.limits.keys() {
+        if dimension.starts_with("x-mbx-order-count-") && !live.contains_key(dimension) {
+            return Err(format!(
+                "configured Binance order limit {dimension} is absent from rateLimit/order"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The dynamic REQUEST_WEIGHT dimensions used by the cadence check. Startup
 /// may check configured budgets, but only an actual exchangeInfo response is
 /// authority for real send admission.
@@ -332,6 +414,8 @@ const BRACKETS: Read = binance("GET /fapi/v1/leverageBracket", 1);
 const ORDERS: Read = binance("GET /fapi/v1/allOrders", 5);
 const FILLS: Read = binance("GET /fapi/v1/userTrades", 5);
 const INCOME: Read = binance("GET /fapi/v1/income", 30);
+const API_TRADING_STATUS: Read = binance("GET /fapi/v1/apiTradingStatus", 10);
+const ORDER_RATE_LIMIT: Read = binance("GET /fapi/v1/rateLimit/order", 1);
 const MARK: Read = binance("GET /fapi/v1/premiumIndex", 1);
 const COMMISSION: Read = binance("GET /fapi/v1/commissionRate", 20);
 const ORDER: Read = binance("GET /fapi/v1/order", 1);
@@ -348,6 +432,7 @@ const BINANCE_LIGHT: &[Read] = &[
     OPEN_ORDERS,
     OPEN_ALGO,
     MARK,
+    API_TRADING_STATUS,
 ];
 const BINANCE_FULL: &[Read] = &[
     EXCHANGE_INFO,
@@ -361,6 +446,8 @@ const BINANCE_FULL: &[Read] = &[
     ORDERS,
     FILLS,
     INCOME,
+    API_TRADING_STATUS,
+    ORDER_RATE_LIMIT,
     ACCOUNT,
     POSITIONS,
     MARK,
@@ -388,6 +475,11 @@ pub fn request_weight(wire: &crate::execution::WireRequest) -> Result<u64> {
         "/fapi/v1/allOrders" => ORDERS,
         "/fapi/v1/userTrades" => FILLS,
         "/fapi/v1/income" => INCOME,
+        "/fapi/v1/apiTradingStatus" if wire.parameters.contains_key("symbol") => {
+            binance("GET /fapi/v1/apiTradingStatus (symbol scoped)", 1)
+        }
+        "/fapi/v1/apiTradingStatus" => API_TRADING_STATUS,
+        "/fapi/v1/rateLimit/order" => ORDER_RATE_LIMIT,
         "/fapi/v1/premiumIndex" => MARK,
         "/fapi/v1/commissionRate" => COMMISSION,
         "/fapi/v1/order" => ORDER,
@@ -571,4 +663,39 @@ pub(crate) fn check_scheduler(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod order_rate_limit_tests {
+    use super::{Work, parse_order_rate_limits, reads, request_weight};
+    use crate::execution::WireRequest;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn parses_user_order_counter_dimensions_and_rejects_bad_rows() {
+        let parsed = parse_order_rate_limits(
+            br#"[{"rateLimitType":"ORDERS","interval":"SECOND","intervalNum":10,"limit":120},{"rateLimitType":"ORDERS","interval":"DAY","intervalNum":1,"limit":200000}]"#,
+        )
+        .unwrap();
+        assert_eq!(parsed["x-mbx-order-count-10s"].capacity, 120);
+        assert_eq!(parsed["x-mbx-order-count-1d"].window_ms, 86_400_000);
+        assert!(parse_order_rate_limits(br#"[]"#).is_err());
+        assert!(parse_order_rate_limits(
+            br#"[{"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE","intervalNum":1,"limit":100}]"#
+        )
+        .is_err());
+
+        assert!(reads(Work::Light)
+            .iter()
+            .any(|read| read.endpoint == "GET /fapi/v1/apiTradingStatus"));
+        assert!(reads(Work::Full)
+            .iter()
+            .any(|read| read.endpoint == "GET /fapi/v1/rateLimit/order"));
+        let status = WireRequest {
+            method: "GET".into(),
+            path: "/fapi/v1/apiTradingStatus".into(),
+            parameters: BTreeMap::new(),
+        };
+        assert_eq!(request_weight(&status).unwrap(), 10);
+    }
 }
