@@ -259,7 +259,6 @@ impl MarketAdapter {
             exchange_time_ns,
             evidence_hash,
             facts,
-            delivered: None,
         }))
     }
     pub(crate) fn observation(&self, packet: &PublicPacket<'_>) -> Result<PublicObservation> {

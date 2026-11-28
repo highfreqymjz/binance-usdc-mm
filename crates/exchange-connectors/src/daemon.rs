@@ -54,138 +54,83 @@ fn resolved_state_path(path: &Path) -> Result<PathBuf> {
     }
     Ok(resolved)
 }
-fn emit_shadow_evaluations(
-    runlog: &crate::runlog::RunLog,
-    session: &mut Session,
-    release: Option<&mm_core::contracts::ModelRelease>,
-    exit_identity: Option<&str>,
-) {
+
+/// Decision notes of this turn into the run log: every record and every
+/// refusal, with the chosen candidate's score and the review it is held to.
+fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, decision_shadow: bool) {
     use crate::runlog::{Category, Event as Log, Reason, diagnostic_fits};
-    use serde_json::{Value, json};
-
-    for evaluation in session.take_shadow_evaluations() {
-        let release = release.filter(|r| r.artifact_hash == evaluation.artifact_hash);
-        let source = evaluation.frame.as_ref();
-        let mut diagnostic = json!({
-            "engine_sequence": evaluation.sequence,
-            "evaluation_kind": if evaluation.account_observation { "account_shadow_qvi" } else { "public_shadow_qvi" },
-            "first_blocker": evaluation.first_blocker,
-            "account_observation": evaluation.account_observation,
-            "input_wal_sequence": evaluation.input_cut.0,
-            "input_wal_chain_sha256": mm_core::journal::hex(&evaluation.input_cut.1),
-            "model_epoch": evaluation.model_epoch,
-            "joint_kernel_version": release.map(|r| &r.joint_kernel_version),
-            "evaluated_ns": evaluation.evaluated_ns,
-            "decision_elapsed_ns": evaluation.decision_elapsed_ns,
-            "decision_stages": evaluation.stages,
-            "prior_review_ns": evaluation.prior_review_ns,
-            "scheduled_review_ns": evaluation.scheduled_review_ns,
-            "review_lateness_ns": if source.is_none() {
-                evaluation.prior_review_ns.and_then(|due| evaluation.evaluated_ns.checked_sub(due))
-            } else {
-                None
-            },
-            "trigger": source.map_or("timer", |frame| frame.source.as_str()),
-            "source_epoch": source.map(|frame| frame.epoch),
-            "source_sequence": source.map(|frame| frame.sequence),
-            "source_receive_ns": source.map(|frame| frame.receive_ns),
-            "source_evidence_hash": source.map(|frame| &frame.evidence_hash),
-            "send_authorized": false,
-            "artifact_hash": evaluation.artifact_hash,
-        });
-        let log = |reason| Log::new(Category::Model, reason).wal_seq(evaluation.sequence);
-        let proposal = match evaluation.proposal {
-            Ok(proposal) => proposal,
-            Err(reason) => {
-                let event = if mm_core::joint::qvi::compute_deadline(&reason) {
-                    Reason::DecisionShadowComputeDeadline
-                } else if mm_core::joint::qvi::outside_value_support(&reason) {
-                    Reason::ActionOutOfDomain
-                } else {
-                    Reason::DecisionShadowFault
-                };
-                diagnostic["outcome"] = json!("refused");
-                runlog.emit(log(event).detail(&reason).diagnostic(diagnostic));
-                continue;
-            }
-        };
-        let release = release.filter(|release| release.artifact_hash == proposal.artifact_hash);
-        let mut decision = proposal.decision;
-        diagnostic["outcome"] = json!("evaluated");
-        diagnostic["artifact_hash"] = json!(proposal.artifact_hash);
-        diagnostic["joint_kernel_version"] = json!(release.map(|r| &r.joint_kernel_version));
-        diagnostic["exit_policy_identity"] = json!(release.and(exit_identity));
-        diagnostic["terminal_model_time"] = json!(release.and_then(|r| r.artifact.value_terminal_time().ok()));
-        diagnostic["joint_solution_hash"] = json!(proposal.joint_solution_hash);
-        diagnostic["information_sequence"] = json!(proposal.information_sequence);
-        diagnostic["account_version"] = json!(proposal.account_version);
-        diagnostic["expires_ns"] = json!(proposal.expires_ns);
-        diagnostic["choice"] = json!(format!("{:?}", decision.choice));
-        diagnostic["information_state"] = json!(decision.state);
-        diagnostic["full_horizon_path_risk"] = json!(decision.error_report.full_horizon_path_risk);
-        diagnostic["value"] = json!(decision.value);
-        diagnostic["continuation_value"] = json!(decision.continuation_value);
-        diagnostic["next_review"] = json!(decision.next_review);
-        diagnostic["advantage"] = json!(decision.advantage);
-        diagnostic["candidate_plan"] = json!(proposal.plan);
-        diagnostic["unidentified"] = json!(decision.unidentified);
-        diagnostic["readiness"] = json!(proposal.readiness);
-        // The economic response carries the selected graph. The run log
-        // records the candidate summaries and graph identities.
-        decision.error_report.retain_diagnostic_summary();
-        diagnostic["error_report"] = json!(decision.error_report);
-
-        let mut details = Vec::new();
-        if !diagnostic_fits(&diagnostic) {
-            let report = &mut diagnostic["error_report"];
-            if let Some(Value::Array(rows)) = report.pointer_mut("/root_comparison/candidates")
-                .map(Value::take)
-            {
-                details.push(("paired_candidate", rows));
-            }
-            for (field, name) in [("candidates", "candidate_bound"), ("omissions", "omission")] {
-                if let Value::Array(rows) = report[field].take() {
-                    details.push((name, rows));
-                }
-            }
-            diagnostic["detail_rows"] = json!(details.iter().map(|(name, rows)| (*name, rows.len()))
-                .collect::<std::collections::BTreeMap<_, _>>());
-        }
-        let header = log(Reason::DecisionShadowEvaluated).hash(&proposal.artifact_hash);
-        if diagnostic_fits(&diagnostic) {
-            runlog.emit(header.detail("no-send QVI candidate").diagnostic(diagnostic));
-        } else {
-            runlog.emit(header.detail("Shadow decision header exceeds the diagnostic limit")
-                .value("evaluated_ns", evaluation.evaluated_ns)
-                .diagnostic(json!({
-                    "diagnostic_oversize": true,
-                    "input_wal_sequence": evaluation.input_cut.0,
-                    "input_wal_chain_sha256": mm_core::journal::hex(&evaluation.input_cut.1),
-                    "model_epoch": evaluation.model_epoch,
-                    "joint_solution_hash": proposal.joint_solution_hash,
-                    "information_sequence": proposal.information_sequence,
-                    "decision_elapsed_ns": evaluation.decision_elapsed_ns,
-                    "first_blocker": evaluation.first_blocker,
-                    "send_authorized": false,
-                })));
-        }
-        for (kind, rows) in details {
-            for (index, row) in rows.into_iter().enumerate() {
-                let entry = json!({
-                    "evaluated_ns": evaluation.evaluated_ns,
-                    "joint_solution_hash": proposal.joint_solution_hash,
-                    "kind": kind,
-                    "index": index,
-                    "row": row,
-                    "send_authorized": false,
+    use serde_json::json;
+    for note in session.take_decision_notes() {
+        let log = |reason| Log::new(Category::Model, reason).wal_seq(note.sequence);
+        match &note.record {
+            Some(record) => {
+                let chosen = record.decision.chosen();
+                let baseline = &record.decision.evaluated[record.decision.baseline];
+                let mut diagnostic = json!({
+                    "engine_sequence": note.sequence,
+                    "now_ns": note.now_ns,
+                    "trigger": note.trigger,
+                    "elapsed_ns": note.elapsed_ns,
+                    "model_sha256": record.decision.model_sha256,
+                    "snapshot_sha256": record.decision.snapshot_sha256,
+                    "choice": record.decision.choice,
+                    "chosen": chosen.map(|c| json!({
+                        "label": c.candidate.label,
+                        "score": c.score,
+                        "value": c.value,
+                        "elapsed_seconds": c.elapsed_seconds,
+                    })),
+                    "baseline_score": baseline.score,
+                    "candidates": record.decision.evaluated.len(),
+                    "omissions": record.decision.omissions.len(),
+                    "horizon_seconds": record.decision.horizon_seconds,
+                    "review_ns": record.review_ns,
+                    "send_authorized": record.send_authorized,
+                    "prepared_commands": record.plan.commands.len(),
+                    "certificate": record.certificate,
+                    "would_send": !record.send_authorized && chosen.is_some_and(|c| c.candidate.risk_increasing),
+                    "decision_shadow": decision_shadow,
                 });
-                let detail = log(Reason::DecisionShadowDetail).hash(&proposal.artifact_hash);
-                if diagnostic_fits(&entry) {
-                    runlog.emit(detail.diagnostic(entry));
-                } else {
-                    runlog.emit(detail.detail(kind).value("evaluated_ns", evaluation.evaluated_ns)
-                        .value("index", index as u64).value("diagnostic_oversize", 1));
+                if !diagnostic_fits(&diagnostic) {
+                    diagnostic = json!({"engine_sequence": note.sequence, "diagnostic_oversize": true});
                 }
+                runlog.emit(
+                    log(Reason::DecisionTaken)
+                        .hash(&record.decision.snapshot_sha256)
+                        .detail(&format!("{:?}", record.decision.choice))
+                        .diagnostic(diagnostic),
+                );
+                for evaluated in &record.decision.evaluated {
+                    let row = json!({
+                        "engine_sequence": note.sequence,
+                        "label": evaluated.candidate.label,
+                        "kind": evaluated.candidate.kind,
+                        "score": evaluated.score,
+                        "value": evaluated.value,
+                        "elapsed_seconds": evaluated.elapsed_seconds,
+                        "rows": evaluated.rows,
+                        "state_index": evaluated.state_index,
+                    });
+                    if diagnostic_fits(&row) {
+                        runlog.emit(log(Reason::DecisionCandidate).diagnostic(row));
+                    }
+                }
+                for (label, reason) in &record.decision.omissions {
+                    runlog.emit(log(Reason::DecisionCandidate).detail(&format!("omitted {label}: {reason}")));
+                }
+            }
+            None => {
+                runlog.emit(
+                    log(Reason::DecisionRefused)
+                        .detail(note.refusal.as_deref().unwrap_or("unknown"))
+                        .diagnostic(json!({
+                            "engine_sequence": note.sequence,
+                            "now_ns": note.now_ns,
+                            "trigger": note.trigger,
+                            "elapsed_ns": note.elapsed_ns,
+                            "refusal": note.refusal,
+                        })),
+                );
             }
         }
     }
@@ -1455,10 +1400,10 @@ pub struct Report {
     pub clean_shutdown: bool,
     pub decision_shadow_no_send: bool,
     pub account_observation: bool,
-    pub compute_deadlines: u64,
-    pub decision_opportunities: u64,
-    pub decisions_started: u64,
-    pub superseded_snapshots: u64,
+    pub decisions: u64,
+    pub decisions_chosen: u64,
+    pub decisions_unknown: u64,
+    pub decision_refusals: u64,
     /// Maximum receive-to-apply lag sampled on admitted ingress.
     pub maximum_ingress_lag_ns: u64,
     pub peak_rss_bytes: Option<u64>,
@@ -1731,12 +1676,11 @@ impl ConfigFile {
         }
         if let Some(policy) = &self.model_lifecycle {
             policy.validate()?;
-            let public = self.public_learning.as_ref()
+            self.public_learning
+                .as_ref()
                 .ok_or("model lifecycle requires the public Learner publication")?;
-            public.validate_lifecycle(policy)?;
-            let horizon = policy.mandate.get("expires_ns").and_then(|value| value.as_u64());
-            if horizon.is_none() || self.core.mandate.expires_ns != horizon {
-                return Err("model lifecycle requires matching finite Core and model horizons".into());
+            if self.core.mandate.expires_ns.is_none() {
+                return Err("model lifecycle requires a finite Core authorization end".into());
             }
         }
         // A service that can hold orders must be able to leave; refuse to
@@ -1752,9 +1696,7 @@ impl ConfigFile {
             }
             validate_execution_freshness(
                 execution,
-                self.model_lifecycle.as_ref().and_then(|policy| {
-                    policy.mandate.get("maximum_market_age_ns")?.as_u64()
-                }),
+                self.public_learning.as_ref().map(|public| public.maximum_market_age_ns),
             )?;
             execution.recovery.validate()?;
             validate_execution_timing(self, execution)?;
@@ -1950,7 +1892,7 @@ pub fn exit_work_pending(state: &mm_core::engine::State, now_ns: u64) -> Result<
         .ok_or("command id overflow")?;
     Ok(state
         .exit_plan(now_ns, next)?
-        .is_some_and(|(exit, plan)| !plan.commands.is_empty() || exit.disposal.is_some()))
+        .is_some_and(|(_, plan)| !plan.commands.is_empty()))
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StopExitOutcome {
@@ -2146,39 +2088,34 @@ pub(crate) fn run_stoppable(
     // New connections always require new snapshots. An existing trading account
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine)?;
-    let learner = crate::model_lifecycle::learner::economic_value::Client::from_config(&config)?;
-    session.configure_economic_learner(learner, decision_shadow, account_observation);
-    let (mut lifecycle, mut active_release) = if let Some(policy) = &config.model_lifecycle {
+    session.configure_shadow(decision_shadow, account_observation);
+    let mut lifecycle = if let Some(policy) = &config.model_lifecycle {
         let mut lifecycle = crate::model_lifecycle::Lifecycle::start(
             policy.clone(),
             &config.binding,
             &state_dir(&config),
             decision_shadow,
         )?;
-        let release = lifecycle.restore(&mut engine, &mut session)?;
-        (Some(lifecycle), release)
+        lifecycle.restore(&engine, &mut session)?;
+        Some(lifecycle)
     } else {
-        (None, None)
+        None
     };
-    if decision_shadow && let Some(release) = &active_release {
-        reserve_shadow_protection(&mut engine, release)?;
-    }
     let origin = Instant::now();
     // The economic deadline is absolute Unix time. Restart must count the
     // wall interval spent stopped, while a regressed wall cannot rewind WAL.
     let startup_wall_ns = wall();
     let base_ns = absolute_clock_base(engine.state().clock_ns, startup_wall_ns)?;
     // Shadow can collect evidence before a release is available.
-    let model_status = match (&active_release, &lifecycle) {
-        (Some(release), _) => format!(
-            "ModelConfigured {}; readiness requires current facts and action certificates",
-            release.artifact_hash
+    let model_status = match (engine.state().model.as_ref(), &lifecycle) {
+        (Some(model), _) => format!(
+            "ModelConfigured {}; decisions require a control snapshot and current facts",
+            model.sha256()?
         ),
         (None, Some(_)) => {
-            "ModelWarming: the model lifecycle builds the release from committed evidence"
-                .to_string()
+            "ModelWarming: the model lifecycle installs the Learner's publication".to_string()
         }
-        (None, None) => "ModelUnavailable: no ModelRelease configured".to_string(),
+        (None, None) => "ModelUnavailable: no model lifecycle configured".to_string(),
     };
     let (runlog, runlog_guard) = crate::runlog::open(
         config.runlog.as_ref(),
@@ -2274,17 +2211,17 @@ pub(crate) fn run_stoppable(
         Instant,
         std::time::Duration,
     )> = None;
-    if decision_shadow && lifecycle.is_some() && active_release.is_none() {
+    if decision_shadow && lifecycle.is_some() && engine.state().model.is_none() {
         runlog.emit(
             Log::new(Category::Model, Reason::ModelLifecycle)
-                .detail("model lifecycle started without an installed model: warming up from committed public evidence, no candidates until a verified model is active"),
+                .detail("model lifecycle started without an installed model: waiting for the Learner's publication"),
         );
         eprintln!("shadow: {model_status}");
     }
     if decision_shadow && lifecycle.is_none() {
         runlog.emit(
             Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
-                .detail("ModelUnavailable: shadow has no ModelRelease; read-only collection, no candidates"),
+                .detail("ModelUnavailable: shadow has no model lifecycle; read-only collection, no decisions"),
         );
         eprintln!("shadow: {model_status}; read-only collection");
     }
@@ -2945,10 +2882,10 @@ pub(crate) fn run_stoppable(
                     runlog_dropped_records: runlog.dropped(),
                     last_ingress_lag_ns,
                     maximum_ingress_lag_ns,
-                    decision_opportunities: session.decision_opportunities(),
-                    started_evaluations: session.decisions().0,
-                    superseded_snapshots: session.superseded_snapshots(),
-                    shadow: session.shadow_coverage().cloned(),
+                    decisions: session.decision_counts().0,
+                    decisions_chosen: session.decision_counts().1,
+                    decisions_unknown: session.decision_counts().2,
+                    decision_refusals: session.decision_counts().3,
                 };
                 crate::status_server::publish(&status_shared, now, runtime, || {
                     mm_core::status::snapshot(&engine.state(), now)
@@ -3271,13 +3208,7 @@ pub(crate) fn run_stoppable(
                                 latency.record(Stage::of_mark(mark), ns);
                             }
                         }
-                        session.poll_decisions(&mut engine, None)?;
-                        emit_shadow_evaluations(
-                            &runlog,
-                            &mut session,
-                            active_release.as_ref().filter(|_| decision_shadow),
-                            shadow_exit_identity(&active_release, decision_shadow).as_deref(),
-                        );
+                        emit_decision_notes(&runlog, &mut session, decision_shadow);
                         if matches!(record.kind.as_str(), "public" | "public_heartbeat")
                             && public_resubscribe_required(engine.state(), record.receive_ns)
                             && restart_public.request(record.connection)
@@ -3353,26 +3284,22 @@ pub(crate) fn run_stoppable(
             {
                 // Separated operational rates (#111), as deltas of the
                 // cumulative counters since the last turn.
-                let (decisions, proposals) = session.decisions();
+                let (decisions, chosen, unknown, refusals) = session.decision_counts();
                 let now_counts = crate::runlog::Rates {
                     events: drained as u64,
-                    decision_opportunities: session.decision_opportunities(),
-                    superseded_snapshots: session.superseded_snapshots(),
                     decisions,
-                    proposals,
-                    compute_deadlines: session.compute_deadlines(),
+                    chosen,
+                    unknown,
+                    refusals,
                     sends: engine.taken_commands(),
                     fills: engine.state().ledger.trade_count() as u64,
                 };
                 latency.record_rates(crate::runlog::Rates {
                     events: now_counts.events,
-                    decision_opportunities: now_counts.decision_opportunities.saturating_sub(last_counts.decision_opportunities),
-                    superseded_snapshots: now_counts.superseded_snapshots.saturating_sub(last_counts.superseded_snapshots),
                     decisions: now_counts.decisions.saturating_sub(last_counts.decisions),
-                    proposals: now_counts.proposals.saturating_sub(last_counts.proposals),
-                    compute_deadlines: now_counts
-                        .compute_deadlines
-                        .saturating_sub(last_counts.compute_deadlines),
+                    chosen: now_counts.chosen.saturating_sub(last_counts.chosen),
+                    unknown: now_counts.unknown.saturating_sub(last_counts.unknown),
+                    refusals: now_counts.refusals.saturating_sub(last_counts.refusals),
                     sends: now_counts.sends.saturating_sub(last_counts.sends),
                     fills: now_counts.fills.saturating_sub(last_counts.fills),
                 });
@@ -3523,8 +3450,7 @@ pub(crate) fn run_stoppable(
                         if let Some(cuts) = watermarks {
                             for (name, cut) in [
                                 ("public_learner_through", cuts.public_learner),
-                                ("lifecycle_learner_through", cuts.lifecycle_learner),
-                                ("pending_release_through", cuts.pending_release),
+                                ("control_learner_through", cuts.control_learner),
                             ] {
                                 if let Some(cut) = cut {
                                     checkpoint = checkpoint.value(name, cut);
@@ -3602,19 +3528,12 @@ pub(crate) fn run_stoppable(
                                 .wal_seq(engine.state().sequence)
                                 .value("epoch", engine.state().model_epoch)
                                 .detail(&format!("{:?}: {}", note.phase, note.detail));
-                            if let Some(hash) = &note.artifact_hash {
+                            if let Some(hash) = &note.model_sha256 {
                                 event = event.hash(hash);
                             }
                             runlog.emit(event);
                         }
             };
-            if shutdown_deadline.is_none()
-                && !config.execution.as_ref().is_some_and(|e| e.emergency_only)
-                && let Some(lifecycle) = &mut lifecycle
-            {
-                let notes = lifecycle.poll_workers(&mut engine, now)?;
-                emit_lifecycle_notes(notes, &engine);
-            }
             let serving = shutdown_deadline.is_none()
                 && !config.execution.as_ref().is_some_and(|e| e.emergency_only);
             // The quiet point of this turn, if it is one: the queue is drained
@@ -3648,26 +3567,13 @@ pub(crate) fn run_stoppable(
             // Protection and account gating remain on the writer.
             if serving && let Some(lifecycle) = &mut lifecycle {
                 let at = quiet.unwrap_or(engine.state().clock_ns);
-                let installed = active_release.as_ref().map(|r| r.artifact_hash.clone());
-                let notes = lifecycle.tick(&mut engine, &mut session, &mut active_release, at)?;
+                let notes = lifecycle.tick(&mut engine, &mut session, at)?;
                 emit_lifecycle_notes(notes, &engine);
-                if decision_shadow
-                    && let Some(release) = &active_release
-                    && installed.as_deref() != Some(release.artifact_hash.as_str())
-                {
-                    reserve_shadow_protection(&mut engine, release)?;
-                }
                 lifecycle.publish_status();
             }
             if let Some(ceiling) = quiet {
                 let reviewed = session.tick_model(&mut engine, ceiling);
-                session.poll_decisions(&mut engine, Some(ceiling))?;
-                emit_shadow_evaluations(
-                    &runlog,
-                    &mut session,
-                    active_release.as_ref().filter(|_| decision_shadow),
-                    shadow_exit_identity(&active_release, decision_shadow).as_deref(),
-                );
+                emit_decision_notes(&runlog, &mut session, decision_shadow);
                 reviewed?;
             }
             // Without a lifecycle nothing else gives a public source whose
@@ -3678,7 +3584,7 @@ pub(crate) fn run_stoppable(
             // same event under the same condition).
             if serving
                 && lifecycle.is_none()
-                && engine.state().continuous.is_none()
+                && engine.state().model.is_none()
                 && engine
                     .state()
                     .public_sources
@@ -3752,9 +3658,9 @@ pub(crate) fn run_stoppable(
                 let published_sequence = learning.as_ref()
                     .and_then(|store| store.durable_watermark())
                     .map_or(0, |cut| cut.sequence);
+                let _ = published_sequence;
                 let publish_cut = learner_reads_wal
-                    && (learner_cut_published.elapsed() >= Duration::from_secs(1)
-                        || session.economic_cut_pending(published_sequence));
+                    && learner_cut_published.elapsed() >= Duration::from_secs(1);
                 if publish_cut {
                     learner_cut_published = Instant::now();
                 }
@@ -3890,10 +3796,10 @@ pub(crate) fn run_stoppable(
             clean_shutdown,
             decision_shadow_no_send: decision_shadow,
             account_observation,
-            compute_deadlines: session.compute_deadlines(),
-            decision_opportunities: session.decision_opportunities(),
-            decisions_started: session.decisions().0,
-            superseded_snapshots: session.superseded_snapshots(),
+            decisions: session.decision_counts().0,
+            decisions_chosen: session.decision_counts().1,
+            decisions_unknown: session.decision_counts().2,
+            decision_refusals: session.decision_counts().3,
             maximum_ingress_lag_ns,
             peak_rss_bytes: crate::runlog::peak_rss_bytes(),
             records,
@@ -4436,42 +4342,6 @@ pub fn state_dir(config: &ConfigFile) -> PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     }
-}
-/// Reserve the same protection footprint for a Shadow's modeled orders.
-/// There is no execution driver in Shadow to install it. This updates only
-/// accounting headroom; no capability or request is granted here.
-fn reserve_shadow_protection(
-    engine: &mut Engine,
-    release: &mm_core::contracts::ModelRelease,
-) -> Result<()> {
-    use mm_core::joint::parametric::TemplateAction;
-    let Some(execution) = release.artifact.execution.as_ref() else {
-        return Ok(());
-    };
-    let includes_reduce = execution
-        .templates
-        .iter()
-        .flat_map(|template| &template.commands)
-        .any(|command| matches!(command.action, TemplateAction::Reduce { .. }));
-    let state = engine.state();
-    let costs = crate::binance_request_load::protection_footprint_for_scope(
-        &state.config,
-        &state.requests,
-        includes_reduce,
-    )?;
-    if costs != state.requests.budget.protected {
-        engine.apply(Event::ProtectRequests { costs })?;
-    }
-    Ok(())
-}
-fn shadow_exit_identity(
-    release: &Option<mm_core::contracts::ModelRelease>,
-    decision_shadow: bool,
-) -> Option<String> {
-    release
-        .as_ref()
-        .filter(|_| decision_shadow)
-        .and_then(|release| release.artifact.approved_exit_policy_identity().ok())
 }
 fn read_bounded_file(path: &Path, maximum_bytes: u64, what: &str) -> Result<Vec<u8>> {
     use std::io::Read;

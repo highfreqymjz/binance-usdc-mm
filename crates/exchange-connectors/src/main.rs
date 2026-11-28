@@ -45,12 +45,8 @@ impl From<TailPolicy> for mm_core::journal::TailPolicy {
 }
 #[derive(Subcommand)]
 enum Mode {
-    /// Internal: the service's own model build, run as a separate process.
-    /// Reads one job on standard input, writes the staged release file and
-    /// answers on standard output. No network, no credentials, no orders.
-    #[command(hide = true)]
-    ModelBuild,
-    /// Follow durable own-order and maturity evidence with a private recovery cursor.
+    /// The independent Learners: the public market law and the control
+    /// snapshot, both from this instance's committed Core WAL.
     LearnerEvidence {
         #[arg(long)]
         config: PathBuf,
@@ -139,7 +135,8 @@ enum Mode {
         seconds: Option<u64>,
     },
     /// No-send decision Shadow on public data or explicitly configured account evidence.
-    /// With a ModelRelease it logs QVI candidates, otherwise it collects evidence.
+    /// With an installed model and control snapshot it logs every decision,
+    /// otherwise it collects evidence.
     Shadow {
         /// Validate the exact service configuration and no-send boundary, then exit.
         #[arg(long, conflicts_with_all = ["resume", "seconds"])]
@@ -615,11 +612,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                 Err("learner requires a public learning policy".into())
             }
         }
-        Mode::ModelBuild => {
-            let outcome =
-                exchange_connectors::model_lifecycle::run_build_job(std::io::stdin().lock())?;
-            write_json(&mut std::io::stdout().lock(), &outcome)
-        }
         Mode::Shadow {
             validate_only,
             config,
@@ -861,7 +853,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             if cli.environment != Environment::Live {
                 return Err("operating report requires a live account scope".into());
             }
-            let report = exchange_connectors::action_evidence::operating::run(
+            let report = exchange_connectors::operating_report::run(
                 wal,
                 cli.maximum_bytes,
                 *opening_sequence,
@@ -1013,9 +1005,14 @@ fn print_monitor_panel(status: &mm_core::status::Status) {
         status.clock_ns
     );
     println!(
-        "  Model          : version={:?}  calibration={:?}",
-        status.model_version, status.calibration_version
+        "  Model          : sha256={:?}  epoch={}",
+        status.model_sha256, status.model_epoch
     );
+    println!(
+        "  Control        : sha256={:?}  valid_until_ns={:?}  eligibility={:?}",
+        status.control_sha256, status.control_valid_until_ns, status.control_eligibility
+    );
+    println!("  Market         : degraded={:?}  trades={:?}", status.market_degraded, status.market_trades);
     println!("  Model fault    : {:?}", status.model_fault);
     println!("  Model unavailable: {:?}", status.model_unavailable);
     println!(
@@ -1030,33 +1027,17 @@ fn print_monitor_panel(status: &mm_core::status::Status) {
         "  Orders         : active={}  pending={}  unknown={}",
         status.active_orders, status.pending_commands, status.unknown_commands
     );
-    println!(
-        "  Readiness      : observation={:?}  belief={:?}  value={:?}",
-        status
-            .last_action_readiness
-            .as_ref()
-            .map(|r| r.observation.ready()),
-        status
-            .last_action_readiness
-            .as_ref()
-            .map(|r| r.belief.ready()),
-        status
-            .last_action_readiness
-            .as_ref()
-            .map(|r| r.value.ready())
-    );
-    println!("  Disposition    : {:?}", status.readiness_disposition);
-    println!(
-        "  Authorized     : {:?}",
-        status
-            .last_action_readiness
-            .as_ref()
-            .map(|r| r.authorized.ready())
-    );
+    if let Some(decision) = &status.last_decision {
+        println!(
+            "  Decision       : seq={}  choice={}  chosen={:?}  candidates={}  current={}",
+            decision.sequence, decision.choice, decision.chosen, decision.candidates, decision.current
+        );
+    } else {
+        println!("  Decision       : none");
+    }
     println!("  Deadman armed  : {}", status.deadman_armed);
     println!("  Halt reasons   : {:?}", status.halt_reasons);
     println!("  Recovery issues: {:?}", status.recovery_issues);
-    println!("  Resource risks : {:?}", status.risk_resources);
     println!(
         "  Snapshot       : snapshot_ns={}  stale_ms={:?}",
         status.snapshot_ns, status.stale_ms

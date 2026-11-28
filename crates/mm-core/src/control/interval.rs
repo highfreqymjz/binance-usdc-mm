@@ -1,4 +1,4 @@
-//! Outward-rounded arithmetic for production probability and value bounds.
+//! Outward-rounded interval arithmetic for production probability and value bounds.
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -107,5 +107,78 @@ impl Interval {
             quotients.iter().copied().fold(f64::INFINITY, f64::min),
             quotients.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         )
+    }
+}
+
+impl Interval {
+    /// A validated interval from its endpoints.
+    pub fn new(lower: f64, upper: f64) -> Result<Self> {
+        let interval = Self { lower, upper };
+        interval.validate()?;
+        Ok(interval)
+    }
+    /// The smallest interval containing both.
+    pub fn hull(self, other: Self) -> Self {
+        Self {
+            lower: self.lower.min(other.lower),
+            upper: self.upper.max(other.upper),
+        }
+    }
+    pub fn width(self) -> f64 {
+        self.upper - self.lower
+    }
+    pub fn midpoint(self) -> f64 {
+        0.5 * (self.lower + self.upper)
+    }
+    pub fn contains(self, value: f64) -> bool {
+        self.lower <= value && value <= self.upper
+    }
+    /// Multiplication by an exact scalar.
+    pub fn scale(self, factor: f64) -> Result<Self> {
+        if !factor.is_finite() {
+            return Err("non-finite interval scale".into());
+        }
+        self.mul(Self::point(factor))
+    }
+    /// The intersection with `[lower, upper]`; an empty intersection is an error.
+    pub fn clamp(self, lower: f64, upper: f64) -> Result<Self> {
+        self.validate()?;
+        let clamped = Self {
+            lower: self.lower.max(lower),
+            upper: self.upper.min(upper),
+        };
+        if clamped.lower > clamped.upper {
+            return Err("interval clamp is empty".into());
+        }
+        Ok(clamped)
+    }
+    /// Outward-rounded sum of many intervals.
+    pub fn sum(items: impl IntoIterator<Item = Self>) -> Result<Self> {
+        items
+            .into_iter()
+            .try_fold(Self::point(0.0), |sum, item| sum.add(item))
+    }
+    /// Elementwise maximum of the endpoints: an enclosure of max(x, y).
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            lower: self.lower.max(other.lower),
+            upper: self.upper.max(other.upper),
+        }
+    }
+    /// Elementwise minimum of the endpoints: an enclosure of min(x, y).
+    pub fn min(self, other: Self) -> Self {
+        Self {
+            lower: self.lower.min(other.lower),
+            upper: self.upper.min(other.upper),
+        }
+    }
+    /// Outward-rounded exponential of the interval.
+    pub fn exp(self) -> Result<Self> {
+        self.validate()?;
+        Self::rounded(self.lower.exp(), self.upper.exp())
+    }
+    /// A probability: the enclosure intersected with [0, 1].
+    pub fn probability(self) -> Result<Self> {
+        self.clamp(0.0, 1.0)
     }
 }

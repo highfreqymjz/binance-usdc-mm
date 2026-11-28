@@ -9,20 +9,19 @@ use crate::{
     daemon::ConfigFile,
     learning_store::{CoreWatermark, PendingIndex},
     learning_window::{PublicEvent, PublicRun, Spec},
+    model_lifecycle::learner,
 };
 use mm_core::{
-    contracts::SupportDomain,
+    control::model::MarketSupport,
     joint::{
         controller::fingerprint,
         fitting,
         hawkes::{EventKind, Parameters},
         numeric::FitOptions,
         online::OnlineFilter,
-        qvi_runtime::{Feature, FeatureObservation},
         statistics::rescaled_mean_calibrated,
     },
     journal::ReadPosition,
-    observation::Schema,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -38,14 +37,6 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const CANDIDATE_VERSION: u32 = 14;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
-fn advance_lineage(reader: &mut mm_core::journal::RecordReader, target: u64) -> Result<()> {
-    while reader.head().0 - 1 < target {
-        if !reader.verify_successor()? {
-            return Err("candidate WAL ancestry ends before its evidence cut".into());
-        }
-    }
-    Ok(())
-}
 
 /// What public market learning observes and how much of it it keeps. Every
 /// value is the operator's declaration of an observation contract or a
@@ -62,7 +53,7 @@ pub struct PublicLearning {
     pub imbalance_levels: usize,
     /// Market support of an accepted record (spread, mark and reference
     /// ranges); its order and inventory bounds are not read here.
-    pub support: mm_core::contracts::SupportDomain,
+    pub support: MarketSupport,
     pub maximum_market_age_ns: u64,
     /// Accepted records the rolling window holds; the oldest leave as new
     /// ones arrive. A resource bound, not a claim that so many are needed.
@@ -96,41 +87,17 @@ impl PublicLearning {
         }
         self.spec().map(|_| ())
     }
-    pub(crate) fn validate_lifecycle(&self, lifecycle: &Policy) -> Result<()> {
-        let seed: SeedRequest = serde_json::from_value(lifecycle.mandate.clone())
-            .map_err(|e| format!("lifecycle mandate (seed fields): {e}"))?;
-        let market_bounds = |support: &mm_core::contracts::SupportDomain| {
-            (
-                support.minimum_spread_ticks,
-                support.maximum_spread_ticks,
-                support.minimum_reference,
-                support.maximum_reference,
-                support.minimum_official_mark,
-                support.maximum_official_mark,
-            )
-        };
-        if seed.time_origin_ns != self.time_origin_ns
-            || lifecycle.schema()? != self.schema
-            || seed.imbalance_levels != self.imbalance_levels
-            || seed.maximum_market_age_ns != self.maximum_market_age_ns
-            || lifecycle.execution_latency_seconds != self.execution_latency_seconds
-            || market_bounds(&seed.support) != market_bounds(&self.support)
-        {
-            return Err(
-                "public learner and model lifecycle have different observation contracts".into(),
-            );
-        }
-        Ok(())
-    }
 
     fn spec(&self) -> Result<crate::learning_window::Spec> {
-        public_market_spec(
-            self.time_origin_ns,
-            &self.schema,
-            self.imbalance_levels,
-            &self.support,
-            self.maximum_market_age_ns,
-        )
+        let spec = Spec {
+            time_origin_ns: self.time_origin_ns,
+            imbalance_levels: self.imbalance_levels,
+            support: self.support.clone(),
+            maximum_market_age_ns: self.maximum_market_age_ns,
+            schema: self.schema.clone(),
+        };
+        spec.validate()?;
+        Ok(spec)
     }
 }
 
@@ -485,143 +452,17 @@ impl PublicationAnchor {
     }
 }
 
-impl Committed<serde::de::IgnoredAny> {
-    pub(super) fn retention_floor(&self, request_sequence: u64) -> Result<u64> {
-        if self.incumbent.is_none() {
-            return Err("pinned public release lacks its candidate".into());
-        }
-        self.anchor
-            .as_ref()
-            .ok_or("public release lacks its committed WAL anchor")?;
-        let checkpoint = self
-            .checkpoint_cut
-            .as_ref()
-            .ok_or("public anchor has no WAL cut")?;
-        Ok(checkpoint.sequence.min(request_sequence))
-    }
-}
-
 impl Committed {
     pub(super) fn read(policy: &PublicLearning) -> Result<Self> {
         learner::read(&policy.directory.join(COMMITTED))?
             .ok_or_else(|| "awaiting a committed public learner publication".into())
     }
-
-    pub(super) fn check_request(
-        &self,
-        policy: &PublicLearning,
-        binding: &Binding,
-        cut: &CoreWatermark,
-    ) -> Result<()> {
-        if self.checkpoint_identity != checkpoint_identity(policy, binding)?
-            || self.learner_contract != identity(policy, binding)?
-        {
-            return Err("public learner publication does not match the configured contract".into());
-        }
-        let candidate = self
-            .incumbent
-            .as_ref()
-            .ok_or("awaiting a qualified public market candidate")?;
-        let checkpoint = self
-            .checkpoint_cut
-            .as_ref()
-            .ok_or("public incumbent has no committed WAL cut")?;
-        self.anchor
-            .as_ref()
-            .ok_or("public release lacks its committed WAL anchor")?;
-        let latest =
-            candidate
-                .prospective
-                .as_ref()
-                .map_or(candidate.trained_through.sequence, |evidence| {
-                    evidence
-                        .scored_through
-                        .sequence
-                        .max(candidate.trained_through.sequence)
-                });
-        if latest > cut.sequence || latest > checkpoint.sequence {
-            return Err(
-                "public candidate evidence is ahead of the release or checkpoint cut".into(),
-            );
-        }
-        Ok(())
+    /// The committed incumbent, once its publication anchor is present.
+    pub(super) fn incumbent(&self) -> Option<&MarketCandidate> {
+        self.anchor.as_ref()?;
+        self.incumbent.as_ref()
     }
-}
 
-/// Inputs frozen with a lifecycle build request.
-pub(super) struct ReleaseSource {
-    pub policy: PublicLearning,
-    pub wal: PathBuf,
-    pub maximum_record_bytes: usize,
-    pub cut: CoreWatermark,
-    pub published: Committed,
-    pub request_position: ReadPosition,
-}
-
-impl ReleaseSource {
-    pub(super) fn candidate(self, binding: &Binding) -> Result<MarketCandidate> {
-        let policy = &self.policy;
-        let published = self.published;
-        published.check_request(policy, binding, &self.cut)?;
-        let candidate = published
-            .incumbent
-            .ok_or("awaiting a qualified public market candidate")?;
-        let checkpoint = published
-            .checkpoint_cut
-            .ok_or("public incumbent has no committed WAL cut")?;
-        candidate.parameters.validate(0.0, 10000)?;
-        if candidate.version != CANDIDATE_VERSION
-            || candidate.learner_contract != published.learner_contract
-            || candidate.instrument != binding.contract.identity.instrument
-            || candidate.time_origin_ns != policy.time_origin_ns
-            || mm_core::joint::controller::fingerprint(&candidate.parameters)?
-                != candidate.parameters_sha256
-            || matches!(
-                (&candidate.evidence, &candidate.prospective),
-                (CandidateEvidence::Online { .. }, None)
-                    | (CandidateEvidence::Warmup { .. }, Some(_))
-            )
-        {
-            return Err(
-                "committed public market candidate has inconsistent identity or evidence".into(),
-            );
-        }
-        let anchor = published
-            .anchor
-            .ok_or("public release lacks its committed WAL anchor")?;
-        let expected = PublicationAnchor::digest(
-            &published.checkpoint_identity,
-            &published.learner_contract,
-            &checkpoint,
-            anchor.position,
-            &candidate,
-        )?;
-        if expected != anchor.sha256 {
-            return Err("public release anchor differs from the committed candidate".into());
-        }
-        let request_position = self.request_position;
-        let (first, first_position, last, last_position) =
-            if self.cut.sequence < checkpoint.sequence {
-                (&self.cut, request_position, &checkpoint, anchor.position)
-            } else {
-                (&checkpoint, anchor.position, &self.cut, request_position)
-            };
-        let first_hash = mm_core::journal::parse_hex(&first.chain_hash)
-            .ok_or("invalid public release anchor WAL hash")?;
-        let last_hash = mm_core::journal::parse_hex(&last.chain_hash)
-            .ok_or("invalid public release terminal WAL hash")?;
-        let mut reader = mm_core::journal::Journal::reader_after_position(
-            &self.wal,
-            self.maximum_record_bytes,
-            first_position,
-            (first.sequence, first_hash),
-        )?;
-        advance_lineage(&mut reader, last.sequence)?;
-        if reader.head().1 != last_hash || reader.read_position() != last_position {
-            return Err("public release WAL cuts do not match the same retained chain".into());
-        }
-        Ok(candidate)
-    }
 }
 
 #[derive(Serialize)]
@@ -731,7 +572,6 @@ impl PublicState {
         &mut self,
         policy: &PublicLearning,
         spec: &crate::learning_window::Spec,
-        imbalance_axis: usize,
         batch: &LearningReceipt<'_>,
         core_trade_clock_rejected: bool,
     ) -> Result<()> {
@@ -745,7 +585,7 @@ impl PublicState {
             gate.end("receive_clock_regressed");
         }
         // The Core journal holds no original wire bytes: canonical identity.
-        let piece = gate.push_public(state, batch, imbalance_axis, core_trade_clock_rejected)?;
+        let piece = gate.push_public(state, batch, core_trade_clock_rejected)?;
         let warming_up = self.incumbent.is_none();
         let coverage_open = gate.has_open_run();
         if let Some(piece) = piece {
@@ -864,7 +704,6 @@ impl PublicState {
         config: &ConfigFile,
         policy: &PublicLearning,
         spec: &crate::learning_window::Spec,
-        imbalance_axis: usize,
         cut: &CoreWatermark,
     ) -> Result<()> {
         let hash = mm_core::journal::parse_hex(&cut.chain_hash)
@@ -902,7 +741,6 @@ impl PublicState {
                     && let Err(reason) = self.consume(
                         policy,
                         spec,
-                        imbalance_axis,
                         &batch,
                         !frame.continuous_trade_time_qualified(before.last_public_trade.as_ref()),
                     )
@@ -985,7 +823,7 @@ impl PublicState {
                 || run.start < 0.0
                 || run.start_imbalance.is_some_and(|value| !value.is_finite())
                 || run.start_sampled_trade_ns.is_some_and(|sample| {
-                    mm_core::joint::belief_qvi::model_time(time_origin_ns, sample)
+                    mm_core::control::model::model_time(time_origin_ns, sample)
                         .is_ok_and(|time| time > run.start)
                 })
             {
@@ -994,7 +832,7 @@ impl PublicState {
             let mut previous = run.start;
             for event in run.events.iter() {
                 let time =
-                    mm_core::joint::belief_qvi::model_time(time_origin_ns, event.receive_ns)?;
+                    mm_core::control::model::model_time(time_origin_ns, event.receive_ns)?;
                 if time != event.end
                     || event.end < previous
                     || event.imbalance.is_some_and(|value| !value.is_finite())
@@ -1398,43 +1236,6 @@ fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: f64) -> 
         execution_latency_seconds,
     })
 }
-/// The observation contract of public market learning: the market
-/// coordinates a generated release also binds (depth imbalance, official
-/// mark, best bid and ask), each conditioned on its own receipt, and no
-/// order, command, memory or resource coordinate. It names no capital, no
-/// horizon and no exit: nothing here can qualify an action.
-fn public_market_spec(
-    time_origin_ns: u64,
-    schema: &Schema,
-    imbalance_levels: usize,
-    support: &SupportDomain,
-    maximum_market_age_ns: u64,
-) -> Result<Spec> {
-    let features = vec![
-        Feature::DepthImbalance {
-            levels: imbalance_levels,
-        },
-        Feature::MarkPrice,
-        Feature::BestBid,
-        Feature::BestAsk,
-    ];
-    let spec = Spec {
-        time_origin_ns,
-        prior_time: 0.0,
-        observation: vec![FeatureObservation::Conditioned; features.len()],
-        initial: mm_core::joint::qvi::State {
-            mode: 0,
-            coordinates: vec![0.0; features.len()],
-        },
-        features,
-        initial_flow: crate::release_builder::FLOW.into(),
-        support: support.clone(),
-        maximum_market_age_ns,
-        schema: schema.clone(),
-    };
-    spec.validate()?;
-    Ok(spec)
-}
 /// Fit the public aggressor stream on continuous, covered receive-time segments.
 struct PublicMarketFit {
     pub fit: fitting::HawkesFit,
@@ -1511,7 +1312,7 @@ fn fit_public_market(
         }
     }
 
-    let split = crate::release_calibration::split_of(receipt_times, holdout_fraction)?
+    let split = crate::learning_window::split_of(receipt_times, holdout_fraction)?
         .ok_or("window too short for a covered continuous train/held-out split")?;
     let request = fitting::HawkesRequest {
         kinds: plan.channels.iter().map(|channel| channel.kind).collect(),
@@ -1520,7 +1321,7 @@ fn fit_public_market(
         cap_multiple: plan.cap_multiple,
         options: plan.options.clone(),
         split_time: split,
-        time_resolution: crate::release_calibration::timestamp_resolution_ns(
+        time_resolution: crate::learning_window::timestamp_resolution_ns(
             receive_times.into_iter(),
         )?,
         covariates: 1,
@@ -1775,16 +1576,6 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     let contract = identity(policy, &config.binding)?;
     let spec = policy.spec()?;
     let instrument = config.binding.contract.identity.instrument.clone();
-    let imbalance_axis = spec
-        .features
-        .iter()
-        .position(|feature| {
-            matches!(
-                feature,
-                mm_core::joint::qvi_runtime::Feature::DepthImbalance { .. }
-            )
-        })
-        .ok_or("public market window observes no depth imbalance")?;
     let checkpoint = checkpoint_identity(policy, &config.binding)?;
     let (mut current, recovery) = restore_checkpoint(config, policy, &checkpoint, &contract)?;
     authenticate_checkpoint(config, &current)?;
@@ -1860,7 +1651,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 );
             }
             if current.position.as_ref().is_none_or(|p| p.0 < cut.sequence) {
-                current.advance(config, policy, &spec, imbalance_axis, &cut)?;
+                current.advance(config, policy, &spec, &cut)?;
                 changed = true;
             }
         }

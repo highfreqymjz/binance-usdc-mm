@@ -24,9 +24,13 @@ exact decimal on the grid. Refused as well, before and after: anything that is n
 public shadow (private, execution, control_socket, or any
 order capability). WAL, stop file, runlog and alerts paths are placed under DIR.
 The public generator leaves account fee_schedule null. Account-specific rates require an authenticated observation.
-The public Shadow mandate can include economic limits for evaluation. Quote
-sides, gross exposure and exit authorization must be explicitly null. The clock
-may be bound to the lifecycle. Monetary values must be explicit in the template.
+The public Shadow mandate can carry the operating authorization (profit-rate
+floor, resource rates, multiplier steps, review horizon, ρ_max) the control
+Learner solves under. Quote sides, gross exposure and exit authorization must be
+explicitly null. The authorization end T is set only together with a model
+lifecycle (--lifecycle --evaluation-expires-ns): the Learner's model and
+snapshot are built for that T and the Trader installs them without any send
+permission. Monetary values must be explicit in the template.
 The installed runtime performs the public API read.
 Rule freshness: the two required rule-age options are an operator policy, not
 a Binance validity promise. The accepted age must exceed refresh + 4 * HTTP
@@ -291,7 +295,7 @@ MANDATE_VALUES = {
     "protected_product_atoms", "maximum_loss_product_atoms",
     "experiment_loss_product_atoms", "provenance",
 }
-MANDATE_OPTIONAL = {"max_absolute_quantity_atoms", "economic_limits"}
+MANDATE_OPTIONAL = {"max_absolute_quantity_atoms", "operating"}
 MANDATE_AUTHORIZATION = {
     "expires_ns", "quote_sides", "max_gross_quantity_atoms", "exit_policy",
 }
@@ -322,29 +326,9 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
     for key in integer_fields & fields:
         if isinstance(value[key], bool) or not isinstance(value[key], int):
             raise Refused("Shadow mandate requires an explicit integer for " + key)
-    economics = value.get("economic_limits")
-    if economics is not None:
-        required_economics = {"minimum_net_profit_atoms", "maximum_loss_touch_probability"}
-        if not isinstance(economics, dict) or not (
-            required_economics <= set(economics) <= required_economics | {"off_ledger_cash"}
-        ):
-            raise Refused("economic_limits requires an explicit net profit floor and loss-touch probability")
-        profit_floor = economics["minimum_net_profit_atoms"]
-        loss_probability = economics["maximum_loss_touch_probability"]
-        if type(profit_floor) is not int or not 0 <= profit_floor < (1 << 127):
-            raise Refused("minimum_net_profit_atoms must be a nonnegative i128")
-        if type(loss_probability) not in (int, float) or not 0 <= loss_probability <= 1:
-            raise Refused("maximum_loss_touch_probability must be a number in [0, 1]")
-        cash = economics.get("off_ledger_cash")
-        if cash is not None:
-            if not isinstance(cash, dict) or set(cash) != {"lower_atoms", "upper_atoms"}:
-                raise Refused("off_ledger_cash requires lower_atoms and upper_atoms")
-            lower, upper = cash["lower_atoms"], cash["upper_atoms"]
-            if (
-                type(lower) is not int or type(upper) is not int
-                or not -(1 << 127) <= lower <= upper < (1 << 127)
-            ):
-                raise Refused("off_ledger_cash requires ordered i128 bounds")
+    operating = value.get("operating")
+    if operating is not None:
+        check_operating_authorization(operating)
     capital = value["capital_authorization"]
     protected = value["protected_product_atoms"]
     loss = value["maximum_loss_product_atoms"]
@@ -374,95 +358,101 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
     return dict(value)
 
 
-LIFECYCLE_DERIVED = ("sizing", "maximum_inventory_lots", "loss_budget", "time_origin_ns", "expires_ns")
+OPERATING_RATES = ("running_risk_rate_limit", "request_rate_limit", "capital_limit",
+                   "evidence_window_seconds", "review_seconds",
+                   "profit_multiplier_cap", "risk_multiplier_cap", "request_multiplier_cap",
+                   "capital_multiplier_cap", "maximum_multiplier_step", "signal_noise_floor")
+OPERATING_NONNEGATIVE = ("profit_multiplier_step", "risk_multiplier_step", "request_multiplier_step",
+                        "capital_multiplier_step", "initial_profit_multiplier", "initial_risk_multiplier")
+OPERATING_FIELDS = set(OPERATING_RATES) | set(OPERATING_NONNEGATIVE) | {
+    "minimum_profit_rate", "maximum_loss_touch_probability", "minimum_window_fills",
+    "inventory_grid_lots", "inventory_grid_half_points", "maximum_missed_windows",
+}
 
 
-def lifecycle_policy(policy, core_mandate, rules, money_decimals, origin_ns, expires_ns):
-    """The model_lifecycle policy of a full-scale instance.
+def check_operating_authorization(value):
+    """Mirror mm_core::risk::OperatingAuthorization::validate.
 
-    The operator's policy file gives the model's structure and its declared
-    priors. What the account's evaluation scope decides is never taken from
-    it: order sizes come from the reconciled account (`sizing`, never a lot
-    table or a declared capital), the inventory scope from the explicit net limit or the public
-    venue quantity domain, the path-loss budget
-    from the declared maximum loss, and the clock from the two explicit
-    instants. A policy that fixes any of those, hand-enters the market volume
-    in front of an order, supplies its own physical Hawkes law, or leaves out
-    the replacement policy is refused.
+    Rates are per second of real elapsed time in the settlement currency's
+    money units (not atoms): they are not rescaled with money_decimals.
     """
-    if not isinstance(policy, dict) or not isinstance(policy.get("mandate"), dict):
-        raise Refused("lifecycle policy must be an object with a mandate object")
-    m = policy["mandate"]
-    given = [key for key in LIFECYCLE_DERIVED if key in m]
-    if given:
-        raise Refused("lifecycle mandate must not give %s: they are derived from core.mandate and the explicit instants" % ", ".join(given))
-    if "order_lots" in m:
-        raise Refused("lifecycle mandate must omit order_lots: quantities are derived from capital")
-    if ("cumulative_depth_lots" in m or "depth_ahead_lots" in m or "queue_level_lots" in m or "queue_ahead_lots" in m or "post_offsets" in m
-            or not (isinstance(m.get("depth_ahead_levels"), int) and m["depth_ahead_levels"] >= 1)):
-        raise Refused("lifecycle mandate needs depth_ahead_levels (measured from the book) and derives queue depth and post offsets")
-    joint = m.get("joint")
-    if not isinstance(joint, dict):
-        raise Refused("lifecycle mandate needs its joint contract")
-    if joint.get("exit") is not None or not isinstance(joint.get("generated_exit"), dict):
-        raise Refused("lifecycle mandate needs joint.generated_exit and a null joint.exit")
-    # A null joint.reduce is derived by the model lifecycle from the seed
-    # displayed depth of the opposing book for each size (NotIdentified).
-    hypotheses = m.get("hypotheses")
-    if not isinstance(hypotheses, list) or not hypotheses or any(
-        not isinstance(hypothesis, dict) or hypothesis.keys() != {"id", "delay_multiplier", "prior"}
-        for hypothesis in hypotheses
-    ):
-        raise Refused("lifecycle mandate hypotheses require id, delay_multiplier and prior")
-    if not isinstance(policy.get("upgrade"), dict):
-        raise Refused("lifecycle policy needs its upgrade (misfit monitoring and replacement) policy")
-    for name, value in (("lifecycle-origin-ns", origin_ns), ("lifecycle-expires-ns", expires_ns)):
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= U64:
-            raise Refused("%s must be a positive u64 integer" % name)
-    if expires_ns <= origin_ns:
-        raise Refused("lifecycle-expires-ns must follow lifecycle-origin-ns")
-    lot = rules["units"]["lot"]
-    # This generator creates public no-send configurations. When the
-    # mandate omits a net limit, seed the model domain from the venue rules.
-    # resolve_sizing narrows public Maker candidates to the smallest legal lot.
-    inventory = core_mandate.get("max_absolute_quantity_atoms", rules["max_quantity"]) // lot
-    if inventory < 1:
-        raise Refused("core.mandate max_absolute_quantity_atoms is below one lot")
-    out = json.loads(json.dumps(policy))
-    m = out["mandate"]
-    m.pop("order_lots", None)
-    m["time_origin_ns"] = origin_ns
-    m["expires_ns"] = expires_ns
-    # Order sizes come from the account the seed state reconciled (the
-    # model build reads its equity and free margin); public Shadow has no
-    # account and values the venue's smallest legal order alone. Only the
-    # mandate's protected floor is taken from the operator.
-    m["sizing"] = {
-        "protected_product_atoms": core_mandate["protected_product_atoms"],
-    }
-    m["maximum_inventory_lots"] = inventory
-    # Money units, exactly: the declared loss in product atoms over the scale.
-    m["loss_budget"] = float(D(core_mandate["maximum_loss_product_atoms"]) / (D(10) ** money_decimals))
-    end = float(D(expires_ns - origin_ns) / D(10 ** 9))
-    m["joint"]["options"]["end"] = end
-    m["joint"]["generated_exit"]["options"]["end"] = end
-    support = m.get("support")
-    if not isinstance(support, dict):
-        raise Refused("lifecycle mandate needs its support domain")
-    support["maximum_inventory_lots"] = inventory
-    support["maximum_order_lots"] = inventory
-    return out
+    if not isinstance(value, dict) or set(value) != OPERATING_FIELDS:
+        raise Refused("core.mandate.operating must give exactly " + ", ".join(sorted(OPERATING_FIELDS)))
+
+    def number(key):
+        x = value[key]
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or x != x or x in (float("inf"), float("-inf")):
+            raise Refused("operating.%s must be a finite number" % key)
+        return x
+
+    number("minimum_profit_rate")
+    for key in OPERATING_RATES:
+        if number(key) <= 0:
+            raise Refused("operating.%s must be positive" % key)
+    for key in OPERATING_NONNEGATIVE:
+        if number(key) < 0:
+            raise Refused("operating.%s must be nonnegative" % key)
+    if not 0 <= number("maximum_loss_touch_probability") <= 1:
+        raise Refused("operating.maximum_loss_touch_probability must be in [0, 1]")
+    if (value["initial_profit_multiplier"] > value["profit_multiplier_cap"]
+            or value["initial_risk_multiplier"] > value["risk_multiplier_cap"]):
+        raise Refused("operating initial multipliers must not exceed their caps")
+    for key in ("minimum_window_fills", "inventory_grid_lots", "inventory_grid_half_points",
+                "maximum_missed_windows"):
+        x = value[key]
+        if isinstance(x, bool) or not isinstance(x, int) or x <= 0 or x > U64:
+            raise Refused("operating.%s must be a positive integer" % key)
+    return dict(value)
+
+
+LIFECYCLE_FIELDS = {"learner_directory", "minimum_warmup_trades"}
+LIFECYCLE_OPTIONAL = {"directory", "recovery"}
+
+
+def lifecycle_policy(policy, out):
+    """The model_lifecycle policy of an instance (model_lifecycle::Policy).
+
+    The policy names the independent control Learner's absolute state
+    directory and the fewest real aggregate trades the re-formed market
+    memory needs after a coverage loss. Everything the model consists of
+    (the market law, the execution law, the reduced state space, the
+    relative value, the multipliers) is learned from this instance's
+    committed Core WAL and published by that Learner; nothing of it is
+    declared here. The authorization end T and the operating authorization
+    live in core.mandate.
+    """
+    if not isinstance(policy, dict) or not LIFECYCLE_FIELDS <= set(policy) <= LIFECYCLE_FIELDS | LIFECYCLE_OPTIONAL:
+        raise Refused("lifecycle policy must give learner_directory and minimum_warmup_trades"
+                      " (optionally directory, recovery)")
+    directory = policy["learner_directory"]
+    if not isinstance(directory, str) or not os.path.isabs(directory):
+        raise Refused("lifecycle learner_directory must be an absolute path")
+    if os.path.abspath(directory) == os.path.abspath(out):
+        raise Refused("the Learner's state directory must not be the Trader's instance directory")
+    trades = policy["minimum_warmup_trades"]
+    if isinstance(trades, bool) or not isinstance(trades, int) or not 0 <= trades <= U64:
+        raise Refused("lifecycle minimum_warmup_trades must be a u64 integer")
+    if "directory" in policy and (not isinstance(policy["directory"], str) or not os.path.isabs(policy["directory"])):
+        raise Refused("lifecycle directory must be an absolute path")
+    recovery = policy.get("recovery")
+    if recovery is not None:
+        ttl = recovery.get("cancel_ttl_ns") if isinstance(recovery, dict) else None
+        if set(recovery) != {"cancel_ttl_ns"} or isinstance(ttl, bool) or not isinstance(ttl, int) or not 0 < ttl <= U64:
+            raise Refused("lifecycle recovery requires a positive cancel_ttl_ns")
+    return json.loads(json.dumps(policy))
 
 
 def public_only(c, where):
     lifecycle = c.get("model_lifecycle")
+    mandate = (c.get("core") or {}).get("mandate") or {}
     evaluation_t = None
     if lifecycle is not None:
-        mandate = lifecycle.get("mandate") if isinstance(lifecycle, dict) else None
-        evaluation_t = mandate.get("expires_ns") if isinstance(mandate, dict) else None
+        if not isinstance(lifecycle, dict):
+            raise Refused("model_lifecycle must be an object")
+        evaluation_t = mandate.get("expires_ns")
         if isinstance(evaluation_t, bool) or not isinstance(evaluation_t, int) or evaluation_t <= 0:
-            raise Refused("public lifecycle requires a finite positive evaluation T")
-    unapproved_shadow_mandate((c.get("core") or {}).get("mandate"), evaluation_t)
+            raise Refused("a public lifecycle requires a finite positive authorization end T in core.mandate.expires_ns")
+    unapproved_shadow_mandate(mandate, evaluation_t)
     problems = []
     if c.get("private") is not False:
         problems.append("private is not false")
@@ -479,26 +469,15 @@ def public_only(c, where):
 
 
 def check_learning_contract(lifecycle, public):
-    """Check the observation fields shared by the two Learner workers."""
+    """The two Learner workers run in one process on one evidence source."""
     if lifecycle is None:
         return
     if public is None:
-        raise Refused("model lifecycle requires a public learning policy")
+        raise Refused("model lifecycle requires a public learning policy: the control Learner consumes the committed market law")
     if not lifecycle.get("learner_directory"):
         raise Refused("public learning with a model lifecycle requires learner_directory")
-    mandate = lifecycle["mandate"]
-    for field in ("time_origin_ns", "schema", "imbalance_levels", "maximum_market_age_ns"):
-        if field not in mandate or public.get(field) != mandate[field]:
-            raise Refused(f"public learning and lifecycle observation contracts differ in {field}")
-    if public.get("execution_latency_seconds") != lifecycle.get("execution_latency_seconds"):
-        raise Refused("public learning and lifecycle execution latency differ")
-    market_fields = (
-        "minimum_spread_ticks", "maximum_spread_ticks", "minimum_reference",
-        "maximum_reference", "minimum_official_mark", "maximum_official_mark",
-    )
-    for field in market_fields:
-        if field not in mandate["support"] or (public.get("support") or {}).get(field) != mandate["support"][field]:
-            raise Refused(f"public learning and lifecycle market support differ in {field}")
+    if not os.path.isabs(public.get("directory", "")):
+        raise Refused("public learning directory must be absolute")
 
 
 def official_rules_policy(refresh_ms, valid_for_ms, timeout_ms):
@@ -609,14 +588,13 @@ def main(argv=None):
     ap.add_argument("--public-learning-origin-ns", type=int, help="fixed time origin of the public learner's model clock (ns); required with --public-learning")
     ap.add_argument("--core-archive-max-bytes", type=int, help="limit archived Core WAL bytes (core_archive_retention). Core WAL for an authorized operating period is retained. Omit to keep every archived segment.")
     ap.add_argument("--evidence-archive-max-bytes", type=int, help="limit archived Evidence WAL bytes (evidence_archive_retention). Omit to keep every archived segment.")
-    ap.add_argument("--lifecycle", help="model_lifecycle policy file (structure and declared priors); with the two instants below the service builds and installs its own full-scale model")
-    ap.add_argument("--lifecycle-origin-ns", type=int, help="fixed time origin of the model clock (ns)")
-    ap.add_argument("--lifecycle-expires-ns", type=int, help="absolute end of the public no-send evaluation (ns); funding settlement times come from market observations")
+    ap.add_argument("--lifecycle", help="model_lifecycle policy file (the control Learner's state directory and warm-up trade count); the service then installs the model and control snapshot that Learner publishes from this instance's committed WAL")
+    ap.add_argument("--evaluation-expires-ns", type=int, help="absolute authorization end T (ns) of the public no-send evaluation; the Learner builds its model and snapshot for this T and the terminal correction is anchored on it")
     a = ap.parse_args(argv)
     if (a.public_learning is None) != (a.public_learning_origin_ns is None):
         ap.error("--public-learning and --public-learning-origin-ns go together")
-    if len({a.lifecycle is None, a.lifecycle_origin_ns is None, a.lifecycle_expires_ns is None}) != 1:
-        ap.error("--lifecycle, --lifecycle-origin-ns and --lifecycle-expires-ns go together")
+    if (a.lifecycle is None) != (a.evaluation_expires_ns is None):
+        ap.error("--lifecycle and --evaluation-expires-ns go together")
     try:
         target = os.path.join(os.path.abspath(a.out), "config.json")
         out = os.path.abspath(a.out)
@@ -670,13 +648,7 @@ def main(argv=None):
                       "maximum_loss_product_atoms",
                       "experiment_loss_product_atoms"):
             mandate[field] *= scale
-        if (economics := mandate.get("economic_limits")) is not None:
-            economics["minimum_net_profit_atoms"] *= scale
-            if (cash := economics.get("off_ledger_cash")) is not None:
-                cash["lower_atoms"] *= scale
-                cash["upper_atoms"] *= scale
-                if cash["lower_atoms"] < -(1 << 127) or cash["upper_atoms"] >= (1 << 127):
-                    raise Refused("off_ledger_cash exceeds i128 after converting money units")
+        # core.mandate.operating is in money units per second: no rescaling.
         if mandate["capital_authorization"]["basis"] == "dedicated_amount":
             mandate["capital_authorization"]["limit_product_atoms"] *= scale
         for contract in (c["binding"]["contract"], c["core"]["contract"]):
@@ -693,7 +665,7 @@ def main(argv=None):
         for contract in (c["binding"]["contract"], c["core"]["contract"]):
             contract["fee_schedule"] = None
             contract["maintenance"] = []
-        evaluation_t = installed_lifecycle["mandate"]["expires_ns"] if installed_lifecycle is not None else None
+        evaluation_t = mandate.get("expires_ns") if installed_lifecycle is not None else None
         c["core"]["mandate"] = unapproved_shadow_mandate(mandate, evaluation_t)
         c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
             a.venue, "/fapi/v1/exchangeInfo", digest)
@@ -702,15 +674,17 @@ def main(argv=None):
                 raise Refused("the instance already names a model: a lifecycle is given with --lifecycle only")
             with open(a.lifecycle) as f:
                 policy = json.load(f)
-            c["model_lifecycle"] = lifecycle_policy(
-                policy, c["core"]["mandate"], rules, money, a.lifecycle_origin_ns, a.lifecycle_expires_ns)
-            # The evaluation clock is not trading authorization: this file
+            expires = a.evaluation_expires_ns
+            if isinstance(expires, bool) or not 0 < expires <= U64:
+                raise Refused("evaluation-expires-ns must be a positive u64 integer")
+            c["model_lifecycle"] = lifecycle_policy(policy, out)
+            # The authorization end is not trading authorization: this file
             # remains private=false, without execution/credentials/capabilities,
             # and all order/exposure/exit permission fields remain null.
-            c["core"]["mandate"]["expires_ns"] = a.lifecycle_expires_ns
+            c["core"]["mandate"]["expires_ns"] = expires
             sys.stderr.write(
-                "mm-mkconfig: public no-send lifecycle and Core evaluation T both set to %d ns; "
-                "no order/exposure/exit authorization has been granted.\n" % a.lifecycle_expires_ns)
+                "mm-mkconfig: public no-send lifecycle: Core authorization end T set to %d ns; "
+                "no order/exposure/exit authorization has been granted.\n" % expires)
         for field, limit in (("core_archive_retention", a.core_archive_max_bytes),
                              ("evidence_archive_retention", a.evidence_archive_max_bytes)):
             if limit is not None:

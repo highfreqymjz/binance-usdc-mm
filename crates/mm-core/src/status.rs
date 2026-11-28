@@ -1,7 +1,8 @@
 //! Inspectable deterministic core status; no remote metrics dependency.
 use crate::{
     Result,
-    engine::{CommandStatus, State},
+    control::select::Choice,
+    engine::{CommandStatus, DecisionRecord, State},
 };
 use serde::{Deserialize, Serialize};
 /// 运行语义分级：任意层失败即停在该层，下层不再评估。
@@ -14,14 +15,14 @@ pub enum StatusSemantic {
     /// public/depth、public/markPrice、server time 水位在 TTL 内，
     /// 无 book invalid，无 identified gap。
     FeedsHealthy,
-    /// model_fault/model_unavailable 为空、continuous_state 存在、
-    /// Readiness 的 observation/belief/value 就绪。
+    /// model_fault/model_unavailable 为空、市场状态未降级、控制快照已安装
+    /// 且最近一次决策仍绑定当前模型与快照。
     ModelSupported,
-    /// ModelSupported 成立、authorized 就绪、Maker 费率为零、
-    /// 预算 ready、preview_plan 通过。
+    /// ModelSupported 成立、账户已核账、费率可用、预算 ready、
+    /// 最近决策的计划通过 preview_plan。
     ExecutionAuthorized,
-    /// ExecutionAuthorized 成立、readiness_disposition 为 Ready、
-    /// 无 halt、无清算中：可以正常新增做市风险。
+    /// ExecutionAuthorized 成立、快照资格允许经济动作、无 halt：
+    /// 可以正常新增做市风险。
     SafeToAddRisk,
 }
 impl StatusSemantic {
@@ -60,62 +61,18 @@ fn fresh_authority(state: &State, endpoint: &str, now_ns: u64) -> bool {
         })
 }
 
-// A stored assessment describes its original facts. Status must not present
-// its conclusions as current after a fill, rule change, posterior update, or
-// elapsed review deadline. Checking these identities performs no QVI solve.
-fn assessment_current(
-    state: &State,
-    proposal: &crate::joint::qvi_runtime::Proposal,
-    now_ns: u64,
-) -> Result<bool> {
-    use crate::joint::{
-        controller::fingerprint,
-        qvi_runtime::{Artifact, feedback_authorization_hash, mode_signature},
-    };
-    let Some(artifact) = &state.continuous else {
+/// A stored decision describes its original facts. Status must not present
+/// its conclusions as current after a fill, a model or snapshot change, or
+/// an elapsed review. Checking these identities evaluates nothing.
+fn decision_current(state: &State, record: &DecisionRecord, now_ns: u64) -> Result<bool> {
+    let (Some(model), Some(control)) = (&state.model, &state.control) else {
         return Ok(false);
     };
-    let Some(information) = &state.continuous_state else {
-        return Ok(false);
-    };
-    let certificate = &proposal.readiness;
-    let artifact_hash = artifact.identity()?.0;
-    let posterior_hash = match &state.continuous_joint {
-        Some(posterior) => fingerprint(posterior)?,
-        None => fingerprint(information)?,
-    };
-    let risk_increasing = Artifact::adds_risk(&proposal.plan);
-    Ok(proposal.identity == artifact.model.identity
-        && proposal.feedback_cancel_ttl_ns == state.feedback_cancel_ttl_ns
-        && proposal.artifact_hash == artifact_hash
-        && certificate.artifact_hash == artifact_hash
-        && certificate.value_hash == artifact.value_hash()?
-        && proposal.now_ns == certificate.checked_ns
-        && proposal.now_ns <= now_ns
-        && now_ns < proposal.expires_ns
-        && proposal.expires_ns == artifact.expires_ns
-        && certificate.expires_ns == proposal.expires_ns
-        && (!certificate.identification
-            || state.config.mandate.identification.as_ref()
-                .is_some_and(|scope| now_ns < scope.expires_ns))
-        && proposal.decision.next_review.is_finite()
-        && now_ns < artifact.model_deadline_ns(proposal.decision.next_review)?
-        && certificate.risk_increasing == risk_increasing
-        && certificate.posterior_hash == posterior_hash
-        && certificate.fact_watermark_hash == state.feedback_fact_watermark_hash()?
-        && certificate.execution_hash == mode_signature(state)?
-        && certificate.resource_hash
-            == fingerprint(&(
-                &state.continuous_resources,
-                state.safety.consumed_loss,
-                state.safety.consumed_experiment,
-                state.ledger.position,
-                state.ledger.cash_product_atoms,
-            ))?
-        && certificate.candidate_hash == proposal.feedback_candidate_hash()?
-        && certificate.terminal_hash
-            == fingerprint(&(&artifact_hash, artifact.value_terminal_time()?))?
-        && certificate.authorization_hash == feedback_authorization_hash(state)?)
+    Ok(record.decision.model_sha256 == model.sha256()?
+        && record.decision.snapshot_sha256 == control.sha256()?
+        && record.decision.now_ns <= now_ns
+        && now_ns < record.review_ns
+        && record.execution_signature == state.execution_signature()?)
 }
 
 fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
@@ -147,25 +104,24 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
     if !feeds_ok {
         return StatusSemantic::ProcessAlive;
     }
-    let Some(proposal) = &state.last_action_assessment else {
+    let Some(record) = &state.last_decision else {
         return StatusSemantic::FeedsHealthy;
     };
     let model_ok = state.check_model_available().is_ok()
-        && state.continuous_joint.is_some()
+        && state
+            .market
+            .as_ref()
+            .is_some_and(|market| market.degraded.is_none())
         && state
             .system_health
             .as_ref()
             .is_some_and(|health| fresh_feed(&health.model, now_ns))
-        && assessment_current(state, proposal, now_ns).unwrap_or(false)
-        && proposal.readiness.observation.ready()
-        && proposal.readiness.belief.ready()
-        && proposal.readiness.value.ready();
+        && decision_current(state, record, now_ns).unwrap_or(false);
     if !model_ok {
         return StatusSemantic::FeedsHealthy;
     }
     let mut safety = state.safety.clone();
-    let execution_ok = proposal.readiness.action.ready()
-        && proposal.readiness.authorized.ready()
+    let execution_ok = record.send_authorized
         && state.position_confirmed
         && state.system_health.as_ref().is_some_and(|health| {
             [&health.private, &health.account]
@@ -181,9 +137,10 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
             .is_some_and(|fee| fee.usable_at(now_ns / 1_000_000))
         && state.requests.budget.ready
         && state.check_risk(now_ns).is_ok()
-        && state
-            .preview_plan(&proposal.plan, now_ns, proposal.expires_ns)
-            .is_ok()
+        && (record.plan.commands.is_empty()
+            || state
+                .preview_plan(&record.plan, now_ns, record.review_ns)
+                .is_ok())
         && safety.tick(now_ns / 1_000_000).is_ok()
         && safety.healthy(state.config.contract.identity.rules_version)
         && safety.armed()
@@ -191,9 +148,10 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
     if !execution_ok {
         return StatusSemantic::ModelSupported;
     }
-    if proposal.readiness.risk_increasing
-        && proposal.readiness_disposition()
-            == crate::joint::qvi_runtime::ReadinessDisposition::Ready
+    if state
+        .control
+        .as_ref()
+        .is_some_and(|control| control.eligibility.allows_economic_action())
         && state.halted.is_empty()
     {
         StatusSemantic::SafeToAddRisk
@@ -201,17 +159,38 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
         StatusSemantic::ExecutionAuthorized
     }
 }
+
+/// The last decision in brief.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionSummary {
+    pub sequence: u64,
+    pub now_ns: u64,
+    pub review_ns: u64,
+    pub choice: String,
+    pub chosen: Option<String>,
+    pub candidates: usize,
+    pub omissions: usize,
+    pub send_authorized: bool,
+    pub prepared_commands: usize,
+    pub identification: bool,
+    pub current: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
-    pub model_version: Option<u64>,
-    pub calibration_version: Option<String>,
+    pub model_sha256: Option<String>,
+    pub model_epoch: u64,
     pub model_fault: Option<String>,
     #[serde(default)]
     pub model_unavailable: Option<String>,
     #[serde(default)]
     pub model_outages: u64,
-    pub joint_frame_coverage: Option<crate::engine::JointFrameCoverage>,
-    pub unknown_model_errors: Vec<String>,
+    pub market_degraded: Option<String>,
+    pub market_trades: Option<u64>,
+    pub control_sha256: Option<String>,
+    pub control_valid_until_ns: Option<u64>,
+    pub control_eligibility: Option<crate::control::snapshot::OperatingEligibility>,
+    pub control_multipliers: Option<crate::control::reward::OperatingMultipliers>,
     pub authority_faults: std::collections::BTreeMap<String, String>,
     pub authority_sources: std::collections::BTreeMap<String, crate::input::AuthorityObservation>,
     pub missing_public_sources: Vec<String>,
@@ -239,16 +218,7 @@ pub struct Status {
     pub consumed_experiment: i128,
     pub recovery_issues: Vec<String>,
     pub halt_reasons: Vec<String>,
-    pub continuous_model_hash: Option<String>,
-    pub continuous_time: Option<f64>,
-    pub risk_resources: Vec<f64>,
-    pub supported_value_nodes: Option<usize>,
-    pub last_action_readiness: Option<crate::joint::qvi_runtime::ReadinessCertificate>,
-    /// Historical report at last_action_readiness.checked_ns, not a renewed
-    /// certificate for this status snapshot's clock or current account state.
-    #[serde(deserialize_with = "crate::joint::qvi::required_report_option")]
-    pub last_decision_error_report: Option<crate::joint::qvi::DecisionErrorReport>,
-    pub readiness_disposition: Option<crate::joint::qvi_runtime::ReadinessDisposition>,
+    pub last_decision: Option<DecisionSummary>,
     /// 运行语义分级：ProcessAlive ≠ FeedsHealthy ≠ ModelSupported ≠
     /// ExecutionAuthorized ≠ SafeToAddRisk。
     pub semantic: StatusSemantic,
@@ -273,31 +243,50 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         })
         .transpose()?;
     let semantic = evaluate_semantic_at(state, now_ns);
+    let last_decision = state
+        .last_decision
+        .as_ref()
+        .map(|record| {
+            Ok::<_, String>(DecisionSummary {
+                sequence: record.sequence,
+                now_ns: record.decision.now_ns,
+                review_ns: record.review_ns,
+                choice: match &record.decision.choice {
+                    Choice::Baseline => "baseline".into(),
+                    Choice::Candidate(_) => "candidate".into(),
+                    Choice::Unknown(reason) => format!("unknown: {reason}"),
+                },
+                chosen: record
+                    .decision
+                    .chosen()
+                    .map(|evaluated| evaluated.candidate.label.clone()),
+                candidates: record.decision.evaluated.len(),
+                omissions: record.decision.omissions.len(),
+                send_authorized: record.send_authorized,
+                prepared_commands: record.plan.commands.len(),
+                identification: record
+                    .certificate
+                    .as_ref()
+                    .is_some_and(|certificate| certificate.identification),
+                current: decision_current(state, record, now_ns)?,
+            })
+        })
+        .transpose()?;
     Ok(Status {
-        model_version: state
-            .continuous
-            .as_ref()
-            .map(|a| a.model.identity.model_version),
-        calibration_version: state
-            .continuous
-            .as_ref()
-            .map(|a| a.model.calibration_version.clone()),
+        model_sha256: state.model.as_ref().map(|model| model.sha256()).transpose()?,
+        model_epoch: state.model_epoch,
         model_fault: state.model_fault.clone(),
         model_unavailable: state
             .model_unavailable
             .clone()
-            .or_else(|| state.continuous.is_none().then(|| "model_missing".into())),
+            .or_else(|| state.model.is_none().then(|| "model_missing".into())),
         model_outages: state.model_outages,
-        joint_frame_coverage: state.joint_frame_coverage.clone(),
-        unknown_model_errors: state.continuous.as_ref().map_or_else(
-            || vec!["model_missing".into()],
-            |a| {
-                a.unknown_value_errors()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect()
-            },
-        ),
+        market_degraded: state.market.as_ref().and_then(|market| market.degraded.clone()),
+        market_trades: state.market.as_ref().map(|market| market.trades),
+        control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,
+        control_valid_until_ns: state.control.as_ref().map(|control| control.valid_until_ns),
+        control_eligibility: state.control.as_ref().map(|control| control.eligibility),
+        control_multipliers: state.control.as_ref().map(|control| control.multipliers.clone()),
         authority_faults: state.authority_faults.clone(),
         authority_sources: state.authority_sources.clone(),
         missing_public_sources: [
@@ -351,43 +340,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             |r| r.issues.clone(),
         ),
         halt_reasons: state.halted.iter().cloned().collect(),
-        continuous_model_hash: state
-            .continuous
-            .as_ref()
-            .map(|a| a.value_model_version())
-            .transpose()?,
-        continuous_time: state.continuous_time,
-        risk_resources: state.continuous_resources.clone(),
-        // Values are solved online from the live posterior: no stored node set.
-        supported_value_nodes: None,
-        last_action_readiness: state
-            .last_action_assessment
-            .as_ref()
-            .map(|proposal| proposal.readiness.clone()),
-        last_decision_error_report: state
-            .last_action_assessment
-            .as_ref()
-            .map(|proposal| {
-                let mut report = proposal.decision.error_report.clone();
-                report.retain_diagnostic_summary();
-                report
-            }),
-        readiness_disposition: state.last_action_assessment.as_ref().and_then(|proposal| {
-            if !assessment_current(state, proposal, now_ns).unwrap_or(false) {
-                return None;
-            }
-            let disposition = proposal.readiness_disposition();
-            if matches!(
-                disposition,
-                crate::joint::qvi_runtime::ReadinessDisposition::Ready
-                    | crate::joint::qvi_runtime::ReadinessDisposition::EconomicWait
-            ) && semantic.level() < StatusSemantic::ExecutionAuthorized.level()
-            {
-                None
-            } else {
-                Some(disposition)
-            }
-        }),
+        last_decision,
         semantic,
         snapshot_ns: now_ns,
         stale_ms: None,

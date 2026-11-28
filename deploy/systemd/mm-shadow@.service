@@ -1,8 +1,9 @@
 # Shadow Run: public market data only, no-send. The config must have
 # private=false and no execution or control_socket (mm-shadow-run and the
 # service refuse anything else), so this unit reads no credentials and cannot
-# send an order. model_lifecycle enables Learner valuation after warmup.
-# A configuration without a lifecycle collects public facts only.
+# send an order. With model_lifecycle it installs the Learner's published
+# model and control snapshot and logs every decision; without one it
+# collects public facts only.
 #
 # Instance name = run directory under /var/lib/mm, e.g.
 #   mm-shadow@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/config.json

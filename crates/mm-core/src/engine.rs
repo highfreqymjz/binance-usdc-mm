@@ -4,7 +4,14 @@
 use crate::{
     Result,
     contracts::Contract,
-    joint::control::{Action, Command, Delivered, Plan},
+    control::{
+        execution::{ExecutionBelief, OrderFact},
+        market::{MarketState, Touch},
+        model::Model,
+        select::{Choice, ControlInputs, Decision},
+        snapshot::ControlSnapshot,
+    },
+    joint::control::{Action, Command, OrderKey, Plan},
     journal::{Class, Journal, TailPolicy, TornTail},
     ledger::{Ledger, Trade},
     orders::{Order, Pending},
@@ -21,7 +28,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 107;
+pub const STATE_VERSION: u32 = 108;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -147,6 +154,10 @@ impl AccountMargin {
         }
     }
 
+    /// Free margin after the protected equity and reserved fees.
+    pub(crate) fn free(&self) -> i128 {
+        self.free_margin
+    }
     pub(crate) fn reserve_fee(&mut self, fee: i128) -> Result<()> {
         self.equity = self
             .equity
@@ -197,7 +208,7 @@ pub struct Intent {
     /// Originating immutable model/value and decision evidence. Required on
     /// the wire; protective commands explicitly carry None.
     #[serde(deserialize_with = "required_decision_certificate")]
-    pub decision_certificate: Option<crate::joint::qvi_runtime::ReadinessCertificate>,
+    pub decision_certificate: Option<DecisionCertificate>,
     pub command: Command,
     pub status: CommandStatus,
     pub created_ns: u64,
@@ -220,8 +231,76 @@ fn required_attempted_ns<'de, D: serde::Deserializer<'de>>(
 }
 fn required_decision_certificate<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<Option<crate::joint::qvi_runtime::ReadinessCertificate>, D::Error> {
-    Option::<crate::joint::qvi_runtime::ReadinessCertificate>::deserialize(deserializer)
+) -> std::result::Result<Option<DecisionCertificate>, D::Error> {
+    Option::<DecisionCertificate>::deserialize(deserializer)
+}
+/// The decision evidence a risk-increasing intent was prepared under: the
+/// installed model, the control snapshot, the decision record and the
+/// review it expires at. Checked again before every send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionCertificate {
+    pub model_sha256: String,
+    pub snapshot_sha256: String,
+    pub decision_sha256: String,
+    pub checked_ns: u64,
+    pub expires_ns: u64,
+    pub risk_increasing: bool,
+    /// Funded by the independent identification authorization rather than
+    /// by the operating eligibility.
+    pub identification: bool,
+}
+/// One committed decision of the Trader (final design §9, §14.2): the
+/// evaluated active set, the choice, the plan it prepared (if authorized to
+/// send) and the review it is held to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRecord {
+    /// State sequence the decision was evaluated at.
+    pub sequence: u64,
+    pub decision: Decision,
+    /// The plan the chosen candidate prepares; empty for Keep, Unknown or a
+    /// session without send authorization.
+    pub plan: Plan,
+    pub certificate: Option<DecisionCertificate>,
+    pub review_ns: u64,
+    /// The session held send authorization when it decided.
+    pub send_authorized: bool,
+    /// Fingerprint of the order and command facts at the decision.
+    pub execution_signature: String,
+}
+impl DecisionRecord {
+    pub fn sha256(&self) -> Result<String> {
+        crate::joint::controller::fingerprint(&self.decision)
+    }
+}
+/// A retired epoch's public memory and the basis it is bound to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarriedMemory {
+    pub beta: Vec<f64>,
+    pub channels: Vec<(crate::joint::hawkes::EventKind, f64)>,
+    pub time_origin_ns: u64,
+    /// h[channel][basis] at `at_ns`.
+    pub h: Vec<Vec<f64>>,
+    pub at_ns: u64,
+    pub formed_ns: u64,
+    pub trades: u64,
+    pub last_trade_receive_ns: Option<u64>,
+}
+impl CarriedMemory {
+    /// Whether `law` shares the basis the memory was formed under.
+    pub fn matches(&self, law: &crate::control::model::MarketLaw) -> bool {
+        let p = &law.parameters;
+        self.time_origin_ns == law.time_origin_ns
+            && self.beta == p.beta
+            && self.channels.len() == p.channels.len()
+            && self
+                .channels
+                .iter()
+                .zip(&p.channels)
+                .all(|((kind, scale), channel)| *kind == channel.kind && *scale == channel.mark_scale)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagedOrder {
@@ -261,7 +340,7 @@ pub struct Receipt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalReport {
-    pub order: crate::joint::market::OrderKey,
+    pub order: OrderKey,
     pub total: i64,
     pub filled: i64,
     pub status: String,
@@ -294,17 +373,6 @@ impl ExitTier {
         }
     }
 }
-/// The exact approved g action and held continuation at this durable prefix.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DisposalBinding {
-    pub kernel_version: String,
-    pub policy_hash: String,
-    pub action_id: String,
-    /// Released g flow held after this action, including while commands wait.
-    pub continuation_flow: String,
-    pub deadline_ns: u64,
-}
 /// The emergency the kernel derived, with the reasons that selected its tier
 /// and whatever inventory the accompanying plan leaves in place.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,8 +383,6 @@ pub struct SafeExit {
     pub residual_position: i64,
     /// Why the residual is not being reduced now; None when it is zero.
     pub residual_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disposal: Option<DisposalBinding>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
@@ -333,27 +399,6 @@ pub enum Event {
     /// Full late public trade evidence for statistical reconstruction only.
     HistoricalPublicTrade(crate::facts::PublicTrade),
     Ticker(crate::facts::Ticker),
-    ReplaceObservedModel {
-        #[serde(with = "crate::joint::qvi_runtime::wire::boxed")]
-        artifact: Box<crate::joint::qvi_runtime::Artifact>,
-        previous_artifact_hash: String,
-        previous_posterior_hash: String,
-        evidence_hash: String,
-        /// The new model's own filter of the recorded causal history,
-        /// computed and checked by the kernel when the record was written
-        /// (`Engine::replace_model_prepared`); replay installs it as is.
-        refiltered: Box<Refiltered>,
-    },
-
-    /// Causal local queue/execution prior. Its evidence identity is persisted;
-    /// it cannot reset an active filter or replenish session risk resources.
-    ObservedPrior {
-        flow_id: String,
-        received: Box<Delivered>,
-        model_hash: String,
-        evidence_hash: String,
-    },
-
     ServiceRenewed {
         id: u64,
         now_ns: u64,
@@ -431,26 +476,25 @@ pub enum Event {
     EvidenceApplied {
         frame: Box<crate::input::Frame>,
         applied_ns: u64,
-        joint: Option<Box<crate::input::JointFrame>>,
         /// The frame arrived on the public connection and proves it alive at
         /// its receive time; the kernel then refreshes derived feed health.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         public_transport: bool,
     },
-    /// Timer/received side evidence under the installed joint physical and
-    /// delivery law. Expected hidden wealth never changes the real ledger.
-    JointEvidence {
-        observation: Box<crate::input::JointFrame>,
-        now_ns: u64,
-    },
     ModelFault {
         reason: String,
     },
-    /// Loss of model support: freezes the conditional state, invalidates the
-    /// proposal and abandons unsent new risk. Explicit compatible reconstruction
-    /// is required; waiting or resetting to the release prior cannot recover it.
+    /// Loss of market coverage under the installed model: the market state
+    /// is degraded, the last decision is revoked and unsent new risk is
+    /// abandoned. `MarketRecovered` re-forms the memory from current facts.
     ModelUnavailable {
         reason: String,
+        now_ns: u64,
+    },
+    /// Coverage returned after `ModelUnavailable`: the analytic memory is
+    /// re-formed from rest at `now_ns` and warms up on real trades before
+    /// the model may support new risk again.
+    MarketRecovered {
         now_ns: u64,
     },
     BookSnapshot(crate::facts::Snapshot),
@@ -458,20 +502,31 @@ pub enum Event {
     BookInvalid {
         reason: String,
     },
-    InstallContinuous {
-        #[serde(with = "crate::joint::qvi_runtime::wire::boxed")]
-        artifact: Box<crate::joint::qvi_runtime::Artifact>,
+    /// Install a released model (market law, execution law, support): a new
+    /// model epoch with a market state formed from rest at `now_ns`.
+    InstallModel {
+        model: Box<Model>,
+        now_ns: u64,
     },
-    /// Ends the installed model's epoch when its posterior can no longer be
-    /// reconstructed (an identified observation gap, a model fault, a
-    /// restart whose history cannot be refiltered). The artifact, its
-    /// retained statistics and every proposal of it leave the state; the
-    /// public sources take a new history origin; delegated risk resources
-    /// become the ceiling of the next installation, never replenished. The
-    /// next epoch needs its own installed model and observed prior. Refused
-    /// while a posterior is active or an order or command is unresolved.
-    RetireContinuous {
+    /// Ends the installed model's epoch: the model, its market state, its
+    /// control snapshot and its last decision leave the state; the public
+    /// sources take a new history origin. Refused while an order or command
+    /// is unresolved.
+    RetireModel {
         reason: String,
+        now_ns: u64,
+    },
+    /// Install or replace the immutable control snapshot of the installed
+    /// model (final design §11). Replaces no fact and prepares no command.
+    InstallControl {
+        snapshot: Box<ControlSnapshot>,
+        now_ns: u64,
+    },
+    /// One decision at the current cut (final design §9, §14.2): the
+    /// evaluated active set and, when a candidate was chosen under send
+    /// authorization, the plan it prepares with its certificate.
+    Decision {
+        record: Box<DecisionRecord>,
         now_ns: u64,
     },
     /// Without an installed model there is no posterior a hole could
@@ -480,37 +535,6 @@ pub enum Event {
     /// model epoch is conditioned only on history after it. Refused while a
     /// model is installed; that epoch is ended by `RetireContinuous`.
     PublicHistoryOrigin {
-        now_ns: u64,
-    },
-    ContinuousDecision {
-        proposal: Box<crate::joint::qvi_runtime::Proposal>,
-        delivered: Delivered,
-    },
-    /// A fully evaluated live-account candidate whose action certificate did
-    /// not authorize submission. It changes no posterior, order or command;
-    /// it only makes the latest refusal auditable in WAL/status/runlog.
-    ContinuousAssessment {
-        proposal: Box<crate::joint::qvi_runtime::Proposal>,
-        delivered: Delivered,
-    },
-    /// A decision's solve reached frontier states of the installed
-    /// generated kernel: compile them with the release's recipe
-    /// (`Artifact::extend_frontier`). Replay compiles the same rows; the
-    /// posterior, the release identity and every authorization are kept.
-    ExtendContinuous {
-        frontier: Vec<usize>,
-    },
-    /// Return compiled rows the live posterior does not occupy to frontier
-    /// stubs (`Artifact::evict_rows`): a cache eviction when the compiled
-    /// rows exceed the release's budget. Replay evicts the same rows; the
-    /// states keep their addresses and are recompiled when reached again.
-    EvictContinuous {
-        states: Vec<usize>,
-    },
-    /// A live feedback computation exhausted its budget. Replay revokes the
-    /// previous dispatch certificate and review timer before protection runs.
-    ContinuousComputeDeadline {
-        delivered: Delivered,
         now_ns: u64,
     },
     FeedbackProtectionConfigured {
@@ -689,32 +713,6 @@ pub enum Event {
 }
 /// The replacement model's joint posterior at the committed observation cut
 /// and the journal range and source evidence covered by the refilter.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Refiltered {
-    pub joint: crate::joint::belief_qvi::JointPosterior,
-    pub flow: String,
-    pub base_sequence: u64,
-    pub last_sequence: u64,
-    pub evidence_records: u64,
-    pub received: Box<Delivered>,
-    pub filtered_sources: FilteredSources,
-    #[serde(deserialize_with = "required_option")]
-    pub likelihood: Option<LikelihoodRecord>,
-}
-/// A migration consumes the complete committed WAL prefix, whose record
-/// counter is deliberately independent of nested canonical State sequences.
-fn check_refilter_boundary(event: &Event, next_wal_sequence: u64) -> Result<()> {
-    if let Event::ReplaceObservedModel { refiltered, .. } = event {
-        if refiltered.base_sequence == 0
-            || refiltered.base_sequence > refiltered.last_sequence
-            || refiltered.last_sequence.checked_add(1) != Some(next_wal_sequence)
-        {
-            return Err("model replacement does not cover the exact committed WAL prefix".into());
-        }
-    }
-    Ok(())
-}
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 /// The position's margin buffer crossed zero (own equity below its
@@ -761,49 +759,6 @@ pub struct VenueSweep {
 /// Learning evidence held between drains (`Engine::take_learning`).
 const LEARNING_OUTBOX: usize = 65_536;
 pub const LEARNING_EVIDENCE_HALT: &str = "learning_evidence_unavailable";
-/// The exact canonical observation watermarks seen by the last successful
-/// conditional update. Later raw facts may commit even if filtering fails.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FilteredSources {
-    pub core_sequence: u64,
-    pub source_sequences: BTreeMap<String, (u64, String)>,
-    pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
-}
-/// Marginal of a retired epoch's joint posterior over its hypotheses, with
-/// the identity of what produced it. It is the joint filter's own
-/// conditioning on every own fill, no-fill survival and receipt of that
-/// epoch; it is not a refit and grants nothing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionPosterior {
-    pub execution_coordinates: Vec<String>,
-    pub artifact_sha256: String,
-    /// Hypothesis ids, in the model's order.
-    pub hypotheses: Vec<String>,
-    pub probabilities: Vec<f64>,
-    /// Core sequence of the posterior it was read from.
-    pub core_sequence: u64,
-}
-fn hypothesis_marginal(
-    posterior: &crate::joint::belief_qvi::JointPosterior,
-    hypotheses: usize,
-) -> Result<Vec<f64>> {
-    let mut masses = vec![0.0f64; hypotheses];
-    for branch in &posterior.branches {
-        let theta = branch.theta.probabilities()?;
-        if theta.len() != hypotheses || !branch.mass.is_finite() || branch.mass < 0.0 {
-            return Err("retired posterior does not match its hypotheses".into());
-        }
-        for (mass, probability) in masses.iter_mut().zip(theta) {
-            *mass += branch.mass * probability;
-        }
-    }
-    let total: f64 = masses.iter().sum();
-    if !total.is_finite() || total <= 0.0 {
-        return Err("retired posterior has no mass".into());
-    }
-    Ok(masses.into_iter().map(|mass| mass / total).collect())
-}
 #[derive(Debug, Clone, Default)]
 struct PendingCommandIndex {
     ids: imbl::OrdSet<u64>,
@@ -857,9 +812,9 @@ pub struct State {
     pub model_unavailable: Option<String>,
     /// Durable count of available -> unavailable transitions in this WAL.
     pub model_outages: u64,
-    /// Clock of the prior the current posterior started from.
+    /// Clock the installed model's market state was formed at.
     #[serde(deserialize_with = "required_option")]
-    pub continuous_since_ns: Option<u64>,
+    pub model_since_ns: Option<u64>,
     pub services: BTreeMap<u64, crate::service::Record>,
     #[serde(deserialize_with = "required_option")]
     pub adapter_binding: Option<String>,
@@ -882,59 +837,35 @@ pub struct State {
     pub health: Option<AccountHealth>,
     #[serde(deserialize_with = "required_option")]
     pub system_health: Option<crate::health::SystemHealth>,
-    #[serde(with = "crate::joint::qvi_runtime::wire::shared_option")]
-    pub continuous: Option<Arc<crate::joint::qvi_runtime::Artifact>>,
+    /// The installed released model (final design §10): shared, immutable.
     #[serde(deserialize_with = "required_option")]
-    pub last_continuous: Option<crate::joint::qvi_runtime::Proposal>,
-    /// Post-decision execution facts and source progress, retained with the WAL decision.
+    pub model: Option<Arc<Model>>,
+    /// The public market state under the installed model: analytic Hawkes
+    /// memory, covariates and coverage (`MarketState::apply`).
     #[serde(deserialize_with = "required_option")]
-    pub last_continuous_execution_signature: Option<String>,
-    /// Causal boundary after the root decision or its validated local attempts.
+    pub market: Option<MarketState>,
+    /// The conditional execution belief over own orders (`ExecutionBelief::condition`).
+    pub execution: ExecutionBelief,
+    /// The immutable control snapshot the decisions read (final design §11).
     #[serde(deserialize_with = "required_option")]
-    pub last_continuous_dispatch_watermark_hash: Option<String>,
+    pub control: Option<Arc<ControlSnapshot>>,
+    /// The last committed decision and the review it is held to.
     #[serde(deserialize_with = "required_option")]
-    pub last_action_assessment: Option<crate::joint::qvi_runtime::Proposal>,
+    pub last_decision: Option<DecisionRecord>,
+    /// The analytic Hawkes memory of a retired epoch, kept for the next
+    /// model whose exponential basis, mark maps and channel identities are
+    /// the same (final design §11): only the baseline, excitation weights or
+    /// mark law changed, so the memory is reused and no warm-up is repeated.
+    #[serde(deserialize_with = "required_option")]
+    pub carried_memory: Option<CarriedMemory>,
     /// Configured fallback policy lifetime, committed before evaluating actions.
     pub feedback_cancel_ttl_ns: u64,
     /// Durable cancel obligation retained across receipts and process restart.
     #[serde(deserialize_with = "required_option")]
     pub protective_cancel_ttl_ns: Option<u64>,
-    pub continuous_resources: Vec<f64>,
-    #[serde(deserialize_with = "required_option")]
-    pub continuous_state: Option<crate::joint::qvi::State>,
-    /// Sole probability law for hidden physical paths. `continuous_state` is
-    /// its known-state projection whenever this field is present.
-    #[serde(deserialize_with = "required_option")]
-    pub continuous_joint: Option<crate::joint::belief_qvi::JointPosterior>,
-    #[serde(deserialize_with = "required_option")]
-    pub continuous_time: Option<f64>,
-    /// Flow whose survival/arrival law advances the current posterior. This is
-    /// statistical state, not an inference from an ephemeral Proposal.
-    #[serde(deserialize_with = "required_option")]
-    pub continuous_flow: Option<String>,
-    /// Execution marginal frozen when the installed observation epoch ended.
-    #[serde(deserialize_with = "required_option")]
-    pub retained_continuous: Option<ExecutionPosterior>,
-    /// Log-likelihood record of the last continuous evidence and the
-    /// running total over this journal. Decisions read the paired operator
-    /// evidence on the same causal posterior cut.
-    #[serde(deserialize_with = "required_option")]
-    pub continuous_likelihood: Option<LikelihoodRecord>,
-    /// Counts committed Canonical frames for the installed artifact.
-    pub joint_frame_coverage: Option<JointFrameCoverage>,
-    /// Model epochs installed on this journal (`InstallContinuous`).
+    /// Model epochs installed on this journal (`InstallModel`).
     #[serde(default)]
     pub model_epoch: u64,
-    /// Delegated risk resources left by the last retired epoch: the ceiling
-    /// of the next installation's resources.
-    #[serde(default)]
-    pub retired_resources: Option<Vec<f64>>,
-    /// What the last retired epoch's joint filter had learned about the
-    /// hypotheses: the prior the next epoch's seed may start from.
-    #[serde(default)]
-    pub execution_posterior: Option<ExecutionPosterior>,
-    #[serde(deserialize_with = "required_option")]
-    pub continuous_sources: Option<FilteredSources>,
     pub safety: crate::safety::Safety,
     /// The venue sweep of the current stop (final design §13.2: freeze new
     /// risk, then cancel every ordinary and conditional order of the symbol
@@ -993,107 +924,12 @@ pub struct OperatingWalAnchor {
     pub sequence: u64,
     pub chain_sha256: String,
 }
-/// Log-likelihood the released model gave the received evidence.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LikelihoodRecord {
-    /// Receive time of the last evidence (model seconds).
-    pub time: f64,
-    pub flow_id: String,
-    pub label: Option<String>,
-    /// Log-likelihood of the last evidence at its recorded receive time.
-    pub log_likelihood: f64,
-    /// Evidence events counted in this journal.
-    pub batches: u64,
-    /// Sum of `log_likelihood` over them.
-    pub cumulative: f64,
-    #[serde(deserialize_with = "required_option")]
-    pub support_projection: Option<crate::joint::belief_qvi::JointSupportProjection>,
-    /// Structured filtering/operator error. Missing bounds remain unknown.
-    #[serde(default)]
-    pub operator_error: crate::joint::belief_qvi::JointOperatorError,
-}
-/// Counters for committed Canonical frames, scoped to one artifact and kernel.
-/// A frame without a joint input cannot be classified as an operator rejection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JointFrameCoverage {
-    pub artifact_sha256: String,
-    pub kernel_version: String,
-    pub routes: BTreeMap<crate::joint::belief_qvi::PropagationRoute, u64>,
-    pub completed_without_route: u64,
-    pub no_new_likelihood: u64,
-    pub rejected: u64,
-    pub unavailable: u64,
-    pub without_joint_input: u64,
-}
-
-impl JointFrameCoverage {
-    fn new(artifact: &crate::joint::qvi_runtime::Artifact) -> Result<Self> {
-        Ok(Self {
-            artifact_sha256: artifact.identity()?.0,
-            kernel_version: artifact.current_joint_kernel_version()?,
-            routes: BTreeMap::new(),
-            completed_without_route: 0,
-            no_new_likelihood: 0,
-            rejected: 0,
-            unavailable: 0,
-            without_joint_input: 0,
-        })
-    }
-}
-
-fn joint_evidence_already_consumed(
-    prior: &crate::joint::belief_qvi::JointPosterior,
-    observation: &crate::joint::belief_qvi::JointObservation,
-    time_origin_ns: u64,
-) -> Result<bool> {
-    if let Some(identity) = observation.identity() {
-        if let Some(consumed) = prior.consumed.iter().find(|old| {
-            old.source == identity.source
-                && old.epoch == identity.epoch
-                && old.sequence == identity.sequence
-        }) {
-            if consumed != identity {
-                return Err("conflicting duplicate joint observation identity".into());
-            }
-            return Ok(true);
-        }
-    } else if crate::joint::belief_qvi::model_time(time_origin_ns, observation.receive_ns())?
-        == prior.time
-    {
-        return Ok(true);
-    }
-    Ok(false)
-}
 /// Halt latched once `MAXIMUM_REDUCE_REFUSALS` reduces have been refused as
 /// not reducing: cancel-only from then on, inventory left to an operator.
 pub const REDUCE_REFUSED_HALT: &str = "reduce_refused_repeatedly";
 pub const MAXIMUM_REDUCE_REFUSALS: u32 = 3;
 /// Backoff after the first refusal, doubled for each further one.
 pub const REDUCE_REFUSAL_BACKOFF_NS: u64 = 1_000_000_000;
-/// Account records captured at the source cut of a model release.
-pub struct ReleaseSeedAccount {
-    ledger: Ledger,
-    orders: imbl::OrdMap<u64, ManagedOrder>,
-    commands: imbl::OrdMap<u64, Intent>,
-}
-
-impl ReleaseSeedAccount {
-    pub fn capture(state: &State) -> Self {
-        Self {
-            ledger: state.ledger.clone(),
-            orders: state.orders.clone(),
-            commands: state.commands.clone(),
-        }
-    }
-
-    pub fn matches(&self, state: &State) -> bool {
-        // The persistent collections skip shared tree nodes during equality.
-        self.ledger == state.ledger
-            && self.orders == state.orders
-            && self.commands == state.commands
-    }
-}
-
 impl State {
     fn record_terminal_report(&mut self, report: TerminalReport, joint_frame: bool) -> Result<()> {
         let id = report.order.id;
@@ -1182,14 +1018,6 @@ impl State {
             }
         }
         let has_missing_fills = managed.order.filled < report.filled;
-        let supported_pending = joint_frame
-            && managed.order.total == report.total
-            && (managed.reduce_only
-                || report
-                    .receipt
-                    .as_ref()
-                    .is_some_and(|receipt| receipt.outcome == ReceiptOutcome::AmendCancelled))
-            && self.continuous_joint.is_some();
         if let Some(previous) = self.terminal_reports.get_mut(&id) {
             if previous.order != report.order
                 || previous.total != report.total
@@ -1215,20 +1043,6 @@ impl State {
             self.health = None;
             self.safety.health = None;
             self.halted.insert("account_refresh_required".into());
-            // The joint notification law can condition on a supported early
-            // IOC terminal while the canonical ledger waits for actual fills.
-            // It cannot repair another unsupported execution law by assertion.
-            if !supported_pending {
-                let reason = "private terminal requires supported execution claims".to_owned();
-                if self.continuous_state.is_some() {
-                    self.apply_inner(&Event::ModelUnavailable {
-                        reason,
-                        now_ns: self.clock_ns,
-                    })?;
-                } else {
-                    self.model_unavailable = Some(reason);
-                }
-            }
         }
         self.settle_terminal_after_fact(id, joint_frame)
     }
@@ -1321,243 +1135,9 @@ impl State {
         Ok(())
     }
 
-    /// Retry the same receipt or local fact after admitting the exact sweep
-    /// destination or compiling a frontier row it reached. Recovery follows
-    /// the same evidence order and assigns addresses in that order.
-    fn with_frontier_rows<T>(&mut self, mut step: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
-        loop {
-            let (result, demand) = crate::joint::belief_qvi::capture_frontier_demand(|| step(self));
-            if result.is_ok() || (demand.modes.is_empty() && demand.sweeps.is_empty()) {
-                return result;
-            }
-            let modes: Vec<_> = demand.modes.into_iter().collect();
-            self.extend_continuous(&modes, &demand.sweeps)?;
-        }
-    }
-    /// Admit newly reached sweep states and compile the requested frontier
-    /// rows under the installed release identity.
-    fn extend_continuous(
-        &mut self,
-        modes: &[usize],
-        sweep_states: &[crate::joint::parametric::CatalogState],
-    ) -> Result<()> {
-        let artifact = self
-            .continuous
-            .clone()
-            .ok_or("frontier extension without an installed artifact")?;
-        let pending: Vec<usize> = modes
-            .iter()
-            .copied()
-            .filter(|&m| artifact.joint.law.is_frontier(m))
-            .collect();
-        self.continuous = Some(Arc::new(artifact.extend_frontier(&pending, sweep_states)?));
-        Ok(())
-    }
-    pub fn apply_joint_evidence(
-        &mut self,
-        input: &crate::input::JointFrame,
-        now_ns: u64,
-    ) -> Result<()> {
-        self.with_frontier_rows(|state| state.apply_joint_evidence_once(input, now_ns))
-    }
-    fn apply_joint_evidence_once(
-        &mut self,
-        input: &crate::input::JointFrame,
-        now_ns: u64,
-    ) -> Result<()> {
-        use crate::joint::belief_qvi::JointObservation;
-        self.check_model_available()?;
-        if input.observation.receive_ns() != now_ns {
-            return Err("joint evidence availability clock mismatch".into());
-        }
-        let artifact = self.continuous.clone().ok_or("joint artifact missing")?;
-        if input.maximum_market_age_ns == 0 {
-            return Err("joint evidence lacks bounded market freshness".into());
-        }
-        input
-            .support
-            .validate_release(&artifact, Some(&self.config.contract))?;
-        let prior = self
-            .continuous_joint
-            .as_ref()
-            .ok_or("joint posterior not initialized")?;
-        if self.continuous_flow.as_deref() != Some(input.flow_id.as_str()) {
-            return Err("joint evidence changes active action flow".into());
-        }
-        if let JointObservation::NoMessage {
-            coverage_complete, ..
-        } = &input.observation
-        {
-            if !coverage_complete
-                || self
-                    .public_sources
-                    .values()
-                    .any(|cursor| cursor.identified_gap())
-            {
-                return Err("unobserved source interval is not no-message evidence".into());
-            }
-        }
-        // Identity deduplication must happen before continuous conditioning:
-        // an idempotent point update cannot become a second feature likelihood
-        // or a new scored sample. A zero-length timer observes no interval.
-        if joint_evidence_already_consumed(prior, &input.observation, artifact.time_origin_ns)? {
-            return Ok(());
-        }
-        if crate::joint::belief_qvi::private_notification_consumed(prior, &input.observation)? {
-            // Preserve new fee metadata and source IDs without treating a
-            // retransmission as another survival or continuous observation.
-            let transition = artifact.condition_joint_observation(
-                self,
-                prior,
-                &input.flow_id,
-                &input.observation,
-                prior.known_mode,
-                &[],
-            )?;
-            let fee_disclosed = prior.received_fills != transition.posterior.received_fills
-                || prior.confirmed_fills != transition.posterior.confirmed_fills;
-            if let Some(record) = self.continuous_likelihood.as_mut() {
-                if fee_disclosed {
-                    // A first fee disclosure is authoritative metadata, but no
-                    // ancillary measurement law makes it a certified no-op.
-                    let unknown = crate::joint::belief_qvi::JointSupportProjection {
-                        upper_odds: None,
-                        approximation_odds: 0.0,
-                        hidden_public_escape: false,
-                    };
-                    record.support_projection = Some(unknown);
-                    record.operator_error = crate::joint::belief_qvi::JointOperatorError::from_projection(Some(unknown))
-                        .with_kernel_version(artifact.current_joint_kernel_version()?)
-                        .with_unknown_reason("private echo disclosed fee metadata without a conditional measurement law");
-                }
-            } else if fee_disclosed {
-                return Err("fee disclosure on a seeded fill lacks a measurement law".into());
-            }
-            self.continuous_joint = Some(transition.posterior);
-            return Ok(());
-        }
-        // Both consumers read depth and order facts from Core.
-        let delivered = crate::contracts::delivered_projection(
-            self,
-            artifact.time_origin_ns,
-            now_ns,
-            &input.support,
-            input.maximum_market_age_ns,
-        )?;
-        let known_mode = artifact.known_execution_mode(self, prior.known_mode)?;
-        let observed = artifact.received_joint_coordinates(self, &delivered, &input.observation)?;
-        let transition = artifact.condition_joint_observation(
-            self,
-            prior,
-            &input.flow_id,
-            &input.observation,
-            known_mode,
-            &observed,
-        )?;
-        let mut posterior = transition.posterior;
-        let log_likelihood = transition.log_likelihood;
-        let projection = artifact.joint_projection(self, &posterior, &delivered)?;
-        artifact
-            .model
-            .set_known_projection(&mut posterior, &projection)?;
-        let (batches, previous) = self
-            .continuous_likelihood
-            .as_ref()
-            .map_or((0, 0.0), |r| (r.batches, r.cumulative));
-        let cumulative = previous + log_likelihood;
-        if !log_likelihood.is_finite() || !cumulative.is_finite() {
-            return Err("nonfinite joint observation likelihood".into());
-        }
-        let label = match &input.observation {
-            JointObservation::Public { label, .. } | JointObservation::Other { label, .. } => {
-                Some(label.clone())
-            }
-            JointObservation::Private { .. } => Some("private-fill".into()),
-            JointObservation::Reconciliation { .. } => Some("reconciled-execution".into()),
-            JointObservation::SettledFunding { .. } => Some("funding-settlement".into()),
-            JointObservation::NoMessage { .. } | JointObservation::Side { .. } => None,
-        };
-        let operator_error = transition
-            .operator_error
-            .with_kernel_version(artifact.current_joint_kernel_version()?);
-        self.continuous_likelihood = Some(LikelihoodRecord {
-            time: posterior.time,
-            flow_id: input.flow_id.clone(),
-            label: label.clone(),
-            log_likelihood,
-            cumulative,
-            support_projection: transition.support_projection,
-            operator_error,
-            batches: batches
-                .checked_add(1)
-                .ok_or("joint observation counter overflow")?,
-        });
-        self.continuous_time = Some(posterior.time);
-        self.continuous_state = Some(projection);
-        self.continuous_joint = Some(posterior);
-        Ok(())
-    }
-    /// Apply an observable command to every hidden branch after preparation.
-    fn apply_joint_choice(
-        &mut self,
-        choice: &crate::joint::qvi::Choice,
-        delivered: Option<&crate::joint::control::Delivered>,
-    ) -> Result<()> {
-        self.with_frontier_rows(|state| state.apply_joint_choice_once(choice, delivered))
-    }
-    fn apply_joint_choice_once(
-        &mut self,
-        choice: &crate::joint::qvi::Choice,
-        delivered: Option<&crate::joint::control::Delivered>,
-    ) -> Result<()> {
-        let Some(prior) = self.continuous_joint.as_ref() else {
-            return Ok(());
-        };
-        let artifact = self
-            .continuous
-            .clone()
-            .ok_or("joint action lacks artifact")?;
-        let mut posterior = artifact.apply_prepared_choice(self, prior, choice)?;
-        if let Some(delivered) = delivered {
-            let projection = artifact.joint_projection(self, &posterior, delivered)?;
-            artifact
-                .model
-                .set_known_projection(&mut posterior, &projection)?;
-        }
-        let likelihood = artifact.prepared_choice_likelihood(self, prior, &posterior, choice)?;
-        self.continuous_likelihood = likelihood;
-        self.continuous_joint = Some(posterior);
-        Ok(())
-    }
-    fn retain_execution_evidence(&mut self) -> Result<()> {
-        if self.retained_continuous.is_none()
-            && let (Some(artifact), Some(joint)) = (&self.continuous, &self.continuous_joint)
-        {
-            let core_sequence = self
-                .continuous_sources
-                .as_ref()
-                .map_or(self.sequence, |sources| sources.core_sequence);
-            let hypotheses = &artifact.model.hypotheses;
-            self.retained_continuous = Some(ExecutionPosterior {
-                artifact_sha256: artifact.identity()?.0,
-                execution_coordinates: hypotheses
-                    .iter()
-                    .map(|hypothesis| hypothesis.execution_coordinate_sha256.clone())
-                    .collect::<Option<Vec<_>>>()
-                    .unwrap_or_default(),
-                hypotheses: hypotheses
-                    .iter()
-                    .map(|hypothesis| hypothesis.id.clone())
-                    .collect(),
-                probabilities: hypothesis_marginal(joint, hypotheses.len())?,
-                core_sequence,
-            });
-        }
-        Ok(())
-    }
 
     fn interrupt_observation(&mut self, reason: &str) -> Result<()> {
-        if self.continuous_state.is_some() && self.model_unavailable.is_none() {
+        if self.model.is_some() && self.market.is_some() && self.model_unavailable.is_none() {
             self.apply_inner(&Event::ModelUnavailable {
                 reason: reason.into(),
                 now_ns: self.clock_ns,
@@ -1599,7 +1179,8 @@ impl State {
             model_fault: None,
             model_unavailable: None,
             model_outages: 0,
-            continuous_since_ns: None,
+            model_since_ns: None,
+            carried_memory: None,
             last_service_id: 0,
             services: BTreeMap::new(),
             adapter_binding: None,
@@ -1614,25 +1195,14 @@ impl State {
             pending_command_index: OnceLock::from(PendingCommandIndex::default()),
             health: None,
             system_health: None,
-            continuous: None,
-            last_continuous: None,
-            last_continuous_execution_signature: None,
-            last_continuous_dispatch_watermark_hash: None,
-            last_action_assessment: None,
+            model: None,
+            market: None,
+            execution: ExecutionBelief::default(),
+            control: None,
+            last_decision: None,
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
-            continuous_resources: Vec::new(),
-            continuous_state: None,
-            continuous_joint: None,
-            continuous_time: None,
-            continuous_flow: None,
-            retained_continuous: None,
             model_epoch: 0,
-            retired_resources: None,
-            execution_posterior: None,
-            continuous_likelihood: None,
-            joint_frame_coverage: None,
-            continuous_sources: None,
             venue_sweep: VenueSweep::default(),
             position_since_ns: None,
             exposure_atom_ns: 0,
@@ -1719,46 +1289,6 @@ impl State {
         }
         Ok(health)
     }
-    pub(crate) fn committed_operating_opening(&self, now_ns: u64) -> Option<&OperatingOpening> {
-        self.operating_opening
-            .as_ref()
-            .filter(|cut| cut.completed_ns <= now_ns && cut.wal_anchor.is_some())
-    }
-    pub(crate) fn committed_operating_opening_sha256(&self, now_ns: u64) -> Result<Option<String>> {
-        self.committed_operating_opening(now_ns)
-            .map(|opening| {
-                crate::joint::controller::fingerprint(&("operating-opening-v1", opening))
-            })
-            .transpose()
-    }
-    /// Booked prefix wealth change since the authorized opening. Modelled
-    /// pending cash flows and costs outside the ledger are excluded.
-    pub(crate) fn booked_operating_wealth_change_18(&self, now_ns: u64) -> Result<Option<i128>> {
-        let Some(opening) = self.committed_operating_opening(now_ns) else {
-            return Ok(None);
-        };
-        let Ok(health) = self.reconciled(now_ns) else {
-            return Ok(None);
-        };
-        let money_decimals = self.config.contract.money_decimals;
-        let current =
-            if self.ledger.position == 0 {
-                self.ledger.exact_trading_cash_ratio(money_decimals)?.0
-            } else {
-                let Some(mark) = self.official_mark.as_ref().filter(|mark| {
-                    mark.price_atoms == health.mark_price && mark.receive_ns <= now_ns
-                }) else {
-                    return Ok(None);
-                };
-                self.ledger
-                    .exact_trading_wealth(mark.price_atoms, money_decimals)?
-            };
-        Ok(Some(
-            current
-                .checked_sub(opening.trading_cash_18)
-                .ok_or("booked operating wealth change overflow")?,
-        ))
-    }
     /// Whether a public-only Core may value a hypothetical action: no
     /// emergency and no latched halt other than the reconciliation it can
     /// never obtain. Any other halt (a public overload trip, say) stays
@@ -1781,175 +1311,8 @@ impl State {
         }
         self.reconciled(now)
     }
-    /// Evaluate an immutable cut. Public Shadow supplies only observation facts.
-    pub fn evaluate_continuous(
-        &self,
-        delivered: &Delivered,
-        observation_only: bool,
-    ) -> Result<crate::joint::qvi_runtime::Proposal> {
-        let now_ns = delivered.received_ns;
-        self.check_delivered(delivered, now_ns)?;
-        self.with_decision_frontier(|state, artifact| {
-            artifact.evaluate(state, delivered, now_ns, observation_only)
-        })
-    }
 
-    pub fn check_economic_proposal(
-        &self,
-        proposal: &crate::joint::qvi_runtime::Proposal,
-        delivered: &Delivered,
-        observation_only: bool,
-    ) -> Result<()> {
-        let artifact = self
-            .continuous
-            .as_ref()
-            .ok_or("economic result lacks an installed release")?;
-        let posterior = self
-            .continuous_joint
-            .as_ref()
-            .ok_or("economic result lacks an installed posterior")?;
-        self.check_delivered(delivered, proposal.now_ns)?;
-        self.check_assessment_scope(artifact, proposal, true)?;
-        let adds_risk = crate::joint::qvi_runtime::Artifact::adds_risk(&proposal.plan);
-        if adds_risk != proposal.readiness.risk_increasing {
-            return Err("economic readiness does not describe the proposed order risk".into());
-        }
-        if adds_risk && proposal.readiness.admits_send() && !proposal.readiness.identification {
-            return Err(crate::joint::qvi_runtime::OPERATING_PROFIT_UNVERIFIED.into());
-        }
-        if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION
-            || proposal.engine_sequence != self.sequence
-            || proposal.now_ns != delivered.received_ns
-            || proposal.decision.time != delivered.time
-            || proposal.readiness.posterior_hash
-                != crate::joint::controller::fingerprint(posterior)?
-            || proposal.readiness.fact_watermark_hash != self.feedback_fact_watermark_hash()?
-            || proposal.readiness.authorization_hash
-                != crate::joint::qvi_runtime::feedback_authorization_hash(self)?
-            || artifact.model_deadline_ns(proposal.decision.next_review)? <= proposal.now_ns
-            || observation_only
-                && (!proposal.decision.unidentified
-                    || proposal.readiness.identification
-                    || proposal.readiness.admits_send())
-        {
-            return Err("economic proposal does not bind the evaluated Trader state".into());
-        }
-        if let Some(comparison) = &proposal.decision.error_report.root_comparison
-            && (comparison.operating_opening_sha256
-                != self.committed_operating_opening_sha256(proposal.now_ns)?
-                || comparison.booked_operating_wealth_change_18
-                    != self
-                        .booked_operating_wealth_change_18(proposal.now_ns)
-                        .ok()
-                        .flatten())
-        {
-            return Err("economic proposal differs from the committed operating cut".into());
-        }
-        proposal.check_modeled_continuation(artifact, self, posterior)?;
-        Ok(())
-    }
-    /// Retry the decision under the release's recipe when its execution
-    /// frontier grows. Detach the extended artifact from the ledger snapshot.
-    fn with_decision_frontier<T>(
-        &self,
-        mut evaluate: impl FnMut(&Self, &crate::joint::qvi_runtime::Artifact) -> Result<T>,
-    ) -> Result<T> {
-        let mut extended: Option<Self> = None;
-        loop {
-            crate::joint::qvi::check_decision_cancellation()?;
-            let state = extended.as_ref().unwrap_or(self);
-            let artifact = state
-                .continuous
-                .as_ref()
-                .ok_or("continuous value artifact missing")?;
-            let (result, demand) =
-                crate::joint::belief_qvi::capture_frontier_demand(|| evaluate(state, artifact));
-            if demand.modes.is_empty() && demand.sweeps.is_empty() {
-                return result;
-            }
-            let modes: Vec<_> = demand.modes.into_iter().collect();
-            let mut next = state.clone();
-            if next.extend_continuous(&modes, &demand.sweeps).is_err() {
-                return result;
-            }
-            extended = Some(next);
-        }
-    }
 
-    fn check_delivered(&self, delivered: &Delivered, now: u64) -> Result<()> {
-        let artifact = self
-            .continuous
-            .as_ref()
-            .ok_or("observation lacks model clock")?;
-        self.check_delivered_in_clock(delivered, now, artifact.time_origin_ns)
-    }
-    fn check_delivered_in_clock(
-        &self,
-        delivered: &Delivered,
-        now: u64,
-        time_origin_ns: u64,
-    ) -> Result<()> {
-        let lot = self.config.contract.units().lot;
-        let money_scale = 10_f64.powi(i32::from(self.config.contract.money_decimals));
-        if delivered.received_ns != now
-            || delivered.time != crate::joint::belief_qvi::model_time(time_origin_ns, now)?
-            || self.ledger.position % lot != 0
-            || delivered.inventory != self.ledger.position / lot
-            || !delivered.cash.is_finite()
-            || delivered.cash != self.ledger.cash_product_atoms as f64 / money_scale
-        {
-            return Err(
-                "controller observations disagree with authoritative ledger or clock".into(),
-            );
-        }
-        if !delivered.reference.is_finite()
-            || delivered.reference <= 0.0
-            || !delivered.market_source_time.is_finite()
-            || delivered.market_source_time > delivered.time
-        {
-            return Err("invalid causal public observation".into());
-        }
-        for (observed, canonical) in [
-            (&delivered.bids, &self.book.bids),
-            (&delivered.asks, &self.book.asks),
-        ] {
-            for (price, quantity) in observed {
-                let price = price
-                    .checked_mul(self.config.contract.units().tick)
-                    .ok_or("observed price overflow")?;
-                let quantity = quantity
-                    .checked_mul(lot)
-                    .ok_or("observed quantity overflow")?;
-                if quantity <= 0 || canonical.get(&price) != Some(&quantity) {
-                    return Err("model depth differs from canonical public evidence".into());
-                }
-            }
-        }
-        for (id, order) in &self.orders {
-            // An unacknowledged placement is reachable exposure, not a
-            // delivered live order. Pending amendments retain confirmed totals.
-            let remaining = if order.order.terminal
-                || matches!(order.order.pending, Pending::Place | Pending::UnknownPlace)
-            {
-                0
-            } else {
-                order.order.total - order.order.filled
-            };
-            if remaining % lot != 0
-                || delivered.remaining.get(id).copied().unwrap_or(0) != remaining / lot
-            {
-                return Err("controller order facts disagree with FSM".into());
-            }
-        }
-        if delivered
-            .remaining
-            .iter()
-            .any(|(id, quantity)| *quantity != 0 && !self.orders.contains_key(id))
-        {
-            return Err("controller contains an unregistered live order".into());
-        }
-        Ok(())
-    }
     fn units(&self, price: i64, lots: i64) -> Result<(i64, i64)> {
         Ok((
             price
@@ -2139,97 +1502,12 @@ impl State {
         Ok(sizes)
     }
 
-    fn exit_depth_gate(&self, low: i64, high: i64, mark: i64) -> Result<()> {
-        let Some(ticks) = self
-            .continuous
-            .as_ref()
-            .and_then(|a| a.action_support.as_ref())
-            .and_then(|m| m.exit_ticks)
-        else {
-            return Ok(());
-        };
-        if !(ticks.is_finite() && ticks >= 0.0) {
-            return Err("invalid release exit distance".into());
-        }
-        let tick = i128::from(self.config.contract.units().tick);
-        let allowed = (ticks * tick as f64).floor();
-        if !allowed.is_finite() || allowed >= i128::MAX as f64 {
-            return Err("exit distance overflow".into());
-        }
-        let allowed = allowed as i128;
-        let refuse = || -> Result<()> {
-            Err("OutOfDomain: the live book cannot close the worst reachable inventory within the release's exit distance".into())
-        };
-        let (Some(coverage), None) = (self.book.coverage.as_ref(), self.book.invalid.as_ref())
-        else {
-            return refuse();
-        };
-        let own = self.own_displayed_bounds()?;
-        let external = |side: i64, price: i64, quantity: i64| -> Result<i128> {
-            let reserved = own.get(&(side, price)).copied().unwrap_or(0);
-            Ok((i128::from(quantity) - reserved).max(0))
-        };
-        for (quantity, sell) in [(i128::from(high), true), (-i128::from(low), false)] {
-            if quantity <= 0 {
-                continue;
-            }
-            let levels: Vec<(i64, i128)> = if sell {
-                self.book
-                    .bids
-                    .iter()
-                    .rev()
-                    .take_while(|(p, _)| **p >= coverage.bid_floor)
-                    .map(|(p, q)| external(1, *p, *q).map(|q| (*p, q)))
-                    .collect::<Result<_>>()?
-            } else {
-                self.book
-                    .asks
-                    .iter()
-                    .take_while(|(p, _)| **p <= coverage.ask_ceiling)
-                    .map(|(p, q)| external(-1, *p, *q).map(|q| (*p, q)))
-                    .collect::<Result<_>>()?
-            };
-            let mut remaining = quantity;
-            let mut cost = 0i128;
-            for (price, volume) in levels {
-                let take = remaining.min(volume);
-                let distance = if sell {
-                    i128::from(mark) - i128::from(price)
-                } else {
-                    i128::from(price) - i128::from(mark)
-                };
-                cost = cost
-                    .checked_add(distance.checked_mul(take).ok_or("exit cost overflow")?)
-                    .ok_or("exit cost overflow")?;
-                remaining -= take;
-                if remaining == 0 {
-                    break;
-                }
-            }
-            if remaining != 0
-                || cost
-                    > allowed
-                        .checked_mul(quantity)
-                        .ok_or("exit allowance overflow")?
-            {
-                return refuse();
-            }
-        }
-        Ok(())
-    }
     pub(crate) fn check_risk_horizon(&self, now: u64) -> Result<()> {
         // The explicit mandate first (§4.3): T, gross and holding limits.
         let mandate = &self.config.mandate;
         mandate.complete()?;
         self.check_horizon(now)?;
         Ok(())
-    }
-    /// The valuation horizon alone: a finite absolute T. This is
-    /// what a no-send valuation of a hypothetical Maker action needs; it
-    /// grants no quote side, exposure or exit authorization, which
-    /// `check_risk_horizon` adds for an action that may be sent.
-    pub(crate) fn check_evaluation_horizon(&self, now: u64) -> Result<()> {
-        self.check_horizon(now)
     }
     fn check_horizon(&self, now: u64) -> Result<()> {
         let mandate = &self.config.mandate;
@@ -2251,7 +1529,7 @@ impl State {
             active.map(|(_, order)| &order.order),
         )?;
         self.config.mandate.exposure(low, high)?;
-        self.exit_depth_gate(low, high, mark)?;
+        let _ = mark;
         // Gross: |position| plus every remaining order on both sides.
         let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
         match mandate.max_gross_quantity_atoms {
@@ -2311,7 +1589,7 @@ impl State {
         Ok(Some((margin, worst_price)))
     }
 
-    pub(crate) fn check_risk(&self, now: u64) -> Result<()> {
+    pub fn check_risk(&self, now: u64) -> Result<()> {
         self.check_risk_horizon(now)?;
         let h = self.marked(self.healthy(now)?)?;
         let (low, high) = self.check_prefix_exposure(h.mark_price)?;
@@ -2371,24 +1649,6 @@ impl State {
         next.prepare(plan, now_ns, expires_ns)?;
         Ok(next)
     }
-    /// Build a hypothetical execution prefix for QVI diagnostics. Only new
-    /// Maker commands in this plan skip live authorization/account gates;
-    /// existing intents and protective commands keep their normal gates. The
-    /// clone is used only for binding a numerical successor, not for replay or
-    /// dispatch, and no originating decision certificate is created here.
-    pub(crate) fn preview_valuation_plan(
-        &self,
-        plan: &Plan,
-        now_ns: u64,
-        expires_ns: u64,
-    ) -> Result<Self> {
-        let mut next = self.clone();
-        next.prepare_prefix(plan, now_ns, expires_ns, true)?;
-        Ok(next)
-    }
-    fn prepare(&mut self, plan: &Plan, now: u64, expires: u64) -> Result<()> {
-        self.prepare_prefix(plan, now, expires, false)
-    }
     /// Every new command occupies a pending record, including commands that
     /// will wait for an acknowledgement before activation.
     pub(crate) fn pending_command_headroom(&self) -> Result<usize> {
@@ -2399,13 +1659,7 @@ impl State {
             .ok_or_else(|| "pending command capacity exceeded".into())
     }
 
-    fn prepare_prefix(
-        &mut self,
-        plan: &Plan,
-        now: u64,
-        expires: u64,
-        valuation_only: bool,
-    ) -> Result<()> {
+    fn prepare(&mut self, plan: &Plan, now: u64, expires: u64) -> Result<()> {
         self.clock(now)?;
         if expires <= now {
             return Err("expired core intent".into());
@@ -2435,8 +1689,6 @@ impl State {
                 if !self.position_confirmed {
                     return Err("reduce requires a reconciled position".into());
                 }
-                self.health.as_ref().map_or(0, |h| h.facts_version)
-            } else if valuation_only {
                 self.health.as_ref().map_or(0, |h| h.facts_version)
             } else {
                 self.healthy(now)?.facts_version
@@ -2471,7 +1723,7 @@ impl State {
                 },
             );
         }
-        self.activate_ready_prefix(now, valuation_only.then_some(plan))?;
+        self.activate_ready_prefix(now)?;
         if let Some(reason) = plan.commands.iter().find_map(|c| {
             self.commands
                 .get(&c.id)
@@ -2485,9 +1737,9 @@ impl State {
         Ok(())
     }
     fn activate_ready(&mut self, now: u64) -> Result<()> {
-        self.activate_ready_prefix(now, None)
+        self.activate_ready_prefix(now)
     }
-    fn activate_ready_prefix(&mut self, now: u64, valuation_plan: Option<&Plan>) -> Result<()> {
+    fn activate_ready_prefix(&mut self, now: u64) -> Result<()> {
         let ids: Vec<_> = self
             .pending_commands()
             .filter(|(_, intent)| intent.status == CommandStatus::Waiting)
@@ -2519,20 +1771,7 @@ impl State {
                 intent.command.action,
                 Action::Post { .. } | Action::Amend { .. }
             );
-            let hypothetical = maker
-                && valuation_plan.is_some_and(|plan| plan.commands.iter().any(|c| c.id == id));
-            if hypothetical {
-                // Require real market geometry, venue filters and modeled
-                // action support. No assertion about private account health,
-                // permissions or statistical/economic qualification follows.
-                if let Err(reason) = self.valuation_quote_gate(&intent.command.action, now) {
-                    let item = self.commands.get_mut(&id).ok_or("missing intent")?;
-                    item.status = CommandStatus::Abandoned;
-                    item.resolved_evidence = Some(reason);
-                    self.remove_pending_command(id);
-                    continue;
-                }
-            } else if (maker
+            if (maker
                 && (self.healthy(now).is_err()
                     || self.quote_gate(&intent.command.action, now).is_err()))
                 || (matches!(intent.command.action, Action::Reduce { .. })
@@ -2543,7 +1782,7 @@ impl State {
             // A fact event must never be rejected because a subsequent command
             // is now illegal. Activation failures abandon only the unsent child.
             let mut trial = self.clone();
-            match trial.activate(&intent, now, hypothetical) {
+            match trial.activate(&intent, now) {
                 Ok(()) => {
                     trial.commands.get_mut(&id).ok_or("missing intent")?.status =
                         CommandStatus::Prepared;
@@ -2559,73 +1798,39 @@ impl State {
         }
         Ok(())
     }
-    /// Bind physical mark wealth to the currently authoritative contract.
-    /// A matching hash label alone does not prove that a serialized model's
-    /// numeric tick/lot conversion was built from those exact units.
-    fn check_artifact_contract(
-        &self,
-        artifact: &crate::joint::qvi_runtime::Artifact,
-    ) -> Result<()> {
-        if !artifact
-            .model
-            .identity
-            .same_market_rules(&self.config.contract.identity)
+    /// The installed model binds the current contract and authorization end.
+    pub(crate) fn check_model_contract(&self, model: &Model) -> Result<()> {
+        model.validate()?;
+        if model.contract_sha256 != crate::joint::controller::fingerprint(&self.config.contract)? {
+            return Err("model money-contract identity does not match current contract".into());
+        }
+        if model.market.instrument != self.config.contract.identity.instrument {
+            return Err("model belongs to another instrument".into());
+        }
+        if Some(model.expires_ns) != self.config.mandate.expires_ns {
+            return Err("model authorization end differs from the mandate's T".into());
+        }
+        Ok(())
+    }
+    /// The control snapshot binds the installed model and the authorization.
+    pub(crate) fn check_control_contract(&self, snapshot: &ControlSnapshot) -> Result<()> {
+        snapshot.validate()?;
+        let model = self.model.as_ref().ok_or("control snapshot without an installed model")?;
+        if snapshot.model_sha256 != model.sha256()? {
+            return Err("control snapshot belongs to another model".into());
+        }
+        if snapshot.authorization_sha256
+            != crate::joint::controller::fingerprint(&self.config.mandate)?
         {
-            return Err("model belongs to another account/product contract".into());
+            return Err("control snapshot was solved under another authorization".into());
         }
-        if let Some(hash) = &artifact.contract_hash {
-            if hash != &crate::joint::controller::fingerprint(&self.config.contract)? {
-                return Err("model money-contract identity does not match current contract".into());
-            }
-        } else {
-            return Err("joint model lacks authoritative money-contract identity".into());
-        }
-        if artifact.joint.price_atoms_per_tick != self.config.contract.units().tick {
-            return Err("joint observation price units do not match current contract".into());
-        }
-        if let Some(wealth) = artifact.joint.mark_wealth.as_ref() {
-            let units = self.config.contract.units();
-            let expected = self.config.contract.notional(units.tick, units.lot)? as f64
-                / 10_f64.powi(i32::from(self.config.contract.money_decimals));
-            if !expected.is_finite() || expected <= 0.0 || wealth.tick_lot_value != expected {
-                return Err("joint mark wealth units do not match current contract".into());
-            }
-        }
-        if let Some(risk) = artifact.joint.law.path_risk.as_ref() {
-            risk.validate()?;
-            if risk.time_origin_ns != artifact.time_origin_ns
-                || risk.mandate.expires_ns != Some(artifact.expires_ns)
-                || risk.money_decimals != self.config.contract.money_decimals
-                || crate::joint::controller::fingerprint(&risk.mandate)?
-                    != crate::joint::controller::fingerprint(&self.config.mandate)?
-            {
-                return Err("joint physical risk contract differs from current account mandate, money units or fixed T".into());
-            }
-            if let Some(law) = &risk.isolated_margin {
-                let contract = &self.config.contract;
-                if law.brackets != contract.maintenance
-                    || law.price_atoms_per_tick != contract.units().tick
-                    || law.notional_multiplier != contract.notional_multiplier()?
-                    || self
-                        .health
-                        .as_ref()
-                        .is_some_and(|h| h.position_equity.is_none())
-                {
-                    return Err("joint isolated margin law differs from the venue contract or the account is not isolated".into());
-                }
-            }
-        }
-        if let Some(approved) = &self.config.mandate.exit_policy
-            && approved != &artifact.approved_exit_policy_identity()?
-        {
-            return Err(
-                "model disposal policy differs from explicitly approved T/g contract".into(),
-            );
+        if snapshot.expires_ns != model.expires_ns {
+            return Err("control snapshot anchors another authorization end".into());
         }
         Ok(())
     }
     /// Official eligibility and execution safety for a quote, rechecked at
-    /// activation and send. Economic action selection belongs to the joint QVI.
+    /// activation and send. Economic action selection belongs to the controller.
     pub(crate) fn check_model_available(&self) -> Result<()> {
         if let Some(reason) = self
             .model_fault
@@ -2643,45 +1848,528 @@ impl State {
         }
         Ok(())
     }
-    /// Check the current causal posterior for a consumer that can budget its
-    /// error. Economic and path-risk qualification are separate checks.
-    pub(crate) fn check_joint_support_for_control(&self) -> Result<()> {
-        self.joint_control_budget()?
-            .ok_or(crate::joint::belief_qvi::projection::UNQUALIFIED)?;
+
+
+
+    /// `MarketState::apply` at the committed facts of `now_ns`: decay the
+    /// memory, refresh the covariates from the canonical book without own
+    /// displayed quantity, and degrade on lost coverage. Trades excite the
+    /// memory where they are applied (`Event::PublicTrade`).
+    fn refresh_market(&mut self, now_ns: u64) -> Result<()> {
+        let Some(model) = self.model.clone() else {
+            return Ok(());
+        };
+        if self.market.is_none() || self.model_unavailable.is_some() {
+            return Ok(());
+        }
+        let gap = self
+            .public_sources
+            .values()
+            .any(|source| source.identified_gap());
+        let book_invalid = self.book.invalid.is_some();
+        let own = self.own_displayed_bounds()?;
+        let market = self.market.as_mut().ok_or("market state missing")?;
+        market.advance(&model.market, now_ns)?;
+        if book_invalid {
+            market.degrade("canonical book invalid");
+            return Ok(());
+        }
+        if gap {
+            market.degrade("identified public history gap");
+            return Ok(());
+        }
+        market.observe_book(&model.market, &self.book, &own)?;
         Ok(())
     }
-
-    pub(crate) fn joint_control_budget(
-        &self,
-    ) -> Result<Option<crate::joint::qvi::ConditionedBellmanBudget>> {
-        let (Some(record), Some(artifact), Some(posterior)) = (
-            &self.continuous_likelihood,
-            &self.continuous,
-            &self.continuous_joint,
-        ) else {
+    /// `ExecutionBelief::condition` on the authoritative order and command
+    /// facts (final design §5).
+    fn refresh_execution(&mut self, now_ns: u64) -> Result<()> {
+        let units = *self.config.contract.units();
+        let own = self.own_displayed_bounds()?;
+        let mut facts = Vec::with_capacity(self.active_order_ids().len());
+        for (&id, managed) in self.active_orders() {
+            let unacknowledged =
+                matches!(managed.order.pending, Pending::Place | Pending::UnknownPlace);
+            facts.push(OrderFact {
+                order_id: id,
+                generation: managed.generation,
+                side: managed.order.side as i8,
+                price_atoms: managed.price,
+                remaining_atoms: managed.order.remaining_bound(),
+                resting: !unacknowledged,
+                command_pending: managed.order.pending != Pending::None,
+                reduce_only: managed.reduce_only,
+            });
+        }
+        let book = self.book.clone();
+        self.execution
+            .condition(facts, &book, &own, units.tick, units.lot, now_ns)
+    }
+    /// The model's calibrated market support (final design §14.3): a post or
+    /// amend outside it is `OutOfDomain`.
+    fn support_gate(&self, action: &Action) -> Result<()> {
+        let model = self
+            .model
+            .as_ref()
+            .ok_or("OutOfDomain: no installed model declares a support")?;
+        let support = &model.support;
+        let (kind, lots) = match action {
+            Action::Post { lots, .. } => ("post", *lots),
+            Action::Amend { total_lots, .. } => ("amend", *total_lots),
+            _ => return Ok(()),
+        };
+        if lots <= 0 || lots > support.maximum_order_lots {
+            return Err(format!(
+                "OutOfDomain: {kind} of {lots} lots outside the model support"
+            ));
+        }
+        let touch = self.external_touch()?;
+        let spread = touch.spread_ticks();
+        if spread < support.minimum_spread_ticks || spread > support.maximum_spread_ticks {
+            return Err("OutOfDomain: spread outside the model support".into());
+        }
+        if touch.mark_ticks < support.minimum_mark_ticks || touch.mark_ticks > support.maximum_mark_ticks {
+            return Err("OutOfDomain: mark outside the model support".into());
+        }
+        Ok(())
+    }
+    /// The external touch of the canonical book at the latest official mark.
+    fn external_touch(&self) -> Result<Touch> {
+        let units = self.config.contract.units();
+        let mark = self
+            .official_mark
+            .as_ref()
+            .ok_or("official mark evidence missing")?;
+        let own = self.own_displayed_bounds()?;
+        Touch::of_book(&self.book, &own, mark.price_atoms, units.tick, units.lot)
+    }
+    /// Everything the controller reads at `now_ns`, from committed facts.
+    /// `identification_only`: the active set is the identification set
+    /// (final design §11), ranked by information rather than value.
+    pub fn control_inputs(&self, now_ns: u64, identification_only: bool) -> Result<ControlInputs> {
+        let model = self.model.as_ref().ok_or("no installed model")?;
+        let market = self.market.as_ref().ok_or("no market state")?;
+        if let Some(reason) = market.degraded.as_ref().or(self.model_unavailable.as_ref()) {
+            return Err(format!("market coordinates unavailable: {reason}"));
+        }
+        if now_ns < self.clock_ns {
+            return Err("decision clock regression".into());
+        }
+        let contract = &self.config.contract;
+        let units = contract.units();
+        let age = model.support.maximum_market_age_ns;
+        let mark = self
+            .official_mark
+            .as_ref()
+            .ok_or("official mark evidence missing")?;
+        for (name, received) in [("book", self.book.receive_ns), ("mark", mark.receive_ns)] {
+            if received > now_ns || now_ns - received > age {
+                return Err(format!("canonical {name} outside the model freshness"));
+            }
+        }
+        if let Some(formed) = self.model_since_ns
+            && (now_ns.saturating_sub(formed) as f64 / 1e9) < model.market.memory_warmup_seconds
+        {
+            return Err("market memory still warming up from rest".into());
+        }
+        let touch = self.external_touch()?;
+        let spread = touch.spread_ticks();
+        let support = &model.support;
+        if spread < support.minimum_spread_ticks
+            || spread > support.maximum_spread_ticks
+            || touch.mark_ticks < support.minimum_mark_ticks
+            || touch.mark_ticks > support.maximum_mark_ticks
+        {
+            return Err("market outside the model support".into());
+        }
+        let mut memory = market.memory.clone();
+        memory.advance(&model.market.parameters, model.model_time(now_ns)?)?;
+        let imbalance_index = model
+            .market
+            .features
+            .iter()
+            .position(|f| matches!(f, crate::control::model::MarketFeature::DepthImbalance { .. }))
+            .ok_or("market law has no depth imbalance covariate")?;
+        let imbalance = market.features[imbalance_index];
+        if self.ledger.position % units.lot != 0 {
+            return Err("position is not a lot multiple".into());
+        }
+        let inventory_lots = self.ledger.position / units.lot;
+        if inventory_lots.abs() > support.maximum_inventory_lots {
+            return Err("inventory outside the model support".into());
+        }
+        let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
+        let money_per_lot_tick = contract.notional(units.tick, units.lot)? as f64 / money_scale;
+        let fee = contract
+            .fee_schedule
+            .as_ref()
+            .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
+            .ok_or("no eligible official fee schedule")?;
+        let maker_fee_rate = fee.maker_fee_millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
+        // Legal new lots per side: the venue's LOT_SIZE and MIN_NOTIONAL at
+        // the touch, the model support, the mandate's reachable exposure and
+        // the account's free margin. None when the side may not add risk.
+        let (low, high) = crate::orders::exposure_of(
+            self.ledger.position,
+            self.active_orders().map(|(_, order)| &order.order),
+        )?;
+        let margin_lots = self.margin_headroom_lots(now_ns, touch.mark_ticks * units.tick)?;
+        let legal = |side: i8| -> Result<Option<(i64, i64)>> {
+            if !self.config.mandate.allows_side(i64::from(side)) {
+                return Ok(None);
+            }
+            let price = if side > 0 { touch.bid_ticks } else { touch.ask_ticks } * units.tick;
+            let limits = &contract.limits;
+            let min_notional_quantity = if limits.min_notional_product_atoms > 0 {
+                let per_atom = contract.notional(price, 1)?;
+                (limits.min_notional_product_atoms + per_atom - 1) / per_atom
+            } else {
+                0
+            };
+            let min_atoms = limits.min_quantity.max(min_notional_quantity as i64);
+            let min_lots = (min_atoms + units.lot - 1) / units.lot;
+            let mut max_lots = (limits.max_quantity / units.lot).min(support.maximum_order_lots);
+            // Reachable exposure within the mandate and the support.
+            let reach = if side > 0 {
+                support.maximum_inventory_lots.saturating_sub(high / units.lot)
+            } else {
+                support.maximum_inventory_lots.saturating_sub((-low) / units.lot)
+            };
+            max_lots = max_lots.min(reach);
+            if let Some(limit) = self.config.mandate.max_absolute_quantity_atoms {
+                let room = if side > 0 { limit - high } else { limit + low };
+                max_lots = max_lots.min(room / units.lot);
+            }
+            if let crate::risk::GrossQuantityLimit::Fixed(limit) =
+                self.config.mandate.max_gross_quantity_atoms
+            {
+                let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
+                let room = (i128::from(limit) - gross).max(0) / i128::from(units.lot);
+                max_lots = max_lots.min(room as i64);
+            }
+            if let Some(margin) = margin_lots {
+                max_lots = max_lots.min(margin);
+            }
+            if min_lots <= 0 || max_lots < min_lots {
+                return Ok(None);
+            }
+            Ok(Some((min_lots, max_lots)))
+        };
+        let bid_lots = legal(1)?;
+        let ask_lots = legal(-1)?;
+        let capital_money = self.occupied_margin(touch.mark_ticks * units.tick)? as f64 / money_scale;
+        let funding = self.funding_forecast.as_ref().and_then(|forecast| {
+            let elapsed_ms = now_ns.saturating_sub(forecast.receive_ns) / 1_000_000;
+            let until_ms = forecast.next_funding_ms.checked_sub(forecast.event_ms)?.checked_sub(elapsed_ms)?;
+            let rate = forecast.rate_atoms as f64 / 10_f64.powi(i32::from(forecast.rate_scale));
+            Some((until_ms as f64 / 1e3, rate))
+        });
+        let seconds_to_expiry = model.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
+        let next_command_id = self
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command id overflow")?;
+        let next_order_id = self
+            .orders
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("order id overflow")?;
+        Ok(ControlInputs {
+            now_ns,
+            inventory_lots,
+            touch,
+            memory_h: memory.h.clone(),
+            features: market.features.clone(),
+            imbalance,
+            orders: self.execution.orders.values().cloned().collect(),
+            bid_lots,
+            ask_lots,
+            amend_allowed: contract.capabilities.amend_loses_priority,
+            cancel_allowed: contract.capabilities.cancel,
+            money_per_lot_tick,
+            maker_fee_rate,
+            capital_money,
+            request_headroom: self.pending_command_headroom()?.min(u32::MAX as usize) as u32,
+            funding,
+            seconds_to_expiry,
+            next_order_id,
+            next_command_id,
+            identification_only,
+        })
+    }
+    /// Lots one more order may add before the reconciled free margin is
+    /// used up, at `price`: None without an account snapshot (a public
+    /// Shadow values hypothetically against the mandate alone).
+    fn margin_headroom_lots(&self, now_ns: u64, price: i64) -> Result<Option<i64>> {
+        let Some((margin, _)) = self.direct_post_margin(now_ns)? else {
             return Ok(None);
         };
-        if record.time != posterior.time {
-            return Ok(None);
+        let contract = &self.config.contract;
+        let units = contract.units();
+        let per_lot = contract.required_margin(contract.notional(price, units.lot)?)?;
+        if per_lot <= 0 {
+            return Ok(Some(0));
         }
-        let kernel_version = artifact.current_joint_kernel_version()?;
-        record
-            .operator_error
-            .control_value_budget(&kernel_version, record.support_projection)
+        Ok(Some((margin.free().max(0) / per_lot).min(i64::MAX as i128) as i64))
     }
-
-    /// Qualification for consumers whose payoff has no error transport.
-    pub(crate) fn check_exact_joint_support(&self) -> Result<()> {
-        self.joint_control_budget()?
-            .filter(|budget| budget.posterior_tv_upper == 0.0)
-            .map(|_| ())
-            .ok_or_else(|| crate::joint::belief_qvi::projection::UNQUALIFIED.into())
+    /// Margin the position and the resting orders occupy at `price`, money atoms.
+    fn occupied_margin(&self, price: i64) -> Result<i128> {
+        let contract = &self.config.contract;
+        let mut quantity = self
+            .ledger
+            .position
+            .checked_abs()
+            .ok_or("position overflow")?;
+        for (_, managed) in self.active_orders() {
+            quantity = quantity
+                .checked_add(managed.order.remaining_bound())
+                .ok_or("exposure overflow")?;
+        }
+        contract.required_margin(contract.notional(price, quantity)?)
+    }
+    /// `Controller::select` at this cut, and the record it commits.
+    pub fn decide(&self, now_ns: u64, send_authorized: bool) -> Result<DecisionRecord> {
+        let model = self.model.as_ref().ok_or("no installed model")?;
+        let control = self.control.as_ref().ok_or("no control snapshot")?;
+        self.check_model_contract(model)?;
+        self.check_control_contract(control)?;
+        self.check_model_available()?;
+        // Without operating eligibility, a live identification authorization
+        // turns the decision into the identification set (§11).
+        let identification_only = !control.eligibility.allows_economic_action()
+            && !model.execution.identified
+            && self
+                .config
+                .mandate
+                .identification
+                .as_ref()
+                .is_some_and(|scope| now_ns < scope.expires_ns)
+            && self.config.mandate.experiment_loss_product_atoms > 0;
+        let inputs = self.control_inputs(now_ns, identification_only)?;
+        let decision = crate::control::select::decide(&inputs, model, control)?;
+        let review_ns = decision.review_ns.min(model.expires_ns);
+        let mut plan = Plan::default();
+        let mut certificate = None;
+        if let Choice::Candidate(index) = decision.choice
+            && send_authorized
+        {
+            let chosen = &decision.evaluated[index];
+            let identification = self.identification_admits(&chosen.candidate.plan, now_ns)?;
+            let eligible = control.eligibility.allows_economic_action();
+            if chosen.candidate.risk_increasing && !(eligible || identification) {
+                // Economic ranking without operating eligibility prepares
+                // nothing (final design §14.3).
+            } else {
+                plan = chosen.candidate.plan.clone();
+                certificate = Some(DecisionCertificate {
+                    model_sha256: decision.model_sha256.clone(),
+                    snapshot_sha256: decision.snapshot_sha256.clone(),
+                    decision_sha256: crate::joint::controller::fingerprint(&decision)?,
+                    checked_ns: now_ns,
+                    expires_ns: review_ns,
+                    risk_increasing: chosen.candidate.risk_increasing,
+                    identification: chosen.candidate.risk_increasing && !eligible && identification,
+                });
+            }
+        }
+        Ok(DecisionRecord {
+            sequence: self.sequence,
+            decision,
+            plan,
+            certificate,
+            review_ns,
+            send_authorized,
+            execution_signature: self.execution_signature()?,
+        })
+    }
+    /// Whether the independent identification authorization admits `plan`:
+    /// one post of the venue's smallest legal size while the execution law
+    /// is not identified, inside the scope and funded by the experiment budget.
+    fn identification_admits(&self, plan: &Plan, now_ns: u64) -> Result<bool> {
+        let Some(scope) = &self.config.mandate.identification else {
+            return Ok(false);
+        };
+        let Some(model) = &self.model else {
+            return Ok(false);
+        };
+        if now_ns >= scope.expires_ns || model.execution.identified {
+            return Ok(false);
+        }
+        let [command] = plan.commands.as_slice() else {
+            return Ok(false);
+        };
+        let Action::Post { price, lots, .. } = &command.action else {
+            return Ok(false);
+        };
+        let contract = &self.config.contract;
+        let units = contract.units();
+        let (price_atoms, quantity) = self.units(*price, *lots)?;
+        let minimum = {
+            let limits = &contract.limits;
+            let per_atom = contract.notional(price_atoms, 1)?;
+            let by_notional = if limits.min_notional_product_atoms > 0 {
+                ((limits.min_notional_product_atoms + per_atom - 1) / per_atom) as i64
+            } else {
+                0
+            };
+            let min_atoms = limits.min_quantity.max(by_notional);
+            ((min_atoms + units.lot - 1) / units.lot) * units.lot
+        };
+        if quantity != minimum {
+            return Ok(false);
+        }
+        let reserve = self.identification_reserve(price_atoms, quantity, now_ns)?;
+        let mut safety = self.safety.clone();
+        let id = format!("identification:{}", command.id);
+        safety.reserve(
+            &id,
+            crate::safety::Reservation {
+                loss: reserve,
+                experiment: reserve,
+                margin: 0,
+            },
+        )?;
+        Ok(safety.check_budget(&self.config.mandate).is_ok())
+    }
+    /// Worst-case cost of an identification order: its notional at the
+    /// contract's exit reserve plus the Maker and Taker fees it can incur.
+    fn identification_reserve(&self, price: i64, quantity: i64, now_ns: u64) -> Result<i128> {
+        let contract = &self.config.contract;
+        let notional = contract.notional(price, quantity)?;
+        let exit = crate::contracts::ratio_ceil(
+            notional,
+            contract.exit_reserve_numerator,
+            contract.exit_reserve_denominator,
+        )?;
+        let fees = contract.execution_fee_reserve(price, quantity, true, now_ns)?;
+        exit.checked_add(fees).ok_or_else(|| "identification reserve overflow".into())
+    }
+    /// Apply a committed decision record at `now_ns`.
+    fn apply_decision(&mut self, record: &DecisionRecord, now_ns: u64) -> Result<()> {
+        self.clock(now_ns)?;
+        let model = self.model.clone().ok_or("decision without an installed model")?;
+        let control = self.control.clone().ok_or("decision without a control snapshot")?;
+        if record.sequence != self.sequence
+            || record.decision.now_ns != now_ns
+            || record.decision.model_sha256 != model.sha256()?
+            || record.decision.snapshot_sha256 != control.sha256()?
+            || record.review_ns <= now_ns
+            || record.review_ns > model.expires_ns
+            || record.execution_signature != self.execution_signature()?
+        {
+            return Err("decision does not bind the current cut".into());
+        }
+        if self
+            .last_decision
+            .as_ref()
+            .is_some_and(|last| record.decision.now_ns <= last.decision.now_ns)
+        {
+            return Err("decision did not advance physical time".into());
+        }
+        match &record.certificate {
+            Some(certificate) => {
+                let Choice::Candidate(index) = record.decision.choice else {
+                    return Err("certificate without a chosen candidate".into());
+                };
+                let chosen = &record.decision.evaluated[index];
+                if !record.send_authorized
+                    || crate::joint::controller::fingerprint(&chosen.candidate.plan)?
+                        != crate::joint::controller::fingerprint(&record.plan)?
+                    || certificate.checked_ns != now_ns
+                    || certificate.expires_ns != record.review_ns
+                    || certificate.model_sha256 != record.decision.model_sha256
+                    || certificate.snapshot_sha256 != record.decision.snapshot_sha256
+                    || certificate.decision_sha256
+                        != crate::joint::controller::fingerprint(&record.decision)?
+                    || certificate.risk_increasing != chosen.candidate.risk_increasing
+                {
+                    return Err("decision certificate does not describe its plan".into());
+                }
+                if certificate.risk_increasing {
+                    if certificate.identification {
+                        if !self.identification_admits(&record.plan, now_ns)? {
+                            return Err("identification order outside its authorization".into());
+                        }
+                        let command = record
+                            .plan
+                            .commands
+                            .first()
+                            .ok_or("identification order without a command")?;
+                        let Action::Post { price, lots, .. } = &command.action else {
+                            return Err("identification order is not a post".into());
+                        };
+                        let (price_atoms, quantity) = self.units(*price, *lots)?;
+                        let reserve = self.identification_reserve(price_atoms, quantity, now_ns)?;
+                        let id = format!("identification:{}", command.id);
+                        let mark = self
+                            .official_mark
+                            .as_ref()
+                            .ok_or("identification without the official mark")?
+                            .price_atoms;
+                        let wealth = self
+                            .ledger
+                            .trading_wealth(mark, self.config.contract.money_decimals)?;
+                        self.safety.reserve(
+                            &id,
+                            crate::safety::Reservation {
+                                loss: reserve,
+                                experiment: reserve,
+                                margin: 0,
+                            },
+                        )?;
+                        self.safety.check_budget(&self.config.mandate)?;
+                        self.safety
+                            .identification_cycles
+                            .insert(id, (command.id, wealth));
+                    } else if let Some(refusal) = control.eligibility.refusal() {
+                        return Err(format!("economic action without eligibility: {refusal}"));
+                    }
+                }
+                let deadline = record.review_ns.min(self.risk_send_deadline_ns()?);
+                self.prepare(&record.plan, now_ns, deadline)?;
+                for command in &record.plan.commands {
+                    if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
+                        let intent = self
+                            .commands
+                            .get_mut(&command.id)
+                            .ok_or("missing decided intent")?;
+                        intent.expires_ns = intent.expires_ns.min(deadline);
+                        intent.decision_certificate = Some(certificate.clone());
+                    }
+                }
+                self.protective_cancel_ttl_ns = None;
+            }
+            None => {
+                if !record.plan.commands.is_empty() {
+                    return Err("a plan without a certificate cannot be prepared".into());
+                }
+                // Keep, Unknown or no send authorization: resting orders stay
+                // while the independent risk check admits their reachable
+                // exposure; otherwise protection withdraws them (§14.3).
+                self.protective_cancel_ttl_ns = if record.send_authorized
+                    && !self.active_order_ids().is_empty()
+                    && self.check_risk(now_ns).is_err()
+                {
+                    Some(self.feedback_cancel_ttl_ns)
+                } else {
+                    None
+                };
+            }
+        }
+        self.last_decision = Some(record.clone());
+        self.settle_identification()
     }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
-            self.check_joint_support_for_control()?;
-            self.action_support_gate(action)?;
+            self.support_gate(action)?;
             self.authority_rate_gate(now_ns)?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
@@ -2835,123 +2523,6 @@ impl State {
         }
         Ok(())
     }
-    /// The release's action support domain (§5.3) for a post or amend:
-    /// order size, command kind and aggregate own share of the occupied level.
-    fn action_support_gate(&self, action: &Action) -> Result<()> {
-        let manifest = self
-            .continuous
-            .as_ref()
-            .and_then(|a| a.action_support.as_ref())
-            .ok_or("OutOfDomain: the release declares no action support domain")?;
-        let (kind, order_id, side, price, lots) = match action {
-            Action::Post {
-                key,
-                side,
-                price,
-                lots,
-            } => ("post", key.id, i64::from(*side), *price, *lots),
-            Action::Amend {
-                key,
-                price,
-                total_lots,
-                ..
-            } => (
-                "amend",
-                key.id,
-                self.orders
-                    .get(&key.id)
-                    .ok_or("unknown amend order")?
-                    .order
-                    .side,
-                *price,
-                *total_lots,
-            ),
-            _ => return Ok(()),
-        };
-        if !manifest.kinds.iter().any(|k| k == kind)
-            || lots <= 0
-            || lots > manifest.maximum_order_lots
-        {
-            return Err(format!(
-                "OutOfDomain: {kind} of {lots} lots outside the action support"
-            ));
-        }
-        let units = self.config.contract.units();
-        let atoms = price.checked_mul(units.tick).ok_or("price overflow")?;
-        let depth = if side > 0 {
-            self.book.bids.get(&atoms)
-        } else {
-            self.book.asks.get(&atoms)
-        }
-        .copied()
-        .unwrap_or(0);
-        let requested = lots.checked_mul(units.lot).ok_or("quantity overflow")?;
-        let mut total_own = 0_i128;
-        let mut target_at_level = 0_i64;
-        for (&id, managed) in self.active_orders() {
-            if managed.order.side != side {
-                continue;
-            }
-            let mut reaches_level = managed.price == atoms;
-            if !reaches_level
-                && atoms < managed.price
-                && matches!(
-                    managed.order.pending,
-                    Pending::Amend { .. } | Pending::UnknownAmend { .. }
-                )
-            {
-                // The stored price is a margin bound during an amendment.
-                // The original and requested prices may each still be live.
-                let (previous_price, requested_ticks) = self
-                    .pending_commands_for_order(id)
-                    .find_map(|(_, intent)| match &intent.command.action {
-                        Action::Amend { key, price, .. }
-                            if key.id == id
-                                && matches!(
-                                    intent.status,
-                                    CommandStatus::Prepared
-                                        | CommandStatus::Attempted
-                                        | CommandStatus::Unknown
-                                ) =>
-                        {
-                            Some((intent.previous_price, *price))
-                        }
-                        _ => None,
-                    })
-                    .ok_or("OutOfDomain: unresolved amendment has no price evidence")?;
-                let next_price = requested_ticks
-                    .checked_mul(units.tick)
-                    .ok_or("amend price overflow")?;
-                reaches_level = previous_price == Some(atoms) || next_price == atoms;
-            }
-            if reaches_level {
-                let quantity = managed.order.remaining_bound();
-                total_own = total_own
-                    .checked_add(i128::from(quantity))
-                    .ok_or("level quantity overflow")?;
-                if id == order_id {
-                    target_at_level = quantity;
-                }
-            }
-        }
-        let already_filled = self
-            .orders
-            .get(&order_id)
-            .map_or(0, |order| order.order.filled);
-        let requested_remaining = requested.saturating_sub(already_filled).max(0);
-        let projected_own = total_own
-            .checked_add(i128::from((requested_remaining - target_at_level).max(0)))
-            .ok_or("projected level quantity overflow")?;
-        let external = (i128::from(depth) - total_own).max(0);
-        let share = projected_own as f64 / (external + projected_own).max(1) as f64;
-        if share > manifest.maximum_level_share {
-            return Err(format!(
-                "OutOfDomain: own orders would be {share:.3} of the level (support {})",
-                manifest.maximum_level_share
-            ));
-        }
-        Ok(())
-    }
     /// Fees are authoritative eligibility facts and QVI wealth inputs. This
     /// boundary checks lawful passive execution without a second economic policy.
     pub fn passive_quote_eligibility(&self, action: &Action, now_ns: u64) -> Result<()> {
@@ -2965,14 +2536,6 @@ impl State {
             .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
             .ok_or("no eligible official fee schedule: new quotes withheld")?;
         self.check_passive_geometry(side, price_ticks, now_ns)
-    }
-    fn valuation_quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
-        self.action_support_gate(action)?;
-        let (side, price) = self
-            .quote_side_price(action)?
-            .ok_or("missing passive quote")?;
-        self.check_passive_geometry(side, price, now_ns)?;
-        self.price_band_gate(action, now_ns)
     }
     fn check_passive_geometry(&self, side: i64, price_ticks: i64, now_ns: u64) -> Result<()> {
         let price = price_ticks
@@ -3018,7 +2581,7 @@ impl State {
         }
         Ok(())
     }
-    fn activate(&mut self, intent: &Intent, now: u64, hypothetical: bool) -> Result<()> {
+    fn activate(&mut self, intent: &Intent, now: u64) -> Result<()> {
         if now >= intent.expires_ns {
             return Err("unsent command expired".into());
         }
@@ -3030,9 +2593,7 @@ impl State {
                 price,
                 lots,
             } => {
-                // Valuation uses the released execution law on a detached
-                // preview. Transport capabilities belong to live activation.
-                if (!hypothetical && !caps.post_only)
+                if !caps.post_only
                     || self.active_orders().len() >= self.config.maximum_orders
                     || self.orders.contains_key(&key.id)
                 {
@@ -3051,9 +2612,7 @@ impl State {
                     },
                 );
                 self.refresh_order_indexes(key.id);
-                if !hypothetical {
-                    self.check_risk(now)?;
-                }
+                self.check_risk(now)?;
             }
             Action::Cancel { key } => {
                 if !caps.cancel {
@@ -3071,7 +2630,7 @@ impl State {
                 price,
                 total_lots,
             } => {
-                if !hypothetical && !caps.amend_loses_priority {
+                if !caps.amend_loses_priority {
                     return Err("unsupported amendment semantics".into());
                 }
                 let (price, quantity) = self.units(*price, *total_lots)?;
@@ -3089,9 +2648,7 @@ impl State {
                 })?;
                 // Reserve both old and prospective price until definitive outcome.
                 order.price = order.price.max(price);
-                if !hypothetical {
-                    self.check_risk(now)?;
-                }
+                self.check_risk(now)?;
             }
             Action::Reduce { side, lots, limit } => {
                 if self.orders.contains_key(&intent.command.id) {
@@ -3245,15 +2802,12 @@ impl State {
             .decision_certificate
             .as_ref()
             .ok_or("risk intent lacks its originating decision certificate")?;
-        let artifact = self
-            .continuous
-            .as_ref()
-            .ok_or("risk intent lacks its model")?;
-        self.check_artifact_contract(artifact)?;
+        let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
+        self.check_model_contract(model)?;
+        let control = self.control.as_ref().ok_or("risk intent lacks its control snapshot")?;
         if !certificate.risk_increasing
-            || !certificate.admits_send()
-            || certificate.artifact_hash != artifact.identity()?.0
-            || certificate.value_hash != artifact.value_hash()?
+            || certificate.model_sha256 != model.sha256()?
+            || certificate.snapshot_sha256 != control.sha256()?
             || certificate.checked_ns != intent.created_ns
             || certificate.expires_ns < intent.expires_ns
         {
@@ -3271,12 +2825,23 @@ impl State {
         ) {
             return Ok(());
         }
-        if !intent
-            .decision_certificate
-            .as_ref()
-            .is_some_and(|certificate| certificate.identification)
-        {
-            return Err(crate::joint::qvi_runtime::OPERATING_PROFIT_UNVERIFIED.into());
+        let Some(certificate) = intent.decision_certificate.as_ref() else {
+            return Err("Maker intent lacks a decision certificate".into());
+        };
+        if !certificate.identification {
+            // Ordinary operating risk: the snapshot's eligibility must still
+            // hold and be the one the decision was taken under.
+            let control = self
+                .control
+                .as_ref()
+                .ok_or("operating intent lacks its control snapshot")?;
+            if control.sha256()? != certificate.snapshot_sha256 {
+                return Err("operating intent was decided under another control snapshot".into());
+            }
+            if let Some(refusal) = control.eligibility.refusal() {
+                return Err(format!("operating eligibility lapsed: {refusal}"));
+            }
+            return Ok(());
         }
         let scope = self
             .config
@@ -3301,12 +2866,20 @@ impl State {
         }
         Ok(())
     }
-    pub(crate) fn feedback_fact_watermark_hash(&self) -> Result<String> {
-        crate::joint::controller::fingerprint(&(
-            &self.source_sequences,
-            &self.public_sources,
-            &self.continuous_sources,
-        ))
+    /// Fingerprint of the own order and command facts a decision was taken
+    /// on: a change ends the hold on the decision before its review.
+    pub fn execution_signature(&self) -> Result<String> {
+        let orders: Vec<_> = self
+            .orders
+            .iter()
+            .map(|(id, o)| (*id, o.generation, o.price, o.order.total, o.order.filled, o.order.terminal, o.order.pending))
+            .collect();
+        let commands: Vec<_> = self
+            .commands
+            .iter()
+            .map(|(id, intent)| (*id, intent.status))
+            .collect();
+        crate::joint::controller::fingerprint(&(orders, commands, &self.venue_sweep))
     }
     /// Exclusive deadline for a live write, including the independent scope
     /// when the plan is funded by the identification budget.
@@ -3337,46 +2910,30 @@ impl State {
             .decision_certificate
             .as_ref()
             .ok_or("missing Maker certificate")?;
-        let proposal = self
-            .last_continuous
+        let record = self
+            .last_decision
             .as_ref()
-            .ok_or("missing durable feedback decision")?;
-        let latest = self
-            .last_action_assessment
-            .as_ref()
-            .ok_or("missing current feedback assessment")?;
-        let artifact = self.continuous.as_ref().ok_or("missing feedback release")?;
-        let command = proposal
+            .ok_or("missing durable decision")?;
+        let command = record
             .plan
             .commands
             .iter()
             .find(|command| command.id == id)
-            .ok_or("command outside originating feedback plan")?;
+            .ok_or("command outside originating decision plan")?;
         if !matches!(
             intent.command.action,
             Action::Post { .. } | Action::Amend { .. }
-        ) || proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION
-            || self.last_continuous_execution_signature.as_ref()
-                != Some(&crate::joint::qvi_runtime::feedback_execution_signature(
-                    self,
-                )?)
-            || proposal.feedback_cancel_ttl_ns != self.feedback_cancel_ttl_ns
-            || latest.engine_sequence != proposal.engine_sequence
-            || latest.readiness.candidate_hash != certificate.candidate_hash
-            || proposal.feedback_candidate_hash()? != certificate.candidate_hash
-            || proposal.now_ns != intent.created_ns
+        ) || record.certificate.as_ref() != Some(certificate)
+            || record.sha256()? != certificate.decision_sha256
+            || record.decision.now_ns != intent.created_ns
             || fingerprint(command)? != fingerprint(&intent.command)?
-            || self.last_continuous_dispatch_watermark_hash.as_ref()
-                != Some(&self.feedback_fact_watermark_hash()?)
         {
-            return Err(
-                "Maker feedback identity or causal watermark changed before dispatch".into(),
-            );
+            return Err("Maker decision identity changed before dispatch".into());
         }
         Ok(intent
             .expires_ns
             .min(self.risk_send_deadline_ns()?)
-            .min(artifact.model_deadline_ns(proposal.decision.next_review)?))
+            .min(record.review_ns))
     }
     pub fn safety_sendable(&self, command_id: u64, now: u64) -> bool {
         let Some(intent) = self.commands.get(&command_id) else {
@@ -3396,25 +2953,14 @@ impl State {
     /// Exclusive send deadline for new risk under the fixed absolute T.
     /// Protection requests retain their own authorization and deadlines.
     pub fn risk_send_deadline_ns(&self) -> Result<u64> {
-        let artifact = self
-            .continuous
-            .as_ref()
-            .ok_or("no installed model for new risk")?;
-        let terminal = artifact.value_terminal_time()?;
-        if terminal != artifact.model_time(artifact.expires_ns)? {
-            return Err("value terminal differs from absolute authorization deadline".into());
-        }
-        Ok(artifact.expires_ns)
+        let model = self.model.as_ref().ok_or("no installed model for new risk")?;
+        Ok(model.expires_ns)
     }
     fn session_expired(&self, now: u64) -> Result<bool> {
-        let Some(artifact) = &self.continuous else {
+        let Some(model) = &self.model else {
             return Ok(false);
         };
-        let end = artifact.value_terminal_time()?;
-        if !end.is_finite() {
-            return Err("invalid QVI terminal horizon".into());
-        }
-        Ok(now >= artifact.expires_ns || artifact.model_time(now)? >= end)
+        Ok(now >= model.expires_ns)
     }
     fn terminal_report_unsettled(&self, id: u64, report: &TerminalReport) -> bool {
         self.orders.get(&id).is_none_or(|managed| {
@@ -3436,14 +2982,6 @@ impl State {
                 })
                 .collect()
         })
-    }
-
-    pub(crate) fn unsettled_terminal_reports(
-        &self,
-    ) -> impl Iterator<Item = (&u64, &TerminalReport)> + '_ {
-        self.unsettled_terminal_ids()
-            .iter()
-            .map(|id| (id, &self.terminal_reports[id]))
     }
 
     pub(crate) fn has_unsettled_terminal_reports(&self) -> bool {
@@ -3510,12 +3048,6 @@ impl State {
     }
     /// Require settled facts before removing the model used by protection.
     pub fn check_model_retirement(&self, now_ns: u64) -> Result<()> {
-        if self.continuous_state.is_some()
-            && self.model_unavailable.is_none()
-            && self.model_fault.is_none()
-        {
-            return Err("model epoch retirement requires an inactive or frozen posterior".into());
-        }
         if !self.session_settled() {
             return Err(
                 "model epoch retirement requires flat inventory and settled execution".into(),
@@ -3653,7 +3185,7 @@ impl State {
                 id,
                 after_ack: Vec::new(),
                 action: Action::Cancel {
-                    key: crate::joint::market::OrderKey {
+                    key: OrderKey {
                         id: *order_id,
                         generation: managed.generation,
                     },
@@ -3673,29 +3205,7 @@ impl State {
         now_ns: u64,
         first_command_id: u64,
     ) -> Result<Option<(SafeExit, Plan)>> {
-        let Some((mut exit, fallback)) = self.protective_exit_plan(now_ns, first_command_id)?
-        else {
-            return Ok(None);
-        };
-        // Match release g to Core's complete scheduled-expiry protection,
-        // including empty plans when g changes the held in-flight flow.
-        if exit
-            .reasons
-            .iter()
-            .map(String::as_str)
-            .eq(["session_expired"])
-            && self.check_model_available().is_ok()
-            && let Some(artifact) = &self.continuous
-            && self.check_artifact_contract(artifact).is_ok()
-            && let Ok((binding, planned)) = artifact.disposal_plan(self, now_ns)
-            && let Ok(planned_hash) = crate::joint::controller::fingerprint(&planned)
-            && let Ok(fallback_hash) = crate::joint::controller::fingerprint(&fallback)
-            && planned_hash == fallback_hash
-        {
-            exit.disposal = Some(binding);
-            return Ok(Some((exit, planned)));
-        }
-        Ok(Some((exit, fallback)))
+        self.protective_exit_plan(now_ns, first_command_id)
     }
 
     fn protective_exit_plan(
@@ -3747,7 +3257,6 @@ impl State {
             reasons,
             residual_position: position,
             residual_reason: None,
-            disposal: None,
         };
         if position == 0 {
             return Ok(Some((exit, Plan { commands })));
@@ -3841,13 +3350,6 @@ impl State {
         if let Some(index) = self.pending_command_index.get_mut() {
             index.remove(id, Self::command_order_id(&self.commands[&id].command));
         }
-    }
-
-    pub(crate) fn latest_command_for_order(&self, order_id: u64) -> Option<&Intent> {
-        self.pending_command_index()
-            .latest_for_order
-            .get(&order_id)
-            .and_then(|id| self.commands.get(id))
     }
 
     /// Unresolved commands in ascending command ID order.
@@ -3969,63 +3471,11 @@ impl State {
         }
         Ok(())
     }
-    fn check_assessment_scope(
-        &self,
-        artifact: &crate::joint::qvi_runtime::Artifact,
-        proposal: &crate::joint::qvi_runtime::Proposal,
-        preassessed: bool,
-    ) -> Result<()> {
-        if !preassessed {
-            return Err("economic result requires an assessed ledger snapshot".into());
-        }
-        let (artifact_hash, _) = artifact.identity()?;
-        if proposal.artifact_hash != artifact_hash
-            || proposal.identity != artifact.model.identity
-            || proposal.information_sequence != self.sequence
-            || proposal.account_version
-                != self
-                    .health
-                    .as_ref()
-                    .map_or(0, |health| health.facts_version)
-            || proposal.expires_ns != artifact.expires_ns
-            || proposal.feedback_cancel_ttl_ns != self.feedback_cancel_ttl_ns
-            || proposal.readiness.artifact_hash != artifact_hash
-            || proposal.feedback_candidate_hash()? != proposal.readiness.candidate_hash
-        {
-            return Err(
-                "economic result differs from its committed model, account, or action identity"
-                    .into(),
-            );
-        }
-        Ok(())
-    }
 
     fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
-        self.apply_scoped_assessment(event, joint_frame, false)
-    }
-    fn apply_scoped_assessment(
-        &mut self,
-        event: &Event,
-        joint_frame: bool,
-        preassessed: bool,
-    ) -> Result<()> {
-        // A transport ACK/query is not a private-stream observation. Retain
-        // the causal posterior before changing the authoritative order FSM.
-        // Framed facts are consumed atomically by their actual JointFrame.
-        if !joint_frame
-            && self.continuous_joint.is_some()
-            && self.continuous_state.is_some()
-            && self.model_unavailable.is_none()
-            && matches!(event, Event::Receipt(_) | Event::OrderClosed { .. })
-        {
-            self.apply_event(&Event::ModelUnavailable {
-                reason: "order response lacks a complete joint query observation contract".into(),
-                now_ns: self.clock_ns,
-            })?;
-        }
         let before_clock = self.clock_ns;
         let before_position = self.ledger.position;
-        self.apply_event_scoped(event, joint_frame, preassessed)?;
+        self.apply_event_scoped(event, joint_frame)?;
         if self.ledger.position == 0 {
             self.position_since_ns = None;
         } else if self.position_since_ns.is_none() {
@@ -4126,147 +3576,14 @@ impl State {
                 _ => {}
             }
         }
-        // Local durable lifecycle facts are not random exchange messages.
-        // An unsupported transition must retain the authoritative command and
-        // stop model-based new risk, rather than rolling back a real attempt.
-        let mut local_transported = false;
-        if !joint_frame
-            && matches!(
-                event,
-                Event::Attempt { .. }
-                    | Event::Timeout { .. }
-                    | Event::ExpireUnsent { .. }
-                    | Event::WithdrawUnsent { .. }
-                    | Event::Health(_)
-            )
-            && self.model_fault.is_none()
-            && self.model_unavailable.is_none()
-            && self.continuous.is_some()
-            && self.continuous_joint.is_some()
-        {
-            let update = self.with_frontier_rows(|this| {
-                let artifact = this
-                    .continuous
-                    .clone()
-                    .ok_or("joint lifecycle artifact missing")?;
-                let prior = this
-                    .continuous_joint
-                    .as_ref()
-                    .ok_or("joint lifecycle posterior missing")?;
-                let state: &Self = this;
-                let law = &artifact.joint.law;
-                let mode = law
-                    .catalog
-                    .get(prior.known_mode)
-                    .ok_or("joint lifecycle mode missing")?;
-                let changed =
-                    mode.commands.len() != prior.known_commands.len()
-                        || mode.commands.iter().zip(&prior.known_commands).any(
-                            |(catalog, known)| {
-                                let crate::joint::belief_qvi::JointCommandIdentity::Canonical(id) =
-                                    known.identity
-                                else {
-                                    return true;
-                                };
-                                state
-                                    .commands
-                                    .get(&id)
-                                    .is_none_or(|actual| actual.status != catalog.status)
-                            },
-                        );
-                if !changed {
-                    return Ok(None);
-                }
-                // A local event cannot manufacture coverage of the interval
-                // since the latest source-aware filter watermark.
-                if prior.time != artifact.model_time(state.clock_ns)? {
-                    return Err(
-                        "local execution needs causal filtering through its durable timestamp"
-                            .into(),
-                    );
-                }
-                let mut posterior = prior.clone();
-                artifact.apply_local_execution(state, &mut posterior)?;
-                artifact
-                    .execution
-                    .as_ref()
-                    .ok_or("joint lifecycle catalog missing")?
-                    .bind_joint_execution(state, &artifact.binding.features, &mut posterior)?;
-                artifact.model.validate_live_joint(law, &posterior)?;
-                let information = artifact.model.known_projection(&posterior)?;
-                let likelihood = artifact.local_execution_likelihood(state, prior, &posterior)?;
-                Ok(Some((posterior, information, likelihood)))
-            });
-            match update {
-                Ok(Some((posterior, information, likelihood))) => {
-                    self.continuous_likelihood = likelihood;
-                    self.continuous_state = Some(information);
-                    self.continuous_time = Some(posterior.time);
-                    self.continuous_joint = Some(posterior);
-                    local_transported = true;
-                }
-                Ok(None) => {}
-                Err(reason) => self.apply_event(&Event::ModelUnavailable {
-                    reason: format!("local execution transport: {reason}"),
-                    now_ns: self.clock_ns,
-                })?,
-            }
-        }
-        // The posterior watermark is a committed State boundary, not a WAL
-        // record number or a nested fact's pre-transition sequence. Frame
-        // sources are only complete after all of the frame has applied.
-        let filtered = local_transported
-            || matches!(
-                event,
-                Event::ObservedPrior { .. }
-                    | Event::JointEvidence { .. }
-                    | Event::ReplaceObservedModel { .. }
-            )
-            || matches!(event, Event::EvidenceApplied { joint: Some(_), .. })
-            || matches!(event, Event::SafeExit { exit, .. } if exit.disposal.is_some());
-        if filtered
-            && self.model_fault.is_none()
-            && self.model_unavailable.is_none()
-            && self.continuous_state.is_some()
-        {
-            self.continuous_sources = Some(FilteredSources {
-                core_sequence: self.sequence,
-                source_sequences: self.source_sequences.clone(),
-                public_sources: self.public_sources.clone(),
-            });
-        }
-        // Attempt validated the originating certificate against the prior
-        // causal boundary. Its successful deterministic lifecycle transport
-        // advances that same policy prefix before the socket recheck. A venue
-        // observation, timeout or dependency release cannot advance this right.
-        if let Event::Attempt { command_id, .. } = event
-            && local_transported
-            && self.last_continuous.is_some()
-            && self.check_model_available().is_ok()
-            && self.commands.get(command_id).is_some_and(|intent| {
-                matches!(
-                    intent.command.action,
-                    Action::Post { .. } | Action::Amend { .. }
-                )
-            })
-        {
-            self.last_continuous_execution_signature = Some(
-                crate::joint::qvi_runtime::feedback_execution_signature(self)?,
-            );
-            self.last_continuous_dispatch_watermark_hash =
-                Some(self.feedback_fact_watermark_hash()?);
+        // The execution belief follows the authoritative order and command
+        // facts within the same transaction (final design §5).
+        if self.model.is_some() {
+            self.refresh_execution(self.clock_ns)?;
         }
         Ok(())
     }
-    fn apply_event(&mut self, event: &Event) -> Result<()> {
-        self.apply_event_scoped(event, false, false)
-    }
-    fn apply_event_scoped(
-        &mut self,
-        event: &Event,
-        joint_frame: bool,
-        preassessed: bool,
-    ) -> Result<()> {
+    fn apply_event_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
         match event {
             Event::Initialize { .. } => return Err("duplicate core initialization".into()),
             Event::RequestExclusiveWindows {
@@ -4455,16 +3772,11 @@ impl State {
                 Arc::make_mut(&mut self.config).contract = (**contract).clone();
                 self.health = None;
                 self.safety.health = None;
-                self.continuous = None;
-                self.joint_frame_coverage = None;
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
-                self.continuous_state = None;
-                self.continuous_joint = None;
-                self.continuous_time = None;
-                self.continuous_flow = None;
-                self.continuous_since_ns = None;
+                self.model = None;
+                self.market = None;
+                self.control = None;
+                self.last_decision = None;
+                self.model_since_ns = None;
                 self.model_unavailable = None;
                 self.recovery = None;
                 self.position_confirmed = false;
@@ -4605,20 +3917,31 @@ impl State {
                 self.clock(self.clock_ns.max(*receive_ns))?;
             }
             Event::ModelFault { reason } => {
-                self.retain_execution_evidence()?;
                 self.model_fault = Some(reason.clone());
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
+                self.last_decision = None;
                 self.halted.insert("model_observation_unsupported".into());
                 self.safety.health = None;
             }
+            Event::MarketRecovered { now_ns } => {
+                self.clock(*now_ns)?;
+                let model = self.model.clone().ok_or("market recovery without a model")?;
+                if self.model_unavailable.is_none() {
+                    return Err("market recovery without an outage".into());
+                }
+                let market = MarketState::new(&model, model.sha256()?, *now_ns)?;
+                self.market = Some(market);
+                self.model_since_ns = Some(*now_ns);
+                self.model_unavailable = None;
+                self.refresh_market(*now_ns)?;
+            }
             Event::ModelUnavailable { reason, now_ns } => {
                 self.clock(*now_ns)?;
-                if self.continuous.is_none() || self.continuous_state.is_none() {
-                    return Err("model outage without an active posterior".into());
+                if self.model.is_none() || self.market.is_none() {
+                    return Err("model outage without an installed model".into());
                 }
-                self.retain_execution_evidence()?;
+                if let Some(market) = &mut self.market {
+                    market.degrade(reason.clone());
+                }
                 let unsent: Vec<_> = self
                     .pending_commands()
                     .filter(|(_, i)| {
@@ -4651,9 +3974,7 @@ impl State {
                     self.remove_pending_command(id);
                 }
                 self.activate_ready(*now_ns)?;
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
+                self.last_decision = None;
                 self.protective_cancel_ttl_ns = Some(self.feedback_cancel_ttl_ns);
                 self.model_outages = self
                     .model_outages
@@ -4665,16 +3986,12 @@ impl State {
                 frame,
                 applied_ns,
                 public_transport,
-                joint,
             } => {
                 if self.public_duplicate(frame)? {
                     return Ok(());
                 }
-                if *applied_ns < self.clock_ns
-                    || frame.receive_ns > *applied_ns
-                    || frame.delivered.is_some()
-                {
-                    return Err("invalid evidence apply clock or embedded model update".into());
+                if *applied_ns < self.clock_ns || frame.receive_ns > *applied_ns {
+                    return Err("invalid evidence apply clock".into());
                 }
                 // The fact handler validates per-source sequence and individual
                 // book/mark/trade clocks; receipt timestamps are never rewritten.
@@ -4690,155 +4007,13 @@ impl State {
                     .source_sequences
                     .get(&frame.source)
                     .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
-                let execution_receipt = joint
-                    .as_ref()
-                    .filter(|_| !repeated)
-                    .map_or(Ok(()), |input| {
-                        frame.validate_joint_execution_receipt(self, &input.observation)
-                    });
-                let previously_booked_funding: Vec<_> = joint
-                    .iter()
-                    .filter_map(|input| match &input.observation {
-                        crate::joint::belief_qvi::JointObservation::SettledFunding {
-                            settlements,
-                            ..
-                        } => Some(settlements),
-                        _ => None,
-                    })
-                    .flat_map(|settlements| settlements.keys())
-                    .filter(|id| self.ledger.recorded_cash(id).is_some())
-                    .collect();
                 self.clock_ns = frame.receive_ns;
-                self.apply_scoped(&Event::EvidenceFrame(frame.clone()), joint.is_some())?;
-                if !repeated && joint.is_none() {
-                    if let Some(coverage) = &mut self.joint_frame_coverage {
-                        coverage.without_joint_input =
-                            coverage.without_joint_input.saturating_add(1);
-                    }
-                }
-                if !repeated && let Some(input) = joint {
-                    let batches_before = self.continuous_likelihood.as_ref().map(|r| r.batches);
-                    let mut unavailable =
-                        self.model_unavailable.is_some() || self.model_fault.is_some();
-                    let checked = (|| -> Result<()> {
-                        let identity = input
-                            .observation
-                            .identity()
-                            .ok_or("frame cannot assert silence")?;
-                        if identity != &frame.joint_observation_identity() {
-                            return Err(
-                                "joint observation does not identify its canonical frame".into()
-                            );
-                        }
-                        frame.validate_joint_public_receipt(&input.observation)?;
-                        execution_receipt?;
-                        let mut new_funding = None;
-                        if let crate::joint::belief_qvi::JointObservation::SettledFunding {
-                            settlements,
-                            ..
-                        } = &input.observation
-                        {
-                            if settlements.is_empty()
-                                || frame
-                                    .settled_funding_cash(self.config.contract.money_decimals)?
-                                    != *settlements
-                            {
-                                return Err(
-                                    "joint funding differs from its canonical cash facts".into()
-                                );
-                            }
-                            if previously_booked_funding.len() == settlements.len() {
-                                return Ok(());
-                            }
-                            if !previously_booked_funding.is_empty() {
-                                let mut fresh = input.as_ref().clone();
-                                if let crate::joint::belief_qvi::JointObservation::SettledFunding {
-                                    settlements, ..
-                                } = &mut fresh.observation
-                                {
-                                    for id in &previously_booked_funding {
-                                        settlements.remove(*id);
-                                    }
-                                }
-                                new_funding = Some(fresh);
-                            }
-                        }
-                        let input = new_funding.as_ref().unwrap_or(input.as_ref());
-                        // Fact application is complete. An inactive posterior
-                        // receives neither a likelihood update nor silence.
-                        if self.model_unavailable.is_some() || self.model_fault.is_some() {
-                            return Ok(());
-                        }
-                        // A frame received while the mark, reference or book
-                        // is missing or stale cannot be conditioned on: an
-                        // observation gap, not a falsified model. The
-                        // posterior freezes with the frame unconsumed, so it
-                        // is interrupted and re-formed from current facts.
-                        if let Err(reason) = crate::contracts::deliverable(
-                            self,
-                            frame.receive_ns,
-                            &input.support,
-                            input.maximum_market_age_ns,
-                        ) && crate::contracts::market_evidence_unavailable(&reason)
-                            && self.continuous_state.is_some()
-                        {
-                            self.apply_scoped(
-                                &Event::ModelUnavailable {
-                                    reason,
-                                    now_ns: frame.receive_ns,
-                                },
-                                false,
-                            )?;
-                            return Ok(());
-                        }
-                        match self.apply_joint_evidence(input, frame.receive_ns) {
-                            Err(reason)
-                                if reason
-                                    == crate::joint::belief_qvi::UNCOVERED_PUBLIC_INTERVAL =>
-                            {
-                                unavailable = true;
-                                self.apply_scoped(
-                                    &Event::ModelUnavailable {
-                                        reason,
-                                        now_ns: frame.receive_ns,
-                                    },
-                                    false,
-                                )
-                            }
-                            result => result,
-                        }
-                    })();
-                    if let Some(coverage) = &mut self.joint_frame_coverage {
-                        if checked.is_err() {
-                            coverage.rejected = coverage.rejected.saturating_add(1);
-                        } else if unavailable {
-                            coverage.unavailable = coverage.unavailable.saturating_add(1);
-                        } else if let Some(record) = self
-                            .continuous_likelihood
-                            .as_ref()
-                            .filter(|record| Some(record.batches) != batches_before)
-                        {
-                            if let Some(route) = record.operator_error.propagation_route {
-                                let count = coverage.routes.entry(route).or_default();
-                                *count = count.saturating_add(1);
-                            } else {
-                                coverage.completed_without_route =
-                                    coverage.completed_without_route.saturating_add(1);
-                            }
-                        } else {
-                            coverage.no_new_likelihood =
-                                coverage.no_new_likelihood.saturating_add(1);
-                        }
-                    }
-                    if let Err(reason) = checked {
-                        self.retain_execution_evidence()?;
-                        self.model_fault = Some(reason);
-                        self.last_continuous = None;
-                        self.last_continuous_execution_signature = None;
-                        self.last_continuous_dispatch_watermark_hash = None;
-                        self.halted.insert("model_observation_unsupported".into());
-                        self.safety.health = None;
-                    }
+                self.apply_scoped(&Event::EvidenceFrame(frame.clone()), false)?;
+                // The public market state follows the committed facts of this
+                // frame: trades excite the memory, depth refreshes the
+                // covariates, and lost coverage degrades it (final design §2).
+                if !repeated && self.model.is_some() {
+                    self.refresh_market(frame.receive_ns)?;
                 }
                 self.clock_ns = *applied_ns;
                 // Replaces the per-frame HealthSystem record: a pure function
@@ -4850,22 +4025,6 @@ impl State {
                 {
                     self.system_health = Some(health);
                 }
-            }
-            Event::JointEvidence {
-                observation,
-                now_ns,
-            } => {
-                if matches!(
-                    observation.observation,
-                    crate::joint::belief_qvi::JointObservation::Public { .. }
-                        | crate::joint::belief_qvi::JointObservation::SettledFunding { .. }
-                ) {
-                    return Err(
-                        "public trade and settled funding receipts require an authoritative evidence frame".into(),
-                    );
-                }
-                self.clock(*now_ns)?;
-                self.apply_joint_evidence(observation, *now_ns)?;
             }
             Event::EvidenceFrame(frame) => {
                 frame.validate(self.config.maximum_frame_facts)?;
@@ -5012,7 +4171,7 @@ impl State {
                     };
                     self.apply_scoped(&event, joint_frame)?;
                 }
-                if self.continuous_state.is_some()
+                if self.market.is_some()
                     && self.model_unavailable.is_none()
                     && self
                         .public_sources
@@ -5021,7 +4180,7 @@ impl State {
                 {
                     self.apply_inner(&Event::ModelUnavailable {
                         reason:
-                            "identified public history gap; conditional reconstruction required"
+                            "identified public history gap; the market memory is re-formed on recovery"
                                 .into(),
                         now_ns: frame.receive_ns,
                     })?;
@@ -5059,9 +4218,7 @@ impl State {
                 self.authority_sources.remove(endpoint);
                 self.authority_faults
                     .insert(endpoint.clone(), reason.clone());
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
+                self.last_decision = None;
             }
             Event::AuthorityObservation(value) => {
                 if !matches!(
@@ -5175,6 +4332,17 @@ impl State {
                 }
                 // Trade feed evidence only: account health is unaffected.
                 self.last_public_trade = Some(trade.clone());
+                // The aggregate trade is an observed public event of the
+                // installed market law and serves the FIFO ahead of own
+                // orders at its price (final design §3, §5).
+                if let (Some(model), Some(market)) = (self.model.clone(), self.market.as_mut())
+                    && self.model_unavailable.is_none()
+                {
+                    let lot = self.config.contract.units().lot;
+                    market.observe_trade(&model.market, trade, lot)?;
+                    let tick = self.config.contract.units().tick;
+                    self.execution.observe_trade(trade, &model.execution, tick, lot)?;
+                }
             }
             Event::HistoricalPublicTrade(trade) => {
                 self.clock(trade.receive_ns)?;
@@ -5230,259 +4398,62 @@ impl State {
                     h.book = crate::health::FeedHealth::invalid(reason);
                 }
             }
-            Event::ReplaceObservedModel {
-                artifact,
-                previous_artifact_hash,
-                previous_posterior_hash,
-                evidence_hash,
-                refiltered,
-            } => {
-                let received = refiltered.received.as_ref();
-                let now_ns = received.received_ns;
-                let sources = &refiltered.filtered_sources;
-                if sources.core_sequence != self.sequence
-                    || sources.source_sequences != self.source_sequences
-                    || sources.public_sources != self.public_sources
+            Event::InstallModel { model, now_ns } => {
+                self.clock(*now_ns)?;
+                self.check_model_contract(model)?;
+                if self.model.is_some() {
+                    return Err("a model is installed; retire its epoch first".into());
+                }
+                if self.model_fault.is_some() {
+                    return Err("model installation while a model fault is latched".into());
+                }
+                let model: Arc<Model> = Arc::from(model.clone());
+                let mut market = MarketState::new(&model, model.sha256()?, *now_ns)?;
+                let mut formed_ns = *now_ns;
+                if let Some(carried) = self.carried_memory.take()
+                    && carried.matches(&model.market)
+                    && carried.at_ns <= *now_ns
                 {
-                    return Err("stale model replacement evidence".into());
-                }
-                artifact.validate()?;
-                self.check_artifact_contract(artifact)?;
-                self.check_model_available()?;
-                if self.pending_commands().any(|(_, intent)| {
-                    matches!(
-                        intent.status,
-                        CommandStatus::Waiting | CommandStatus::Prepared
-                    ) && matches!(
-                        intent.command.action,
-                        Action::Post { .. } | Action::Amend { .. }
-                    )
-                }) {
-                    return Err("model replacement requires unresolved unsent quotes to be withdrawn or completed under their original decision".into());
-                }
-                if *previous_posterior_hash
-                    != crate::joint::controller::fingerprint(&(
-                        &self.continuous_state,
-                        &self.continuous_joint,
-                    ))?
-                    || evidence_hash.len() != 64
-                    || !evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
-                    || now_ns >= artifact.expires_ns
-                {
-                    return Err("model replacement has stale posterior, sources or expiry".into());
-                }
-                self.clock(now_ns)?;
-                // Same absolute T/g and risk contract. Live execution state
-                // requires the candidate's reconstructed joint posterior.
-                let current = self
-                    .continuous
-                    .as_ref()
-                    .ok_or("no installed model to replace")?;
-                if current.identity()?.0 != *previous_artifact_hash
-                    || artifact.time_origin_ns != current.time_origin_ns
-                    || artifact.expires_ns != current.expires_ns
-                    || artifact.contract_hash != current.contract_hash
-                    || artifact.contract_hash.as_ref()
-                        != Some(&crate::joint::controller::fingerprint(
-                            &self.config.contract,
-                        )?)
-                    || !artifact
-                        .model
-                        .identity
-                        .same_market_rules(&current.model.identity)
-                    || artifact.value_terminal_time()? != current.value_terminal_time()?
-                    || crate::joint::controller::fingerprint(&artifact.joint.exit.as_ref())?
-                        != crate::joint::controller::fingerprint(&current.joint.exit.as_ref())?
-                    || artifact.model.modes.len() != current.model.modes.len()
-                    || crate::joint::controller::fingerprint(
-                        &artifact
-                            .model
-                            .modes
-                            .iter()
-                            .map(|m| (&m.terminal, &m.resolved_boundary))
-                            .collect::<Vec<_>>(),
-                    )? != crate::joint::controller::fingerprint(
-                        &current
-                            .model
-                            .modes
-                            .iter()
-                            .map(|m| (&m.terminal, &m.resolved_boundary))
-                            .collect::<Vec<_>>(),
-                    )?
-                    || crate::joint::controller::fingerprint(&artifact.model.risk_budgets)?
-                        != crate::joint::controller::fingerprint(&current.model.risk_budgets)?
-                {
-                    return Err(
-                        "model replacement requires the installed lineage, unchanged T/g and risk contract, and reconstructed joint execution state"
-                            .into(),
-                    );
-                }
-                let joint_kernel_version = artifact.current_joint_kernel_version()?;
-                let posterior = &refiltered.joint;
-                let model_time = posterior.time;
-                if self.continuous_time != Some(model_time)
-                    || model_time > artifact.model_time(now_ns)?
-                    || refiltered.base_sequence > refiltered.last_sequence
-                    // These are WAL record numbers, not State sequences:
-                    // nested canonical facts can increment State repeatedly.
-                    || refiltered.evidence_records
-                        > refiltered.last_sequence - refiltered.base_sequence
-                    || refiltered.likelihood.as_ref().is_some_and(|record| {
-                        !record.time.is_finite()
-                            || record.time < 0.0
-                            || record.time > model_time
-                            || !record.log_likelihood.is_finite()
-                            || !record.cumulative.is_finite()
-                            || record.batches < refiltered.evidence_records
-                            || record.flow_id.is_empty()
-                            || record.support_projection.is_some_and(|p| p.validate().is_err())
-                            || record.operator_error.validate().is_err()
-                            || record
-                                .operator_error
-                                .kernel_version
-                                .as_deref()
-                                .is_some_and(|version| version != joint_kernel_version)
-                    })
-                {
-                    return Err("refilter does not cover the latest causal state and time".into());
-                }
-                self.check_delivered_in_clock(received, now_ns, artifact.time_origin_ns)?;
-                artifact.check_joint_value_support(posterior)?;
-                let information = artifact.model.known_projection(posterior)?;
-                artifact.check_received(self, &information, received)?;
-                if !artifact
-                    .model
-                    .modes
-                    .get(information.mode)
-                    .is_some_and(|mode| mode.flows.iter().any(|flow| flow.id == refiltered.flow))
-                    || self.continuous_resources.len() != artifact.model.risk_budgets.len()
-                {
-                    return Err("refilter flow or risk dimension differs".into());
-                }
-                let mut resources = Vec::with_capacity(self.continuous_resources.len());
-                for (budget, old) in artifact
-                    .model
-                    .risk_budgets
-                    .iter()
-                    .zip(&self.continuous_resources)
-                {
-                    let resource = information.coordinates[budget.axis];
-                    if !resource.is_finite() || resource < budget.minimum || resource > *old {
-                        return Err("model replacement replenishes delegated risk".into());
-                    }
-                    resources.push(resource);
-                }
-                self.joint_frame_coverage = Some(JointFrameCoverage::new(artifact)?);
-                self.continuous = Some(Arc::from(artifact.clone()));
-                self.continuous_joint = Some(posterior.clone());
-                self.continuous_state = Some(information);
-                self.continuous_time = Some(model_time);
-                self.continuous_flow = Some(refiltered.flow.clone());
-                self.continuous_sources = Some(sources.clone());
-                self.continuous_likelihood = refiltered.likelihood.clone();
-                self.continuous_resources = resources;
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
-                self.retained_continuous = None;
-                self.model_unavailable = None;
-            }
-            Event::ObservedPrior {
-                flow_id,
-                received,
-                model_hash,
-                evidence_hash,
-            } => {
-                let now_ns = received.received_ns;
-                self.clock(now_ns)?;
-                if self.continuous_state.is_some()
-                    || self.last_continuous.is_some()
-                    || self.retained_continuous.is_some()
-                    || evidence_hash.len() != 64
-                    || !evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(
-                        "invalid/repeated observed prior or retained statistics require verified recovery"
-                            .into(),
-                    );
-                }
-                self.check_delivered(received, now_ns)?;
-                let artifact = self.continuous.as_ref().ok_or("observed model missing")?;
-                if model_hash != &artifact.identity()?.1 || now_ns >= artifact.expires_ns {
-                    return Err("observed prior model identity or expiry mismatch".into());
-                }
-                let initial = artifact.condition_initial(self, received)?;
-                let active_flow = flow_id.clone();
-                if !artifact
-                    .model
-                    .modes
-                    .get(initial.mode)
-                    .is_some_and(|mode| mode.flows.iter().any(|flow| flow.id == active_flow))
-                {
-                    return Err("observed prior names unsupported active flow".into());
-                }
-                for (budget, resource) in artifact
-                    .model
-                    .risk_budgets
-                    .iter()
-                    .zip(&self.continuous_resources)
-                {
-                    if initial.coordinates[budget.axis] != *resource {
-                        return Err("observed prior changes delegated risk resource".into());
-                    }
-                }
-                let posterior = artifact.joint_initialize(self, &initial, received.time)?;
-                self.continuous_state = Some(initial);
-                self.continuous_joint = Some(posterior);
-                self.continuous_time = Some(received.time);
-                self.continuous_flow = Some(active_flow);
-                self.continuous_sources = Some(FilteredSources {
-                    core_sequence: self.sequence,
-                    source_sequences: self.source_sequences.clone(),
-                    public_sources: self.public_sources.clone(),
-                });
-                self.continuous_since_ns = Some(now_ns);
-                self.continuous_likelihood = None;
-                self.model_fault = None;
-                self.model_unavailable = None;
-                self.halted.remove("model_observation_unsupported");
-            }
-            Event::InstallContinuous { artifact } => {
-                artifact.validate()?;
-                self.check_artifact_contract(artifact)?;
-                if !artifact
-                    .model
-                    .identity
-                    .same_market_rules(&self.config.contract.identity)
-                    || self.continuous.is_some()
-                    || !self.active_order_ids().is_empty()
-                {
-                    return Err("continuous artifact changes active session or account".into());
-                }
-                let risk_resources = artifact.initial_risk_resources()?;
-                if let Some(ceiling) = &self.retired_resources
-                    && (ceiling.len() != risk_resources.len()
-                        || risk_resources.iter().zip(ceiling).any(|(r, c)| r > c))
-                {
-                    return Err("model installation replenishes delegated risk".into());
+                    // Same basis: the memory carries over and decays to now.
+                    let time = model.model_time(carried.at_ns)?;
+                    market.memory = crate::joint::hawkes::Memory::from_state(
+                        &model.market.parameters,
+                        time,
+                        carried.h,
+                    )?;
+                    market.advance(&model.market, *now_ns)?;
+                    market.trades = carried.trades;
+                    market.last_trade_receive_ns = carried.last_trade_receive_ns;
+                    formed_ns = carried.formed_ns.min(*now_ns);
                 }
                 self.model_epoch = self
                     .model_epoch
                     .checked_add(1)
                     .ok_or("model epoch overflow")?;
-                self.continuous_resources = risk_resources;
-                self.joint_frame_coverage = Some(JointFrameCoverage::new(artifact)?);
-                self.continuous = Some(Arc::from(artifact.clone()));
-                self.continuous_state = None;
-                self.continuous_joint = None;
-                self.continuous_time = None;
-                self.continuous_flow = None;
-                self.continuous_since_ns = None;
+                self.model = Some(model);
+                self.market = Some(market);
+                self.control = None;
+                self.last_decision = None;
+                self.model_since_ns = Some(formed_ns);
                 self.model_unavailable = None;
+                self.refresh_market(*now_ns)?;
+                self.refresh_execution(*now_ns)?;
+            }
+            Event::InstallControl { snapshot, now_ns } => {
+                self.clock(*now_ns)?;
+                self.check_control_contract(snapshot)?;
+                if !snapshot.covers(*now_ns) {
+                    return Err("control snapshot is not valid at installation".into());
+                }
+                self.control = Some(Arc::from(snapshot.clone()));
+                self.last_decision = None;
+            }
+            Event::Decision { record, now_ns } => {
+                self.apply_decision(record, *now_ns)?;
             }
             Event::PublicHistoryOrigin { now_ns } => {
                 self.clock(*now_ns)?;
-                if self.continuous.is_some() {
+                if self.model.is_some() {
                     return Err(
                         "an installed model epoch is retired, not rebased under its posterior"
                             .into(),
@@ -5492,198 +4463,40 @@ impl State {
                     source.rebase_origin();
                 }
             }
-            Event::RetireContinuous { reason, now_ns } => {
+            Event::RetireModel { reason, now_ns } => {
                 self.clock(*now_ns)?;
-                if reason.is_empty() || self.continuous.is_none() {
+                if reason.is_empty() || self.model.is_none() {
                     return Err("no installed model epoch to retire, or no reason".into());
                 }
                 self.check_model_retirement(*now_ns)?;
-                self.retired_resources = Some(self.continuous_resources.clone());
-                if let Some(evidence) = self.retained_continuous.take() {
-                    self.execution_posterior = Some(evidence);
-                }
-                self.continuous = None;
-                self.continuous_state = None;
-                self.continuous_joint = None;
-                self.continuous_time = None;
-                self.continuous_flow = None;
-                self.continuous_since_ns = None;
-                self.continuous_sources = None;
-                self.continuous_likelihood = None;
-                self.continuous_resources = Vec::new();
-                self.joint_frame_coverage = None;
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
+                self.carried_memory = match (&self.model, &self.market, self.model_since_ns) {
+                    (Some(model), Some(market), Some(formed_ns))
+                        if market.degraded.is_none() && self.model_unavailable.is_none() =>
+                    {
+                        let p = &model.market.parameters;
+                        Some(CarriedMemory {
+                            beta: p.beta.clone(),
+                            channels: p.channels.iter().map(|c| (c.kind, c.mark_scale)).collect(),
+                            time_origin_ns: model.market.time_origin_ns,
+                            h: market.memory.h.clone(),
+                            at_ns: model.deadline_ns(market.memory.time)?,
+                            formed_ns,
+                            trades: market.trades,
+                            last_trade_receive_ns: market.last_trade_receive_ns,
+                        })
+                    }
+                    _ => None,
+                };
+                self.model = None;
+                self.market = None;
+                self.control = None;
+                self.model_since_ns = None;
+                self.last_decision = None;
                 self.model_fault = None;
                 self.model_unavailable = Some(format!("model epoch retired: {reason}"));
                 for source in self.public_sources.values_mut() {
                     source.rebase_origin();
                 }
-            }
-            Event::ContinuousDecision {
-                proposal,
-                delivered,
-            } => {
-                if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION {
-                    return Err("unsupported continuous proposal replay version".into());
-                }
-                if !proposal.readiness.admits_send() {
-                    return Err("diagnostic or refused proposal cannot prepare a live plan".into());
-                }
-                if proposal.engine_sequence != self.sequence {
-                    return Err("parallel controller or stale continuous proposal".into());
-                }
-                let artifact = self
-                    .continuous
-                    .as_ref()
-                    .ok_or("continuous value artifact missing")?;
-                self.check_assessment_scope(artifact, proposal, preassessed)?;
-                if self
-                    .last_continuous
-                    .as_ref()
-                    .is_some_and(|last| proposal.now_ns <= last.now_ns)
-                {
-                    return Err("continuous decision did not advance physical time".into());
-                }
-                let review_deadline = artifact.model_deadline_ns(proposal.decision.next_review)?;
-                self.check_delivered(delivered, proposal.now_ns)?;
-                // An identification order is funded by the experiment budget
-                // at its worst-case exit cost before it can be prepared.
-                if proposal.readiness.identification {
-                    let reserve = artifact
-                        .identification_order(self, &proposal.plan, proposal.now_ns)?
-                        .ok_or("identification order outside its authorization")?;
-                    let command = proposal
-                        .plan
-                        .commands
-                        .first()
-                        .ok_or("identification order without a command")?;
-                    let id = format!("identification:{}", command.id);
-                    let mark = self
-                        .official_mark
-                        .as_ref()
-                        .ok_or("identification without the official mark")?
-                        .price_atoms;
-                    let wealth = self
-                        .ledger
-                        .trading_wealth(mark, self.config.contract.money_decimals)?;
-                    self.safety.reserve(
-                        &id,
-                        crate::safety::Reservation {
-                            loss: reserve,
-                            experiment: reserve,
-                            margin: 0,
-                        },
-                    )?;
-                    self.safety.check_budget(&self.config.mandate)?;
-                    self.safety
-                        .identification_cycles
-                        .insert(id, (command.id, wealth));
-                }
-                self.prepare(&proposal.plan, proposal.now_ns, proposal.expires_ns)?;
-                for command in &proposal.plan.commands {
-                    if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
-                        let intent = self
-                            .commands
-                            .get_mut(&command.id)
-                            .ok_or("missing decided intent")?;
-                        // Unsent Maker work expires at review; an attempted or
-                        // unknown venue write still requires reconciliation.
-                        intent.expires_ns = intent.expires_ns.min(review_deadline);
-                        intent.decision_certificate = Some(proposal.readiness.clone());
-                    }
-                }
-                self.apply_joint_choice(&proposal.decision.choice, Some(delivered))?;
-                let artifact = self
-                    .continuous
-                    .clone()
-                    .ok_or("continuous artifact missing")?;
-                let mut next = proposal.decision.state.clone();
-                if let Some(posterior) = &self.continuous_joint {
-                    next = artifact.model.known_projection(posterior)?;
-                }
-                self.continuous_resources = artifact
-                    .model
-                    .risk_budgets
-                    .iter()
-                    .map(|b| next.coordinates[b.axis])
-                    .collect();
-                self.continuous_state = Some(next);
-                self.continuous_time = Some(delivered.time);
-                self.continuous_flow = Some(match &proposal.decision.choice {
-                    crate::joint::qvi::Choice::Wait(id) => id.to_owned(),
-                    crate::joint::qvi::Choice::Intervene(_) => artifact.baseline_action.clone(),
-                    crate::joint::qvi::Choice::Boundary | crate::joint::qvi::Choice::Terminal => {
-                        return Err("resolved decision cannot leave an active flow".into());
-                    }
-                });
-                self.last_continuous_execution_signature = Some(
-                    crate::joint::qvi_runtime::feedback_execution_signature(self)?,
-                );
-                self.last_continuous_dispatch_watermark_hash =
-                    Some(self.feedback_fact_watermark_hash()?);
-                self.last_continuous = Some((**proposal).clone());
-                self.last_action_assessment = Some((**proposal).clone());
-                self.protective_cancel_ttl_ns = proposal
-                    .decision
-                    .error_report
-                    .root_comparison
-                    .as_ref()
-                    .filter(|pair| pair.protection_due)
-                    .map(|_| self.feedback_cancel_ttl_ns);
-            }
-            Event::ContinuousAssessment {
-                proposal,
-                delivered,
-            } => {
-                if proposal.replay_version != crate::joint::qvi_runtime::PROPOSAL_REPLAY_VERSION {
-                    return Err("unsupported continuous proposal replay version".into());
-                }
-                if proposal.engine_sequence != self.sequence {
-                    return Err("parallel controller or stale readiness assessment".into());
-                }
-                let artifact = self
-                    .continuous
-                    .as_ref()
-                    .ok_or("continuous value artifact missing")?;
-                self.check_assessment_scope(artifact, proposal, preassessed)?;
-                if proposal.readiness.admits_send() {
-                    return Err("authorized proposal cannot be recorded as a refusal".into());
-                }
-                self.check_delivered(delivered, proposal.now_ns)?;
-                self.last_action_assessment = Some((**proposal).clone());
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
-                self.protective_cancel_ttl_ns = Some(self.feedback_cancel_ttl_ns);
-            }
-            Event::ExtendContinuous { frontier } => {
-                self.extend_continuous(frontier, &[])?;
-            }
-            Event::EvictContinuous { states } => {
-                let artifact = self
-                    .continuous
-                    .clone()
-                    .ok_or("row eviction without an installed artifact")?;
-                if let Some(posterior) = &self.continuous_joint {
-                    if std::iter::once(posterior.known_mode)
-                        .chain(posterior.branches.iter().map(|b| b.state.mode))
-                        .any(|mode| states.contains(&mode))
-                    {
-                        return Err("row eviction names a state the posterior occupies".into());
-                    }
-                }
-                self.continuous = Some(Arc::new(artifact.evict_rows(states)?));
-            }
-            Event::ContinuousComputeDeadline { delivered, now_ns } => {
-                self.check_delivered(delivered, *now_ns)?;
-                self.clock(*now_ns)?;
-                self.last_action_assessment = None;
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
-                self.protective_cancel_ttl_ns = Some(self.feedback_cancel_ttl_ns);
             }
             Event::FeedbackProtectionConfigured {
                 cancel_ttl_ns,
@@ -5697,13 +4510,10 @@ impl State {
                     .ok_or("cancel deadline overflow")?;
                 self.clock(*now_ns)?;
                 if self.feedback_cancel_ttl_ns != *cancel_ttl_ns {
-                    if self.last_continuous.is_some() || self.protective_cancel_ttl_ns.is_some() {
+                    if self.last_decision.is_some() || self.protective_cancel_ttl_ns.is_some() {
                         self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
                     }
-                    self.last_continuous = None;
-                    self.last_continuous_execution_signature = None;
-                    self.last_continuous_dispatch_watermark_hash = None;
-                    self.last_action_assessment = None;
+                    self.last_decision = None;
                     self.feedback_cancel_ttl_ns = *cancel_ttl_ns;
                 }
             }
@@ -5718,9 +4528,7 @@ impl State {
                     .checked_add(*cancel_ttl_ns)
                     .ok_or("cancel deadline overflow")?;
                 self.clock(*now_ns)?;
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
+                self.last_decision = None;
                 self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
             }
             Event::DeadmanRequested { now_ns } => {
@@ -5823,8 +4631,8 @@ impl State {
                 now_ns,
                 expires_ns,
             } => {
-                if plan.commands.is_empty() && exit.disposal.is_none() {
-                    return Err("empty safe-exit plan lacks a bound g flow".into());
+                if plan.commands.is_empty() {
+                    return Err("empty safe-exit plan".into());
                 }
                 let first = match plan.commands.first() {
                     Some(command) => command.id,
@@ -5837,11 +4645,7 @@ impl State {
                         .checked_add(1)
                         .ok_or("command id overflow")?,
                 };
-                let expected_exit = if exit.disposal.is_some() {
-                    self.exit_plan(*now_ns, first)?
-                } else {
-                    self.protective_exit_plan(*now_ns, first)?
-                };
+                let expected_exit = self.protective_exit_plan(*now_ns, first)?;
                 let (expected, derived) = expected_exit.ok_or("no emergency is latched")?;
                 if expected != *exit
                     || crate::joint::controller::fingerprint(&derived)?
@@ -5849,61 +4653,8 @@ impl State {
                 {
                     return Err("safe-exit plan differs from the kernel derivation".into());
                 }
-                let deadline = exit.disposal.as_ref().map_or(*expires_ns, |binding| {
-                    (*expires_ns).min(binding.deadline_ns)
-                });
-                if exit.disposal.is_none() {
-                    self.interrupt_observation(
-                        "protective exit has no verified joint intervention",
-                    )?;
-                }
-                if plan.commands.is_empty() {
-                    self.clock(*now_ns)?;
-                    if deadline <= *now_ns {
-                        return Err("expired disposal flow selection".into());
-                    }
-                } else {
-                    self.prepare(plan, *now_ns, deadline)?;
-                }
-                if let Some(binding) = &exit.disposal {
-                    let choice = if plan.commands.is_empty() {
-                        crate::joint::qvi::Choice::Wait(binding.action_id.clone())
-                    } else {
-                        crate::joint::qvi::Choice::Intervene(binding.action_id.clone())
-                    };
-                    match self.apply_joint_choice(&choice, None) {
-                        Ok(()) => {
-                            let artifact = self
-                                .continuous
-                                .as_ref()
-                                .ok_or("disposal artifact missing")?;
-                            let posterior = self
-                                .continuous_joint
-                                .as_ref()
-                                .ok_or("disposal posterior missing")?;
-                            let information = artifact.model.known_projection(posterior)?;
-                            self.continuous_resources = artifact
-                                .model
-                                .risk_budgets
-                                .iter()
-                                .map(|budget| information.coordinates[budget.axis])
-                                .collect();
-                            self.continuous_state = Some(information);
-                            self.continuous_flow = Some(binding.continuation_flow.clone());
-                            self.last_continuous = None;
-                            self.last_continuous_execution_signature = None;
-                            self.last_continuous_dispatch_watermark_hash = None;
-                        }
-                        Err(reason) => {
-                            // Core already validated and prepared the authorized
-                            // protection. A missing model transport revokes model
-                            // qualification while the protective commands proceed.
-                            self.interrupt_observation(&format!(
-                                "protective disposal posterior transport: {reason}"
-                            ))?;
-                        }
-                    }
-                }
+                self.prepare(plan, *now_ns, *expires_ns)?;
+                self.last_decision = None;
             }
             Event::RequestCounters { time, counters } => {
                 self.requests.budget.reconcile(*time, counters)?
@@ -6034,11 +4785,10 @@ impl State {
                     return Err("session has unresolved inventory, orders or commands".into());
                 }
                 self.healthy(self.clock_ns)?;
-                self.continuous = None;
-                self.joint_frame_coverage = None;
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
+                self.model = None;
+                self.market = None;
+                self.control = None;
+                self.last_decision = None;
             }
             Event::Attempt {
                 command_id,
@@ -6422,7 +5172,6 @@ impl State {
                 }
             }
             Event::Restart => {
-                self.retain_execution_evidence()?;
                 self.funding_forecast = None;
                 for source in self.public_sources.values_mut() {
                     source.gap = Some(crate::input::PublicGap::ProcessRestart);
@@ -6471,21 +5220,16 @@ impl State {
                 // Retain release identity, spent resources, outage count and
                 // the inactive statistical checkpoint. Fresh facts and a
                 // verified continuity/migration proof are still required.
-                if self.continuous.is_some() && self.model_fault.is_none() {
+                if self.model.is_some() && self.model_fault.is_none() {
+                    if let Some(market) = &mut self.market {
+                        market.degrade("process restart");
+                    }
                     self.model_unavailable = Some(
                         "restart requires verified statistical continuity and execution reconciliation"
                             .into(),
                     );
                 }
-                self.last_continuous = None;
-                self.last_continuous_execution_signature = None;
-                self.last_continuous_dispatch_watermark_hash = None;
-                self.continuous_sources = None;
-                self.continuous_state = None;
-                self.continuous_joint = None;
-                self.continuous_time = None;
-                self.continuous_flow = None;
-                self.continuous_since_ns = None;
+                self.last_decision = None;
                 self.health = None;
                 self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
@@ -6517,541 +5261,9 @@ pub struct Engine {
     learning: Vec<serde_json::Value>,
     learning_complete: bool,
     markouts: Vec<crate::learning::PendingMarkout>,
-    /// Predictor of `state`, kept from the last commit (never journaled).
-    predictor: crate::learning::PredictorMemo,
     /// Commands handed to the venue since this process started (each a real
     /// send attempt; observability only, never journaled).
     taken_commands: u64,
-}
-/// A Learner result bound to one immutable Trader ledger version.
-pub struct AssessedDecision {
-    snapshot: Arc<State>,
-    event: Event,
-}
-impl AssessedDecision {
-    pub fn admits_send(&self) -> bool {
-        matches!(self.event, Event::ContinuousDecision { .. })
-    }
-    pub fn compute_deadline(&self) -> bool {
-        matches!(self.event, Event::ContinuousComputeDeadline { .. })
-    }
-}
-
-impl State {
-    /// Bind a returned Learner result to the exact snapshot held by Trader.
-    pub fn bind_economic_result(
-        self: Arc<Self>,
-        delivered: Delivered,
-        result: Result<crate::joint::qvi_runtime::Proposal>,
-    ) -> Result<AssessedDecision> {
-        let now_ns = delivered.received_ns;
-        let result = result.and_then(|proposal| {
-            self.check_economic_proposal(&proposal, &delivered, false)
-                .map_err(|reason| {
-                    format!(
-                        "{}: economic Learner could not verify response: {reason}",
-                        crate::joint::qvi::COMPUTE_DEADLINE
-                    )
-                })?;
-            Ok(proposal)
-        });
-        let event = match result {
-            Ok(proposal) => {
-                if proposal.readiness.admits_send() {
-                    Event::ContinuousDecision {
-                        proposal: Box::new(proposal),
-                        delivered,
-                    }
-                } else {
-                    Event::ContinuousAssessment {
-                        proposal: Box::new(proposal),
-                        delivered,
-                    }
-                }
-            }
-            Err(reason) if crate::joint::qvi::compute_deadline(&reason) => {
-                self.check_delivered(&delivered, now_ns)?;
-                Event::ContinuousComputeDeadline { delivered, now_ns }
-            }
-            Err(reason) => return Err(reason),
-        };
-        Ok(AssessedDecision {
-            snapshot: self,
-            event,
-        })
-    }
-}
-/// Incremental refilter of one candidate model from its causal observation prior:
-/// the candidate starts from `initial` at the installed lineage's own
-/// recorded prior (the same received observation) and every journaled
-/// observation and actual action after it is re-applied under it. Earlier
-/// replacements are lineage metadata, never priors. Fed one record at a time,
-/// in journal order by the independent Learner.
-///
-/// It also keeps the prequential comparison a replacement is judged by: over
-/// the records after `score_after`, the log predictive score the installed
-/// model actually achieved and the one the candidate achieves on the same
-/// observations, each conditioned only on what preceded the observation.
-pub struct Refilter {
-    artifact: crate::joint::qvi_runtime::Artifact,
-    flow_id: String,
-    support: crate::contracts::SupportDomain,
-    maximum_market_age_ns: u64,
-    base: Option<(u64, Delivered)>,
-    filter: Option<State>,
-    last_sequence: u64,
-    evidence_records: u64,
-    score_after: u64,
-    scored_records: u64,
-    incumbent_log_score: f64,
-    candidate_log_score: f64,
-}
-/// Only the model-dependent result crosses the process boundary. The Trader
-/// supplies its own release, execution context and exact committed cut.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScoredPosterior {
-    artifact: String,
-    appended_states: Vec<crate::joint::parametric::CatalogState>,
-    frontier_builds: Vec<crate::joint::qvi_runtime::FrontierBuild>,
-    base: (u64, Delivered),
-    sequence: u64,
-    evidence_records: u64,
-    score_after: u64,
-    scores: (u64, f64, f64),
-    joint: crate::joint::belief_qvi::JointPosterior,
-    flow: String,
-    sources: FilteredSources,
-    likelihood: Option<LikelihoodRecord>,
-}
-impl Refilter {
-    pub fn new(
-        artifact: crate::joint::qvi_runtime::Artifact,
-        flow_id: String,
-        support: crate::contracts::SupportDomain,
-        maximum_market_age_ns: u64,
-        score_after: u64,
-    ) -> Result<Self> {
-        artifact.validate()?;
-        Ok(Self {
-            artifact,
-            flow_id,
-            support,
-            maximum_market_age_ns,
-            base: None,
-            filter: None,
-            last_sequence: 0,
-            evidence_records: 0,
-            score_after,
-            scored_records: 0,
-            incumbent_log_score: 0.0,
-            candidate_log_score: 0.0,
-        })
-    }
-    pub fn score_after(&self) -> u64 {
-        self.score_after
-    }
-
-    pub fn scored_posterior(&self) -> Result<ScoredPosterior> {
-        let state = self.filter.as_ref().ok_or("candidate prior unavailable")?;
-        let materialized = state
-            .continuous
-            .as_ref()
-            .ok_or("missing candidate artifact")?;
-        let base_states = self.artifact.catalog_states()?;
-        let states = materialized.catalog_states()?;
-        if !states.starts_with(base_states) {
-            return Err("candidate frontier changes released execution addresses".into());
-        }
-        let frontier_builds = materialized
-            .lineage
-            .as_ref()
-            .map_or_else(Vec::new, |lineage| lineage.builds.clone());
-        Ok(ScoredPosterior {
-            artifact: self.artifact_hash()?,
-            appended_states: states[base_states.len()..].to_vec(),
-            frontier_builds,
-            base: self.base.clone().ok_or("missing lineage prior")?,
-            sequence: self.last_sequence,
-            evidence_records: self.evidence_records,
-            score_after: self.score_after,
-            scores: self.scores(),
-            joint: state
-                .continuous_joint
-                .clone()
-                .ok_or("missing candidate joint posterior")?,
-            flow: state
-                .continuous_flow
-                .clone()
-                .ok_or("missing candidate flow")?,
-            sources: state
-                .continuous_sources
-                .clone()
-                .ok_or("missing candidate sources")?,
-            likelihood: state.continuous_likelihood.clone(),
-        })
-    }
-
-    pub fn accept_scored(
-        &mut self,
-        result: ScoredPosterior,
-        cut: u64,
-        mut context: State,
-    ) -> Result<()> {
-        let time = result.joint.time;
-        if result.sequence != cut
-            || result.artifact != self.artifact_hash()?
-            || result.score_after != self.score_after
-            || result.base.0 == 0
-            || result.base.0 > cut
-            || result.evidence_records > cut.saturating_sub(result.base.0)
-            || result.sources.core_sequence > context.sequence
-            || time > self.artifact.model_time(context.clock_ns)?
-            || result.scores.0 > cut.saturating_sub(self.score_after)
-            || !result.scores.1.is_finite()
-            || !result.scores.2.is_finite()
-            || result.sources.source_sequences != context.source_sequences
-            || result.sources.public_sources != context.public_sources
-        {
-            return Err(
-                "scored posterior differs from the requested model, cut or source watermarks"
-                    .into(),
-            );
-        }
-        // Rebuild each batch from the approved recipe. Preserve the order of
-        // both the appended addresses and the rows replaced at each cut.
-        let base_len = self.artifact.catalog_states()?.len();
-        let mut artifact = self.artifact.clone();
-        let mut consumed = 0_usize;
-        for build in &result.frontier_builds {
-            let end = consumed
-                .checked_add(build.appended)
-                .ok_or("scored frontier size overflow")?;
-            let states = result
-                .appended_states
-                .get(consumed..end)
-                .ok_or("scored frontier batch exceeds its execution states")?;
-            artifact = artifact.extend_frontier(&build.compiled, states)?;
-            if artifact.catalog_states()?.get(base_len..) != Some(&result.appended_states[..end]) {
-                return Err("scored frontier does not reproduce its execution addresses".into());
-            }
-            consumed = end;
-        }
-        if consumed != result.appended_states.len() {
-            return Err("scored frontier leaves execution states outside its batches".into());
-        }
-        artifact.check_joint_value_support(&result.joint)?;
-        let projected = artifact.model.known_projection(&result.joint)?;
-        if !artifact
-            .model
-            .modes
-            .get(projected.mode)
-            .is_some_and(|mode| mode.flows.iter().any(|flow| flow.id == result.flow))
-        {
-            return Err("scored posterior flow absent from its compiled row".into());
-        }
-        let budgets = &artifact.model.risk_budgets;
-        if context.continuous_resources.len() != budgets.len() {
-            return Err("scored posterior risk dimension differs".into());
-        }
-        let mut resources = Vec::with_capacity(budgets.len());
-        for (budget, ceiling) in budgets.iter().zip(&context.continuous_resources) {
-            let resource = projected.coordinates[budget.axis];
-            if !resource.is_finite()
-                || !ceiling.is_finite()
-                || resource < budget.minimum
-                || resource > budget.maximum
-                || resource > *ceiling
-            {
-                return Err("scored posterior exceeds available risk resources".into());
-            }
-            resources.push(resource);
-        }
-        context.continuous = Some(Arc::new(artifact));
-        context.continuous_state = Some(projected);
-        context.continuous_joint = Some(result.joint);
-        context.continuous_time = Some(time);
-        context.continuous_flow = Some(result.flow);
-        context.continuous_resources = resources;
-        context.continuous_sources = Some(result.sources);
-        context.continuous_likelihood = result.likelihood;
-        self.filter = Some(context);
-        self.base = Some(result.base);
-        self.last_sequence = cut;
-        self.evidence_records = result.evidence_records;
-        (
-            self.scored_records,
-            self.incumbent_log_score,
-            self.candidate_log_score,
-        ) = result.scores;
-        Ok(())
-    }
-    /// Journal record this refilter has consumed through.
-    pub fn last_sequence(&self) -> u64 {
-        self.last_sequence
-    }
-    /// (records scored, installed model's log score, candidate's log score)
-    /// over the evidence records after `score_after`.
-    pub fn scores(&self) -> (u64, f64, f64) {
-        (
-            self.scored_records,
-            self.incumbent_log_score,
-            self.candidate_log_score,
-        )
-    }
-    pub fn artifact_hash(&self) -> Result<String> {
-        Ok(self.artifact.identity()?.0)
-    }
-    pub fn visit(
-        &mut self,
-        sequence: u64,
-        before: &State,
-        event: &Event,
-        after: &State,
-    ) -> Result<()> {
-        if self.last_sequence != 0 && self.last_sequence.checked_add(1) != Some(sequence) {
-            return Err("refilter records are not consecutive".into());
-        }
-        // Even a fact with no likelihood contribution belongs to the
-        // audited causal prefix and must advance the WAL watermark.
-        self.last_sequence = sequence;
-        match event {
-            // A new installation starts a new lineage: only the last one's
-            // prior is the candidate's.
-            Event::InstallContinuous { .. } => {
-                self.base = None;
-                self.filter = None;
-                self.evidence_records = 0;
-                self.scored_records = 0;
-                self.incumbent_log_score = 0.0;
-                self.candidate_log_score = 0.0;
-                return Ok(());
-            }
-            Event::ObservedPrior { received, .. } => {
-                // Original causal prior of this installation lineage.
-                // Replacements cannot reset this boundary to a previous
-                // model's posterior.
-                let received = (**received).clone();
-                let model_hash = self.artifact.identity()?.1;
-                let evidence_hash = crate::joint::controller::fingerprint(&(sequence, &received))?;
-                let mut start = after.clone();
-                start.continuous = Some(Arc::from(self.artifact.clone()));
-                start.continuous_state = None;
-                start.continuous_joint = None;
-                start.last_continuous = None;
-                start.last_continuous_execution_signature = None;
-                start.last_continuous_dispatch_watermark_hash = None;
-                start.retained_continuous = None;
-                start.continuous_likelihood = None;
-                start.apply_inner(&Event::ObservedPrior {
-                    flow_id: self.flow_id.clone(),
-                    received: Box::new(received.clone()),
-                    model_hash,
-                    evidence_hash,
-                })?;
-                self.base = Some((sequence, received));
-                self.filter = Some(start);
-                self.evidence_records = 0;
-                self.scored_records = 0;
-                self.incumbent_log_score = 0.0;
-                self.candidate_log_score = 0.0;
-                return Ok(());
-            }
-            _ => {}
-        }
-        let Some((base_sequence, _)) = &self.base else {
-            // Before the lineage's prior there is nothing to refilter.
-            return Ok(());
-        };
-        let base_sequence = *base_sequence;
-        let batches = |state: &State| {
-            state
-                .continuous_likelihood
-                .as_ref()
-                .map_or(0, |r| r.batches)
-        };
-        let scored_from = self
-            .filter
-            .as_ref()
-            .map(batches)
-            .ok_or("refilter base missing")?;
-        let filter = self.filter.as_mut().ok_or("refilter base missing")?;
-        let stepped: Result<()> = (|| {
-            // Canonical facts advance independently of the candidate filter.
-            // Reuse their exact historical state, never the stale prior book
-            // or account, while retaining only the candidate model statistics.
-            let mut context = before.clone();
-            context.continuous = filter.continuous.clone();
-            context.continuous_state = filter.continuous_state.clone();
-            context.continuous_joint = filter.continuous_joint.clone();
-            context.continuous_time = filter.continuous_time;
-            context.continuous_flow = filter.continuous_flow.clone();
-            context.continuous_sources = filter.continuous_sources.clone();
-            context.continuous_likelihood = filter.continuous_likelihood.clone();
-            context.continuous_resources = filter.continuous_resources.clone();
-            context.last_continuous = None;
-            context.last_continuous_execution_signature = None;
-            context.last_continuous_dispatch_watermark_hash = None;
-            match event {
-                Event::ContinuousDecision {
-                    proposal,
-                    delivered,
-                } => {
-                    // Equal labels alone do not prove equal actual commands.
-                    let candidate = context.continuous.as_ref().ok_or("refilter artifact absent")?;
-                    let information = context.continuous_state.as_ref().ok_or("refilter information absent")?;
-                    let id = match &proposal.decision.choice {
-                        crate::joint::qvi::Choice::Wait(id)
-                        | crate::joint::qvi::Choice::Intervene(id) => id,
-                        _ => return Err("resolved historical action has no active law".into()),
-                    };
-                    let plan = candidate.compile_action_plan(information.mode, id, information, &context)?;
-                    if crate::joint::controller::fingerprint(&plan)?
-                        != crate::joint::controller::fingerprint(&proposal.plan)? {
-                        return Err("refilter changes a recorded action's commands, price, quantity or identity".into());
-                    }
-                    // Condition on the actual action, never re-optimize it.
-                    context.orders = after.orders.clone();
-                    context.active_order_ids = after.active_order_ids.clone();
-                    // Terminal evidence stays at the historical decision cut.
-                    context.unsettled_terminal_ids = OnceLock::new();
-                    context.commands = after.commands.clone();
-                    context.pending_command_index = after.pending_command_index.clone();
-                    context.clock_ns = proposal.now_ns;
-                    if context.continuous_joint.is_none() {
-                        return Err("own-action migration requires joint order state".into());
-                    }
-                    context.apply_joint_choice(&proposal.decision.choice, Some(delivered))?;
-                    let installed = context
-                        .continuous
-                        .clone()
-                        .ok_or("refilter artifact absent")?;
-                    let posterior = context
-                        .continuous_joint
-                        .as_ref()
-                        .ok_or("refilter joint absent")?;
-                    let projection = installed.model.known_projection(posterior)?;
-                    context.continuous_state = Some(projection);
-                    context.continuous_flow = Some(match &proposal.decision.choice {
-                        crate::joint::qvi::Choice::Wait(id) => {
-                        id.to_owned()
-                    },
-                        crate::joint::qvi::Choice::Intervene(_) => {
-                            installed.baseline_action.clone()
-                        }
-                        _ => return Err("resolved historical action has no active law".into()),
-                    });
-                    context.continuous_time = Some(delivered.time);
-                    *filter = context;
-                    self.last_sequence = sequence;
-                    Ok(())
-                }
-                Event::ReplaceObservedModel {
-                    refiltered: previous,
-                    ..
-                } => {
-                    if previous.base_sequence != base_sequence {
-                        return Err("replacement lineage does not share its original causal prior".into());
-                    }
-                    // Replacement changes parameters at a recorded
-                    // observation cut. It supplies no additional observation.
-                    if previous.joint.time > self.artifact.model_time(previous.received.received_ns)?
-                        || context.continuous_time != Some(previous.joint.time)
-                    {
-                        return Err("replacement lineage has inconsistent observation clock".into());
-                    }
-                    *filter = context;
-                    self.last_sequence = sequence;
-                    Ok(())
-                }
-                Event::ContractChanged { .. } => {
-                    Err("the history crosses an incompatible contract or unverified model lineage".into())
-                }
-                Event::Receipt(_) | Event::OrderClosed { .. }
-                | Event::Fill { .. } | Event::Cash { .. }
-                    if context.continuous_joint.is_some() => {
-                    Err("refilter history contains an unframed account/order observation".into())
-                }
-                Event::SafeExit { exit, .. } if exit.disposal.is_some() => {
-                    // Rebind the recorded g action and held flow against
-                    // the candidate and exact historical Core prefix.
-                    context.apply_inner(event)?;
-                    *filter = context;
-                    Ok(())
-                }
-                Event::Prepare { .. } | Event::SafeExit { .. } => {
-                    Err("refilter history contains a safety action without a joint intervention contract".into())
-                }
-                Event::JointEvidence { .. } => {
-                    context.apply_inner(event)?;
-                    *filter = context;
-                    self.last_sequence = sequence;
-                    self.evidence_records += 1;
-                    Ok(())
-                }
-                Event::EvidenceApplied { frame, joint: Some(_), .. }
-                    if !frame.continuous_trade_time_qualified(before.last_public_trade.as_ref())
-                        && !before.public_duplicate(frame)? =>
-                {
-                    Err("refilter aggregate trade lacks a qualified continuous receive time".into())
-                }
-                Event::EvidenceApplied { .. } | Event::EvidenceFrame(_) => {
-                    context.apply_inner(event)?;
-                    context.check_model_available()?;
-                    context.continuous_sources = Some(FilteredSources {
-                        core_sequence: after.sequence,
-                        source_sequences: after.source_sequences.clone(),
-                        public_sources: after.public_sources.clone(),
-                    });
-                    *filter = context;
-                    self.last_sequence = sequence;
-                    self.evidence_records += 1;
-                    Ok(())
-                }
-                Event::Restart
-                | Event::ModelFault { .. }
-                | Event::ModelUnavailable { .. } => {
-                    Err("refilter history crosses an unverified observation discontinuity".into())
-                }
-                _ => Ok(()),
-            }
-        })();
-        stepped?;
-        // Prequential comparison: one evidence event the installed model
-        // scored when it happened and the candidate scores now, both from
-        // their own state before it.
-        if sequence > self.score_after
-            && matches!(
-                event,
-                Event::JointEvidence { .. }
-                    | Event::EvidenceApplied { .. }
-                    | Event::EvidenceFrame(_)
-            )
-            && let Some(incumbent) = &after.continuous_likelihood
-            && let Some(candidate) = self
-                .filter
-                .as_ref()
-                .and_then(|state| state.continuous_likelihood.as_ref())
-            && batches(before).checked_add(1) == Some(incumbent.batches)
-            && scored_from.checked_add(1) == Some(candidate.batches)
-        {
-            if incumbent.flow_id != candidate.flow_id || incumbent.label != candidate.label {
-                return Err("candidate score refers to a different flow or observation".into());
-            }
-            let incumbent_total = self.incumbent_log_score + incumbent.log_likelihood;
-            let candidate_total = self.candidate_log_score + candidate.log_likelihood;
-            if !incumbent_total.is_finite() || !candidate_total.is_finite() {
-                return Err("nonfinite paired holdout score".into());
-            }
-            self.scored_records = self
-                .scored_records
-                .checked_add(1)
-                .ok_or("paired score count overflow")?;
-            self.incumbent_log_score = incumbent_total;
-            self.candidate_log_score = candidate_total;
-        }
-        Ok(())
-    }
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -7211,7 +5423,7 @@ fn wire(state: Option<&State>, event: &Event) -> Result<serde_json::Value> {
         if configured {
             frame.remove("identity");
         }
-        for key in ["continuous", "delivered", "exchange_time_ns"] {
+        for key in ["exchange_time_ns"] {
             if frame.get(key).is_some_and(serde_json::Value::is_null) {
                 frame.remove(key);
             }
@@ -7333,9 +5545,11 @@ impl Replay {
         checkpoint.state.pending_command_index();
         checkpoint.state.active_order_ids();
         checkpoint.state.unsettled_terminal_ids();
-        if let Some(artifact) = &checkpoint.state.continuous {
-            artifact.validate()?;
-            checkpoint.state.check_artifact_contract(artifact)?;
+        if let Some(model) = &checkpoint.state.model {
+            checkpoint.state.check_model_contract(model)?;
+        }
+        if let Some(control) = &checkpoint.state.control {
+            checkpoint.state.check_control_contract(control)?;
         }
         Ok(Self {
             base: Some((sequence, hash)),
@@ -7434,7 +5648,6 @@ impl Replay {
         event: &Event,
     ) -> Result<serde_json::Value> {
         let result = (|| {
-            check_refilter_boundary(event, record.sequence)?;
             let payload = if self.target {
                 wire(self.state.as_ref(), event)?
             } else {
@@ -7454,15 +5667,6 @@ impl Replay {
                         ));
                     }
                     self.state = Some(State::new((**config).clone())?)
-                }
-                (
-                    Some(state),
-                    Event::ContinuousDecision { .. } | Event::ContinuousAssessment { .. },
-                ) => {
-                    // The verified journal contains the result checked when
-                    // committed. Recover its effect without solving again.
-                    state.apply_scoped_assessment(event, false, true)?;
-                    state.settle_identification()?;
                 }
                 (Some(state), event) => {
                     let may_open = matches!(event, Event::Reconciliation(_))
@@ -7514,7 +5718,6 @@ impl Engine {
             learning: Vec::new(),
             learning_complete: true,
             markouts: Vec::new(),
-            predictor: Default::default(),
             taken_commands: 0,
         }
     }
@@ -7557,7 +5760,6 @@ impl Engine {
         head: Option<(u64, [u8; 32])>,
     ) -> Result<Option<(Replay, crate::journal::ReadPosition, (u64, [u8; 32]))>> {
         let start_sequence = from.map_or(0, |(sequence, _)| sequence);
-        let mut audit_predictor = crate::learning::PredictorMemo::default();
         let mut verified_cursor = None;
         if let Some(cut) = audit.base
             && cut.0 == start_sequence
@@ -7603,7 +5805,6 @@ impl Engine {
                     after,
                     &mut reconstructed,
                     row.sequence,
-                    &mut audit_predictor,
                 );
                 if records
                     .iter()
@@ -7719,7 +5920,6 @@ impl Engine {
         let mut batch_rows = 0usize;
         let mut batch_bytes = 0usize;
         let mut through = None;
-        let mut predictor = crate::learning::PredictorMemo::default();
         while let Some(row) = reader.next() {
             let row = row?;
             let before = replay.state.clone();
@@ -7734,7 +5934,6 @@ impl Engine {
                         after,
                         &mut pending,
                         row.sequence,
-                        &mut predictor,
                     )
                 } else {
                     Vec::new()
@@ -8136,38 +6335,6 @@ impl Engine {
     pub fn state_snapshot(&self) -> Arc<State> {
         Arc::clone(&self.state)
     }
-    /// The candidate of a refilter must be valid for this contract and share
-    /// the installed lineage's fixed time origin; an unavailable model is
-    /// retired, not replaced.
-    fn check_refilter_candidate(&self, refilter: &Refilter) -> Result<()> {
-        refilter.artifact.validate()?;
-        refilter
-            .support
-            .validate_release(&refilter.artifact, Some(&self.state.config.contract))?;
-        self.state.check_model_available()?;
-        let current = self
-            .state
-            .continuous
-            .as_ref()
-            .ok_or("no installed model to replace")?;
-        if refilter.artifact.time_origin_ns != current.time_origin_ns {
-            return Err("refilter must retain the installation lineage's fixed time origin".into());
-        }
-        Ok(())
-    }
-    /// Installs a candidate verified by the Learner at the exact committed cut.
-    pub fn replace_model_prepared(
-        &mut self,
-        refilter: Refilter,
-        cut: (u64, [u8; 32]),
-        now_ns: u64,
-    ) -> Result<u64> {
-        self.check_refilter_candidate(&refilter)?;
-        if refilter.last_sequence != cut.0 || self.journal_cut()? != cut {
-            return Err("prepared candidate does not cover the committed journal cut".into());
-        }
-        self.commit_refilter(refilter, now_ns)
-    }
     /// Last committed record and its hash (inclusive replay boundary).
     pub fn journal_cut(&mut self) -> Result<(u64, [u8; 32])> {
         self.journal.commit()?;
@@ -8177,88 +6344,6 @@ impl Engine {
             .filter(|sequence| *sequence > 0)
             .ok_or("canonical WAL has no committed record")?;
         Ok((sequence, hash))
-    }
-    fn commit_refilter(&mut self, refilter: Refilter, now_ns: u64) -> Result<u64> {
-        let current = self
-            .state
-            .continuous
-            .clone()
-            .ok_or("no installed model to replace")?;
-        let Refilter {
-            artifact,
-            support,
-            maximum_market_age_ns,
-            base,
-            filter: scratch,
-            last_sequence,
-            evidence_records,
-            ..
-        } = refilter;
-        let support = &support;
-        let (base_sequence, received) =
-            base.ok_or("the installed model has no recorded prior to refilter from")?;
-        let evidence_hash = crate::joint::controller::fingerprint(&(base_sequence, &received))?;
-        let filter = scratch.ok_or("refilter produced no state")?;
-        let sources = filter
-            .continuous_sources
-            .as_ref()
-            .ok_or("refilter lacks sources")?;
-        if sources.source_sequences != self.state.source_sequences
-            || sources.public_sources != self.state.public_sources
-        {
-            return Err("refilter has not consumed every current canonical source".into());
-        }
-        let current_received = crate::contracts::delivered(
-            &self.state,
-            artifact.time_origin_ns,
-            now_ns,
-            support,
-            maximum_market_age_ns,
-        )?;
-        let posterior = filter
-            .continuous_joint
-            .as_ref()
-            .ok_or("refilter lost its joint posterior")?;
-        if filter.continuous_time != Some(posterior.time)
-            || self.state.continuous_time != Some(posterior.time)
-        {
-            return Err("candidate must match the committed observation time".into());
-        }
-        let refiltered = Refiltered {
-            joint: posterior.clone(),
-            flow: filter
-                .continuous_flow
-                .clone()
-                .ok_or("refilter lost its flow")?,
-            base_sequence,
-            last_sequence,
-            evidence_records,
-            received: Box::new(current_received),
-            filtered_sources: FilteredSources {
-                core_sequence: self.state.sequence,
-                source_sequences: self.state.source_sequences.clone(),
-                public_sources: self.state.public_sources.clone(),
-            },
-            likelihood: filter.continuous_likelihood.clone(),
-        };
-        // Install the candidate with the frontier rows reached by the refilter.
-        let materialized = filter
-            .continuous
-            .as_deref()
-            .ok_or("refilter lost its artifact")?;
-        if materialized.identity()? != artifact.identity()? {
-            return Err("refilter grew another release".into());
-        }
-        self.commit(Event::ReplaceObservedModel {
-            artifact: Box::new(materialized.clone()),
-            previous_artifact_hash: current.identity()?.0,
-            previous_posterior_hash: crate::joint::controller::fingerprint(&(
-                &self.state.continuous_state,
-                &self.state.continuous_joint,
-            ))?,
-            evidence_hash,
-            refiltered: Box::new(refiltered),
-        })
     }
     /// Enable (Some) or disable (None) group commit. While enabled, the
     /// records `deferrable` admits are not fsynced one by one; they become
@@ -8368,12 +6453,11 @@ impl Engine {
                     _ => Class::Risk,
                 }
             }
-            Event::ContinuousDecision { .. }
-            | Event::InstallContinuous { .. }
-            | Event::ReplaceObservedModel { .. }
-            | Event::ObservedPrior { .. } => Class::Risk,
+            Event::Decision { .. } | Event::InstallModel { .. } | Event::InstallControl { .. } => {
+                Class::Risk
+            }
             // Removes model state only: it must commit when risk is refused.
-            Event::RetireContinuous { .. } => Class::Safety,
+            Event::RetireModel { .. } => Class::Safety,
             Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
             Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
                 Class::Routine
@@ -8393,9 +6477,6 @@ impl Engine {
         self.apply_from(event, None)
     }
     fn apply_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
-        if matches!(&event, Event::ReplaceObservedModel { .. }) {
-            return Err("model replacement must come from a prepared background candidate".into());
-        }
         // One maximum frame early, so the halt is durable before any Risk
         // record can be refused for budget.
         if self.journal.risk_headroom_exhausted() && !self.state.halted.contains(WAL_BUDGET_HALT) {
@@ -8409,28 +6490,6 @@ impl Engine {
         self.commit_from(event, None)
     }
     fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
-        check_refilter_boundary(&event, self.journal.head().0)?;
-        if let Event::EvidenceApplied {
-            frame,
-            joint: Some(_),
-            ..
-        } = &event
-            && !frame.continuous_trade_time_qualified(self.state.last_public_trade.as_ref())
-            && !self.state.public_duplicate(frame)?
-        {
-            return Err(
-                "new aggregate trade joint evidence requires a qualified continuous receive time"
-                    .into(),
-            );
-        }
-        if let Event::JointEvidence { observation, .. } = &event
-            && !matches!(
-                &observation.observation,
-                crate::joint::belief_qvi::JointObservation::NoMessage { .. }
-            )
-        {
-            return Err("new received observations require an authoritative evidence frame".into());
-        }
         if let Event::Attempt {
             command_id, now_ns, ..
         } = &event
@@ -8440,15 +6499,12 @@ impl Engine {
                 .check_live_operating_commitment(intent, *now_ns)?;
         }
         let mut next = self.state.as_ref().clone();
-        if let Some(snapshot) = assessed {
-            if !Arc::ptr_eq(snapshot, &self.state) {
-                return Err("continuous assessment belongs to a superseded ledger snapshot".into());
-            }
-            next.apply_scoped_assessment(&event, false, true)?;
-            next.settle_identification()?;
-        } else {
-            next.apply_inner(&event)?;
+        if let Some(snapshot) = assessed
+            && !Arc::ptr_eq(snapshot, &self.state)
+        {
+            return Err("decision belongs to a superseded ledger snapshot".into());
         }
+        next.apply_inner(&event)?;
         let class = self.journal_class(&event);
         let payload = wire(Some(&self.state), &event)?;
         let sequence = if self.deferrable(&event) {
@@ -8468,7 +6524,6 @@ impl Engine {
             &next,
             &mut self.markouts,
             sequence,
-            &mut self.predictor,
         );
         let capacity = LEARNING_OUTBOX.saturating_sub(self.learning.len());
         let evidence_gap =
@@ -8503,19 +6558,40 @@ impl Engine {
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(self.state.commands[&command_id].command.clone())
     }
-    pub fn install_continuous(
-        &mut self,
-        artifact: crate::joint::qvi_runtime::Artifact,
-    ) -> Result<u64> {
-        self.apply(Event::InstallContinuous {
-            artifact: Box::new(artifact),
+    pub fn install_model(&mut self, model: Model, now_ns: u64) -> Result<u64> {
+        self.apply(Event::InstallModel {
+            model: Box::new(model),
+            now_ns,
         })
     }
-    pub fn retire_continuous(&mut self, reason: &str, now_ns: u64) -> Result<u64> {
-        self.apply(Event::RetireContinuous {
+    pub fn retire_model(&mut self, reason: &str, now_ns: u64) -> Result<u64> {
+        self.apply(Event::RetireModel {
             reason: reason.into(),
             now_ns,
         })
+    }
+    pub fn install_control(&mut self, snapshot: ControlSnapshot, now_ns: u64) -> Result<u64> {
+        self.apply(Event::InstallControl {
+            snapshot: Box::new(snapshot),
+            now_ns,
+        })
+    }
+    /// Coverage returned after an outage: re-form the market memory.
+    pub fn recover_market(&mut self, now_ns: u64) -> Result<u64> {
+        self.apply(Event::MarketRecovered { now_ns })
+    }
+    /// Decide at the current cut and commit the record (final design §9,
+    /// §14.2): the active set is evaluated synchronously against the
+    /// installed snapshot, the chosen plan is prepared when `send_authorized`
+    /// and the eligibility or identification scope admit it, and the record
+    /// is durable before any send. Returns the committed record.
+    pub fn decide(&mut self, now_ns: u64, send_authorized: bool) -> Result<DecisionRecord> {
+        let record = self.state.decide(now_ns, send_authorized)?;
+        self.apply(Event::Decision {
+            record: Box::new(record.clone()),
+            now_ns,
+        })?;
+        Ok(record)
     }
     /// Persist the configured fallback before any proposal can bind to it.
     pub fn configure_feedback_protection(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
@@ -8532,7 +6608,7 @@ impl Engine {
     pub fn prepare_protective_cancels(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
         self.configure_feedback_protection(cancel_ttl_ns, now_ns)?;
         if self.state.protective_cancel_ttl_ns != Some(cancel_ttl_ns)
-            || self.state.last_continuous.is_some()
+            || self.state.last_decision.is_some()
         {
             self.apply(Event::ProtectiveCancelRequested {
                 cancel_ttl_ns,
@@ -8557,62 +6633,7 @@ impl Engine {
         }
         Ok(())
     }
-    fn commit_assessment(&mut self, assessment: AssessedDecision) -> Result<u64> {
-        self.apply_from(assessment.event, Some(&assessment.snapshot))
-    }
 
-    /// Admit a background assessment only at its original fact cut and
-    /// within the live scheduler's current authorization and review clocks.
-    pub fn commit_current_assessment(
-        &mut self,
-        assessment: AssessedDecision,
-        now_ns: u64,
-    ) -> Result<bool> {
-        if !Arc::ptr_eq(&assessment.snapshot, &self.state) {
-            return Ok(false);
-        }
-        let next_command_id = self
-            .state
-            .commands
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("command id overflow")?;
-        if now_ns < self.state.clock_ns
-            || now_ns >= self.state.risk_send_deadline_ns()?
-            || !matches!(
-                self.next_work(now_ns, next_command_id)?,
-                Work::DecideContinuous { .. }
-            )
-        {
-            return Ok(false);
-        }
-        if let Event::ContinuousDecision { proposal, .. }
-        | Event::ContinuousAssessment { proposal, .. } = &assessment.event
-        {
-            let artifact = self
-                .state
-                .continuous
-                .as_ref()
-                .ok_or("continuous value artifact missing")?;
-            if now_ns < proposal.now_ns
-                || now_ns >= proposal.expires_ns
-                || now_ns >= artifact.model_deadline_ns(proposal.decision.next_review)?
-            {
-                return Ok(false);
-            }
-        }
-        if self.journal.risk_headroom_exhausted() && !self.state.halted.contains(WAL_BUDGET_HALT) {
-            self.commit(Event::Trip {
-                reason: WAL_BUDGET_HALT.into(),
-            })?;
-            return Ok(false);
-        }
-        self.commit_assessment(assessment)?;
-        Ok(true)
-    }
     /// Reconstruct the last verified state without taking a writer lock or
     /// changing the journal, checkpoints, or temporary files. Startup callers
     /// use this to check persisted identity before recovery is allowed to
@@ -9016,7 +7037,8 @@ pub enum Work {
     CancelAllVenue {
         algo: bool,
     },
-    DecideContinuous {
+    /// Evaluate the active set at this cut (final design §14.2).
+    Decide {
         at_ns: u64,
     },
     Submit {
@@ -9057,7 +7079,7 @@ impl Engine {
         // reconciliation, a public book refresh nor fresh health.
         let exit = self.state.exit_plan(now_ns, next_command_id)?;
         if let Some((exit, plan)) = &exit
-            && (!plan.commands.is_empty() || exit.disposal.is_some())
+            && !plan.commands.is_empty()
         {
             return Ok(Work::Emergency {
                 plan: plan.clone(),
@@ -9208,25 +7230,20 @@ impl Engine {
         if safety.renewal_due() || !safety.armed() {
             return renewal_work(&safety);
         }
-        if let Some(artifact) = &self.state.continuous {
-            // Committed source progress and execution changes can end a
-            // hold before its timer. Covered silence alone cannot.
-            let at_ns = match &self.state.last_continuous {
-                Some(last)
-                    if self.state.last_continuous_execution_signature.as_ref()
-                        == Some(&crate::joint::qvi_runtime::feedback_execution_signature(
-                            &self.state,
-                        )?) =>
-                {
-                    artifact.model_deadline_ns(last.decision.next_review)?
+        if self.state.model.is_some() && self.state.control.is_some() {
+            // Committed execution changes can end a hold before its review
+            // timer. Covered silence alone cannot.
+            let at_ns = match &self.state.last_decision {
+                Some(last) if last.execution_signature == self.state.execution_signature()? => {
+                    last.review_ns
                 }
-                Some(last) if last.now_ns == now_ns => now_ns
+                Some(last) if last.decision.now_ns == now_ns => now_ns
                     .checked_add(1)
-                    .ok_or("feedback review clock exhausted")?,
+                    .ok_or("decision review clock exhausted")?,
                 _ => now_ns,
             };
             return Ok(if now_ns >= at_ns {
-                Work::DecideContinuous { at_ns: now_ns }
+                Work::Decide { at_ns: now_ns }
             } else {
                 Work::WaitUntil { at_ns }
             });

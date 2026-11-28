@@ -96,8 +96,8 @@ def latency_summary(events):
 
 
 def operational_summary(events):
-    """Aggregate the separated event, decision, proposal, send and fill counters."""
-    fields = ("events", "decisions", "proposals", "compute_deadlines", "sends", "fills")
+    """Aggregate the separated event, decision, chosen, unknown, refusal, send and fill counters."""
+    fields = ("events", "decisions", "chosen", "unknown", "refusals", "sends", "fills")
     totals = dict.fromkeys(fields, 0)
     windows = 0
     for event in events:
@@ -108,18 +108,6 @@ def operational_summary(events):
             totals[field] += int(event["values"].get(field, 0) or 0)
     totals["windows"] = windows
     return totals
-
-
-def compute_deadline_reasons(events):
-    """Keep only explicit runlog evidence for why a ComputeDeadline occurred."""
-    reasons = collections.Counter()
-    for event in events:
-        text = " ".join(str(event.get(key, "")) for key in ("reason", "detail"))
-        compact = re.sub(r"[^a-z]", "", text.lower())
-        if "computedeadline" not in compact and "computeddeadline" not in compact:
-            continue
-        reasons[event.get("detail") or event.get("reason") or "unspecified"] += 1
-    return dict(sorted(reasons.items()))
 
 
 def ingress_batch_summary(events):
@@ -142,46 +130,23 @@ def ingress_batch_summary(events):
     }
 
 
-def joint_coverage(status):
-    coverage = status.get("joint_frame_coverage") if isinstance(status, dict) else None
-    if not isinstance(coverage, dict):
-        return None
-    routes = coverage.get("routes")
-    routes = routes if isinstance(routes, dict) else {}
-    route_total = sum(int(value or 0) for value in routes.values())
-    other_fields = ("completed_without_route", "no_new_likelihood", "rejected",
-                    "unavailable", "without_joint_input")
-    total = route_total + sum(int(coverage.get(field, 0) or 0) for field in other_fields)
-    route_share = {
-        route: {
-            "count": int(count or 0),
-            "share_of_all_frames": round((int(count or 0) / total) if total else 0.0, 6),
-            "share_of_routed_frames": round((int(count or 0) / route_total) if route_total else 0.0, 6),
-        }
-        for route, count in sorted(routes.items())
-    }
-    return {
-        "artifact_sha256": coverage.get("artifact_sha256"),
-        "kernel_version": coverage.get("kernel_version"),
-        "routes": route_share,
-        "route_total": route_total,
-        "total_frames": total,
-        "unrouted": {field: int(coverage.get(field, 0) or 0) for field in other_fields},
-    }
-
-
 def runtime_summary(run, status, last_report, events):
     rates = operational_summary(events)
     report = last_report if isinstance(last_report, dict) else {}
-    unknown = status.get("unknown_model_errors") if isinstance(status, dict) else None
-    unknown = unknown if isinstance(unknown, list) else []
+    status = status if isinstance(status, dict) else {}
     return {
-        "joint_frame_coverage": joint_coverage(status),
-        "unknown_model_errors": unknown,
-        "model_fault": status.get("model_fault") if isinstance(status, dict) else None,
-        "model_unavailable": status.get("model_unavailable") if isinstance(status, dict) else None,
+        "model_sha256": status.get("model_sha256"),
+        "model_epoch": status.get("model_epoch"),
+        "model_fault": status.get("model_fault"),
+        "model_unavailable": status.get("model_unavailable"),
+        "market_degraded": status.get("market_degraded"),
+        "control_sha256": status.get("control_sha256"),
+        "control_valid_until_ns": status.get("control_valid_until_ns"),
+        "control_eligibility": status.get("control_eligibility"),
+        "control_multipliers": status.get("control_multipliers"),
+        "last_decision": status.get("last_decision"),
+        "semantic": status.get("semantic"),
         "operational_rates": rates,
-        "compute_deadline_reasons": compute_deadline_reasons(events),
         "ingress_batch": ingress_batch_summary(events),
         "latency": latency_summary(events),
         "peak_rss_bytes": report.get("peak_rss_bytes"),
@@ -239,7 +204,6 @@ def runlog_summary(directory, loaded=None):
         "counts": dict(sorted(by.items())),
     }
     out["operational_rates"] = operational_summary(events)
-    out["compute_deadline_reasons"] = compute_deadline_reasons(events)
     out["ingress_batch"] = ingress_batch_summary(events)
     out["latency"] = latency_summary(events)
     lag = [e for e in events if e.get("reason") == "latency_ingress_lag" and isinstance(e.get("values"), dict)]
@@ -413,8 +377,11 @@ def verdict(s):
     runtime = s.get("runtime") or {}
     if not runtime.get("status_available"):
         reasons.append("status.json unavailable")
-    if runtime.get("joint_frame_coverage") is None:
-        reasons.append("JointFrameCoverage unavailable")
+    # A public Shadow has no official fee schedule: its Learner publishes the
+    # model but refuses to solve a snapshot. Only an account-bound run lacks one.
+    if (runtime.get("status_available") and runtime.get("control_sha256") is None
+            and (s["run"].get("execution") or s["run"].get("account_observation"))):
+        reasons.append("no control snapshot installed at the last status")
     if not runtime.get("send_fill_zero"):
         reasons.append("Send=0/Fill=0 Shadow evidence incomplete")
     return {"status": "attention" if reasons else "healthy", "reasons": reasons}
@@ -451,13 +418,23 @@ def markdown(s):
                                            lag["records_per_s_max"])]
     runtime = s.get("runtime") or {}
     rates = runtime.get("operational_rates") or {}
-    lines += ["", "## Joint / QVI", "", "| 项 | 值 |", "|---|---|",
-              "| JointFrameCoverage | %s |" % json.dumps(runtime.get("joint_frame_coverage"), ensure_ascii=False),
+    lines += ["", "## 模型与控制快照", "", "| 项 | 值 |", "|---|---|",
+              "| model_sha256 / epoch | %s / %s |" % (runtime.get("model_sha256"), runtime.get("model_epoch")),
+              "| model_fault | %s |" % runtime.get("model_fault"),
+              "| model_unavailable | %s |" % runtime.get("model_unavailable"),
+              "| market_degraded | %s |" % runtime.get("market_degraded"),
+              "| control_sha256 | %s |" % runtime.get("control_sha256"),
+              "| control_valid_until_ns | %s |" % runtime.get("control_valid_until_ns"),
+              "| control_eligibility | %s |" % json.dumps(runtime.get("control_eligibility"), ensure_ascii=False),
+              "| control_multipliers | %s |" % json.dumps(runtime.get("control_multipliers"), ensure_ascii=False),
+              "| last_decision | %s |" % json.dumps(runtime.get("last_decision"), ensure_ascii=False),
+              "| semantic | %s |" % runtime.get("semantic"),
+              "", "## 决策计数（runlog operational_rates）", "", "| 项 | 值 |", "|---|---|",
+              "| events | %s |" % rates.get("events", 0),
               "| decisions | %s |" % rates.get("decisions", 0),
-              "| proposals | %s |" % rates.get("proposals", 0),
-              "| ComputeDeadline | %s |" % rates.get("compute_deadlines", 0),
-              "| ComputeDeadline 原因 | %s |" % json.dumps(runtime.get("compute_deadline_reasons", {}), ensure_ascii=False),
-              "| Unknown 原因 | %s |" % json.dumps(runtime.get("unknown_model_errors", []), ensure_ascii=False),
+              "| chosen（非基准动作） | %s |" % rates.get("chosen", 0),
+              "| unknown | %s |" % rates.get("unknown", 0),
+              "| refusals | %s |" % rates.get("refusals", 0),
               "| ingress batch | %s |" % json.dumps(runtime.get("ingress_batch", {}), ensure_ascii=False),
               "| Send | %s |" % rates.get("sends", 0),
               "| Fill | %s |" % rates.get("fills", 0),
@@ -525,7 +502,8 @@ def main(argv=None):
     s = {
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "run": dict(ident, directory=run, private=config.get("private"),
-                    execution=config.get("execution") is not None),
+                    execution=config.get("execution") is not None,
+                    account_observation=config.get("account_observation") is not None),
         "runlog": runlog_summary(runlog_dir, runlog_events),
         "storage": storage(run, config),
         "runtime": runtime_summary(run, status, read_json(os.path.join(run, "report.json")),

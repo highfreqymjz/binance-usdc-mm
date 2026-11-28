@@ -1,8 +1,9 @@
 # Real Run: real account and order execution, separately authorized.
-# The config must carry model_lifecycle and execution (private feed +
-# durable-before-send). This unit can send orders; it is started only after
-# the user has explicitly authorized account, market, capital, risk mandate,
-# exit policy and deadman/watchdog on this host.
+# The config must carry model_lifecycle, execution (private feed +
+# durable-before-send) and an operating or identification authorization in
+# core.mandate. This unit can send orders; it is started only after the user
+# has explicitly authorized account, market, capital, risk mandate, exit
+# policy and deadman/watchdog on this host.
 #
 # Instance name = run directory under /var/lib/mm, e.g.
 #   mm-real@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/config.json

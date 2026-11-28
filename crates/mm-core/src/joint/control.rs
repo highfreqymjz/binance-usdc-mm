@@ -1,5 +1,4 @@
 //! Shared order intents, delivered observations and physical execution semantics.
-use super::market::OrderKey;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,25 +185,8 @@ impl Plan {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Delivered {
-    /// Authoritative absolute receipt clock; numerical time uses the release origin.
-    pub received_ns: u64,
-    pub time: f64,
-    pub bids: BTreeMap<i64, i64>,
-    pub asks: BTreeMap<i64, i64>,
-    pub reference: f64,
-    pub inventory: i64,
-    pub cash: f64,
-    pub remaining: BTreeMap<u64, i64>,
-    pub acknowledged: BTreeSet<u64>,
-    pub cumulative_fills: BTreeMap<u64, i64>,
-    pub order_generations: BTreeMap<u64, u64>,
-    pub terminal_orders: BTreeSet<OrderKey>,
-    pub market_source_time: f64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IntegerAxis {
-    pub lower: i64,
-    pub upper: i64,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OrderKey {
+    pub id: u64,
+    pub generation: u64,
 }

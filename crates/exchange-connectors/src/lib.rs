@@ -172,13 +172,10 @@ pub mod broker;
 
 pub mod wal_bench;
 
-/// Extraction and statistical qualification of real own-order lifecycle
-/// evidence from the causal Core WAL.
-pub mod action_evidence;
 pub mod evidence_report;
-/// Automatic model lifecycle: warm-up, activation, retirement and upgrade of
-/// the one joint model, run in process on committed real evidence.
+/// The Trader's model lifecycle: install the model and control snapshot the
+/// independent control Learner publishes; retire and recover epochs.
 pub mod model_lifecycle;
-mod release_builder;
-mod release_calibration;
+/// Read-only operating-period reconciliation between two flat cuts.
+pub mod operating_report;
 mod learning_window;
