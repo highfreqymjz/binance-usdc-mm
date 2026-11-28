@@ -393,6 +393,9 @@ pub struct OnlineStats {
     pub batch_time: Option<f64>,
     #[serde(default)]
     pub batch_marks: Vec<Vec<(i64, u64)>>,
+    /// Present for the covered count observation contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_calibration: Option<super::hawkes::batch::CountCalibration>,
 }
 impl OnlineStats {
     /// Log-likelihood of the covered marked stream under the law.
@@ -527,6 +530,7 @@ impl OnlineFilter {
                 unordered_batch_log_factorial: 0.0,
                 batch_time: None,
                 batch_marks: Vec::new(),
+                count_calibration: None,
             },
             pending_learning: None,
             baseline: BaselineCache::default(),
@@ -536,6 +540,7 @@ impl OnlineFilter {
     /// The first event-to-event rescaling interval starts after this boundary.
     pub fn prospective_from(&self, parameters: &Parameters, clock: &str) -> Result<Self> {
         let mut score = Self::new(parameters, clock)?;
+        score.enable_batch_scoring();
         if let Some(memory) = &self.stats.memory {
             memory.validate(parameters)?;
             parameters.baseline(&self.stats.features)?;
@@ -548,6 +553,9 @@ impl OnlineFilter {
             score.stats.at_initial_boundary = true;
         }
         Ok(score)
+    }
+    pub fn enable_batch_scoring(&mut self) {
+        self.stats.count_calibration.get_or_insert_with(Default::default);
     }
     /// Check the serialized live coordinates before attaching them to a WAL cut.
     pub fn validate_checkpoint(&self, law: &Parameters, clock: &str, cut: u64) -> Result<()> {
@@ -576,9 +584,13 @@ impl OnlineFilter {
             || stats.unordered_batch_log_factorial < 0.0
             || stats.batch_time.is_some_and(|time| !time.is_finite())
             || stats.batch_marks.len() > stats.channels.len()
-            || (stats.batch_time.is_none()
-                && (!stats.batch_marks.is_empty() || stats.unordered_batch_log_factorial != 0.0))
+            || (stats.batch_time.is_none() && !stats.batch_marks.is_empty())
             || (stats.batch_time.is_some() && stats.batch_marks.len() != stats.channels.len())
+            || stats.count_calibration.as_ref().is_some_and(|calibration| {
+                !calibration.is_valid()
+                    || (calibration.batches > 0
+                        && calibration.channels.len() != law.channels.len())
+            })
             || stats.batch_marks.iter().flatten().any(|(quantity, count)| {
                 *quantity <= 0 || *count == 0
             })
@@ -776,7 +788,6 @@ impl OnlineFilter {
         self.stats.left_rates.clear();
         self.stats.batch_time = None;
         self.stats.batch_marks.clear();
-        self.stats.unordered_batch_log_factorial = 0.0;
     }
     /// One observation of the stream at model time `time`: the events at
     /// that instant as (channel, quantity in lots), and the baseline
@@ -853,16 +864,21 @@ impl OnlineFilter {
             let mut compensators = self.baseline.evaluate(parameters, &self.stats.features)?;
             let elapsed = time - memory.time;
             memory.compensate_and_advance(parameters, time, &mut compensators)?;
-            self.stats.rescaling.pending_compensator += compensators.iter().sum::<f64>();
-            if !self.stats.rescaling.pending_compensator.is_finite() {
-                return Err("online rescaling compensator overflow".into());
+            self.stats.left_rates.clear();
+            if let Some(calibration) = self.stats.count_calibration.as_mut() {
+                calibration.begin_interval(&compensators)?;
+                self.stats.left_rates.clone_from(&compensators);
+            } else {
+                self.stats.rescaling.pending_compensator += compensators.iter().sum::<f64>();
+                if !self.stats.rescaling.pending_compensator.is_finite() {
+                    return Err("online rescaling compensator overflow".into());
+                }
             }
             for (channel, increment) in self.stats.channels.iter_mut().zip(compensators) {
                 channel.compensator += increment;
             }
             self.stats.exposure_seconds += elapsed;
             self.stats.at_initial_boundary = false;
-            self.stats.left_rates.clear();
             self.stats.time = Some(time);
             self.stats.batch_time = None;
             self.stats.batch_marks.clear();
@@ -875,7 +891,7 @@ impl OnlineFilter {
             self.stats.left_rates = memory.rates_from_baseline(parameters, baseline)?;
         }
         if !events.is_empty() {
-            if !self.stats.at_initial_boundary {
+            if !self.stats.at_initial_boundary && self.stats.count_calibration.is_none() {
                 let rescaling = &mut self.stats.rescaling;
                 if events.len() != 1 || rescaling.last_event_time == Some(memory.time) {
                     rescaling.unresolved_times = true;
@@ -907,6 +923,9 @@ impl OnlineFilter {
                             .marks
                             .log_probability(&Mark { quantity: *quantity, offset: 0 });
                         if mark_log_probability.is_finite() {
+                            if let Some(calibration) = &mut self.stats.count_calibration {
+                                calibration.observe_marks(*channel, 1, self.stats.batch_time != Some(time))?;
+                            }
                             self.stats.channels[*channel].events += 1;
                             self.stats.channels[*channel].log_intensity += rate.ln();
                             self.stats.channels[*channel].log_mark_probability += mark_log_probability;

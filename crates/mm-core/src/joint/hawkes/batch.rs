@@ -69,35 +69,54 @@ impl CountCalibration {
     }
 
     fn observe(&mut self, counts: &MarkCounts, forecast: &Forecast) -> Result<()> {
+        self.begin_interval(&forecast.means)?;
+        let mut first = true;
+        for (&(channel, _, _), &count) in counts {
+            self.observe_marks(channel, count, first)?;
+            first = false;
+        }
+        Ok(())
+    }
+
+    pub(in crate::joint) fn begin_interval(&mut self, means: &[f64]) -> Result<()> {
+        if means.is_empty() || means.iter().any(|mean| !mean.is_finite() || *mean < 0.0) {
+            return Err("invalid batch count means".into());
+        }
         let mut next = self.clone();
         if next.channels.is_empty() {
-            next.channels.resize_with(forecast.means.len(), ChannelCountCalibration::default);
+            next.channels.resize_with(means.len(), ChannelCountCalibration::default);
         }
-        let log_empty = forecast.log_empty_probability();
+        let log_empty = -means.iter().sum::<f64>();
+        if !log_empty.is_finite() {
+            return Err("total batch count mean overflows".into());
+        }
         let empty = log_empty.exp();
         next.batches = next.batches.checked_add(1).ok_or("batch count overflows")?;
-        for (&(channel, _, _), &count) in counts {
-            let summary = next.channels.get_mut(channel).ok_or("batch calibration channel missing")?;
-            summary.observed_marks = summary.observed_marks.checked_add(count).ok_or("mark count overflows")?;
-        }
-        if next.channels.len() != forecast.means.len() {
+        if next.channels.len() != means.len() {
             return Err("batch calibration channel count changed".into());
         }
-        for (summary, mean) in next.channels.iter_mut().zip(&forecast.means) {
+        for (summary, mean) in next.channels.iter_mut().zip(means) {
             summary.expected_marks += mean;
             if !summary.expected_marks.is_finite() {
                 return Err("expected batch mark count overflows".into());
             }
         }
-        if counts.is_empty() {
-            next.empty_batches = next.empty_batches.checked_add(1).ok_or("empty batch count overflows")?;
-        }
+        next.empty_batches = next.empty_batches.checked_add(1).ok_or("empty batch count overflows")?;
         next.expected_empty_batches += empty;
         next.empty_batch_variance += empty * -log_empty.exp_m1();
         if !next.is_valid() {
             return Err("invalid batch calibration update".into());
         }
         *self = next;
+        Ok(())
+    }
+
+    pub(in crate::joint) fn observe_marks(&mut self, channel: usize, count: usize, first: bool) -> Result<()> {
+        let summary = self.channels.get_mut(channel).ok_or("batch calibration channel missing")?;
+        summary.observed_marks = summary.observed_marks.checked_add(count).ok_or("mark count overflows")?;
+        if first {
+            self.empty_batches = self.empty_batches.checked_sub(1).ok_or("empty batch count underflows")?;
+        }
         Ok(())
     }
 }

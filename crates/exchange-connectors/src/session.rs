@@ -39,6 +39,11 @@ pub struct Session {
     /// Set only by the dedicated daemon entry point, never by service JSON.
     #[serde(skip)]
     decision_shadow: bool,
+    /// The daemon reviews economics after its ordered ingress batch drains.
+    #[serde(skip)]
+    defer_economic_review: bool,
+    #[serde(skip)]
+    pending_review_source: Option<String>,
     account_observation: bool,
     /// Decision notes drained by the daemon into the run log.
     #[serde(skip)]
@@ -267,6 +272,8 @@ impl Session {
             last_managed_trade_ms: None,
             model: None,
             decision_shadow: false,
+            defer_economic_review: false,
+            pending_review_source: None,
             account_observation: false,
             decision_notes: RefCell::new(Vec::new()),
             decisions: std::cell::Cell::new(0),
@@ -285,6 +292,9 @@ impl Session {
     pub(crate) fn configure_shadow(&mut self, decision_shadow: bool, account_observation: bool) {
         self.decision_shadow = decision_shadow;
         self.account_observation = account_observation;
+    }
+    pub(crate) fn defer_economic_review(&mut self) {
+        self.defer_economic_review = true;
     }
     pub(crate) fn take_decision_notes(&mut self) -> impl Iterator<Item = DecisionNote> + '_ {
         self.decision_notes.get_mut().drain(..)
@@ -364,7 +374,8 @@ impl Session {
     }
     pub fn tick_model(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         self.refresh_health(engine, now_ns)?;
-        self.observe_model(engine, None, now_ns)?;
+        let trigger = self.pending_review_source.take();
+        self.observe_model(engine, trigger.as_deref(), now_ns, true)?;
         self.refresh_health(engine, now_ns)
     }
 
@@ -373,7 +384,13 @@ impl Session {
     /// The decision at this cut (final design §9, §14.2, §14.3): protection
     /// first, then the controller when a review is due. The decision is a
     /// journaled record; a refusal is a note, never a fabricated action.
-    fn observe_model(&self, engine: &mut Engine, trigger: Option<&str>, now_ns: u64) -> Result<()> {
+    fn observe_model(
+        &self,
+        engine: &mut Engine,
+        trigger: Option<&str>,
+        now_ns: u64,
+        evaluate_economics: bool,
+    ) -> Result<()> {
         let Some(config) = &self.model else {
             return Ok(());
         };
@@ -405,6 +422,15 @@ impl Session {
         }
         if !state.authority_faults.is_empty() {
             if !self.decision_shadow {
+                engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
+            }
+            return Ok(());
+        }
+        if !evaluate_economics {
+            if !self.decision_shadow
+                && state.active_orders().len() != 0
+                && state.check_risk(now_ns).is_err()
+            {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
             }
             return Ok(());
@@ -547,7 +573,12 @@ impl Session {
             return Ok(sequence);
         }
         self.refresh_health(engine, apply_ns)?;
-        self.observe_model(engine, Some(&trigger), apply_ns)?;
+        if self.defer_economic_review {
+            self.pending_review_source = Some(trigger);
+            self.observe_model(engine, None, apply_ns, false)?;
+        } else {
+            self.observe_model(engine, Some(&trigger), apply_ns, true)?;
+        }
         self.refresh_health(engine, apply_ns)?;
         Ok(sequence)
     }

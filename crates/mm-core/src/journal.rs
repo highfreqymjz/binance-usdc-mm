@@ -1228,7 +1228,8 @@ impl Default for GroupCommit {
 /// `Journal::set_barrier`.
 pub type Barrier = Box<dyn FnMut() -> Result<()> + Send>;
 pub struct Journal {
-    file: Box<dyn DurableWrite>,
+    file: Option<Box<dyn DurableWrite>>,
+    flush: Option<FlushInFlight>,
     reader_group: bool,
     /// Logical chain head, including pending (not yet durable) records.
     next: u64,
@@ -1271,6 +1272,15 @@ pub struct Journal {
     companion_bytes: u64,
     /// Archive outcomes other than a plain move, until taken.
     archive_notes: Vec<ArchiveNote>,
+}
+
+type JournalCut = (u64, [u8; 32], u64, u64);
+type FlushResult = (Box<dyn DurableWrite>, Result<()>);
+
+struct FlushInFlight {
+    task: std::thread::JoinHandle<FlushResult>,
+    cut: JournalCut,
+    records: usize,
 }
 /// A sealed segment whose name was already taken in `archive/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1361,7 +1371,8 @@ impl Journal {
     ) -> Self {
         let bytes = sealed.iter().map(|s| s.bytes).sum::<u64>() + active_bytes;
         Self {
-            file,
+            file: Some(file),
+            flush: None,
             reader_group: false,
             next,
             hash,
@@ -1637,6 +1648,9 @@ impl Journal {
             let _ = self.sealed.remove(position);
             self.bytes_written -= bytes;
             self.durable.2 -= bytes;
+            if let Some(flush) = &mut self.flush {
+                flush.cut.2 -= bytes;
+            }
             moved.push(target);
         }
         Ok(moved)
@@ -1681,7 +1695,7 @@ impl Journal {
             bytes: self.active_bytes,
             first: self.active_first,
         });
-        self.file = Box::new(file);
+        self.file = Some(Box::new(file));
         self.active = index;
         self.active_first = self.next;
         self.active_bytes = SEGMENT_HEADER;
@@ -1808,7 +1822,7 @@ impl Journal {
     }
     /// Records accepted but not yet durable.
     pub fn pending_records(&self) -> usize {
-        self.pending_records
+        self.pending_records + self.flush.as_ref().map_or(0, |flush| flush.records)
     }
     /// A `GroupCommit` bound is reached.
     pub fn commit_due(&self) -> bool {
@@ -1822,6 +1836,7 @@ impl Journal {
     /// Write every pending frame with one `write_all` and one fsync, after the
     /// barrier. A failure poisons the writer and leaves the durable chain head.
     pub fn commit(&mut self) -> Result<()> {
+        self.finish_flush(true)?;
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
@@ -1833,8 +1848,9 @@ impl Journal {
             if let Some(barrier) = &mut self.barrier {
                 barrier()?;
             }
-            self.file.write_all(&self.pending).map_err(err)?;
-            self.file.durable_sync().map_err(err)
+            let file = self.file.as_mut().ok_or("missing journal file")?;
+            file.write_all(&self.pending).map_err(err)?;
+            file.durable_sync().map_err(err)
         })();
         if let Err(error) = result {
             (self.next, self.hash, self.bytes_written, self.active_bytes) = self.durable;
@@ -1850,6 +1866,92 @@ impl Journal {
         self.poisoned = false;
         self.fsyncs = self.fsyncs.saturating_add(1);
         Ok(())
+    }
+
+    /// Stage an order attempt, then move its ordered byte prefix to the
+    /// durability worker. The caller may stage later facts while it runs.
+    pub(crate) fn append_async<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+        self.finish_flush(false)?;
+        if self.flush.is_some() {
+            return Err("order admission journal flush is still in progress".into());
+        }
+        let sequence = self.stage(event, class)?;
+        // Close the evidence cut before handing off the Core bytes. The
+        // worker must never take the ingress evidence journal's mutex.
+        if let Some(barrier) = &mut self.barrier
+            && let Err(reason) = barrier()
+        {
+            self.fail_flush();
+            return Err(reason);
+        }
+        let mut file = self.file.take().ok_or("missing journal file")?;
+        let bytes = std::mem::take(&mut self.pending);
+        let records = std::mem::take(&mut self.pending_records);
+        self.pending_since = None;
+        let task = std::thread::Builder::new()
+            .name("core-wal-flush".into())
+            .spawn(move || {
+                let result = file.write_all(&bytes).and_then(|_| file.durable_sync()).map_err(err);
+                (file, result)
+            });
+        match task {
+            Ok(task) => {
+                self.flush = Some(FlushInFlight {
+                    task,
+                    cut: (self.next, self.hash, self.bytes_written, self.active_bytes),
+                    records,
+                });
+                Ok(sequence)
+            }
+            Err(reason) => {
+                self.fail_flush();
+                Err(err(reason))
+            }
+        }
+    }
+
+    pub(crate) fn sequence_durable(&mut self, sequence: u64) -> Result<bool> {
+        self.finish_flush(false)?;
+        Ok(sequence < self.durable.0)
+    }
+
+    pub(crate) fn flush_in_progress(&mut self) -> Result<bool> {
+        self.finish_flush(false)?;
+        Ok(self.flush.is_some())
+    }
+
+    fn finish_flush(&mut self, wait: bool) -> Result<()> {
+        if self.poisoned {
+            return Err("journal writer poisoned".into());
+        }
+        if !self.flush.as_ref().is_some_and(|flush| wait || flush.task.is_finished()) {
+            return Ok(());
+        }
+        let flush = self.flush.take().ok_or("missing journal flush")?;
+        match flush.task.join() {
+            Ok((file, result)) => {
+                self.file = Some(file);
+                if let Err(reason) = result {
+                    self.fail_flush();
+                    return Err(reason);
+                }
+            }
+            Err(_) => {
+                self.fail_flush();
+                return Err("journal flush worker panicked".into());
+            }
+        }
+        self.durable = flush.cut;
+        self.fsyncs = self.fsyncs.saturating_add(1);
+        Ok(())
+    }
+
+    fn fail_flush(&mut self) {
+        self.poisoned = true;
+        (self.next, self.hash, self.bytes_written, self.active_bytes) = self.durable;
+        self.pending.clear();
+        self.pending_records = 0;
+        self.pending_since = None;
     }
     /// Validate, budget and frame one record onto the pending batch.
     fn stage<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
@@ -2115,7 +2217,7 @@ impl Journal {
 /// away without a final commit. Nothing external ever depended on them.
 impl Drop for Journal {
     fn drop(&mut self) {
-        if !self.poisoned && self.pending_records > 0 {
+        if !self.poisoned && self.pending_records() > 0 {
             let _ = self.commit();
         }
     }

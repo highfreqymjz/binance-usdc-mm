@@ -15,7 +15,13 @@ pub type Point = [f64; COMPONENTS];
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChainRow {
     pub probability: f64,
+    pub elapsed_seconds: super::interval::Interval,
+    pub reward: Point,
+    pub reward_half: Point,
     pub successors: Vec<(usize, f64)>,
+    /// Other feasible conditional transitions for the same event. No
+    /// probabilities are assigned across alternatives.
+    pub alternative_successors: Vec<Vec<(usize, f64)>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,7 +67,10 @@ impl Chain {
                 if !action.holding_seconds.is_finite()
                     || action.holding_seconds <= 0.0
                     || action.reward.iter().any(|v| !v.is_finite())
-                    || action.reward_half.iter().any(|v| !v.is_finite() || *v < 0.0)
+                    || action
+                        .reward_half
+                        .iter()
+                        .any(|v| !v.is_finite() || *v < 0.0)
                 {
                     return Err("invalid chain action".into());
                 }
@@ -73,11 +82,16 @@ impl Chain {
                     if row.probability < 0.0 {
                         return Err("negative chain probability".into());
                     }
-                    let weight: f64 = row.successors.iter().map(|(_, w)| w).sum();
-                    if (weight - 1.0).abs() > 1e-6
-                        || row.successors.iter().any(|(s, w)| *s >= states || *w < 0.0)
+                    for distribution in
+                        std::iter::once(&row.successors).chain(&row.alternative_successors)
                     {
-                        return Err("chain successor weights invalid".into());
+                        let weight: f64 = distribution.iter().map(|(_, w)| w).sum();
+                        if !weight.is_finite()
+                            || (weight - 1.0).abs() > 1e-6
+                            || distribution.iter().any(|(s, w)| *s >= states || *w < 0.0)
+                        {
+                            return Err("chain successor weights invalid".into());
+                        }
                     }
                 }
             }
@@ -117,6 +131,15 @@ pub fn solve(
     initial: Option<&Solution>,
 ) -> Result<Solution> {
     chain.validate()?;
+    if chain
+        .actions
+        .iter()
+        .flatten()
+        .flat_map(|action| &action.rows)
+        .any(|row| !row.alternative_successors.is_empty())
+    {
+        return Err("average reward requires identified successor weights".into());
+    }
     multipliers.validate()?;
     let states = chain.actions.len();
     if reference_state >= states || !tolerance.is_finite() || tolerance <= 0.0 || max_sweeps == 0 {
@@ -181,7 +204,8 @@ pub fn solve(
                 let continuation = expected(action, &relative);
                 let mut value = [0.0; COMPONENTS];
                 for c in 0..COMPONENTS {
-                    value[c] = action.reward[c] - action.holding_seconds * gain[c] + continuation[c];
+                    value[c] =
+                        action.reward[c] - action.holding_seconds * gain[c] + continuation[c];
                 }
                 multipliers.score_point(&value)
             };
@@ -221,81 +245,6 @@ pub fn solve(
     })
 }
 
-/// Finite-horizon values V(τ, s) of the fixed policy on the remaining-time
-/// grid (ascending from 0), from the disposal values `terminal` at τ = 0:
-/// V(τ, s) = r min(1, τ/d) + Σ P V(max(τ − d, 0), s′), interpolating τ on
-/// the grid. Returns b_T(τ, s) = V(τ, s) − g τ − h(s) per grid point.
-pub fn terminal_corrections(
-    chain: &Chain,
-    solution: &Solution,
-    grid_seconds: &[f64],
-    terminal: &[Point],
-) -> Result<Vec<Vec<Point>>> {
-    chain.validate()?;
-    let states = chain.actions.len();
-    if terminal.len() != states
-        || solution.policy.len() != states
-        || grid_seconds.first() != Some(&0.0)
-        || grid_seconds.windows(2).any(|w| w[0] >= w[1])
-    {
-        return Err("invalid terminal correction request".into());
-    }
-    let mut values: Vec<Vec<Point>> = vec![terminal.to_vec()];
-    for (j, &tau) in grid_seconds.iter().enumerate().skip(1) {
-        let mut row = vec![[0.0; COMPONENTS]; states];
-        for s in 0..states {
-            let action = &chain.actions[s][solution.policy[s]];
-            let d = action.holding_seconds;
-            let remaining = (tau - d).max(0.0);
-            let fraction = (tau / d).min(1.0);
-            // Interpolate the already computed value at `remaining`.
-            let upper = grid_seconds[..j].partition_point(|t| *t <= remaining);
-            let (k, u) = if upper == 0 {
-                (0, 0.0)
-            } else if upper >= j {
-                (j - 1, 0.0)
-            } else {
-                let (t0, t1) = (grid_seconds[upper - 1], grid_seconds[upper]);
-                (upper - 1, (remaining - t0) / (t1 - t0))
-            };
-            let mut continuation = [0.0; COMPONENTS];
-            for chain_row in &action.rows {
-                for (succ, weight) in &chain_row.successors {
-                    let factor = chain_row.probability * weight;
-                    for c in 0..COMPONENTS {
-                        let v = if u > 0.0 && k + 1 < values.len() {
-                            (1.0 - u) * values[k][*succ][c] + u * values[k + 1][*succ][c]
-                        } else {
-                            values[k][*succ][c]
-                        };
-                        continuation[c] += factor * v;
-                    }
-                }
-            }
-            for c in 0..COMPONENTS {
-                row[s][c] = action.reward[c] * fraction + continuation[c];
-            }
-        }
-        values.push(row);
-    }
-    Ok(values
-        .iter()
-        .zip(grid_seconds)
-        .map(|(row, tau)| {
-            row.iter()
-                .zip(&solution.relative)
-                .map(|(v, h)| {
-                    let mut b = [0.0; COMPONENTS];
-                    for c in 0..COMPONENTS {
-                        b[c] = v[c] - solution.gain[c] * tau - h[c];
-                    }
-                    b
-                })
-                .collect()
-        })
-        .collect())
-}
-
 /// Expected number of steps to reach `reference` from every state under
 /// the solution's policy: m = 1 + P_{−ref} m with m(ref) = 0, by value
 /// iteration. None when some state does not reach the reference within the
@@ -331,7 +280,11 @@ pub fn reference_hitting_steps(
             steps[s] = next;
         }
         if change <= 1e-9 * (1.0 + steps.iter().cloned().fold(0.0, f64::max)) {
-            return Ok(if steps.iter().any(|m| *m >= cap) { None } else { Some(steps) });
+            return Ok(if steps.iter().any(|m| *m >= cap) {
+                None
+            } else {
+                Some(steps)
+            });
         }
     }
     Ok(None)
@@ -371,84 +324,150 @@ pub fn expected_seconds_to(
             seconds[s] = next;
         }
         if change <= 1e-9 * (1.0 + seconds.iter().cloned().fold(0.0, f64::max)) {
-            return Ok(if seconds.iter().any(|t| *t >= cap) { None } else { Some(seconds) });
+            return Ok(if seconds.iter().any(|t| *t >= cap) {
+                None
+            } else {
+                Some(seconds)
+            });
         }
     }
     Ok(None)
 }
 
-/// The finite-horizon value contract (final design §9): bounded backward
-/// evaluation on the remaining-time grid under the same kernel rows,
-/// legal actions and reward vector. At each (τ, s) the action maximizing
-/// the scalarization of r min(1, τ/d) + Σ P V(τ − d, s′) under the fixed
-/// multipliers is chosen first, then the whole vector follows it. Returns
-/// V(τ, s) per grid point and the policy at the longest grid point.
+/// Evaluate a backward grid. The caller supplies a fresh local kernel
+/// truncated at the remaining time, including its exact horizon atom.
 pub fn finite_horizon(
-    chain: &Chain,
+    states: usize,
     multipliers: &OperatingMultipliers,
     grid_seconds: &[f64],
     terminal: &[Point],
-) -> Result<(Vec<Vec<Point>>, Vec<usize>)> {
-    chain.validate()?;
+    fixed_policy: Option<&[usize]>,
+    mut actions_at: impl FnMut(usize, f64) -> Result<Vec<ChainAction>>,
+) -> Result<(Vec<Vec<Point>>, Vec<usize>, Point)> {
     multipliers.validate()?;
-    let states = chain.actions.len();
     if terminal.len() != states
+        || fixed_policy.is_some_and(|policy| policy.len() != states)
         || grid_seconds.first() != Some(&0.0)
         || grid_seconds.windows(2).any(|w| w[0] >= w[1])
     {
         return Err("invalid finite-horizon request".into());
     }
-    let mut values: Vec<Vec<Point>> = vec![terminal.to_vec()];
-    let mut policy = vec![0usize; states];
-    for (j, &tau) in grid_seconds.iter().enumerate().skip(1) {
-        let mut row = vec![[0.0; COMPONENTS]; states];
-        for s in 0..states {
-            let mut best: Option<(usize, f64, Point)> = None;
-            for (a, action) in chain.actions[s].iter().enumerate() {
-                let d = action.holding_seconds;
-                let remaining = (tau - d).max(0.0);
-                let fraction = (tau / d).min(1.0);
-                let upper = grid_seconds[..j].partition_point(|t| *t <= remaining);
-                let (k, u) = if upper == 0 {
-                    (0, 0.0)
-                } else if upper >= j {
-                    (j - 1, 0.0)
-                } else {
-                    let (t0, t1) = (grid_seconds[upper - 1], grid_seconds[upper]);
-                    (upper - 1, (remaining - t0) / (t1 - t0))
-                };
+    let mut values = vec![terminal.to_vec()];
+    let mut policy = vec![0; states];
+    let mut approximation = [0.0f64; COMPONENTS];
+    for (j, &remaining) in grid_seconds.iter().enumerate().skip(1) {
+        let mut layer = Vec::with_capacity(states);
+        let mut layer_error = [0.0f64; COMPONENTS];
+        for state in 0..states {
+            let mut best: Option<(usize, f64, Point, Point)> = None;
+            for (index, action) in actions_at(state, remaining)?.iter().enumerate() {
+                if fixed_policy.is_some_and(|fixed| fixed[state] != index) {
+                    continue;
+                }
                 let mut value = [0.0; COMPONENTS];
-                for chain_row in &action.rows {
-                    for (succ, weight) in &chain_row.successors {
-                        let factor = chain_row.probability * weight;
-                        for c in 0..COMPONENTS {
-                            let v = if u > 0.0 && k + 1 < values.len() {
-                                (1.0 - u) * values[k][*succ][c] + u * values[k + 1][*succ][c]
-                            } else {
-                                values[k][*succ][c]
-                            };
-                            value[c] += factor * v;
+                let mut error = [0.0; COMPONENTS];
+                for row in &action.rows {
+                    let lower = (remaining - row.elapsed_seconds.upper).max(0.0);
+                    let upper = (remaining - row.elapsed_seconds.lower).max(0.0);
+                    let first = grid_seconds[..j]
+                        .partition_point(|time| *time < lower)
+                        .saturating_sub(1);
+                    let last = grid_seconds[..j]
+                        .partition_point(|time| *time <= upper)
+                        .min(j - 1);
+                    let mut low = [f64::INFINITY; COMPONENTS];
+                    let mut high = [f64::NEG_INFINITY; COMPONENTS];
+                    for distribution in
+                        std::iter::once(&row.successors).chain(&row.alternative_successors)
+                    {
+                        for layer in &values[first..=last] {
+                            let mut continuation = [0.0; COMPONENTS];
+                            for &(successor, weight) in distribution {
+                                for (term, component) in
+                                    continuation.iter_mut().zip(layer[successor])
+                                {
+                                    *term += weight * component;
+                                }
+                            }
+                            for component in 0..COMPONENTS {
+                                low[component] = low[component].min(continuation[component]);
+                                high[component] = high[component].max(continuation[component]);
+                            }
                         }
                     }
-                }
-                for c in 0..COMPONENTS {
-                    value[c] += action.reward[c] * fraction;
+                    for component in 0..COMPONENTS {
+                        value[component] += row.probability
+                            * (row.reward[component] + 0.5 * (low[component] + high[component]));
+                        error[component] += row.probability
+                            * (row.reward_half[component]
+                                + 0.5 * (high[component] - low[component]));
+                    }
                 }
                 let score = multipliers.score_point(&value);
-                let better = match &best {
-                    None => true,
-                    // Ties keep the earlier action (the incumbent-first order).
-                    Some((_, current, _)) => score > *current + 1e-12,
-                };
-                if better {
-                    best = Some((a, score, value));
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, previous, _, _)| score > *previous)
+                {
+                    best = Some((index, score, value, error));
                 }
             }
-            let (a, _, value) = best.ok_or("a reduced state has no action")?;
-            row[s] = value;
-            policy[s] = a;
+            let (index, _, value, error) =
+                best.ok_or("no supported action on the finite time grid")?;
+            policy[state] = index;
+            layer.push(value);
+            for (maximum, local) in layer_error.iter_mut().zip(error) {
+                *maximum = maximum.max(local);
+            }
         }
-        values.push(row);
+        for (total, local) in approximation.iter_mut().zip(layer_error) {
+            *total += local;
+        }
+        values.push(layer);
     }
-    Ok((values, policy))
+    Ok((values, policy, approximation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::interval::Interval;
+
+    #[test]
+    fn finite_horizon_uses_full_request_cost_and_terminal_value() -> Result<()> {
+        let mut terminal = [0.0; COMPONENTS];
+        terminal[1] = -3.0;
+        let multipliers = OperatingMultipliers {
+            profit: 1.0,
+            running_risk: 0.0,
+            resources: vec![1.0, 0.0],
+        };
+        let (values, _, _) = finite_horizon(
+            1,
+            &multipliers,
+            &[0.0, 0.01],
+            &[terminal],
+            None,
+            |_, remaining| {
+                let mut reward = [0.0; COMPONENTS];
+                reward[3] = 1.0;
+                Ok(vec![ChainAction {
+                    label: "request".into(),
+                    reward,
+                    reward_half: [0.0; COMPONENTS],
+                    holding_seconds: remaining,
+                    rows: vec![ChainRow {
+                        probability: 1.0,
+                        elapsed_seconds: Interval::point(remaining),
+                        reward,
+                        reward_half: [0.0; COMPONENTS],
+                        successors: vec![(0, 1.0)],
+                        alternative_successors: Vec::new(),
+                    }],
+                }])
+            },
+        )?;
+        assert_eq!(values[1][0][1], -3.0);
+        assert_eq!(values[1][0][3], 1.0);
+        Ok(())
+    }
 }

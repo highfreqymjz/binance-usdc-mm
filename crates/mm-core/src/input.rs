@@ -676,13 +676,13 @@ impl Frame {
         Ok(Some(trade))
     }
 
-    /// Whether this receipt can enter a continuous observation law on the
-    /// recorded receive clock. Ordering corrections only establish WAL order.
-    pub fn continuous_trade_time_qualified(&self, previous: Option<&facts::PublicTrade>) -> bool {
+    /// Equal acquisition times share a batch. An ordering correction only
+    /// establishes WAL order and does not supply an observation time.
+    pub fn batch_trade_time_qualified(&self, previous: Option<&facts::PublicTrade>) -> bool {
         if self.source != PublicStream::AggregateTrade.source() {
             return true;
         }
-        previous.is_none_or(|trade| trade.receive_ns < self.receive_ns)
+        previous.is_none_or(|trade| trade.receive_ns <= self.receive_ns)
             && self.facts.iter().any(|fact| {
                 matches!(fact, Fact::PublicObservation(observation)
                     if observation.stream == PublicStream::AggregateTrade

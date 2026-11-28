@@ -52,6 +52,8 @@ pub struct MarketQualification {
     /// increments; absent when no event time could be resolved.
     pub rescaled_mean: Option<(f64, f64)>,
     pub rescaled_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_calibration: Option<crate::joint::hawkes::batch::CountCalibration>,
     pub candidate_log_likelihood: f64,
     pub reference_log_likelihood: f64,
     pub scored_through: Watermark,
@@ -76,6 +78,15 @@ pub struct MarketLaw {
     pub qualification: Option<MarketQualification>,
 }
 impl MarketLaw {
+    pub fn shares_memory_basis(&self, previous: &Self) -> bool {
+        self.time_origin_ns == previous.time_origin_ns
+            && self.features == previous.features
+            && self.parameters.beta == previous.parameters.beta
+            && self.parameters.channels.len() == previous.parameters.channels.len()
+            && self.parameters.channels.iter().zip(&previous.parameters.channels)
+                .all(|(new, old)| new.kind == old.kind && new.mark_scale == old.mark_scale)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.instrument.trim().is_empty()
             || !is_sha256(&self.parameters_sha256)
@@ -102,6 +113,13 @@ impl MarketLaw {
                 || q.exposure_seconds < 0.0
                 || !q.candidate_log_likelihood.is_finite()
                 || !q.reference_log_likelihood.is_finite()
+                || q.count_calibration.as_ref().is_some_and(|counts| {
+                    !counts.is_calibrated()
+                        || counts.channels.len() != self.parameters.channels.len()
+                        || counts.channels.iter().try_fold(0u64, |total, channel| {
+                            total.checked_add(u64::try_from(channel.observed_marks).ok()?)
+                        }) != Some(q.events)
+                })
             {
                 return Err("invalid market qualification".into());
             }
@@ -184,8 +202,7 @@ pub struct ExecutionLaw {
     pub service_fraction: Interval,
     /// Seconds from a durable send to the order resting at the venue.
     pub activation_latency_seconds: Interval,
-    /// Hazard (1/s) of the best bid (0) and best ask (1) changing without an
-    /// aggregate trade: cancellations at the touch or better-priced arrivals.
+    /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
     pub touch_shift_rates: [Interval; 2],
     /// Share of those shifts that improve the touch (a better-priced
     /// arrival) rather than remove it.

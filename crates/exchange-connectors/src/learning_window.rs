@@ -100,16 +100,6 @@ pub struct PublicEvent {
     pub imbalance: Option<f64>,
 }
 impl PublicEvent {
-    /// Continuous trade likelihood needs an acquisition time preserved exactly
-    /// in the ordered receipt, with strict progress within the covered run.
-    pub(crate) fn continuous_trade_time(&self, previous: &mut Option<u64>) -> bool {
-        let sampled = self.sampled_receive_ns;
-        let resolved = !self.core_trade_clock_rejected
-            && sampled.is_some_and(|ns| ns == self.receive_ns && previous.is_none_or(|before| ns > before));
-        *previous = (*previous).max(sampled);
-        resolved
-    }
-
     /// Batch-qualified trade time. Equal sampled receive times remain in the
     /// same unordered observation batch and therefore do not invalidate the
     /// prospective score.
@@ -313,7 +303,7 @@ impl Assembler {
         let own = state.own_displayed_bounds()?;
         let touch = mm_core::control::market::Touch::of_book(
             &state.book,
-            &own,
+            own,
             mark.price_atoms,
             units.tick,
             units.lot,
@@ -342,7 +332,7 @@ impl Assembler {
             .last_time
             .is_some_and(|last| !last.is_finite() || time < last)
         {
-            return Err("duplicate or backward continuous evidence".into());
+            return Err("backward public observation time".into());
         }
         self.last_time = Some(time);
         // The imbalance is a covariate observed from the depth stream only.
@@ -350,7 +340,7 @@ impl Assembler {
             matches!(fact, mm_core::input::Fact::BookSnapshot(_) | mm_core::input::Fact::BookDelta(_))
         });
         let imbalance = if depth_packet {
-            depth_imbalance(&state.book, self.spec.imbalance_levels, &own)?
+            depth_imbalance(&state.book, self.spec.imbalance_levels, own)?
         } else {
             None
         };

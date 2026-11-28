@@ -303,6 +303,7 @@ pub(crate) fn settle(
     id: u64,
     response: &Response,
     evidence_hash: &str,
+    receive_ns: Option<u64>,
 ) -> Option<String> {
     use crate::outcome::{Operation, Verdict, classify, disputes_position};
     let state = engine.state();
@@ -327,7 +328,12 @@ pub(crate) fn settle(
         Verdict::Unknown(reason) => Err(reason),
     };
     receipt
-        .and_then(|r| engine.apply(Event::Receipt(r)))
+        .and_then(|receipt| {
+            engine.apply(match receive_ns {
+                Some(receive_ns) => Event::ReceiptObserved { receipt, receive_ns },
+                None => Event::Receipt(receipt),
+            })
+        })
         .and_then(|_| {
             // Released, but the position is reconciled before the next reduce.
             if disputed {
@@ -415,10 +421,11 @@ pub struct AsyncDispatch {
     handoff: std::sync::Arc<std::sync::atomic::AtomicU8>,
     worker: std::thread::Thread,
     deadline: std::sync::Arc<std::sync::Mutex<u64>>,
-    receiver: std::sync::mpsc::Receiver<Result<Response>>,
+    receiver: std::sync::mpsc::Receiver<Result<(Response, Option<u64>)>>,
     finished: bool,
     timeout_ns: u64,
     completion_deadline: std::time::Instant,
+    durable_attempt: Option<u64>,
 }
 impl AsyncDispatch {
     #[allow(clippy::too_many_arguments)]
@@ -540,10 +547,14 @@ impl AsyncDispatch {
                 .check(&guard.lease, &sample, options.maximum_admission_ns)?;
         }
         drop(guard);
-        engine.take_command(id, before, options.accounting_time)?;
-        // fsync can consume freshness, risk/mandate or deadman validity. The
-        // canonical writer revalidates all admission checks only after that
-        // durable barrier, before publishing a worker permit.
+        let durable_attempt = if increasing {
+            Some(engine.stage_command_attempt(id, before, options.accounting_time)?)
+        } else {
+            engine.take_command(id, before, options.accounting_time)?;
+            None
+        };
+        // Risk-increasing workers start paused and remain paused until
+        // the reactor receives durable acknowledgement and revalidates.
         let revalidated: Result<()> = (|| {
             let after = clock.now_ns()?;
             if after < before || after.saturating_sub(before) > options.maximum_admission_ns {
@@ -571,7 +582,9 @@ impl AsyncDispatch {
         let maximum_admission_ns = options.maximum_admission_ns;
         let maximum_response_bytes = options.maximum_response_bytes;
         let timestamp_ms = options.timestamp_ms;
-        let handoff = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(if paused { WRITE_PAUSED } else { WRITE_PERMITTED }));
+        let handoff = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            if paused || durable_attempt.is_some() { WRITE_PAUSED } else { WRITE_PERMITTED },
+        ));
         let worker_handoff = handoff.clone();
         let live_deadline = std::sync::Arc::new(std::sync::Mutex::new(deadline));
         let worker_deadline = live_deadline.clone();
@@ -646,6 +659,7 @@ impl AsyncDispatch {
                         Err(_) => return Err("asynchronous write revoked".into()),
                     }
                 })();
+                let result = result.map(|response| (response, worker_clock.now_ns().ok()));
                 let _ = sender.send(result);
             });
         let Ok(worker) = spawned else {
@@ -670,6 +684,7 @@ impl AsyncDispatch {
             finished: false,
             timeout_ns,
             completion_deadline,
+            durable_attempt,
         })
     }
 
@@ -685,9 +700,22 @@ impl AsyncDispatch {
     }
     pub(crate) fn resume(&self) {
         use std::sync::atomic::Ordering;
-        if self.handoff.compare_exchange(WRITE_PAUSED, WRITE_PERMITTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        if self.durable_attempt.is_none()
+            && self.handoff.compare_exchange(WRITE_PAUSED, WRITE_PERMITTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             self.worker.unpark();
         }
+    }
+    pub(crate) fn await_attempt(&mut self, engine: &mut Engine) -> Result<bool> {
+        if let Some(sequence) = self.durable_attempt {
+            if !engine.command_attempt_durable(sequence)? {
+                return Ok(false);
+            }
+            self.durable_attempt = None;
+        }
+        Ok(true)
+    }
+    pub(crate) fn waiting_for_attempt(&self) -> bool {
+        self.durable_attempt.is_some()
     }
     /// Whether the write, still unsent, may go on `state` at `now_ns`: the
     /// checks of its admission (`State::attempt_still_admissible`) and a
@@ -720,6 +748,20 @@ impl AsyncDispatch {
         if self.finished {
             return Ok(None);
         }
+        // A revoked worker may finish while its Attempt is still flushing.
+        // Persist its terminal record through the same ordered chain once
+        // that prefix is durable. A missed deadline still exits to recovery.
+        if self.durable_attempt.is_some_and(|_| {
+            std::time::Instant::now() >= self.completion_deadline
+        }) {
+            self.cancel_unsent();
+            return Err("order admission exceeded its bounded WAL completion deadline".into());
+        }
+        if let Some(sequence) = self.durable_attempt
+            && !engine.command_attempt_durable(sequence)?
+        {
+            return Ok(None);
+        }
         let result = match self.receiver.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -746,7 +788,7 @@ impl AsyncDispatch {
         self.finished = true;
         let mut response = None;
         let uncertainty = match result {
-            Ok(raw) => {
+            Ok((raw, receive_ns)) => {
                 let payload = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
                 if payload.len() <= self.maximum_response_bytes {
                     let evidence_hash = hash(&payload);
@@ -762,7 +804,7 @@ impl AsyncDispatch {
                     } else if !raw.complete {
                         Some("incomplete order response requires reconciliation".into())
                     } else if awaiting_response(engine, self.id) {
-                        settle(engine, &self.binding, self.id, &raw, &evidence_hash)
+                        settle(engine, &self.binding, self.id, &raw, &evidence_hash, receive_ns)
                     } else {
                         Some("order write requires private/query reconciliation".into())
                     };

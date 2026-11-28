@@ -146,6 +146,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("instance", nargs="?")
     parser.add_argument("--expected-release")
+    parser.add_argument("--installed-release", help="observe an instance pinned to this installed release digest")
     parser.add_argument("--compare", type=Path, help="previous JSON report from the same unit")
     parser.add_argument(
         "--compare-reports", nargs=2, type=Path, metavar=("PREVIOUS", "CURRENT"),
@@ -160,7 +161,7 @@ def main():
     parser.add_argument("--seconds", type=int, help="observation window in seconds (default: 20)")
     args = parser.parse_args()
     if args.compare_reports is not None:
-        if (args.instance or args.expected_release or args.compare
+        if (args.instance or args.expected_release or args.installed_release or args.compare
                 or args.require_decision or args.require_control or args.seconds is not None):
             parser.error("--compare-reports takes only the two report paths")
         try:
@@ -173,6 +174,11 @@ def main():
     seconds = 20 if args.seconds is None else args.seconds
     if not args.instance or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", args.instance) or seconds < 1:
         parser.error("invalid instance or observation window")
+    release_path = Path("/opt/mm/current")
+    if args.installed_release:
+        if not re.fullmatch(r"[a-f0-9]{64}", args.installed_release):
+            parser.error("--installed-release must be a SHA-256 digest")
+        release_path = Path("/opt/mm/releases") / args.installed_release
     unit = "mm-shadow@" + args.instance + ".service"
     report = {
         "unit": unit,
@@ -181,7 +187,9 @@ def main():
         "measurement_schema": MEASUREMENT_SCHEMA,
     }
     try:
-        release = Path("/opt/mm/current").resolve(strict=True)
+        release = release_path.resolve(strict=True)
+        if args.installed_release and release != release_path:
+            raise ValueError("installed release path is not immutable")
         manifest = (release / "manifest.json").read_bytes()
         if hashlib.sha256(manifest).hexdigest() != release.name:
             raise ValueError("selected release manifest digest mismatch")
@@ -248,7 +256,7 @@ def main():
             time.sleep(min(1, remaining))
         if last_status is not None:
             report["last_decision"] = decision_evidence(last_status)
-        if Path("/opt/mm/current").resolve(strict=True) != release:
+        if release_path.resolve(strict=True) != release:
             raise ValueError("selected release changed during observation")
         if "sample_error" in report:
             raise ValueError(report["sample_error"])

@@ -2089,6 +2089,7 @@ pub(crate) fn run_stoppable(
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine)?;
     session.configure_shadow(decision_shadow, account_observation);
+    session.defer_economic_review();
     let mut lifecycle = if let Some(policy) = &config.model_lifecycle {
         let mut lifecycle = crate::model_lifecycle::Lifecycle::start(
             policy.clone(),
@@ -3306,11 +3307,14 @@ pub(crate) fn run_stoppable(
                 last_counts = now_counts;
             }
             let committing = Instant::now();
-            commit(&journal, &mut engine)?;
+            let admission_flushing = engine.journal_flush_in_progress()?;
+            if !admission_flushing {
+                commit(&journal, &mut engine)?;
+            }
             latency.record_since(Stage::WalCommit, committing);
             // An order write not yet at its socket is checked once against
             // what this batch committed; a record alone never revokes it.
-            if let Some(keep) = config.evidence_wal_retained_segments {
+            if !admission_flushing && let Some(keep) = config.evidence_wal_retained_segments {
                 let (archived, notes) = journal.with(|j| {
                     if j.sealed_segments() > keep + 1 {
                         let archived = j.archive_sealed(keep);
@@ -3325,7 +3329,7 @@ pub(crate) fn run_stoppable(
                     retire(&runlog, &config.evidence_wal, None);
                 }
             }
-            if checkpoint_job.is_none() && engine.checkpoint_due() {
+            if !admission_flushing && checkpoint_job.is_none() && engine.checkpoint_due() {
                 let started = Instant::now();
                 // Retiring a WAL segment must not erase unexported evidence.
                 // The writer makes the journal durable and takes the state;
@@ -3376,15 +3380,18 @@ pub(crate) fn run_stoppable(
                     }
                 }
             }
-            let written = match &checkpoint_job {
-                Some((receiver, _, _)) => match receiver.try_recv() {
-                    Ok(result) => Some(result),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        Some(Err("checkpoint thread ended without a result".into()))
+            let written = if admission_flushing {
+                None
+            } else {
+                checkpoint_job.as_ref().and_then(|(receiver, _, _)| {
+                    match receiver.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            Some(Err("checkpoint thread ended without a result".into()))
+                        }
                     }
-                },
-                None => None,
+                })
             };
             // The job is taken only once its result has arrived: taking it
             // while the thread still writes would drop the receiver, and
@@ -3565,13 +3572,13 @@ pub(crate) fn run_stoppable(
             // Let the Learner's result use the committed cut before this
             // turn's timer can add derived health or no-message evidence.
             // Protection and account gating remain on the writer.
-            if serving && let Some(lifecycle) = &mut lifecycle {
+            if !admission_flushing && serving && let Some(lifecycle) = &mut lifecycle {
                 let at = quiet.unwrap_or(engine.state().clock_ns);
                 let notes = lifecycle.tick(&mut engine, &mut session, at)?;
                 emit_lifecycle_notes(notes, &engine);
                 lifecycle.publish_status();
             }
-            if let Some(ceiling) = quiet {
+            if !admission_flushing && let Some(ceiling) = quiet {
                 let reviewed = session.tick_model(&mut engine, ceiling);
                 emit_decision_notes(&runlog, &mut session, decision_shadow);
                 reviewed?;
@@ -3641,9 +3648,12 @@ pub(crate) fn run_stoppable(
             }
             watch.observe(&runlog, engine.state(), now);
             alert_watch.observe(&alerts, engine.state());
-            latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);
+            let admission_flushing = engine.journal_flush_in_progress()?;
+            if !admission_flushing {
+                latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);
+            }
             latency.flush_if_due(&runlog);
-            if status_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            if !admission_flushing && status_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 status_written = Some(Instant::now());
                 let _ = write_status(&status_path, engine.state());
             }
@@ -3651,7 +3661,9 @@ pub(crate) fn run_stoppable(
             // three fsyncs on this thread (records, index, directory), and
             // the Core WAL already holds every record durably. A checkpoint
             // and the stop still publish through the head before they act.
-            if learning_flushed.is_none_or(|t| t.elapsed() >= LEARNING_GROUP_COMMIT) {
+            if !admission_flushing
+                && learning_flushed.is_none_or(|t| t.elapsed() >= LEARNING_GROUP_COMMIT)
+            {
                 learning_flushed = Some(Instant::now());
                 // The failure latches; report it once, not every loop turn.
                 let already_failed = learning_failure.is_some();
@@ -3716,7 +3728,9 @@ pub(crate) fn run_stoppable(
             if let Some(driver) = &mut driver {
                 if driver.unsent_dispatch() {
                     driver.revalidate_pending(&mut engine, &session)?;
-                    commit(&journal, &mut engine)?;
+                    if !driver.dispatch_waiting_for_attempt() {
+                        commit(&journal, &mut engine)?;
+                    }
                 }
                 driver.finish_mutation_turn();
                 if driver.unsent_dispatch() { std::thread::yield_now(); }

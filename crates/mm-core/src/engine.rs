@@ -522,6 +522,11 @@ pub enum Event {
         snapshot: Box<ControlSnapshot>,
         now_ns: u64,
     },
+    SwitchModel {
+        model: Box<Model>,
+        snapshot: Box<ControlSnapshot>,
+        now_ns: u64,
+    },
     /// One decision at the current cut (final design §9, §14.2): the
     /// evaluated active set and, when a candidate was chosen under send
     /// authorization, the plan it prepares with its certificate.
@@ -633,6 +638,11 @@ pub enum Event {
         command_id: u64,
     },
     Receipt(Receipt),
+    /// Authoritative transport receipt with the worker's acquisition clock.
+    ReceiptObserved {
+        receipt: Receipt,
+        receive_ns: u64,
+    },
     /// Venue evidence that an order with no command pending reached a final
     /// state: a deadman cancel, liquidation, administrative cancel, expiry,
     /// or a side effect of a command already resolved as rejected. Its
@@ -791,6 +801,50 @@ impl PendingCommandIndex {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnDisplay {
+    side: i64,
+    prices: Vec<i64>,
+    size: i128,
+}
+
+#[derive(Debug, Clone, Default)]
+struct OwnDisplayedIndex {
+    orders: imbl::OrdMap<u64, OwnDisplay>,
+    totals: Arc<BTreeMap<(i64, i64), i128>>,
+    remaining_by_side: [i128; 2],
+}
+
+impl OwnDisplayedIndex {
+    fn replace(&mut self, id: u64, next: Option<OwnDisplay>) -> Result<()> {
+        if self.orders.get(&id) == next.as_ref() {
+            return Ok(());
+        }
+        let totals = Arc::make_mut(&mut self.totals);
+        if let Some(previous) = self.orders.remove(&id) {
+            self.remaining_by_side[usize::from(previous.side < 0)] -= previous.size;
+            for price in previous.prices {
+                let key = (previous.side, price);
+                let size = totals.get_mut(&key).ok_or("missing own displayed level")?;
+                *size = size.checked_sub(previous.size).ok_or("own displayed size overflow")?;
+                if *size == 0 {
+                    totals.remove(&key);
+                }
+            }
+        }
+        if let Some(next) = next {
+            let remaining = &mut self.remaining_by_side[usize::from(next.side < 0)];
+            *remaining = remaining.checked_add(next.size).ok_or("own remaining quantity overflow")?;
+            for &price in &next.prices {
+                let size = totals.entry((next.side, price)).or_default();
+                *size = size.checked_add(next.size).ok_or("own displayed size overflow")?;
+            }
+            self.orders.insert(id, next);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -826,6 +880,8 @@ pub struct State {
     pub orders: imbl::OrdMap<u64, ManagedOrder>,
     #[serde(skip)]
     active_order_ids: OnceLock<imbl::OrdSet<u64>>,
+    #[serde(skip)]
+    own_displayed: OnceLock<Result<OwnDisplayedIndex>>,
     pub terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     #[serde(skip)]
     unsettled_terminal_ids: OnceLock<imbl::OrdSet<u64>>,
@@ -1189,6 +1245,7 @@ impl State {
             book,
             orders: imbl::OrdMap::new(),
             active_order_ids: OnceLock::from(imbl::OrdSet::new()),
+            own_displayed: OnceLock::from(Ok(OwnDisplayedIndex::default())),
             terminal_reports: imbl::OrdMap::new(),
             unsettled_terminal_ids: OnceLock::from(imbl::OrdSet::new()),
             commands: imbl::OrdMap::new(),
@@ -1451,55 +1508,59 @@ impl State {
         self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
         Ok(())
     }
-    /// Current-book liquidity support check, independent of terminal value.
-    /// It verifies both reachable inventory extremes against observed depth
-    /// with own orders excluded. The released distance is a support limit,
-    /// not a future exit-price law or a proof of G_g; the joint terminal
-    /// policy is evaluated separately under the same physical kernel.
     /// Upper bound on our visible size at each price. An unresolved amend
     /// can be visible at either price until the exchange confirms its effect.
-    pub fn own_displayed_bounds(&self) -> Result<BTreeMap<(i64, i64), i128>> {
-        let mut sizes = BTreeMap::new();
-        for (&id, managed) in self.active_orders() {
-            let order = &managed.order;
-            let mut prices = BTreeSet::from([managed.price]);
-            if matches!(
-                order.pending,
-                Pending::Amend { .. } | Pending::UnknownAmend { .. }
-            ) {
-                let (_, intent) = self
-                    .pending_commands_for_order(id)
-                    .find(|(_, intent)| {
-                        matches!(
-                            intent.status,
-                            CommandStatus::Prepared
-                                | CommandStatus::Attempted
-                                | CommandStatus::Unknown
-                        ) && matches!(&intent.command.action, Action::Amend { key, .. }
-                            if key.id == id && key.generation == managed.generation)
-                    })
-                    .ok_or("unresolved amend lacks price evidence")?;
-                if let Action::Amend { price, .. } = &intent.command.action {
-                    prices.insert(
-                        price
-                            .checked_mul(self.config.contract.units().tick)
-                            .ok_or("amend price overflow")?,
-                    );
-                    prices.insert(
-                        intent
-                            .previous_price
-                            .ok_or("unresolved amend lacks previous price")?,
-                    );
+    pub fn own_displayed_bounds(&self) -> Result<&BTreeMap<(i64, i64), i128>> {
+        Ok(self.own_displayed_index()?.totals.as_ref())
+    }
+
+    fn own_displayed_index(&self) -> Result<&OwnDisplayedIndex> {
+        self.own_displayed
+            .get_or_init(|| {
+                let mut index = OwnDisplayedIndex::default();
+                for (&id, _) in self.active_orders() {
+                    index.replace(id, self.own_displayed_contribution(id)?)?;
                 }
-            }
-            for price in prices {
-                let size = sizes.entry((order.side, price)).or_insert(0i128);
-                *size = size
-                    .checked_add(i128::from(order.remaining_bound()))
-                    .ok_or("own displayed size overflow")?;
+                Ok(index)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn own_displayed_contribution(&self, id: u64) -> Result<Option<OwnDisplay>> {
+        let Some(managed) = self.orders.get(&id).filter(|managed| !managed.order.terminal) else {
+            return Ok(None);
+        };
+        let order = &managed.order;
+        let size = i128::from(order.remaining_bound());
+        if size == 0 {
+            return Ok(None);
+        }
+        let mut prices = BTreeSet::from([managed.price]);
+        if matches!(order.pending, Pending::Amend { .. } | Pending::UnknownAmend { .. }) {
+            let (_, intent) = self
+                .pending_commands_for_order(id)
+                .find(|(_, intent)| {
+                    matches!(
+                        intent.status,
+                        CommandStatus::Waiting | CommandStatus::Prepared | CommandStatus::Attempted | CommandStatus::Unknown
+                    ) && intent.previous_price.is_some()
+                      && matches!(&intent.command.action, Action::Amend { key, .. }
+                        if key.id == id && key.generation == managed.generation)
+                })
+                .ok_or("unresolved amend lacks price evidence")?;
+            if let Action::Amend { price, .. } = &intent.command.action {
+                prices.insert(
+                    price
+                        .checked_mul(self.config.contract.units().tick)
+                        .ok_or("amend price overflow")?,
+                );
+                prices.insert(
+                    intent.previous_price.ok_or("unresolved amend lacks previous price")?,
+                );
             }
         }
-        Ok(sizes)
+        Ok(Some(OwnDisplay { side: order.side, prices: prices.into_iter().collect(), size }))
     }
 
     pub(crate) fn check_risk_horizon(&self, now: u64) -> Result<()> {
@@ -1524,10 +1585,7 @@ impl State {
         if active.len() > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
         }
-        let (low, high) = crate::orders::exposure_of(
-            self.ledger.position,
-            active.map(|(_, order)| &order.order),
-        )?;
+        let (low, high) = self.reachable_inventory()?;
         self.config.mandate.exposure(low, high)?;
         let _ = mark;
         // Gross: |position| plus every remaining order on both sides.
@@ -1541,6 +1599,16 @@ impl State {
             }
             _ => {}
         }
+        Ok((low, high))
+    }
+
+    fn reachable_inventory(&self) -> Result<(i64, i64)> {
+        let [buy, sell] = self.own_displayed_index()?.remaining_by_side;
+        let position = i128::from(self.ledger.position);
+        let low = i64::try_from(position.checked_sub(sell).ok_or("exposure overflow")?)
+            .map_err(|_| "exposure overflow")?;
+        let high = i64::try_from(position.checked_add(buy).ok_or("exposure overflow")?)
+            .map_err(|_| "exposure overflow")?;
         Ok((low, high))
     }
 
@@ -1814,8 +1882,11 @@ impl State {
     }
     /// The control snapshot binds the installed model and the authorization.
     pub(crate) fn check_control_contract(&self, snapshot: &ControlSnapshot) -> Result<()> {
-        snapshot.validate()?;
         let model = self.model.as_ref().ok_or("control snapshot without an installed model")?;
+        self.check_control_binding(model, snapshot)
+    }
+    fn check_control_binding(&self, model: &Model, snapshot: &ControlSnapshot) -> Result<()> {
+        snapshot.validate_recorded()?;
         if snapshot.model_sha256 != model.sha256()? {
             return Err("control snapshot belongs to another model".into());
         }
@@ -1867,7 +1938,7 @@ impl State {
             .values()
             .any(|source| source.identified_gap());
         let book_invalid = self.book.invalid.is_some();
-        let own = self.own_displayed_bounds()?;
+        let own = self.own_displayed_index()?.totals.clone();
         let market = self.market.as_mut().ok_or("market state missing")?;
         market.advance(&model.market, now_ns)?;
         if book_invalid {
@@ -1885,7 +1956,6 @@ impl State {
     /// facts (final design §5).
     fn refresh_execution(&mut self, now_ns: u64) -> Result<()> {
         let units = *self.config.contract.units();
-        let own = self.own_displayed_bounds()?;
         let mut facts = Vec::with_capacity(self.active_order_ids().len());
         for (&id, managed) in self.active_orders() {
             let unacknowledged =
@@ -1896,6 +1966,7 @@ impl State {
                 side: managed.order.side as i8,
                 price_atoms: managed.price,
                 remaining_atoms: managed.order.remaining_bound(),
+                filled_atoms: managed.order.filled,
                 resting: !unacknowledged,
                 command_pending: managed.order.pending != Pending::None,
                 reduce_only: managed.reduce_only,
@@ -1903,7 +1974,7 @@ impl State {
         }
         let book = self.book.clone();
         self.execution
-            .condition(facts, &book, &own, units.tick, units.lot, now_ns)
+            .condition(facts, &book, units.tick, units.lot, now_ns)
     }
     /// The model's calibrated market support (final design §14.3): a post or
     /// amend outside it is `OutOfDomain`.
@@ -1941,12 +2012,12 @@ impl State {
             .as_ref()
             .ok_or("official mark evidence missing")?;
         let own = self.own_displayed_bounds()?;
-        Touch::of_book(&self.book, &own, mark.price_atoms, units.tick, units.lot)
+        Touch::of_book(&self.book, own, mark.price_atoms, units.tick, units.lot)
     }
     /// Everything the controller reads at `now_ns`, from committed facts.
     /// `identification_only`: the active set is the identification set
     /// (final design §11), ranked by information rather than value.
-    pub fn control_inputs(&self, now_ns: u64, identification_only: bool) -> Result<ControlInputs> {
+    pub fn control_inputs(&self, now_ns: u64, identification_only: bool) -> Result<ControlInputs<'_>> {
         let model = self.model.as_ref().ok_or("no installed model")?;
         let market = self.market.as_ref().ok_or("no market state")?;
         if let Some(reason) = market.degraded.as_ref().or(self.model_unavailable.as_ref()) {
@@ -2009,10 +2080,7 @@ impl State {
         // Legal new lots per side: the venue's LOT_SIZE and MIN_NOTIONAL at
         // the touch, the model support, the mandate's reachable exposure and
         // the account's free margin. None when the side may not add risk.
-        let (low, high) = crate::orders::exposure_of(
-            self.ledger.position,
-            self.active_orders().map(|(_, order)| &order.order),
-        )?;
+        let (low, high) = self.reachable_inventory()?;
         let margin_lots = self.margin_headroom_lots(now_ns, touch.mark_ticks * units.tick)?;
         let legal = |side: i8| -> Result<Option<(i64, i64)>> {
             if !self.config.mandate.allows_side(i64::from(side)) {
@@ -2059,10 +2127,11 @@ impl State {
         let ask_lots = legal(-1)?;
         let capital_money = self.occupied_margin(touch.mark_ticks * units.tick)? as f64 / money_scale;
         let funding = self.funding_forecast.as_ref().and_then(|forecast| {
-            let elapsed_ms = now_ns.saturating_sub(forecast.receive_ns) / 1_000_000;
-            let until_ms = forecast.next_funding_ms.checked_sub(forecast.event_ms)?.checked_sub(elapsed_ms)?;
+            let duration_ns = forecast.next_funding_ms.checked_sub(forecast.event_ms)?
+                .checked_mul(1_000_000)?;
+            let until_ns = duration_ns.checked_sub(now_ns.checked_sub(forecast.receive_ns)?)?;
             let rate = forecast.rate_atoms as f64 / 10_f64.powi(i32::from(forecast.rate_scale));
-            Some((until_ms as f64 / 1e3, rate))
+            Some((until_ns as f64 / 1e9, rate))
         });
         let seconds_to_expiry = model.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
         let next_command_id = self
@@ -2085,6 +2154,9 @@ impl State {
             now_ns,
             inventory_lots,
             touch,
+            book: &self.book,
+            tick_atoms: units.tick,
+            lot_atoms: units.lot,
             memory_h: memory.h.clone(),
             features: market.features.clone(),
             imbalance,
@@ -2122,22 +2194,24 @@ impl State {
     /// Margin the position and the resting orders occupy at `price`, money atoms.
     fn occupied_margin(&self, price: i64) -> Result<i128> {
         let contract = &self.config.contract;
-        let mut quantity = self
+        let position = self
             .ledger
             .position
             .checked_abs()
             .ok_or("position overflow")?;
-        for (_, managed) in self.active_orders() {
-            quantity = quantity
-                .checked_add(managed.order.remaining_bound())
-                .ok_or("exposure overflow")?;
-        }
+        let [buy, sell] = self.own_displayed_index()?.remaining_by_side;
+        let quantity = buy
+            .checked_add(sell)
+            .and_then(|remaining| remaining.checked_add(i128::from(position)))
+            .and_then(|gross| i64::try_from(gross).ok())
+            .ok_or("exposure overflow")?;
         contract.required_margin(contract.notional(price, quantity)?)
     }
     /// `Controller::select` at this cut, and the record it commits.
     pub fn decide(&self, now_ns: u64, send_authorized: bool) -> Result<DecisionRecord> {
         let model = self.model.as_ref().ok_or("no installed model")?;
         let control = self.control.as_ref().ok_or("no control snapshot")?;
+        control.require_current_schema()?;
         self.check_model_contract(model)?;
         self.check_control_contract(control)?;
         self.check_model_available()?;
@@ -2262,7 +2336,7 @@ impl State {
             || record.decision.snapshot_sha256 != control.sha256()?
             || record.review_ns <= now_ns
             || record.review_ns > model.expires_ns
-            || record.execution_signature != self.execution_signature()?
+            || !self.matches_execution_signature(&record.execution_signature)?
         {
             return Err("decision does not bind the current cut".into());
         }
@@ -2648,6 +2722,7 @@ impl State {
                 })?;
                 // Reserve both old and prospective price until definitive outcome.
                 order.price = order.price.max(price);
+                self.refresh_own_displayed(key.id);
                 self.check_risk(now)?;
             }
             Action::Reduce { side, lots, limit } => {
@@ -2772,6 +2847,7 @@ impl State {
             Action::Post { .. } | Action::Amend { .. } => {}
         }
         self.check_intent_model(intent, now_ns)?;
+        self.check_maker_control_schema(intent)?;
         self.check_live_operating_commitment(intent, now_ns)?;
         self.check_risk(now_ns)?;
         self.quote_gate(action, now_ns)?;
@@ -2790,7 +2866,10 @@ impl State {
         if intent.status == CommandStatus::Prepared {
             self.quote_gate(&intent.command.action, now_ns)?;
         }
-        self.check_live_operating_commitment(intent, now_ns)
+        self.check_live_operating_commitment(intent, now_ns)?;
+        // Keep the first failing historical gate for recorded withdrawals.
+        // The schema gate also makes a still-eligible legacy intent withdrawable.
+        self.check_maker_control_schema(intent)
     }
     fn check_intent_model(&self, intent: &Intent, now_ns: u64) -> Result<()> {
         if now_ns < intent.created_ns
@@ -2815,6 +2894,15 @@ impl State {
                 "risk intent decision belongs to another model/value or expired authorization"
                     .into(),
             );
+        }
+        Ok(())
+    }
+    fn check_maker_control_schema(&self, intent: &Intent) -> Result<()> {
+        if matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. }) {
+            self.control
+                .as_ref()
+                .ok_or("Maker intent lacks its control snapshot")?
+                .require_current_schema()?;
         }
         Ok(())
     }
@@ -2869,6 +2957,27 @@ impl State {
     /// Fingerprint of the own order and command facts a decision was taken
     /// on: a change ends the hold on the decision before its review.
     pub fn execution_signature(&self) -> Result<String> {
+        let orders: Vec<_> = self
+            .active_orders()
+            .map(|(id, o)| (*id, o.generation, o.price, o.order.total, o.order.filled, o.order.pending))
+            .collect();
+        let commands: Vec<_> = self
+            .pending_commands()
+            .map(|(id, intent)| (id, intent.status))
+            .collect();
+        let fingerprint = crate::joint::controller::fingerprint(&(orders, commands, &self.venue_sweep))?;
+        Ok(format!("active-v1:{fingerprint}"))
+    }
+
+    fn matches_execution_signature(&self, recorded: &str) -> Result<bool> {
+        if recorded.starts_with("active-v1:") {
+            return Ok(recorded == self.execution_signature()?);
+        }
+        // Decision events written before active signatures still replay against their original cut.
+        Ok(recorded == self.legacy_execution_signature()?)
+    }
+
+    fn legacy_execution_signature(&self) -> Result<String> {
         let orders: Vec<_> = self
             .orders
             .iter()
@@ -3315,6 +3424,17 @@ impl State {
                 } else {
                     ids.remove(&id);
                 }
+            }
+        }
+        self.refresh_own_displayed(id);
+    }
+
+    fn refresh_own_displayed(&mut self, id: u64) {
+        if let Some(cached) = self.own_displayed.take() {
+            if let Ok(mut index) = cached {
+                let next = self.own_displayed_contribution(id);
+                let updated = next.and_then(|next| index.replace(id, next)).map(|_| index);
+                self.own_displayed = OnceLock::from(updated);
             }
         }
     }
@@ -3768,6 +3888,9 @@ impl State {
                         .ok_or("missing stale command")?
                         .status = CommandStatus::Abandoned;
                     self.remove_pending_command(id);
+                }
+                if self.config.contract.units().tick != contract.units().tick {
+                    self.own_displayed.take();
                 }
                 Arc::make_mut(&mut self.config).contract = (**contract).clone();
                 self.health = None;
@@ -4333,15 +4456,13 @@ impl State {
                 // Trade feed evidence only: account health is unaffected.
                 self.last_public_trade = Some(trade.clone());
                 // The aggregate trade is an observed public event of the
-                // installed market law and serves the FIFO ahead of own
-                // orders at its price (final design §3, §5).
+                // installed market law. The same trade may already be
+                // reflected in the public depth used for the queue range.
                 if let (Some(model), Some(market)) = (self.model.clone(), self.market.as_mut())
                     && self.model_unavailable.is_none()
                 {
                     let lot = self.config.contract.units().lot;
                     market.observe_trade(&model.market, trade, lot)?;
-                    let tick = self.config.contract.units().tick;
-                    self.execution.observe_trade(trade, &model.execution, tick, lot)?;
                 }
             }
             Event::HistoricalPublicTrade(trade) => {
@@ -4445,6 +4566,41 @@ impl State {
                 if !snapshot.covers(*now_ns) {
                     return Err("control snapshot is not valid at installation".into());
                 }
+                self.control = Some(Arc::from(snapshot.clone()));
+                self.last_decision = None;
+            }
+            Event::SwitchModel { model, snapshot, now_ns } => {
+                self.clock(*now_ns)?;
+                self.check_model_contract(model)?;
+                self.check_control_binding(model, snapshot)?;
+                if !snapshot.covers(*now_ns) || self.model_fault.is_some()
+                    || self.model_unavailable.is_some()
+                {
+                    return Err("model switch requires a healthy epoch and a current snapshot".into());
+                }
+                let previous = self.model.as_ref().ok_or("model switch lacks an installed model")?;
+                let previous_law = &previous.market;
+                let law = &model.market;
+                if !law.shares_memory_basis(previous_law) {
+                    return Err("model switch cannot reuse the current market memory".into());
+                }
+                if snapshot.evidence_through.sequence > self.sequence
+                    || model.market.trained_through.sequence > self.sequence
+                    || self.control.as_ref().is_some_and(|installed| {
+                        snapshot.published_at_ns <= installed.published_at_ns
+                            || snapshot.evidence_through.sequence < installed.evidence_through.sequence
+                    })
+                {
+                    return Err("model switch has stale or uncommitted evidence".into());
+                }
+                let market = self.market.as_mut().ok_or("model switch lacks market state")?;
+                if market.degraded.is_some() {
+                    return Err("model switch lacks covered market memory".into());
+                }
+                market.advance(previous_law, *now_ns)?;
+                market.model_sha256 = model.sha256()?;
+                self.model_epoch = self.model_epoch.checked_add(1).ok_or("model epoch overflow")?;
+                self.model = Some(Arc::from(model.clone()));
                 self.control = Some(Arc::from(snapshot.clone()));
                 self.last_decision = None;
             }
@@ -4898,12 +5054,17 @@ impl State {
                 self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
-            Event::Receipt(receipt) => {
+            Event::Receipt(receipt) | Event::ReceiptObserved { receipt, .. } => {
                 let intent = self
                     .commands
                     .get(&receipt.command_id)
                     .ok_or("unknown receipt command")?
                     .clone();
+                if let Event::ReceiptObserved { receive_ns, .. } = event
+                    && intent.attempted_ns.is_none_or(|attempt| *receive_ns < attempt)
+                {
+                    return Err("receipt acquisition precedes its durable attempt".into());
+                }
                 if intent.receipt.as_ref() == Some(receipt) {
                     return Ok(());
                 }
@@ -6453,7 +6614,8 @@ impl Engine {
                     _ => Class::Risk,
                 }
             }
-            Event::Decision { .. } | Event::InstallModel { .. } | Event::InstallControl { .. } => {
+            Event::Decision { .. } | Event::InstallModel { .. } | Event::InstallControl { .. }
+            | Event::SwitchModel { .. } => {
                 Class::Risk
             }
             // Removes model state only: it must commit when risk is refused.
@@ -6477,6 +6639,10 @@ impl Engine {
         self.apply_from(event, None)
     }
     fn apply_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
+        self.check_wal_risk_headroom()?;
+        self.commit_from(event, assessed, false)
+    }
+    fn check_wal_risk_headroom(&mut self) -> Result<()> {
         // One maximum frame early, so the halt is durable before any Risk
         // record can be refused for budget.
         if self.journal.risk_headroom_exhausted() && !self.state.halted.contains(WAL_BUDGET_HALT) {
@@ -6484,17 +6650,21 @@ impl Engine {
                 reason: WAL_BUDGET_HALT.into(),
             })?;
         }
-        self.commit_from(event, assessed)
+        Ok(())
     }
     fn commit(&mut self, event: Event) -> Result<u64> {
-        self.commit_from(event, None)
+        self.commit_from(event, None, false)
     }
-    fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
+    fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>, async_attempt: bool) -> Result<u64> {
+        if let Event::InstallControl { snapshot, .. } | Event::SwitchModel { snapshot, .. } = &event {
+            snapshot.require_current_schema()?;
+        }
         if let Event::Attempt {
             command_id, now_ns, ..
         } = &event
             && let Some(intent) = self.state.commands.get(command_id)
         {
+            self.state.check_maker_control_schema(intent)?;
             self.state
                 .check_live_operating_commitment(intent, *now_ns)?;
         }
@@ -6507,7 +6677,9 @@ impl Engine {
         next.apply_inner(&event)?;
         let class = self.journal_class(&event);
         let payload = wire(Some(&self.state), &event)?;
-        let sequence = if self.deferrable(&event) {
+        let sequence = if async_attempt {
+            self.journal.append_async(&payload, class)?
+        } else if self.deferrable(&event) {
             self.journal.append_deferred(&payload, class)?
         } else {
             self.journal.append_class(&payload, class)?
@@ -6558,6 +6730,29 @@ impl Engine {
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(self.state.commands[&command_id].command.clone())
     }
+    /// Only the async transport may use this admission path. It must await
+    /// the returned WAL sequence before its writable socket permit.
+    pub fn stage_command_attempt(
+        &mut self,
+        command_id: u64,
+        now_ns: u64,
+        accounting_time: crate::request_budget::TimeRange,
+    ) -> Result<u64> {
+        self.check_wal_risk_headroom()?;
+        let sequence = self.commit_from(Event::Attempt {
+            command_id,
+            now_ns,
+            accounting_time,
+        }, None, true)?;
+        self.taken_commands = self.taken_commands.saturating_add(1);
+        Ok(sequence)
+    }
+    pub fn command_attempt_durable(&mut self, sequence: u64) -> Result<bool> {
+        self.journal.sequence_durable(sequence)
+    }
+    pub fn journal_flush_in_progress(&mut self) -> Result<bool> {
+        self.journal.flush_in_progress()
+    }
     pub fn install_model(&mut self, model: Model, now_ns: u64) -> Result<u64> {
         self.apply(Event::InstallModel {
             model: Box::new(model),
@@ -6572,6 +6767,13 @@ impl Engine {
     }
     pub fn install_control(&mut self, snapshot: ControlSnapshot, now_ns: u64) -> Result<u64> {
         self.apply(Event::InstallControl {
+            snapshot: Box::new(snapshot),
+            now_ns,
+        })
+    }
+    pub fn switch_model(&mut self, model: Model, snapshot: ControlSnapshot, now_ns: u64) -> Result<u64> {
+        self.apply(Event::SwitchModel {
+            model: Box::new(model),
             snapshot: Box::new(snapshot),
             now_ns,
         })

@@ -660,7 +660,10 @@ impl Driver {
     /// model decides again. A record alone never revokes a write. Returns
     /// whether the write was revoked.
     pub fn revalidate_pending(&mut self, engine: &mut Engine, session: &Session) -> Result<bool> {
-        if !self.dispatch.as_ref().is_some_and(|d| d.unsent()) {
+        let Some(task) = self.dispatch.as_mut().filter(|task| task.unsent()) else {
+            return Ok(false);
+        };
+        if !task.await_attempt(engine)? {
             return Ok(false);
         }
         let now = self.clock.now_ns()?;
@@ -690,6 +693,9 @@ impl Driver {
     }
     pub(crate) fn unsent_dispatch(&self) -> bool {
         self.dispatch.as_ref().is_some_and(|task| task.unsent())
+    }
+    pub(crate) fn dispatch_waiting_for_attempt(&self) -> bool {
+        self.dispatch.as_ref().is_some_and(|task| task.waiting_for_attempt())
     }
     pub(crate) fn finish_mutation_turn(&mut self) {
         self.dispatch_paused = false;
@@ -1178,7 +1184,21 @@ impl Driver {
         engine: &mut Engine,
         session: &mut Session,
     ) -> Result<crate::session::Step> {
-        self.tick_with_ingress(engine, session, true)
+        self.begin_mutation_turn();
+        let result = self.tick_with_ingress(engine, session, true).and_then(|step| {
+            if self.unsent_dispatch() {
+                self.revalidate_pending(engine, session)?;
+                if !self.dispatch_waiting_for_attempt() {
+                    engine.commit_pending()?;
+                }
+            }
+            Ok(step)
+        });
+        if result.is_err() {
+            self.invalidate_pending();
+        }
+        self.finish_mutation_turn();
+        result
     }
     pub fn tick_with_ingress(
         &mut self,

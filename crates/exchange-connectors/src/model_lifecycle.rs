@@ -106,6 +106,7 @@ pub struct Lifecycle {
     status: Status,
     writer: StatusWriter,
     contract_sha256: String,
+    publications: learner::PublicationReader,
 }
 
 /// `model_lifecycle.json` next to `status.json`, rewritten on change.
@@ -183,6 +184,7 @@ impl Lifecycle {
             },
             writer: StatusWriter::open(state_dir)?,
             contract_sha256: mm_core::joint::controller::fingerprint(&binding.contract)?,
+            publications: learner::PublicationReader::default(),
         })
     }
     pub fn status(&self) -> &Status {
@@ -297,15 +299,11 @@ impl Lifecycle {
             engine.apply(Event::PublicHistoryOrigin { now_ns })?;
         }
         // The Learner's publication.
-        match learner::read_publication(&self.policy.learner_directory) {
+        match self.publications.read(&self.policy.learner_directory) {
             Ok(Some(publication)) => {
                 self.status.published_model_sha256 = Some(publication.model_sha256.clone());
-                self.status.published_control_sha256 = publication
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.sha256())
-                    .transpose()?;
-                self.consume(engine, session, publication, now_ns, &mut notes)?;
+                self.status.published_control_sha256 = publication.snapshot_sha256.clone();
+                self.consume(engine, session, &publication, now_ns, &mut notes)?;
             }
             Ok(None) => {}
             Err(reason) => self.status.refusal = Some(format!("learner publication unreadable: {reason}")),
@@ -317,7 +315,7 @@ impl Lifecycle {
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
-        publication: learner::Publication,
+        publication: &learner::Publication,
         now_ns: u64,
         notes: &mut Vec<Note>,
     ) -> Result<()> {
@@ -325,6 +323,7 @@ impl Lifecycle {
             model,
             model_sha256,
             snapshot,
+            snapshot_sha256,
         } = publication;
         if model.contract_sha256 != self.contract_sha256 {
             self.status.refusal = Some("published model belongs to another contract".into());
@@ -334,7 +333,7 @@ impl Lifecycle {
             self.status.refusal = Some("published model binds another authorization end".into());
             return Ok(());
         }
-        let installed = engine.state().model.as_ref().map(|m| m.sha256()).transpose()?;
+        let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());
         match installed {
             None => {
                 if engine.state().model_fault.is_some() {
@@ -344,8 +343,8 @@ impl Lifecycle {
                     "model-{:06}-{model_sha256}.json",
                     engine.state().model_epoch + 1
                 ));
-                learner::publish_control(&path, &model, learner::MAX_PUBLICATION_BYTES)?;
-                match engine.install_model(model, now_ns) {
+                learner::publish_control(&path, model, learner::MAX_PUBLICATION_BYTES)?;
+                match engine.install_model(model.clone(), now_ns) {
                     Ok(_) => {
                         session.configure_model(&self.policy);
                         self.status.installs += 1;
@@ -366,9 +365,45 @@ impl Lifecycle {
                     }
                 }
             }
-            Some(current) if current != model_sha256 => {
-                // A new model replaces the installed one only between
-                // obligations: retire the epoch, install on the next turn.
+            Some(current) if &current != model_sha256 => {
+                if engine.state().model.as_ref().is_some_and(|installed| {
+                    model.market.shares_memory_basis(&installed.market)
+                }) {
+                    let Some(snapshot) = snapshot else {
+                        self.status.refusal = Some("compatible model awaits its control snapshot".into());
+                        return Ok(());
+                    };
+                    if &snapshot.model_sha256 != model_sha256 || !snapshot.covers(now_ns) {
+                        self.status.refusal = Some("compatible model awaits a current matching control snapshot".into());
+                        return Ok(());
+                    }
+                    let sha = snapshot_sha256.as_ref().ok_or("published snapshot lacks an identity")?;
+                    let path = self.directory.join(format!(
+                        "model-{:06}-{model_sha256}.json",
+                        engine.state().model_epoch + 1
+                    ));
+                    learner::publish_control(&path, model, learner::MAX_PUBLICATION_BYTES)?;
+                    let path = self.directory.join(format!("control-{sha}.json"));
+                    learner::publish_control(&path, snapshot, learner::MAX_PUBLICATION_BYTES)?;
+                    match engine.switch_model(model.clone(), snapshot.clone(), now_ns) {
+                        Ok(_) => {
+                            self.status.installs += 1;
+                            self.status.control_installs += 1;
+                            self.status.model_sha256 = Some(model_sha256.clone());
+                            self.status.control_sha256 = Some(sha.clone());
+                            self.status.refusal = None;
+                            notes.push(Note {
+                                phase: self.phase(engine.state()),
+                                detail: "compatible model and control snapshot installed atomically".into(),
+                                model_sha256: Some(model_sha256.clone()),
+                            });
+                        }
+                        Err(reason) => {
+                            self.status.refusal = Some(format!("compatible model switch refused: {reason}"));
+                        }
+                    }
+                    return Ok(());
+                }
                 if engine.state().check_model_retirement(now_ns).is_ok()
                     && engine.state().active_orders().len() == 0
                     && engine.state().pending_commands().count() == 0
@@ -396,9 +431,10 @@ impl Lifecycle {
         }
         // The control snapshot of the installed model.
         if let Some(snapshot) = snapshot {
-            let sha = snapshot.sha256()?;
-            let current = engine.state().control.as_ref().map(|c| c.sha256()).transpose()?;
-            if snapshot.model_sha256 != model_sha256 || current.as_deref() == Some(sha.as_str()) {
+            let sha = snapshot_sha256.as_ref().ok_or("published snapshot lacks an identity")?;
+            if &snapshot.model_sha256 != model_sha256
+                || (engine.state().control.is_some() && self.status.control_sha256.as_ref() == Some(sha))
+            {
                 return Ok(());
             }
             if !snapshot.covers(now_ns) {
@@ -406,8 +442,8 @@ impl Lifecycle {
                 return Ok(());
             }
             let path = self.directory.join(format!("control-{sha}.json"));
-            learner::publish_control(&path, &snapshot, learner::MAX_PUBLICATION_BYTES)?;
-            match engine.install_control(snapshot, now_ns) {
+            learner::publish_control(&path, snapshot, learner::MAX_PUBLICATION_BYTES)?;
+            match engine.install_control(snapshot.clone(), now_ns) {
                 Ok(_) => {
                     self.status.control_installs += 1;
                     self.status.control_sha256 = Some(sha.clone());
@@ -415,7 +451,7 @@ impl Lifecycle {
                     notes.push(Note {
                         phase: self.phase(engine.state()),
                         detail: format!("control snapshot {sha} installed"),
-                        model_sha256: Some(model_sha256),
+                        model_sha256: Some(model_sha256.clone()),
                     });
                 }
                 Err(reason) => {

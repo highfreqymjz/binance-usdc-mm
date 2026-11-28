@@ -16,7 +16,7 @@ use mm_core::{
     joint::{
         controller::fingerprint,
         fitting,
-        hawkes::{EventKind, Parameters},
+        hawkes::{EventKind, Parameters, batch::CountCalibration},
         numeric::FitOptions,
         online::OnlineFilter,
         statistics::rescaled_mean_calibrated,
@@ -31,6 +31,7 @@ use std::{
 
 const SNAPSHOT: &str = "public-state-v6.json.gz";
 const WINDOW_FORMAT: &str = "public-runs-v3";
+const BATCH_OBSERVATION: &str = "covered-marked-counts-v1";
 const STATUS: &str = "public-learner.json";
 const COMMITTED: &str = "public-committed.json";
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
@@ -156,6 +157,8 @@ pub struct ProspectiveEvidence {
     /// Absent when timestamps cannot resolve individual event times.
     pub rescaled_mean: Option<(f64, f64)>,
     pub rescaled_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_calibration: Option<CountCalibration>,
     pub candidate_log_likelihood: f64,
     pub reference_log_likelihood: f64,
     pub poisson_parameters_sha256: String,
@@ -181,9 +184,14 @@ pub enum CandidateEvidence {
         holdout_events: usize,
         holdout_log_likelihood: f64,
         holdout_poisson_log_likelihood: f64,
-        holdout_rescaled_mean: f64,
-        holdout_rescaled_standard_error: f64,
-        holdout_rescaled_samples: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holdout_rescaled_mean: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holdout_rescaled_standard_error: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holdout_rescaled_samples: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holdout_count_calibration: Option<CountCalibration>,
         note: String,
     },
     Online {
@@ -742,7 +750,7 @@ impl PublicState {
                         policy,
                         spec,
                         &batch,
-                        !frame.continuous_trade_time_qualified(before.last_public_trade.as_ref()),
+                        !frame.batch_trade_time_qualified(before.last_public_trade.as_ref()),
                     )
                 {
                     failure.get_or_insert(reason);
@@ -898,14 +906,17 @@ impl PublicState {
                     holdout_rescaled_mean,
                     holdout_rescaled_standard_error,
                     holdout_rescaled_samples,
+                    holdout_count_calibration,
                     ..
                 } = &candidate.evidence
                 {
-                    let time_calibrated = *holdout_rescaled_samples >= 2
-                        && rescaled_mean_calibrated(
-                            *holdout_rescaled_mean,
-                            *holdout_rescaled_standard_error,
-                        );
+                    let calibrated = match holdout_count_calibration {
+                        Some(counts) => counts_match(counts, candidate.parameters.channels.len(), *holdout_events),
+                        None => matches!(
+                            (*holdout_rescaled_mean, *holdout_rescaled_standard_error, *holdout_rescaled_samples),
+                            (Some(mean), Some(error), Some(count)) if count >= 2 && rescaled_mean_calibrated(mean, error)
+                        ),
+                    };
                     if mm_core::journal::parse_hex(window_sha256).is_none()
                         || mm_core::journal::parse_hex(plan_sha256).is_none()
                         || *window_records == 0
@@ -919,7 +930,7 @@ impl PublicState {
                         || !holdout_log_likelihood.is_finite()
                         || !holdout_poisson_log_likelihood.is_finite()
                         || holdout_log_likelihood <= holdout_poisson_log_likelihood
-                        || !time_calibrated
+                        || !calibrated
                     {
                         return Err("invalid warmup public candidate evidence".into());
                     }
@@ -991,9 +1002,14 @@ impl PublicState {
                         || !evidence.exposure_seconds.is_finite()
                         || evidence.exposure_seconds <= 0.0
                         || evidence.rescaled_samples > evidence.events
-                        || evidence.rescaled_mean.is_none_or(|(mean, error)| {
-                            evidence.rescaled_samples < 2 || !rescaled_mean_calibrated(mean, error)
-                        })
+                        || !match &evidence.count_calibration {
+                            Some(counts) => usize::try_from(evidence.events).is_ok_and(|events| {
+                                counts_match(counts, candidate.parameters.channels.len(), events)
+                            }),
+                            None => evidence.rescaled_mean.is_some_and(|(mean, error)| {
+                                evidence.rescaled_samples >= 2 && rescaled_mean_calibrated(mean, error)
+                            }),
+                        }
                         || !evidence.candidate_log_likelihood.is_finite()
                         || !evidence.reference_log_likelihood.is_finite()
                         || !evidence.poisson_log_likelihood.is_finite()
@@ -1236,7 +1252,7 @@ fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: f64) -> 
         execution_latency_seconds,
     })
 }
-/// Fit the public aggressor stream on continuous, covered receive-time segments.
+/// Fit marked counts on covered receive-time intervals.
 struct PublicMarketFit {
     pub fit: fitting::HawkesFit,
     pub split_time: f64,
@@ -1256,6 +1272,7 @@ fn fit_public_market(
 ) -> Result<PublicMarketFit> {
     let plan = aggressor_hawkes_plan(trade_lots, execution_latency_seconds)?;
     let mut windows = Vec::new();
+    let mut endpoints = Vec::new();
     let mut receipt_times = Vec::new();
     let mut receive_times = Vec::new();
     let mut open_window_index = None;
@@ -1264,13 +1281,16 @@ fn fit_public_market(
 
     for (index, run) in runs.iter().enumerate() {
         let mut previous_sample = run.start_sampled_trade_ns;
+        let mut segment_endpoints = Vec::new();
         let mut segment = run
             .start_imbalance
             .map(|imbalance| public_segment(run.start, imbalance));
         for event in run.events.iter() {
-            if event.trade.is_some() && !event.continuous_trade_time(&mut previous_sample) {
-                // This endpoint cannot contribute continuous coverage.
-                windows.extend(segment.take().filter(|window| window.end > window.start));
+            if event.trade.is_some() && !event.batch_trade_time(&mut previous_sample) {
+                if let Some(window) = segment.take().filter(|window| window.end > window.start) {
+                    windows.push(window);
+                    endpoints.push(std::mem::take(&mut segment_endpoints));
+                }
                 continue;
             }
             let window = match (&mut segment, event.imbalance) {
@@ -1293,7 +1313,10 @@ fn fit_public_market(
                 window.events.push((event.end, channel, trade.lots));
             }
             window.end = event.end;
-            receipt_times.push(event.end);
+            if event.end > window.start && segment_endpoints.last() != Some(&event.end) {
+                segment_endpoints.push(event.end);
+                receipt_times.push(event.end);
+            }
             receive_times.push(event.receive_ns);
         }
         let is_open = last_run_open && index + 1 == runs.len();
@@ -1306,6 +1329,7 @@ fn fit_public_market(
                     open_window_index = Some(windows.len());
                 }
                 windows.push(window);
+                endpoints.push(segment_endpoints);
             } else if is_open {
                 open_zero_duration = Some(window);
             }
@@ -1313,7 +1337,7 @@ fn fit_public_market(
     }
 
     let split = crate::learning_window::split_of(receipt_times, holdout_fraction)?
-        .ok_or("window too short for a covered continuous train/held-out split")?;
+        .ok_or("window too short for a covered batch train/held-out split")?;
     let request = fitting::HawkesRequest {
         kinds: plan.channels.iter().map(|channel| channel.kind).collect(),
         windows,
@@ -1332,7 +1356,7 @@ fn fit_public_market(
         .iter()
         .map(|window| window.end - split.clamp(window.start, window.end))
         .sum();
-    let fit = fitting::fit_hawkes(&request)?;
+    let fit = fitting::fit_hawkes_batches(&request, &endpoints)?;
     let open_segment = open_window_index
         .map(|index| &request.windows[index])
         .or(open_zero_duration.as_ref());
@@ -1366,7 +1390,7 @@ fn fit_public_market(
         split_time: split,
         holdout_exposure_seconds,
         time_resolution: request.time_resolution,
-        plan_sha256: fingerprint(&plan)?,
+        plan_sha256: fingerprint(&(BATCH_OBSERVATION, &plan))?,
         seed,
         last_sampled_trade_ns,
     })
@@ -1380,6 +1404,14 @@ fn public_segment(start: f64, imbalance: f64) -> fitting::EventWindow {
         warmup: Vec::new(),
         covariates: vec![(start, vec![imbalance])],
     }
+}
+
+fn counts_match(calibration: &CountCalibration, channels: usize, events: usize) -> bool {
+    calibration.is_calibrated()
+        && calibration.channels.len() == channels
+        && calibration.channels.iter().try_fold(0usize, |total, channel| {
+            total.checked_add(channel.observed_marks)
+        }) == Some(events)
 }
 
 fn fit(
@@ -1419,13 +1451,10 @@ fn fit(
         ));
     }
     let calibration = fit
-        .holdout_calibration
-        .as_ref()
-        .filter(|calibration| {
-            calibration.count >= 2
-                && rescaled_mean_calibrated(calibration.mean, calibration.standard_error)
-        })
-        .ok_or("public Hawkes fit fails held-out time rescaling")?;
+        .holdout_batch_calibration
+        .take()
+        .filter(|calibration| counts_match(calibration, parameters.channels.len(), fit.holdout_events))
+        .ok_or("public Hawkes fit fails held-out count calibration")?;
     if window_records == 0
         || fit.train_events == 0
         || fit.holdout_events == 0
@@ -1458,13 +1487,14 @@ fn fit(
             holdout_events: fit.holdout_events,
             holdout_log_likelihood: held_out,
             holdout_poisson_log_likelihood: poisson,
-            holdout_rescaled_mean: calibration.mean,
-            holdout_rescaled_standard_error: calibration.standard_error,
-            holdout_rescaled_samples: calibration.count,
+            holdout_rescaled_mean: None,
+            holdout_rescaled_standard_error: None,
+            holdout_rescaled_samples: None,
+            holdout_count_calibration: Some(calibration),
             note: fit.note,
         },
     };
-    let filter = match fitted.seed {
+    let mut filter = match fitted.seed {
         Some((memory, imbalance)) => OnlineFilter::from_observed_state(
             &candidate.parameters,
             ONLINE_CLOCK,
@@ -1474,6 +1504,7 @@ fn fit(
         )?,
         None => OnlineFilter::new(&candidate.parameters, ONLINE_CLOCK)?,
     };
+    filter.enable_batch_scoring();
     Ok(Scored {
         candidate,
         score: ProspectiveScore {
@@ -1697,10 +1728,16 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         && stats.covered_intervals == candidate_stats.covered_intervals
                         && stats.reordered == candidate_stats.reordered
                         && stats.rescaling.samples == candidate_stats.rescaling.samples
+                        && stats.count_calibration.as_ref().map(|counts| (counts.batches, counts.empty_batches))
+                            == candidate_stats.count_calibration.as_ref().map(|counts| (counts.batches, counts.empty_batches))
                 };
                 let rescaling = candidate_stats.rescaling.mean_and_standard_error();
-                let calibrated =
-                    rescaling.is_some_and(|(mean, error)| rescaled_mean_calibrated(mean, error));
+                let calibrated = match &candidate_stats.count_calibration {
+                    Some(counts) => usize::try_from(scored_events).is_ok_and(|events| {
+                        counts_match(counts, candidate_stats.channels.len(), events)
+                    }),
+                    None => rescaling.is_some_and(|(mean, error)| rescaled_mean_calibrated(mean, error)),
+                };
                 let usable = challenge.scored.score.failure.is_none()
                     && comparable(&reference.filter, reference.failure.is_some())
                     && comparable(&poisson.filter, poisson.failure.is_some())
@@ -1711,8 +1748,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     && [poisson_gain, incumbent_gain, challenger_gain]
                         .into_iter()
                         .all(f64::is_finite);
+                let batches = candidate_stats.count_calibration.as_ref().map(|counts| counts.batches);
                 let verdict = format!(
-                    "challenger {} against candidate {} on {} later scored events ({} unsupported): log-likelihood {challenger_gain:.3} against incumbent {incumbent_gain:.3} and Poisson {poisson_gain:.3}, time-rescaling {rescaling:?}",
+                    "challenger {} against candidate {} on {} later scored events ({} unsupported): log-likelihood {challenger_gain:.3} against incumbent {incumbent_gain:.3} and Poisson {poisson_gain:.3}, count batches {batches:?}, calibrated {calibrated}",
                     challenge.scored.candidate.parameters_sha256,
                     incumbent.parameters_sha256,
                     scored_events,
@@ -1744,6 +1782,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         exposure_seconds: scored.score.filter.stats.exposure_seconds,
                         rescaled_mean: rescaling,
                         rescaled_samples: scored.score.filter.stats.rescaling.samples,
+                        count_calibration: scored.score.filter.stats.count_calibration.clone(),
                         candidate_log_likelihood: challenger_gain,
                         reference_log_likelihood: incumbent_gain,
                         poisson_parameters_sha256: poisson.filter.stats.parameters_sha256.clone(),

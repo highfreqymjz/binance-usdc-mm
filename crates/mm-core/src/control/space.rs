@@ -69,10 +69,14 @@ impl Bins {
         }
         Ok(self.edges.partition_point(|edge| *edge <= value))
     }
+    pub fn support(&self, values: Interval) -> Result<std::ops::RangeInclusive<usize>> {
+        values.validate()?;
+        Ok(self.bin(values.lower)?..=self.bin(values.upper)?)
+    }
 }
 
 /// Own-execution classes of one side: 0 no resting order; 1..=K an order
-/// at the external touch with its queue-ahead enclosure's midpoint in
+/// at the external touch with a feasible queue-ahead position in
 /// bucket k−1 of `ahead_edges_lots`; K+1 an order resting behind the touch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,7 +100,7 @@ impl QueueClasses {
         Ok(())
     }
     pub fn count(&self) -> usize {
-        self.ahead_edges_lots.len() + 2
+        self.representative_ahead_lots.len() + 2
     }
     pub const NONE: usize = 0;
     pub fn behind(&self) -> usize {
@@ -164,6 +168,10 @@ pub struct StateSpace {
     /// Bins of the external spread in ticks.
     pub spread: Bins,
     pub queue: QueueClasses,
+    /// Sorted joint bin coordinates parallel to representatives. Empty only
+    /// for legacy dense snapshots read from the journal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_market_bins: Vec<MarketBins>,
     /// One per market bin, in `market_index` order.
     pub representatives: Vec<MarketRepresentative>,
     /// The review horizon of one step (s): a step ends by it at the latest.
@@ -182,6 +190,15 @@ pub struct ReducedState {
     pub ask_class: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketBins {
+    pub imbalance: usize,
+    pub buy_rate: usize,
+    pub sell_rate: usize,
+    pub spread: usize,
+}
+
 impl StateSpace {
     pub fn validate(&self) -> Result<()> {
         self.inventory.validate()?;
@@ -192,6 +209,18 @@ impl StateSpace {
         self.queue.validate()?;
         if self.representatives.len() != self.market_count() {
             return Err("market representatives do not cover the bins".into());
+        }
+        if self.observed_market_bins.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.observed_market_bins.iter().any(|bin| {
+                bin.imbalance >= self.imbalance.count()
+                    || bin.buy_rate >= self.buy_rate.count()
+                    || bin.sell_rate >= self.sell_rate.count()
+                    || bin.spread >= self.spread.count()
+            })
+            || (!self.observed_market_bins.is_empty()
+                && self.representatives.iter().any(|cell| cell.observations == 0))
+        {
+            return Err("invalid observed joint market bins".into());
         }
         for representative in &self.representatives {
             representative.validate()?;
@@ -212,26 +241,41 @@ impl StateSpace {
         Ok(())
     }
     pub fn market_count(&self) -> usize {
+        if !self.observed_market_bins.is_empty() {
+            return self.observed_market_bins.len();
+        }
         self.imbalance.count() * self.buy_rate.count() * self.sell_rate.count() * self.spread.count()
     }
     pub fn count(&self) -> usize {
         self.inventory.count() * self.market_count() * self.queue.count() * self.queue.count()
     }
     pub fn market_index(&self, imbalance: f64, buy_rate: f64, sell_rate: f64, spread_ticks: i64) -> Result<usize> {
-        let i = self.imbalance.bin(imbalance)?;
-        let b = self.buy_rate.bin(buy_rate)?;
-        let s = self.sell_rate.bin(sell_rate)?;
-        let p = self.spread.bin(spread_ticks as f64)?;
-        Ok(((i * self.buy_rate.count() + b) * self.sell_rate.count() + s) * self.spread.count() + p)
+        self.market_index_from_bins(MarketBins {
+            imbalance: self.imbalance.bin(imbalance)?,
+            buy_rate: self.buy_rate.bin(buy_rate)?,
+            sell_rate: self.sell_rate.bin(sell_rate)?,
+            spread: self.spread.bin(spread_ticks as f64)?,
+        })
     }
-    pub fn market_bins(&self, market: usize) -> (usize, usize, usize, usize) {
+    pub fn market_index_from_bins(&self, bin: MarketBins) -> Result<usize> {
+        if !self.observed_market_bins.is_empty() {
+            return self.observed_market_bins.binary_search(&bin)
+                .map_err(|_| format!("joint market bin {bin:?} has no observed support"));
+        }
+        Ok(((bin.imbalance * self.buy_rate.count() + bin.buy_rate)
+            * self.sell_rate.count() + bin.sell_rate) * self.spread.count() + bin.spread)
+    }
+    pub fn market_bins(&self, market: usize) -> MarketBins {
+        if !self.observed_market_bins.is_empty() {
+            return self.observed_market_bins[market];
+        }
         let p = market % self.spread.count();
         let rest = market / self.spread.count();
         let s = rest % self.sell_rate.count();
         let rest = rest / self.sell_rate.count();
         let b = rest % self.buy_rate.count();
         let i = rest / self.buy_rate.count();
-        (i, b, s, p)
+        MarketBins { imbalance: i, buy_rate: b, sell_rate: s, spread: p }
     }
     pub fn index(&self, state: &ReducedState) -> Result<usize> {
         let classes = self.queue.count();
@@ -268,7 +312,7 @@ impl StateSpace {
         side: i8,
         touch_ticks: i64,
         orders: impl IntoIterator<Item = (i64, Interval)>,
-    ) -> usize {
+    ) -> std::ops::RangeInclusive<usize> {
         let mut best: Option<(i64, Interval)> = None;
         for (price, ahead) in orders {
             let better = match best {
@@ -277,16 +321,23 @@ impl StateSpace {
             };
             if better {
                 best = Some((price, ahead));
+            } else if let Some((p, current)) = best.as_mut()
+                && price == *p
+            {
+                *current = Interval {
+                    lower: current.lower.min(ahead.lower),
+                    upper: current.upper.min(ahead.upper),
+                };
             }
         }
         match best {
-            None => QueueClasses::NONE,
+            None => QueueClasses::NONE..=QueueClasses::NONE,
             Some((price, ahead)) => {
                 let at_touch = (side > 0 && price >= touch_ticks) || (side < 0 && price <= touch_ticks);
                 if at_touch {
-                    self.queue.at_touch(ahead.midpoint())
+                    self.queue.at_touch(ahead.lower)..=self.queue.at_touch(ahead.upper)
                 } else {
-                    self.queue.behind()
+                    self.queue.behind()..=self.queue.behind()
                 }
             }
         }

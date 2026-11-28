@@ -155,12 +155,21 @@ fn records_with(
             "kind": "model_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
             "model_sha256": model.sha256().ok(), "model": model,
         })),
-        Event::InstallControl { snapshot, now_ns } => out.push(json!({
-            "kind": "control_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
-            "snapshot_sha256": snapshot.sha256().ok(), "model_sha256": snapshot.model_sha256,
-            "evidence_through": snapshot.evidence_through, "multipliers": snapshot.multipliers,
-            "eligibility": snapshot.eligibility, "gain": snapshot.gain,
-        })),
+        Event::InstallControl { snapshot, now_ns }
+        | Event::SwitchModel { snapshot, now_ns, .. } => {
+            if let Event::SwitchModel { model, .. } = event {
+                out.push(json!({
+                    "kind": "model_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
+                    "model_sha256": model.sha256().ok(), "model": model,
+                }));
+            }
+            out.push(json!({
+                "kind": "control_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
+                "snapshot_sha256": snapshot.sha256().ok(), "model_sha256": snapshot.model_sha256,
+                "evidence_through": snapshot.evidence_through, "multipliers": snapshot.multipliers,
+                "eligibility": snapshot.eligibility, "gain": snapshot.gain,
+            }));
+        }
         Event::RetireModel { reason, now_ns } => out.push(json!({
             "kind": "model_retired", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
             "reason": reason,
@@ -234,6 +243,17 @@ fn records_with(
                 if old.status != intent.status => (id, intent, None),
             _ => continue,
         };
+        let confirmation_receive_ns = match event {
+            Event::ReceiptObserved { receipt, receive_ns } if receipt.command_id == id => Some(*receive_ns),
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
+                if frame.source == "private/ORDER_TRADE_UPDATE"
+                    && frame.facts.iter().any(|fact| {
+                        matches!(fact, Fact::Receipt(receipt) if receipt.command_id == id)
+                            || matches!(fact, Fact::OrderTerminal { receipt: Some(receipt), .. }
+                                if receipt.command_id == id)
+                    }) => Some(frame.receive_ns),
+            _ => None,
+        };
         out.push(json!({
             "kind": "command",
             "seq": seq,
@@ -241,8 +261,16 @@ fn records_with(
             "command_id": id,
             "status": intent.status,
             "command": command,
+            "resolved_command": matches!(
+                intent.status,
+                crate::engine::CommandStatus::Confirmed
+                    | crate::engine::CommandStatus::Rejected
+                    | crate::engine::CommandStatus::Abandoned
+            ).then_some(&intent.command),
+            "receipt": intent.receipt,
             "certificate": intent.decision_certificate,
             "attempted_ns": intent.attempted_ns,
+            "confirmation_receive_ns": confirmation_receive_ns,
         }));
     }
     // Order records track changes to the order itself. A change confined to
@@ -251,7 +279,7 @@ fn records_with(
         let (id, order) = match change {
             DiffItem::Add(id, order) => (id, order),
             DiffItem::Update { old: (_, old), new: (id, order) }
-                if old.order != order.order => (id, order),
+                if old.order != order.order || old.generation != order.generation => (id, order),
             _ => continue,
         };
         out.push(json!({
@@ -314,7 +342,9 @@ fn fill_records(
         },
         "order_id": order_id,
         "trade": confirmed,
-        "order": after.orders.get(&order_id),
+        "order": after.orders.get(&order_id).or_else(|| before.orders.get(&order_id)),
+        "order_before": before.orders.get(&order_id),
+        "mark_before": before.official_mark,
         // The queue-ahead enclosure the belief held just before the fill:
         // the Learner's evidence for the FIFO service model.
         "belief_before": before.execution.orders.get(&order_id),

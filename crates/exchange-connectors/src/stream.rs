@@ -310,6 +310,7 @@ pub fn subscription_ended(v: &serde_json::Value) -> bool {
 /// One WebSocket of a worker session and its liveness clocks.
 struct Link {
     feed: network::Feed,
+    batch_receive_time: bool,
     last_message: Instant,
     last_ping: Instant,
     pending_since: Option<Instant>,
@@ -675,8 +676,9 @@ pub fn run_with_clock(
     let last_ns = Cell::new(0u64);
     let sampled_receive_ns = Cell::new(None);
     let receive_wall_ns = Cell::new(None);
-    // Strictly increasing so same-instant frames keep their wire order.
-    let clock = || -> Result<u64> {
+    // Trade batches preserve equal acquisition times. Their source sequence
+    // supplies wire order separately from the observation clock.
+    let clock = |batch_receive_time: bool| -> Result<u64> {
         let now = cli
             .base_ns
             .checked_add(
@@ -684,12 +686,13 @@ pub fn run_with_clock(
                     .map_err(|_| "stream clock overflow")?,
             )
             .ok_or("stream clock overflow")?;
-        let ns = now.max(
-            last_ns
-                .get()
-                .checked_add(1)
-                .ok_or("stream clock overflow")?,
-        );
+        let previous = last_ns.get();
+        let floor = if batch_receive_time {
+            previous
+        } else {
+            previous.checked_add(1).ok_or("stream clock overflow")?
+        };
+        let ns = now.max(floor);
         sampled_receive_ns.set(Some(now));
         receive_wall_ns.set(time.wall_time_ns());
         last_ns.set(ns);
@@ -810,6 +813,7 @@ pub fn run_with_clock(
                 network::register(&poll, &mut feed, mio::Token(index + 1))?;
                 links.push(Link {
                     feed,
+                    batch_receive_time: !private && path.contains("@aggTrade"),
                     last_message: time.now(),
                     last_ping: time.now(),
                     pending_since: None,
@@ -845,7 +849,7 @@ pub fn run_with_clock(
                     "public",
                     serde_json::from_slice(&snapshot.body).map_err(|_| "invalid snapshot")?,
                     Some(String::from_utf8(snapshot.body).map_err(|_| "invalid snapshot UTF-8")?),
-                    clock()?,
+                    clock(false)?,
                 )?;
             }
             if private {
@@ -855,7 +859,7 @@ pub fn run_with_clock(
                     "private_ready",
                     serde_json::json!({"authenticated":true}),
                     None,
-                    clock()?,
+                    clock(false)?,
                 )?;
             }
             let mut _subscriptions: BTreeSet<String> = BTreeSet::new();
@@ -934,7 +938,7 @@ pub fn run_with_clock(
                             Err(e) if network::pending(&e) => break,
                             Err(_) => return Err("websocket read failed".into()),
                         };
-                        let receive_ns = clock()?;
+                        let receive_ns = clock(link.batch_receive_time)?;
                         if let Some(inflight) = &options.inflight {
                             inflight.store(receive_ns.max(1), Ordering::SeqCst);
                         }
@@ -1054,7 +1058,7 @@ pub fn run_with_clock(
                     "disconnect",
                     serde_json::json!({"reason":reason}),
                     None,
-                    clock()?,
+                    clock(false)?,
                 )?;
                 // A compliance halt (WebSocket or REST) ends the worker at once.
                 if network::halt_notice().is_some() {

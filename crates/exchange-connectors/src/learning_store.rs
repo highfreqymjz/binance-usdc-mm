@@ -95,6 +95,12 @@ impl CoreBatch {
                             | "markout"
                             | "markout_unavailable"
                             | "learning_gap"
+                            | "public_trade_service"
+                            | "model_installed"
+                            | "control_installed"
+                            | "model_retired"
+                            | "market_degraded"
+                            | "market_recovered"
                             | "prediction_model"
                             | "prediction_frozen"
                             | "prediction_scored"
@@ -509,12 +515,21 @@ impl BatchReader {
 /// Bounded, read-only traversal of the retained learning archive. Each file is
 /// read only through its observed length; batch identity/lineage is checked
 /// before any semantic record is exposed. No pending index is trusted as data.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct RecordBookmark {
+    file: String,
+    start: u64,
+    end: u64,
+    sha256: String,
+}
+
 pub(crate) struct RecordReader {
     paths: std::vec::IntoIter<PathBuf>,
     current: Option<(PathBuf, segment::Reader, u64)>,
     records: std::vec::IntoIter<serde_json::Value>,
     batches: BatchReader,
     total_bytes: u64,
+    bookmark: Option<RecordBookmark>,
 }
 impl RecordReader {
     pub(crate) fn open(directory: &Path) -> Result<Self> {
@@ -525,7 +540,47 @@ impl RecordReader {
             records: Vec::new().into_iter(),
             batches: BatchReader::default(),
             total_bytes: 0,
+            bookmark: None,
         })
+    }
+    pub(crate) fn resume(
+        directory: &Path,
+        bookmark: &RecordBookmark,
+        watermark: &CoreWatermark,
+    ) -> Result<Self> {
+        let mut reader = Self::open(directory)?;
+        let path = reader.paths.by_ref()
+            .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(bookmark.file.as_str()))
+            .ok_or("learning bookmark segment is unavailable")?;
+        let mut segment = segment::Reader::open(&path)?;
+        if bookmark.end <= bookmark.start || bookmark.end > segment.logical_bytes {
+            return Err("learning bookmark outside the segment".into());
+        }
+        let skipped = std::io::copy(&mut segment.input.by_ref().take(bookmark.start), &mut std::io::sink())
+            .map_err(|e| e.to_string())?;
+        if skipped != bookmark.start {
+            return Err("learning segment shortened before the bookmark".into());
+        }
+        let mut line = Vec::new();
+        segment.input.by_ref().take(bookmark.end - bookmark.start)
+            .read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+        if line.len() as u64 != bookmark.end - bookmark.start || line.last() != Some(&b'\n') {
+            return Err("learning bookmark does not end at a batch boundary".into());
+        }
+        let batch: CoreBatch = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
+        batch.validate()?;
+        if &batch.through != watermark || batch.sha256 != bookmark.sha256 {
+            return Err("learning bookmark differs from the verified batch".into());
+        }
+        reader.batches.watermark = Some(batch.through);
+        reader.batches.last_sha256 = Some(batch.sha256);
+        reader.total_bytes = segment.stored_bytes;
+        reader.current = Some((path, segment, bookmark.end));
+        reader.bookmark = Some(bookmark.clone());
+        Ok(reader)
+    }
+    pub(crate) fn bookmark(&self) -> Option<&RecordBookmark> {
+        self.bookmark.as_ref()
     }
     pub(crate) fn watermark(&self) -> Option<&CoreWatermark> {
         self.batches.watermark.as_ref()
@@ -535,6 +590,16 @@ impl RecordReader {
             if let Some(record) = self.records.next() {
                 return Ok(Some(record));
             }
+            let Some((_, records)) = self.next_batch()? else {
+                return Ok(None);
+            };
+            self.records = records.into_iter();
+        }
+    }
+    /// Expose complete validated Core batches to checkpointed consumers.
+    /// A watermark may advance even if its batch contains no learning labels.
+    pub(crate) fn next_batch(&mut self) -> Result<Option<(CoreWatermark, Vec<serde_json::Value>)>> {
+        loop {
             if self.current.is_none() {
                 let Some(path) = self.paths.next() else {
                     return Ok(None);
@@ -565,13 +630,23 @@ impl RecordReader {
                 self.current = None;
                 continue;
             }
+            let start = *consumed;
             *consumed += n as u64;
             if line.last() != Some(&b'\n') {
                 return Err(format!("{}: torn learning evidence tail", path.display()));
             }
-            let batch = serde_json::from_slice(&line)
+            let batch: CoreBatch = serde_json::from_slice(&line)
                 .map_err(|e| format!("{}: invalid learning evidence: {e}", path.display()))?;
-            self.records = self.batches.records(batch)?.into_iter();
+            let bookmark = RecordBookmark {
+                file: path.file_name().and_then(|name| name.to_str()).ok_or("invalid learning filename")?.into(),
+                start,
+                end: *consumed,
+                sha256: batch.sha256.clone(),
+            };
+            let records = self.batches.records(batch)?;
+            self.bookmark = Some(bookmark);
+            let through = self.batches.watermark.as_ref().ok_or("missing learning batch watermark")?;
+            return Ok(Some((through.clone(), records)));
         }
     }
 }

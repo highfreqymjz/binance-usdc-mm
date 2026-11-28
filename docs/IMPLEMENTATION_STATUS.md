@@ -8,38 +8,44 @@
 
 | 范围 | 当前源码 | 待验收 |
 |---|---|---|
-| 公共市场 | 独立公共 Learner 从已提交 Core WAL 的聚合成交与盘口协变量预热并在线递推 QR-Hawkes（解析指数记忆、状态依赖 sigmoid 基线、深度失衡协变量、类别/几何尾部标记律）。预热在留出数据上与泊松基准比较并检查时间重标定；在线挑战者、现任与泊松参照在同一后续观测前瞻评分后晋升。连续时钟资格不足的收据结束覆盖段。检查点身份 `public-market-checkpoint-v12`，候选版本 14，窗口身份 `public-runs-v3`，发布文件 `public-committed.json`。Trader 的 `MarketState` 按模型律推进记忆、从规范盘口刷新协变量、在覆盖缺口降级，并在 `MarketRecovered` 后从静止重形成。 | 目标机上的持续前瞻评分、覆盖缺口恢复与资源占用；批次观测律仍未进入生产。 |
-| 自身执行 | `ExecutionBelief` 对活动订单和未决命令维护低维条件信念：按价扣除自身显示量后的前方外部深度区间、是否已在交易所静止、是否有在途命令。局部核用同价 FIFO 降维 S = A + r 推进成交。执行律的服务比例和激活延迟由控制 Learner 从真实尝试、确认、成交与终态识别，未达识别授权声明的样本数前保持 [0,1] 或声明上界区间。 | 真实账户上的服务比例与延迟识别、撤改竞态、部分成交与迟到回报。 |
-| 核与数值 | `control::kernel` 对一步随机步长算转移行：双侧标记 QR-Hawkes 首达（高斯–勒让德节点与误差包络）、无成交触价迁移危险率、复核期限截断、Funding 结算截断；每行携带概率与时长区间、各自身订单成交区间、标记变化与 §8.2 奖励向量。所有量用外向舍入的 `Interval` 包络，不枚举隐藏公共路径。 | 独立数值复核与真实行情上的有效区间覆盖率。 |
-| 经济控制 | 控制 Learner 从市场样本分位边界、授权库存网格和队列类别构造约化状态空间，按经验失衡转移和核的转移行组成嵌入链，用 Howard 策略迭代求解固定续策的向量平均收益与相对值，加终端修正，在冻结证据窗口上更新乘子，发布 `ControlSnapshot`（schema 3，含价值合同）及其资格四项与不可行标记。Trader 的 `select::decide` 在当前切面生成主动集并按 E[r − gτ + ΔH_T] 的标量化分值区间排序：下界超过基准上界才选中，否则 Unknown 或基准。`State::decide` 产出带证书的 `DecisionRecord`，`apply_decision` 复核序号、时钟、模型与快照身份、执行签名和期限后准备命令；增险命令要求快照资格或识别准入。Core 发送复验独立保留。 | 账户 Shadow 上的完整决策链、有效排序比例与 Unknown 原因分布；Real 识别与经营资格。 |
+| 公共市场 | 独立公共 Learner 从已提交 Core WAL 的聚合成交与盘口协变量预热并在线递推 QR-Hawkes（解析指数记忆、状态依赖 sigmoid 基线、深度失衡协变量、类别/几何尾部标记律）。预热和前瞻评分已使用覆盖区间的标记计数似然和空批次诊断。预热与泊松基准比较，前瞻同时比较冻结的现任参数与泊松参照。时钟倒退或排序修正的成交结束覆盖段。检查点身份 `public-market-checkpoint-v12`，候选版本 14，窗口身份 `public-runs-v3`，发布文件 `public-committed.json`。Trader 的 `MarketState` 按模型律推进记忆、从规范盘口刷新协变量、在覆盖缺口降级，并在 `MarketRecovered` 后从静止重形成。 | 目标机上的持续前瞻评分、覆盖缺口恢复与资源占用。局部控制核仍用连续首达预测，批次预测接线待完成。 |
+| 自身执行 | `ExecutionBelief` 跟踪活动订单、未决命令及公开档位给出的前方队列范围。局部核按同价 FIFO 推进成交。私有 Learner 按操作保留有真实收报时钟的确认延迟，记录缺少采集时刻的确认。经验分位数仅描述确认样本，物理生效的支持和前瞻覆盖尚未认证，执行律保持未识别。 | 真实账户上的服务比例与生效延迟识别、撤改竞态、部分成交与迟到回报。 |
+| 核与数值 | `control::kernel` 构造双侧标记 QR-Hawkes 首达、独立到达的触价通知、复核期限及 Funding 边界。公共数量律只有主动方和手数。在成交价格条件律可识别之前，同一聚合通知的自有成交只发生在某一个价位，并保留零成交分支。Learner 在有覆盖的挂钟区间计入全部触价通知。 | 真实样本的价位条件律、成交与触价通知的依赖、Markout 和有效区间覆盖率。 |
+| 经济控制 | 控制 Learner 构造约化状态空间和嵌入链，求解固定续策的向量价值，在冻结证据窗口上更新乘子，发布 `ControlSnapshot`（schema 6）。Trader 在共享首达时间和聚合成交数量分区内计算候选相对 Keep 的奖励及续值差。Trader 与后台续值均在每个公共事件格保留命令未生效和已生效两种可能；Trader 对改单另保留旧代际终止。`apply_decision` 复核模型与快照身份、时钟和执行签名，增险命令须满足快照资格或独立识别准入。 | 操作别生效时点和拒绝概率、部分成交后的代际接续、账户 Shadow 决策链待验。 |
 | 学习与发布 | Learner 两工作器同进程（`learner-evidence`）。控制 Learner 检查点 `control-learner-v1.json.gz`，发布 `control-model.json`（Model schema 1）与 `control-snapshot.json`，状态 `control-learner.json`，留存确认 `retention-v3.json`。Trader 每个生命周期 tick 核对合同指纹、授权终点与授权指纹后以 `InstallModel`/`InstallControl` 安装；模型故障锁存时在结清后 `RetireModel`。 | 目标机上的发布年龄、求解耗时、内存与 WAL 留存。 |
 | 恢复 | Core 状态版本 108：检查点与 WAL 恢复模型、快照、最近决策、记忆形成时刻、识别周期与账户义务。Learner 从持久水位继续消费。活动订单、待核账终态和未结命令索引从权威表派生。 | 当前格式的实际账户切换、故障恢复、交易所核账和耗时。 |
 | Real | 私有全量回报、TRADE_LITE 和历史成交回补把交易所 Maker 标记和成交时钟送入权威账本，同一成交身份只记一次。只读 `operating-report` 按两处平仓核账切面重算交易现金、Funding、合格 Maker 名义成交率、净利润率与净 Edge，识别单成交单列。真实发送受独立授权与 watchdog 保护。 | 三路交易所字段一致性、授权起点捕获与跨重启归集、真单识别、真实净财富。 |
 
 ## 当前实现
 
-Core 从权威表派生活动订单、待核账终态和未结命令索引。资金和敞口、盘口、主动集和保护撤单直接读取活动订单。账户恢复核对活动订单及未决发送，只有缺少交易所记录的待放置零成交订单需要检查历史委托证据。市场状态和执行信念在同一事务内随事实刷新。
+Core 从权威表派生活动订单、待核账终态和未结命令索引。订单事实按受影响的订单维护各价位自身显示量上界与双侧未结数量。未决改单保留旧价和新价的显示量上界，敞口只计算该订单一次。盘口与 Learner 共用显示量上界，敞口与占用保证金读取双侧合计。账户恢复核对活动订单及未决发送，只有缺少交易所记录的待放置零成交订单需要检查历史委托证据。市场状态和执行信念在同一事务内随事实刷新。
 
 决策路径：事件应用后，Session 在 `tick_model` 和事实触发点调用 `Engine::decide`。`control_inputs` 要求模型已安装、市场未降级、盘口与 Mark 在支持域声明的新鲜度内、记忆预热时长已过、价差与 Mark 在支持域内、库存为 lot 整数且在支持域内、官方费率可用；双边合法手数由 LOT_SIZE/MIN_NOTIONAL、支持域、授权净/总敞口和账户可用保证金共同给出（公共 Shadow 无账户时不设保证金上界）。候选评价失败的项目记入 `omissions`，请求余量不足的候选同样省略。决策证书只在持有发送授权且选中非基准候选时产生；增险候选在快照资格不允许经济动作时只有识别授权准入的最小合法量 Post 可以准备，并由实验预算预留。Keep 或 Unknown 时若独立风险检查拒绝活动单的可达敞口，按 `cancel_ttl_ns` 排定保护撤单。
 
-快照有效性：Trader 在 `decide` 前核对快照绑定已安装模型、经营授权指纹和有效期；超期后决策被拒绝，保护与核账继续。Learner 每次求解绑定当前 WAL 水位、市场律身份、执行律、授权与乘子，`CalibrationEvidence` 记录完整残差、插值半宽、覆盖观测数、已观察市场格数和收敛结论；未观察的市场格以观测最多的格替代并写入说明。
+Trader 在 `decide` 前核对已安装模型、经营授权指纹和有效期。Learner 仅为有市场、标记价和转移观测的约化市场格定义代表点。配对核在共享首达分区内查询两侧同一剩余时点的续值，保留共同服务量下的 FIFO 顺序。后继强度使用每行到达时间和扫单量区间，候选与续值求解均保留可能跨及的市场格。无观测后继触发拒绝。公开触价迁移在配对评价中使用外部盘口。队列不确定时保留可达成交状态，超过局部状态预算时记录遗漏。配对核的条件成交分布、动作对公共盘口的反馈、撤改生效与失败的条件律仍待接入。
 
-资格：`statistical_scope_valid` = 市场律已合格且执行律已识别；`operating_budget_valid` = 最近完成窗口未连续超过授权次数低于底线；`model_risk_valid` = Kolmogorov 损失触及界 g_R·剩余时长/B² ≤ ρ_max；`snapshot_valid` = 求解收敛。四项同时为真才允许经济动作。
+普通经济动作需要四项快照资格。有限期损失触及概率目前为 Unknown，`model_risk_valid` 关闭。长期平均库存风险和有限期限价值合同的零 `gain` 均不提供有限期亏损上界。
+
+控制 Learner 按已校验的 Core 学习批次推进水位，消费真实 Maker 成交的 1、10、60、300 秒标记价。记录关联订单世代和原始决策证书，要求可核验的成交时间、成交前标记价及已知费用。持久统计按方向和期限汇总成交量、标记价变动、毛 Edge 和费用。另按权威账本记录建仓至平仓的时长、已知费用下的净交易现金变化，以及重启、时钟中断或仓位跨零时的删失。条件联合核与前瞻校准仍待接入。
+
+有限期价值按时间层和完整约化状态发布，保留双方队列类别。无法赋予条件概率的成交后继保留为多个可行转移，有限期近似计算各转移的续值范围并记录误差估计。平均收益求解要求已识别的后继权重。有限期离散化精度和实际处置成本仍待验证。
 
 公共 Shadow 没有官方费率：Learner 发布模型但拒绝求解快照（`contract lacks a fee schedule`），Trader 决策以拒绝计数。账户 Shadow 具备费率与保证金事实，才能验证完整决策链。
+
+2026 年 11 月 28 日在东京启动已有的公共实例 `binance-BTCUSDC-shadow-b18` 及其 Learner。运行中的不可变发布对应源码 `95f9b1b6457d2a133e609b5b4e4727b357a6b0c2`。实例配置关闭私有流、执行、控制 socket 和所有交易所执行能力。20 秒状态采样中事实序号从 1,268,693 增至 1,296,850，两次盘口均有效且公共源齐全。两次均记录 `public_ingress_overload`、`model_observation_unsupported` 和 `reconciliation_required`。旧版状态 socket 缺少完整验收使用的 `runtime` 字段，本次公共验收仍为 NotVerified。
 
 ### 2026-11-28 设计细化的落地
 
 | 条目 | 源码 | 状态 |
 |---|---|---|
-| §4 成交与深度共用潜在服务量 | `ExecutionBelief::observe_trade` 只按服务比例收紧前方区间，`condition` 以显示深度作上界，两者不相加 | 已实现，NotVerified |
+| §4 成交与深度共用潜在服务量 | 以当前原始公开档位作为显示量上界。异步私有回报无法确认该档位是否含自己的挂单，前方队列区间因此保留公开总量。无覆盖时为未知。成交和深度不重复扣减，跨队列类别的区间保留所有可达类别。 | 命令生效时的队列与联合条件模型待完成 |
 | §6 结构成交危险率修正 λ_F = λ_F^struct·e^δ | `ExecutionLaw.fill_log_correction`（截距项，n/(n+n₀) 收缩，delta-method 区间）；`kernel::tilt_fill_cells` 在同一扫单内倾斜成交格并守恒 | 已实现，NotVerified |
 | §9 误差放大界、连通性、库存退出时间 | `solve::reference_hitting_steps`、`expected_seconds_to`；`CalibrationEvidence.error_amplification/reference_reachable/inventory_exit_seconds`；相对值半宽 = 残差 × 放大 | 已实现，NotVerified |
 | §9 有限期限价值合同 | `ValueContract::FiniteHorizon`、`solve::finite_horizon`；参考不可达或不收敛时发布，`gain` 为零 | 已实现，NotVerified |
 | §9 归一化乘子与 OperatingConstraintInfeasible | 乘子按 Proj_D(λ+ηe/√(v+ε)) 更新，记录信号尺度与饱和；饱和且连续违反 → `constraint_infeasible` | 已实现，NotVerified |
-| §11 识别信息增益 | 无资格且识别授权有效时主动集为最小合法量 Post，按成交概率的 Bernoulli 熵选择 | 已实现（低维近似），NotVerified |
+| §11 识别信息增益 | 对最小合法手数 Post 重新评价成交参数扰动，按可分辨的成交概率变化评分 | 有限差分近似，NotVerified |
 | §11 记忆复用 | `State.carried_memory`：退役 epoch 的记忆在基底、标记映射、通道身份一致时随下一模型复用 | 已实现，NotVerified |
-| §12 异步 WAL 回执再复验、保护计划复用、过载合并 | 普通命令的 Attempt 仍在写者线程同步提交后发送；无预持久化保护计划；无同档合并 | 未实现 |
+| §12 异步 WAL 回执再复验、保护计划复用、过载合并 | 增险 Attempt 通过 Core WAL 异步持久化，发送 worker 在 durable 回执前保持暂停，回执后由 Driver 按当前账本、健康、授权和请求资源复验。持久化期间暂停检查点、学习发布、归档和状态推进，保护命令继续逐命令同步持久化。保护计划复用与同档最终状态合并仍未接入。 | 异步回执已接通，NotVerified |
 | §14.1 自成交与资本收益 | 主动集拒绝跨越自身对手单的价位；`operating-report` 剔除自成交、报告资本占用均值与单位时间资本收益 | 已实现，NotVerified |
 | §1/§3.4 可选 BTCUSDT BBO | 未接线 | 未实现（可选） |
 
@@ -49,7 +55,7 @@ Core 从权威表派生活动订单、待核账终态和未结命令索引。资
 |---|---|
 | Core 状态 | `STATE_VERSION` 108 |
 | 模型 | `Model` schema 1；SHA-256 由合同指纹、市场律、执行律、支持域、T、构建水位计算 |
-| 控制快照 | `ControlSnapshot` schema 3（含 `contract`、误差放大、连通性、库存退出时间、`constraint_infeasible`） |
+| 控制快照 | `ControlSnapshot` schema 6（联合市场格、同价聚合成交核、`contract`、误差放大、连通性、库存退出时间、`constraint_infeasible`） |
 | 控制 Learner 检查点 | `control-learner-v1.json.gz`；合同指纹 `("control-learner-v1", policy, binding)` |
 | 公共 Learner | 检查点 `public-market-checkpoint-v12`、状态 `public-state-v6.json.gz`、候选版本 14、窗口 `public-runs-v3` |
 | 运行日志 | `decision_taken`、`decision_candidate`、`decision_refused`、`operational_rates`（events/decisions/chosen/unknown/refusals/sends/fills） |
@@ -65,6 +71,7 @@ Core 从权威表派生活动订单、待核账终态和未结命令索引。资
 - WAL 归档按两个 Learner 报告的水位限制，从最旧合格段开始迁移。事故配额诊断与写入器共用活动目录统计；已封口事故可归档。目标机须核对中断恢复、提前封口、配额回收和文件系统总占用。
 - Shadow 逐次决策写入有界异步运行日志，观察窗口单独报告日志丢弃。目标机仍需核对日志轮转、诊断过大和决策耗时分位。
 - 控制 Learner 的市场样本水库、状态空间大小、求解轮数与耗时、发布年龄和内存在目标机待测。
+- 控制 Learner 通过已验证批次书签恢复私有学习，并保留有界的执行样本。约化转移按市场格复用，分箱、执行参数或该格输入改变时重新计算。增量矩阵求解和长期归档回收仍待接入。
 
 ## Issue 跟踪
 
