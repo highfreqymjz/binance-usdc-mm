@@ -293,7 +293,17 @@ impl DecisionJob {
             return DecisionResult::Real { sequence, result };
         };
         DecisionResult::Shadow(valuation.and_then(|(artifact, artifact_hash, valuation)| {
-            let (proposal, elapsed_ns, stages) = match valuation.and_then(|(_, sample)| sample) {
+            let sample = valuation.and_then(|(delivered, sample)| {
+                let sample = sample?;
+                if let Ok(proposal) = &sample.proposal {
+                    self.state.check_economic_proposal(proposal, &delivered, !shadow.account_observation)
+                        .map_err(|reason| crate::model_lifecycle::learner::economic_value::transport_deadline(
+                            "verify response", &reason,
+                        ))?;
+                }
+                Ok(sample)
+            });
+            let (proposal, elapsed_ns, stages) = match sample {
                 Ok(sample) => (sample.proposal, sample.elapsed_ns, sample.stages),
                 Err(reason) => (
                     Err(reason),

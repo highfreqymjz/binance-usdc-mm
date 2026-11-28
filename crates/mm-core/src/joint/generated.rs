@@ -3023,14 +3023,7 @@ pub fn program(g: &Generator, law: &MarketLaw, calibration_version: &str) -> Res
         &joint.terminal_target_receipts,
         &joint.amend_cancellation,
     ))?;
-    let memory_basis_sha256 = fingerprint(&(
-        &observed_hawkes.beta,
-        observed_hawkes
-            .channels
-            .iter()
-            .map(|c| (c.kind, c.mark_scale))
-            .collect::<Vec<_>>(),
-    ))?;
+    let memory_basis_sha256 = observed_hawkes.memory_basis_fingerprint()?;
     let mut seed = joint.seed.clone();
     seed.known_mode = *seed_map
         .get(seed.known_mode)

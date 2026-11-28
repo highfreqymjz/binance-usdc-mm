@@ -452,10 +452,7 @@ fn require_non_hawkes_field(value: &Affine) -> Result<()> {
 impl Model {
     /// Every flow decays each Hawkes memory coordinate under the beta of
     /// the intensity basis that reads it, with no other drift or noise.
-    fn check_memory_dynamics(
-        &self,
-        axes: &[(usize, f64)],
-    ) -> Result<()> {
+    fn check_memory_dynamics(&self, axes: &[(usize, f64)]) -> Result<()> {
         for mode in &self.modes {
             for flow in &mode.flows {
                 for &(axis, beta) in axes {
@@ -2077,14 +2074,10 @@ impl JointLaw {
                 if (mass - 1.0).abs() > 1e-10 { return Err("incomplete public FIFO mark law".into()); }
             }
             let (parameters, axes) = common_source.ok_or("missing public FIFO memory basis")?;
-            let basis = super::controller::fingerprint(&(
-                &parameters.beta,
-                parameters.channels.iter().map(|source| (source.kind, source.mark_scale))
-                    .collect::<Vec<_>>(),
-            ))?;
+            let basis = parameters.memory_basis_fingerprint()?;
             for hypothesis in &model.hypotheses {
                 if !hypothesis.memory_axes.is_empty()
-                    && (hypothesis.memory_axes.as_slice() != axes
+                    && (hypothesis.memory_axes.as_slice() != axes.as_slice()
                         || hypothesis.memory_basis_sha256 != basis)
                 {
                     return Err("joint hypothesis Hawkes memory basis does not match the FIFO intensity law".into());

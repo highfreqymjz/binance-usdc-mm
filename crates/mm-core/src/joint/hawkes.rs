@@ -418,6 +418,11 @@ pub struct Parameters {
     pub channels: Vec<Channel>,
 }
 impl Parameters {
+    pub(super) fn memory_basis_fingerprint(&self) -> Result<String> {
+        let basis = MemoryBasis::of(self);
+        super::controller::fingerprint(&(&basis.beta, &basis.channels))
+    }
+
     pub fn validate(&self, margin: f64, iterations: usize) -> Result<()> {
         let n = self.channels.len();
         if n == 0

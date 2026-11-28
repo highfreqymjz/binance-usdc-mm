@@ -116,10 +116,6 @@ impl Client {
                     let (answer_key, sample): (String, Sample) = decode_control(&file, self.maximum_response_bytes)
                         .map_err(|reason| transport_deadline("read response", &reason))?;
                     if answer_key == key {
-                        if let Ok(proposal) = &sample.proposal {
-                            state.check_economic_proposal(proposal, delivered, observation_only)
-                                .map_err(|reason| transport_deadline("verify response", &reason))?;
-                        }
                         return Ok(sample);
                     }
                     // Publication replaces the file atomically. Keeping the
@@ -307,6 +303,6 @@ fn evaluate(state: &State, request: &Request) -> Result<Proposal> {
     state.evaluate_continuous(&delivered, request.observation_only)
 }
 
-fn transport_deadline(operation: &str, reason: &str) -> String {
+pub(crate) fn transport_deadline(operation: &str, reason: &str) -> String {
     format!("{}: economic Learner could not {operation}: {reason}", qvi::COMPUTE_DEADLINE)
 }

@@ -6344,9 +6344,14 @@ impl State {
         result: Result<crate::joint::qvi_runtime::Proposal>,
     ) -> Result<AssessedDecision> {
         let now_ns = delivered.received_ns;
+        let result = result.and_then(|proposal| {
+            self.check_economic_proposal(&proposal, &delivered, false).map_err(|reason| {
+                format!("{}: economic Learner could not verify response: {reason}", crate::joint::qvi::COMPUTE_DEADLINE)
+            })?;
+            Ok(proposal)
+        });
         let event = match result {
             Ok(proposal) => {
-                self.check_economic_proposal(&proposal, &delivered, false)?;
                 if proposal.readiness.admits_send() {
                     Event::ContinuousDecision { proposal: Box::new(proposal), delivered }
                 } else {
