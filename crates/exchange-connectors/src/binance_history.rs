@@ -29,7 +29,10 @@ pub struct FundingPager {
     pub complete: bool,
     pub evidence_hashes: Vec<String>,
     next_start_ms: u64,
-    seen: BTreeMap<String, String>,
+    /// Identities at `next_start_ms`, the only rows that can overlap the
+    /// following inclusive page. Retaining the whole interval would make a
+    /// bounded page cursor consume memory in proportion to history length.
+    boundary: BTreeMap<String, String>,
 }
 
 impl FundingPager {
@@ -52,7 +55,7 @@ impl FundingPager {
             complete: false,
             evidence_hashes: vec![],
             next_start_ms: since_ms,
-            seen: BTreeMap::new(),
+            boundary: BTreeMap::new(),
         })
     }
 
@@ -89,6 +92,7 @@ impl FundingPager {
 
         let mut next = self.clone();
         let mut output = Vec::new();
+        let mut page_identities = BTreeMap::new();
         let mut previous_time = None;
         let mut last_time = None;
         for row in rows {
@@ -120,14 +124,23 @@ impl FundingPager {
                     .map_err(|error| error.to_string())?
                     .as_bytes(),
             );
-            if let Some(previous) = next.seen.get(&identity) {
+            if let Some(previous) = page_identities.get(&identity) {
                 if previous != &digest {
                     return Err("conflicting funding history identity".into());
                 }
-            } else {
-                next.seen.insert(identity, digest);
-                output.push(row.clone());
+                continue;
             }
+            if funding_time == self.next_start_ms
+                && let Some(previous) = self.boundary.get(&identity)
+            {
+                if previous != &digest {
+                    return Err("conflicting funding history identity".into());
+                }
+                page_identities.insert(identity, digest);
+                continue;
+            }
+            page_identities.insert(identity, digest);
+            output.push(row.clone());
         }
 
         next.pages += 1;
@@ -136,12 +149,15 @@ impl FundingPager {
             next.complete = true;
         } else {
             let last_time = last_time.ok_or("full funding page has no rows")?;
-            if last_time < self.next_start_ms
-                || (output.is_empty() && last_time == self.next_start_ms)
-            {
+            if last_time <= self.next_start_ms {
                 return Err("funding history pagination made no progress".into());
             }
             next.next_start_ms = last_time;
+            next.boundary = page_identities
+                .into_iter()
+                .filter(|(identity, _)| identity.split(':').nth(1)
+                    .and_then(|time| time.parse::<u64>().ok()) == Some(last_time))
+                .collect();
         }
         *self = next;
         Ok(output)
