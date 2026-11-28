@@ -9,6 +9,7 @@
 pub mod execution;
 pub mod fill;
 pub mod interval;
+pub mod inventory;
 pub mod kernel;
 pub mod market;
 pub mod model;

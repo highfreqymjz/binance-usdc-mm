@@ -28,7 +28,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 116;
+pub const STATE_VERSION: u32 = 117;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -2390,6 +2390,7 @@ impl State {
             let control = self.economic_control(now_ns)?;
             crate::control::select::decide(&inputs, model, crate::control::select::EconomicInputs {
                 continuation: &control.continuation,
+                inventory_values: &control.inventory_values,
                 constraints: &control.constraints,
                 basis_sha256: control.sha256()?,
                 review_seconds: control.review_seconds,

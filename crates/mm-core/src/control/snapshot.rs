@@ -1,13 +1,14 @@
 //! Immutable operating evidence, prices of constraints and local continuation
 //! bounds. The publication carries no policy table or candidate decision.
 use super::interval::Interval;
+use super::inventory::{InventoryPolicy, InventoryValues};
 use super::kernel::KernelOrder;
 use super::model::{Watermark, is_sha256};
 use super::reward::{OperatingConstraints, ValueVector};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 12;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 13;
 
 /// Bounds on all components attributable to one lot under the continuation
 /// policy, conditional on the full successor state anywhere in the certified
@@ -42,7 +43,8 @@ impl ContinuationLotBounds {
 /// ordinary requests through T, then hand off to the mandate's disposal policy.
 /// The vector bounds cover joint execution, Funding, running risk, capital and
 /// disposal under that policy, including the error and uncovered-path bounds.
-/// The four exposures are attribution coordinates of one joint policy value.
+/// Inventory uses the reference-policy generator. Order bounds are residuals
+/// after accounting for its inventory value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalContinuation {
@@ -54,8 +56,7 @@ pub struct LocalContinuation {
     pub maximum_remaining_seconds: f64,
     pub maximum_gross_lots: u32,
     pub mark_variance_ticks2_per_second: Interval,
-    pub long_inventory: ContinuationLotBounds,
-    pub short_inventory: ContinuationLotBounds,
+    pub inventory_policy: InventoryPolicy,
     pub resting_bid: ContinuationLotBounds,
     pub resting_ask: ContinuationLotBounds,
     /// Total policy value from the action cut, excluding the initial request.
@@ -82,7 +83,8 @@ impl LocalContinuation {
         {
             return Err("invalid local continuation evidence".into());
         }
-        for bounds in [&self.long_inventory, &self.short_inventory, &self.resting_bid, &self.resting_ask] {
+        self.inventory_policy.validate()?;
+        for bounds in [&self.resting_bid, &self.resting_ask] {
             bounds.validate()?;
         }
         for bounds in [self.pending_command.as_ref(), self.uncovered_command.as_ref()].into_iter().flatten() {
@@ -142,6 +144,7 @@ impl LocalContinuation {
 
     pub(super) fn evaluate(
         &self,
+        inventory_values: &InventoryValues,
         inventory: i64,
         resting_lots: [u64; 2],
         remaining: Interval,
@@ -158,9 +161,9 @@ impl LocalContinuation {
         if gross > u64::from(self.maximum_gross_lots) {
             return Err("Unknown: successor gross exposure outside local continuation evidence".into());
         }
-        let bounds = [&self.long_inventory, &self.short_inventory, &self.resting_bid, &self.resting_ask];
-        let mut value = ValueVector::zero();
-        for (lots, bound) in lots.into_iter().zip(bounds).filter(|(lots, _)| *lots > 0) {
+        let bounds = [&self.resting_bid, &self.resting_ask];
+        let mut value = inventory_values.evaluate(inventory, remaining)?;
+        for (lots, bound) in resting_lots.into_iter().zip(bounds).filter(|(lots, _)| *lots > 0) {
             let mut per_lot = bound.per_second.scale(remaining)?.add(&bound.disposal)?;
             if remaining.upper > 0.0 {
                 let jumps = if remaining.lower > 0.0 {
@@ -228,6 +231,7 @@ pub struct ControlSnapshot {
     pub evidence_through: Watermark,
     pub review_seconds: f64,
     pub continuation: LocalContinuation,
+    pub inventory_values: InventoryValues,
     pub constraints: OperatingConstraints,
     pub eligibility: OperatingEligibility,
 }
@@ -275,6 +279,7 @@ impl ControlSnapshot {
             return Err("control snapshot risk eligibility disagrees with its evidence".into());
         }
         self.continuation.validate()?;
+        self.inventory_values.validate(&self.continuation.inventory_policy, self.continuation.maximum_remaining_seconds)?;
         if !self.continuation.applies(
             &self.continuation.market_parameters_sha256, self.expires_ns, self.published_at_ns,
         ) || self.valid_until_ns > self.continuation.valid_until_ns

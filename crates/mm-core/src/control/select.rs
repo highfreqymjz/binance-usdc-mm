@@ -558,6 +558,7 @@ fn command_transition(inputs: &ControlInputs<'_>, candidate: &Candidate) -> Resu
 /// Inputs from the installed economic publication needed at this cut.
 pub(crate) struct EconomicInputs<'a> {
     pub continuation: &'a LocalContinuation,
+    pub inventory_values: &'a super::inventory::InventoryValues,
     pub constraints: &'a OperatingConstraints,
     pub basis_sha256: String,
     pub review_seconds: f64,
@@ -663,7 +664,7 @@ pub(crate) fn decide(
             let side = if fill < 0 { 1 } else { 0 };
             residual[side] = residual[side].checked_sub(fill.unsigned_abs())
                 .ok_or("fill exceeds resting quantity")?;
-            continuation.evaluate(inventory, residual, remaining)
+            continuation.evaluate(economic.inventory_values, inventory, residual, remaining)
         };
         let mut value = at_fill(minimum_fill)?;
         if maximum_fill != minimum_fill {
@@ -756,7 +757,7 @@ pub(crate) fn decide(
                                 continue;
                             }
                             let resting = resting_lots(orders, model.support.maximum_order_lots)?;
-                            let value = continuation.evaluate(probe.inventory_lots, resting, remaining)?;
+                            let value = continuation.evaluate(economic.inventory_values, probe.inventory_lots, resting, remaining)?;
                             branches.push((probability, cut_reward.add(&value)?.sub(keep)?));
                             fills.push((probability, no_fill));
                         }
@@ -792,7 +793,7 @@ pub(crate) fn decide(
                                     &probe, fill_order, fill.shape.lots, elapsed_support,
                                     fee_rate, fill.fee_rounding_scale,
                                 )?;
-                                reward.add(&continuation.evaluate(inventory, resting, remaining)?)?.sub(keep)?
+                                reward.add(&continuation.evaluate(economic.inventory_values, inventory, resting, remaining)?)?.sub(keep)?
                             } else {
                                 path_bound.sub(keep)?
                             };

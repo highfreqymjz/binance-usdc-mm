@@ -2467,7 +2467,22 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                                 || &previous.continuation != continuation
                                 || previous.valid_until_ns != valid_until_ns))
                 });
-                if refresh && m.evidence_covered_by(&evidence_through) {
+                let inventory_values = if refresh && m.evidence_covered_by(&evidence_through) {
+                    if let Some(prior) = last_snapshot.filter(|prior| &prior.continuation == continuation) {
+                        Some(prior.inventory_values.clone())
+                    } else {
+                        match continuation.inventory_policy.solve(continuation.maximum_remaining_seconds) {
+                            Ok(values) => Some(values),
+                            Err(reason) => {
+                                current.last_refusal = Some(format!("inventory continuation: {reason}"));
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(inventory_values) = inventory_values {
                     snapshot = Some(ControlSnapshot {
                         sha256_cache: Default::default(),
                         schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -2479,15 +2494,16 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         evidence_through,
                         review_seconds: authorization.review_seconds,
                         continuation: continuation.clone(),
+                        inventory_values,
                         constraints,
                         eligibility,
                     });
                 }
-                current.last_refusal = if snapshot.is_some() {
-                    eligibility.refusal().map(str::to_owned)
-                } else {
-                    Some("Unknown: the local operating evidence cut does not cover the model evidence".into())
-                };
+                if snapshot.is_some() {
+                    current.last_refusal = eligibility.refusal().map(str::to_owned);
+                } else if !m.evidence_covered_by(&evidence_through) {
+                    current.last_refusal = Some("Unknown: the local operating evidence cut does not cover the model evidence".into());
+                }
             } else {
                 snapshot = None;
                 if authorization.is_some() {
