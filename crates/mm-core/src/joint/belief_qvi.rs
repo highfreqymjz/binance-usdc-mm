@@ -6224,101 +6224,95 @@ impl JointKernel<'_> {
         }
         Ok(groups)
     }
-    /// Point intensities of own-order receipts and directly observed marks.
-    fn predicted_emissions<'b>(
+    /// Point intensities of all marked first arrivals from one unit branch.
+    fn first_arrival_emissions(
         &self,
-        branches: impl IntoIterator<Item = &'b JointBranch>,
+        branch: &JointBranch,
         flow: &str,
-    ) -> Result<MarkedArrivals> {
+        time: f64,
+    ) -> Result<(MarkedArrivals, f64, f64)> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::Emissions);
         let mut groups = MarkedArrivals::new();
-        let emit_other = |branch: &JointBranch,
-                          groups: &mut MarkedArrivals|
-         -> Result<()> {
-            for (k, pending) in branch.pending.iter().enumerate() {
-                for arrival in private_arrivals(self.law, pending)? {
-                    let Some(mut next) = self.model.joint_reweight(branch, &arrival.rates)? else {
-                        continue;
+        for (k, pending) in branch.pending.iter().enumerate() {
+            for arrival in private_arrivals(self.law, pending)? {
+                let Some(mut next) = self.model.joint_reweight(branch, &arrival.rates)? else {
+                    continue;
+                };
+                let completion = if arrival.completion {
+                    let terminal = pending
+                        .completion
+                        .as_ref()
+                        .ok_or("completion state absent")?;
+                    let label = &pending.event.delivery_mark()
+                        .completion
+                        .ok_or("completion law absent")?
+                        .label;
+                    next.pending[k]
+                        .completion
+                        .as_mut()
+                        .ok_or("completion state absent")?
+                        .received = true;
+                    Some((
+                        label.clone(),
+                        terminal.total_atoms,
+                        terminal.filled_atoms,
+                        terminal.queried,
+                    ))
+                } else {
+                    None
+                };
+                let key = if let Some(l) = arrival.leg {
+                    let fill = &pending.fills[l];
+                    let remaining = remaining_fill_atoms(fill)?;
+                    let confirmed_delivery = if fill.reconciliations.is_empty() { None }
+                    else if fill.reconciliations.len() == 1 && fill.lost_atoms == 0
+                        && fill.reconciliations[0].quantity_atoms == remaining {
+                        Some(&fill.reconciliations[0])
+                    } else {
+                        return Err("predicted queried-fill arrivals lack an identified trade allocation law".into());
                     };
-                    let completion = if arrival.completion {
-                        let terminal = pending
+                    if confirmed_delivery.is_some_and(|r| r.quantity_atoms != arrival.quantity_atoms) {
+                        return Err("queried trade quantity conflicts with predicted notification support".into());
+                    }
+                    next.pending[k].fills[l].delivered_atoms += arrival.quantity_atoms;
+                    if let Some(record) = confirmed_delivery {
+                        next.pending[k].fills[l].reconciliations.clear();
+                        next.pending[k].fills[l].deliveries.push(record.clone());
+                    }
+                    serde_json::to_string(&(
+                        if confirmed_delivery.is_some() { "private-confirmed" } else { "private" },
+                        &fill.order, arrival.quantity_atoms, fill.price_offset_atoms, completion,
+                    ))
+                } else {
+                    let terminal = pending.completion.as_ref().ok_or("completion state absent")?;
+                    serde_json::to_string(&("completion", &terminal.order, completion))
+                }.map_err(|e| e.to_string())?;
+                if arrival.completion && !pending.completion.as_ref().is_some_and(|c| c.queried)
+                {
+                    next.confirm_completion_command(
+                        self.law,
+                        pending.event.delivery_mark().completion.ok_or("terminal contract absent")?,
+                        &pending
                             .completion
                             .as_ref()
-                            .ok_or("completion state absent")?;
-                        let label = &pending.event.delivery_mark()
-                            .completion
-                            .ok_or("completion law absent")?
-                            .label;
-                        next.pending[k]
-                            .completion
-                            .as_mut()
-                            .ok_or("completion state absent")?
-                            .received = true;
-                        Some((
-                            label.clone(),
-                            terminal.total_atoms,
-                            terminal.filled_atoms,
-                            terminal.queried,
-                        ))
-                    } else {
-                        None
-                    };
-                    let key = if let Some(l) = arrival.leg {
-                        let fill = &pending.fills[l];
-                        let remaining = remaining_fill_atoms(fill)?;
-                        let confirmed_delivery = if fill.reconciliations.is_empty() { None }
-                        else if fill.reconciliations.len() == 1 && fill.lost_atoms == 0
-                            && fill.reconciliations[0].quantity_atoms == remaining {
-                            Some(&fill.reconciliations[0])
-                        } else {
-                            return Err("predicted queried-fill arrivals lack an identified trade allocation law".into());
-                        };
-                        if confirmed_delivery.is_some_and(|r| r.quantity_atoms != arrival.quantity_atoms) {
-                            return Err("queried trade quantity conflicts with predicted notification support".into());
-                        }
-                        next.pending[k].fills[l].delivered_atoms += arrival.quantity_atoms;
-                        if let Some(record) = confirmed_delivery {
-                            next.pending[k].fills[l].reconciliations.clear();
-                            next.pending[k].fills[l].deliveries.push(record.clone());
-                        }
-                        serde_json::to_string(&(
-                            if confirmed_delivery.is_some() { "private-confirmed" } else { "private" },
-                            &fill.order, arrival.quantity_atoms, fill.price_offset_atoms, completion,
-                        ))
-                    } else {
-                        let terminal = pending.completion.as_ref().ok_or("completion state absent")?;
-                        serde_json::to_string(&("completion", &terminal.order, completion))
-                    }.map_err(|e| e.to_string())?;
-                    if arrival.completion && !pending.completion.as_ref().is_some_and(|c| c.queried)
-                    {
-                        next.confirm_completion_command(
-                            self.law,
-                            pending.event.delivery_mark().completion.ok_or("terminal contract absent")?,
-                            &pending
-                                .completion
-                                .as_ref()
-                                .ok_or("completion absent")?
-                                .order,
-                        )?;
-                    }
-                    next.pending.retain(pending_notification_unresolved);
-                    groups.entry(ArrivalMark::Other(key)).or_default().push(next);
+                            .ok_or("completion absent")?
+                            .order,
+                    )?;
                 }
+                next.pending.retain(pending_notification_unresolved);
+                groups.entry(ArrivalMark::Other(key)).or_default().push(next);
             }
-            self.model
-                .immediate_emissions(self.law, branch, flow, None, |label, next, _| {
-                    groups
-                        .entry(ArrivalMark::Other(format!("other:{label}")))
-                        .or_default()
-                        .push(next);
-                    Ok(())
-                })?;
-            Ok(())
-        };
-        for branch in branches {
-            emit_other(branch, &mut groups)?;
         }
-        Ok(groups)
+        self.model
+            .immediate_emissions(self.law, branch, flow, None, |label, next, _| {
+                groups
+                    .entry(ArrivalMark::Other(format!("other:{label}")))
+                    .or_default()
+                    .push(next);
+                Ok(())
+            })?;
+        let (escape, approximation) = self.observed_sweep_arrivals(branch, flow, time, &mut groups)?;
+        Ok((groups, escape, approximation))
     }
     /// Apply the named intervention to the observable joint posterior.
     pub(super) fn intervention_successor(
@@ -7097,9 +7091,7 @@ impl JointKernel<'_> {
                             let (marks, escape_rate, approximation_rate) = match notification_rows.entry(key) {
                                 std::collections::hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
                                 std::collections::hash_map::Entry::Vacant(entry) => {
-                                    let mut rows = self.predicted_emissions(std::iter::once(&unit), flow)?;
-                                    let (escape, approximation) = self.observed_sweep_arrivals(&unit, flow, current.time, &mut rows)?;
-                                    generated = (rows, escape, approximation);
+                                    generated = self.first_arrival_emissions(&unit, flow, current.time)?;
                                     if cache_room { &*entry.insert(generated) } else { &generated }
                                 }
                             };

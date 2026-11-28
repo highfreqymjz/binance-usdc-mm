@@ -1317,6 +1317,25 @@ impl Proposal {
             graph.check_observable_graph(artifact.joint.options.end, |time| {
                 artifact.model_deadline_ns(time)
             })?;
+            let review_seconds = candidate.review_seconds;
+            let review_time = (root.model_time + review_seconds)
+                .min(artifact.decision_window_end(root.model_time)?);
+            if !review_seconds.is_finite() || review_seconds <= 0.0
+                || review_time != self.decision.next_review
+                || root.successors.iter().any(|edge| edge.duration > review_seconds
+                    || (root.first_arrival_law == Some(qvi::FirstArrivalLaw::ExactTimer)
+                        && edge.duration != review_seconds))
+            {
+                return Err("selected continuation differs from the proposed review clock".into());
+            }
+            let root_maker = (!root.value.maker_bound_unresolved).then_some(root.value.maker_notional);
+            if candidate.modeled_maker_notional != root.value.maker_notional
+                || candidate.represented_maker_notional != root_maker
+                || candidate.represented_path_risk != root.value.hard_breach
+                || candidate.represented_loss_touch != root.value.loss_touch
+            {
+                return Err("selected continuation differs from its reported root values".into());
+            }
             if root.model_time != self.decision.time
                 || root.action.as_ref() != Some(selected)
                 || root.posterior_sha256 != controller::fingerprint(&forecast)?
