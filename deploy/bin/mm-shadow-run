@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Start one public Shadow Run with public market data and no send authority.
-# The independent Learner evaluates decisions when model_lifecycle is configured.
+# With model_lifecycle the Trader installs the independent Learner's published
+# model and control snapshot and decides locally; nothing is ever sent.
 #
 # usage: mm-shadow-run INSTANCE
 #   environment (from /etc/mm/INSTANCE.env): VENUE, SYMBOL, ENVIRONMENT (default live),

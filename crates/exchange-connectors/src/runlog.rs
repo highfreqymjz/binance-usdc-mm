@@ -250,9 +250,9 @@ pub enum Reason {
     /// Posterior (Hawkes + Bayesian) update completed (belief boundary).
     LatencyBelief,
     /// QVI candidate decision computed (qvi boundary).
-    LatencyQvi,
+    LatencyDecide,
     /// Proposal finalized (proposal boundary).
-    LatencyProposal,
+    LatencyPlan,
     /// Admission/readiness gate evaluated (admit boundary).
     LatencyAdmit,
     /// Command durable-before-send gate passed (durable boundary).
@@ -272,16 +272,12 @@ pub enum Reason {
     CheckpointRejected,
     ArchivePruned,
     ArchivePruneFailed,
-    /// A no-send QVI candidate evaluated from the currently visible evidence.
-    DecisionShadowEvaluated,
-    DecisionShadowDetail,
-    DecisionShadowComputeDeadline,
-    DecisionShadowFault,
-    ActionEconomicWait,
-    ActionModelUnavailable,
-    ActionOutOfDomain,
-    ActionAuthorizationDenied,
-    ActionProtectiveRequired,
+    /// A decision record committed at a cut (chosen, baseline or Unknown).
+    DecisionTaken,
+    /// One evaluated or omitted candidate of a decision.
+    DecisionCandidate,
+    /// A decision evaluation refused before a record was committed.
+    DecisionRefused,
     // Added with the emergency exit before a fatal stop.
     StopExitSettled,
     StopExitTimedOut,
@@ -319,8 +315,8 @@ pub enum Reason {
     LatencyReceiveToBook,
     LatencyReceiveToObserve,
     LatencyReceiveToBelief,
-    LatencyReceiveToQvi,
-    LatencyReceiveToProposal,
+    LatencyReceiveToDecide,
+    LatencyReceiveToPlan,
     LatencyReceiveToAdmit,
     LatencyReceiveToDurable,
     LatencyReceiveToSend,
@@ -525,8 +521,8 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::IngressBatch, "ingress_batch"),
     (Reason::LatencyBook, "latency_book"),
     (Reason::LatencyBelief, "latency_belief"),
-    (Reason::LatencyQvi, "latency_qvi"),
-    (Reason::LatencyProposal, "latency_proposal"),
+    (Reason::LatencyDecide, "latency_decide"),
+    (Reason::LatencyPlan, "latency_plan"),
     (Reason::LatencyAdmit, "latency_admit"),
     (Reason::LatencyDurable, "latency_durable"),
     (Reason::LatencySend, "latency_send"),
@@ -539,21 +535,9 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::CheckpointRejected, "checkpoint_rejected"),
     (Reason::ArchivePruned, "archive_pruned"),
     (Reason::ArchivePruneFailed, "archive_prune_failed"),
-    (Reason::DecisionShadowEvaluated, "decision_shadow_evaluated"),
-    (Reason::DecisionShadowDetail, "decision_shadow_detail"),
-    (Reason::DecisionShadowComputeDeadline, "decision_shadow_compute_deadline"),
-    (Reason::DecisionShadowFault, "decision_shadow_fault"),
-    (Reason::ActionEconomicWait, "action_economic_wait"),
-    (Reason::ActionModelUnavailable, "action_model_unavailable"),
-    (Reason::ActionOutOfDomain, "action_out_of_domain"),
-    (
-        Reason::ActionAuthorizationDenied,
-        "action_authorization_denied",
-    ),
-    (
-        Reason::ActionProtectiveRequired,
-        "action_protective_required",
-    ),
+    (Reason::DecisionTaken, "decision_taken"),
+    (Reason::DecisionCandidate, "decision_candidate"),
+    (Reason::DecisionRefused, "decision_refused"),
     (Reason::StopExitSettled, "stop_exit_settled"),
     (Reason::StopExitTimedOut, "stop_exit_timed_out"),
     (Reason::StopExitFailed, "stop_exit_failed"),
@@ -585,10 +569,10 @@ const REASON_CODES: &[(Reason, &str)] = &[
         "latency_receive_to_observe",
     ),
     (Reason::LatencyReceiveToBelief, "latency_receive_to_belief"),
-    (Reason::LatencyReceiveToQvi, "latency_receive_to_qvi"),
+    (Reason::LatencyReceiveToDecide, "latency_receive_to_decide"),
     (
-        Reason::LatencyReceiveToProposal,
-        "latency_receive_to_proposal",
+        Reason::LatencyReceiveToPlan,
+        "latency_receive_to_plan",
     ),
     (Reason::LatencyReceiveToAdmit, "latency_receive_to_admit"),
     (
@@ -792,15 +776,7 @@ impl Event {
         if self.category == Category::Model
             && matches!(
                 self.reason,
-                Reason::DecisionShadowEvaluated
-                    | Reason::DecisionShadowDetail
-                    | Reason::DecisionShadowComputeDeadline
-                    | Reason::DecisionShadowFault
-                    | Reason::ActionEconomicWait
-                    | Reason::ActionModelUnavailable
-                    | Reason::ActionOutOfDomain
-                    | Reason::ActionAuthorizationDenied
-                    | Reason::ActionProtectiveRequired
+                Reason::DecisionTaken | Reason::DecisionCandidate | Reason::DecisionRefused
             )
         {
             if diagnostic_fits(&value) {
@@ -1650,7 +1626,7 @@ pub enum Stage {
     /// QVI candidate decision computed (qvi stage boundary).
     QVI,
     /// Proposal finalized (proposal stage boundary).
-    Proposal,
+    Plan,
     /// Admission/readiness gate evaluated (admit stage boundary).
     Admit,
     /// Command durable-before-send gate passed (durable stage boundary).
@@ -1670,8 +1646,8 @@ pub enum Stage {
     ReceiveToBook,
     ReceiveToObserve,
     ReceiveToBelief,
-    ReceiveToQvi,
-    ReceiveToProposal,
+    ReceiveToDecide,
+    ReceiveToPlan,
     ReceiveToAdmit,
     ReceiveToDurable,
     ReceiveToSend,
@@ -1691,7 +1667,7 @@ impl Stage {
             Self::Book => 4,
             Self::Belief => 5,
             Self::QVI => 6,
-            Self::Proposal => 7,
+            Self::Plan => 7,
             Self::Admit => 8,
             Self::Durable => 9,
             Self::Send => 10,
@@ -1703,8 +1679,8 @@ impl Stage {
             Self::ReceiveToBook => 16,
             Self::ReceiveToObserve => 17,
             Self::ReceiveToBelief => 18,
-            Self::ReceiveToQvi => 19,
-            Self::ReceiveToProposal => 20,
+            Self::ReceiveToDecide => 19,
+            Self::ReceiveToPlan => 20,
             Self::ReceiveToAdmit => 21,
             Self::ReceiveToDurable => 22,
             Self::ReceiveToSend => 23,
@@ -1720,8 +1696,8 @@ impl Stage {
             crate::stage_marks::Mark::Book => Stage::ReceiveToBook,
             crate::stage_marks::Mark::Observe => Stage::ReceiveToObserve,
             crate::stage_marks::Mark::Belief => Stage::ReceiveToBelief,
-            crate::stage_marks::Mark::Qvi => Stage::ReceiveToQvi,
-            crate::stage_marks::Mark::Proposal => Stage::ReceiveToProposal,
+            crate::stage_marks::Mark::Decide => Stage::ReceiveToDecide,
+            crate::stage_marks::Mark::Plan => Stage::ReceiveToPlan,
             crate::stage_marks::Mark::Admit => Stage::ReceiveToAdmit,
             crate::stage_marks::Mark::Durable => Stage::ReceiveToDurable,
             crate::stage_marks::Mark::Send => Stage::ReceiveToSend,
@@ -1738,8 +1714,8 @@ const STAGES: [(Stage, Reason); 27] = [
     (Stage::DriverTick, Reason::LatencyDriverTick),
     (Stage::Book, Reason::LatencyBook),
     (Stage::Belief, Reason::LatencyBelief),
-    (Stage::QVI, Reason::LatencyQvi),
-    (Stage::Proposal, Reason::LatencyProposal),
+    (Stage::QVI, Reason::LatencyDecide),
+    (Stage::Plan, Reason::LatencyPlan),
     (Stage::Admit, Reason::LatencyAdmit),
     (Stage::Durable, Reason::LatencyDurable),
     (Stage::Send, Reason::LatencySend),
@@ -1751,8 +1727,8 @@ const STAGES: [(Stage, Reason); 27] = [
     (Stage::ReceiveToBook, Reason::LatencyReceiveToBook),
     (Stage::ReceiveToObserve, Reason::LatencyReceiveToObserve),
     (Stage::ReceiveToBelief, Reason::LatencyReceiveToBelief),
-    (Stage::ReceiveToQvi, Reason::LatencyReceiveToQvi),
-    (Stage::ReceiveToProposal, Reason::LatencyReceiveToProposal),
+    (Stage::ReceiveToDecide, Reason::LatencyReceiveToDecide),
+    (Stage::ReceiveToPlan, Reason::LatencyReceiveToPlan),
     (Stage::ReceiveToAdmit, Reason::LatencyReceiveToAdmit),
     (Stage::ReceiveToDurable, Reason::LatencyReceiveToDurable),
     (Stage::ReceiveToSend, Reason::LatencyReceiveToSend),
@@ -1805,18 +1781,18 @@ pub struct Latency {
     flushed_fsyncs: (u64, u64),
     rates: Rates,
 }
-/// The five separated operational rates (#111): real market/private events
-/// applied, decision evaluations, proposals, decisions ending in
-/// ComputeDeadline, real sends and real fills. Kept apart so a bottleneck is
-/// visible where it is, never inferred from one blended counter.
+/// The separated operational rates: real market/private events applied,
+/// decisions taken, decisions with a chosen non-baseline action, decisions
+/// ending Unknown, decision refusals, real sends and real fills. Kept apart
+/// so a bottleneck is visible where it is, never inferred from one blended
+/// counter.
 #[derive(Default, Clone, Copy)]
 pub struct Rates {
     pub events: u64,
-    pub decision_opportunities: u64,
-    pub superseded_snapshots: u64,
     pub decisions: u64,
-    pub proposals: u64,
-    pub compute_deadlines: u64,
+    pub chosen: u64,
+    pub unknown: u64,
+    pub refusals: u64,
     pub sends: u64,
     pub fills: u64,
 }
@@ -1836,11 +1812,10 @@ impl Latency {
     pub fn record_rates(&mut self, delta: Rates) {
         let r = &mut self.rates;
         r.events = r.events.saturating_add(delta.events);
-        r.decision_opportunities = r.decision_opportunities.saturating_add(delta.decision_opportunities);
-        r.superseded_snapshots = r.superseded_snapshots.saturating_add(delta.superseded_snapshots);
         r.decisions = r.decisions.saturating_add(delta.decisions);
-        r.proposals = r.proposals.saturating_add(delta.proposals);
-        r.compute_deadlines = r.compute_deadlines.saturating_add(delta.compute_deadlines);
+        r.chosen = r.chosen.saturating_add(delta.chosen);
+        r.unknown = r.unknown.saturating_add(delta.unknown);
+        r.refusals = r.refusals.saturating_add(delta.refusals);
         r.sends = r.sends.saturating_add(delta.sends);
         r.fills = r.fills.saturating_add(delta.fills);
     }
@@ -1918,16 +1893,15 @@ impl Latency {
             Event::new(Category::Latency, Reason::OperationalRates)
                 .value("window_ms", (seconds * 1e3) as u64)
                 .value("events", r.events)
-                .value("decision_opportunities", r.decision_opportunities)
-                .value("superseded_snapshots", r.superseded_snapshots)
                 .value("decisions", r.decisions)
-                .value("proposals", r.proposals)
-                .value("compute_deadlines", r.compute_deadlines)
+                .value("chosen", r.chosen)
+                .value("unknown", r.unknown)
+                .value("refusals", r.refusals)
                 .value("sends", r.sends)
                 .value("fills", r.fills)
                 .value("events_per_s_milli", (per(r.events) * 1e3) as u64)
                 .value("decisions_per_s_milli", (per(r.decisions) * 1e3) as u64)
-                .value("proposals_per_s_milli", (per(r.proposals) * 1e3) as u64)
+                .value("chosen_per_s_milli", (per(r.chosen) * 1e3) as u64)
                 .value("sends_per_s_milli", (per(r.sends) * 1e3) as u64)
                 .value("fills_per_s_milli", (per(r.fills) * 1e3) as u64),
         );
@@ -1947,7 +1921,7 @@ pub struct Watch {
     book_invalid: Option<String>,
     feeds: [Option<mm_core::health::FeedStatus>; 6],
     gate: Option<Reason>,
-    action_readiness_ns: Option<u64>,
+    decision_ns: Option<u64>,
     recovery: Option<(u64, usize)>,
 }
 fn gate_of(state: &mm_core::engine::State, now_ns: u64) -> (Reason, Option<&str>) {
@@ -1974,9 +1948,10 @@ fn gate_of(state: &mm_core::engine::State, now_ns: u64) -> (Reason, Option<&str>
         return (Reason::GateBlockedAccount, None);
     }
     if state
-        .continuous
+        .model
         .as_ref()
-        .is_none_or(|a| a.expires_ns <= now_ns)
+        .is_none_or(|m| m.expires_ns <= now_ns)
+        || state.control.is_none()
     {
         return (Reason::GateBlockedNoStrategy, None);
     }
@@ -2075,40 +2050,17 @@ impl Watch {
             log.emit(event);
             self.gate = Some(gate);
         }
-        if let Some(proposal) = &state.last_action_assessment
-            && self.action_readiness_ns != Some(proposal.readiness.checked_ns)
+        if let Some(record) = &state.last_decision
+            && self.decision_ns != Some(record.decision.now_ns)
+            && let mm_core::control::select::Choice::Unknown(reason) = &record.decision.choice
         {
-            use mm_core::joint::qvi_runtime::ReadinessDisposition as D;
-            let disposition = proposal.readiness_disposition();
-            let reason = match disposition {
-                D::Ready => None,
-                D::EconomicWait => Some(Reason::ActionEconomicWait),
-                D::ModelUnavailable => Some(Reason::ActionModelUnavailable),
-                D::ModelUpgradeUnavailable => Some(Reason::ActionModelUnavailable),
-                D::OutOfDomain => Some(Reason::ActionOutOfDomain),
-                D::AuthorizationDenied => Some(Reason::ActionAuthorizationDenied),
-                D::ProtectiveActionRequired => Some(Reason::ActionProtectiveRequired),
-            };
-            if let Some(reason) = reason {
-                let refusal = proposal.readiness.refusal();
-                let detail = if refusal.is_empty() {
-                    format!("{:?}", disposition)
-                } else {
-                    refusal
-                };
-                log.emit(
-                    Event::new(Category::Model, reason)
-                        .wal_seq(seq)
-                        .hash(&proposal.artifact_hash)
-                        .detail(&detail)
-                        .diagnostic(serde_json::json!({
-                            "disposition": disposition,
-                            "choice": format!("{:?}", proposal.decision.choice),
-                            "readiness": proposal.readiness,
-                        })),
-                );
-            }
-            self.action_readiness_ns = Some(proposal.readiness.checked_ns);
+            log.emit(
+                Event::new(Category::Model, Reason::DecisionTaken)
+                    .wal_seq(seq)
+                    .hash(&record.decision.snapshot_sha256)
+                    .detail(&format!("unknown: {reason}")),
+            );
+            self.decision_ns = Some(record.decision.now_ns);
         }
         let recovery = state
             .recovery

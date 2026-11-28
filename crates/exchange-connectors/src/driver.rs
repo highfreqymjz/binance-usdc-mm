@@ -727,7 +727,7 @@ impl Driver {
         let Some((exit, plan)) = engine.state().exit_plan(now, id)? else {
             return Ok(false);
         };
-        if (plan.commands.is_empty() || bound_only) && exit.disposal.is_none() {
+        if plan.commands.is_empty() || bound_only {
             return Ok(false);
         }
         if bound_only && !plan.commands.is_empty() && self.mutation_inflight() {
@@ -738,15 +738,6 @@ impl Driver {
         let expires_ns = now
             .checked_add(admission_ns.checked_mul(3).ok_or("emergency TTL overflow")?)
             .ok_or("emergency deadline overflow")?;
-        if !plan.commands.is_empty() && let Some(disposal) = &exit.disposal {
-            let timeout_ns = u64::try_from(self.client.timeout().as_nanos())
-                .map_err(|_| "timeout overflow")?;
-            let completion = self.clock.now_ns()?
-                .checked_add(admission_ns).and_then(|time| time.checked_add(timeout_ns));
-            if completion.is_none_or(|time| time >= expires_ns.min(disposal.deadline_ns)) {
-                return Ok(false);
-            }
-        }
         let commands = plan.commands.len();
         let tier = exit.tier;
         let residual = exit.residual_reason.clone();
@@ -767,7 +758,7 @@ impl Driver {
     /// observation timer. Ordinary protection runs on the driver clock.
     pub(crate) fn prepare_timed_disposal(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         if !self.account_observation && self.bootstrapped()
-            && engine.state().continuous.as_ref().is_some_and(|model| now_ns >= model.expires_ns)
+            && engine.state().model.as_ref().is_some_and(|model| now_ns >= model.expires_ns)
         {
             self.plan_exit(engine, now_ns, true)?;
         }
@@ -1472,7 +1463,7 @@ impl Driver {
                         .ok_or("strategy TTL overflow")?,
                     )
                 } else {
-                    engine.state().continuous.as_ref().map(|a| a.expires_ns)
+                    engine.state().model.as_ref().map(|a| a.expires_ns)
                 };
                 let mut io = RecoveryTransport {
                     account_observation: self.account_observation,
@@ -1749,8 +1740,7 @@ impl Driver {
                 })?;
                 Ok(crate::session::Step::Progress)
             }
-            mm_core::engine::Work::Emergency { plan, exit }
-                if !plan.commands.is_empty() || exit.disposal.is_some() => {
+            mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {
                 self.plan_exit(engine, now, false)?;
                 Ok(crate::session::Step::Progress)
             }

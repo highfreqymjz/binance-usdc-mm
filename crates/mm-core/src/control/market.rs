@@ -1,0 +1,248 @@
+//! `MarketState::apply` (final design §14.2): the BTCUSDC public market
+//! coordinates the Trader keeps from its authoritative facts — the analytic
+//! Hawkes memory of the aggressor stream, the baseline covariates, the touch
+//! and the coverage of all of them. Shared by every candidate of a decision;
+//! never per branch.
+use super::model::{MarketFeature, MarketLaw, Model};
+use crate::Result;
+use crate::facts::{Book, PublicTrade};
+use crate::joint::hawkes::{Mark, Memory};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The analytic public memory and covariates under one installed model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketState {
+    pub model_sha256: String,
+    /// Hawkes memory on the model clock (seconds since its origin).
+    pub memory: Memory,
+    /// Baseline covariates in `MarketLaw::features` order.
+    pub features: Vec<f64>,
+    /// Why the market coordinates cannot support new risk, if so: a missing
+    /// or stale input, an identified gap, an uncovered interval.
+    pub degraded: Option<String>,
+    /// Receipt clock of the last aggregate trade excited into the memory.
+    pub last_trade_receive_ns: Option<u64>,
+    /// Aggregate trades excited since the state was formed.
+    pub trades: u64,
+}
+impl MarketState {
+    /// A state formed at `now_ns` from rest: the memory is empty until real
+    /// trades excite it, and the covariates are unobserved (degraded) until
+    /// `observe_book` runs.
+    pub fn new(model: &Model, model_sha256: String, now_ns: u64) -> Result<Self> {
+        let time = model.model_time(now_ns)?;
+        Ok(Self {
+            model_sha256,
+            memory: Memory::empty(&model.market.parameters, time)?,
+            features: vec![f64::NAN; model.market.features.len()],
+            degraded: Some("market covariates not yet observed".into()),
+            last_trade_receive_ns: None,
+            trades: 0,
+        })
+    }
+    /// Advance the memory's decay to `now_ns` without an event.
+    pub fn advance(&mut self, law: &MarketLaw, now_ns: u64) -> Result<()> {
+        let time = law.model_time(now_ns)?;
+        if time > self.memory.time {
+            self.memory.advance(&law.parameters, time)?;
+        }
+        Ok(())
+    }
+    /// One received aggregate trade excites its aggressor channel with its
+    /// full aggregate quantity in lots (the law was fitted on `q`; `nq`
+    /// serves the own queue, not the public intensity).
+    pub fn observe_trade(&mut self, law: &MarketLaw, trade: &PublicTrade, lot: i64) -> Result<()> {
+        if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0 {
+            return Err("aggregate trade quantity is not a lot multiple".into());
+        }
+        if self
+            .last_trade_receive_ns
+            .is_some_and(|last| trade.receive_ns < last)
+        {
+            return Err("aggregate trade receipt precedes the memory clock".into());
+        }
+        self.advance(law, trade.receive_ns)?;
+        let channel = law.channel_for_aggressor(trade.side)?;
+        self.memory.excite(
+            &law.parameters,
+            channel,
+            &Mark {
+                quantity: trade.quantity / lot,
+                offset: 0,
+            },
+        )?;
+        self.last_trade_receive_ns = Some(trade.receive_ns);
+        self.trades = self.trades.saturating_add(1);
+        Ok(())
+    }
+    /// Refresh the covariates from the canonical book without own displayed
+    /// quantities. A book that cannot supply them degrades the state.
+    pub fn observe_book(
+        &mut self,
+        law: &MarketLaw,
+        book: &Book,
+        own_displayed: &BTreeMap<(i64, i64), i128>,
+    ) -> Result<()> {
+        let mut features = Vec::with_capacity(law.features.len());
+        for feature in &law.features {
+            match feature {
+                MarketFeature::Intercept => features.push(1.0),
+                MarketFeature::DepthImbalance { levels } => {
+                    match depth_imbalance(book, *levels, own_displayed)? {
+                        Some(value) => features.push(value),
+                        None => {
+                            self.degraded = Some("depth imbalance unavailable".into());
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        self.features = features;
+        self.degraded = None;
+        Ok(())
+    }
+    pub fn degrade(&mut self, reason: impl Into<String>) {
+        self.degraded = Some(reason.into());
+    }
+    /// Current intensities of every channel (1/s) at the memory's clock.
+    pub fn rates(&self, law: &MarketLaw) -> Result<Vec<f64>> {
+        if self.degraded.is_some() || self.features.iter().any(|f| !f.is_finite()) {
+            return Err("market covariates unavailable".into());
+        }
+        self.memory.rates(&law.parameters, &self.features)
+    }
+}
+
+/// Signed depth imbalance over `levels` price levels per side of the
+/// canonical book, excluding own displayed quantity: (bid − ask)/(bid + ask).
+/// None when a side is empty within coverage or the book is invalid.
+pub fn depth_imbalance(
+    book: &Book,
+    levels: usize,
+    own_displayed: &BTreeMap<(i64, i64), i128>,
+) -> Result<Option<f64>> {
+    if levels == 0 {
+        return Err("depth imbalance needs at least one level".into());
+    }
+    if book.invalid.is_some() {
+        return Ok(None);
+    }
+    let Some(coverage) = &book.coverage else {
+        return Ok(None);
+    };
+    let own = |side: i64, price: i64| -> i128 {
+        own_displayed.get(&(side, price)).copied().unwrap_or(0)
+    };
+    let mut bid = 0i128;
+    let mut counted = 0;
+    for (&price, &quantity) in book.bids.iter().rev() {
+        if price < coverage.bid_floor {
+            break;
+        }
+        bid += (i128::from(quantity) - own(1, price)).max(0);
+        counted += 1;
+        if counted == levels {
+            break;
+        }
+    }
+    if counted < levels {
+        return Ok(None);
+    }
+    let mut ask = 0i128;
+    counted = 0;
+    for (&price, &quantity) in book.asks.iter() {
+        if price > coverage.ask_ceiling {
+            break;
+        }
+        ask += (i128::from(quantity) - own(-1, price)).max(0);
+        counted += 1;
+        if counted == levels {
+            break;
+        }
+    }
+    if counted < levels || bid + ask <= 0 {
+        return Ok(None);
+    }
+    Ok(Some((bid - ask) as f64 / (bid + ask) as f64))
+}
+
+/// What the one-step kernel reads of the public market at a decision: the
+/// touch in ticks, the displayed depth at and behind it without own orders,
+/// in lots, and the mark in ticks. All from committed facts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Touch {
+    pub bid_ticks: i64,
+    pub ask_ticks: i64,
+    /// Displayed lots at the best bid (0) and best ask (1) excluding own.
+    pub depth_lots: [i64; 2],
+    /// Ticks from the touch to the next displayed level on each side; the
+    /// coverage edge when no further level is displayed.
+    pub next_gap_ticks: [i64; 2],
+    /// Displayed lots at that next level, excluding own.
+    pub next_depth_lots: [i64; 2],
+    pub mark_ticks: i64,
+}
+impl Touch {
+    pub fn spread_ticks(&self) -> i64 {
+        self.ask_ticks - self.bid_ticks
+    }
+    /// The touch of a canonical book with own displayed quantity removed.
+    pub fn of_book(
+        book: &Book,
+        own_displayed: &BTreeMap<(i64, i64), i128>,
+        mark_atoms: i64,
+        tick: i64,
+        lot: i64,
+    ) -> Result<Self> {
+        if book.invalid.is_some() {
+            return Err("canonical book invalid".into());
+        }
+        let coverage = book.coverage.as_ref().ok_or("canonical book lacks coverage")?;
+        if tick <= 0 || lot <= 0 || mark_atoms <= 0 {
+            return Err("invalid units or mark".into());
+        }
+        let own = |side: i64, price: i64| -> i128 {
+            own_displayed.get(&(side, price)).copied().unwrap_or(0)
+        };
+        let external = |side: i64, price: i64, quantity: i64| -> i64 {
+            ((i128::from(quantity) - own(side, price)).max(0) / i128::from(lot)) as i64
+        };
+        // The touch excluding own quantity: the best level with external depth.
+        let mut bids = book
+            .bids
+            .iter()
+            .rev()
+            .filter(|(p, _)| **p >= coverage.bid_floor)
+            .map(|(p, q)| (*p, external(1, *p, *q)))
+            .filter(|(_, q)| *q > 0);
+        let mut asks = book
+            .asks
+            .iter()
+            .filter(|(p, _)| **p <= coverage.ask_ceiling)
+            .map(|(p, q)| (*p, external(-1, *p, *q)))
+            .filter(|(_, q)| *q > 0);
+        let (bid, bid_depth) = bids.next().ok_or("no external bid within coverage")?;
+        let (ask, ask_depth) = asks.next().ok_or("no external ask within coverage")?;
+        let (bid_next, bid_next_depth) = bids
+            .next()
+            .unwrap_or((coverage.bid_floor - tick, 0));
+        let (ask_next, ask_next_depth) = asks
+            .next()
+            .unwrap_or((coverage.ask_ceiling + tick, 0));
+        if bid % tick != 0 || ask % tick != 0 || bid >= ask {
+            return Err("crossed or off-tick external touch".into());
+        }
+        Ok(Self {
+            bid_ticks: bid / tick,
+            ask_ticks: ask / tick,
+            depth_lots: [bid_depth, ask_depth],
+            next_gap_ticks: [((bid - bid_next) / tick).max(1), ((ask_next - ask) / tick).max(1)],
+            next_depth_lots: [bid_next_depth, ask_next_depth],
+            mark_ticks: mark_atoms / tick,
+        })
+    }
+}

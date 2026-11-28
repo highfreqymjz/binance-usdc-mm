@@ -731,7 +731,6 @@ impl Recovery {
                             .as_bytes(),
                         ),
                         facts: vec![],
-                        delivered: None,
                     })))?;
                 }
                 if let Some(strategy_until) = strategy_valid_until_ns {
@@ -1756,7 +1755,6 @@ impl Refresh {
                         exchange_time_ns: None,
                         evidence_hash,
                         facts: vec![],
-                        delivered: None,
                     })))?;
                     grant_health(
                         engine,

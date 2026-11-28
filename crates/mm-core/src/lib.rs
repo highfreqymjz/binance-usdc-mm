@@ -10,6 +10,7 @@ pub use crate::decimal::{
 pub use crate::rules::{LimitRules, PriceBand, Units, Units as CoreUnits};
 pub mod checkpoint;
 pub mod contracts;
+pub mod control;
 pub mod engine;
 pub mod health;
 pub mod joint;

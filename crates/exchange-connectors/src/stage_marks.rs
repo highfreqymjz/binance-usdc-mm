@@ -18,9 +18,9 @@ pub enum Mark {
     /// Hawkes and Bayesian state updated.
     Belief,
     /// Candidates, error bounds and ranking computed.
-    Qvi,
+    Decide,
     /// The economic proposal complete.
-    Proposal,
+    Plan,
     /// Risk/fee/model/budget/authority admission complete.
     Admit,
     /// The send's facts and intent at their durable watermark.
@@ -43,8 +43,8 @@ impl Mark {
             Self::Book => 1,
             Self::Observe => 2,
             Self::Belief => 3,
-            Self::Qvi => 4,
-            Self::Proposal => 5,
+            Self::Decide => 4,
+            Self::Plan => 5,
             Self::Admit => 6,
             Self::Durable => 7,
             Self::Send => 8,
@@ -59,8 +59,8 @@ pub const MARKS: [Mark; 12] = [
     Mark::Book,
     Mark::Observe,
     Mark::Belief,
-    Mark::Qvi,
-    Mark::Proposal,
+    Mark::Decide,
+    Mark::Plan,
     Mark::Admit,
     Mark::Durable,
     Mark::Send,

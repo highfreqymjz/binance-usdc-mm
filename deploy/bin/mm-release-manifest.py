@@ -192,9 +192,8 @@ def verify_authorization(path, config_path, binary, venue, symbol, environment,
         delta = expires - epoch
         expires_ns = ((delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds) * 1000
         horizon = config["core"]["mandate"].get("expires_ns")
-        if (type(horizon) is not int or not 0 < horizon <= expires_ns
-                or lifecycle["mandate"].get("expires_ns") != horizon):
-            raise ValueError("adaptive Real requires the same finite Core and model horizon within authorization")
+        if type(horizon) is not int or not 0 < horizon <= expires_ns:
+            raise ValueError("adaptive Real requires a finite Core authorization end T within the launch authorization")
     for key, actual in (("config_sha256", hashlib.sha256(config_bytes).hexdigest()),
                         ("binary_sha256", digest(Path(binary)))):
         if not isinstance(auth[key], str) or not re.fullmatch(r"[0-9a-f]{64}", auth[key]) or actual != auth[key]:

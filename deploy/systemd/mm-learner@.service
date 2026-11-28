@@ -1,16 +1,21 @@
 # Learning Core of one instance: the `learner-evidence` entry of the same
-# config. It reads the Trader's committed Core WAL and published cut, and
-# writes only its own state directory. The local economic socket serves
-# valuation requests. The worker has no account, credentials or IP network.
-# Killing it, or its memory limit doing so, leaves the Trader running; the
-# Trader keeps the WAL the learner has not acknowledged.
+# config. Two workers in one process read the Trader's committed Core WAL:
+# the public market Learner keeps the QR-Hawkes law (public-committed.json)
+# and the control Learner calibrates the execution law, solves the relative
+# value under core.mandate.operating and publishes control-model.json and
+# control-snapshot.json in its state directory, which the Trader installs
+# through the shared mm group. Both write only their own state directory.
+# The worker has no account, credentials or IP network. Killing it, or its
+# memory limit doing so, leaves the Trader running on its installed snapshot
+# until that expires; the Trader keeps the WAL the learner has not
+# acknowledged (retention-v3.json).
 #
 # Instance name = run directory under /var/lib/mm, e.g.
 #   mm-learner@binance-BTCUSDC.service reads /var/lib/mm/binance-BTCUSDC
 # with VENUE, SYMBOL, ENVIRONMENT in /etc/mm/binance-BTCUSDC.env, and owns
 #   /var/lib/mm-learner/binance-BTCUSDC
-# which the config names as `public_learning.directory` (or the lifecycle's
-# `learner_directory`). It runs as user mm-learner in the Trader's group:
+# which the config names as `model_lifecycle.learner_directory` (the public
+# worker defaults to its `public/` subdirectory). It runs as user mm-learner in the Trader's group:
 # the Trader writes its WAL group-readable for a configured learner, and
 # reads the learner's retention acknowledgement through the same group.
 #   sudo useradd --system --gid mm --home-dir /var/lib/mm-learner --shell /usr/sbin/nologin mm-learner

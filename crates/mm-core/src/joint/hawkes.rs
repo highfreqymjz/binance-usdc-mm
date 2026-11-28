@@ -128,6 +128,37 @@ impl MarkLaw {
         }
         Ok(mass)
     }
+    /// E[Q · 1{lower ≤ Q ≤ upper}] over a validated law, in lots: the finite
+    /// bins exactly (each uniform within its bin) and the geometric tail in
+    /// closed form. Used by the one-step kernel for expected partial fills.
+    pub fn expected_quantity_in(&self, offset: i64, lower: i64, upper: i64) -> Result<f64> {
+        if lower < 1 || upper < lower {
+            return Err("invalid physical quantity interval".into());
+        }
+        let mut total = 0.0;
+        self.visit_finite_quantities(offset, lower, Some(upper), |lo, hi, part| {
+            // Uniform within [lo, hi]: the mean quantity is the midpoint.
+            total += part * 0.5 * (lo as f64 + hi as f64);
+            Ok(())
+        })?;
+        let lo = lower.max(self.tail_start);
+        if self.tail_offset == offset && self.tail_probability > 0.0 && lo <= upper {
+            let r = 1.0 - self.tail_success;
+            let scale = self.tail_probability
+                * self.tail_success
+                * ((lo - self.tail_start) as f64 * r.ln()).exp();
+            let n = (upper - lo) as f64;
+            let rn = (n * r.ln()).exp();
+            // Σ_{k=0}^{n} r^k and Σ_{k=0}^{n} k r^k.
+            let sum0 = (1.0 - rn * r) / (1.0 - r);
+            let sum1 = r * (1.0 - (n + 1.0) * rn + n * rn * r) / ((1.0 - r) * (1.0 - r));
+            total += scale * (lo as f64 * sum0 + sum1);
+        }
+        if !total.is_finite() || total < 0.0 {
+            return Err("nonfinite expected mark quantity".into());
+        }
+        Ok(total)
+    }
     fn visit_finite_quantities(
         &self,
         offset: i64,
@@ -202,7 +233,7 @@ pub enum EventKind {
     MarkUp,
     MarkDown,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
     pub kind: EventKind,
     pub cap: f64,
@@ -231,174 +262,9 @@ impl Channel {
         Ok(value)
     }
 
-    /// Point approximation of the conditional mean excitation on a quantity cell.
-    /// Each uniform bin uses at most 64 blocks. Within a block the concave
-    /// excitation lies between its chord and its value at the mean quantity.
-    /// The geometric tail uses the excitation at its lower endpoint.
-    pub(super) fn conditional_excitation(&self, lower: i64, upper: Option<i64>) -> Result<f64> {
-        let mut mass = 0.0;
-        let mut weighted = 0.0;
-        self.marks.visit_finite_quantities(0, lower, upper, |mut lo, hi, part| {
-            let count = hi - lo + 1;
-            let width = (count - 1) / 64 + 1;
-            let mut mean = 0.0;
-            loop {
-                let end = lo.saturating_add(width - 1).min(hi);
-                let left = self.excitation_strength(lo)?;
-                let right = self.excitation_strength(end)?;
-                let midpoint = lo as f64 + (end - lo) as f64 * 0.5;
-                let chord = (left + right) * 0.5;
-                let jensen = midpoint / (midpoint + self.mark_scale);
-                mean += ((end - lo + 1) as f64 / count as f64) * (chord + jensen) * 0.5;
-                if end == hi {
-                    break;
-                }
-                lo = end + 1;
-            }
-            mass += part;
-            weighted += part * mean;
-            Ok(())
-        })?;
-        if let Some((lo, part)) = self.marks.geometric_quantity_mass(0, lower, upper)
-            && part > 0.0
-        {
-            mass += part;
-            weighted += part * self.excitation_strength(lo)?;
-        }
-        if mass == 0.0 {
-            return Err("no mark mass in interval".into());
-        }
-        Ok(weighted / mass)
-    }
 
-    /// Bound |beta*g(q) - compiled_shift| for *every* q in the integer
-    /// interval. None includes the limit at infinity, not a sample cutoff.
-    pub fn excitation_error(
-        &self,
-        lo: i64,
-        hi: Option<i64>,
-        beta: f64,
-        compiled_shift: f64,
-    ) -> Result<f64> {
-        use super::qvi::cell_enclosure::Interval;
-        let residual = self
-            .excitation_interval(lo, hi, beta)?
-            .sub(Interval::point(compiled_shift))?;
-        Ok(residual.lower.abs().max(residual.upper.abs()))
-    }
-    pub(crate) fn excitation_interval(
-        &self,
-        lo: i64,
-        hi: Option<i64>,
-        beta: f64,
-    ) -> Result<super::qvi::cell_enclosure::Interval> {
-        use super::qvi::cell_enclosure::Interval;
-        if lo < 1
-            || hi.is_some_and(|v| v < lo)
-            || !beta.is_finite()
-            || beta <= 0.0
-            || !self.mark_scale.is_finite()
-            || self.mark_scale <= 0.0
-        {
-            return Err("invalid excitation enclosure".into());
-        }
-        let strength = |n: i64| -> Result<Interval> {
-            let q = crate::risk::integer_interval(i128::from(n));
-            q.div_positive(q.add(Interval::point(self.mark_scale))?)
-        };
-        let range = Interval {
-            lower: strength(lo)?.lower.max(0.0),
-            upper: match hi {
-                Some(n) => strength(n)?.upper.min(1.0),
-                None => 1.0,
-            },
-        };
-        range.mul(Interval::point(beta))
-    }
-}
-/// Largest contiguous cell satisfying the declared error at the compiled
-/// lower-end jump. Try the unbounded remainder first; finite cuts use
-/// monotonicity, not iteration over every possible exchange quantity.
-fn sweep_cell_end(
-    channel: &Channel,
-    beta: f64,
-    lo: i64,
-    hi: Option<i64>,
-    tolerance: f64,
-) -> Result<Option<i64>> {
-    let shift = beta * channel.excitation_strength(lo)?;
-    let fits =
-        |end| -> Result<bool> { Ok(channel.excitation_error(lo, end, beta, shift)? <= tolerance) };
-    if fits(hi)? {
-        return Ok(hi);
-    }
-    if !fits(Some(lo))? {
-        return Err("sweep jump tolerance below singleton floating point enclosure".into());
-    }
-    let mut left = lo;
-    let mut right = hi.unwrap_or(i64::MAX);
-    while left < right {
-        let width = right - left;
-        let mid = left + width / 2 + width % 2;
-        if fits(Some(mid))? {
-            left = mid;
-        } else {
-            right = mid - 1;
-        }
-    }
-    Ok(Some(left))
-}
-/// A partition of the public trade mark, constructed once per generator.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SweepCell {
-    pub lower: i64,
-    pub upper: Option<i64>,
-    pub probability: f64,
 }
 
-pub(super) fn public_sweep_cells(
-    parameters: &Parameters,
-    receipt_edges: &[i64],
-    tolerance: f64,
-    limit: usize,
-) -> Result<Vec<Vec<Vec<SweepCell>>>> {
-    let mut channels = Vec::new();
-    for channel in &parameters.channels {
-        let mut bins = Vec::new();
-        let mut count = 0usize;
-        for bin in 0..=receipt_edges.len() {
-            let mut lower = bin.checked_sub(1).map_or(1, |i| receipt_edges[i]);
-            let upper = receipt_edges.get(bin).map(|edge| edge - 1);
-            let mut cells = Vec::new();
-            while upper.is_none_or(|end| lower <= end) {
-                let end = sweep_cell_end(channel, parameters.beta[0], lower, upper, tolerance)?;
-                let probability = channel
-                    .marks
-                    .quantity_interval_mass_below_range(0, lower, end)?;
-                if probability > 0.0 {
-                    if count == limit {
-                        return Err("public sweep cells exceed physical row capacity".into());
-                    }
-                    cells.push(SweepCell {
-                        lower,
-                        upper: end,
-                        probability,
-                    });
-                    count += 1;
-                }
-                if end == upper {
-                    break;
-                }
-                lower = end
-                    .and_then(|q| q.checked_add(1))
-                    .ok_or("public sweep quantity overflow")?;
-            }
-            bins.push(cells);
-        }
-        channels.push(bins);
-    }
-    Ok(channels)
-}
 
 /// Unit convention (normalised kernel, final design §5.1):
 ///   phi_ejk(t) = A_ejk * beta_k * g * exp(-beta_k t),
@@ -411,17 +277,13 @@ pub(super) fn public_sweep_cells(
 /// upper bound of B because 0 <= g < 1. With finite initial memory these
 /// provide a dominating non-explosive Hawkes process; they do not bound
 /// instantaneous intensity on every path or prove coupled-book stationarity.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Parameters {
     pub beta: Vec<f64>,
     pub excitation: Vec<Vec<Vec<f64>>>,
     pub channels: Vec<Channel>,
 }
 impl Parameters {
-    pub(super) fn memory_basis_fingerprint(&self) -> Result<String> {
-        let basis = MemoryBasis::of(self);
-        super::controller::fingerprint(&(&basis.beta, &basis.channels))
-    }
 
     pub fn validate(&self, margin: f64, iterations: usize) -> Result<()> {
         let n = self.channels.len();
@@ -516,40 +378,6 @@ pub struct Memory {
     /// Required on restoration; dimension equality alone is not compatibility.
     pub basis: MemoryBasis,
 }
-/// Most consecutive evaluations change the order portfolio or the allocation
-/// of a public mark while the external market inputs remain identical.
-struct PublicRates {
-    parameters: super::shared::Shared<Parameters>,
-    memory: Vec<Vec<f64>>,
-    features: Vec<f64>,
-    rates: Vec<f64>,
-}
-
-thread_local! {
-    static LAST_PUBLIC_RATES: std::cell::RefCell<Option<PublicRates>> = const { std::cell::RefCell::new(None) };
-}
-
-pub(super) fn public_channel_rate(
-    parameters: &super::shared::Shared<Parameters>,
-    memory: Vec<Vec<f64>>,
-    features: Vec<f64>,
-    channel: usize,
-) -> Result<f64> {
-    LAST_PUBLIC_RATES.with_borrow_mut(|last| {
-        if let Some(previous) = last
-            && previous.parameters.same(parameters)
-            && previous.memory == memory
-            && previous.features == features
-        {
-            return previous.rates.get(channel).copied().ok_or_else(|| "unknown Hawkes channel".into());
-        }
-        let rates = Memory::rates_at(parameters, &memory, &features)?;
-        let rate = *rates.get(channel).ok_or("unknown Hawkes channel")?;
-        *last = Some(PublicRates { parameters: parameters.clone(), memory, features, rates });
-        Ok(rate)
-    })
-}
-
 impl Memory {
     pub fn validate(&self, p: &Parameters) -> Result<()> {
         if !self.time.is_finite()
@@ -966,25 +794,4 @@ mod conditional_mark_tests {
         }
     }
 
-    #[test]
-    fn singleton_inside_bin_uses_its_actual_quantity() {
-        let channel = Channel {
-            kind: EventKind::ConsumeAsk,
-            cap: 1.0,
-            weights: vec![0.0],
-            mark_scale: 4.0,
-            marks: MarkLaw {
-                bins: vec![MarkBin { lower: 1, upper: 8, offset: 0, probability: 0.5 }],
-                tail_start: 9,
-                tail_probability: 0.5,
-                tail_success: 0.5,
-                tail_offset: 0,
-            },
-        };
-        let strength = channel.excitation_strength(4).unwrap();
-        assert_eq!(channel.conditional_excitation(4, Some(4)).unwrap(), strength);
-
-        let expected = channel.excitation_strength(9).unwrap();
-        assert_eq!(channel.conditional_excitation(9, None).unwrap(), expected);
-    }
 }

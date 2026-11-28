@@ -230,9 +230,12 @@ pub fn model(state: &crate::engine::State, ttl_ns: u64, now_ns: u64) -> crate::R
     {
         return Ok(FeedHealth::invalid(reason.clone()));
     }
+    if let Some(reason) = state.market.as_ref().and_then(|market| market.degraded.as_ref()) {
+        return Ok(FeedHealth::invalid(reason.clone()));
+    }
     received(
-        state.continuous_time.map(|t| (t * 1e9).round() as u64),
-        state.continuous.as_ref().map(|a| a.expires_ns),
+        state.market.as_ref().and_then(|market| market.last_trade_receive_ns.or(state.model_since_ns)),
+        state.model.as_ref().map(|model| model.expires_ns),
         ttl_ns,
         now_ns,
     )

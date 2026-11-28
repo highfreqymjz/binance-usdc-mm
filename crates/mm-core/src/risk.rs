@@ -1,11 +1,7 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub use crate::joint::qvi::cell_enclosure::Interval as PathInterval;
 
-fn default_unknown_wealth() -> bool {
-    true
-}
 
 fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
@@ -74,9 +70,12 @@ pub struct RiskMandate {
     pub capital_authorization: CapitalAuthorization,
     pub protected_product_atoms: i128,
     pub maximum_loss_product_atoms: i128,
-    /// Initial operating commitments for ordinary risk-increasing decisions.
+    /// The operating authorization of the control path (final design §7.2,
+    /// §8.3, §14.1): the profit-rate floor, the resource rates, the
+    /// multiplier updates and the review horizon. Absent: no ordinary
+    /// operating risk is eligible; identification orders stay possible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub economic_limits: Option<EconomicLimits>,
+    pub operating: Option<OperatingAuthorization>,
     /// Approves starting the operating period at the first complete flat
     /// reconciliation begun on or after this time and completed before T.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,22 +114,98 @@ pub struct RiskMandate {
     pub identification: Option<IdentificationScope>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// The operating authorization the Learner solves and updates the
+/// multipliers under. Every rate is per second of real elapsed time in the
+/// settlement currency (money units, not atoms).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct EconomicLimits {
-    pub minimum_net_profit_atoms: i128,
+pub struct OperatingAuthorization {
+    /// g_{Π,min}: the net profit rate floor (money/s).
+    pub minimum_profit_rate: f64,
+    /// Upper bound of the running-risk rate g_R (money²/s).
+    pub running_risk_rate_limit: f64,
+    /// Upper bound of venue requests spent on economic commands (1/s).
+    pub request_rate_limit: f64,
+    /// Upper bound of capital occupancy (money, as margin held).
+    pub capital_limit: f64,
+    /// ρ_max: the finite-horizon loss-touch probability bound (final design
+    /// §7.2, §9), reported only against a valid statistical/tail bound.
     pub maximum_loss_touch_probability: f64,
-    /// Evidence-backed bounds from the authorization opening through disposal
-    /// on rewards less operating costs outside the trading ledger.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub off_ledger_cash: Option<OffLedgerCash>,
+    /// η of each multiplier update (final design §9): the scale-normalised
+    /// feedback λ ← Proj_D(λ + η e / √(v + ε)) on the constraint's violation
+    /// e, with v its running signal variance over completed windows.
+    pub profit_multiplier_step: f64,
+    pub risk_multiplier_step: f64,
+    pub request_multiplier_step: f64,
+    pub capital_multiplier_step: f64,
+    /// The projection domain D = [0, cap] of each multiplier.
+    pub profit_multiplier_cap: f64,
+    pub risk_multiplier_cap: f64,
+    pub request_multiplier_cap: f64,
+    pub capital_multiplier_cap: f64,
+    /// Largest change of any multiplier in one window.
+    pub maximum_multiplier_step: f64,
+    /// ε: the noise floor of the normalising signal scale.
+    pub signal_noise_floor: f64,
+    /// Initial multipliers before any completed evidence window.
+    pub initial_profit_multiplier: f64,
+    pub initial_risk_multiplier: f64,
+    /// The frozen evidence window the realized rates are measured on (s),
+    /// and the smallest number of booked Maker fills a window needs before
+    /// it may move a multiplier.
+    pub evidence_window_seconds: f64,
+    pub minimum_window_fills: u64,
+    /// Review horizon of one decision step (s).
+    pub review_seconds: f64,
+    /// Inventory grid step of the reduced state (lots) and its half extent
+    /// in steps.
+    pub inventory_grid_lots: i64,
+    pub inventory_grid_half_points: usize,
+    /// How many completed windows in a row may miss the profit floor before
+    /// the operating eligibility is withdrawn.
+    pub maximum_missed_windows: u32,
 }
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OffLedgerCash {
-    pub lower_atoms: i128,
-    pub upper_atoms: i128,
+impl OperatingAuthorization {
+    pub fn validate(&self) -> Result<()> {
+        let finite = |x: f64| x.is_finite();
+        if !finite(self.minimum_profit_rate)
+            || !(finite(self.running_risk_rate_limit) && self.running_risk_rate_limit > 0.0)
+            || !(finite(self.request_rate_limit) && self.request_rate_limit > 0.0)
+            || !(finite(self.capital_limit) && self.capital_limit > 0.0)
+            || !(0.0..=1.0).contains(&self.maximum_loss_touch_probability)
+            || [
+                self.profit_multiplier_step,
+                self.risk_multiplier_step,
+                self.request_multiplier_step,
+                self.capital_multiplier_step,
+                self.initial_profit_multiplier,
+                self.initial_risk_multiplier,
+            ]
+            .iter()
+            .any(|x| !finite(*x) || *x < 0.0)
+            || [
+                self.profit_multiplier_cap,
+                self.risk_multiplier_cap,
+                self.request_multiplier_cap,
+                self.capital_multiplier_cap,
+                self.maximum_multiplier_step,
+                self.signal_noise_floor,
+            ]
+            .iter()
+            .any(|x| !finite(*x) || *x <= 0.0)
+            || self.initial_profit_multiplier > self.profit_multiplier_cap
+            || self.initial_risk_multiplier > self.risk_multiplier_cap
+            || !(finite(self.evidence_window_seconds) && self.evidence_window_seconds > 0.0)
+            || self.minimum_window_fills == 0
+            || !(finite(self.review_seconds) && self.review_seconds > 0.0)
+            || self.inventory_grid_lots <= 0
+            || self.inventory_grid_half_points == 0
+            || self.maximum_missed_windows == 0
+        {
+            return Err("invalid operating authorization".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +239,11 @@ impl CapitalAuthorization {
 #[serde(deny_unknown_fields)]
 pub struct IdentificationScope {
     pub expires_ns: u64,
+    /// Real own-order fills the execution law needs before its service
+    /// fraction counts as identified, and durable attempts with a venue
+    /// acknowledgement before its activation latency does.
+    pub minimum_fills: u64,
+    pub minimum_latency_samples: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,6 +253,9 @@ pub struct QuoteSides {
 }
 impl RiskMandate {
     pub fn validate(&self) -> Result<()> {
+        if let Some(operating) = &self.operating {
+            operating.validate()?;
+        }
         if self.provenance.is_empty()
             || self
                 .capital_authorization
@@ -181,13 +264,8 @@ impl RiskMandate {
             || self.loss_reference_equity_product_atoms <= 0
             || self.protected_product_atoms < 0
             || self.maximum_loss_product_atoms <= 0
-            || self.economic_limits.is_some_and(|limits| {
-                limits.minimum_net_profit_atoms < 0
-                    || !(0.0..=1.0).contains(&limits.maximum_loss_touch_probability)
-                    || limits.off_ledger_cash.is_some_and(|cash| cash.lower_atoms > cash.upper_atoms)
-            })
             || self.operating_start_not_before_ns.is_some_and(|start| {
-                self.economic_limits.is_none() || self.expires_ns.is_none_or(|end| start >= end)
+                self.operating.is_none() || self.expires_ns.is_none_or(|end| start >= end)
             })
             || self.loss_reference_equity_product_atoms
                 .checked_sub(self.protected_product_atoms)
@@ -304,885 +382,3 @@ pub fn maintenance(notional: i128, brackets: &[Bracket]) -> Result<i128> {
         .ok_or("invalid maintenance amount".into())
 }
 
-/// The authoritative mandate and units for physical path resources (§4.3/6.5).
-/// Money is in whole settlement currency units, quantity in exchange quantity
-/// atoms, and time in seconds relative to `time_origin_ns`. Capital transfers
-/// are excluded from the wealth supplied to this contract.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PathRiskContract {
-    pub mandate: RiskMandate,
-    pub time_origin_ns: u64,
-    pub money_decimals: u8,
-    /// Exchange margin law of a Binance ISOLATED position (final design
-    /// §4.4, §6.5). None: the margin path is unknown after every positive
-    /// duration and every jump.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub isolated_margin: Option<IsolatedMarginLaw>,
-}
-
-/// Binance ISOLATED margin with automatic margin addition off (verified by
-/// `binance_mode`): on a segment with no fill, fee, funding or transfer the
-/// isolated wallet is constant, so the position's margin buffer
-///
-///   B(M) = isolatedWallet + q·(M − entry)·multiplier − MM(|q|·M·multiplier)
-///
-/// changes from an observed B(M0) by exactly the unrealized-PnL change minus
-/// the maintenance change, with MM the venue's bracket schedule. Every
-/// quantity here comes from the exchange (leverageBracket, contract units).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IsolatedMarginLaw {
-    pub brackets: Vec<Bracket>,
-    /// Price atoms of one model tick (the mark coordinate's unit).
-    pub price_atoms_per_tick: i64,
-    /// Money atoms per (price atom × quantity atom), as an exact ratio.
-    pub notional_multiplier: i128,
-}
-impl IsolatedMarginLaw {
-    pub fn validate(&self) -> Result<()> {
-        maintenance(0, &self.brackets)?;
-        if self.price_atoms_per_tick <= 0 || self.notional_multiplier <= 0 {
-            return Err("invalid isolated margin law".into());
-        }
-        Ok(())
-    }
-    /// Exact range of the maintenance margin (money atoms) of |q| over every
-    /// mark in `mark` (ticks). The schedule is nondecreasing on each bracket,
-    /// so its extremes on the interval are at the interval and bracket ends.
-    fn maintenance_range(&self, quantity_atoms: i64, mark: PathInterval) -> Result<(i128, i128)> {
-        mark.validate()?;
-        if !(mark.lower > 0.0) {
-            return Err("isolated margin mark outside positive prices".into());
-        }
-        let quantity = i128::from(quantity_atoms).abs();
-        // Enclose the integer scale itself before multiplication. One ULP
-        // around a product with a rounded scale need not cover both errors.
-        let price = mul_interval(
-            mark,
-            integer_interval(i128::from(self.price_atoms_per_tick)),
-        )?;
-        let low_atoms = price.lower.floor().max(0.0);
-        let high_atoms = price.upper.ceil();
-        // i64::MAX rounds up to 2^63 in binary64; that endpoint is out of range.
-        if high_atoms >= i64::MAX as f64 {
-            return Err("isolated margin price outside exact range".into());
-        }
-        let notional = |price: i128| -> Result<i128> {
-            price
-                .checked_mul(quantity)
-                .and_then(|n| n.checked_mul(self.notional_multiplier))
-                .ok_or_else(|| "isolated margin notional overflow".into())
-        };
-        let low = notional(low_atoms as i128)?;
-        let high = notional(high_atoms as i128)?;
-        let mut candidates = vec![low, high];
-        if low == 0 && high > 0 {
-            // Zero notional is special-cased by maintenance(). Also check
-            // the first positive point before using bracket monotonicity.
-            candidates.push(1);
-        }
-        for bracket in &self.brackets {
-            if bracket.cap <= low || bracket.floor > high {
-                continue;
-            }
-            candidates.push(bracket.floor.max(low));
-            candidates.push((bracket.cap - 1).min(high));
-        }
-        let mut range: Option<(i128, i128)> = None;
-        for n in candidates {
-            let m = maintenance(n, &self.brackets)?;
-            range = Some(range.map_or((m, m), |(lo, hi)| (lo.min(m), hi.max(m))));
-        }
-        range.ok_or_else(|| "empty isolated maintenance range".into())
-    }
-    /// Isolated-wallet mark PnL only. Callers must establish the absence of
-    /// cash flows affecting the wallet before using this no-jump map.
-    pub(crate) fn mark_only_margin(
-        &self,
-        contract: &PathRiskContract,
-        quantity: i64,
-        margin: PathInterval,
-        start: PathInterval,
-        marks: PathInterval,
-    ) -> Result<PathInterval> {
-        let scale = i128::from(quantity)
-            .checked_mul(i128::from(self.price_atoms_per_tick))
-            .and_then(|v| v.checked_mul(self.notional_multiplier))
-            .ok_or("isolated margin mark PnL scale overflow")?;
-        self.segment_margin(
-            contract,
-            quantity,
-            margin,
-            start,
-            marks,
-            mul_interval(contract.money_interval(scale)?, sub_interval(marks, start)?)?,
-        )
-    }
-    /// Margin buffer over a no-jump segment: the observed start buffer plus
-    /// the change in *isolated position equity*, minus the maintenance change
-    /// from the start marks to `marks`. A joint trading-wealth delta is not
-    /// an equity delta unless its isolated-wallet treatment is established.
-    pub(crate) fn segment_margin(
-        &self,
-        contract: &PathRiskContract,
-        quantity_atoms: i64,
-        start_margin: PathInterval,
-        start_mark: PathInterval,
-        marks: PathInterval,
-        equity_delta: PathInterval,
-    ) -> Result<PathInterval> {
-        let (start_low, start_high) = self.maintenance_range(quantity_atoms, start_mark)?;
-        let (low, high) = self.maintenance_range(quantity_atoms, marks)?;
-        let change = PathInterval {
-            lower: contract
-                .money(low.checked_sub(start_high).ok_or("maintenance overflow")?)?
-                .lower,
-            upper: contract
-                .money(high.checked_sub(start_low).ok_or("maintenance overflow")?)?
-                .upper,
-        };
-        sub_interval(add_interval(start_margin, equity_delta)?, change)
-    }
-}
-impl PathRiskContract {
-    pub fn validate(&self) -> Result<()> {
-        self.mandate.complete()?;
-        if let Some(law) = &self.isolated_margin {
-            law.validate()?;
-        }
-        if self.money_decimals > crate::RESIDUAL_DECIMALS
-            || self
-                .mandate
-                .expires_ns
-                .is_none_or(|t| t <= self.time_origin_ns)
-        {
-            return Err("invalid physical path risk contract".into());
-        }
-        Ok(())
-    }
-    pub fn fingerprint(&self) -> Result<String> {
-        use sha2::{Digest, Sha256};
-        self.validate()?;
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(self).map_err(|e| e.to_string())?)
-        ))
-    }
-    /// Money atoms of the settlement currency as an outward interval.
-    pub fn money_interval(&self, atoms: i128) -> Result<PathInterval> {
-        self.money(atoms)
-    }
-    fn money(&self, atoms: i128) -> Result<PathInterval> {
-        ratio_interval(atoms, 10u128.pow(u32::from(self.money_decimals)))
-    }
-}
-
-/// Explicit initial resources; absent historical resources remain unknown.
-/// Only the original physical initial state can use zero consumed resources.
-#[derive(Debug, Clone)]
-pub struct PathRiskInitial {
-    pub at_seconds: f64,
-    pub quantity_atoms: i64,
-    pub wealth: PathInterval,
-    pub holding_age_seconds: Option<PathInterval>,
-    pub exposure_atom_seconds: Option<PathInterval>,
-    pub margin_buffer: Option<PathInterval>,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PathRiskBoundary {
-    Margin,
-    MaximumLoss,
-    ProtectedWealth,
-    AbsoluteQuantity,
-    HoldingTime,
-    ExposureTime,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PathRiskHit {
-    pub boundary: PathRiskBoundary,
-    /// Enclosure of the first physical hit, not a local notification time.
-    pub earliest_seconds: f64,
-    pub latest_seconds: f64,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PathRiskStatus {
-    Clear,
-    Hit,
-    Unknown,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum PathRiskEvent {
-    HardInvariantBreach,
-    MaximumLossTouch,
-}
-/// Sufficient physical branch resources. This state must stay inside the
-/// hidden joint posterior, including failure branches. It is not an observable
-/// alarm and cannot grant the controller an anticipatory cancellation right.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PathRiskState {
-    pub contract_sha256: String,
-    pub at_seconds: f64,
-    /// Cursor for contiguous, verified physical time since the path origin.
-    /// Advancing the model clock or restoring an unverified snapshot is not proof.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    covered_through_seconds: Option<f64>,
-    pub quantity_atoms: i64,
-    /// Absent if no starting wealth was observed. A model reward increment
-    /// cannot substitute for that missing account observation.
-    pub wealth: Option<PathInterval>,
-    /// Even when present, wealth is only a numerical estimate after an
-    /// unverified increment. Such snapshots cannot prove their increments.
-    #[serde(default = "default_unknown_wealth")]
-    pub(crate) wealth_unknown: bool,
-    /// Snapshots may contain wealth hits derived from unverified
-    /// numerical increments. Keep those records without certifying them.
-    #[serde(default)]
-    wealth_hit_history_verified: bool,
-    pub holding_age_seconds: Option<PathInterval>,
-    pub exposure_atom_seconds: Option<PathInterval>,
-    pub margin_buffer: Option<PathInterval>,
-    /// Lower bound from known endpoints only; no drawdown preference is added.
-    /// Unverified wealth history cannot certify it.
-    pub peak_wealth_lower: Option<f64>,
-    /// Upper bound on the path minimum from known margin observations only.
-    pub minimum_margin_upper: Option<f64>,
-    pub first_hits: Vec<PathRiskHit>,
-    /// No implemented whole-interval crossing enclosure exists for diffusion.
-    /// Refining an endpoint discretization never clears this latch.
-    pub continuous_path_unknown: bool,
-    pub boundary_unknown: bool,
-    pub history_unknown: bool,
-    /// Verified physical-coordinate tube carried across continuous segments.
-    /// A jump without certified reset transport invalidates this support.
-    pub(crate) physical_coordinate_tube: Option<Vec<PathInterval>>,
-    pub(crate) physical_coordinate_reference: Option<Vec<f64>>,
-    pub(crate) physical_coordinate_tube_unknown: bool,
-}
-
-// Exact integer conversion is proved from its significant bit count, without
-// a saturating float-to-integer roundtrip. Nonrepresentable integers get an
-// outward one-ULP envelope, including i128::MAX/u128::MAX.
-pub(crate) fn integer_interval(value: i128) -> PathInterval {
-    let magnitude = unsigned_interval(value.unsigned_abs());
-    if value < 0 {
-        PathInterval {
-            lower: -magnitude.upper,
-            upper: -magnitude.lower,
-        }
-    } else {
-        magnitude
-    }
-}
-fn unsigned_interval(value: u128) -> PathInterval {
-    let f = value as f64;
-    if value == 0 || 128 - value.leading_zeros() - value.trailing_zeros() <= 53 {
-        PathInterval::point(f)
-    } else {
-        PathInterval {
-            lower: f.next_down(),
-            upper: f.next_up(),
-        }
-    }
-}
-fn unsigned_ratio_interval(numerator: u128, denominator: u128) -> Result<PathInterval> {
-    if denominator == 0 {
-        return Err("zero path resource denominator".into());
-    }
-    if numerator == 0 {
-        return Ok(PathInterval::point(0.0));
-    }
-    let (mut a, mut b) = (numerator, denominator);
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    let n = numerator / a;
-    let d = denominator / a;
-    // A reduced dyadic rational with <=53 significant numerator bits has an
-    // exact binary64 representation at these integer scales.
-    if d.is_power_of_two() && 128 - n.leading_zeros() - n.trailing_zeros() <= 53 {
-        return Ok(PathInterval::point(n as f64 / d as f64));
-    }
-    unsigned_interval(numerator).div_positive(unsigned_interval(denominator))
-}
-fn ratio_interval(numerator: i128, denominator: u128) -> Result<PathInterval> {
-    let magnitude = unsigned_ratio_interval(numerator.unsigned_abs(), denominator)?;
-    Ok(if numerator < 0 {
-        PathInterval {
-            lower: -magnitude.upper,
-            upper: -magnitude.lower,
-        }
-    } else {
-        magnitude
-    })
-}
-// TwoSum's residual is exact for finite sums of binary64 values. A zero
-// residual proves a point sum exact; uncertain intervals still round outward.
-pub(crate) fn add_interval(a: PathInterval, b: PathInterval) -> Result<PathInterval> {
-    a.validate()?;
-    b.validate()?;
-    if a.lower == a.upper && b.lower == b.upper {
-        let sum = a.lower + b.lower;
-        if sum.is_finite() {
-            let vb = sum - a.lower;
-            let residual = (a.lower - (sum - vb)) + (b.lower - vb);
-            if residual == 0.0 {
-                return Ok(PathInterval::point(sum));
-            }
-        }
-    }
-    a.add(b)
-}
-pub(crate) fn sub_interval(a: PathInterval, b: PathInterval) -> Result<PathInterval> {
-    add_interval(
-        a,
-        PathInterval {
-            lower: -b.upper,
-            upper: -b.lower,
-        },
-    )
-}
-pub(crate) fn mul_interval(a: PathInterval, b: PathInterval) -> Result<PathInterval> {
-    a.validate()?;
-    b.validate()?;
-    if a.lower == a.upper && b.lower == b.upper {
-        fn parts(value: f64) -> (u128, i32) {
-            let bits = value.abs().to_bits();
-            let exponent = ((bits >> 52) & 0x7ff) as i32;
-            let fraction = bits & ((1u64 << 52) - 1);
-            if exponent == 0 {
-                (u128::from(fraction), -1074)
-            } else {
-                (u128::from(fraction | (1u64 << 52)), exponent - 1023 - 52)
-            }
-        }
-        let (am, ae) = parts(a.lower);
-        let (bm, be) = parts(b.lower);
-        let product = am * bm; // at most 106 bits
-        if product == 0 {
-            return Ok(PathInterval::point(0.0));
-        }
-        let significant_bits = 128 - product.leading_zeros() - product.trailing_zeros();
-        let exponent = ae + be + product.trailing_zeros() as i32;
-        if significant_bits <= 53
-            && exponent >= -1074
-            && exponent + significant_bits as i32 - 1 <= 1023
-        {
-            return Ok(PathInterval::point(a.lower * b.lower));
-        }
-    }
-    a.mul(b)
-}
-fn nonnegative_interval(value: PathInterval) -> Result<()> {
-    value.validate()?;
-    if value.lower < 0.0 {
-        return Err("negative physical path resource".into());
-    }
-    Ok(())
-}
-impl PathRiskState {
-    pub fn new(contract: &PathRiskContract, initial: PathRiskInitial) -> Result<Self> {
-        let mut state = Self {
-            contract_sha256: contract.fingerprint()?,
-            at_seconds: initial.at_seconds,
-            covered_through_seconds: (initial.at_seconds == 0.0).then_some(0.0),
-            quantity_atoms: initial.quantity_atoms,
-            wealth: Some(initial.wealth),
-            wealth_unknown: false,
-            wealth_hit_history_verified: true,
-            holding_age_seconds: initial.holding_age_seconds,
-            exposure_atom_seconds: initial.exposure_atom_seconds,
-            margin_buffer: initial.margin_buffer,
-            peak_wealth_lower: Some(initial.wealth.lower),
-            minimum_margin_upper: initial.margin_buffer.map(|m| m.upper),
-            first_hits: Vec::new(),
-            continuous_path_unknown: false,
-            boundary_unknown: initial.margin_buffer.is_none(),
-            history_unknown: initial.at_seconds > 0.0,
-            physical_coordinate_tube: None,
-            physical_coordinate_reference: None,
-            physical_coordinate_tube_unknown: initial.at_seconds > 0.0,
-        };
-        state.validate(contract)?;
-        state.check_boundaries(contract, 0.0)?;
-        Ok(state)
-    }
-    /// Seed a branch from its modeled position, without claiming any account
-    /// resources or covered history. This is not an account observation.
-    pub(crate) fn without_account(
-        contract: &PathRiskContract,
-        at_seconds: f64,
-        quantity_atoms: i64,
-    ) -> Result<Self> {
-        let state = Self {
-            contract_sha256: contract.fingerprint()?,
-            at_seconds,
-            covered_through_seconds: None,
-            quantity_atoms,
-            wealth: None,
-            wealth_unknown: true,
-            wealth_hit_history_verified: false,
-            holding_age_seconds: None,
-            exposure_atom_seconds: None,
-            margin_buffer: None,
-            peak_wealth_lower: None,
-            minimum_margin_upper: None,
-            first_hits: Vec::new(),
-            continuous_path_unknown: true,
-            boundary_unknown: true,
-            history_unknown: true,
-            physical_coordinate_tube: None,
-            physical_coordinate_reference: None,
-            physical_coordinate_tube_unknown: true,
-        };
-        state.validate(contract)?;
-        Ok(state)
-    }
-    pub fn validate(&self, contract: &PathRiskContract) -> Result<()> {
-        if self.contract_sha256 != contract.fingerprint()?
-            || !self.at_seconds.is_finite()
-            || self.at_seconds < 0.0
-            || self
-                .covered_through_seconds
-                .is_some_and(|end| !end.is_finite() || end < 0.0 || end > self.at_seconds)
-            || self.peak_wealth_lower.is_some_and(|peak| !peak.is_finite())
-            || self.wealth.is_some() != self.peak_wealth_lower.is_some()
-            || (!self.wealth_unknown
-                && !matches!((self.wealth, self.peak_wealth_lower),
-                    (Some(wealth), Some(peak)) if peak >= wealth.lower))
-            || self.minimum_margin_upper.is_some_and(|m| !m.is_finite())
-        {
-            return Err("physical path risk state/contract mismatch".into());
-        }
-        if let Some(wealth) = self.wealth {
-            wealth.validate()?;
-        }
-        if let Some(tube) = &self.physical_coordinate_tube {
-            if tube.is_empty() || self.physical_coordinate_tube_unknown {
-                return Err("invalid carried physical coordinate tube".into());
-            }
-            for coordinate in tube {
-                coordinate.validate()?;
-            }
-            if self
-                .physical_coordinate_reference
-                .as_ref()
-                .is_none_or(|reference| {
-                    reference.len() != tube.len()
-                        || reference.iter().any(|value| !value.is_finite())
-                })
-            {
-                return Err("physical coordinate tube lacks its numerical reference".into());
-            }
-        } else if self.physical_coordinate_reference.is_some() {
-            return Err("physical coordinate reference lacks a verified tube".into());
-        }
-        if let Some(margin) = self.margin_buffer {
-            margin.validate()?;
-        }
-        for value in [self.holding_age_seconds, self.exposure_atom_seconds]
-            .into_iter()
-            .flatten()
-        {
-            nonnegative_interval(value)?;
-        }
-        if self.quantity_atoms == 0
-            && self.holding_age_seconds != Some(PathInterval::point(0.0))
-            && !(self.holding_age_seconds.is_none()
-                && self.wealth.is_none()
-                && self.history_unknown)
-        {
-            return Err("flat physical position has nonzero/unknown holding age".into());
-        }
-        for (index, hit) in self.first_hits.iter().enumerate() {
-            if !hit.earliest_seconds.is_finite()
-                || !hit.latest_seconds.is_finite()
-                || hit.earliest_seconds < 0.0
-                || hit.earliest_seconds > hit.latest_seconds
-                || hit.latest_seconds > self.at_seconds
-                || self.first_hits[..index]
-                    .iter()
-                    .any(|old| old.boundary == hit.boundary)
-            {
-                return Err("invalid physical first-hit enclosure".into());
-            }
-        }
-        Ok(())
-    }
-    fn has_covered_clock(&self) -> bool {
-        self.at_seconds.is_finite() && self.covered_through_seconds == Some(self.at_seconds)
-    }
-    pub(crate) fn has_physical_coordinate_support(&self) -> bool {
-        // A point seed is only available at the origin. At positive times a
-        // numerical coordinate alone cannot stand in for a propagated tube.
-        !self.physical_coordinate_tube_unknown
-            && (self.at_seconds == 0.0 || self.physical_coordinate_tube.is_some())
-    }
-    fn resources_clear(&self) -> bool {
-        !self.continuous_path_unknown
-            && !self.boundary_unknown
-            && !self.wealth_unknown
-            && self.wealth.is_some()
-            && self.peak_wealth_lower.is_some()
-            && !self.history_unknown
-            && self.has_physical_coordinate_support()
-            && self.margin_buffer.is_some_and(|margin| margin.lower > 0.0)
-    }
-    /// `Clear` covers the branch prefix only. Terminal policy and support
-    /// completeness are separate obligations of the same-kernel traversal.
-    pub fn status(&self) -> PathRiskStatus {
-        self.status_matching(|_| true)
-    }
-
-    pub(crate) fn status_for(&self, event: PathRiskEvent) -> PathRiskStatus {
-        self.status_matching(|boundary| match event {
-            PathRiskEvent::HardInvariantBreach => boundary != PathRiskBoundary::MaximumLoss,
-            PathRiskEvent::MaximumLossTouch => boundary == PathRiskBoundary::MaximumLoss,
-        })
-    }
-
-    fn status_matching(&self, includes: impl Fn(PathRiskBoundary) -> bool) -> PathRiskStatus {
-        let mut hits = self.first_hits.iter().filter(|hit| includes(hit.boundary)).peekable();
-        let recorded = hits.peek().is_some();
-        if hits.any(|hit| {
-            self.wealth_hit_history_verified
-                || !matches!(
-                    hit.boundary,
-                    PathRiskBoundary::MaximumLoss | PathRiskBoundary::ProtectedWealth
-                )
-        }) {
-            PathRiskStatus::Hit
-        } else if recorded || !self.has_covered_clock() || !self.resources_clear() {
-            PathRiskStatus::Unknown
-        } else {
-            PathRiskStatus::Clear
-        }
-    }
-    fn latch(&mut self, boundary: PathRiskBoundary, earliest_seconds: f64) {
-        if !self.first_hits.iter().any(|hit| hit.boundary == boundary) {
-            self.first_hits.push(PathRiskHit {
-                boundary,
-                earliest_seconds,
-                latest_seconds: self.at_seconds,
-            });
-        }
-    }
-    fn upper_boundary(
-        &mut self,
-        boundary: PathRiskBoundary,
-        value: PathInterval,
-        limit: PathInterval,
-        inclusive: bool,
-        earliest: f64,
-    ) {
-        let hit = if inclusive {
-            value.lower >= limit.upper
-        } else {
-            value.lower > limit.upper
-        };
-        let clear = if inclusive {
-            value.upper < limit.lower
-        } else {
-            value.upper <= limit.lower
-        };
-        if hit {
-            self.latch(boundary, earliest);
-        } else if !clear {
-            self.boundary_unknown = true;
-        }
-    }
-    fn check_boundaries(&mut self, contract: &PathRiskContract, resource_start: f64) -> Result<()> {
-        let earliest =
-            if self.history_unknown || self.continuous_path_unknown || self.boundary_unknown {
-                0.0
-            } else {
-                resource_start
-            };
-        if let Some(wealth) = self.wealth.filter(|_| !self.wealth_unknown) {
-            let loss = sub_interval(
-                contract.money(contract.mandate.loss_reference_equity_product_atoms)?,
-                wealth,
-            )?;
-            self.upper_boundary(
-                PathRiskBoundary::MaximumLoss,
-                loss,
-                contract.money(contract.mandate.maximum_loss_product_atoms)?,
-                false,
-                earliest,
-            );
-            let shortfall = sub_interval(
-                contract.money(contract.mandate.protected_product_atoms)?,
-                wealth,
-            )?;
-            self.upper_boundary(
-                PathRiskBoundary::ProtectedWealth,
-                shortfall,
-                PathInterval::point(0.0),
-                false,
-                earliest,
-            );
-        }
-        if let Some(margin) = self.margin_buffer {
-            if margin.upper <= 0.0 {
-                self.latch(PathRiskBoundary::Margin, earliest);
-            } else if margin.lower <= 0.0 {
-                self.boundary_unknown = true;
-            }
-        }
-        if contract
-            .mandate
-            .exceeds_net_limit(i128::from(self.quantity_atoms).abs())
-        {
-            self.latch(
-                PathRiskBoundary::AbsoluteQuantity,
-                if self.history_unknown || self.boundary_unknown {
-                    0.0
-                } else {
-                    self.at_seconds
-                },
-            );
-        }
-        Ok(())
-    }
-    /// Possible/certain breach on a no-jump segment. Both resources grow
-    /// monotonically at the physical inventory, not at the locally reported one.
-    pub(crate) fn inventory_breach_without_jump(
-        &self,
-        contract: &PathRiskContract,
-        dt: f64,
-    ) -> Result<(bool, bool)> {
-        if !dt.is_finite()
-            || dt < 0.0
-            || self.history_unknown
-            || (self.at_seconds != 0.0 && !self.has_covered_clock())
-        {
-            return Err("inventory first-hit lacks a verified resource clock".into());
-        }
-        let excess = contract
-            .mandate
-            .exceeds_net_limit(i128::from(self.quantity_atoms).abs());
-        Ok((excess, excess))
-    }
-    fn advance_resource_clock(&mut self, end_seconds: f64) -> Result<()> {
-        if !end_seconds.is_finite() || end_seconds < self.at_seconds {
-            return Err("physical path time moved backwards".into());
-        }
-        let dt = sub_interval(
-            PathInterval::point(end_seconds),
-            PathInterval::point(self.at_seconds),
-        )?;
-        if self.quantity_atoms != 0 && end_seconds > self.at_seconds {
-            if let Some(age) = self.holding_age_seconds {
-                self.holding_age_seconds = Some(add_interval(age, dt)?);
-            }
-            if let Some(exposure) = self.exposure_atom_seconds {
-                self.exposure_atom_seconds = Some(add_interval(
-                    exposure,
-                    mul_interval(integer_interval(i128::from(self.quantity_atoms).abs()), dt)?,
-                )?);
-            }
-        }
-        self.at_seconds = end_seconds;
-        Ok(())
-    }
-    /// Consume an analytic whole-path enclosure from the actual joint flow.
-    /// The witness is bound to the entire initial physical resource state;
-    /// it cannot certify a segment after a jump, resource reset, or prior
-    /// endpoint-only advance. Existing unknown history and hits are retained.
-    pub fn advance_enclosed_segment(
-        &mut self,
-        contract: &PathRiskContract,
-        enclosure: &crate::joint::wealth::DeterministicPathEnclosure,
-    ) -> Result<()> {
-        self.validate(contract)?;
-        if self.wealth.is_none() || !enclosure.matches(self) {
-            return Err("deterministic path proof does not bind the initial resources".into());
-        }
-        let start = self.at_seconds;
-        let mut next = self.clone();
-        next.continuous_path_unknown |= !self.has_covered_clock();
-        next.advance_resource_clock(enclosure.end_seconds())?;
-        next.set_wealth(enclosure.endpoint_wealth());
-        next.physical_coordinate_tube = Some(enclosure.endpoint_coordinates().to_vec());
-        next.physical_coordinate_reference = Some(enclosure.numerical_endpoint().to_vec());
-        next.margin_buffer = enclosure.endpoint_margin();
-        if let Some(path) = enclosure.whole_path_margin() {
-            // A definite hit on this segment does not rule out an earlier
-            // hit on an uncovered prefix.
-            if path.upper <= 0.0 {
-                let earliest = if self.status() == PathRiskStatus::Clear {
-                    start
-                } else {
-                    0.0
-                };
-                next.latch(PathRiskBoundary::Margin, earliest);
-            } else if path.lower <= 0.0 {
-                next.boundary_unknown = true;
-            }
-            next.minimum_margin_upper = Some(
-                next.minimum_margin_upper
-                    .map_or(path.upper, |old| old.min(path.upper)),
-            );
-        }
-        if next.at_seconds > start
-            && (enclosure.whole_path_margin().is_none() || next.margin_buffer.is_none())
-        {
-            // A physical wealth tube cannot substitute for an account margin
-            // path law. An initial observation does not certify a positive interval.
-            next.continuous_path_unknown = true;
-        }
-        if let Some(margin) = next.margin_buffer {
-            next.minimum_margin_upper = Some(
-                next.minimum_margin_upper
-                    .map_or(margin.upper, |old| old.min(margin.upper)),
-            );
-        }
-        next.check_boundaries(contract, start)?;
-        if !next.wealth_unknown {
-            let path_wealth = enclosure.whole_path_wealth();
-            let floor = contract.money(contract.mandate.protected_product_atoms)?;
-            let loss_floor = sub_interval(
-                contract.money(contract.mandate.loss_reference_equity_product_atoms)?,
-                contract.money(contract.mandate.maximum_loss_product_atoms)?,
-            )?;
-            // Check the whole verified tube, including excursions between safe
-            // endpoints. A possible crossing remains Unknown unless an endpoint
-            // or another independent enclosure proves the hit.
-            if path_wealth.lower < floor.upper || path_wealth.lower < loss_floor.upper {
-                next.boundary_unknown = true;
-            }
-        }
-        if self.status() == PathRiskStatus::Clear
-            && next.first_hits.is_empty()
-            && next.resources_clear()
-        {
-            next.covered_through_seconds = Some(next.at_seconds);
-        }
-        next.validate(contract)?;
-        *self = next;
-        Ok(())
-    }
-    /// Advance a no-physical-jump segment. Quantity is constant on this
-    /// segment; hidden fills must split it through `apply_physical_jump`.
-    /// The wealth delta is the existing self-financing joint reward, including
-    /// mark motion/funding exactly once. It is only an endpoint enclosure.
-    pub fn advance_segment(
-        &mut self,
-        contract: &PathRiskContract,
-        end_seconds: f64,
-        wealth_delta: PathInterval,
-    ) -> Result<()> {
-        self.validate(contract)?;
-        wealth_delta.validate()?;
-        let start = self.at_seconds;
-        let mut next = self.clone();
-        next.advance_resource_clock(end_seconds)?;
-        if let Some(wealth) = next.wealth {
-            next.set_wealth(add_interval(wealth, wealth_delta)?);
-        }
-        next.continuous_path_unknown |= !self.has_covered_clock();
-        if end_seconds > start {
-            next.continuous_path_unknown = true;
-            next.invalidate_physical_coordinates();
-            next.margin_buffer = None;
-        } else if wealth_delta != PathInterval::point(0.0) {
-            // Nontrivial instantaneous wealth changes must use the physical
-            // jump path. Do not carry pre-change margin or coordinates into
-            // a subsequent proof from this endpoint-only update.
-            next.boundary_unknown = true;
-            next.margin_buffer = None;
-            next.invalidate_physical_coordinates();
-        }
-        next.check_boundaries(contract, start)?;
-        next.validate(contract)?;
-        *self = next;
-        Ok(())
-    }
-    fn set_wealth(&mut self, wealth: PathInterval) {
-        self.wealth = Some(wealth);
-        if !self.wealth_unknown {
-            self.peak_wealth_lower = Some(
-                self.peak_wealth_lower
-                    .map_or(wealth.lower, |peak| peak.max(wealth.lower)),
-            );
-        }
-    }
-    /// A numerical increment without a verified enclosure cannot support
-    /// later wealth-boundary conclusions, even after a new coordinate tube.
-    pub(crate) fn mark_wealth_unknown(&mut self) {
-        self.wealth_unknown = true;
-    }
-    pub(crate) fn invalidate_physical_coordinates(&mut self) {
-        self.physical_coordinate_tube = None;
-        self.physical_coordinate_reference = None;
-        self.physical_coordinate_tube_unknown = true;
-    }
-    /// Transport booked cash at the receipt cut when its physical occurrence
-    /// time is unavailable. Preserve previously established hits and public
-    /// coordinates. The amount alone cannot certify the equity or margin path.
-    pub(crate) fn apply_unordered_cash(
-        &mut self,
-        contract: &PathRiskContract,
-        cash: PathInterval,
-    ) -> Result<()> {
-        self.validate(contract)?;
-        cash.validate()?;
-        let mut next = self.clone();
-        next.mark_wealth_unknown();
-        if let Some(wealth) = next.wealth {
-            next.set_wealth(add_interval(wealth, cash)?);
-        }
-        next.margin_buffer = None;
-        next.covered_through_seconds = None;
-        next.boundary_unknown = true;
-        next.continuous_path_unknown = true;
-        next.validate(contract)?;
-        *self = next;
-        Ok(())
-    }
-
-    /// A physical fill/fee/funding/liquidation/ADL/cash jump. Delivery of its
-    /// private notification must not call this again. Losses are retained even
-    /// after recovery, and a nonzero sign change does not restart holding age.
-    /// Margin must come from the account margin law, never economic cash.
-    pub fn apply_physical_jump(
-        &mut self,
-        contract: &PathRiskContract,
-        new_quantity_atoms: i64,
-        wealth_delta: PathInterval,
-        margin_buffer: Option<PathInterval>,
-    ) -> Result<()> {
-        self.validate(contract)?;
-        wealth_delta.validate()?;
-        if let Some(margin) = margin_buffer {
-            margin.validate()?;
-        }
-        let mut next = self.clone();
-        next.continuous_path_unknown |= !self.has_covered_clock();
-        if new_quantity_atoms == 0 || next.quantity_atoms == 0 {
-            next.holding_age_seconds = Some(PathInterval::point(0.0));
-        }
-        next.quantity_atoms = new_quantity_atoms;
-        next.invalidate_physical_coordinates();
-        if let Some(wealth) = next.wealth {
-            next.set_wealth(add_interval(wealth, wealth_delta)?);
-        }
-        next.margin_buffer = margin_buffer;
-        if margin_buffer.is_none() {
-            next.boundary_unknown = true;
-        }
-        if let Some(margin) = margin_buffer {
-            next.minimum_margin_upper = Some(
-                next.minimum_margin_upper
-                    .map_or(margin.upper, |old| old.min(margin.upper)),
-            );
-        }
-        next.check_boundaries(contract, next.at_seconds)?;
-        next.validate(contract)?;
-        *self = next;
-        Ok(())
-    }
-}
