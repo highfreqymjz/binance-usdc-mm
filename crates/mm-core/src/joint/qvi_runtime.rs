@@ -1344,6 +1344,9 @@ impl Proposal {
             {
                 return Err("selected continuation differs from its action, digest or modeled commitments".into());
             }
+            if let Some(offset) = candidate.represented_operating_profit_offset {
+                window::check_operating_profit_offset(artifact, state, &forecast, self.now_ns, offset)?;
+            }
         }
         if !found {
             return Err("root comparison lacks its selected action".into());

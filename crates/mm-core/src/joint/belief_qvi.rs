@@ -1603,7 +1603,7 @@ pub struct JointLocalExecutionBinding {
     pub destination_slots: Vec<Option<usize>>,
     pub destination_commands: Vec<Option<usize>>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum JointOrderIdentity {
     Canonical(super::market::OrderKey),
@@ -1623,7 +1623,7 @@ pub struct JointInterventionBinding {
     pub new_slots: Vec<(usize, i8)>,
     pub destination_commands: Vec<Option<usize>>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointOrderBinding {
     pub key: JointOrderIdentity,
@@ -5862,13 +5862,7 @@ impl JointObservationMap {
         label: &str,
     ) -> Result<Vec<usize>> {
         self.allowed_axes(model)?;
-        let private = serde_json::from_str::<serde_json::Value>(label)
-            .ok()
-            .and_then(|v| v.get(0).and_then(|v| v.as_str()).map(str::to_owned))
-            .is_some_and(|tag| {
-                matches!(tag.as_str(), "private" | "private-confirmed" | "completion")
-            });
-        if label == qvi::FirstArrivalObservation::SILENT || private {
+        if label == qvi::FirstArrivalObservation::SILENT {
             return Ok(vec![]);
         }
         let source = self
@@ -5987,12 +5981,48 @@ impl JointMarkWealth {
 type QuantityCells =
     std::collections::BTreeMap<(String, i8), (usize, std::collections::BTreeSet<i64>)>;
 
+type CompletionMark = (String, i64, i64, bool);
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ArrivalMark {
     Public(String, SweepQuantity),
+    Fill {
+        order: JointOrderBinding,
+        quantity: i64,
+        price_offset: i64,
+        confirmed: bool,
+        completion: Option<CompletionMark>,
+    },
+    Completion(JointOrderBinding, CompletionMark),
     Other(String),
+    Silent,
 }
+impl ArrivalMark {
+    fn observation_label(&self) -> Result<String> {
+        match self {
+            Self::Public(label, sweep) => serde_json::to_string(&(
+                "public-quantity", label, sweep.side, sweep.lower, sweep.upper,
+            )),
+            Self::Fill { order, quantity, price_offset, confirmed, completion } => {
+                let kind = if *confirmed { "private-confirmed" } else { "private" };
+                serde_json::to_string(&(kind, order, quantity, price_offset, completion))
+            }
+            Self::Completion(order, completion) => {
+                serde_json::to_string(&("completion", order, Some(completion)))
+            }
+            Self::Other(label) => return Ok(format!("other:{label}")),
+            Self::Silent => return Ok(qvi::FirstArrivalObservation::SILENT.to_owned()),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
 type MarkedArrivals = std::collections::BTreeMap<ArrivalMark, Vec<JointBranch>>;
+struct LabeledArrival {
+    label: String,
+    mark: ArrivalMark,
+    branches: JointBelief,
+}
 
 /// Dynamic programming on the observable joint posterior. Hidden physical
 /// paths with the same observation are summed BEFORE the next maximization.
@@ -6096,8 +6126,6 @@ impl JointKernel<'_> {
         }
         Ok(duration)
     }
-    /// The observable partition must span all contributing hidden stages.
-    /// Within each cell the common mark PMF cancels on conditioning.
     /// Public sweeps out of a unit-mass branch as observed first arrivals
     /// (observation-driven law): pooled per receipt bin, grouped by their
     /// mark, with mass = rate. Returns the escaped and the L1 approximation
@@ -6135,10 +6163,12 @@ impl JointKernel<'_> {
         Ok((escape, approximation))
     }
 
+    /// Partition across all contributing hidden stages. Within each cell the
+    /// common quantity PMF cancels when conditioning.
     fn partition_arrivals(
         &self,
         absorbed: MarkedArrivals,
-    ) -> Result<std::collections::BTreeMap<String, Vec<JointBranch>>> {
+    ) -> Result<Vec<LabeledArrival>> {
         let mut cells = QuantityCells::default();
         for mark in absorbed.keys() {
             qvi::check_decision_cancellation()?;
@@ -6160,17 +6190,14 @@ impl JointKernel<'_> {
                 return Err(qvi::COMPUTE_DEADLINE.into());
             }
         }
-        let mut groups = std::collections::BTreeMap::<String, Vec<JointBranch>>::new();
+        let mut groups = MarkedArrivals::new();
         for (mark, rows) in absorbed {
-            let (label, sweep) = match mark {
-                ArrivalMark::Other(label) => {
-                    groups.entry(label).or_default().extend(rows);
-                    if groups.len() > self.law.maximum_observations {
-                        return Err(qvi::COMPUTE_DEADLINE.into());
-                    }
-                    continue;
+            let ArrivalMark::Public(label, sweep) = mark else {
+                groups.insert(mark, rows);
+                if groups.len() > self.law.maximum_observations {
+                    return Err(qvi::COMPUTE_DEADLINE.into());
                 }
-                ArrivalMark::Public(label, sweep) => (label, sweep),
+                continue;
             };
             let (_, cuts) = &cells[&(label.clone(), sweep.side)];
             let mut bounds = cuts.range(sweep.lower..).copied().peekable();
@@ -6180,12 +6207,8 @@ impl JointKernel<'_> {
                     break;
                 }
                 let hi = bounds.peek().map(|b| *b - 1).or(sweep.upper);
-                let observation_key = || {
-                    serde_json::to_string(&("public-quantity", &label, sweep.side, lo, hi))
-                        .map_err(|e| e.to_string())
-                };
                 if lo == sweep.lower && hi == sweep.upper {
-                    groups.entry(observation_key()?).or_default().extend(rows);
+                    groups.entry(ArrivalMark::Public(label, sweep)).or_default().extend(rows);
                     break;
                 }
                 let (marks, total) = match parent_mass {
@@ -6210,7 +6233,8 @@ impl JointKernel<'_> {
                 if probability == 0.0 {
                     continue;
                 }
-                let group = groups.entry(observation_key()?).or_default();
+                let cell = SweepQuantity { lower: lo, upper: hi, ..sweep };
+                let group = groups.entry(ArrivalMark::Public(label.clone(), cell)).or_default();
                 for row in &rows {
                     qvi::check_decision_cancellation()?;
                     let mut branch = row.clone();
@@ -6222,7 +6246,17 @@ impl JointKernel<'_> {
                 return Err(qvi::COMPUTE_DEADLINE.into());
             }
         }
-        Ok(groups)
+        let mut labeled = groups
+            .into_iter()
+            .map(|(mark, rows)| Ok(LabeledArrival {
+                label: mark.observation_label()?,
+                mark,
+                branches: rows.into(),
+            }))
+            .collect::<Result<Vec<_>>>()?;
+        // Preserve report order and the summation order of absorbed mass.
+        labeled.sort_unstable_by(|left, right| left.label.cmp(&right.label));
+        Ok(labeled)
     }
     /// Point intensities of all marked first arrivals from one unit branch.
     fn first_arrival_emissions(
@@ -6279,14 +6313,18 @@ impl JointKernel<'_> {
                         next.pending[k].fills[l].reconciliations.clear();
                         next.pending[k].fills[l].deliveries.push(record.clone());
                     }
-                    serde_json::to_string(&(
-                        if confirmed_delivery.is_some() { "private-confirmed" } else { "private" },
-                        &fill.order, arrival.quantity_atoms, fill.price_offset_atoms, completion,
-                    ))
+                    ArrivalMark::Fill {
+                        order: fill.order.clone(),
+                        quantity: arrival.quantity_atoms,
+                        price_offset: fill.price_offset_atoms,
+                        confirmed: confirmed_delivery.is_some(),
+                        completion,
+                    }
                 } else {
                     let terminal = pending.completion.as_ref().ok_or("completion state absent")?;
-                    serde_json::to_string(&("completion", &terminal.order, completion))
-                }.map_err(|e| e.to_string())?;
+                    let completion = completion.ok_or("predicted terminal receipt absent")?;
+                    ArrivalMark::Completion(terminal.order.clone(), completion)
+                };
                 if arrival.completion && !pending.completion.as_ref().is_some_and(|c| c.queried)
                 {
                     next.confirm_completion_command(
@@ -6300,13 +6338,13 @@ impl JointKernel<'_> {
                     )?;
                 }
                 next.pending.retain(pending_notification_unresolved);
-                groups.entry(ArrivalMark::Other(key)).or_default().push(next);
+                groups.entry(key).or_default().push(next);
             }
         }
         self.model
             .immediate_emissions(self.law, branch, flow, None, |label, next, _| {
                 groups
-                    .entry(ArrivalMark::Other(format!("other:{label}")))
+                    .entry(ArrivalMark::Other(label.to_owned()))
                     .or_default()
                     .push(next);
                 Ok(())
@@ -7078,7 +7116,7 @@ impl JointKernel<'_> {
                 let sweep_escape = std::cell::Cell::new(0.0_f64);
                 let sweep_approximation = std::cell::Cell::new(0.0_f64);
                 {
-                    let mut notification_rows = std::collections::HashMap::new();
+                    let mut emission_rows = std::collections::HashMap::new();
                     let mut sink = |current: &JointPosterior, weight: f64| -> Result<()> {
                         if weight == 0.0 { return Ok(()); }
                         for branch in &current.branches {
@@ -7086,9 +7124,9 @@ impl JointKernel<'_> {
                             let mut unit = branch.clone();
                             unit.mass = 1.0;
                             let key = super::key_bytes::to_key(&unit).map_err(|e| e.to_string())?;
-                            let cache_room = notification_rows.len() < self.law.maximum_branches;
+                            let cache_room = emission_rows.len() < self.law.maximum_branches;
                             let generated;
-                            let (marks, escape_rate, approximation_rate) = match notification_rows.entry(key) {
+                            let (marks, escape_rate, approximation_rate) = match emission_rows.entry(key) {
                                 std::collections::hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
                                 std::collections::hash_map::Entry::Vacant(entry) => {
                                     generated = self.first_arrival_emissions(&unit, flow, current.time)?;
@@ -7134,7 +7172,11 @@ impl JointKernel<'_> {
                     super::numeric::nonnegative_product_upper(approximated, before)?)?;
                 let silent_mass = normalize_joint(&mut silent)?;
                 let mut absorbed = self.partition_arrivals(absorbed)?;
-                let absorbed_mass: f64 = absorbed.values().flatten().map(|b| b.mass).sum();
+                let absorbed_mass: f64 = absorbed
+                    .iter()
+                    .flat_map(|arrival| &arrival.branches)
+                    .map(|branch| branch.mass)
+                    .sum();
                 // Conservation is the check that every killed transition was
                 // absorbed: what is neither silent nor absorbed must be within
                 // the escaped (cut tail, omitted) mass.
@@ -7148,12 +7190,12 @@ impl JointKernel<'_> {
                 self.model.validate_joint(self.law, &silent)?;
                 sub_escaped += escaped.upper * before;
                 survival_mass = positive_product(survival_mass, silent_mass)?;
-                for branches in absorbed.values_mut() {
-                    for branch in branches {
+                for arrival in &mut absorbed {
+                    for branch in &mut arrival.branches {
                         branch.mass = positive_product(branch.mass, before)?;
                     }
                 }
-                outcomes.extend(self.project_first_arrival(&silent, flow, absorbed.into_iter().collect(), escaped_mass)?);
+                outcomes.extend(self.project_first_arrival(&silent, flow, absorbed, escaped_mass)?);
                 *escaped_mass += sub_escaped;
                 survivor = silent;
                 inner = inner_next;
@@ -7180,72 +7222,50 @@ impl JointKernel<'_> {
         for branch in &mut survivor.branches {
             branch.mass = positive_product(branch.mass, survival_mass)?;
         }
-        let silent = vec![(
-            qvi::FirstArrivalObservation::SILENT.to_owned(),
-            std::mem::take(&mut survivor.branches),
-        )];
+        let silent = [LabeledArrival {
+            label: qvi::FirstArrivalObservation::SILENT.to_owned(),
+            mark: ArrivalMark::Silent,
+            branches: std::mem::take(&mut survivor.branches),
+        }];
         outcomes.extend(self.project_first_arrival(&survivor, flow, silent, escaped_mass)?);
         Ok(outcomes)
     }
     /// Each observable stratum keeps at most the law's branch capacity; mass
     /// beyond it is omitted (a true submeasure cut, in absolute probability)
     /// and added to `escaped_mass`.
-    fn project_first_arrival<B: Into<JointBelief>>(
+    fn project_first_arrival(
         &self,
         endpoint: &JointPosterior,
         flow: &str,
-        raw: Vec<(String, B)>,
+        raw: impl IntoIterator<Item = LabeledArrival>,
         escaped_mass: &mut f64,
     ) -> Result<Vec<(qvi::FirstArrivalObservation, JointPosterior)>> {
         let mut outcomes = Vec::new();
-        for (observation, cells) in raw {
-            let branches = cells.into();
+        for LabeledArrival { label: observation, mark, branches } in raw {
             if branches.is_empty() {
                 continue;
             }
             let mut destination = endpoint.with_branches(branches);
-            if observation.starts_with("[\"private\"")
-                || observation.starts_with("[\"private-confirmed\"")
-            {
-                let (kind, order, quantity, _price_offset, completion): (
-                    String,
-                    JointOrderBinding,
-                    i64,
-                    i64,
-                    Option<(String, i64, i64, bool)>,
-                ) = serde_json::from_str(&observation).map_err(|e| e.to_string())?;
-                if kind == "private" {
-                    update_predicted_known_fill(self.law, &mut destination, &order, quantity)?;
+            match &mark {
+                ArrivalMark::Fill { order, quantity, confirmed, completion, .. } => {
+                    if !confirmed {
+                        update_predicted_known_fill(self.law, &mut destination, order, *quantity)?;
+                    }
+                    if let Some((_, total, filled, false)) = completion {
+                        update_predicted_known_completion(
+                            self.law, &mut destination, order, *total, *filled,
+                        )?;
+                    }
                 }
-                if let Some((_label, total, filled, false)) = completion {
+                ArrivalMark::Completion(order, (_, total, filled, false)) => {
                     update_predicted_known_completion(
-                        self.law,
-                        &mut destination,
-                        &order,
-                        total,
-                        filled,
+                        self.law, &mut destination, order, *total, *filled,
                     )?;
                 }
-            } else if observation.starts_with("[\"completion\"") {
-                let (_, order, completion): (
-                    String,
-                    JointOrderBinding,
-                    Option<(String, i64, i64, bool)>,
-                ) = serde_json::from_str(&observation).map_err(|e| e.to_string())?;
-                let (_label, total, filled, queried) =
-                    completion.ok_or("predicted terminal receipt absent")?;
-                if !queried {
-                    update_predicted_known_completion(
-                        self.law,
-                        &mut destination,
-                        &order,
-                        total,
-                        filled,
-                    )?;
-                }
+                _ => {}
             }
             let mut alternatives = Vec::new();
-            if let Some(label) = observation.strip_prefix("other:") {
+            if let ArrivalMark::Other(label) = &mark {
                 if let Err(original) =
                     update_known_other(self.model, self.law, &mut destination, flow, label, &[])
                 {
@@ -7296,12 +7316,10 @@ impl JointKernel<'_> {
                     destination = alternatives.pop().ok_or(qvi::OUTSIDE_SUPPORT)?;
                 }
             }
-            let source = if observation.starts_with("[\"public-quantity\"") {
-                let (_, label, _, _, _): (String, String, i8, i64, Option<i64>) =
-                    serde_json::from_str(&observation).map_err(|e| e.to_string())?;
-                format!("public:{label}")
-            } else {
-                observation.clone()
+            let source: std::borrow::Cow<'_, str> = match &mark {
+                ArrivalMark::Public(label, _) => std::borrow::Cow::Owned(format!("public:{label}")),
+                ArrivalMark::Other(_) => std::borrow::Cow::Borrowed(observation.as_str()),
+                _ => std::borrow::Cow::Borrowed(qvi::FirstArrivalObservation::SILENT),
             };
             for mut destination in std::iter::once(destination).chain(alternatives) {
                 self.refresh_known_quote_edges(&mut destination)?;

@@ -854,7 +854,7 @@ struct RepresentedExecutionAdjustment {
 }
 
 fn represented_execution_adjustment(
-    policy: &WindowPolicy<'_>,
+    artifact: &Artifact,
     core: &EngineState,
     rooted: &JointPosterior,
     now_ns: u64,
@@ -881,7 +881,7 @@ fn represented_execution_adjustment(
     let money_scale = atom_bounds(10_i128.pow(u32::from(contract.money_decimals)));
     let multiplier = contract.notional_multiplier()?;
     let booked_inventory = core.ledger.position;
-    let mark = if let (Some(official), Some(model)) = (&core.official_mark, &policy.runtime.mark_wealth)
+    let mark = if let (Some(official), Some(model)) = (&core.official_mark, &artifact.joint.mark_wealth)
         && official.price_atoms == health.mark_price
         && official.receive_ns <= now_ns
         && let Some(&known) = rooted.known_coordinates.get(model.mark_axis)
@@ -917,7 +917,7 @@ fn represented_execution_adjustment(
         if branch.mass == 0.0 {
             continue;
         }
-        let physical_inventory = branch.physical_quantity(&policy.runtime.law)?;
+        let physical_inventory = branch.physical_quantity(&artifact.joint.law)?;
         let mut inventory = booked_inventory;
         let mut fills = zero;
         let mut has_unbooked_fills = false;
@@ -928,7 +928,7 @@ fn represented_execution_adjustment(
             else {
                 return Ok(false);
             };
-            let occurred_ns = policy.artifact.model_deadline_ns(time)?;
+            let occurred_ns = artifact.model_deadline_ns(time)?;
             // Branch merging retains the earliest represented occurrence.
             // Bound fees from that instant through the entire root cut.
             let lower_ns = occurred_ns.saturating_sub(1);
@@ -991,6 +991,59 @@ fn represented_execution_adjustment(
     }))
 }
 
+fn represented_operating_prefix(
+    artifact: &Artifact,
+    core: &EngineState,
+    rooted: &JointPosterior,
+    now_ns: u64,
+    booked: i128,
+) -> Result<Option<RepresentedExecutionAdjustment>> {
+    let Some(adjustment) = represented_execution_adjustment(artifact, core, rooted, now_ns)? else {
+        return Ok(None);
+    };
+    let booked = crate::risk::integer_interval(booked);
+    let booked = Interval { lower: booked.lower, upper: booked.upper }
+        .div_positive(Interval::point(10_f64.powi(i32::from(crate::RESIDUAL_DECIMALS))))?;
+    Ok(Some(RepresentedExecutionAdjustment {
+        mean: booked.add(adjustment.mean)?,
+        support: booked.add(adjustment.support)?,
+    }))
+}
+
+fn operating_money_bounds(core: &EngineState, lower: i128, upper: i128) -> Result<Interval> {
+    let lower = crate::risk::integer_interval(lower).lower;
+    let upper = crate::risk::integer_interval(upper).upper;
+    let scale = crate::risk::integer_interval(10_i128.pow(u32::from(core.config.contract.money_decimals)));
+    Interval { lower, upper }.div_positive(Interval { lower: scale.lower, upper: scale.upper })
+}
+
+fn off_ledger_cash_bounds(core: &EngineState) -> Result<Option<Interval>> {
+    core.config.mandate.economic_limits.and_then(|limits| limits.off_ledger_cash)
+        .map(|cash| operating_money_bounds(core, cash.lower_atoms, cash.upper_atoms))
+        .transpose()
+}
+
+pub(super) fn check_operating_profit_offset(
+    artifact: &Artifact,
+    core: &EngineState,
+    rooted: &JointPosterior,
+    now_ns: u64,
+    claimed: Interval,
+) -> Result<()> {
+    let booked = core.booked_operating_wealth_change_18(now_ns)?;
+    let exact = core.joint_control_budget()?.is_some_and(|budget| budget.posterior_tv_upper == 0.0);
+    let expected = if let (true, Some(booked), Some(cash)) = (exact, booked, off_ledger_cash_bounds(core)?) {
+        represented_operating_prefix(artifact, core, rooted, now_ns, booked)?
+            .map(|prefix| prefix.support.add(cash)).transpose()?
+    } else {
+        None
+    };
+    if expected != Some(claimed) {
+        return Err("continuation profit offset differs from the Trader wealth cut".into());
+    }
+    Ok(())
+}
+
 /// Rank against an executable reference under the same continuation class,
 /// joint kernel, absolute T and disposal g.
 fn root_comparison(
@@ -1043,13 +1096,8 @@ fn root_comparison(
     };
     let (represented_operating_prefix, represented_operating_support) = match booked_operating_wealth_change_18 {
         Some(booked) if exact_root && (flat_wealth.is_some() || rows.iter().any(|row| row.bounds.is_some())) => {
-            match represented_execution_adjustment(policy, core, rooted, now_ns) {
-                Ok(Some(adjustment)) => {
-                    let integer = crate::risk::integer_interval(booked);
-                    let booked = Interval { lower: integer.lower, upper: integer.upper }
-                        .div_positive(Interval::point(10_f64.powi(i32::from(crate::RESIDUAL_DECIMALS))))?;
-                    (Some(booked.add(adjustment.mean)?), Some(booked.add(adjustment.support)?))
-                }
+            match represented_operating_prefix(artifact, core, rooted, now_ns, booked) {
+                Ok(Some(prefix)) => (Some(prefix.mean), Some(prefix.support)),
                 Ok(None) => {
                     policy.root_omissions.borrow_mut().diagnostics.push(
                         "operating wealth prefix has unresolved execution, mark or fee evidence".into(),
@@ -1065,25 +1113,14 @@ fn root_comparison(
         }
         _ => (None, None),
     };
-    let atoms_per_unit = 10_i128.pow(u32::from(core.config.contract.money_decimals));
-    let money_bounds = |lower, upper| {
-        let lower = crate::risk::integer_interval(lower).lower;
-        let upper = crate::risk::integer_interval(upper).upper;
-        let scale = crate::risk::integer_interval(atoms_per_unit);
-        Interval { lower, upper }
-            .div_positive(Interval { lower: scale.lower, upper: scale.upper })
-    };
     let operating_limits = core.config.mandate.economic_limits;
     let operating_profit_floor = operating_limits
         .map(|limits| {
             let floor = limits.minimum_net_profit_atoms;
-            money_bounds(floor, floor)
+            operating_money_bounds(core, floor, floor)
         })
         .transpose()?;
-    let off_ledger_cash = operating_limits
-        .and_then(|limits| limits.off_ledger_cash)
-        .map(|cash| money_bounds(cash.lower_atoms, cash.upper_atoms))
-        .transpose()?;
+    let off_ledger_cash = off_ledger_cash_bounds(core)?;
     let represented_operating_profit_offset = represented_operating_support.zip(off_ledger_cash)
         .map(|(prefix, cash)| prefix.add(cash))
         .transpose()?;
