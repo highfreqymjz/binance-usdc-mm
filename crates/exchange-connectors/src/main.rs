@@ -57,6 +57,11 @@ enum Mode {
         #[arg(long, default_value_t = 30)]
         poll_seconds: u64,
     },
+    /// Seal the retained public Learner checkpoint before upgrading.
+    MigratePublicCheckpoint {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Independently fence and recover a failed owner into separate emergency WALs.
     Watchdog {
         #[arg(long)]
@@ -539,6 +544,16 @@ fn run_cli(cli: Cli) -> Result<()> {
                 seconds.map(Duration::from_secs),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
+        }
+        Mode::MigratePublicCheckpoint { config } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if cli.venue != config.binding.venue
+                || cli.environment != config.binding.environment
+                || cli.symbol != config.binding.contract.identity.instrument
+            {
+                return Err("learner deployment identity mismatch".into());
+            }
+            exchange_connectors::model_lifecycle::public_learner::migrate_checkpoint(&config)
         }
         Mode::LearnerEvidence {
             config,

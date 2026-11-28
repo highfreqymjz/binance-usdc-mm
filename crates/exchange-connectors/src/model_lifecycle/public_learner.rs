@@ -1525,18 +1525,7 @@ fn candidate_path(directory: &Path, candidate: &MarketCandidate) -> PathBuf {
     ))
 }
 
-/// The public market learner. Never returns while it is healthy; an error
-/// ends this process and nothing else.
-pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
-    if poll.is_zero() {
-        return Err("learner poll interval must be positive".into());
-    }
-    config.validate()?;
-    let policy = config
-        .public_learning
-        .as_ref()
-        .ok_or("missing public learning policy")?;
-    let directory = &policy.directory;
+fn lock_checkpoint(directory: &Path) -> Result<fs::File> {
     fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
     let lock = OpenOptions::new()
         .create(true)
@@ -1548,6 +1537,99 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         .map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|e| format!("learner state already in use: {e}"))?;
+    Ok(lock)
+}
+
+fn restore_checkpoint(
+    config: &ConfigFile,
+    policy: &PublicLearning,
+    checkpoint: &str,
+    contract: &str,
+) -> Result<(PublicState, Recovery)> {
+    let restored = PublicState::restore(
+        &policy.directory,
+        checkpoint,
+        contract,
+        &config.binding.contract.identity.instrument,
+        policy.time_origin_ns,
+        config.binding.contract.units().lot,
+    )?;
+    if let Some(incumbent) = &restored.0.incumbent
+        && matches!(incumbent.candidate.evidence, CandidateEvidence::Online { .. })
+        && incumbent.candidate.prospective.is_none()
+    {
+        return Err("online incumbent lacks prospective scoring evidence".into());
+    }
+    Ok(restored)
+}
+
+fn authenticate_checkpoint(config: &ConfigFile, current: &PublicState) -> Result<()> {
+    if current.candidate_lineage_sha256.is_none() {
+        if current.checkpoint_candidates().next().is_some() {
+            return Err("public checkpoint requires migrate-public-checkpoint before startup".into());
+        }
+        return Ok(());
+    }
+    if current.candidate_lineage_digest()? != current.candidate_lineage_sha256 {
+        return Err("public checkpoint candidate lineage digest differs from its evidence".into());
+    }
+    let (sequence, hash, _) = current.position.as_ref().ok_or("public checkpoint lacks its WAL cut")?;
+    let bookmark = current.wal_position.ok_or("public checkpoint lacks its WAL bookmark")?;
+    mm_core::journal::Journal::reader_after_position(
+        &config.core_wal,
+        config.maximum_record_bytes,
+        bookmark,
+        (*sequence, *hash),
+    )?;
+    Ok(())
+}
+
+/// Seal a legacy candidate lineage while the Learner is stopped.
+pub fn migrate_checkpoint(config: &ConfigFile) -> Result<()> {
+    config.validate()?;
+    let policy = config.public_learning.as_ref().ok_or("missing public learning policy")?;
+    let directory = &policy.directory;
+    let _lock = lock_checkpoint(directory)?;
+    let contract = identity(policy, &config.binding)?;
+    let checkpoint = checkpoint_identity(policy, &config.binding)?;
+    let (mut current, recovery) = restore_checkpoint(config, policy, &checkpoint, &contract)?;
+    if !recovery.checkpoint_loaded {
+        return Err("no public checkpoint to migrate".into());
+    }
+    if current.checkpoint_candidates().next().is_none() {
+        return authenticate_checkpoint(config, &current);
+    }
+    if current.candidate_lineage_sha256.is_some() {
+        authenticate_checkpoint(config, &current)?;
+    } else {
+        let (sequence, hash, _) = current.position.as_ref().ok_or("public checkpoint lacks its WAL cut")?;
+        let cut = CoreWatermark {
+            sequence: *sequence,
+            chain_hash: mm_core::journal::hex(hash),
+        };
+        let candidates: Vec<_> = current.checkpoint_candidates()
+            .map(|(candidate, _)| candidate)
+            .collect();
+        let verified = verify_candidate_lineage(
+            &config.core_wal, config.maximum_record_bytes, &candidates, &cut, None,
+        )?.ok_or("public checkpoint migration found no candidate lineage")?;
+        if current.wal_position.is_some_and(|saved| saved != verified) {
+            return Err("public checkpoint WAL bookmark does not match the retained frame".into());
+        }
+        current.wal_position = Some(verified);
+    }
+    current.save(directory, &checkpoint, &contract)
+}
+
+/// The public market learner. Returns when a failure ends this worker.
+pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
+    if poll.is_zero() {
+        return Err("learner poll interval must be positive".into());
+    }
+    config.validate()?;
+    let policy = config.public_learning.as_ref().ok_or("missing public learning policy")?;
+    let directory = &policy.directory;
+    let _lock = lock_checkpoint(directory)?;
     lower_priority();
     let contract = identity(policy, &config.binding)?;
     let spec = policy.spec()?;
@@ -1563,72 +1645,10 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         })
         .ok_or("public market window observes no depth imbalance")?;
     let checkpoint = checkpoint_identity(policy, &config.binding)?;
-    let (mut current, recovery) = PublicState::restore(
-        directory,
-        &checkpoint,
-        &contract,
-        &instrument,
-        policy.time_origin_ns,
-        config.binding.contract.units().lot,
-    )?;
-    let mut recovered_candidate_lineage = false;
-    if let Some((sequence, hash, _)) = &current.position {
-        let checkpoint_cut = CoreWatermark {
-            sequence: *sequence,
-            chain_hash: mm_core::journal::hex(hash),
-        };
-        if let Some(incumbent) = &current.incumbent
-            && matches!(
-                incumbent.candidate.evidence,
-                CandidateEvidence::Online { .. }
-            )
-            && incumbent.candidate.prospective.is_none()
-        {
-            return Err("online incumbent lacks prospective scoring evidence".into());
-        }
-        if current.candidate_lineage_sha256.is_some() {
-            if current.candidate_lineage_digest()? != current.candidate_lineage_sha256 {
-                return Err("public checkpoint candidate lineage digest differs from its evidence".into());
-            }
-            let bookmark = current
-                .wal_position
-                .ok_or("public checkpoint candidate lineage lacks a WAL bookmark")?;
-            mm_core::journal::Journal::reader_after_position(
-                &config.core_wal,
-                config.maximum_record_bytes,
-                bookmark,
-                (*sequence, *hash),
-            )?;
-        } else {
-            // The legacy checkpoint has no attestation for its live candidates.
-            let candidates: Vec<_> = current
-                .checkpoint_candidates()
-                .map(|(candidate, _)| candidate)
-                .collect();
-            if let Some(verified) = verify_candidate_lineage(
-                &config.core_wal,
-                config.maximum_record_bytes,
-                &candidates,
-                &checkpoint_cut,
-                None,
-            )? {
-                if current.wal_position.is_some_and(|saved| saved != verified) {
-                    return Err("public checkpoint WAL bookmark does not match the retained frame".into());
-                }
-                current.wal_position = Some(verified);
-                recovered_candidate_lineage = true;
-            }
-        }
-    }
-    // Repair a missing or stale publication after a crash between the durable
-    // checkpoint and its publication, including an empty restored state.
-    // Seal a verified handoff before publishing its candidate or advancing
-    // the archive floor, so a restart uses its committed cut.
-    if recovered_candidate_lineage {
-        current.save(directory, &checkpoint, &contract)?;
-    } else {
-        current.publish_committed(directory, &checkpoint, &contract)?;
-    }
+    let (mut current, recovery) = restore_checkpoint(config, policy, &checkpoint, &contract)?;
+    authenticate_checkpoint(config, &current)?;
+    // Repair publication after a crash between checkpoint commit and publication.
+    current.publish_committed(directory, &checkpoint, &contract)?;
     let mut running: Option<std::thread::JoinHandle<Result<Scored>>> = None;
     let mut saved_at = Instant::now();
     let mut status_at = Instant::now();

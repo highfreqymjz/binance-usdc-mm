@@ -72,7 +72,7 @@ struct Continuation {
 
 struct ClosedContinuation {
     value: Evaluation,
-    outcomes: Vec<(Evaluation, qvi::ContinuationBoundary)>,
+    boundary: qvi::ContinuationBoundary,
 }
 
 /// Select a reference from common observable information. A better protected
@@ -103,37 +103,23 @@ fn baseline(
             if !row.first_arrival_law.numerically_exact() {
                 return Ok(None);
             }
-            let mut value = Evaluation::zero(policy);
-            let mut outcomes = Vec::new();
-            for outcome in &row.outcomes {
-                qvi::check_decision_cancellation()?;
-                if outcome.probability == 0.0 {
-                    continue;
-                }
-                let state = &outcome.state;
-                if state.time <= time {
-                    return Err("wealth reference failed to advance".into());
-                }
-                let (settled, gain) = certified_closure(&exit, state, end)?;
-                if !settled && gain.is_none() {
-                    return Ok(None);
-                }
-                let terminal = leaf(policy, state, settled, gain, true)?;
-                if terminal.loss_touch.is_none() {
-                    return Ok(None);
-                }
-                let weight = Interval::point(outcome.probability).div_positive(total)?;
-                value.add_weighted(&terminal, weight, true, None)?;
-                let boundary = if settled {
-                    qvi::ContinuationBoundary::Settled
-                } else {
-                    qvi::ContinuationBoundary::FlatWait {
-                        wealth_increment: gain.ok_or("closed continuation lacks a boundary")?,
-                    }
-                };
-                outcomes.push((terminal, boundary));
+            let [outcome] = row.outcomes.as_slice() else {
+                return Err("exact reference timer lacks a unique successor".into());
+            };
+            let state = &outcome.state;
+            if outcome.probability != 1.0 || !outcome.observation.is_silent_timer() || state.time <= time {
+                return Err("invalid exact reference timer successor".into());
             }
-            Ok(Some(ClosedContinuation { value, outcomes }))
+            let (settled, gain) = certified_closure(&exit, state, end)?;
+            let boundary = if settled {
+                qvi::ContinuationBoundary::Settled
+            } else if let Some(wealth_increment) = gain {
+                qvi::ContinuationBoundary::FlatWait { wealth_increment }
+            } else {
+                return Ok(None);
+            };
+            let value = leaf(policy, state, settled, gain, true)?;
+            Ok(value.loss_touch.is_some().then_some(ClosedContinuation { value, boundary }))
         })()?;
         let improve = best.as_ref().is_none_or(|old| {
             closed.as_ref().zip(old.closed.as_ref()).is_some_and(|(new, old)| {
@@ -417,21 +403,14 @@ pub(super) fn evaluate(
             nodes[index].value.risk = risks.map(|[breach, _]| breach);
             nodes[index].value.loss_touch = risks.map(|[_, loss]| loss);
         }
-        let (closed_value, mut closed_outcomes) = match closed {
-            Some(closed) => (Some(closed.value), Some(closed.outcomes.into_iter())),
-            None => (None, None),
-        };
-        let mut outcomes = row.outcomes.into_iter()
-            .filter(|outcome| outcome.probability > 0.0)
-            .map(|outcome| {
-                let terminal = closed_outcomes.as_mut().and_then(Iterator::next);
-                (outcome, terminal)
-            }).collect::<Vec<_>>();
-        outcomes.sort_by(|(a, _), (b, _)| b.probability.total_cmp(&a.probability));
+        let mut closed = closed;
+        let mut outcomes = row.outcomes;
+        outcomes.retain(|outcome| outcome.probability > 0.0);
+        outcomes.sort_by(|a, b| b.probability.total_cmp(&a.probability));
         let next_depth = depth.checked_add(1).ok_or("continuation depth overflow")?;
         let first_pending = pending.len();
         let mut open_outcomes = 0;
-        for (outcome, terminal) in outcomes {
+        for outcome in outcomes {
             qvi::check_decision_cancellation()?;
             let state = outcome.state;
             if state.time <= time {
@@ -440,8 +419,8 @@ pub(super) fn evaluate(
             let probability = Interval::point(outcome.probability).div_positive(total)?;
             let capture_maker_at_end = operating && state.time >= business_end;
             let fingerprint = controller::fingerprint(&state)?;
-            let terminal = match terminal {
-                Some(terminal) => Some(terminal),
+            let terminal = match closed.take() {
+                Some(ClosedContinuation { value, boundary }) => Some((value, boundary)),
                 None => closed_outcomes_cache.get(
                     policy, &exit, &state, &fingerprint, capture_maker_at_end,
                 )?,
@@ -456,9 +435,7 @@ pub(super) fn evaluate(
                 child.boundary = Some(boundary);
                 child_graph = graph.nodes.len();
                 graph.nodes.push(child);
-                if closed_value.is_none() {
-                    nodes[index].add_successor(&value, probability, None)?;
-                }
+                nodes[index].add_successor(&value, probability, None)?;
             } else {
                 let can_expand = open_outcomes < options.maximum_outcomes;
                 open_outcomes += 1;
@@ -513,9 +490,6 @@ pub(super) fn evaluate(
                 frozen_maker_notional,
                 successor: child_graph,
             });
-        }
-        if let Some(value) = closed_value {
-            nodes[index].value = value;
         }
         pending[first_pending..].reverse();
     }
