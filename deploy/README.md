@@ -125,6 +125,8 @@ v2 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录�
 /opt/mm/current/bin/exchange-connectors monitor --socket /var/lib/mm/binance-BTCUSDC/status.sock --interval-ms 1000
 ```
 
+聚合成交的原始单调采样和落盘接收顺序属于不同证据。连续时钟资格缺失时，Trader 暂停连续联合后验，权威收据仍写入 Core WAL。目标机须核对暂停、恢复和覆盖间断。批次观测覆盖与验收口径见[运行手册](../docs/OPERATIONS.md)和[数学验收](../docs/MATHEMATICAL_ACCEPTANCE.md)。
+
 状态 socket 在快照尚未发布时返回 `snapshot_not_ready`。当前监视面板对缺失状态显示解析提示。快照年龄从发布时的单调时钟计算。监视与事故索引的本版现场验证见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
 
 ### mm incidents
