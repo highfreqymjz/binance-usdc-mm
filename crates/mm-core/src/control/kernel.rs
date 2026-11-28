@@ -333,6 +333,16 @@ pub struct Evaluator {
     excitation: Vec<Vec<Vec<f64>>>,
     channels: usize,
     cache: std::collections::HashMap<Vec<u64>, Integrals>,
+    mark_laws: Vec<crate::joint::hawkes::MarkLaw>,
+    service_tails: std::collections::HashMap<ServiceTailKey, Vec<f64>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ServiceTailKey {
+    channel: usize,
+    quantity_support: (i64, Option<i64>),
+    front_bits: u64,
+    service_bits: u64,
 }
 impl Evaluator {
     pub fn new(input: &KernelInput<'_>) -> Result<Self> {
@@ -367,6 +377,8 @@ impl Evaluator {
             memory_error_by_decay: input.memory_error_by_decay.to_vec(),
             excitation: p.excitation.clone(),
             cache: std::collections::HashMap::new(),
+            mark_laws: p.channels.iter().map(|channel| channel.marks.clone()).collect(),
+            service_tails: std::collections::HashMap::new(),
         })
     }
     /// Whether `input` shares this evaluator's market state and laws.
@@ -380,6 +392,7 @@ impl Evaluator {
             && input.memory_h == self.memory_h
             && input.memory_error_by_decay == self.memory_error_by_decay
             && p.excitation == self.excitation
+            && p.channels.iter().map(|channel| &channel.marks).eq(self.mark_laws.iter())
     }
     fn integrals(&mut self, a: f64, b: f64) -> Result<Integrals> {
         let key = vec![a.to_bits(), b.to_bits()];
@@ -450,8 +463,16 @@ impl Evaluator {
                             .map_or(0, |fill| fill.lots.upper as usize);
                         if let Some(evidence) = input.execution.fill_cell(key, input.now_ns) {
                             let maximum = maximum.min(evidence.outcomes.len().saturating_sub(1));
-                            let caps = cell.fill_tail_caps(marks, *ahead, input.execution.service_fraction.upper, maximum)?;
-                            evidence.outcomes_with_service(&caps).map(|outcomes| (*order, outcomes))
+                            let service_upper = input.execution.service_fraction.upper;
+                            let key = ServiceTailKey {
+                                channel,
+                                quantity_support: cell.quantity_support,
+                                front_bits: ahead.lower.to_bits(),
+                                service_bits: service_upper.to_bits(),
+                            };
+                            let caps = self.service_tails.entry(key).or_insert_with(|| vec![1.0]);
+                            cell.extend_fill_tail_caps(marks, *ahead, service_upper, maximum, caps)?;
+                            evidence.outcomes_with_service(&caps[..=maximum]).map(|outcomes| (*order, outcomes))
                         } else {
                             None
                         }
@@ -801,13 +822,12 @@ struct LadderCell {
 }
 
 impl LadderCell {
-    fn fill_tail_caps(
+    fn extend_fill_tail_caps(
         &self, marks: &crate::joint::hawkes::MarkLaw, ahead: Interval, service_upper: f64,
-        maximum: usize,
-    ) -> Result<Vec<f64>> {
-        let mut caps = vec![1.0];
+        maximum: usize, caps: &mut Vec<f64>,
+    ) -> Result<()> {
         let (first, last) = self.quantity_support;
-        for lots in 1..=maximum {
+        for lots in caps.len()..=maximum {
             let required = ((ahead.lower + lots as f64).next_down() / service_upper)
                 .next_down().ceil();
             let cap = if service_upper <= 0.0 || last.is_some_and(|last| required > last as f64) {
@@ -820,7 +840,7 @@ impl LadderCell {
             };
             caps.push(cap);
         }
-        Ok(caps)
+        Ok(())
     }
 }
 

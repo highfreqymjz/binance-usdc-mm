@@ -5573,12 +5573,17 @@ impl State {
                 let booked_delta = self.ledger.trade(trade.clone())?;
                 let current_generation = *generation == Some(order.generation);
                 if current_generation {
-                    let position_delta = order.order.fill(trade.id, trade.quantity)?;
-                    order.order.close_if_filled();
-                    if booked_delta != position_delta {
-                        return Err("ledger and order fill identity disagree".into());
+                    if booked_delta != 0 || order.order.has_trade(trade.id) {
+                        let position_delta = order.order.fill(trade.id, trade.quantity)?;
+                        order.order.close_if_filled();
+                        if booked_delta != position_delta {
+                            return Err("ledger and order fill identity disagree".into());
+                        }
+                        self.refresh_order_indexes(*order_id);
+                    } else {
+                        self.position_confirmed = false;
+                        self.halted.insert("account_refresh_required".into());
                     }
-                    self.refresh_order_indexes(*order_id);
                 } else {
                     self.position_confirmed = false;
                     self.halted.insert("account_refresh_required".into());
