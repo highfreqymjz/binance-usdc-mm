@@ -10,4 +10,4 @@
 | 运行、发布和恢复 | [操作手册](docs/OPERATIONS.md)、[部署](deploy/README.md) |
 | 验收与真实证据 | [验收](docs/MATHEMATICAL_ACCEPTANCE.md)、[状态](docs/IMPLEMENTATION_STATUS.md) |
 
-目标生产路径仅用 BTCUSDC 市场与自身订单事实，在利润率、风险及资源约束内最大化合格 Maker 名义成交率（USDC/s）。Learner 发布增量模型及同续策向量值，Trader 本地完成合法候选比较。上段描述当前旧经济路径的实现证据。新路径放行状态见[分阶段放行](docs/MATHEMATICAL_ACCEPTANCE.md#分阶段放行)。
+目标生产路径以 BTCUSDC 为唯一交易合约，在利润率、风险及资源约束内最大化合格 Maker 名义成交率（USDC/s）。可选 BTCUSDT BBO 仅在前瞻净增益得到验证后作为只读防御特征。Learner 分开校准公共市场与私有执行，按依赖发布模型和续值，Trader 本地比较合法动作。上段描述当前旧经济路径的实现证据。新路径放行状态见[分阶段放行](docs/MATHEMATICAL_ACCEPTANCE.md#分阶段放行)。
