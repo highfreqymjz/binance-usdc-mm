@@ -226,73 +226,6 @@ impl super::super::hawkes::MarkLaw {
     }
 }
 
-fn mark_probability(
-    law: &super::super::hawkes::MarkLaw,
-    kind: super::super::hawkes::EventKind,
-    bounds: Option<&std::collections::BTreeMap<i64, i64>>,
-    mark: Option<&super::super::hawkes::Mark>,
-) -> Result<FieldEnclosure> {
-    use super::super::hawkes::EventKind;
-    law.validate()?;
-    match (bounds, kind) {
-        (None, EventKind::RemoveBid | EventKind::RemoveAsk) => {
-            return Err("cancellation needs physical support".into());
-        }
-        (
-            Some(_),
-            EventKind::RemoveBid | EventKind::RemoveAsk | EventKind::AddBid | EventKind::AddAsk,
-        )
-        | (None, _) => {}
-        (Some(_), _) => return Err("unexpected bounded mark channel".into()),
-    }
-    let mut denominator = Interval::point(1.0);
-    if let Some(bounds) = bounds {
-        if bounds.values().any(|n| *n < 0) {
-            return Err("negative mark support".into());
-        }
-        denominator = Interval::point(0.0);
-        for bin in &law.bins {
-            let hi = bin.upper.min(bounds.get(&bin.offset).copied().unwrap_or(0));
-            if hi >= bin.lower {
-                denominator = denominator.add(
-                    Interval::point(bin.probability)
-                        .mul(integer(hi - bin.lower + 1)?)?
-                        .div_positive(integer(bin.upper - bin.lower + 1)?)?,
-                )?;
-            }
-        }
-        let maximum = bounds.get(&law.tail_offset).copied().unwrap_or(0);
-        if maximum >= law.tail_start {
-            denominator = denominator
-                .add(Interval::point(law.tail_probability).mul(
-                    geometric(law.tail_success, (maximum - law.tail_start + 1) as u64)?.1,
-                )?)?;
-        }
-    }
-    if denominator.upper == 0.0 {
-        return Ok(FieldEnclosure::Known(Interval::point(0.0)));
-    }
-    if denominator.lower <= 0.0 {
-        return Ok(FieldEnclosure::Unknown(
-            UnknownField::ConditionalDenominator,
-        ));
-    }
-    let Some(mark) = mark else {
-        return Ok(FieldEnclosure::Known(Interval::point(1.0)));
-    };
-    if mark.quantity <= 0
-        || bounds.is_some_and(|b| mark.quantity > b.get(&mark.offset).copied().unwrap_or(0))
-    {
-        return Ok(FieldEnclosure::Known(Interval::point(0.0)));
-    }
-    let numerator = law.quantity_mass_enclosure(mark.offset, mark.quantity, Some(mark.quantity))?;
-    // Do not clip this value to one: MarkLaw::validate currently accepts a
-    // normalization tolerance, so an unbounded stored binary mass can exceed
-    // one slightly. Enclose the stored law faithfully; certification of exact
-    // stochastic mass belongs to the transition operator.
-    Ok(FieldEnclosure::Known(numerator.div_positive(denominator)?))
-}
-
 impl Affine {
     /// Sufficient, recursively checked regularity on an open neighbourhood of
     /// this box. This proves local ODE uniqueness for the smooth expression
@@ -449,16 +382,11 @@ impl Affine {
                     channel,
                     mark,
                     context,
-                    ..
                 } => {
-                    let c = parameters
-                        .channels
-                        .get(*channel)
-                        .ok_or("unknown Hawkes channel")?;
+                    let c = super::unmarked_hawkes_channel(parameters, *channel, mark, context)?;
                     if memory_axes.len() != parameters.channels.len()
                         || memory_axes.iter().any(|r| r.len() != parameters.beta.len())
                         || features.len() != c.weights.len()
-                        || context.bounds.len() != parameters.channels.len()
                     {
                         return Err("Hawkes enclosure schema".into());
                     }
@@ -520,21 +448,11 @@ impl Affine {
                             rate = rate.add(memory.mul(Interval::point(*coupling))?)?;
                         }
                     }
-                    match mark_probability(
-                        &c.marks,
-                        c.kind,
-                        context.bounds[*channel].as_ref(),
-                        mark.as_ref(),
-                    )? {
-                        FieldEnclosure::Known(probability) => {
-                            let mut x = Interval::point(*weight).mul(rate)?.mul(probability)?;
-                            if *weight >= 0.0 {
-                                x.lower = x.lower.max(0.0);
-                            }
-                            FieldEnclosure::Known(x)
-                        }
-                        unknown => unknown,
+                    let mut enclosed = Interval::point(*weight).mul(rate)?;
+                    if *weight >= 0.0 {
+                        enclosed.lower = enclosed.lower.max(0.0);
                     }
+                    FieldEnclosure::Known(enclosed)
                 }
             };
             match enclosed {

@@ -1413,24 +1413,9 @@ fn channel_rate(
         context: MarkContext {
             bounds: vec![None; p.channels.len()],
         },
-        cache: Default::default(),
     });
     Ok(rate)
 }
-fn scaled(rate: &Affine, factor: f64) -> Affine {
-    let mut out = rate.clone();
-    out.intercept *= factor;
-    for c in &mut out.coefficients {
-        *c *= factor;
-    }
-    for term in &mut out.nonlinear {
-        if let Nonlinear::HawkesMark { weight, .. } = term {
-            *weight *= factor;
-        }
-    }
-    out
-}
-
 /// The live orders of `side` in `mode`, by rank: (slot position in
 /// `mode.sides`, state).
 fn live(mode: &CatalogMode, side: i8) -> Vec<(usize, SideState)> {
@@ -2665,7 +2650,6 @@ impl<'a> GeneratedOperator<'a> {
                     .then(|| affine_axis(g, g.command_axis(index)))
             })
             .collect();
-        let unit_rate = constant(1.0, d);
         for event in &drafts.physical {
             let (destination, name) = resolve(&event.transition.state)?;
             if let Some(state) = event.acknowledged_destination()? {
@@ -2709,7 +2693,7 @@ impl<'a> GeneratedOperator<'a> {
                 .map(|(theta, probability)| LocalPath {
                     source: theta,
                     destination: theta,
-                    weight: scaled(&unit_rate, *probability),
+                    weight: constant(*probability, d),
                     fills: fills.clone(),
                     settled_cash: constant(0.0, d),
                 })

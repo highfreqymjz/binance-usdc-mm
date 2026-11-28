@@ -64,79 +64,38 @@ pub enum Nonlinear {
         weight: f64,
         field: Box<Affine>,
     },
-    /// Uses the existing calibrated QR-Hawkes implementation, including its
-    /// conditional cancellation mark law and the same exponential memory.
+    /// Intensity of a public receipt channel. The joint sweep operator
+    /// applies its mark law separately.
     HawkesMark {
         weight: f64,
         parameters: super::shared::Shared<super::hawkes::Parameters>,
         features: Vec<Affine>,
         memory_axes: Vec<Vec<usize>>,
         channel: usize,
+        // The release format records the unmarked, unbounded channel.
         mark: Option<super::hawkes::Mark>,
         context: super::hawkes::MarkContext,
-        /// The state-independent part of this term, computed once.
-        #[serde(skip)]
-        cache: HawkesMarkCache,
     },
 }
-/// State-independent support and probability of one marked intensity.
-#[derive(Debug, Clone, Default)]
-pub struct HawkesMarkCache(std::sync::OnceLock<CachedHawkesMark>);
 
-#[derive(Debug, Clone)]
-struct CachedHawkesMark {
-    parameters: super::shared::Shared<super::hawkes::Parameters>,
+fn unmarked_hawkes_channel<'a>(
+    parameters: &'a super::hawkes::Parameters,
     channel: usize,
-    mark: Option<super::hawkes::Mark>,
-    context: super::hawkes::MarkContext,
-    support: Result<bool>,
-    probability: Result<f64>,
+    mark: &Option<super::hawkes::Mark>,
+    context: &super::hawkes::MarkContext,
+) -> Result<&'a super::hawkes::Channel> {
+    use super::hawkes::EventKind;
+    let source = parameters.channels.get(channel).ok_or("unknown Hawkes channel")?;
+    if mark.is_some()
+        || context.bounds.len() != parameters.channels.len()
+        || context.bounds.iter().any(Option::is_some)
+        || matches!(source.kind, EventKind::RemoveBid | EventKind::RemoveAsk)
+    {
+        return Err("public intensity requires an unmarked channel with unbounded support".into());
+    }
+    Ok(source)
 }
 
-impl HawkesMarkCache {
-    fn get(
-        &self,
-        parameters: &super::shared::Shared<super::hawkes::Parameters>,
-        channel: usize,
-        mark: Option<&super::hawkes::Mark>,
-        context: &super::hawkes::MarkContext,
-    ) -> (Result<bool>, Result<f64>) {
-        let compute = || {
-            let masses = context.support_masses(parameters);
-            let probability = match mark {
-                Some(mark) => masses.as_ref().map_err(Clone::clone).and_then(|masses| {
-                    context.supported_log_probability(parameters, channel, mark, masses).map(f64::exp)
-                }),
-                None => Ok(1.0),
-            };
-            let support = masses.and_then(|masses| {
-                masses.get(channel).map(|&mass| mass > 0.0)
-                    .ok_or_else(|| "missing Hawkes mark support".into())
-            });
-            (support, probability)
-        };
-        let cached = self.0.get_or_init(|| {
-            let (support, probability) = compute();
-            CachedHawkesMark {
-                parameters: parameters.clone(),
-                channel,
-                mark: mark.cloned(),
-                context: context.clone(),
-                support,
-                probability,
-            }
-        });
-        if cached.parameters.same(parameters)
-            && cached.channel == channel
-            && cached.mark.as_ref() == mark
-            && cached.context.bounds == context.bounds
-        {
-            (cached.support.clone(), cached.probability.clone())
-        } else {
-            compute()
-        }
-    }
-}
 impl Affine {
     /// Uncoupled affine slope, including zero for a constant field.
     pub(super) fn own_axis_slope(&self, axis: usize) -> Option<f64> {
@@ -212,8 +171,8 @@ impl Affine {
                     channel,
                     mark,
                     context,
-                    cache,
                 } => {
+                    unmarked_hawkes_channel(parameters, *channel, mark, context)?;
                     // Parameters are validated once with the model
                     // (`Model::validate`), not on every evaluation.
                     if memory_axes.len() != parameters.channels.len()
@@ -237,16 +196,7 @@ impl Affine {
                         .iter()
                         .map(|f| f.at(x))
                         .collect::<Result<Vec<_>>>()?;
-                    let (enabled, probability) =
-                        cache.get(parameters, *channel, mark.as_ref(), context);
-                    let enabled = enabled?;
-                    let rate = super::hawkes::public_channel_rate(parameters, memory, features, *channel)?;
-                    let probability = probability?;
-                    if !enabled {
-                        0.0
-                    } else {
-                        weight * rate * probability
-                    }
+                    weight * super::hawkes::public_channel_rate(parameters, memory, features, *channel)?
                 }
             };
         }
@@ -2147,15 +2097,15 @@ impl JointLaw {
             }
             for (channel, field) in fifo.rates.iter().enumerate() {
                 let [Nonlinear::HawkesMark { parameters, weight, channel: source, memory_axes,
-                    features, mark: None, context, .. }] = field.nonlinear.as_slice() else {
+                    features, mark, context }] = field.nonlinear.as_slice() else {
                     return Err("missing public FIFO channel".into());
                 };
+                let channel_law = unmarked_hawkes_channel(parameters, channel, mark, context)?;
                 if *source != channel || *weight != 1.0 || field.intercept != 0.0
                     || field.coefficients.len() != model.dimension || field.coefficients.iter().any(|x| *x != 0.0)
-                    || features.len() != parameters.channels.get(channel).ok_or("FIFO source absent")?.weights.len()
+                    || features.len() != channel_law.weights.len()
                     || features.iter().any(|f| f.coefficients.len() != model.dimension)
                     || parameters.channels.len() != 2 || parameters.beta.len() != 1
-                    || context.bounds != [None, None]
                     || memory_axes.iter().flatten().any(|axis| *axis >= model.dimension)
                 {
                     return Err("FIFO intensity and public mark law disagree".into());
@@ -6543,7 +6493,7 @@ impl JointKernel<'_> {
     /// They do not shorten the requested strategy review. This is a positive
     /// first-arrival quadrature, not an exact continuous arrival-time density;
     /// time discretization, splitting and compression errors remain Unknown.
-    /// Raw subprobability masses are retained for alpha extraction.
+    /// Raw subprobability masses are retained until the action normalizes its outcomes.
     fn wait_action_raw(
         &self,
         state: &JointPosterior,
