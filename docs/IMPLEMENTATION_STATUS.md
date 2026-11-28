@@ -1,6 +1,6 @@
 # 实现状态与实机证据
 
-[最终设计](FINAL_SYSTEM_DESIGN.md)定义生产合同。[验收](MATHEMATICAL_ACCEPTANCE.md)规定每项实机证据的取证方法。2026 年 11 月 27 日复核的源码基线为 `c9ab4171`。目标机现场验收为 NotVerified。
+[最终设计](FINAL_SYSTEM_DESIGN.md)定义生产合同。[验收](MATHEMATICAL_ACCEPTANCE.md)规定每项实机证据的取证方法。2026 年 11 月 27 日复核的源码基线为 `d18a0bfc`。目标机现场验收为 NotVerified。
 
 | 范围 | 当前源码 | 待验收 |
 |---|---|---|
