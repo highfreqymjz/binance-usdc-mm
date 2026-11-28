@@ -417,11 +417,8 @@ impl ModeledContinuation {
             {
                 return Err("continuation transition lacks an action or arrival law".into());
             }
-            if node.first_arrival_law == Some(FirstArrivalLaw::ExactTimer)
-                && !matches!(node.successors.as_slice(), [edge]
-                    if edge.observation.is_silent_timer() && edge.probability == Interval::point(1.0))
-            {
-                return Err("exact continuation timer has a non-timer outcome".into());
+            if node.first_arrival_law == Some(FirstArrivalLaw::ExactTimer) {
+                node.exact_timer_successor()?;
             }
             let mut mass = Interval::point(0.0);
             for edge in &node.successors {
@@ -524,26 +521,12 @@ impl RootActionComparison {
                 if !node.first_arrival_law.is_some_and(FirstArrivalLaw::numerically_exact) {
                     return Ok(None);
                 }
-                let mut mass = zero;
-                let mut wealth = zero;
-                let mut loss_touch = zero;
-                for edge in &node.successors {
-                    let child = graph.nodes.get(edge.successor).ok_or("unknown continuation node")?;
-                    if child.model_time <= node.model_time {
-                        return Err("continuation successor did not advance".into());
-                    }
-                    if edge.probability.lower < 0.0 {
-                        return Err("negative continuation probability".into());
-                    }
-                    mass = mass.add(edge.probability)?;
-                    let (child_wealth, child_loss_touch) = values[edge.successor];
-                    wealth = wealth.add(edge.probability.mul(child_wealth)?)?;
-                    loss_touch = loss_touch.add(edge.probability.mul(child_loss_touch)?)?;
+                let edge = node.exact_timer_successor()?;
+                let child = graph.nodes.get(edge.successor).ok_or("unknown continuation node")?;
+                if child.model_time <= node.model_time {
+                    return Err("invalid exact commitment timer successor".into());
                 }
-                if mass.lower > 1.0 || mass.upper < 1.0 {
-                    return Err("continuation probabilities do not enclose unit mass".into());
-                }
-                (wealth, loss_touch)
+                values[edge.successor]
             };
             loss_touch_probability.lower = loss_touch_probability.lower.max(0.0);
             loss_touch_probability.upper = loss_touch_probability.upper.min(1.0);
@@ -576,6 +559,16 @@ pub struct ContinuationNode {
     pub value: ContinuationValue,
     pub predecessors: Vec<usize>,
     pub successors: Vec<ContinuationEdge>,
+}
+
+impl ContinuationNode {
+    fn exact_timer_successor(&self) -> crate::Result<&ContinuationEdge> {
+        match self.successors.as_slice() {
+            [edge] if edge.observation.is_silent_timer()
+                && edge.probability == cell_enclosure::Interval::point(1.0) => Ok(edge),
+            _ => Err("exact continuation timer requires one silent successor of unit mass".into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
