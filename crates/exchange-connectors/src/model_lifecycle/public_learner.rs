@@ -707,10 +707,7 @@ fn publish_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 impl PublicState {
-    fn interrupt_book_coverage(&mut self) -> Result<()> {
-        if let Some(gate) = &mut self.gate {
-            gate.end("canonical_book_invalid");
-        }
+    fn interrupt_scores(&mut self) -> Result<()> {
         if let Some((trainer, learned)) = &mut self.trainer {
             trainer.score.interrupt(Some(learned));
             if let Some(reason) = &trainer.score.failure {
@@ -791,7 +788,9 @@ impl PublicState {
         }
         let lot = state.config.contract.units().lot;
         let warming_up = self.incumbent.is_none();
-        for piece in gate.take_public(imbalance_axis, &batch.frame, lot)? {
+        let pieces = gate.take_public(imbalance_axis, &batch.frame, lot)?;
+        let coverage_open = gate.has_open_run();
+        for piece in pieces {
             if !piece.continues || self.run_serial == 0 {
                 self.run_serial += 1;
                 if warming_up {
@@ -859,6 +858,9 @@ impl PublicState {
                 }
             }
         }
+        if !coverage_open {
+            self.interrupt_scores()?;
+        }
         self.last_receive_ns = receive_ns;
         if !warming_up {
             return Ok(());
@@ -915,7 +917,10 @@ impl PublicState {
                              after: &State|
              -> Result<()> {
                 if matches!(event, Event::BookInvalid { .. }) {
-                    if let Err(reason) = self.interrupt_book_coverage() {
+                    if let Some(gate) = &mut self.gate {
+                        gate.end("canonical_book_invalid");
+                    }
+                    if let Err(reason) = self.interrupt_scores() {
                         failure.get_or_insert(reason);
                     }
                     return Ok(());

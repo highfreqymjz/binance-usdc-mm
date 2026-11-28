@@ -428,79 +428,22 @@ fn store_posterior(destination: &mut State, masses: &[f64]) -> Result<()> {
     }
     qvi::project_posterior_prefix(prefix)
 }
-/// Validates the Hawkes parameters of every `HawkesMark` term under `value`
-/// once (stability certificate, mark laws), skipping repeats of a parameter
-/// set already seen.
-#[derive(Default)]
-struct HawkesBindings {
-    seen: std::collections::BTreeSet<String>,
-    // One observable coordinate has one meaning across every mode and θ.
-    axes: std::collections::BTreeMap<usize, (usize, f64, super::hawkes::EventKind, f64)>,
-    bases: std::collections::BTreeMap<Vec<usize>, String>,
-}
-fn validate_hawkes(value: &Affine, bindings: &mut HawkesBindings) -> Result<()> {
+fn require_non_hawkes_field(value: &Affine) -> Result<()> {
     for term in &value.nonlinear {
         match term {
             Nonlinear::Product { left, right } => {
-                validate_hawkes(left, bindings)?;
-                validate_hawkes(right, bindings)?;
+                require_non_hawkes_field(left)?;
+                require_non_hawkes_field(right)?;
             }
-            Nonlinear::Quotient {
-                numerator,
-                denominator,
-            } => {
-                validate_hawkes(numerator, bindings)?;
-                validate_hawkes(denominator, bindings)?;
+            Nonlinear::Quotient { numerator, denominator } => {
+                require_non_hawkes_field(numerator)?;
+                require_non_hawkes_field(denominator)?;
             }
             Nonlinear::Exponential { field, .. } | Nonlinear::Logistic { field, .. } => {
-                validate_hawkes(field, bindings)?;
+                require_non_hawkes_field(field)?;
             }
-            Nonlinear::HawkesMark {
-                parameters,
-                features,
-                memory_axes,
-                ..
-            } => {
-                let key = serde_json::to_string(parameters).map_err(|e| e.to_string())?;
-                if bindings.seen.insert(key) {
-                    parameters.validate(0.0, 10000)?;
-                }
-                if memory_axes.len() != parameters.channels.len()
-                    || memory_axes.iter().any(|r| r.len() != parameters.beta.len())
-                {
-                    return Err("Hawkes coordinate map dimension mismatch".into());
-                }
-                let mut distinct = std::collections::BTreeSet::new();
-                for (channel, row) in memory_axes.iter().enumerate() {
-                    for (axis, beta) in row.iter().zip(&parameters.beta) {
-                        if !distinct.insert(*axis) {
-                            return Err("duplicate Hawkes memory coordinate".into());
-                        }
-                        let c = &parameters.channels[channel];
-                        let basis = (channel, *beta, c.kind, c.mark_scale);
-                        if bindings
-                            .axes
-                            .insert(*axis, basis)
-                            .is_some_and(|old| old != basis)
-                        {
-                            return Err("different Hawkes beta/channel/mark bases share one memory coordinate".into());
-                        }
-                    }
-                }
-                let basis = super::controller::fingerprint(&(
-                    &parameters.beta,
-                    parameters
-                        .channels
-                        .iter()
-                        .map(|c| (c.kind, c.mark_scale))
-                        .collect::<Vec<_>>(),
-                ))?;
-                bindings
-                    .bases
-                    .insert(memory_axes.iter().flatten().copied().collect(), basis);
-                for f in features {
-                    validate_hawkes(f, bindings)?;
-                }
+            Nonlinear::HawkesMark { .. } => {
+                return Err("Hawkes intensities must be bound to the joint public FIFO law".into());
             }
         }
     }
@@ -511,25 +454,25 @@ impl Model {
     /// the intensity basis that reads it, with no other drift or noise.
     fn check_memory_dynamics(
         &self,
-        axes: &std::collections::BTreeMap<usize, (usize, f64, super::hawkes::EventKind, f64)>,
+        axes: &[(usize, f64)],
     ) -> Result<()> {
         for mode in &self.modes {
             for flow in &mode.flows {
-                for (axis, (_, beta, _, _)) in axes {
+                for &(axis, beta) in axes {
                     let drift = flow
                         .drift
-                        .get(*axis)
+                        .get(axis)
                         .ok_or("Hawkes memory axis outside flow")?;
                     let variance = flow
                         .variance
-                        .get(*axis)
+                        .get(axis)
                         .ok_or("Hawkes memory variance absent")?;
                     let zero = |f: &Affine| {
                         f.intercept == 0.0
                             && f.coefficients.iter().all(|v| *v == 0.0)
                             && f.nonlinear.is_empty()
                     };
-                    if *axis < self.hidden_states - 1
+                    if axis < self.hidden_states - 1
                         || drift.intercept != 0.0
                         || !drift.nonlinear.is_empty()
                         || drift.coefficients.len() != self.dimension
@@ -537,10 +480,10 @@ impl Model {
                             .coefficients
                             .iter()
                             .enumerate()
-                            .any(|(i, v)| *v != if i == *axis { -*beta } else { 0.0 })
+                            .any(|(i, v)| *v != if i == axis { -beta } else { 0.0 })
                         || !zero(variance)
                         || flow.factors.iter().any(|f| {
-                            f.loadings.get(*axis).is_none_or(|v| *v != 0.0) && !zero(&f.variance)
+                            f.loadings.get(axis).is_none_or(|v| *v != 0.0) && !zero(&f.variance)
                         })
                     {
                         return Err(
@@ -589,7 +532,6 @@ impl Model {
     /// model-wide checks always run.
     pub(crate) fn validate_modes(&self, modes: impl IntoIterator<Item = usize>) -> Result<()> {
         self.identity.validate()?;
-        let mut bindings = HawkesBindings::default();
         for mode in modes.into_iter().map(|m| self.modes.get(m).ok_or_else(|| "validated mode outside the model".to_string())).collect::<Result<Vec<_>>>()? {
             for flow in &mode.flows {
                 let marks = flow.observations.iter();
@@ -604,7 +546,7 @@ impl Model {
                     .chain(&flow.wealth_rate)
                     .chain(marks.flat_map(|m| m.kernel.iter().chain(&m.wealth).flatten()))
                 {
-                    validate_hawkes(value, &mut bindings)?;
+                    require_non_hawkes_field(value)?;
                 }
             }
             for value in mode
@@ -613,7 +555,7 @@ impl Model {
                 .chain(mode.resolved_boundary.iter().flatten())
                 .chain(mode.interventions.iter().map(|i| &i.wealth))
             {
-                validate_hawkes(value, &mut bindings)?;
+                require_non_hawkes_field(value)?;
             }
         }
         for value in self
@@ -621,10 +563,7 @@ impl Model {
             .iter()
             .flat_map(|b| b.terminal_loss.iter().flatten())
         {
-            validate_hawkes(value, &mut bindings)?;
-        }
-        if !bindings.seen.is_empty() {
-            return Err("Hawkes intensities must be bound to the joint public FIFO law".into());
+            require_non_hawkes_field(value)?;
         }
         if self.hidden_states == 0
             || self.dimension < self.hidden_states - 1
@@ -2061,25 +2000,6 @@ impl JointLaw {
         scope: Option<&std::collections::BTreeSet<usize>>,
     ) -> Result<()> {
         if let Some(fifo) = &self.fifo {
-            // The FIFO rates are the physical intensities: every hypothesis
-            // memory basis must be theirs, and a hypothesis that reads
-            // memory needs a row or rate that binds it.
-            let mut bindings = HawkesBindings::default();
-            for rate in &fifo.rates {
-                validate_hawkes(rate, &mut bindings)?;
-            }
-            if bindings.seen.len() != 1 {
-                return Err("public FIFO rates must share one Hawkes parameter set".into());
-            }
-            for hypothesis in &model.hypotheses {
-                if !hypothesis.memory_axes.is_empty()
-                    && bindings.bases.get(&hypothesis.memory_axes)
-                        != Some(&hypothesis.memory_basis_sha256)
-                {
-                    return Err("joint hypothesis Hawkes memory basis does not match the FIFO intensity law".into());
-                }
-            }
-            model.check_memory_dynamics(&bindings.axes)?;
             if fifo.cells.len() != 2 || fifo.rates.len() != 2 || fifo.flow.is_empty()
                 || fifo.tick_atoms.is_some_and(|tick| tick <= 0)
                 || !fifo.maker_fee_rate.is_finite() || fifo.wealth.mark_axis >= model.dimension
@@ -2095,6 +2015,7 @@ impl JointLaw {
                     return Err("invalid conditional command activation rates".into());
                 }
             }
+            let mut common_source = None;
             for (channel, field) in fifo.rates.iter().enumerate() {
                 let [Nonlinear::HawkesMark { parameters, weight, channel: source, memory_axes,
                     features, mark, context }] = field.nonlinear.as_slice() else {
@@ -2106,9 +2027,32 @@ impl JointLaw {
                     || features.len() != channel_law.weights.len()
                     || features.iter().any(|f| f.coefficients.len() != model.dimension)
                     || parameters.channels.len() != 2 || parameters.beta.len() != 1
-                    || memory_axes.iter().flatten().any(|axis| *axis >= model.dimension)
                 {
                     return Err("FIFO intensity and public mark law disagree".into());
+                }
+                let [buy_axes, sell_axes] = memory_axes.as_slice() else {
+                    return Err("public FIFO memory requires both channels".into());
+                };
+                let ([buy_axis], [sell_axis]) = (buy_axes.as_slice(), sell_axes.as_slice()) else {
+                    return Err("public FIFO memory requires one decay per channel".into());
+                };
+                let axes = [*buy_axis, *sell_axis];
+                if buy_axis == sell_axis || axes.iter().any(|&axis| axis >= model.dimension) {
+                    return Err("public FIFO memory has duplicate or out-of-range coordinates".into());
+                }
+                for feature in features {
+                    require_non_hawkes_field(feature)?;
+                }
+                if let Some((first, first_axes)) = common_source {
+                    if axes != first_axes || (!parameters.same(first)
+                        && serde_json::to_vec(parameters).map_err(|e| e.to_string())?
+                            != serde_json::to_vec(first).map_err(|e| e.to_string())?)
+                    {
+                        return Err("public FIFO channels must share one parameter set and memory basis".into());
+                    }
+                } else {
+                    parameters.validate(0.0, 10000)?;
+                    common_source = Some((parameters, axes));
                 }
                 let mut end = Some(0);
                 let mut mass = 0.0;
@@ -2132,6 +2076,21 @@ impl JointLaw {
                 }
                 if (mass - 1.0).abs() > 1e-10 { return Err("incomplete public FIFO mark law".into()); }
             }
+            let (parameters, axes) = common_source.ok_or("missing public FIFO memory basis")?;
+            let basis = super::controller::fingerprint(&(
+                &parameters.beta,
+                parameters.channels.iter().map(|source| (source.kind, source.mark_scale))
+                    .collect::<Vec<_>>(),
+            ))?;
+            for hypothesis in &model.hypotheses {
+                if !hypothesis.memory_axes.is_empty()
+                    && (hypothesis.memory_axes.as_slice() != axes
+                        || hypothesis.memory_basis_sha256 != basis)
+                {
+                    return Err("joint hypothesis Hawkes memory basis does not match the FIFO intensity law".into());
+                }
+            }
+            model.check_memory_dynamics(&axes.map(|axis| (axis, parameters.beta[0])))?;
         }
         let skip = |mode: usize| scope.is_some_and(|s| !s.contains(&mode));
         if self.frontier.windows(2).any(|w| w[0] >= w[1])
