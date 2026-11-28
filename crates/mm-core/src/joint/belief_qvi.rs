@@ -4682,6 +4682,7 @@ impl Model {
         }
         let range = trade.native_range()?;
         let q = trade.quantity / law.lot_atoms;
+        let may_include_rpi = trade.normal_quantity != Some(trade.quantity);
         // Buy aggressors consume asks on channel 0; sell aggressors consume
         // bids on channel 1. Predicted sweeps use the same mapping.
         let (channel, side) = match trade.side {
@@ -4726,7 +4727,16 @@ impl Model {
                 // The aggregate trade's single price decides which own
                 // orders it can serve and the queue ahead of them.
                 let positions = source.observed_trade_positions(law, params, side, trade_ticks)?;
-                if positions.iter().any(|position| position.uncertain_fill(q, Some(q))) {
+                // An absent or smaller non-RPI quantity leaves displayed
+                // service unidentified. Pool the interval when an isolated
+                // order's remaining quantity is constant throughout it.
+                let pooled_service = may_include_rpi && matches!(positions.as_slice(),
+                    [position] if position.supports_no_fill_service(q));
+                let unresolved_service =
+                    may_include_rpi && !pooled_service && !positions.is_empty();
+                if unresolved_service
+                    || positions.iter().any(|position| position.uncertain_fill(q, Some(q)))
+                {
                     let upper = match mark_upper {
                         Some(upper) => upper,
                         None => {
@@ -4735,7 +4745,7 @@ impl Model {
                             upper
                         }
                     };
-                    // Different fill allocations can have disjoint successors.
+                    // Different service allocations can have disjoint successors.
                     // Charge both the represented density and its alternative.
                     let mark_mass = nonnegative_add_upper(mark, upper)?;
                     let source_density = nonnegative_product_upper(source.mass, intensity)?;
@@ -4763,7 +4773,8 @@ impl Model {
                 self.visit_joint_physical_path(law, &source, &binding, Some(sweep), Some(transport.state),
                     || law.sweep_reference(&binding, sweep), &reset, field, field, i, prior.time,
                     positive_product(source.mass, rate)?, |mut destination| {
-                        destination.advance_fifo_queue(side, &positions, q, Some(q));
+                        let service_lower = if pooled_service { 0 } else { q };
+                        destination.advance_fifo_queue(side, &positions, service_lower, Some(q));
                         if let Some(pending) = destination.pending.get_mut(source.pending.len()) {
                             pending.public_range = Some(range);
                         }
@@ -7913,7 +7924,7 @@ impl JointKernel<'_> {
             "joint-normalization-neumaier-v1",
             "joint-complete-execution-support-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v58-observed-endpoint",
+            "joint-source-theta-receipt-law-v59-display-service",
             "physical-risk-sweep-decay-tube-v2",
             "marked-sweep-endpoint-projection-v1",
             first_arrival::WAIT_PROOF_VERSION,

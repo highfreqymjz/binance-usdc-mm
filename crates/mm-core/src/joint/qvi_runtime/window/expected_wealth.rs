@@ -87,9 +87,10 @@ fn baseline(
     let remaining = end - time;
     let exit = policy.exit();
     let mut best = None::<Continuation>;
+    let mut baseline_review = None;
     for id in policy.paired_menu(state, false)? {
         qvi::check_decision_cancellation()?;
-        let row = match policy.paired_action(time, remaining, state, &id) {
+        let row = match policy.paired_action(remaining, state, &id, &mut baseline_review) {
             Ok(row) => row,
             Err(reason) if qvi::outside_value_support(&reason) => continue,
             Err(reason) => return Err(reason),

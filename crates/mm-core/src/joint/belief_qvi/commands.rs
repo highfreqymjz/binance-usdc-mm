@@ -884,6 +884,10 @@ pub(super) struct SweepPosition {
 }
 
 impl SweepPosition {
+    pub(super) fn supports_no_fill_service(&self, upper: i64) -> bool {
+        self.point.is_some() && !self.uncertain_fill(0, Some(upper))
+    }
+
     pub(super) fn uncertain_fill(&self, lower: i64, upper: Option<i64>) -> bool {
         self.point.is_some_and(|queue| {
             let service = |quantity: i64| quantity.saturating_sub(self.better).max(0);

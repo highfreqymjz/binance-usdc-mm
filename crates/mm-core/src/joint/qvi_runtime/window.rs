@@ -284,29 +284,35 @@ impl<'a> WindowPolicy<'a> {
             .collect())
     }
 
+    fn pre_command_review(
+        &self,
+        state: &JointPosterior,
+        remaining: f64,
+        flow: &str,
+        baseline_review: &mut Option<Result<f64>>,
+    ) -> Result<f64> {
+        if flow == self.artifact.baseline_action {
+            return baseline_review
+                .get_or_insert_with(|| self.kernel().review_duration(state, remaining, flow))
+                .clone();
+        }
+        self.kernel().review_duration(state, remaining, flow)
+    }
+
     fn paired_action(
         &self,
-        time: f64,
         remaining: f64,
         state: &JointPosterior,
         id: &str,
+        baseline_review: &mut Option<Result<f64>>,
     ) -> Result<qvi::SparseAction<JointPosterior>> {
         let flow = self.artifact.model.modes[state.known_mode]
             .flows
             .iter()
             .any(|flow| flow.id == id);
-        let review_flow = if flow {
-            id
-        } else {
-            &self.artifact.baseline_action
-        };
-        let review = self
-            .kernel()
-            .review_duration(state, remaining, review_flow)?;
-        // The outcome count is the evaluation's resource, not a refusal of
-        // the row: `expected_wealth::evaluate` expands the heaviest outcomes within
-        // `maximum_outcomes` and accounts for the rest (`approximated_mass`).
-        self.paired_row(time, remaining, state, id, flow, false, review)
+        let review_flow = if flow { id } else { &self.artifact.baseline_action };
+        let review = self.pre_command_review(state, remaining, review_flow, baseline_review)?;
+        self.paired_row(state.time, remaining, state, id, flow, false, review)
             .map(|(row, _)| row)
     }
 
@@ -545,6 +551,18 @@ fn next_funding_review_ns(state: &EngineState, now_ns: u64, start_ms: u64) -> Op
     }
     let (earliest, _) = proof.scheduled_exchange_time_range(start_ms)?;
     Some(earliest)
+}
+
+fn before_next_funding(state: &EngineState, now_ns: u64) -> impl Fn(u64) -> bool + '_ {
+    let start_ms = announced_funding_window_start_ms(state, now_ns);
+    let earliest_ns = start_ms.and_then(|start_ms| next_funding_review_ns(state, now_ns, start_ms));
+    move |deadline_ns| {
+        earliest_ns.is_some_and(|earliest| deadline_ns < earliest)
+            || start_ms.is_some_and(|start| {
+                server_accounting_time_range(state, deadline_ns)
+                    .is_some_and(|range| range.upper_ms < start)
+            })
+    }
 }
 
 /// Check the exact plan the proposal would carry against the current ledger,
@@ -1044,6 +1062,41 @@ pub(super) fn check_operating_profit_offset(
     Ok(())
 }
 
+pub(super) fn check_commitment_funding(
+    artifact: &Artifact,
+    core: &EngineState,
+    rooted: &JointPosterior,
+    now_ns: u64,
+    plan: &Plan,
+    graph: &qvi::ModeledContinuation,
+) -> Result<()> {
+    let contract = artifact.validate_joint_exit_contract(&artifact.joint)?;
+    let before = before_next_funding(core, now_ns);
+    if before(artifact.model_deadline_ns(contract.dispose_until)?) {
+        return Ok(());
+    }
+    // Commitment integration has already required every leaf to settle or
+    // enter a certified flat wait. Recover the latest such time from the graph.
+    let latest_flat = graph.nodes.iter().filter(|node| node.successors.is_empty())
+        .map(|node| node.model_time).max_by(f64::total_cmp)
+        .ok_or("continuation commitments lack a terminal node")?;
+    if artifact.model_deadline_ns(latest_flat.next_up()).is_ok_and(before) {
+        return Ok(());
+    }
+    let exit = JointExitPolicy {
+        artifact,
+        contract,
+        kernel: artifact.joint_kernel(&artifact.joint),
+        flat_wait_cache: None,
+    };
+    if plan.commands.is_empty() && continuation_bound::core_has_no_exit_targets(core, now_ns)
+        && continuation_bound::flat_wait_wealth(&exit, rooted)?.is_some()
+    {
+        return Ok(());
+    }
+    Err("continuation commitments lack Funding coverage at the Trader cut".into())
+}
+
 /// Rank against an executable reference under the same continuation class,
 /// joint kernel, absolute T and disposal g.
 fn root_comparison(
@@ -1151,23 +1204,14 @@ fn root_comparison(
     // certificates must establish that every funding cash flow is zero
     // through the end of this continuation.
     let disposal_deadline_ns = artifact.model_deadline_ns(policy.contract.dispose_until)?;
-    let funding_start_ms = announced_funding_window_start_ms(core, now_ns);
-    let funding_start_ns = funding_start_ms
-        .and_then(|start_ms| next_funding_review_ns(core, now_ns, start_ms));
-    let ends_before_funding = |deadline_ns| {
-        funding_start_ns.is_some_and(|earliest| deadline_ns < earliest)
-            || funding_start_ms.is_some_and(|start_ms| {
-                server_accounting_time_range(core, deadline_ns)
-                    .is_some_and(|range| range.upper_ms < start_ms)
-            })
-    };
+    let ends_before_funding = before_next_funding(core, now_ns);
     let funding_excluded = ends_before_funding(disposal_deadline_ns);
     let funding_covered = |row: &RootActionValue, plan: &Plan| {
         funding_excluded
             || (flat_wealth.is_some() && plan.commands.is_empty())
             || (exact_root
                 && row.latest_flat_time.is_some_and(|time| {
-                    artifact.model_deadline_ns(time.next_up()).is_ok_and(ends_before_funding)
+                    artifact.model_deadline_ns(time.next_up()).is_ok_and(&ends_before_funding)
                 }))
     };
     let mut candidates = Vec::new();
@@ -1484,7 +1528,6 @@ fn paired_decision(
         let plan = policy.scope.plan(rooted.known_mode, id)?;
         Ok((id.clone(), portfolio_legs(plan)))
     }).collect::<Result<BTreeMap<_, _>>>()?;
-    let kernel = policy.kernel();
     let remaining = policy.end - rooted.time;
     let mut baseline_review = None;
     let mut closed_outcomes = expected_wealth::ClosedOutcomes::default();
@@ -1504,20 +1547,7 @@ fn paired_decision(
         } else {
             &policy.artifact.baseline_action
         };
-        // Root commands use the same pre-command posterior and held flow
-        // for this timer. Their action rows still use separate successors.
-        let base = if held == policy.artifact.baseline_action.as_str() {
-            match baseline_review {
-                Some(duration) => duration,
-                None => {
-                    let duration = kernel.review_duration(rooted, remaining, held)?;
-                    baseline_review = Some(duration);
-                    duration
-                }
-            }
-        } else {
-            kernel.review_duration(rooted, remaining, held)?
-        };
+        let base = policy.pre_command_review(rooted, remaining, held, &mut baseline_review)?;
         let mut evaluate = || -> Result<_> {
             let (row, review_seconds) =
                 policy.paired_row(rooted.time, remaining, rooted, &id, flow, true, base)?;

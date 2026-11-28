@@ -1347,6 +1347,9 @@ impl Proposal {
             if let Some(offset) = candidate.represented_operating_profit_offset {
                 window::check_operating_profit_offset(artifact, state, &forecast, self.now_ns, offset)?;
             }
+            if candidate.represented_commitments.is_some() {
+                window::check_commitment_funding(artifact, state, &forecast, self.now_ns, &self.plan, graph)?;
+            }
         }
         if !found {
             return Err("root comparison lacks its selected action".into());
