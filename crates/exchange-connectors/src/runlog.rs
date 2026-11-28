@@ -2057,7 +2057,7 @@ impl Watch {
             log.emit(
                 Event::new(Category::Model, Reason::DecisionTaken)
                     .wal_seq(seq)
-                    .hash(&record.decision.snapshot_sha256)
+                    .hash(&record.decision.basis_sha256)
                     .detail(&format!("unknown: {reason}")),
             );
             self.decision_ns = Some(record.decision.now_ns);

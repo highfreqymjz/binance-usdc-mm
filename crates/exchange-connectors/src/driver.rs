@@ -667,7 +667,7 @@ impl Driver {
             return Ok(false);
         }
         let now = self.clock.now_ns()?;
-        if !self.protection.write_pending() {
+        if !task.is_cancel() && !self.protection.write_pending() {
             session.refresh_health(engine, now)?;
         }
         let Some(task) = &self.dispatch else {
@@ -694,8 +694,17 @@ impl Driver {
     pub(crate) fn unsent_dispatch(&self) -> bool {
         self.dispatch.as_ref().is_some_and(|task| task.unsent())
     }
-    pub(crate) fn dispatch_waiting_for_attempt(&self) -> bool {
-        self.dispatch.as_ref().is_some_and(|task| task.waiting_for_attempt())
+    pub(crate) fn dispatch_needs_commit(&self) -> bool {
+        self.dispatch.as_ref().is_some_and(|task| !task.is_cancel() && !task.waiting_for_attempt())
+    }
+    pub(crate) fn release_cancel(&mut self, engine: &mut Engine, session: &Session) -> Result<()> {
+        if self.dispatch.as_ref().is_some_and(|task| task.is_cancel() && task.unsent()) {
+            self.revalidate_pending(engine, session)?;
+            if self.dispatch.as_ref().is_some_and(|task| task.resume()) {
+                engine.flush_pending_async()?;
+            }
+        }
+        Ok(())
     }
     pub(crate) fn finish_mutation_turn(&mut self) {
         self.dispatch_paused = false;
@@ -1186,9 +1195,10 @@ impl Driver {
     ) -> Result<crate::session::Step> {
         self.begin_mutation_turn();
         let result = self.tick_with_ingress(engine, session, true).and_then(|step| {
+            self.release_cancel(engine, session)?;
             if self.unsent_dispatch() {
                 self.revalidate_pending(engine, session)?;
-                if !self.dispatch_waiting_for_attempt() {
+                if self.dispatch_needs_commit() {
                     engine.commit_pending()?;
                 }
             }

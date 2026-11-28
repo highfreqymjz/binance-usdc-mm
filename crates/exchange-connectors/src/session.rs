@@ -409,7 +409,7 @@ impl Session {
             }
             return Ok(());
         }
-        if state.control.is_none() {
+        if state.control.is_none() && state.active_identification_scope(now_ns).is_none() {
             // No valid snapshot: resting orders stay while the independent
             // risk check admits their reachable exposure (§14.3).
             if !self.decision_shadow

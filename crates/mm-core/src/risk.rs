@@ -115,7 +115,7 @@ pub struct RiskMandate {
 }
 
 /// The operating authorization the Learner solves and updates the
-/// multipliers under. Every rate is per second of real elapsed time in the
+/// constraints under. Every rate is per second of real elapsed time in the
 /// settlement currency (money units, not atoms).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,15 +131,17 @@ pub struct OperatingAuthorization {
     /// ρ_max: the finite-horizon loss-touch probability bound (final design
     /// §7.2, §9), reported only against a valid statistical/tail bound.
     pub maximum_loss_touch_probability: f64,
+    /// Explicit permission to qualify on deterministic price stress instead
+    /// of a statistical loss-touch certificate. Absent requires a certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operating_stress: Option<OperatingStress>,
     /// η of each multiplier update (final design §9): the scale-normalised
     /// feedback λ ← Proj_D(λ + η e / √(v + ε)) on the constraint's violation
     /// e, with v its running signal variance over completed windows.
-    pub profit_multiplier_step: f64,
     pub risk_multiplier_step: f64,
     pub request_multiplier_step: f64,
     pub capital_multiplier_step: f64,
     /// The projection domain D = [0, cap] of each multiplier.
-    pub profit_multiplier_cap: f64,
     pub risk_multiplier_cap: f64,
     pub request_multiplier_cap: f64,
     pub capital_multiplier_cap: f64,
@@ -147,8 +149,7 @@ pub struct OperatingAuthorization {
     pub maximum_multiplier_step: f64,
     /// ε: the noise floor of the normalising signal scale.
     pub signal_noise_floor: f64,
-    /// Initial multipliers before any completed evidence window.
-    pub initial_profit_multiplier: f64,
+    /// Initial constraints before any completed evidence window.
     pub initial_risk_multiplier: f64,
     /// The frozen evidence window the realized rates are measured on (s),
     /// and the smallest number of booked Maker fills a window needs before
@@ -173,18 +174,19 @@ impl OperatingAuthorization {
             || !(finite(self.request_rate_limit) && self.request_rate_limit > 0.0)
             || !(finite(self.capital_limit) && self.capital_limit > 0.0)
             || !(0.0..=1.0).contains(&self.maximum_loss_touch_probability)
+            || self.operating_stress.is_some_and(|stress| {
+                !(1..10_000).contains(&stress.price_move_bps)
+                    || stress.maximum_incremental_loss_product_atoms <= 0
+            })
             || [
-                self.profit_multiplier_step,
                 self.risk_multiplier_step,
                 self.request_multiplier_step,
                 self.capital_multiplier_step,
-                self.initial_profit_multiplier,
                 self.initial_risk_multiplier,
             ]
             .iter()
             .any(|x| !finite(*x) || *x < 0.0)
             || [
-                self.profit_multiplier_cap,
                 self.risk_multiplier_cap,
                 self.request_multiplier_cap,
                 self.capital_multiplier_cap,
@@ -193,7 +195,6 @@ impl OperatingAuthorization {
             ]
             .iter()
             .any(|x| !finite(*x) || *x <= 0.0)
-            || self.initial_profit_multiplier > self.profit_multiplier_cap
             || self.initial_risk_multiplier > self.risk_multiplier_cap
             || !(finite(self.evidence_window_seconds) && self.evidence_window_seconds > 0.0)
             || self.minimum_window_fills == 0
@@ -205,6 +206,32 @@ impl OperatingAuthorization {
             return Err("invalid operating authorization".into());
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatingStress {
+    pub price_move_bps: u32,
+    pub maximum_incremental_loss_product_atoms: i128,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatingRiskStatus {
+    #[default]
+    Unqualified,
+    StressPassed,
+    StressLimitExceeded,
+}
+
+impl OperatingRiskStatus {
+    pub fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Unqualified => Some("operating risk evidence is unqualified"),
+            Self::StressLimitExceeded => Some("authorized operating stress limit exceeded"),
+            Self::StressPassed => None,
+        }
     }
 }
 
@@ -239,11 +266,14 @@ impl CapitalAuthorization {
 #[serde(deny_unknown_fields)]
 pub struct IdentificationScope {
     pub expires_ns: u64,
-    /// Real own-order fills the execution law needs before its service
-    /// fraction counts as identified, and durable attempts with a venue
-    /// acknowledgement before its activation latency does.
+    /// Maximum elapsed nanoseconds between reviews of an identification order.
+    pub review_ns: u64,
+    /// Real own-order fills required for service qualification.
     pub minimum_fills: u64,
-    pub minimum_latency_samples: u64,
+    /// Maximum age of observations in the current execution regime.
+    pub evidence_window_ns: u64,
+    /// Minimum physically timed outcomes required per command operation.
+    pub minimum_effect_samples: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -294,6 +324,10 @@ impl RiskMandate {
         if let Some(scope) = &self.identification
             && (self.experiment_loss_product_atoms <= 0
                 || scope.expires_ns == 0
+                || scope.review_ns == 0
+                || scope.evidence_window_ns < scope.review_ns
+                || scope.minimum_fills == 0
+                || scope.minimum_effect_samples == 0
                 || self.expires_ns.is_none_or(|t| scope.expires_ns > t))
         {
             return Err(

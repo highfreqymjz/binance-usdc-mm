@@ -155,20 +155,21 @@ fn records_with(
             "kind": "model_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
             "model_sha256": model.sha256().ok(), "model": model,
         })),
-        Event::InstallControl { snapshot, now_ns }
-        | Event::SwitchModel { snapshot, now_ns, .. } => {
+        Event::InstallControl { now_ns, .. } | Event::SwitchModel { now_ns, .. } => {
             if let Event::SwitchModel { model, .. } = event {
                 out.push(json!({
                     "kind": "model_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
                     "model_sha256": model.sha256().ok(), "model": model,
                 }));
             }
-            out.push(json!({
-                "kind": "control_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
-                "snapshot_sha256": snapshot.sha256().ok(), "model_sha256": snapshot.model_sha256,
-                "evidence_through": snapshot.evidence_through, "multipliers": snapshot.multipliers,
-                "eligibility": snapshot.eligibility, "gain": snapshot.gain,
-            }));
+            if let Some(snapshot) = &after.control {
+                out.push(json!({
+                    "kind": "control_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
+                    "snapshot_sha256": snapshot.sha256().ok(), "model_sha256": snapshot.model_sha256,
+                    "evidence_through": snapshot.evidence_through, "constraints": snapshot.constraints,
+                    "eligibility": snapshot.eligibility, "gain": snapshot.gain,
+                }));
+            }
         }
         Event::RetireModel { reason, now_ns } => out.push(json!({
             "kind": "model_retired", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
@@ -243,17 +244,14 @@ fn records_with(
                 if old.status != intent.status => (id, intent, None),
             _ => continue,
         };
-        let confirmation_receive_ns = match event {
-            Event::ReceiptObserved { receipt, receive_ns } if receipt.command_id == id => Some(*receive_ns),
-            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
-                if frame.source == "private/ORDER_TRADE_UPDATE"
-                    && frame.facts.iter().any(|fact| {
-                        matches!(fact, Fact::Receipt(receipt) if receipt.command_id == id)
-                            || matches!(fact, Fact::OrderTerminal { receipt: Some(receipt), .. }
-                                if receipt.command_id == id)
-                    }) => Some(frame.receive_ns),
-            _ => None,
-        };
+        let confirmation_receive_ns = command_result_receive_ns(event, *id);
+        // A matched result bounds an effect by the observation time. The
+        // durable attempt precedes the wire write and bounds it from below.
+        let effect_delay_ns = intent.receipt.as_ref()
+            .filter(|receipt| receipt.outcome.confirms_command())
+            .zip(intent.attempted_ns.zip(confirmation_receive_ns))
+            .and_then(|(_, (attempt, receive))| receive.checked_sub(attempt))
+            .map(|upper| [0, upper]);
         out.push(json!({
             "kind": "command",
             "seq": seq,
@@ -271,6 +269,7 @@ fn records_with(
             "certificate": intent.decision_certificate,
             "attempted_ns": intent.attempted_ns,
             "confirmation_receive_ns": confirmation_receive_ns,
+            "effect_delay_ns": effect_delay_ns,
         }));
     }
     // Order records track changes to the order itself. A change confined to
@@ -292,6 +291,21 @@ fn records_with(
         }));
     }
     out
+}
+
+/// The receive clock of a result matched to this command in the event.
+pub fn command_result_receive_ns(event: &Event, id: u64) -> Option<u64> {
+    match event {
+        Event::ReceiptObserved { receipt, receive_ns } if receipt.command_id == id => Some(*receive_ns),
+        Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
+            if frame.source == "private/ORDER_TRADE_UPDATE"
+                && frame.facts.iter().any(|fact| {
+                    matches!(fact, Fact::Receipt(receipt) if receipt.command_id == id)
+                        || matches!(fact, Fact::OrderTerminal { receipt: Some(receipt), .. }
+                            if receipt.command_id == id)
+                }) => Some(frame.receive_ns),
+        _ => None,
+    }
 }
 
 /// Compare authoritative ledger identities, including late metadata completion.

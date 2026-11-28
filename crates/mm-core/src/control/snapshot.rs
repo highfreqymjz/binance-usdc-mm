@@ -1,16 +1,16 @@
 //! The immutable `ControlSnapshot` the Learner publishes and the Trader
 //! consumes (final design §11, §14.2): the reduced state space, the vector
 //! gain and relative value of one fixed continuation policy, its terminal
-//! correction near the authorization end, the multipliers, the calibration
+//! correction near the authorization end, the constraints, the calibration
 //! evidence and the eligibility. It contains no order decision.
 use super::interval::Interval;
 use super::model::{Watermark, is_sha256};
-use super::reward::{OperatingMultipliers, RESOURCE_DIMENSIONS, ValueVector};
+use super::reward::{OperatingConstraints, RESOURCE_DIMENSIONS, ValueVector};
 use super::space::StateSpace;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 6;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 9;
 /// Components of a value point: notional, profit, risk, resources.
 pub const COMPONENTS: usize = 3 + RESOURCE_DIMENSIONS.len();
 
@@ -59,21 +59,6 @@ impl CalibrationEvidence {
     }
 }
 
-/// The value contract one publication binds (final design §9): the
-/// average-reward relative value with its terminal correction, or, when the
-/// average-reward conditions are not supported, a low-dimensional finite-
-/// horizon value under the same kernel, actions and reward vector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ValueContract {
-    /// `gain` is the vector average reward, `relative` is h^π and
-    /// `terminal` is b_T: H_T(t, s) = h^π(s) + b_T(t, s).
-    AverageReward,
-    /// `gain` and the relative midpoint are zero. Each terminal layer
-    /// stores the finite-horizon value at every reduced state.
-    FiniteHorizon,
-}
-
 /// Model and operating evidence. The sender checks hard safety independently.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,15 +66,16 @@ pub struct OperatingEligibility {
     /// The market and execution laws are within their qualified scope.
     pub statistical_scope_valid: bool,
     /// The operating authorization's portfolio constraints hold on the
-    /// evidence window the multipliers were updated on.
+    /// evidence window the constraints were updated on.
     pub operating_budget_valid: bool,
-    /// The modeled finite-horizon loss-touch bound is within the authorization.
+    /// The applicable operating risk evidence satisfies the authorization.
     pub model_risk_valid: bool,
-    /// The solve converged within its residual budget.
+    pub operating_risk_status: crate::risk::OperatingRiskStatus,
+    /// The solve converged within its residual budget and has usable
+    /// continuation support. Each evaluation checks its own successor states.
     pub snapshot_valid: bool,
     /// The evidence proves the legal policy domain cannot satisfy an
-    /// operating constraint (a saturated multiplier with the constraint
-    /// still violated): `OperatingConstraintInfeasible`, final design §9.
+    /// operating constraint: `OperatingConstraintInfeasible`, final design §9.
     pub constraint_infeasible: bool,
 }
 impl OperatingEligibility {
@@ -108,7 +94,7 @@ impl OperatingEligibility {
         } else if !self.operating_budget_valid {
             Some("operating budget constraint failed")
         } else if !self.model_risk_valid {
-            Some("finite-horizon loss-touch bound is unqualified")
+            self.operating_risk_status.refusal().or(Some("operating risk evidence is unqualified"))
         } else if !self.snapshot_valid {
             Some("relative value solve did not converge")
         } else {
@@ -172,9 +158,8 @@ pub struct ControlSnapshot {
     #[serde(skip)]
     pub sha256_cache: std::sync::OnceLock<String>,
     pub schema_version: u32,
-    pub contract: ValueContract,
     pub model_sha256: String,
-    /// Fingerprint of the operating authorization the multipliers and the
+    /// Fingerprint of the operating authorization the risk and resource
     /// eligibility were judged against.
     pub authorization_sha256: String,
     pub published_at_ns: u64,
@@ -190,12 +175,14 @@ pub struct ControlSnapshot {
     /// Terminal correction b_T or finite-horizon value by remaining-time
     /// layer and full reduced-state index, including both queue classes.
     pub terminal: Vec<ValueTable>,
+    /// Sorted state indices with unsupported continuation, by time layer.
+    pub terminal_unknown: Vec<Vec<usize>>,
     /// The continuation action chosen at each state, as an index into the
     /// Learner's abstract action set (audit only; the Trader generates its
     /// own legal candidates).
     pub policy: Vec<u8>,
     pub policy_sha256: String,
-    pub multipliers: OperatingMultipliers,
+    pub constraints: OperatingConstraints,
     pub calibration: CalibrationEvidence,
     pub eligibility: OperatingEligibility,
 }
@@ -208,20 +195,7 @@ impl PartialEq for ControlSnapshot {
 impl ControlSnapshot {
     pub fn validate(&self) -> Result<()> {
         self.require_current_schema()?;
-        self.validate_recorded()
-    }
-
-    pub(crate) fn require_current_schema(&self) -> Result<()> {
-        if self.schema_version != SNAPSHOT_SCHEMA_VERSION {
-            return Err("control snapshot must be republished under the current schema".into());
-        }
-        Ok(())
-    }
-
-    /// Older tables remain readable during deterministic account recovery.
-    pub(crate) fn validate_recorded(&self) -> Result<()> {
-        if !matches!(self.schema_version, 3 | 4 | 5 | SNAPSHOT_SCHEMA_VERSION)
-            || !is_sha256(&self.model_sha256)
+        if !is_sha256(&self.model_sha256)
             || !is_sha256(&self.authorization_sha256)
             || !is_sha256(&self.policy_sha256)
             || self.valid_until_ns <= self.published_at_ns
@@ -229,40 +203,44 @@ impl ControlSnapshot {
         {
             return Err("invalid control snapshot identity or validity".into());
         }
+        if self.eligibility.model_risk_valid != self.eligibility.operating_risk_status.refusal().is_none()
+        {
+            return Err("control snapshot risk eligibility disagrees with its evidence".into());
+        }
         self.evidence_through.validate()?;
         self.space.validate()?;
-        if self.schema_version >= 5 && self.space.observed_market_bins.is_empty() {
-            return Err("control snapshot lacks observed joint market coordinates".into());
-        }
         self.gain.validate()?;
-        if self.contract == ValueContract::FiniteHorizon
-            && self.gain.midpoints().iter().any(|g| *g != 0.0)
-        {
-            return Err("a finite-horizon contract carries no average-reward term".into());
-        }
-        let states = if self.schema_version == 3 {
-            let classes = self.space.queue.ahead_edges_lots.len() + 2;
-            self.space.inventory.count() * self.space.market_count() * classes * classes
-        } else {
-            self.space.count()
-        };
+        let states = self.space.count();
         self.relative.validate(states)?;
         if self.terminal.len() != self.space.terminal_grid_seconds.len() {
             return Err("terminal correction does not cover the time grid".into());
         }
-        let terminal_states = if self.schema_version == 3 {
-            self.space.inventory.count() * self.space.market_count()
-        } else {
-            states
-        };
         for table in &self.terminal {
-            table.validate(terminal_states)?;
+            table.validate(states)?;
+        }
+        if self.terminal_unknown.len() != self.terminal.len()
+            || self.terminal_unknown.iter().any(|unknown| {
+                unknown.last().is_some_and(|&index| index >= states)
+                    || unknown.windows(2).any(|pair| pair[0] >= pair[1])
+            })
+            || !self.calibration.converged
+            || !self.calibration.reference_reachable
+            || self.terminal_unknown.iter().skip(1).all(|unknown| unknown.len() == states)
+        {
+            return Err("invalid relative-value or terminal continuation support".into());
         }
         if self.policy.len() != states {
             return Err("policy does not cover the state space".into());
         }
-        self.multipliers.validate()?;
+        self.constraints.validate()?;
         self.calibration.validate()?;
+        Ok(())
+    }
+
+    pub(crate) fn require_current_schema(&self) -> Result<()> {
+        if self.schema_version != SNAPSHOT_SCHEMA_VERSION {
+            return Err("control snapshot must be republished under the current schema".into());
+        }
         Ok(())
     }
     pub fn sha256(&self) -> Result<String> {
@@ -309,7 +287,21 @@ impl ControlSnapshot {
         let widen_time = u > 0.0 && u < 1.0;
         let terminal_at = |grid: usize| -> Result<ValueVector> {
             let table = &self.terminal[grid];
-            interpolate(&table.value(state(q)?)?, &table.value(state(q + 1)?)?, w)
+            let value = |index| {
+                if self.terminal_unknown.get(grid)
+                    .is_some_and(|unknown| unknown.binary_search(&index).is_ok())
+                {
+                    return Err("terminal continuation has unresolved disposal obligations".into());
+                }
+                table.value(index)
+            };
+            if w == 0.0 {
+                return value(state(q)?);
+            }
+            if w == 1.0 {
+                return value(state(q + 1)?);
+            }
+            interpolate(&value(state(q)?)?, &value(state(q + 1)?)?, w)
         };
         let terminal = if j + 1 < self.terminal.len() && u > 0.0 {
             interpolate(&terminal_at(j)?, &terminal_at(j + 1)?, u)?
@@ -351,19 +343,10 @@ impl ControlSnapshot {
     }
 
     /// The scalarized score of a step value under the snapshot's
-    /// multipliers, widened by the solve residual.
+    /// constraint shadow prices, widened by the solve residual.
     pub fn score(&self, value: &ValueVector) -> Result<Interval> {
-        let score = self.multipliers.score(value)?;
-        let residual = self.calibration.residual[0]
-            + self.multipliers.profit * self.calibration.residual[1]
-            + self.multipliers.running_risk * self.calibration.residual[2]
-            + self
-                .multipliers
-                .resources
-                .iter()
-                .zip(&self.calibration.residual[3..])
-                .map(|(weight, residual)| weight * residual)
-                .sum::<f64>();
+        let score = self.constraints.score(value)?;
+        let residual = self.constraints.score_error(&self.calibration.residual);
         Interval::new(score.lower - residual, score.upper + residual)
     }
 }

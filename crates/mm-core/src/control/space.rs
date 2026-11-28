@@ -168,9 +168,7 @@ pub struct StateSpace {
     /// Bins of the external spread in ticks.
     pub spread: Bins,
     pub queue: QueueClasses,
-    /// Sorted joint bin coordinates parallel to representatives. Empty only
-    /// for legacy dense snapshots read from the journal.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Sorted joint bin coordinates parallel to representatives.
     pub observed_market_bins: Vec<MarketBins>,
     /// One per market bin, in `market_index` order.
     pub representatives: Vec<MarketRepresentative>,
@@ -210,15 +208,15 @@ impl StateSpace {
         if self.representatives.len() != self.market_count() {
             return Err("market representatives do not cover the bins".into());
         }
-        if self.observed_market_bins.windows(2).any(|pair| pair[0] >= pair[1])
+        if self.observed_market_bins.is_empty()
+            || self.observed_market_bins.windows(2).any(|pair| pair[0] >= pair[1])
             || self.observed_market_bins.iter().any(|bin| {
                 bin.imbalance >= self.imbalance.count()
                     || bin.buy_rate >= self.buy_rate.count()
                     || bin.sell_rate >= self.sell_rate.count()
                     || bin.spread >= self.spread.count()
             })
-            || (!self.observed_market_bins.is_empty()
-                && self.representatives.iter().any(|cell| cell.observations == 0))
+            || self.representatives.iter().any(|cell| cell.observations == 0)
         {
             return Err("invalid observed joint market bins".into());
         }
@@ -241,10 +239,7 @@ impl StateSpace {
         Ok(())
     }
     pub fn market_count(&self) -> usize {
-        if !self.observed_market_bins.is_empty() {
-            return self.observed_market_bins.len();
-        }
-        self.imbalance.count() * self.buy_rate.count() * self.sell_rate.count() * self.spread.count()
+        self.observed_market_bins.len()
     }
     pub fn count(&self) -> usize {
         self.inventory.count() * self.market_count() * self.queue.count() * self.queue.count()
@@ -258,24 +253,11 @@ impl StateSpace {
         })
     }
     pub fn market_index_from_bins(&self, bin: MarketBins) -> Result<usize> {
-        if !self.observed_market_bins.is_empty() {
-            return self.observed_market_bins.binary_search(&bin)
-                .map_err(|_| format!("joint market bin {bin:?} has no observed support"));
-        }
-        Ok(((bin.imbalance * self.buy_rate.count() + bin.buy_rate)
-            * self.sell_rate.count() + bin.sell_rate) * self.spread.count() + bin.spread)
+        self.observed_market_bins.binary_search(&bin)
+            .map_err(|_| format!("joint market bin {bin:?} has no observed support"))
     }
     pub fn market_bins(&self, market: usize) -> MarketBins {
-        if !self.observed_market_bins.is_empty() {
-            return self.observed_market_bins[market];
-        }
-        let p = market % self.spread.count();
-        let rest = market / self.spread.count();
-        let s = rest % self.sell_rate.count();
-        let rest = rest / self.sell_rate.count();
-        let b = rest % self.buy_rate.count();
-        let i = rest / self.buy_rate.count();
-        MarketBins { imbalance: i, buy_rate: b, sell_rate: s, spread: p }
+        self.observed_market_bins[market]
     }
     pub fn index(&self, state: &ReducedState) -> Result<usize> {
         let classes = self.queue.count();
@@ -349,6 +331,9 @@ impl StateSpace {
             return Err("invalid remaining time".into());
         }
         let grid = &self.terminal_grid_seconds;
+        if grid.last().is_none_or(|&last| remaining_seconds > last) {
+            return Err("remaining time outside terminal continuation grid".into());
+        }
         let upper = grid.partition_point(|t| *t <= remaining_seconds);
         if upper >= grid.len() {
             return Ok((grid.len() - 1, 0.0));

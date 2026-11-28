@@ -1807,6 +1807,12 @@ impl Journal {
         }
         Ok(sequence)
     }
+    /// Queue the audit of a cancellation against an already durable order.
+    /// Rotation is deferred to the next ordinary append so it cannot wait
+    /// on storage before this cancellation's socket permit.
+    pub(crate) fn stage_cancel_audit<T: Serialize>(&mut self, event: &T) -> Result<u64> {
+        self.stage_record(event, Class::Safety, false)
+    }
     pub fn set_group_commit(&mut self, group: GroupCommit) -> Result<()> {
         if group.maximum_records == 0 || group.maximum_bytes == 0 {
             return Err("invalid group commit bounds".into());
@@ -1876,6 +1882,15 @@ impl Journal {
             return Err("order admission journal flush is still in progress".into());
         }
         let sequence = self.stage(event, class)?;
+        self.flush_pending_async()?;
+        Ok(sequence)
+    }
+
+    pub(crate) fn flush_pending_async(&mut self) -> Result<()> {
+        self.finish_flush(false)?;
+        if self.flush.is_some() || self.pending_records == 0 {
+            return Ok(());
+        }
         // Close the evidence cut before handing off the Core bytes. The
         // worker must never take the ingress evidence journal's mutex.
         if let Some(barrier) = &mut self.barrier
@@ -1901,7 +1916,7 @@ impl Journal {
                     cut: (self.next, self.hash, self.bytes_written, self.active_bytes),
                     records,
                 });
-                Ok(sequence)
+                Ok(())
             }
             Err(reason) => {
                 self.fail_flush();
@@ -1955,6 +1970,10 @@ impl Journal {
     }
     /// Validate, budget and frame one record onto the pending batch.
     fn stage<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+        self.stage_record(event, class, true)
+    }
+
+    fn stage_record<T: Serialize>(&mut self, event: &T, class: Class, allow_rotation: bool) -> Result<u64> {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
@@ -1969,7 +1988,7 @@ impl Journal {
             .checked_add(1)
             .ok_or("journal sequence overflow")?;
         let frame = bytes.len() as u64 + FRAMING;
-        let rotate = self.rotation_due(frame);
+        let rotate = allow_rotation && self.rotation_due(frame);
         let resulting_bytes = self
             .bytes_written
             .checked_add(frame)

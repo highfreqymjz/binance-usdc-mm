@@ -65,11 +65,12 @@ fn fresh_authority(state: &State, endpoint: &str, now_ns: u64) -> bool {
 /// its conclusions as current after a fill, a model or snapshot change, or
 /// an elapsed review. Checking these identities evaluates nothing.
 fn decision_current(state: &State, record: &DecisionRecord, now_ns: u64) -> Result<bool> {
-    let (Some(model), Some(control)) = (&state.model, &state.control) else {
+    let Some(model) = &state.model else {
         return Ok(false);
     };
     Ok(record.decision.model_sha256 == model.sha256()?
-        && record.decision.snapshot_sha256 == control.sha256()?
+        && state.decision_basis_sha256(record.decision.identification, now_ns)
+            .is_ok_and(|basis| basis == record.decision.basis_sha256)
         && record.decision.now_ns <= now_ns
         && now_ns < record.review_ns
         && record.execution_signature == state.execution_signature()?)
@@ -148,10 +149,13 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
     if !execution_ok {
         return StatusSemantic::ModelSupported;
     }
-    if state
+    if !record.decision.identification
+        && state.model.as_ref().is_some_and(|model| model.execution.qualified_at(now_ns))
+        && state
         .control
         .as_ref()
         .is_some_and(|control| control.eligibility.allows_economic_action())
+        && state.operating_risk_status(now_ns).refusal().is_none()
         && state.halted.is_empty()
     {
         StatusSemantic::SafeToAddRisk
@@ -187,10 +191,12 @@ pub struct Status {
     pub model_outages: u64,
     pub market_degraded: Option<String>,
     pub market_trades: Option<u64>,
+    pub execution_qualified: Option<bool>,
+    pub execution_qualification_valid_until_ns: Option<u64>,
     pub control_sha256: Option<String>,
     pub control_valid_until_ns: Option<u64>,
     pub control_eligibility: Option<crate::control::snapshot::OperatingEligibility>,
-    pub control_multipliers: Option<crate::control::reward::OperatingMultipliers>,
+    pub control_constraints: Option<crate::control::reward::OperatingConstraints>,
     pub authority_faults: std::collections::BTreeMap<String, String>,
     pub authority_sources: std::collections::BTreeMap<String, crate::input::AuthorityObservation>,
     pub missing_public_sources: Vec<String>,
@@ -283,10 +289,14 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         model_outages: state.model_outages,
         market_degraded: state.market.as_ref().and_then(|market| market.degraded.clone()),
         market_trades: state.market.as_ref().map(|market| market.trades),
+        execution_qualified: state.model.as_ref().map(|model| model.execution.qualified_at(now_ns)),
+        execution_qualification_valid_until_ns: state.model.as_ref()
+            .and_then(|model| model.execution.qualification.as_ref())
+            .map(|proof| proof.valid_until_ns),
         control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,
         control_valid_until_ns: state.control.as_ref().map(|control| control.valid_until_ns),
         control_eligibility: state.control.as_ref().map(|control| control.eligibility),
-        control_multipliers: state.control.as_ref().map(|control| control.multipliers.clone()),
+        control_constraints: state.control.as_ref().map(|control| control.constraints.clone()),
         authority_faults: state.authority_faults.clone(),
         authority_sources: state.authority_sources.clone(),
         missing_public_sources: [

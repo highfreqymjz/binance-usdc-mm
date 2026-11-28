@@ -123,7 +123,7 @@ def control_evidence(status):
         "control_sha256": status.get("control_sha256"),
         "control_valid_until_ns": status.get("control_valid_until_ns"),
         "control_eligibility": status.get("control_eligibility"),
-        "control_multipliers": status.get("control_multipliers"),
+        "control_constraints": status.get("control_constraints"),
         "semantic": status.get("semantic"),
     }
 

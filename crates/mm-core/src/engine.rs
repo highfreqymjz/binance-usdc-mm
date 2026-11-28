@@ -28,7 +28,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 108;
+pub const STATE_VERSION: u32 = 111;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -235,13 +235,13 @@ fn required_decision_certificate<'de, D: serde::Deserializer<'de>>(
     Option::<DecisionCertificate>::deserialize(deserializer)
 }
 /// The decision evidence a risk-increasing intent was prepared under: the
-/// installed model, the control snapshot, the decision record and the
-/// review it expires at. Checked again before every send.
+/// installed model, the control snapshot or identification mandate, the
+/// decision record, and its review deadline. Checked again before every send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionCertificate {
     pub model_sha256: String,
-    pub snapshot_sha256: String,
+    pub basis_sha256: String,
     pub decision_sha256: String,
     pub checked_ns: u64,
     pub expires_ns: u64,
@@ -524,7 +524,7 @@ pub enum Event {
     },
     SwitchModel {
         model: Box<Model>,
-        snapshot: Box<ControlSnapshot>,
+        snapshot: Option<Box<ControlSnapshot>>,
         now_ns: u64,
     },
     /// One decision at the current cut (final design §9, §14.2): the
@@ -914,7 +914,7 @@ pub struct State {
     /// mark law changed, so the memory is reused and no warm-up is repeated.
     #[serde(deserialize_with = "required_option")]
     pub carried_memory: Option<CarriedMemory>,
-    /// Configured fallback policy lifetime, committed before evaluating actions.
+    /// Configured protective cancel lifetime, committed before evaluating actions.
     pub feedback_cancel_ttl_ns: u64,
     /// Durable cancel obligation retained across receipts and process restart.
     #[serde(deserialize_with = "required_option")]
@@ -1700,6 +1700,100 @@ impl State {
         }
         Ok(())
     }
+    /// Conditional loss bound over the explicitly authorized price band.
+    /// Every remaining order can fill independently. Beneficial fills and
+    /// mark gains cannot fund an adverse fill or the cost of disposal.
+    pub fn operating_risk_status(&self, now: u64) -> crate::risk::OperatingRiskStatus {
+        use crate::risk::OperatingRiskStatus::{StressLimitExceeded, StressPassed, Unqualified};
+        match self.operating_stress_passes(now) {
+            Ok(true) => StressPassed,
+            Ok(false) => StressLimitExceeded,
+            Err(_) => Unqualified,
+        }
+    }
+
+    fn operating_stress_passes(&self, now: u64) -> Result<bool> {
+        let mandate = &self.config.mandate;
+        let stress = mandate.operating.as_ref().and_then(|a| a.operating_stress)
+            .ok_or("no authorized operating stress contract")?;
+        self.check_risk_horizon(now)?;
+        let health = self.marked(self.healthy(now)?)?;
+        if !self.position_confirmed || self.has_unsettled_terminal_reports()
+            || self.safety.health.is_none()
+            || self.ledger.missing_fees() != 0
+            || self.pending_commands().any(|(_, intent)| {
+                intent.status == CommandStatus::Waiting
+                    && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+            })
+        {
+            return Err("operating stress requires reconciled inventory, orders and fees".into());
+        }
+        let mark = health.mark_price;
+        let (low_inventory, high_inventory) = self.check_prefix_exposure(mark)?;
+        let contract = &self.config.contract;
+        let move_atoms = i64::try_from(crate::contracts::ratio_ceil(
+            i128::from(mark), i128::from(stress.price_move_bps), 10_000,
+        )?).map_err(|_| "stress price move overflow")?;
+        let lower_mark = mark.checked_sub(move_atoms).filter(|price| *price > 0)
+            .ok_or("stress price band has no positive lower endpoint")?;
+        let upper_mark = mark.checked_add(move_atoms).ok_or("stress price overflow")?;
+        let held = self.ledger.position.checked_abs().ok_or("position overflow")?;
+        let held_loss = contract.notional(move_atoms, held)?;
+        let mut gross = held;
+        let mut loss = held_loss;
+        let mut margin_price = upper_mark;
+        for (&id, order) in self.active_orders() {
+            let Some(display) = self.own_displayed_contribution(id)? else {
+                continue;
+            };
+            if order.reduce_only {
+                return Err("operating stress requires priced passive obligations".into());
+            }
+            let quantity = i64::try_from(display.size).map_err(|_| "stress quantity overflow")?;
+            gross = gross.checked_add(quantity).ok_or("stress quantity overflow")?;
+            let mut order_loss = 0;
+            for price in display.prices {
+                margin_price = margin_price.max(price);
+                let adverse = if display.side > 0 {
+                    price.saturating_sub(lower_mark)
+                } else {
+                    upper_mark.saturating_sub(price)
+                };
+                let mark_loss = if adverse > 0 { contract.notional(adverse, quantity)? } else { 0 };
+                let fee = contract.execution_fee_reserve(price, quantity, false, now)?;
+                order_loss = order_loss.max(mark_loss.checked_add(fee).ok_or("stress loss overflow")?);
+            }
+            loss = loss.checked_add(order_loss).ok_or("stress loss overflow")?;
+        }
+        let exit = crate::contracts::ratio_ceil(
+            contract.notional(upper_mark, gross)?,
+            contract.exit_reserve_numerator, contract.exit_reserve_denominator,
+        )?;
+        let disposal_fee = contract.execution_fee_reserve(upper_mark, gross, true, now)?;
+        loss = loss.checked_add(exit).and_then(|v| v.checked_add(disposal_fee))
+            .ok_or("operating stress disposal cost overflow")?;
+        let wealth = self.ledger.trading_wealth(mark, contract.money_decimals)?;
+        let stressed_wealth = wealth.checked_sub(loss).ok_or("stress wealth overflow")?;
+        let current_loss = mandate.loss_reference_equity_product_atoms
+            .checked_sub(wealth).ok_or("stress wealth overflow")?.max(0);
+        let mut budget = self.safety.clone();
+        budget.consumed_loss = budget.consumed_loss.max(current_loss);
+        budget.reserve("operating-stress-preview", crate::safety::Reservation {
+            loss, experiment: 0, margin: 0,
+        })?;
+        let reachable = mandate.max_gross_quantity_atoms
+            .funding_quantity(self.ledger.position, low_inventory, high_inventory)?;
+        let held_notional = contract.notional(upper_mark, held)?;
+        let (equity, required) = self.position_margin(&health, held_notional)?;
+        let mut funding = self.funded_margin(&health, now)?;
+        funding.reserve_fee(loss)?;
+        Ok(loss <= stress.maximum_incremental_loss_product_atoms
+            && stressed_wealth >= mandate.protected_product_atoms
+            && equity.checked_sub(loss).is_some_and(|left| left >= required)
+            && funding.check(contract, margin_price, reachable).is_ok()
+            && budget.check_budget(mandate).is_ok())
+    }
+
     /// The equity that margins the open position and what it must cover:
     /// an isolated position's own equity against maintenance plus the exit
     /// reserve, or (cross margin) the account equity against the required
@@ -1886,7 +1980,7 @@ impl State {
         self.check_control_binding(model, snapshot)
     }
     fn check_control_binding(&self, model: &Model, snapshot: &ControlSnapshot) -> Result<()> {
-        snapshot.validate_recorded()?;
+        snapshot.validate()?;
         if snapshot.model_sha256 != model.sha256()? {
             return Err("control snapshot belongs to another model".into());
         }
@@ -1897,6 +1991,12 @@ impl State {
         }
         if snapshot.expires_ns != model.expires_ns {
             return Err("control snapshot anchors another authorization end".into());
+        }
+        if snapshot.eligibility.statistical_scope_valid
+            && !(model.market.qualification.is_some()
+                && model.execution.qualified_at(snapshot.published_at_ns))
+        {
+            return Err("control snapshot claims unsupported statistical qualification".into());
         }
         Ok(())
     }
@@ -2088,14 +2188,7 @@ impl State {
             }
             let price = if side > 0 { touch.bid_ticks } else { touch.ask_ticks } * units.tick;
             let limits = &contract.limits;
-            let min_notional_quantity = if limits.min_notional_product_atoms > 0 {
-                let per_atom = contract.notional(price, 1)?;
-                (limits.min_notional_product_atoms + per_atom - 1) / per_atom
-            } else {
-                0
-            };
-            let min_atoms = limits.min_quantity.max(min_notional_quantity as i64);
-            let min_lots = (min_atoms + units.lot - 1) / units.lot;
+            let min_lots = contract.minimum_post_lots(price)?;
             let mut max_lots = (limits.max_quantity / units.lot).min(support.maximum_order_lots);
             // Reachable exposure within the mandate and the support.
             let reach = if side > 0 {
@@ -2118,7 +2211,7 @@ impl State {
             if let Some(margin) = margin_lots {
                 max_lots = max_lots.min(margin);
             }
-            if min_lots <= 0 || max_lots < min_lots {
+            if max_lots <= 0 || (!identification_only && max_lots < min_lots) {
                 return Ok(None);
             }
             Ok(Some((min_lots, max_lots)))
@@ -2133,7 +2226,14 @@ impl State {
             let rate = forecast.rate_atoms as f64 / 10_f64.powi(i32::from(forecast.rate_scale));
             Some((until_ns as f64 / 1e9, rate))
         });
-        let seconds_to_expiry = model.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
+        let expiry_ns = if identification_only {
+            let scope = self.config.mandate.identification.as_ref()
+                .ok_or("missing identification authorization")?;
+            model.expires_ns.min(scope.expires_ns)
+        } else {
+            model.expires_ns
+        };
+        let seconds_to_expiry = expiry_ns.saturating_sub(now_ns) as f64 / 1e9;
         let next_command_id = self
             .commands
             .keys()
@@ -2155,6 +2255,7 @@ impl State {
             inventory_lots,
             touch,
             book: &self.book,
+            contract,
             tick_atoms: units.tick,
             lot_atoms: units.lot,
             memory_h: memory.h.clone(),
@@ -2210,24 +2311,25 @@ impl State {
     /// `Controller::select` at this cut, and the record it commits.
     pub fn decide(&self, now_ns: u64, send_authorized: bool) -> Result<DecisionRecord> {
         let model = self.model.as_ref().ok_or("no installed model")?;
-        let control = self.control.as_ref().ok_or("no control snapshot")?;
-        control.require_current_schema()?;
         self.check_model_contract(model)?;
-        self.check_control_contract(control)?;
         self.check_model_available()?;
-        // Without operating eligibility, a live identification authorization
-        // turns the decision into the identification set (§11).
-        let identification_only = !control.eligibility.allows_economic_action()
-            && !model.execution.identified
-            && self
-                .config
-                .mandate
-                .identification
-                .as_ref()
-                .is_some_and(|scope| now_ns < scope.expires_ns)
-            && self.config.mandate.experiment_loss_product_atoms > 0;
-        let inputs = self.control_inputs(now_ns, identification_only)?;
-        let decision = crate::control::select::decide(&inputs, model, control)?;
+        let scope = self.active_identification_scope(now_ns);
+        let inputs = self.control_inputs(now_ns, scope.is_some())?;
+        let decision = if let Some(scope) = scope {
+            let review = now_ns.saturating_add(scope.review_ns).min(scope.expires_ns).min(model.expires_ns);
+            crate::control::select::identify(
+                &inputs, model, self.decision_basis_sha256(true, now_ns)?, review,
+                |plan| {
+                    let [command] = plan.commands.as_slice() else { return Ok(false); };
+                    Ok(self.quote_gate(&command.action, now_ns).is_ok()
+                        && self.identification_admits(plan, now_ns)?)
+                },
+            )?
+        } else {
+            let control = self.control.as_ref().ok_or("no control snapshot")?;
+            self.check_control_contract(control)?;
+            crate::control::select::decide(&inputs, model, control)?
+        };
         let review_ns = decision.review_ns.min(model.expires_ns);
         let mut plan = Plan::default();
         let mut certificate = None;
@@ -2235,21 +2337,25 @@ impl State {
             && send_authorized
         {
             let chosen = &decision.evaluated[index];
-            let identification = self.identification_admits(&chosen.candidate.plan, now_ns)?;
-            let eligible = control.eligibility.allows_economic_action();
-            if chosen.candidate.risk_increasing && !(eligible || identification) {
-                // Economic ranking without operating eligibility prepares
-                // nothing (final design §14.3).
+            let eligible = if decision.identification {
+                self.identification_admits(&chosen.candidate.plan, now_ns)?
             } else {
+                !chosen.candidate.risk_increasing
+                    || model.execution.qualified_at(now_ns)
+                        && self.control.as_ref().is_some_and(|control| control.eligibility.allows_economic_action())
+                        && self.preview_plan(&chosen.candidate.plan, now_ns, review_ns)
+                            .is_ok_and(|projected| projected.operating_risk_status(now_ns).refusal().is_none())
+            };
+            if eligible {
                 plan = chosen.candidate.plan.clone();
                 certificate = Some(DecisionCertificate {
                     model_sha256: decision.model_sha256.clone(),
-                    snapshot_sha256: decision.snapshot_sha256.clone(),
+                    basis_sha256: decision.basis_sha256.clone(),
                     decision_sha256: crate::joint::controller::fingerprint(&decision)?,
                     checked_ns: now_ns,
                     expires_ns: review_ns,
                     risk_increasing: chosen.candidate.risk_increasing,
-                    identification: chosen.candidate.risk_increasing && !eligible && identification,
+                    identification: decision.identification,
                 });
             }
         }
@@ -2263,17 +2369,32 @@ impl State {
             execution_signature: self.execution_signature()?,
         })
     }
+    pub fn active_identification_scope(&self, now_ns: u64) -> Option<&crate::risk::IdentificationScope> {
+        let model = self.model.as_ref()?;
+        self.config.mandate.identification.as_ref().filter(|scope| {
+            !model.execution.qualified_at(now_ns)
+                && now_ns < scope.expires_ns.min(model.expires_ns)
+                && self.config.mandate.experiment_loss_product_atoms > 0
+        })
+    }
+
+    pub(crate) fn decision_basis_sha256(&self, identification: bool, now_ns: u64) -> Result<String> {
+        if identification {
+            self.active_identification_scope(now_ns).ok_or("identification scope is inactive")?;
+            crate::joint::controller::fingerprint(&self.config.mandate)
+        } else {
+            let control = self.control.as_ref().ok_or("decision without a control snapshot")?;
+            if !control.covers(now_ns) {
+                return Err("control snapshot outside its validity".into());
+            }
+            control.sha256()
+        }
+    }
     /// Whether the independent identification authorization admits `plan`:
     /// one post of the venue's smallest legal size while the execution law
     /// is not identified, inside the scope and funded by the experiment budget.
     fn identification_admits(&self, plan: &Plan, now_ns: u64) -> Result<bool> {
-        let Some(scope) = &self.config.mandate.identification else {
-            return Ok(false);
-        };
-        let Some(model) = &self.model else {
-            return Ok(false);
-        };
-        if now_ns >= scope.expires_ns || model.execution.identified {
+        if self.active_identification_scope(now_ns).is_none() {
             return Ok(false);
         }
         let [command] = plan.commands.as_slice() else {
@@ -2283,20 +2404,8 @@ impl State {
             return Ok(false);
         };
         let contract = &self.config.contract;
-        let units = contract.units();
         let (price_atoms, quantity) = self.units(*price, *lots)?;
-        let minimum = {
-            let limits = &contract.limits;
-            let per_atom = contract.notional(price_atoms, 1)?;
-            let by_notional = if limits.min_notional_product_atoms > 0 {
-                ((limits.min_notional_product_atoms + per_atom - 1) / per_atom) as i64
-            } else {
-                0
-            };
-            let min_atoms = limits.min_quantity.max(by_notional);
-            ((min_atoms + units.lot - 1) / units.lot) * units.lot
-        };
-        if quantity != minimum {
+        if *lots != contract.minimum_post_lots(price_atoms)? {
             return Ok(false);
         }
         let reserve = self.identification_reserve(price_atoms, quantity, now_ns)?;
@@ -2329,14 +2438,17 @@ impl State {
     fn apply_decision(&mut self, record: &DecisionRecord, now_ns: u64) -> Result<()> {
         self.clock(now_ns)?;
         let model = self.model.clone().ok_or("decision without an installed model")?;
-        let control = self.control.clone().ok_or("decision without a control snapshot")?;
         if record.sequence != self.sequence
             || record.decision.now_ns != now_ns
             || record.decision.model_sha256 != model.sha256()?
-            || record.decision.snapshot_sha256 != control.sha256()?
+            || record.decision.basis_sha256 != self.decision_basis_sha256(record.decision.identification, now_ns)?
+            || record.decision.identification
+                && self.active_identification_scope(now_ns).is_none_or(|scope| {
+                    record.review_ns > now_ns.saturating_add(scope.review_ns).min(scope.expires_ns)
+                })
             || record.review_ns <= now_ns
             || record.review_ns > model.expires_ns
-            || !self.matches_execution_signature(&record.execution_signature)?
+            || record.execution_signature != self.execution_signature()?
         {
             return Err("decision does not bind the current cut".into());
         }
@@ -2352,14 +2464,16 @@ impl State {
                 let Choice::Candidate(index) = record.decision.choice else {
                     return Err("certificate without a chosen candidate".into());
                 };
-                let chosen = &record.decision.evaluated[index];
+                let chosen = record.decision.evaluated.get(index).ok_or("decision candidate index is invalid")?;
                 if !record.send_authorized
                     || crate::joint::controller::fingerprint(&chosen.candidate.plan)?
                         != crate::joint::controller::fingerprint(&record.plan)?
                     || certificate.checked_ns != now_ns
                     || certificate.expires_ns != record.review_ns
                     || certificate.model_sha256 != record.decision.model_sha256
-                    || certificate.snapshot_sha256 != record.decision.snapshot_sha256
+                    || certificate.basis_sha256 != record.decision.basis_sha256
+                    || certificate.identification != record.decision.identification
+                    || certificate.identification && !certificate.risk_increasing
                     || certificate.decision_sha256
                         != crate::joint::controller::fingerprint(&record.decision)?
                     || certificate.risk_increasing != chosen.candidate.risk_increasing
@@ -2402,12 +2516,28 @@ impl State {
                         self.safety
                             .identification_cycles
                             .insert(id, (command.id, wealth));
-                    } else if let Some(refusal) = control.eligibility.refusal() {
-                        return Err(format!("economic action without eligibility: {refusal}"));
+                    } else {
+                        if !model.execution.qualified_at(now_ns)
+                            || model.execution.qualification.as_ref().is_some_and(|proof| {
+                                record.review_ns > proof.valid_until_ns
+                            })
+                        {
+                            return Err("economic decision exceeds its execution qualification".into());
+                        }
+                        if let Some(refusal) = self.control.as_ref()
+                            .ok_or("economic decision without a control snapshot")?.eligibility.refusal()
+                        {
+                            return Err(format!("economic action without eligibility: {refusal}"));
+                        }
                     }
                 }
                 let deadline = record.review_ns.min(self.risk_send_deadline_ns()?);
                 self.prepare(&record.plan, now_ns, deadline)?;
+                if certificate.risk_increasing && !certificate.identification
+                    && let Some(refusal) = self.operating_risk_status(now_ns).refusal()
+                {
+                    return Err(refusal.into());
+                }
                 for command in &record.plan.commands {
                     if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
                         let intent = self
@@ -2815,7 +2945,7 @@ impl State {
     /// A prepared cancel, or a prepared reduce that the current position
     /// still admits. A reduce that a later trip or fill made unsafe waits for
     /// expiry instead of failing its send.
-    /// Whether an attempted write (admitted and durable, not yet handed to
+    /// Whether an attempted write (admitted, not yet handed to
     /// its socket) still passes, at `now_ns` and on this state, every check
     /// its `Event::Attempt` made: the intent unexpired under the same rules;
     /// a reduce still opposing confirmed inventory; a post or amend within
@@ -2823,7 +2953,7 @@ impl State {
     /// and the price band at the current book and mark, not crossing the
     /// current canonical book (post-only), with the independent health and
     /// deadman gate armed and loss budget left. Nothing is reserved again.
-    /// A cancel always passes: it only lowers risk.
+    /// A cancel must still target the same live order generation.
     pub fn attempt_still_admissible(&self, command_id: u64, now_ns: u64) -> Result<()> {
         let intent = self
             .commands
@@ -2837,7 +2967,7 @@ impl State {
         }
         let action = &intent.command.action;
         match action {
-            Action::Cancel { .. } => return Ok(()),
+            Action::Cancel { .. } => return self.check_cancel_target(&intent.command),
             Action::Reduce { side, lots, .. } => {
                 let quantity = lots
                     .checked_mul(self.config.contract.units().lot)
@@ -2847,7 +2977,6 @@ impl State {
             Action::Post { .. } | Action::Amend { .. } => {}
         }
         self.check_intent_model(intent, now_ns)?;
-        self.check_maker_control_schema(intent)?;
         self.check_live_operating_commitment(intent, now_ns)?;
         self.check_risk(now_ns)?;
         self.quote_gate(action, now_ns)?;
@@ -2858,6 +2987,19 @@ impl State {
         }
         safety.check_budget(&self.config.mandate)
     }
+    fn check_cancel_target(&self, command: &Command) -> Result<()> {
+        let Action::Cancel { key } = &command.action else {
+            return Err("cancel audit requires a pure cancel".into());
+        };
+        let order = self.orders.get(&key.id).ok_or("cancel target absent")?;
+        if order.generation != key.generation
+            || order.order.pending != Pending::Cancel
+            || order.order.terminal
+        {
+            return Err("cancel target no longer matches its live generation".into());
+        }
+        Ok(())
+    }
     /// Shared by the scheduler and the durable withdrawal event. A waiting
     /// child has no prepared order mutation to undo; exchange eligibility
     /// is checked upon activation, not against an unconfirmed predecessor.
@@ -2866,10 +3008,7 @@ impl State {
         if intent.status == CommandStatus::Prepared {
             self.quote_gate(&intent.command.action, now_ns)?;
         }
-        self.check_live_operating_commitment(intent, now_ns)?;
-        // Keep the first failing historical gate for recorded withdrawals.
-        // The schema gate also makes a still-eligible legacy intent withdrawable.
-        self.check_maker_control_schema(intent)
+        self.check_live_operating_commitment(intent, now_ns)
     }
     fn check_intent_model(&self, intent: &Intent, now_ns: u64) -> Result<()> {
         if now_ns < intent.created_ns
@@ -2883,10 +3022,9 @@ impl State {
             .ok_or("risk intent lacks its originating decision certificate")?;
         let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
         self.check_model_contract(model)?;
-        let control = self.control.as_ref().ok_or("risk intent lacks its control snapshot")?;
         if !certificate.risk_increasing
             || certificate.model_sha256 != model.sha256()?
-            || certificate.snapshot_sha256 != control.sha256()?
+            || certificate.basis_sha256 != self.decision_basis_sha256(certificate.identification, now_ns)?
             || certificate.checked_ns != intent.created_ns
             || certificate.expires_ns < intent.expires_ns
         {
@@ -2894,15 +3032,6 @@ impl State {
                 "risk intent decision belongs to another model/value or expired authorization"
                     .into(),
             );
-        }
-        Ok(())
-    }
-    fn check_maker_control_schema(&self, intent: &Intent) -> Result<()> {
-        if matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. }) {
-            self.control
-                .as_ref()
-                .ok_or("Maker intent lacks its control snapshot")?
-                .require_current_schema()?;
         }
         Ok(())
     }
@@ -2917,25 +3046,27 @@ impl State {
             return Err("Maker intent lacks a decision certificate".into());
         };
         if !certificate.identification {
+            if !self.model.as_ref().is_some_and(|model| model.execution.qualified_at(now_ns)) {
+                return Err("operating execution qualification is absent or expired".into());
+            }
             // Ordinary operating risk: the snapshot's eligibility must still
             // hold and be the one the decision was taken under.
             let control = self
                 .control
                 .as_ref()
                 .ok_or("operating intent lacks its control snapshot")?;
-            if control.sha256()? != certificate.snapshot_sha256 {
+            if control.sha256()? != certificate.basis_sha256 {
                 return Err("operating intent was decided under another control snapshot".into());
             }
             if let Some(refusal) = control.eligibility.refusal() {
                 return Err(format!("operating eligibility lapsed: {refusal}"));
             }
+            if let Some(refusal) = self.operating_risk_status(now_ns).refusal() {
+                return Err(refusal.into());
+            }
             return Ok(());
         }
-        let scope = self
-            .config
-            .mandate
-            .identification
-            .as_ref()
+        let scope = self.active_identification_scope(now_ns)
             .ok_or("identification order lacks independent authorization")?;
         let id = format!("identification:{}", intent.command.id);
         if !matches!(intent.command.action, Action::Post { .. })
@@ -2969,27 +3100,6 @@ impl State {
         Ok(format!("active-v1:{fingerprint}"))
     }
 
-    fn matches_execution_signature(&self, recorded: &str) -> Result<bool> {
-        if recorded.starts_with("active-v1:") {
-            return Ok(recorded == self.execution_signature()?);
-        }
-        // Decision events written before active signatures still replay against their original cut.
-        Ok(recorded == self.legacy_execution_signature()?)
-    }
-
-    fn legacy_execution_signature(&self) -> Result<String> {
-        let orders: Vec<_> = self
-            .orders
-            .iter()
-            .map(|(id, o)| (*id, o.generation, o.price, o.order.total, o.order.filled, o.order.terminal, o.order.pending))
-            .collect();
-        let commands: Vec<_> = self
-            .commands
-            .iter()
-            .map(|(id, intent)| (*id, intent.status))
-            .collect();
-        crate::joint::controller::fingerprint(&(orders, commands, &self.venue_sweep))
-    }
     /// Exclusive deadline for a live write, including the independent scope
     /// when the plan is funded by the identification budget.
     pub fn feedback_send_deadline_ns(&self, id: u64) -> Result<u64> {
@@ -3048,11 +3158,14 @@ impl State {
         let Some(intent) = self.commands.get(&command_id) else {
             return false;
         };
-        if intent.status != CommandStatus::Prepared || now >= intent.expires_ns {
+        if intent.status != CommandStatus::Prepared
+            || now >= intent.expires_ns
+            || intent.rule_version != self.config.contract.identity.rules_version
+        {
             return false;
         }
         match &intent.command.action {
-            Action::Cancel { .. } => true,
+            Action::Cancel { .. } => self.check_cancel_target(&intent.command).is_ok(),
             Action::Reduce { side, lots, .. } => lots
                 .checked_mul(self.config.contract.units().lot)
                 .is_some_and(|quantity| self.check_reduce(command_id, *side, quantity).is_ok()),
@@ -4572,24 +4685,34 @@ impl State {
             Event::SwitchModel { model, snapshot, now_ns } => {
                 self.clock(*now_ns)?;
                 self.check_model_contract(model)?;
-                self.check_control_binding(model, snapshot)?;
-                if !snapshot.covers(*now_ns) || self.model_fault.is_some()
-                    || self.model_unavailable.is_some()
-                {
-                    return Err("model switch requires a healthy epoch and a current snapshot".into());
+                if self.model_fault.is_some() || self.model_unavailable.is_some() {
+                    return Err("model switch requires a healthy epoch".into());
                 }
                 let previous = self.model.as_ref().ok_or("model switch lacks an installed model")?;
+                if let Some(snapshot) = snapshot {
+                    self.check_control_binding(model, snapshot)?;
+                    if !snapshot.covers(*now_ns)
+                        || snapshot.evidence_through.sequence > self.sequence
+                        || self.control.as_ref().is_some_and(|installed| {
+                            snapshot.published_at_ns <= installed.published_at_ns
+                                || snapshot.evidence_through.sequence < installed.evidence_through.sequence
+                        })
+                    {
+                        return Err("model switch snapshot is stale or uncommitted".into());
+                    }
+                } else if previous.execution.qualified_at(*now_ns)
+                    && model.execution.qualified_at(*now_ns)
+                {
+                    return Err("qualified model replacement requires its current snapshot".into());
+                }
                 let previous_law = &previous.market;
                 let law = &model.market;
                 if !law.shares_memory_basis(previous_law) {
                     return Err("model switch cannot reuse the current market memory".into());
                 }
-                if snapshot.evidence_through.sequence > self.sequence
-                    || model.market.trained_through.sequence > self.sequence
-                    || self.control.as_ref().is_some_and(|installed| {
-                        snapshot.published_at_ns <= installed.published_at_ns
-                            || snapshot.evidence_through.sequence < installed.evidence_through.sequence
-                    })
+                if model.market.trained_through.sequence > self.sequence
+                    || model.execution.evidence.through.sequence > self.sequence
+                    || model.execution.evidence.through.sequence < previous.execution.evidence.through.sequence
                 {
                     return Err("model switch has stale or uncommitted evidence".into());
                 }
@@ -4601,7 +4724,7 @@ impl State {
                 market.model_sha256 = model.sha256()?;
                 self.model_epoch = self.model_epoch.checked_add(1).ok_or("model epoch overflow")?;
                 self.model = Some(Arc::from(model.clone()));
-                self.control = Some(Arc::from(snapshot.clone()));
+                self.control = snapshot.as_deref().map(|value| Arc::new(value.clone()));
                 self.last_decision = None;
             }
             Event::Decision { record, now_ns } => {
@@ -5402,6 +5525,12 @@ impl State {
             .ok_or("core state sequence overflow")?;
         Ok(())
     }
+}
+
+enum CommitMode {
+    Standard,
+    AsyncAttempt,
+    CancelAudit,
 }
 
 pub struct Engine {
@@ -6640,7 +6769,7 @@ impl Engine {
     }
     fn apply_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
         self.check_wal_risk_headroom()?;
-        self.commit_from(event, assessed, false)
+        self.commit_from(event, assessed, CommitMode::Standard)
     }
     fn check_wal_risk_headroom(&mut self) -> Result<()> {
         // One maximum frame early, so the halt is durable before any Risk
@@ -6653,18 +6782,14 @@ impl Engine {
         Ok(())
     }
     fn commit(&mut self, event: Event) -> Result<u64> {
-        self.commit_from(event, None, false)
+        self.commit_from(event, None, CommitMode::Standard)
     }
-    fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>, async_attempt: bool) -> Result<u64> {
-        if let Event::InstallControl { snapshot, .. } | Event::SwitchModel { snapshot, .. } = &event {
-            snapshot.require_current_schema()?;
-        }
+    fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
         if let Event::Attempt {
             command_id, now_ns, ..
         } = &event
             && let Some(intent) = self.state.commands.get(command_id)
         {
-            self.state.check_maker_control_schema(intent)?;
             self.state
                 .check_live_operating_commitment(intent, *now_ns)?;
         }
@@ -6677,12 +6802,13 @@ impl Engine {
         next.apply_inner(&event)?;
         let class = self.journal_class(&event);
         let payload = wire(Some(&self.state), &event)?;
-        let sequence = if async_attempt {
-            self.journal.append_async(&payload, class)?
-        } else if self.deferrable(&event) {
-            self.journal.append_deferred(&payload, class)?
-        } else {
-            self.journal.append_class(&payload, class)?
+        let sequence = match mode {
+            CommitMode::AsyncAttempt => self.journal.append_async(&payload, class)?,
+            CommitMode::CancelAudit => self.journal.stage_cancel_audit(&payload)?,
+            CommitMode::Standard if self.deferrable(&event) => {
+                self.journal.append_deferred(&payload, class)?
+            }
+            CommitMode::Standard => self.journal.append_class(&payload, class)?,
         };
         if matches!(&event, Event::Reconciliation(_)) && self.state.operating_opening.is_none() {
             next.bind_operating_opening(sequence, self.journal.head().1);
@@ -6743,12 +6869,35 @@ impl Engine {
             command_id,
             now_ns,
             accounting_time,
-        }, None, true)?;
+        }, None, CommitMode::AsyncAttempt)?;
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(sequence)
     }
+    /// Prepare the in-memory attempt and queue its audit in WAL order.
+    /// The durable Prepare retains the order obligation if this tail is
+    /// lost. Restart requires venue reconciliation before adding risk.
+    pub fn stage_cancel_attempt(
+        &mut self,
+        command_id: u64,
+        now_ns: u64,
+        accounting_time: crate::request_budget::TimeRange,
+    ) -> Result<()> {
+        let intent = self.state.commands.get(&command_id).ok_or("missing cancel intent")?;
+        self.state.check_cancel_target(&intent.command)?;
+        self.commit_from(Event::Attempt {
+            command_id,
+            now_ns,
+            accounting_time,
+        }, None, CommitMode::CancelAudit)?;
+        self.taken_commands = self.taken_commands.saturating_add(1);
+        Ok(())
+    }
+
     pub fn command_attempt_durable(&mut self, sequence: u64) -> Result<bool> {
         self.journal.sequence_durable(sequence)
+    }
+    pub fn flush_pending_async(&mut self) -> Result<()> {
+        self.journal.flush_pending_async()
     }
     pub fn journal_flush_in_progress(&mut self) -> Result<bool> {
         self.journal.flush_in_progress()
@@ -6771,10 +6920,10 @@ impl Engine {
             now_ns,
         })
     }
-    pub fn switch_model(&mut self, model: Model, snapshot: ControlSnapshot, now_ns: u64) -> Result<u64> {
+    pub fn switch_model(&mut self, model: Model, snapshot: Option<ControlSnapshot>, now_ns: u64) -> Result<u64> {
         self.apply(Event::SwitchModel {
             model: Box::new(model),
-            snapshot: Box::new(snapshot),
+            snapshot: snapshot.map(Box::new),
             now_ns,
         })
     }
@@ -6795,7 +6944,7 @@ impl Engine {
         })?;
         Ok(record)
     }
-    /// Persist the configured fallback before any proposal can bind to it.
+    /// Persist the protective cancel lifetime before a decision uses it.
     pub fn configure_feedback_protection(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
         if self.state.feedback_cancel_ttl_ns != cancel_ttl_ns {
             self.apply(Event::FeedbackProtectionConfigured {
@@ -7432,7 +7581,9 @@ impl Engine {
         if safety.renewal_due() || !safety.armed() {
             return renewal_work(&safety);
         }
-        if self.state.model.is_some() && self.state.control.is_some() {
+        if self.state.model.is_some()
+            && (self.state.control.is_some() || self.state.active_identification_scope(now_ns).is_some())
+        {
             // Committed execution changes can end a hold before its review
             // timer. Covered silence alone cannot.
             let at_ns = match &self.state.last_decision {

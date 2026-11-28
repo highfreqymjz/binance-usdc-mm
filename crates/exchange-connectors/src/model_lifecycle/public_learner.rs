@@ -110,7 +110,7 @@ pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<Str
 
 fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
     mm_core::joint::controller::fingerprint(&(
-        "public-market-checkpoint-v12",
+        "public-market-checkpoint-v15",
         binding,
         policy.time_origin_ns,
         &policy.schema,
@@ -363,14 +363,15 @@ fn poisson_reference_parameters(
     Ok(poisson)
 }
 
-/// Published law and qualification. The existing candidate envelope lets
-/// restore skip the retired filter fields in older checkpoints.
+/// Published law and qualification.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Incumbent {
     candidate: MarketCandidate,
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PublicState {
     position: Option<(u64, [u8; 32], Arc<State>)>,
     /// The request budget's readiness of the state at `position`. A state
@@ -683,7 +684,7 @@ impl PublicState {
                 Some(event) => {
                     oldest.start = event.end;
                     if event.trade.is_some()
-                        && !event.continuous_trade_time(&mut oldest.start_sampled_trade_ns)
+                        && !event.batch_trade_time(&mut oldest.start_sampled_trade_ns)
                     {
                         oldest.start_imbalance = None;
                     } else {

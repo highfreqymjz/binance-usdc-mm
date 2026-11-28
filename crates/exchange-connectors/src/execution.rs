@@ -426,6 +426,7 @@ pub struct AsyncDispatch {
     timeout_ns: u64,
     completion_deadline: std::time::Instant,
     durable_attempt: Option<u64>,
+    cancel: bool,
 }
 impl AsyncDispatch {
     #[allow(clippy::too_many_arguments)]
@@ -516,6 +517,7 @@ impl AsyncDispatch {
             .command;
         let wire = binding.venue.execution_adapter().prepare(binding, engine.state(), command)?;
         let increasing = matches!(command.action, Action::Post { .. } | Action::Amend { .. });
+        let cancel = matches!(command.action, Action::Cancel { .. });
         if increasing && watchdog.is_none() {
             return Err(crate::watchdog::WATCHDOG_UNAVAILABLE.into());
         }
@@ -549,6 +551,12 @@ impl AsyncDispatch {
         drop(guard);
         let durable_attempt = if increasing {
             Some(engine.stage_command_attempt(id, before, options.accounting_time)?)
+        } else if cancel {
+            if !engine.state().safety_sendable(id, before) {
+                return Err(WRITE_NOT_COVERED.into());
+            }
+            engine.stage_cancel_attempt(id, before, options.accounting_time)?;
+            None
         } else {
             engine.take_command(id, before, options.accounting_time)?;
             None
@@ -685,6 +693,7 @@ impl AsyncDispatch {
             timeout_ns,
             completion_deadline,
             durable_attempt,
+            cancel,
         })
     }
 
@@ -698,12 +707,14 @@ impl AsyncDispatch {
         let _gate = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.handoff.compare_exchange(WRITE_PERMITTED, WRITE_PAUSED, Ordering::AcqRel, Ordering::Acquire);
     }
-    pub(crate) fn resume(&self) {
+    pub(crate) fn resume(&self) -> bool {
         use std::sync::atomic::Ordering;
         if self.durable_attempt.is_none()
             && self.handoff.compare_exchange(WRITE_PAUSED, WRITE_PERMITTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             self.worker.unpark();
+            return true;
         }
+        false
     }
     pub(crate) fn await_attempt(&mut self, engine: &mut Engine) -> Result<bool> {
         if let Some(sequence) = self.durable_attempt {
@@ -716,6 +727,9 @@ impl AsyncDispatch {
     }
     pub(crate) fn waiting_for_attempt(&self) -> bool {
         self.durable_attempt.is_some()
+    }
+    pub(crate) fn is_cancel(&self) -> bool {
+        self.cancel
     }
     /// Whether the write, still unsent, may go on `state` at `now_ns`: the
     /// checks of its admission (`State::attempt_still_admissible`) and a

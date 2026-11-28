@@ -360,10 +360,10 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
 
 OPERATING_RATES = ("running_risk_rate_limit", "request_rate_limit", "capital_limit",
                    "evidence_window_seconds", "review_seconds",
-                   "profit_multiplier_cap", "risk_multiplier_cap", "request_multiplier_cap",
+                   "risk_multiplier_cap", "request_multiplier_cap",
                    "capital_multiplier_cap", "maximum_multiplier_step", "signal_noise_floor")
-OPERATING_NONNEGATIVE = ("profit_multiplier_step", "risk_multiplier_step", "request_multiplier_step",
-                        "capital_multiplier_step", "initial_profit_multiplier", "initial_risk_multiplier")
+OPERATING_NONNEGATIVE = ("risk_multiplier_step", "request_multiplier_step",
+                        "capital_multiplier_step", "initial_risk_multiplier")
 OPERATING_FIELDS = set(OPERATING_RATES) | set(OPERATING_NONNEGATIVE) | {
     "minimum_profit_rate", "maximum_loss_touch_probability", "minimum_window_fills",
     "inventory_grid_lots", "inventory_grid_half_points", "maximum_missed_windows",
@@ -394,9 +394,8 @@ def check_operating_authorization(value):
             raise Refused("operating.%s must be nonnegative" % key)
     if not 0 <= number("maximum_loss_touch_probability") <= 1:
         raise Refused("operating.maximum_loss_touch_probability must be in [0, 1]")
-    if (value["initial_profit_multiplier"] > value["profit_multiplier_cap"]
-            or value["initial_risk_multiplier"] > value["risk_multiplier_cap"]):
-        raise Refused("operating initial multipliers must not exceed their caps")
+    if value["initial_risk_multiplier"] > value["risk_multiplier_cap"]:
+        raise Refused("operating risk/resource shadow prices must not exceed their caps")
     for key in ("minimum_window_fills", "inventory_grid_lots", "inventory_grid_half_points",
                 "maximum_missed_windows"):
         x = value[key]
@@ -416,7 +415,7 @@ def lifecycle_policy(policy, out):
     directory and the fewest real aggregate trades the re-formed market
     memory needs after a coverage loss. Everything the model consists of
     (the market law, the execution law, the reduced state space, the
-    relative value, the multipliers) is learned from this instance's
+    relative value, the constraint shadow prices) is learned from this instance's
     committed Core WAL and published by that Learner; nothing of it is
     declared here. The authorization end T and the operating authorization
     live in core.mandate.

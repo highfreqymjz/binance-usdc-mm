@@ -22,6 +22,60 @@ pub struct ValueVector {
     pub resources: Vec<Interval>,
 }
 impl ValueVector {
+    /// Enclose a mixture whose branch probabilities sum to one. Probability
+    /// intervals are conditional on the same market cell for every branch.
+    pub fn conditional_mixture(branches: &[(Interval, Self)]) -> Result<Self> {
+        let mut mass = Interval::point(0.0);
+        let mut supported = Vec::new();
+        for (probability, value) in branches {
+            probability.validate()?;
+            value.validate()?;
+            if probability.lower < 0.0 || probability.upper > 1.0 {
+                return Err("invalid conditional branch probability".into());
+            }
+            mass = mass.add(*probability)?;
+            if probability.upper > 0.0 {
+                supported.push((*probability, value));
+            }
+        }
+        if !mass.contains(1.0) {
+            return Err("conditional branch probabilities cannot sum to one".into());
+        }
+        if let [(_, value)] = supported.as_slice() {
+            return Ok((**value).clone());
+        }
+        let unconstrained = supported.iter().all(|(p, _)| p.lower == 0.0 && p.upper == 1.0);
+        if unconstrained {
+            let mut values = supported.into_iter().map(|(_, value)| value);
+            let first = values.next().ok_or("conditional mixture has no supported outcome")?;
+            return values.try_fold(first.clone(), |range, value| range.hull(value));
+        }
+        let mut endpoints = Vec::with_capacity(supported.len());
+        let mut suffix_mass = vec![0.0; supported.len()];
+        let mut mix = |component: &dyn Fn(&Self) -> Interval| -> Result<Interval> {
+            let support = supported.iter().map(|(_, value)| component(value))
+                .reduce(Interval::hull).ok_or("conditional mixture has no supported outcome")?;
+            if support.lower == support.upper {
+                return Ok(support);
+            }
+            endpoints.clear();
+            endpoints.extend(supported.iter().map(|(p, value)| (*p, component(value).lower)));
+            let lower = minimum_mixture(&mut endpoints, &mut suffix_mass)?;
+            endpoints.clear();
+            endpoints.extend(supported.iter().map(|(p, value)| (*p, -component(value).upper)));
+            let upper = -minimum_mixture(&mut endpoints, &mut suffix_mass)?;
+            Interval::new(lower.max(support.lower), upper.min(support.upper))
+        };
+        Ok(Self {
+            maker_notional: mix(&|value| value.maker_notional)?,
+            profit: mix(&|value| value.profit)?,
+            running_risk: mix(&|value| value.running_risk)?,
+            resources: (0..RESOURCE_DIMENSIONS.len())
+                .map(|index| mix(&|value| value.resources[index]))
+                .collect::<Result<_>>()?,
+        })
+    }
+
     pub fn zero() -> Self {
         let zero = Interval::point(0.0);
         Self {
@@ -136,47 +190,80 @@ impl ValueVector {
     }
 }
 
-/// The dual prices of the operating authorization (final design §8.3):
-/// Maker notional is the objective, profit enters with weight λ, running
-/// risk with −μ and each resource with −ν. All fixed for one evaluation.
+/// For sorted endpoints, the minimum allocates as much mass as feasible
+/// to every prefix. Summation by parts expresses the expectation via those
+/// prefix masses, so each rounding error can be directed outwards.
+fn minimum_mixture(
+    endpoints: &mut [(Interval, f64)],
+    suffix_mass: &mut [f64],
+) -> Result<f64> {
+    endpoints.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    let mut mandatory = Interval::point(0.0);
+    for ((probability, _), suffix) in endpoints.iter().zip(suffix_mass.iter_mut()).rev() {
+        *suffix = mandatory.lower;
+        mandatory = mandatory.add(Interval::point(probability.lower))?;
+    }
+    let mut capacity = Interval::point(0.0);
+    let mut minimum = Interval::point(endpoints.last().ok_or("empty mixture")?.1);
+    for (index, adjacent) in endpoints.windows(2).enumerate() {
+        let [(probability, left), (_, right)] = adjacent else {
+            return Err("invalid mixture endpoint window".into());
+        };
+        capacity = capacity.add(Interval::point(probability.upper))?;
+        let available = Interval::point(1.0).sub(Interval::point(suffix_mass[index]))?;
+        let mass = capacity.upper.min(available.upper).clamp(0.0, 1.0);
+        let gap = Interval::point(*right).sub(Interval::point(*left))?;
+        minimum = minimum.sub(gap.scale(mass)?)?;
+    }
+    Ok(minimum.lower)
+}
+
+/// Risk and resource shadow prices used by the operating constraint contract.
+/// Net profit is always scored at unit weight.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OperatingMultipliers {
-    pub profit: f64,
+pub struct OperatingConstraints {
     pub running_risk: f64,
     pub resources: Vec<f64>,
 }
-impl OperatingMultipliers {
+impl OperatingConstraints {
     pub fn validate(&self) -> Result<()> {
         if self.resources.len() != RESOURCE_DIMENSIONS.len()
-            || [self.profit, self.running_risk]
+            || [self.running_risk]
                 .iter()
                 .chain(&self.resources)
                 .any(|&weight| !weight.is_finite() || weight < 0.0)
         {
-            return Err("invalid operating multipliers".into());
+            return Err("invalid operating constraints".into());
         }
         Ok(())
     }
-    /// The scalarized value `V + λΠ − μR − ν·c`.
+    /// The profit-first value `Π − μR − ν·c`.
     pub fn score(&self, value: &ValueVector) -> Result<Interval> {
         self.validate()?;
         value.validate()?;
         let mut score = value
-            .maker_notional
-            .add(value.profit.scale(self.profit)?)?
+            .profit
             .sub(value.running_risk.scale(self.running_risk)?)?;
         for (&weight, &cost) in self.resources.iter().zip(&value.resources) {
             score = score.sub(cost.scale(weight)?)?;
         }
         Ok(score)
     }
-    /// The same scalarization of a point vector in `ValueVector::midpoints` order.
+    /// The same profit-first scalarization of a point vector.
     pub fn score_point(&self, point: &[f64]) -> f64 {
-        let mut score = point[0] + self.profit * point[1] - self.running_risk * point[2];
+        let mut score = point[1] - self.running_risk * point[2];
         for (weight, cost) in self.resources.iter().zip(&point[3..]) {
             score -= weight * cost;
         }
         score
+    }
+
+    pub(super) fn score_error(&self, half_widths: &[f64; 3 + RESOURCE_DIMENSIONS.len()]) -> f64 {
+        half_widths[1]
+            + self.running_risk * half_widths[2]
+            + self.resources.iter().zip(&half_widths[3..])
+                .map(|(weight, width)| weight * width)
+                .sum::<f64>()
     }
 }

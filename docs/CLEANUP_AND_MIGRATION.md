@@ -11,7 +11,7 @@
 | 学习与运行 | 已接通：`learner-evidence` 同进程双工作器、`control-learner-v1.json.gz` 检查点、`retention-v3.json` 留存确认、`core_checkpoint` 两处水位、Core 事件 `InstallModel`/`RetireModel`/`InstallControl`/`Decision`/`MarketRecovered`。已删除：`ModelRelease` 格式 46、提案恢复 v87、学习窗口交接、`learner-fit-public-input.json`、`own_orders` 与 `upgrade` 生命周期策略。 |
 | 验收 | 待取得账户 Shadow 的完整决策链证据、Real 识别和经营资格证据。 |
 
-2026 年 11 月 28 日设计细化（§4 深度/成交重叠、§6 结构成交危险率修正、§9 误差放大界与有限期限合同、归一化乘子与 OperatingConstraintInfeasible、§11 识别信息增益与记忆复用、§12 调度与异步 WAL、§14.1 自成交与资本收益）的落地：执行信念对成交与深度共用潜在服务量（覆盖深度给出区间，无覆盖为未知，公共成交不重复扣减）；公共聚合成交数量质量守恒，私有服务比例只作用于同价 FIFO 成交支持；删除成交格倾斜和跨档耗尽推断；快照 schema 6 携带 `contract`（average_reward / finite_horizon）、`error_amplification`、`reference_reachable`、`inventory_exit_seconds`；乘子按 Proj_D(λ + ηe/√(v+ε)) 更新并记录饱和，饱和且持续违反时资格携带 `constraint_infeasible`；识别模式下主动集为最小合法量 Post，按成交参数扰动产生的可分辨预测差异选择；退役 epoch 的 Hawkes 记忆在指数基底、标记映射与通道身份一致时随下一模型复用；主动集拒绝跨越自身对手单的价位，经营报告剔除自成交并给出单位时间资本收益；增险 Attempt 通过异步 Core WAL 回执后复验，持久化期间暂停检查点、学习发布、归档和状态输出。未接通：可选 BTCUSDT 参考特征、预持久化保护计划复用、过载时合并同档最终状态。
+2026 年 11 月 28 日设计细化（§4 深度/成交重叠、§6 结构成交危险率修正、§9 误差放大界与终端修正、归一化乘子与 OperatingConstraintInfeasible、§11 识别信息增益与记忆复用、§12 调度与异步 WAL、§14.1 自成交与资本收益）的落地：执行信念对成交与深度共用潜在服务量（覆盖深度给出区间，无覆盖为未知，公共成交不重复扣减）；公共聚合成交数量质量守恒，私有服务比例只作用于同价 FIFO 成交支持；删除成交格倾斜和跨档耗尽推断；快照 schema 9 仅发布带终端修正的平均收益续值，携带各层缺失的终端状态、`error_amplification`、`reference_reachable`、`inventory_exit_seconds`；乘子按 Proj_D(λ + ηe/√(v+ε)) 更新并记录饱和，饱和且持续违反时暂停当前策略的经营资格，满足恢复条件后重新评估。净利润是唯一经营目标，成交额只用于诊断和同分排序，利润权重调节已删除；识别模式下主动集为最小合法量 Post，按成交参数扰动产生的可分辨预测差异选择；退役 epoch 的 Hawkes 记忆在指数基底、标记映射与通道身份一致时随下一模型复用；主动集拒绝跨越自身对手单的价位，经营报告剔除自成交并给出单位时间资本收益；增险 Attempt 通过异步 Core WAL 回执后复验，持久化期间暂停检查点、学习发布、归档和状态输出。未接通：可选 BTCUSDT 参考特征、预持久化保护计划复用、过载时合并同档最终状态。
 
 切换前停止新增风险并核清真实活动订单、持仓、未决命令、账务和学习水位。旧文件可封存。核清及建立当前格式的可恢复状态之前，保留仍承载真实义务的 WAL、账本及统计。真实事实的崩溃恢复使用当前格式的持久增量。
 
@@ -40,7 +40,7 @@ Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型�
 
 线上切换目标为只读取当前格式。旧文件用于封存、交易所事实核对及必要的统计交接。缺少锚点、精确账务字段或消费水位时，先从可核验的原始证据完成交接，再启用相应消费者。
 
-Core 状态版本 108 不读取旧版检查点的模型发布、承诺、动作证据或估值字段。旧实例切换前须核清订单、账户和学习水位，封存旧 `model_lifecycle` 目录中的发布文件、`economic-value-v3.sock`、`learner-fit-public-input.json` 及旧自身证据检查点；新实例从交易所确认事实和当前格式证据建立起点。公共 Learner 检查点 `public-market-checkpoint-v12` 与 `public-committed.json` 继续使用；控制 Learner 的 `control-learner-v1.json.gz` 为新格式，首次启动从持久学习记录和现任候选重建。
+Core 状态版本 111 只接受当前的活动订单执行签名。控制 Learner 检查点使用 `control-learner-v8` 绑定，公共 Learner 检查点使用 `public-market-checkpoint-v15` 绑定，文件路径沿用原位置以便识别不匹配的检查点并拒绝启动。切换实例前须核清订单、账户和学习水位，并封存旧检查点、发布和 WAL。须先建立可恢复的当前格式账务、未决义务与学习证据，再启动当前版本。
 
 Shadow 逐次诊断使用受保留预算约束的 `runlog`，旧 `decisions/` 目录按原运行身份封存。Learner、自身证据和经营期报告统一使用带 WAL 帧书签的读取接口。Trader 写 Core 检查点时校验学习证据已提交至同一 WAL 切面并比对待成熟标签。Core 从当前学习锚点恢复时在写者锁内认证锚定帧并只应用后缀。
 

@@ -72,7 +72,7 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
                     "trigger": note.trigger,
                     "elapsed_ns": note.elapsed_ns,
                     "model_sha256": record.decision.model_sha256,
-                    "snapshot_sha256": record.decision.snapshot_sha256,
+                    "basis_sha256": record.decision.basis_sha256,
                     "choice": record.decision.choice,
                     "chosen": chosen.map(|c| json!({
                         "label": c.candidate.label,
@@ -96,7 +96,7 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
                 }
                 runlog.emit(
                     log(Reason::DecisionTaken)
-                        .hash(&record.decision.snapshot_sha256)
+                        .hash(&record.decision.basis_sha256)
                         .detail(&format!("{:?}", record.decision.choice))
                         .diagnostic(diagnostic),
                 );
@@ -3643,6 +3643,9 @@ pub(crate) fn run_stoppable(
                 failures += 1;
                 return Err("scheduler driver lost authority or failed; service stopped".into());
             }
+            if let Some(driver) = &mut driver {
+                driver.release_cancel(&mut engine, &session)?;
+            }
             if driver.as_ref().is_some_and(|d| d.bootstrapped()) {
                 gate.store(true, Ordering::Relaxed);
             }
@@ -3728,7 +3731,7 @@ pub(crate) fn run_stoppable(
             if let Some(driver) = &mut driver {
                 if driver.unsent_dispatch() {
                     driver.revalidate_pending(&mut engine, &session)?;
-                    if !driver.dispatch_waiting_for_attempt() {
+                    if driver.dispatch_needs_commit() {
                         commit(&journal, &mut engine)?;
                     }
                 }

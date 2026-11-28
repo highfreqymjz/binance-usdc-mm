@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 1;
+pub const MODEL_SCHEMA_VERSION: u32 = 4;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,13 +181,84 @@ pub struct ExecutionEvidence {
     pub touch_shifts: [u64; 2],
     pub touch_shift_up: [u64; 2],
     pub touch_exposure_seconds: f64,
-    /// Terminal own orders whose fill the structural FIFO law (the identified
-    /// service fraction against the realized served quantity) predicted, and
-    /// how many of them really filled: the evidence behind the correction.
-    pub structural_predicted_fills: f64,
-    pub observed_track_fills: u64,
     pub tracked_orders: u64,
     pub through: Watermark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionQualification {
+    pub qualified_at_ns: u64,
+    pub valid_until_ns: u64,
+    pub scored_through: Watermark,
+    pub command_effects: Vec<CommandEffectCell>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOperation {
+    Post,
+    Cancel,
+    Amend,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandEffectCell {
+    pub operation: CommandOperation,
+    pub event: super::kernel::EventTag,
+    pub time_support_seconds: Interval,
+    pub trade_lot_support: Option<(i64, Option<i64>)>,
+    pub applied: Interval,
+    pub rejected: Interval,
+    pub old_generation_terminated: Interval,
+    pub unresolved: Interval,
+}
+
+impl CommandEffectCell {
+    fn validate(&self) -> Result<()> {
+        self.time_support_seconds.validate()?;
+        use super::kernel::EventTag;
+        let valid_event = match (&self.event, self.trade_lot_support) {
+            (EventTag::AggregateTrade { aggressor }, Some((first, last))) => {
+                matches!(*aggressor, -1 | 1) && first > 0 && last.is_none_or(|last| last >= first)
+            }
+            (EventTag::TouchShift { side, .. }, None) => matches!(*side, -1 | 1),
+            (EventTag::Horizon, None) => {
+                self.time_support_seconds.lower == self.time_support_seconds.upper
+            }
+            _ => false,
+        };
+        let mut mass = Interval::point(0.0);
+        let probabilities = [
+            self.applied, self.rejected, self.old_generation_terminated, self.unresolved,
+        ];
+        for probability in probabilities {
+            probability.validate()?;
+            if probability.lower < 0.0 || probability.upper > 1.0 {
+                return Err("invalid command outcome probability".into());
+            }
+            mass = mass.add(probability)?;
+        }
+        if !valid_event || !mass.contains(1.0) || self.time_support_seconds.lower < 0.0
+            || (self.operation != CommandOperation::Amend && self.old_generation_terminated.upper > 0.0)
+        {
+            return Err("invalid conditional command effect support".into());
+        }
+        if probabilities.iter().filter(|probability| probability.upper > 0.0)
+            .all(|probability| probability.lower == 0.0 && probability.upper == 1.0)
+        {
+            return Err("conditional command effect has no probability evidence".into());
+        }
+        Ok(())
+    }
+
+    fn matches(&self, operation: CommandOperation, row: &super::kernel::StepRow) -> bool {
+        self.operation == operation
+            && self.event == row.event
+            && self.time_support_seconds == row.time_support_seconds
+            && self.trade_lot_support == row.trade_lot_support
+    }
 }
 
 /// The own-execution law (final design §5): what the public aggressor
@@ -200,31 +271,52 @@ pub struct ExecutionLaw {
     /// Share of the aggregate quantity at an own order's price that served
     /// the queue ahead of it and then the order: [0, 1] while unidentified.
     pub service_fraction: Interval,
-    /// Seconds from a durable send to the order resting at the venue.
-    pub activation_latency_seconds: Interval,
     /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
     pub touch_shift_rates: [Interval; 2],
     /// Share of those shifts that improve the touch (a better-priced
     /// arrival) rather than remove it.
     pub touch_shift_up_fraction: [Interval; 2],
-    /// δ of the structural fill-hazard correction λ_F = λ_F^struct · e^δ
-    /// (final design §6, first version: the intercept alone), shrunk toward
-    /// zero by the evidence count against the authorization's identification
-    /// requirement, with its uncertainty. [0, 0] without evidence: the
-    /// structural law stands unchanged.
-    pub fill_log_correction: Interval,
-    /// Whether real own-order lifecycles identify the service fraction and
-    /// latency at the evidence level the authorization requires.
-    pub identified: bool,
+    /// Forward evidence qualifying service and conditional command effects.
+    #[serde(deserialize_with = "required_execution_qualification")]
+    pub qualification: Option<ExecutionQualification>,
     pub evidence: ExecutionEvidence,
 }
+
+fn required_execution_qualification<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<ExecutionQualification>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
 impl ExecutionLaw {
+    pub fn command_effect(
+        &self,
+        operation: CommandOperation,
+        row: &super::kernel::StepRow,
+    ) -> Result<&CommandEffectCell> {
+        let proof = self.qualification.as_ref()
+            .ok_or("Unknown: command effects lack prospective execution qualification")?;
+        let mut matching = proof.command_effects.iter().filter(|cell| cell.matches(operation, row));
+        let cell = matching.next().ok_or("Unknown: command effects lack coverage of this public event cell")?;
+        if matching.next().is_some() {
+            return Err("ambiguous conditional command effect coverage".into());
+        }
+        if cell.unresolved.upper > 0.0 {
+            return Err("Unknown: successor support must retain an unresolved command obligation".into());
+        }
+        Ok(cell)
+    }
+
+    pub fn qualified_at(&self, now_ns: u64) -> bool {
+        self.qualification.as_ref().is_some_and(|proof| {
+            (proof.qualified_at_ns..proof.valid_until_ns).contains(&now_ns)
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.service_fraction.validate()?;
-        self.activation_latency_seconds.validate()?;
         if self.service_fraction.lower < 0.0
             || self.service_fraction.upper > 1.0
-            || self.activation_latency_seconds.lower < 0.0
         {
             return Err("execution law outside its support".into());
         }
@@ -238,20 +330,31 @@ impl ExecutionLaw {
                 return Err("touch shift law outside its support".into());
             }
         }
-        self.fill_log_correction.validate()?;
-        if self.fill_log_correction.lower < -10.0 || self.fill_log_correction.upper > 10.0 {
-            return Err("fill-hazard correction outside its support".into());
-        }
         if !self.evidence.exposure_seconds.is_finite()
             || self.evidence.exposure_seconds < 0.0
             || !self.evidence.touch_exposure_seconds.is_finite()
             || self.evidence.touch_exposure_seconds < 0.0
-            || !self.evidence.structural_predicted_fills.is_finite()
-            || self.evidence.structural_predicted_fills < 0.0
         {
             return Err("invalid execution evidence".into());
         }
-        self.evidence.through.validate()
+        self.evidence.through.validate()?;
+        if let Some(proof) = &self.qualification {
+            proof.scored_through.validate()?;
+            for cell in &proof.command_effects {
+                cell.validate()?;
+            }
+            if proof.qualified_at_ns >= proof.valid_until_ns
+                || proof.scored_through.sequence == 0
+                || proof.scored_through.sequence > self.evidence.through.sequence
+                || (proof.scored_through.sequence == self.evidence.through.sequence
+                    && proof.scored_through != self.evidence.through)
+                || self.service_fraction == Interval::new(0.0, 1.0)?
+                || proof.command_effects.is_empty()
+            {
+                return Err("invalid execution qualification".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -344,6 +447,13 @@ impl Model {
         self.built_through.validate()?;
         if self.expires_ns <= self.market.time_origin_ns {
             return Err("model authorization end precedes its clock origin".into());
+        }
+        if self.execution.qualification.as_ref().is_some_and(|proof| {
+            proof.qualified_at_ns < self.market.time_origin_ns
+                || proof.valid_until_ns > self.expires_ns
+                || proof.scored_through.sequence > self.built_through.sequence
+        }) {
+            return Err("execution qualification is outside model scope".into());
         }
         Ok(())
     }

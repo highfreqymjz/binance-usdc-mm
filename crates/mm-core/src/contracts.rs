@@ -208,6 +208,20 @@ impl Contract {
             .and_then(|n| n.checked_mul(self.notional_multiplier().ok()?))
             .ok_or_else(|| "notional overflow".into())
     }
+
+    pub(crate) fn minimum_post_lots(&self, price: i64) -> Result<i64> {
+        let per_atom = self.notional(price, 1)?;
+        let minimum_notional = self.limits.min_notional_product_atoms;
+        let by_notional = if minimum_notional > 0 {
+            1 + (minimum_notional - 1) / per_atom
+        } else {
+            0
+        };
+        let atoms = by_notional.max(i128::from(self.limits.min_quantity));
+        let lot = i128::from(self.units().lot);
+        let lots = 1 + (atoms.max(1) - 1) / lot;
+        i64::try_from(lots).map_err(|_| "minimum post lots overflow".into())
+    }
     /// Bound fees even if every remaining quantity atom executes separately.
     /// Round each atom at the venue fee precision, then convert the total
     /// upward to account money atoms. A rebate cannot fund an open order.

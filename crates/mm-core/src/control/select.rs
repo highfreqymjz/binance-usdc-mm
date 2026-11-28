@@ -7,7 +7,7 @@ use super::execution::OrderBelief;
 use super::interval::Interval;
 use super::kernel::{self, FundingTerm, KernelInput, KernelOrder};
 use super::market::Touch;
-use super::model::Model;
+use super::model::{CommandOperation, Model};
 use super::reward::ValueVector;
 use super::snapshot::ControlSnapshot;
 use super::space::MarketBins;
@@ -22,6 +22,7 @@ pub struct ControlInputs<'a> {
     pub inventory_lots: i64,
     pub touch: Touch,
     pub book: &'a crate::facts::Book,
+    pub contract: &'a crate::contracts::Contract,
     pub tick_atoms: i64,
     pub lot_atoms: i64,
     pub memory_h: Vec<Vec<f64>>,
@@ -85,13 +86,14 @@ pub struct Candidate {
 #[serde(deny_unknown_fields)]
 pub struct Evaluated {
     pub candidate: Candidate,
-    /// Paired one-step vector advantage over Keep.
-    pub value: ValueVector,
+    /// Paired one-step vector advantage over Keep for economic decisions.
+    pub value: Option<ValueVector>,
+    /// Economic advantage or identification information, per the decision mode.
     pub score: Interval,
     pub elapsed_seconds: Interval,
     pub rows: usize,
     /// First index in the common action-before reduced state support.
-    pub state_index: usize,
+    pub state_index: Option<usize>,
     /// All feasible indices when the action-before queue classes are ambiguous.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub state_support: Vec<usize>,
@@ -116,7 +118,8 @@ pub enum Choice {
 pub struct Decision {
     pub now_ns: u64,
     pub model_sha256: String,
-    pub snapshot_sha256: String,
+    /// Economic snapshot identity or the independent identification mandate identity.
+    pub basis_sha256: String,
     pub evaluated: Vec<Evaluated>,
     pub baseline: usize,
     pub choice: Choice,
@@ -269,7 +272,7 @@ pub fn active_set(inputs: &ControlInputs<'_>) -> Result<Vec<Candidate>> {
         let Some((min_lots, max_lots)) = legal else {
             continue;
         };
-        if min_lots <= 0 || max_lots < min_lots {
+        if min_lots <= 0 || max_lots <= 0 || (!inputs.identification_only && max_lots < min_lots) {
             continue;
         }
         let touch = if side > 0 {
@@ -288,28 +291,35 @@ pub fn active_set(inputs: &ControlInputs<'_>) -> Result<Vec<Candidate>> {
         ));
         let flatten =
             (-inputs.inventory_lots).signum() == i64::from(side) && inputs.inventory_lots != 0;
-        let mut lots = vec![min_lots, max_lots];
-        if flatten {
-            lots.push(inputs.inventory_lots.abs().clamp(min_lots, max_lots));
-        }
-        for incumbent in inputs
-            .orders
-            .iter()
-            .filter(|o| o.side == side && o.remaining_lots > 0)
-        {
-            lots.push(incumbent.remaining_lots.clamp(min_lots, max_lots));
-        }
-        lots.sort_unstable();
-        lots.dedup();
-        if inputs.identification_only {
-            // One identification order of the smallest legal size.
-            lots = vec![min_lots];
+        let mut lots = Vec::new();
+        if !inputs.identification_only {
+            lots.extend([min_lots, max_lots]);
+            if flatten {
+                lots.push(inputs.inventory_lots.abs().clamp(min_lots, max_lots));
+            }
+            for incumbent in inputs.orders.iter().filter(|o| o.side == side && o.remaining_lots > 0) {
+                lots.push(incumbent.remaining_lots.clamp(min_lots, max_lots));
+            }
+            lots.sort_unstable();
+            lots.dedup();
         }
         for (name, price) in &prices {
             if *price <= 0 || crosses_own(side, *price) {
                 continue;
             }
-            for &q in &lots {
+            let identification_lots;
+            let quantities = if inputs.identification_only {
+                let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("post price overflow")?;
+                let minimum = inputs.contract.minimum_post_lots(price_atoms)?;
+                if minimum > max_lots {
+                    continue;
+                }
+                identification_lots = [minimum];
+                &identification_lots[..]
+            } else {
+                &lots[..]
+            };
+            for &q in quantities {
                 let id = order_id;
                 order_id += 1;
                 out.push(Candidate {
@@ -501,6 +511,12 @@ pub fn decide(
         return Err("market state has no observed support".into());
     }
     let mut horizon = space.review_seconds.min(inputs.seconds_to_expiry);
+    if let Some(proof) = &model.execution.qualification {
+        if !model.execution.qualified_at(inputs.now_ns) {
+            return Err("operating execution qualification is outside its validity".into());
+        }
+        horizon = horizon.min((proof.valid_until_ns - inputs.now_ns) as f64 / 1e9);
+    }
     let mut funding_at_horizon = None;
     if let Some((seconds, rate)) = inputs.funding
         && seconds <= horizon
@@ -560,21 +576,22 @@ pub fn decide(
         requests: 0.0,
     };
     let mut evaluator = kernel::Evaluator::new(&probe)?;
-    let mut probe_information = Vec::new();
     for candidate in candidates {
         if candidate.requests > inputs.request_headroom {
             omissions.push((candidate.label.clone(), "request headroom".into()));
             continue;
         }
-        let result = (|| -> Result<(Evaluated, f64)> {
-            // Commands become active only after the conservative upper edge
-            // of the identified activation interval. The old zero-delay
-            // approximation erased cancel/amend race exposure.
-            let orders = orders_under(
-                inputs,
-                &candidate,
-                Some(model.execution.activation_latency_seconds.upper),
-            )?;
+        let result = (|| -> Result<Evaluated> {
+            let operation = match &candidate.kind {
+                CandidateKind::Keep => None,
+                CandidateKind::Post { .. } => Some(CommandOperation::Post),
+                CandidateKind::Cancel { .. } => Some(CommandOperation::Cancel),
+                CandidateKind::Amend { .. } => Some(CommandOperation::Amend),
+            };
+            if operation.is_some() && !model.execution.qualified_at(inputs.now_ns) {
+                return Err("Unknown: command effects lack current execution qualification".into());
+            }
+            let orders = orders_under(inputs, &candidate, Some(0.0))?;
             let kernel_input = KernelInput {
                 orders: orders.clone(),
                 ..probe.clone()
@@ -602,17 +619,7 @@ pub fn decide(
                 }
                 _ => None,
             };
-            let fill_probability = watched
-                .map(|index| order_fill_probability(rows, index, false))
-                .transpose()?;
-            let information = if inputs.identification_only
-                && matches!(candidate.kind, CandidateKind::Post { .. })
-                && let Some(index) = watched
-            {
-                fill_parameter_information(&mut evaluator, &kernel_input, index).unwrap_or(0.0)
-            } else {
-                0.0
-            };
+            let mut fill_probability = watched.map(|_| Interval::point(0.0));
             let mut value = ValueVector::zero();
             let mut elapsed = Interval::point(0.0);
             for (row_index, (keep, row)) in keep_rows.iter().zip(rows).enumerate() {
@@ -624,8 +631,16 @@ pub fn decide(
                     return Err("candidate does not share Keep's public event law".into());
                 }
                 elapsed = elapsed.add(row.elapsed_seconds.mul(row.probability)?)?;
-                if matches!(candidate.kind, CandidateKind::Keep) || inputs.identification_only {
+                let Some(operation) = operation else {
                     continue;
+                };
+                let effect = model.execution.command_effect(operation, row)?;
+                if let Some((index, total)) = watched.zip(fill_probability.as_mut())
+                    && row.fills.iter().any(|fill| fill.order == index && fill.lots.upper > 0.0)
+                {
+                    let joint = effect.applied.mul(row.probability)?.probability()?;
+                    // The public mark has not identified the execution price.
+                    *total = total.add(Interval::new(0.0, joint.upper)?)?;
                 }
                 // Successor reduced state.
                 let successor_rates = row.successor_rates(&kernel_input)?;
@@ -678,7 +693,12 @@ pub fn decide(
                 let compare = |action: &kernel::StepRow, input: &KernelInput<'_>| -> Result<ValueVector> {
                     let action_states = states(action, &input.orders)?;
                     let continuation_delta = if action_states == keep_states && action_states.len() == 1 {
-                        ValueVector::zero()
+                        snapshot.enclose_over_time(remaining, |time| {
+                            for &market in &successor_markets {
+                                continuation(&keep_states, market, time)?;
+                            }
+                            Ok(ValueVector::zero())
+                        })?
                     } else {
                         let delta_at = |time| -> Result<ValueVector> {
                             let mut value: Option<ValueVector> = None;
@@ -696,9 +716,10 @@ pub fn decide(
                     };
                     kernel::paired_reward_delta(keep, &probe, action, input)?.add(&continuation_delta)
                 };
-                // Unknown effect timing allows the unchanged generation in
-                // every public event cell. Requests are charged afterwards.
-                let mut step = compare(row, &kernel_input)?.hull(&ValueVector::zero())?;
+                let mut branches = vec![(effect.rejected, ValueVector::zero())];
+                if effect.applied.upper > 0.0 {
+                    branches.push((effect.applied, compare(row, &kernel_input)?));
+                }
                 for (branch, input) in remaining_rows.iter().zip(&alternatives[2..]) {
                     let action = branch.get(row_index).ok_or("command branches differ in public support")?;
                     if action.probability != keep.probability
@@ -708,8 +729,11 @@ pub fn decide(
                     {
                         return Err("command branches differ in public support".into());
                     }
-                    step = step.hull(&compare(action, input)?)?;
+                    if effect.old_generation_terminated.upper > 0.0 {
+                        branches.push((effect.old_generation_terminated, compare(action, input)?));
+                    }
                 }
+                let step = ValueVector::conditional_mixture(&branches)?;
                 value = value.add(&step.scale(row.probability)?)?;
             }
             // The request is spent at time zero, before any first arrival.
@@ -720,25 +744,19 @@ pub fn decide(
             } else {
                 snapshot.score(&value)?
             };
-            Ok((
-                Evaluated {
-                    candidate: candidate.clone(),
-                    value,
-                    score,
-                    elapsed_seconds: elapsed,
-                    rows: rows.len(),
-                    state_index,
-                    state_support: state_support.clone(),
-                    fill_probability,
-                },
-                information,
-            ))
+            Ok(Evaluated {
+                candidate: candidate.clone(),
+                value: Some(value),
+                score,
+                elapsed_seconds: elapsed,
+                rows: rows.len(),
+                state_index: Some(state_index),
+                state_support: state_support.clone(),
+                fill_probability: fill_probability.map(Interval::probability).transpose()?,
+            })
         })();
         match result {
-            Ok((item, information)) => {
-                evaluated.push(item);
-                probe_information.push(information);
-            }
+            Ok(item) => evaluated.push(item),
             Err(reason) => omissions.push((candidate.label.clone(), reason)),
         }
     }
@@ -746,22 +764,7 @@ pub fn decide(
         .iter()
         .position(|e| matches!(e.candidate.kind, CandidateKind::Keep))
         .ok_or("the baseline could not be evaluated")?;
-    let choice = if inputs.identification_only {
-        let mut best: Option<(usize, f64)> = None;
-        for (i, item) in evaluated.iter().enumerate() {
-            if !matches!(item.candidate.kind, CandidateKind::Post { .. }) {
-                continue;
-            }
-            let gain = probe_information[i];
-            if gain > 0.0 && best.is_none_or(|(_, current)| gain > current) {
-                best = Some((i, gain));
-            }
-        }
-        match best {
-            Some((i, _)) => Choice::Candidate(i),
-            None => Choice::Baseline,
-        }
-    } else {
+    let choice = {
         // Candidates that provably beat the baseline, best lower bound first.
         let mut beating: Vec<usize> = (0..evaluated.len())
             .filter(|i| *i != baseline && evaluated[*i].score.lower > 0.0)
@@ -772,6 +775,12 @@ pub fn decide(
                 .lower
                 .partial_cmp(&evaluated[*a].score.lower)
                 .expect("finite scores")
+                .then_with(|| {
+                    let notional = |index: usize| {
+                        evaluated[index].value.as_ref().map(|value| value.maker_notional.lower)
+                    };
+                    notional(*b).partial_cmp(&notional(*a)).expect("finite Maker notional")
+                })
         });
         if let Some(&best) = beating.first() {
             Choice::Candidate(best)
@@ -801,16 +810,105 @@ pub fn decide(
         .now_ns
         .checked_add((horizon * 1e9).ceil() as u64)
         .ok_or("review clock overflow")?;
+    let review_ns = model.execution.qualification.as_ref()
+        .map_or(review_ns, |proof| review_ns.min(proof.valid_until_ns));
     Ok(Decision {
         now_ns: inputs.now_ns,
         model_sha256,
-        snapshot_sha256: snapshot.sha256()?,
+        basis_sha256: snapshot.sha256()?,
         evaluated,
         baseline,
         choice,
         review_ns,
         omissions,
         horizon_seconds: horizon,
-        identification: inputs.identification_only,
+        identification: false,
+    })
+}
+
+/// Rank authorized probes using only the local fill-information statistic.
+pub(crate) fn identify(
+    inputs: &ControlInputs<'_>,
+    model: &Model,
+    basis_sha256: String,
+    review_ns: u64,
+    admits: impl Fn(&Plan) -> Result<bool>,
+) -> Result<Decision> {
+    let horizon_seconds = review_ns.checked_sub(inputs.now_ns)
+        .filter(|elapsed| *elapsed > 0).ok_or("identification review elapsed")? as f64 / 1e9;
+    let mut evaluated = Vec::new();
+    let mut omissions = Vec::new();
+    let mut best: Option<(usize, f64)> = None;
+    for candidate in active_set(inputs)? {
+        if !matches!(candidate.kind, CandidateKind::Keep | CandidateKind::Post { .. }) {
+            continue;
+        }
+        let is_post = matches!(candidate.kind, CandidateKind::Post { .. });
+        if is_post && (candidate.requests > inputs.request_headroom || !admits(&candidate.plan)?) {
+            omissions.push((candidate.label.clone(), "identification quote gate, authorization or budget".into()));
+            continue;
+        }
+        let result = (|| -> Result<(f64, usize)> {
+            if !is_post {
+                return Ok((0.0, 0));
+            }
+            let orders = orders_under(inputs, &candidate, Some(0.0))?;
+            let index = orders.len().checked_sub(1).ok_or("identification probe has no order")?;
+            let probe = KernelInput {
+                law: &model.market,
+                execution: &model.execution,
+                memory_h: &inputs.memory_h,
+                features: &inputs.features,
+                inventory_lots: inputs.inventory_lots,
+                touch: inputs.touch.clone(),
+                orders,
+                horizon_seconds,
+                funding_at_horizon: None,
+                money_per_lot_tick: inputs.money_per_lot_tick,
+                maker_fee_rate: inputs.maker_fee_rate,
+                // Only fill events are read from the kernel in this statistic.
+                mark_variance_ticks2_per_second: Interval::point(0.0),
+                capital_money: inputs.capital_money,
+                requests: 0.0,
+            };
+            let mut evaluator = kernel::Evaluator::new(&probe)?;
+            let rows = evaluator.evaluate(&probe)?.len();
+            Ok((fill_parameter_information(&mut evaluator, &probe, index)?, rows))
+        })();
+        match result {
+            Ok((gain, rows)) => {
+                if gain > 0.0 && best.is_none_or(|(_, current)| gain > current) {
+                    best = Some((evaluated.len(), gain));
+                }
+                evaluated.push(Evaluated {
+                    candidate,
+                    value: None,
+                    score: Interval::point(gain),
+                    elapsed_seconds: Interval::new(0.0, horizon_seconds)?,
+                    rows,
+                    state_index: None,
+                    state_support: Vec::new(),
+                    fill_probability: None,
+                });
+            }
+            Err(reason) => omissions.push((candidate.label.clone(), reason)),
+        }
+    }
+    let choice = match best {
+        Some((index, _)) => Choice::Candidate(index),
+        None if !omissions.is_empty() => Choice::Unknown("no admissible informative identification probe".into()),
+        None => Choice::Baseline,
+    };
+    Ok(Decision {
+        now_ns: inputs.now_ns,
+        model_sha256: model.sha256()?,
+        basis_sha256,
+        evaluated,
+        baseline: 0,
+        choice,
+        review_ns,
+        omissions,
+        horizon_seconds,
+        identification: true,
     })
 }

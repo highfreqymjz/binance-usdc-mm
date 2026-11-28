@@ -369,32 +369,40 @@ impl Lifecycle {
                 if engine.state().model.as_ref().is_some_and(|installed| {
                     model.market.shares_memory_basis(&installed.market)
                 }) {
-                    let Some(snapshot) = snapshot else {
-                        self.status.refusal = Some("compatible model awaits its control snapshot".into());
-                        return Ok(());
-                    };
-                    if &snapshot.model_sha256 != model_sha256 || !snapshot.covers(now_ns) {
-                        self.status.refusal = Some("compatible model awaits a current matching control snapshot".into());
+                    let current_snapshot = snapshot.as_ref().filter(|snapshot| {
+                        &snapshot.model_sha256 == model_sha256 && snapshot.covers(now_ns)
+                    });
+                    let both_identified = model.execution.qualified_at(now_ns)
+                        && engine.state().model.as_ref().is_some_and(|previous| {
+                            previous.execution.qualified_at(now_ns)
+                        });
+                    if current_snapshot.is_none() && both_identified {
+                        self.status.refusal = Some("qualified model awaits a current matching control snapshot".into());
                         return Ok(());
                     }
-                    let sha = snapshot_sha256.as_ref().ok_or("published snapshot lacks an identity")?;
                     let path = self.directory.join(format!(
                         "model-{:06}-{model_sha256}.json",
                         engine.state().model_epoch + 1
                     ));
                     learner::publish_control(&path, model, learner::MAX_PUBLICATION_BYTES)?;
-                    let path = self.directory.join(format!("control-{sha}.json"));
-                    learner::publish_control(&path, snapshot, learner::MAX_PUBLICATION_BYTES)?;
-                    match engine.switch_model(model.clone(), snapshot.clone(), now_ns) {
+                    let control_sha = if let Some(snapshot) = current_snapshot {
+                        let sha = snapshot_sha256.as_ref().ok_or("published snapshot lacks an identity")?;
+                        let path = self.directory.join(format!("control-{sha}.json"));
+                        learner::publish_control(&path, snapshot, learner::MAX_PUBLICATION_BYTES)?;
+                        Some(sha.clone())
+                    } else {
+                        None
+                    };
+                    match engine.switch_model(model.clone(), current_snapshot.cloned(), now_ns) {
                         Ok(_) => {
                             self.status.installs += 1;
-                            self.status.control_installs += 1;
+                            self.status.control_installs += u64::from(control_sha.is_some());
                             self.status.model_sha256 = Some(model_sha256.clone());
-                            self.status.control_sha256 = Some(sha.clone());
+                            self.status.control_sha256 = control_sha;
                             self.status.refusal = None;
                             notes.push(Note {
                                 phase: self.phase(engine.state()),
-                                detail: "compatible model and control snapshot installed atomically".into(),
+                                detail: "model switched using its current execution qualification and snapshot".into(),
                                 model_sha256: Some(model_sha256.clone()),
                             });
                         }
