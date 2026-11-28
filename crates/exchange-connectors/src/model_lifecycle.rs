@@ -20,6 +20,32 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoreWatermark {
+    pub sequence: u64,
+    pub chain_hash: String,
+}
+
+impl CoreWatermark {
+    pub(crate) fn publish(directory: &Path, engine: &Engine) -> Result<Self> {
+        let (sequence, chain_hash) = engine.committed_watermark();
+        let cut = Self { sequence, chain_hash };
+        learner::publish_control(&directory.join("core-committed.json"), &cut, 256)?;
+        Ok(cut)
+    }
+
+    fn read(config: &crate::daemon::ConfigFile) -> Result<Option<Self>> {
+        let cut = learner::read::<Self>(&crate::daemon::state_dir(config).join("core-committed.json"))?;
+        if cut.as_ref().is_some_and(|cut| {
+            cut.sequence == 0 || mm_core::journal::parse_hex(&cut.chain_hash).is_none()
+        }) {
+            return Err("invalid committed Core WAL watermark".into());
+        }
+        Ok(cut)
+    }
+}
+
 /// Protection while the model cannot decide.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,9 +65,6 @@ pub struct Policy {
     pub directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ModelRecovery>,
-    /// Optional externally evidenced upper bound on omitted public history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_initialization_bound: Option<mm_core::control::model::MemoryInitializationBound>,
 }
 impl Policy {
     pub fn validate(&self) -> Result<()> {
@@ -50,9 +73,6 @@ impl Policy {
         }
         if self.recovery.as_ref().is_some_and(|r| r.cancel_ttl_ns == 0) {
             return Err("model recovery cancel lifetime must be positive".into());
-        }
-        if let Some(bound) = &self.memory_initialization_bound {
-            bound.validate()?;
         }
         Ok(())
     }
@@ -156,6 +176,19 @@ pub(crate) fn lower_priority() {
     }
 }
 
+// Routine checkpoint encoding shares the slot with expensive numerical work.
+// WAL consumption and required durable checkpoints never wait for the slot.
+static LEARNER_NUMERICAL_WORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn try_learner_work() -> Result<Option<std::sync::MutexGuard<'static, ()>>> {
+    match LEARNER_NUMERICAL_WORK.try_lock() {
+        Ok(slot) => Ok(Some(slot)),
+        Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+        Err(std::sync::TryLockError::Poisoned(_)) => Err("Learner numerical work lock poisoned".into()),
+    }
+}
+static LEARNER_DECODED_EVENTS: std::sync::LazyLock<mm_core::engine::DecodedWalEvents> =
+    std::sync::LazyLock::new(mm_core::engine::DecodedWalEvents::default);
+
 impl Lifecycle {
     pub fn start(policy: Policy, binding: &Binding, state_dir: &Path, shadow: bool) -> Result<Self> {
         policy.validate()?;
@@ -234,8 +267,7 @@ impl Lifecycle {
     }
     fn memory_readiness(state: &State) -> Result<()> {
         let model = state.model.as_ref().ok_or("no installed model")?;
-        let error_by_decay = model.market.memory_error_at(state.model_since_ns, state.clock_ns)?;
-        model.market.validate_memory_tolerance(&error_by_decay)?;
+        model.market.memory_error_at(state.model_since_ns, state.clock_ns)?;
         Ok(())
     }
     /// Whether the installed epoch cannot continue: a latched model fault.
@@ -381,13 +413,13 @@ impl Lifecycle {
                 let current_snapshot = snapshot.as_ref().filter(|snapshot| {
                     &snapshot.model_sha256 == model_sha256 && snapshot.covers(now_ns)
                 });
-                if engine.state().awaits_local_operating_publication(model, current_snapshot, now_ns) {
-                    self.status.refusal = Some("qualified replacement awaits local operating evidence".into());
-                    return Ok(());
-                }
                 if engine.state().model.as_ref().is_some_and(|installed| {
                     model.market.shares_memory_basis(&installed.market)
                 }) {
+                    if engine.state().awaits_local_operating_publication(model, current_snapshot, now_ns) {
+                        self.status.refusal = Some("qualified replacement awaits local operating evidence".into());
+                        return Ok(());
+                    }
                     let path = self.directory.join(format!(
                         "model-{:06}-{model_sha256}.json",
                         engine.state().model_epoch + 1
@@ -440,6 +472,8 @@ impl Lifecycle {
                             self.status.refusal = Some(format!("model replacement deferred: {refused}"));
                         }
                     }
+                } else {
+                    self.status.refusal = Some("new market memory basis awaits settled execution and account reconciliation".into());
                 }
                 return Ok(());
             }

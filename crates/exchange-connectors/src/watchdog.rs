@@ -276,7 +276,6 @@ impl PreflightWorker {
         maximum_record_bytes: usize,
         maximum_records: usize,
         emergency_wal: PathBuf,
-        emergency_evidence: PathBuf,
     ) -> Result<Self> {
         let (request, requests) = std::sync::mpsc::sync_channel::<Preflight>(1);
         let (results, result) = std::sync::mpsc::sync_channel(1);
@@ -286,8 +285,7 @@ impl PreflightWorker {
                 while let Ok(preflight) = requests.recv() {
                     let checked =
                         primary_within_bound(&source, maximum_record_bytes, maximum_records)
-                            .and_then(|()| storage_ready(&emergency_wal))
-                            .and_then(|()| storage_ready(&emergency_evidence));
+                            .and_then(|()| storage_ready(&emergency_wal));
                     if results.send((preflight, checked)).is_err() {
                         break;
                     }
@@ -342,21 +340,12 @@ fn primary_within_bound(
     maximum_record_bytes: usize,
     maximum_records: usize,
 ) -> Result<()> {
-    // Validate the retained chain's frames and takeover record bound. Complete
-    // checkpoint/state/binding reconstruction is checked separately at startup.
-    // A concurrently appended partial frame is not damaged or made durable.
-    let mut records = mm_core::journal::Journal::reader_with_policy(
+    Engine::verify_recovery_bound(
         path,
         maximum_record_bytes,
         mm_core::journal::TailPolicy::RepairTorn,
-    )?;
-    for (index, record) in records.by_ref().enumerate() {
-        if index >= maximum_records {
-            return Err("primary WAL exceeds watchdog takeover bound".into());
-        }
-        record?;
-    }
-    Ok(())
+        maximum_records,
+    )
 }
 fn primary_readable(config: &ConfigFile, maximum_records: usize) -> Result<()> {
     primary_within_bound(
@@ -382,7 +371,6 @@ pub struct Outcome {
 pub fn run(
     config: ConfigFile,
     emergency_wal: PathBuf,
-    emergency_evidence: PathBuf,
     maximum_source_records: usize,
     duration: Option<Duration>,
 ) -> Result<Outcome> {
@@ -392,7 +380,6 @@ pub fn run(
     run_until(
         config,
         emergency_wal,
-        emergency_evidence,
         maximum_source_records,
         duration,
         crate::signals::requested(),
@@ -405,7 +392,6 @@ pub fn run(
 fn run_until(
     mut config: ConfigFile,
     emergency_wal: PathBuf,
-    emergency_evidence: PathBuf,
     maximum_source_records: usize,
     duration: Option<Duration>,
     stop: &std::sync::atomic::AtomicBool,
@@ -414,28 +400,17 @@ fn run_until(
     let configuration_hash = configuration_hash(&config)?;
     if maximum_source_records == 0
         || emergency_wal == config.core_wal
-        || emergency_evidence == config.evidence_wal
-        || emergency_wal == emergency_evidence
     {
         return Err("watchdog requires bounded independent emergency storage".into());
     }
     let emergency_core_exists = emergency_wal
         .try_exists()
         .map_err(|e| format!("inspect emergency core WAL: {e}"))?;
-    let emergency_evidence_exists = emergency_evidence
-        .try_exists()
-        .map_err(|e| format!("inspect emergency evidence WAL: {e}"))?;
-    if emergency_core_exists != emergency_evidence_exists {
-        return Err(
-            "incomplete watchdog state: emergency core/evidence WALs must both exist".into(),
-        );
-    }
     let resume_emergency = emergency_core_exists;
     if !resume_emergency {
         primary_readable(&config, maximum_source_records)?;
     }
     storage_ready(&emergency_wal)?;
-    storage_ready(&emergency_evidence)?;
     let credentials = crate::auth::Credentials::from_env(config.binding.venue)?;
     let primary_execution = config
         .execution
@@ -468,20 +443,7 @@ fn run_until(
         if !state.halted.contains("watchdog_takeover") {
             return Err("emergency ledger has no watchdog takeover identity".into());
         }
-        // Existing raw evidence must also be a readable initialized journal.
-        let mut evidence = mm_core::journal::Journal::reader_with_policy(
-            &emergency_evidence,
-            config.maximum_record_bytes,
-            config.wal_tail_policy,
-        )?;
-        let first = evidence
-            .next()
-            .ok_or("emergency evidence initialization missing")??;
-        if first.payload["Initialize"]["binding_hash"].as_str()
-            != Some(mm_core::joint::controller::fingerprint(&config.binding)?.as_str())
-        {
-            return Err("emergency evidence binding differs".into());
-        }
+
     }
     let execution = config
         .execution
@@ -509,7 +471,6 @@ fn run_until(
             config.maximum_record_bytes,
             maximum_source_records,
             emergency_wal.clone(),
-            emergency_evidence.clone(),
         )?)
     };
     let mut preflight = None::<Preflight>;
@@ -639,16 +600,7 @@ fn run_until(
     };
     config.stop_file = emergency_wal.with_extension("stop");
     config.core_wal = emergency_wal;
-    config.evidence_wal = emergency_evidence;
     config.control_socket = None;
-    // The emergency evidence log is initialized independently, with its own
-    // binding proof. It cannot overwrite or truncate the primary raw journal.
-    if !resume_emergency {
-        let mut evidence =
-            mm_core::journal::Journal::create(&config.evidence_wal, config.maximum_record_bytes)?;
-        evidence.append(&serde_json::json!({"Initialize":{"binding_hash":mm_core::joint::controller::fingerprint(&config.binding)?}}))?;
-        drop(evidence);
-    }
     let remaining = duration.map(|d| d.saturating_sub(started.elapsed()));
     let report = crate::daemon::run_claimed(config, true, remaining, Some(term), false)?;
     Ok(Outcome {

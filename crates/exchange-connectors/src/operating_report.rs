@@ -4,14 +4,9 @@
 //! Funding and other trading cash, the qualified Maker notional, the
 //! realized rates per elapsed second, and what cannot be attributed.
 use crate::Result;
-use mm_core::{
-    engine::{Engine, Event, State},
-    input::Fact,
-    joint::controller::Identity,
-};
+use mm_core::joint::controller::Identity;
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
 
 #[derive(Serialize)]
 pub struct Report {
@@ -39,10 +34,6 @@ pub struct Report {
     pub maker_notional_atoms: i128,
     pub identification_maker_notional_atoms: i128,
     pub operating_maker_notional_atoms: i128,
-    /// Fills whose trade identity appears on both own sides: self-trades,
-    /// excluded from qualified Maker notional (final design §14.1).
-    pub self_trade_fills: usize,
-    pub self_trade_notional_atoms: i128,
     /// Margin occupied by the position and the resting orders, averaged
     /// over the elapsed period (money units), and the net profit per unit
     /// of occupied capital per elapsed second.
@@ -68,255 +59,142 @@ pub struct Report {
     pub unresolved_evidence: Vec<&'static str>,
 }
 
-fn settled(state: &State, event: &Event) -> Result<String> {
-    let Event::Reconciliation(snapshot) = event else {
-        return Err("operating report boundary must be a reconciliation record".into());
-    };
-    if !snapshot.complete_orders
-        || !snapshot.complete_fills
-        || !snapshot.complete_cash
-        || snapshot.position != 0
-        || !snapshot.orders.iter().all(|order| order.terminal)
-        || !state.recovery.as_ref().is_some_and(|report| report.issues.is_empty())
-        || state.ledger.position != 0
-        || state.active_orders().len() != 0
-        || state.pending_commands().count() != 0
+/// Read the fixed operating period from a verified Core checkpoint.
+pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
+    let checkpoint = mm_core::checkpoint::load(checkpoint)?;
+    let closing_state = &checkpoint.state;
+    let contract = &closing_state.config.contract;
+    if contract.identity.instrument != expected_instrument
+        || closing_state.adapter_binding.is_none()
     {
-        return Err("operating report boundary lacks a complete flat reconciliation".into());
+        return Err("checkpoint does not match the requested account instrument".into());
     }
-    state
-        .recovery
+    let projection = &closing_state.operating_ledger;
+    let opening = closing_state
+        .operating_opening
         .as_ref()
-        .map(|report| report.snapshot_hash.clone())
-        .ok_or_else(|| "reconciliation report missing".into())
-}
-
-/// Use two committed flat reconciliation cuts. Each trade and cash identity
-/// is taken once from the authoritative ledger, over the entire selected span.
-pub fn run(
-    wal: &Path,
-    maximum_record_bytes: usize,
-    opening_sequence: u64,
-    closing_sequence: u64,
-    expected_instrument: &str,
-    audit_archive: Option<&Path>,
-) -> Result<Report> {
-    if opening_sequence < 2 || opening_sequence >= closing_sequence {
-        return Err("operating report requires ordered opening and closing reconciliation cuts".into());
+        .ok_or("operating opening is missing")?;
+    let closing = projection
+        .closing
+        .as_ref()
+        .ok_or("operating close is missing")?;
+    let opening_anchor = opening
+        .wal_anchor
+        .as_ref()
+        .ok_or("opening WAL anchor is missing")?;
+    let closing_anchor = closing
+        .wal_anchor
+        .as_ref()
+        .ok_or("closing WAL anchor is missing")?;
+    let opening_sequence = opening_anchor.sequence;
+    let closing_sequence = closing_anchor.sequence;
+    let (exact, recomputed) = projection.reconcile(opening)?;
+    if exact != recomputed {
+        return Err("exact trading cash change differs from the retained bookings".into());
     }
-    let _ = audit_archive;
-    let mut opening: Option<(State, [u8; 32], String)> = None;
-    let mut closing: Option<(State, [u8; 32], String)> = None;
+    let decimals = contract.money_decimals;
+    let money_scale = 10_f64.powi(i32::from(mm_core::RESIDUAL_DECIMALS));
     let mut maker_fills = 0usize;
     let mut taker_fills = 0usize;
     let mut unflagged = 0usize;
-    let mut booked_fills = BTreeSet::new();
+    let mut booked_fills = 0;
     let mut fees_18 = 0i128;
     let mut gross_18 = 0i128;
     let mut maker_notional = 0i128;
     let mut identification_notional = 0i128;
-    let mut identification_orders = BTreeSet::new();
     let mut funding_receipts = 0usize;
     let mut funding_without_time = 0usize;
     let mut funding_18 = 0i128;
     let mut other_receipts = 0usize;
     let mut other_18 = 0i128;
     let mut capital_receipts = 0usize;
-    let mut cash_ids = BTreeSet::new();
-    let mut decisions = 0usize;
-    let mut decisions_with_plan = 0usize;
-    let mut attempted = BTreeSet::new();
     let mut unresolved = Vec::new();
-    let mut position = None;
-    // Own side(s) each booked trade identity was seen on, with its notional:
-    // both sides make it a self-trade.
-    let mut trade_sides: BTreeMap<u64, (i8, i128)> = BTreeMap::new();
-    let mut self_trades: BTreeSet<u64> = BTreeSet::new();
-    let mut self_trade_notional = 0i128;
-    let mut capital_seconds = 0.0f64;
-    let mut last_capital_clock: Option<u64> = None;
-    Engine::inspect_history_through_bookmarks(
-        wal,
-        maximum_record_bytes,
-        closing_sequence,
-        None,
-        &mut position,
-        &mut |sequence, chain_hash, _, before: &State, event: &Event, after: &State| {
-            if sequence == opening_sequence {
-                let hash = settled(after, event)?;
-                opening = Some((after.clone(), chain_hash, hash));
-                return Ok(());
+    for batch in projection.bookings.values() {
+        for trade in &batch.trades {
+            fees_18 = fees_18
+                .checked_add(trade.fee_delta_18)
+                .ok_or("period fee overflow")?;
+            if !trade.newly_booked {
+                continue;
             }
-            if sequence == closing_sequence {
-                let hash = settled(after, event)?;
-                closing = Some((after.clone(), chain_hash, hash));
-            }
-            if sequence <= opening_sequence {
-                return Ok(());
-            }
-            let decimals = after.config.contract.money_decimals;
-            let units_18 = 10_i128.pow(u32::from(mm_core::RESIDUAL_DECIMALS - decimals));
-            // Capital occupancy: the margin the position and the resting
-            // orders held, integrated over the committed clock.
-            if let Some(mark) = before.official_mark.as_ref() {
-                let now = after.clock_ns;
-                if let Some(last) = last_capital_clock
-                    && now > last
-                {
-                    let mut quantity = before.ledger.position.checked_abs().ok_or("position overflow")?;
-                    for (_, managed) in before.active_orders() {
-                        quantity = quantity
-                            .checked_add(managed.order.remaining_bound())
-                            .ok_or("exposure overflow")?;
-                    }
-                    let margin = before
-                        .config
-                        .contract
-                        .required_margin(before.config.contract.notional(mark.price_atoms, quantity)?)?;
-                    capital_seconds += margin as f64 / 10_f64.powi(i32::from(decimals)) * ((now - last) as f64 / 1e9);
-                }
-                last_capital_clock = Some(now);
-            }
-            match event {
-                Event::Decision { record, .. } => {
-                    decisions += 1;
-                    if !record.plan.commands.is_empty() {
-                        decisions_with_plan += 1;
-                    }
-                    if record.certificate.as_ref().is_some_and(|c| c.identification) {
-                        for command in &record.plan.commands {
-                            if let mm_core::joint::control::Action::Post { key, .. } = &command.action {
-                                identification_orders.insert(key.id);
-                            }
-                        }
+            booked_fills += 1;
+            gross_18 = gross_18
+                .checked_add(trade.gross_cash_18)
+                .ok_or("period gross cash overflow")?;
+            match trade.maker {
+                Some(true) => {
+                    maker_fills += 1;
+                    maker_notional = maker_notional
+                        .checked_add(trade.notional_atoms)
+                        .ok_or("Maker notional overflow")?;
+                    if trade
+                        .order_id
+                        .is_some_and(|id| projection.identification_orders.contains(&id))
+                    {
+                        identification_notional = identification_notional
+                            .checked_add(trade.notional_atoms)
+                            .ok_or("identification notional overflow")?;
                     }
                 }
-                Event::Attempt { command_id, .. } => {
-                    attempted.insert(*command_id);
-                }
-                _ => {}
+                Some(false) => taker_fills += 1,
+                None => unflagged += 1,
             }
-            let facts: Vec<&Fact> = match event {
-                Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => frame.facts.iter().collect(),
-                _ => Vec::new(),
-            };
-            for fact in facts {
-                match fact {
-                    Fact::Fill { order_id, trade, .. } => {
-                        let Some(confirmed) = after.ledger.recorded_trade(trade.id) else { continue };
-                        if before.ledger.recorded_trade(trade.id).is_some() || !booked_fills.insert(trade.id) {
-                            // A late fee completes the fill: count the fee difference once.
-                            if let (Some(prior), Some(now)) = (before.ledger.recorded_trade(trade.id), Some(confirmed))
-                                && prior.fee != now.fee
-                            {
-                                fees_18 += now.fee.unwrap_or(0) * units_18 + now.fee_residual
-                                    - (prior.fee.unwrap_or(0) * units_18 + prior.fee_residual);
-                            }
-                            continue;
-                        }
-                        let notional = after.config.contract.notional(confirmed.price, confirmed.quantity)?;
-                        gross_18 -= confirmed.side as i128 * notional * units_18;
-                        fees_18 += confirmed.fee.unwrap_or(0) * units_18 + confirmed.fee_residual;
-                        match trade_sides.get(&trade.id) {
-                            Some((side, other)) if *side != confirmed.side as i8 => {
-                                // The other leg of this trade is also ours.
-                                if self_trades.insert(trade.id) {
-                                    self_trade_notional += other + notional;
-                                }
-                            }
-                            Some(_) => {}
-                            None => {
-                                trade_sides.insert(trade.id, (confirmed.side as i8, notional));
-                            }
-                        }
-                        match confirmed.maker {
-                            Some(true) => {
-                                maker_fills += 1;
-                                maker_notional += notional;
-                                if identification_orders.contains(order_id) {
-                                    identification_notional += notional;
-                                }
-                            }
-                            Some(false) => taker_fills += 1,
-                            None => unflagged += 1,
-                        }
-                    }
-                    Fact::Cash { id, capital, reported_income_ms, .. } => {
-                        let Some((delta, residual, is_capital)) = after.ledger.recorded_cash(id) else { continue };
-                        if before.ledger.recorded_cash(id).is_some() || !cash_ids.insert(id.clone()) {
-                            continue;
-                        }
-                        let amount_18 = delta * units_18 + residual;
-                        if *capital || is_capital {
-                            capital_receipts += 1;
-                        } else if mm_core::input::is_funding_cash_identity(id) {
-                            funding_receipts += 1;
-                            funding_18 += amount_18;
-                            if reported_income_ms.is_none() {
-                                funding_without_time += 1;
-                            }
-                        } else {
-                            other_receipts += 1;
-                            other_18 += amount_18;
-                        }
-                    }
-                    _ => {}
-                }
+        }
+        for booking in &batch.cash {
+            if booking.capital {
+                capital_receipts += 1;
+            } else if mm_core::input::is_funding_cash_identity(&booking.identity) {
+                funding_receipts += 1;
+                funding_18 = funding_18
+                    .checked_add(booking.amount_18)
+                    .ok_or("funding total overflow")?;
+                funding_without_time += usize::from(booking.reported_income_ms.is_none());
+            } else {
+                other_receipts += 1;
+                other_18 = other_18
+                    .checked_add(booking.amount_18)
+                    .ok_or("other cash total overflow")?;
             }
-            Ok(())
-        },
-    )?;
-    let (opening_state, opening_hash, opening_snapshot) = opening.ok_or("opening cut is not a committed reconciliation")?;
-    let (closing_state, closing_hash, closing_snapshot) = closing.ok_or("closing cut is not a committed reconciliation")?;
-    // Self-trades leave the qualified Maker notional (both legs), whatever
-    // their liquidity flags: no external counterparty was served.
-    let self_trade_fills = 2 * self_trades.len();
-    if !self_trades.is_empty() {
-        unresolved.push("self-trades booked: excluded from qualified Maker notional; check the venue's self-trade prevention mode");
-    }
-    let maker_notional = maker_notional - self_trade_notional;
-    if opening_state.config.contract.identity.instrument != expected_instrument {
-        return Err("WAL identity differs from the requested instrument".into());
-    }
-    let decimals = closing_state.config.contract.money_decimals;
-    let money_scale = 10_f64.powi(i32::from(mm_core::RESIDUAL_DECIMALS));
-    let opening_cash = opening_state.ledger.exact_trading_cash_ratio(decimals)?.0;
-    let closing_cash = closing_state.ledger.exact_trading_cash_ratio(decimals)?.0;
-    let exact = closing_cash - opening_cash;
-    let recomputed = gross_18 - fees_18 + funding_18 + other_18;
-    if exact != recomputed {
-        unresolved.push("exact trading cash change differs from the booked components");
+        }
     }
     if unflagged > 0 {
         unresolved.push("fills without a venue liquidity flag are not qualified Maker notional");
     }
+    if booked_fills > 0 {
+        unresolved.push(
+            "the ledger keys by venue trade ID and cannot establish both own legs of a self-trade",
+        );
+    }
     if funding_without_time > 0 {
-        unresolved.push("funding receipts without a reported income time: settlement attribution unproved");
+        unresolved.push(
+            "funding receipts without a reported income time: settlement attribution unproved",
+        );
     }
-    if closing_state.config.contract.identity.rules_version != opening_state.config.contract.identity.rules_version {
-        unresolved.push("rules version changed inside the period");
-    }
-    let opened_ns = opening_state.clock_ns;
-    let closed_ns = closing_state.clock_ns;
+    let opened_ns = opening.completed_ns;
+    let closed_ns = closing.completed_ns;
     let elapsed = closed_ns.saturating_sub(opened_ns) as f64 / 1e9;
     let atoms_scale = 10_f64.powi(i32::from(decimals));
     let maker_money = maker_notional as f64 / atoms_scale;
     let profit_money = exact as f64 / money_scale;
-    let capital_mean_money = if elapsed > 0.0 { capital_seconds / elapsed } else { 0.0 };
+    let capital_mean_money = if elapsed > 0.0 {
+        projection.capital_atom_ns as f64 / (atoms_scale * 1e9 * elapsed)
+    } else {
+        0.0
+    };
     Ok(Report {
         identity: closing_state.config.contract.identity.clone(),
         mandate_sha256: mm_core::joint::controller::fingerprint(&closing_state.config.mandate)?,
         opening_wal_sequence: opening_sequence,
-        opening_chain_sha256: mm_core::journal::hex(&opening_hash),
+        opening_chain_sha256: opening_anchor.chain_sha256.clone(),
         closing_wal_sequence: closing_sequence,
-        closing_chain_sha256: mm_core::journal::hex(&closing_hash),
-        opening_reconciliation_sha256: opening_snapshot,
-        closing_reconciliation_sha256: closing_snapshot,
+        closing_chain_sha256: closing_anchor.chain_sha256.clone(),
+        opening_reconciliation_sha256: opening.reconciliation_sha256.clone(),
+        closing_reconciliation_sha256: closing.reconciliation_sha256.clone(),
         opened_ns,
         closed_ns,
         elapsed_seconds: elapsed,
         money_decimals: decimals,
-        booked_fills: booked_fills.len(),
+        booked_fills,
         maker_fills,
         taker_fills,
         fills_without_liquidity_flag: unflagged,
@@ -325,8 +203,6 @@ pub fn run(
         maker_notional_atoms: maker_notional,
         identification_maker_notional_atoms: identification_notional,
         operating_maker_notional_atoms: maker_notional - identification_notional,
-        self_trade_fills,
-        self_trade_notional_atoms: self_trade_notional,
         capital_mean_money,
         capital_return_rate: (capital_mean_money > 0.0 && elapsed > 0.0)
             .then(|| profit_money / capital_mean_money / elapsed),
@@ -338,12 +214,237 @@ pub fn run(
         booked_other_trading_cash_receipts: other_receipts,
         booked_other_trading_cash_18: other_18,
         booked_capital_receipts: capital_receipts,
-        maker_notional_rate: if elapsed > 0.0 { maker_money / elapsed } else { 0.0 },
-        net_profit_rate: if elapsed > 0.0 { profit_money / elapsed } else { 0.0 },
+        maker_notional_rate: if elapsed > 0.0 {
+            maker_money / elapsed
+        } else {
+            0.0
+        },
+        net_profit_rate: if elapsed > 0.0 {
+            profit_money / elapsed
+        } else {
+            0.0
+        },
         net_edge_per_notional: (maker_money > 0.0).then(|| profit_money / maker_money),
-        decisions,
-        decisions_with_plan,
-        commands_attempted: attempted.len(),
+        decisions: projection.decisions,
+        decisions_with_plan: projection.decisions_with_plan,
+        commands_attempted: projection.attempted.len(),
         unresolved_evidence: unresolved,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_core::{
+        checkpoint,
+        engine::{
+            CheckpointPolicy, Config, DecodedWalEvents, Engine, Event, OperatingOpening,
+            OperatingWalAnchor, State,
+        },
+        journal::TailPolicy,
+        operating_ledger::{BookingBatch, CashBooking},
+        request_budget::{Limit, ManagedRequests, RequestBudget},
+        risk::CapitalAuthorization,
+    };
+    use serde_json::json;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn test_config() -> std::result::Result<Config, Box<dyn std::error::Error>> {
+        let requests = ManagedRequests {
+            budget: RequestBudget::new(
+                1, [("requests".into(), Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
+            )?,
+            command_costs: Default::default(),
+        };
+        Ok(serde_json::from_value(json!({
+            "contract": {
+                "identity": {
+                    "venue": "binance", "account": "report-test", "instrument": "TESTUSDC",
+                    "settlement_currency": "USDC", "rules_version": 1, "model_version": 1,
+                    "mandate_version": 1
+                },
+                "limits": {
+                    "symbol": "TESTUSDC", "version": 1,
+                    "units": { "price_decimals": 0, "quantity_decimals": 0, "tick": 1, "lot": 1 },
+                    "min_price": 1, "max_price": 100, "min_quantity": 1, "max_quantity": 10,
+                    "min_notional_product_atoms": 0
+                },
+                "multiplier_numerator": 1, "multiplier_denominator": 1, "money_decimals": 0,
+                "capabilities": {
+                    "post_only": false, "cancel": false, "amend_loses_priority": false,
+                    "reduce_only_limit": false, "reduce_only_market": false
+                },
+                "account_policy": {
+                    "leverage": 1, "margin_mode": "isolated", "position_mode": "one_way",
+                    "auto_add_margin": false
+                },
+                "maintenance": [], "exit_reserve_numerator": 0, "exit_reserve_denominator": 1
+            },
+            "mandate": {
+                "loss_reference_equity_product_atoms": 100,
+                "capital_authorization": CapitalAuthorization::AccountEquity,
+                "protected_product_atoms": 0, "maximum_loss_product_atoms": 10,
+                "experiment_loss_product_atoms": 0, "provenance": "report test",
+                "expires_ns": null, "quote_sides": null, "exit_policy": null
+            },
+            "maximum_orders": 1, "maximum_book_levels": 1, "maximum_frame_facts": 1,
+            "maximum_sources": 1, "maximum_commands": 1, "requests": requests,
+            "safety_policy": {
+                "provenance": "report test", "health_ttl_ms": 100, "countdown_ms": 1_000,
+                "delivery_budget_ms": 10
+            }
+        }))?)
+    }
+
+    #[test]
+    fn closed_checkpoint_reports_without_wal_and_rejects_incomplete_bookings() -> TestResult {
+        let mut state = State::new(test_config()?)?;
+        state.sequence = 4;
+        state.adapter_binding = Some("11".repeat(32));
+        let cut = |sequence, completed_ns, trading_cash_18, hash| OperatingOpening {
+            reconciliation_sha256: "22".repeat(32),
+            completed_ns,
+            trading_cash_18,
+            wal_anchor: Some(OperatingWalAnchor {
+                sequence,
+                chain_sha256: mm_core::journal::hex(&[hash; 32]),
+            }),
+        };
+        state.operating_opening = Some(cut(2, 1_000_000_000, 100, 2));
+        state.operating_ledger.closing = Some(cut(4, 2_000_000_000, 112, 4));
+        state.operating_ledger.bookings.insert(3, BookingBatch {
+            receive_ns: 1_500_000_000,
+            trades: Vec::new(),
+            cash: vec![CashBooking {
+                identity: "test-cash".into(), amount_18: 12, capital: false, reported_income_ms: None,
+            }],
+        });
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let directory = std::env::temp_dir()
+            .join(format!("mm-report-{}-{}", std::process::id(), nonce.as_nanos()));
+        std::fs::create_dir(&directory)?;
+        let result = (|| -> TestResult {
+            let wal = directory.join("core.wal");
+            let file = checkpoint::path(&wal, 4);
+            let write = |state: &State| -> TestResult {
+                std::fs::write(&file, checkpoint::encode(state, 4, [4; 32], None)?)?;
+                Ok(())
+            };
+            write(&state)?;
+            assert!(!wal.exists());
+            let report = run(&file, "TESTUSDC")?;
+            assert_eq!(report.exact_trading_cash_change_18, 12);
+            assert_eq!(report.recomputed_trading_cash_change_18, 12);
+            assert_eq!((report.opening_wal_sequence, report.closing_wal_sequence), (2, 4));
+            assert!(run(&file, "OTHERUSDC").is_err());
+
+            let batch = state.operating_ledger.bookings.get_mut(&3).unwrap();
+            batch.cash[0].amount_18 = 11;
+            write(&state)?;
+            assert_eq!(
+                run(&file, "TESTUSDC").err().unwrap().to_string(),
+                "exact trading cash change differs from the retained bookings",
+            );
+
+            state.operating_ledger.first_unprojected_sequence = Some(3);
+            write(&state)?;
+            assert_eq!(
+                run(&file, "TESTUSDC").err().unwrap().to_string(),
+                "operating ledger has a projection gap",
+            );
+            Ok(())
+        })();
+        let cleanup = std::fs::remove_dir_all(&directory);
+        result.and(cleanup.map_err(Into::into))
+    }
+
+    #[test]
+    fn trader_watchdog_and_learner_recover_after_segment_removal() -> TestResult {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let directory = std::env::temp_dir()
+            .join(format!("mm-watchdog-{}-{}", std::process::id(), nonce.as_nanos()));
+        std::fs::create_dir(&directory)?;
+        let result = (|| -> TestResult {
+            let source = directory.join("core.wal");
+            let destination = directory.join("emergency.wal");
+            let maximum_bytes = 64 * 1024;
+            let policy = TailPolicy::Strict;
+            let mut writer = Engine::create(&source, test_config()?, maximum_bytes)?;
+            writer.set_journal_segment_bytes(Some(128))?;
+            writer.set_checkpoint_policy(Some(CheckpointPolicy {
+                every_records: 1,
+                every_bytes: 1,
+                retained: 1,
+                maximum_bytes: 1024 * 1024,
+            }))?;
+            writer.apply(Event::Trip { reason: "covered-before".into() })?;
+            writer.apply(Event::Trip { reason: "covered-at-checkpoint".into() })?;
+            let (next, anchor_hash) = writer.chain_head();
+            let anchor_sequence = next - 1;
+            let mut learner_bookmark = None;
+            let decoded = DecodedWalEvents::default();
+            let learner_state = Engine::inspect_history_through_bookmarks(
+                &source, maximum_bytes, anchor_sequence, Some(anchor_hash), &mut learner_bookmark,
+                Some(&decoded), |_| true, |_, _, _, _, _, _| Ok(()),
+            )?;
+            let checkpoint = writer.checkpoint_begin()?.write()?;
+            writer.apply(Event::Trip { reason: "retained-successor".into() })?;
+            let (next, successor_hash) = writer.chain_head();
+            let successor = next - 1;
+            let retired = writer.checkpoint_finish_through(checkpoint, u64::MAX)?.archived;
+            assert!(!retired.is_empty());
+            for segment in retired {
+                std::fs::remove_file(segment)?;
+            }
+            drop(writer);
+
+            assert!(Engine::inspect_history_after_bookmarks(
+                &source, maximum_bytes, learner_state.clone(), (anchor_sequence, anchor_hash),
+                anchor_sequence, &mut None, &decoded, |_| true, |_, _, _, _, _, _| Ok(()),
+            ).is_err());
+            let mut bad_bookmark = learner_bookmark;
+            assert!(Engine::inspect_history_after_bookmarks(
+                &source, maximum_bytes, learner_state.clone(), (anchor_sequence, [0; 32]),
+                anchor_sequence, &mut bad_bookmark, &decoded, |_| true, |_, _, _, _, _, _| Ok(()),
+            ).is_err());
+            let mut consumed = Vec::new();
+            let (learner, learned_hash) = Engine::inspect_history_after_bookmarks(
+                &source, maximum_bytes, learner_state, (anchor_sequence, anchor_hash), successor,
+                &mut learner_bookmark, &decoded, |_| true, |sequence, _, _, _, _, _| {
+                    consumed.push(sequence);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(learned_hash, successor_hash);
+            assert_eq!(consumed, [successor]);
+            assert!(learner.halted.contains("retained-successor"));
+
+            Engine::verify_recovery_bound(&source, maximum_bytes, policy, 1)?;
+            assert!(Engine::verify_recovery_bound(&source, maximum_bytes, policy, 0).is_err());
+            let state = Engine::inspect_state(&source, maximum_bytes, policy)?;
+            assert!(state.halted.contains("covered-before"));
+            assert!(state.halted.contains("retained-successor"));
+            let mut read = 0;
+            let (fork, torn) = Engine::fork_recovery_with_policy(
+                &source, &destination, maximum_bytes, 1, policy, || {
+                    read += 1;
+                    Ok(())
+                },
+            )?;
+            assert!(torn.is_none());
+            assert_eq!(read, 2);
+            assert!(fork.state().halted.contains("covered-before"));
+            assert!(fork.state().halted.contains("retained-successor"));
+            drop(fork);
+            let emergency = Engine::resume_report(&destination, maximum_bytes, policy)?;
+            assert!(emergency.engine.state().halted.contains("retained-successor"));
+            let primary = Engine::resume_report(&source, maximum_bytes, policy)?;
+            assert!(primary.engine.state().halted.contains("covered-before"));
+            assert!(primary.engine.state().halted.contains("retained-successor"));
+            Ok(())
+        })();
+        let cleanup = std::fs::remove_dir_all(&directory);
+        result.and(cleanup.map_err(Into::into))
+    }
 }

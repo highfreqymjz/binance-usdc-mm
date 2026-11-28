@@ -4,8 +4,8 @@
 //! was taken on, each command's lifecycle, each order's lifecycle, every
 //! fill with its fee, every cash event, and the official mark at fixed
 //! horizons after each fill (markouts). Derived from committed events only,
-//! kept outside the kernel state (no WAL growth) and drained by the
-//! connector into its own durable store.
+//! consumed directly by the control Learner and atomically checkpointed
+//! with its execution statistics and pending markouts.
 use crate::{
     engine::{Event, State},
     input::Fact,
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 /// Horizons (s) of the official-mark maturity after a fill.
 pub const MARKOUT_HORIZONS_S: [u64; 4] = [1, 10, 60, 300];
-/// A capacity breach is explicit evidence loss and freezes new risk.
+/// A capacity breach refuses Learner progress at that Core boundary.
 pub const MAX_PENDING_MARKOUTS: usize = 65_536;
 
 /// A fill waiting for its markouts.
@@ -65,22 +65,6 @@ pub fn fill_instant_lower(
     let wall = i128::from(exchange_time_ns?) - i128::from(upper_ms) * 1_000_000;
     let lower = u64::try_from(receive_anchor + (wall - wall_anchor)).ok()?;
     (lower <= receive_ns).then_some(lower)
-}
-
-/// Whether replaying a duplicate mark under the former derivation would
-/// have emitted or invalidated a pending horizon.
-pub(crate) fn duplicate_mark_changes_labels(
-    pending: &[PendingMarkout],
-    mark: &crate::facts::OfficialMark,
-) -> bool {
-    pending.iter().any(|entry| {
-        entry.remaining.iter().any(|horizon| {
-            horizon
-                .checked_mul(1_000_000_000)
-                .and_then(|delay| entry.filled_ns.checked_add(delay))
-                .is_none_or(|due| mark.receive_ns >= due)
-        })
-    })
 }
 
 /// The records of one committed event. Decision records carry the WAL

@@ -7,7 +7,6 @@
 # Instance name = run directory under /var/lib/mm, e.g.
 #   mm-watchdog@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/
 #   emergency core WAL: /var/lib/mm/binance-BTCUSDC/emergency/core.wal
-#   emergency evidence WAL: /var/lib/mm/binance-BTCUSDC/emergency/evidence.wal
 # See deploy/README.md.
 [Unit]
 Description=Fenced watchdog %i (emergency takeover only, cancel/reduce/reconcile)

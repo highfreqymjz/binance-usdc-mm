@@ -100,6 +100,8 @@ pub enum Kind {
     StopExit,
     /// The service stopped with an error.
     ServiceError,
+    /// Configured runlog incident diagnostics are incomplete.
+    IncidentDiagnostics,
     /// A resume found that the previous run did not stop cleanly.
     UncleanRestart,
     /// The monotonic and wall clocks diverged (host sleep, suspension):
@@ -133,7 +135,8 @@ impl Severity {
                 Self::Critical
             }
             Kind::Fault | Kind::Overload | Kind::WalBudget | Kind::ClockJump => Self::High,
-            Kind::Reconciliation | Kind::CooldownCleared | Kind::FeeScheduleExpired => {
+            Kind::Reconciliation | Kind::CooldownCleared | Kind::FeeScheduleExpired
+            | Kind::IncidentDiagnostics => {
                 Self::Warning
             }
         }

@@ -4,12 +4,10 @@
 #
 # usage: mm-preflight.sh [--bin BIN] [--repo DIR] [--state-root /var/lib/mm]
 #          [--instances 1] [--gb-per-instance 70] [--census-gb 0]
-#          [--bench-records 100000] [--require-records-per-s 6400]
 #          [--user mm] [--prefix /opt/mm]
 #
-# Run it with sudo from the repository. As root it only reads system state and
-# switches user: wal-bench runs as the service user --user, with the installed
-# runtime binary. Without root it runs as the caller.
+# Run through sudo to test state-directory writes as the service user.
+# Without root the write check runs as the caller.
 #
 #   time       chronyc tracking (leap status normal, |offset| <= 0.1 s) or, without
 #              chrony, timedatectl NTPSynchronized=yes
@@ -19,9 +17,7 @@
 #              LimitNOFILE=65536)
 #   python3    >= 3.9 (mm-mkconfig, mm-report, the wrappers)
 #   binaries   BIN starts on this host (--help, no network)
-#   wal-bench  exchange-connectors wal-bench on --state-root, the disk the WALs will use; it must
-#              reach --require-records-per-s (default 6400: twice the 3 200/s bursts
-#              historically observed on a different venue; remeasure for Binance) and it removes its files afterwards
+#   state      create, sync and remove a temporary file under --state-root
 set -uo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -30,8 +26,6 @@ state_root=/var/lib/mm
 instances=1
 gb_per_instance=70
 census_gb=0
-bench_records=100000
-require_rate=6400
 user=mm
 prefix=/opt/mm
 while (($#)); do
@@ -42,11 +36,9 @@ while (($#)); do
     --instances) instances=$2; shift ;;
     --gb-per-instance) gb_per_instance=$2; shift ;;
     --census-gb) census_gb=$2; shift ;;
-    --bench-records) bench_records=$2; shift ;;
-    --require-records-per-s) require_rate=$2; shift ;;
     --user) user=$2; shift ;;
     --prefix) prefix=$2; shift ;;
-    -h | --help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,/^set /{ /^set /!p; }' "$0"; exit 0 ;;
     *) echo "mm-preflight: unknown option $1" >&2; exit 64 ;;
   esac
   shift
@@ -125,48 +117,35 @@ else
   fail python3 "python3 >= 3.9 not found (got '${version:-none}')"
 fi
 
-# Check that the installed runtime exposes the mandatory WAL benchmark.
-if "$bin" --venue binance --symbol BTCUSDC wal-bench --help >/dev/null 2>&1; then
+if "$bin" --help >/dev/null 2>&1; then
   pass binaries "$bin starts"
 else
-  fail binaries "$bin cannot run wal-bench"
+  fail binaries "$bin could not start"
 fi
 
-bench=("$bin" --venue binance --symbol BTCUSDC wal-bench --dir "$state_root"
-  --records "$bench_records" --require-records-per-s "$require_rate")
-if [[ ! -x $bin ]]; then
-  fail wal-bench "benchmark binary $bin not found"
-elif [[ ! -d $state_root ]]; then
-  fail wal-bench "$state_root is missing; provision the directory for the service user"
-elif ((EUID == 0)) && ! id -u "$user" >/dev/null 2>&1; then
-  fail wal-bench "service user '$user' does not exist; provision the service account"
-elif ((EUID != 0)) && [[ ! -w $state_root ]]; then
-  fail wal-bench "$state_root is not writable by $(id -un); run this script through sudo"
+# Probe the same filesystem and user as the service.
+probe_file=(python3 -c '
+import os
+import sys
+import tempfile
+
+with tempfile.NamedTemporaryFile(prefix=".mm-preflight-", dir=sys.argv[1]) as probe:
+    probe.write(b"mm-preflight")
+    probe.flush()
+    os.fsync(probe.fileno())
+' "$state_root")
+if [[ ! -d $state_root ]]; then
+  fail state "$state_root is missing; provision the service state directory"
+elif ((EUID == 0)); then
+  if id -u "$user" >/dev/null 2>&1 && as_user "$user" "${probe_file[@]}"; then
+    pass state "$state_root is writable by $user"
+  else
+    fail state "could not write and sync a temporary file under $state_root as $user"
+  fi
+elif "${probe_file[@]}"; then
+  pass state "$state_root is writable by $(id -un)"
 else
-  if ((EUID == 0)); then
-    report=$(as_user "$user" "${bench[@]}" 2>/dev/null)
-    rc=$?
-    who=$user
-  else
-    report=$("${bench[@]}" 2>/dev/null)
-    rc=$?
-    who=$(id -un)
-  fi
-  line=$(python3 -c '
-import json, sys
-try:
-    r = json.loads(sys.stdin.readline())
-except ValueError:
-    sys.exit(0)
-l = r["commit_latency_ms"]
-print("%.0f records/s (need %s); commit p50/p99/max %.1f/%.1f/%.1f ms; %d+%d fsyncs" % (
-    r["records_per_s"], sys.argv[1], l["p50"], l["p99"], l["max"], r["fsyncs"]["evidence"], r["fsyncs"]["core"]))
-' "$require_rate" <<<"$report")
-  if ((rc == 0)); then
-    pass wal-bench "$line (as $who)"
-  else
-    fail wal-bench "as $who: ${line:-wal-bench failed (exit $rc)}"
-  fi
+  fail state "could not write and sync a temporary file under $state_root as $(id -un)"
 fi
 
 if ((failed)); then

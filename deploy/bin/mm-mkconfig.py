@@ -407,19 +407,18 @@ def check_operating_authorization(value):
 
 
 LIFECYCLE_FIELDS = {"learner_directory"}
-LIFECYCLE_OPTIONAL = {"directory", "recovery", "memory_initialization_bound"}
+LIFECYCLE_OPTIONAL = {"directory", "recovery"}
 
 
 def lifecycle_policy(policy, out):
     """The model_lifecycle policy of an instance (model_lifecycle::Policy).
 
-    The policy names the Learner's state directory and can bind external
-    deterministic bounds on omitted public history. The authorization end,
+    The policy names the Learner's state directory. The authorization end,
     local continuation evidence and operating limits live in core.mandate.
     """
     if not isinstance(policy, dict) or not LIFECYCLE_FIELDS <= set(policy) <= LIFECYCLE_FIELDS | LIFECYCLE_OPTIONAL:
         raise Refused("lifecycle policy must give learner_directory"
-                      " (optionally directory, recovery, memory_initialization_bound)")
+                      " (optionally directory, recovery)")
     directory = policy["learner_directory"]
     if not isinstance(directory, str) or not os.path.isabs(directory):
         raise Refused("lifecycle learner_directory must be an absolute path")
@@ -432,30 +431,6 @@ def lifecycle_policy(policy, out):
         ttl = recovery.get("cancel_ttl_ns") if isinstance(recovery, dict) else None
         if set(recovery) != {"cancel_ttl_ns"} or isinstance(ttl, bool) or not isinstance(ttl, int) or not 0 < ttl <= U64:
             raise Refused("lifecycle recovery requires a positive cancel_ttl_ns")
-    bound = policy.get("memory_initialization_bound")
-    if bound is not None:
-        fields = {"parameters_sha256", "evidence_sha256", "formed_from_ns", "formed_through_ns", "upper_by_decay", "absolute_tolerance_by_decay"}
-        if not isinstance(bound, dict) or set(bound) != fields:
-            raise Refused("invalid memory_initialization_bound fields")
-        for key in ("parameters_sha256", "evidence_sha256"):
-            if not isinstance(bound[key], str) or not re.fullmatch(r"[0-9a-fA-F]{64}", bound[key]):
-                raise Refused("memory_initialization_bound.%s requires a SHA-256" % key)
-        for key in ("formed_from_ns", "formed_through_ns"):
-            if type(bound[key]) is not int or not 0 <= bound[key] <= U64:
-                raise Refused("memory_initialization_bound.%s requires a u64" % key)
-        if bound["formed_from_ns"] > bound["formed_through_ns"]:
-            raise Refused("memory_initialization_bound formation interval is reversed")
-        upper = bound["upper_by_decay"]
-        if (not isinstance(upper, list) or not upper
-                or any(type(value) not in (int, float) or not 0 <= value <= sys.float_info.max
-                       or not math.isfinite(value) for value in upper)):
-            raise Refused("memory_initialization_bound.upper_by_decay requires finite nonnegative bounds")
-        tolerance = bound["absolute_tolerance_by_decay"]
-        if (not isinstance(tolerance, list) or not tolerance
-                or any(type(value) not in (int, float) or not 0 < value <= sys.float_info.max
-                       or not math.isfinite(value) for value in tolerance)
-                or len(tolerance) != len(upper)):
-            raise Refused("memory_initialization_bound.absolute_tolerance_by_decay requires positive finite bounds matching upper_by_decay")
     return json.loads(json.dumps(policy))
 
 
@@ -487,10 +462,16 @@ def public_only(c, where):
 
 def check_learning_contract(lifecycle, public):
     """The two Learner workers run in one process on one evidence source."""
+    if public is None and lifecycle is not None:
+        raise Refused("model lifecycle requires a public learning policy: the control Learner consumes the committed market law")
+    if public is None:
+        return
+    confidence = public.get("memory_residual_confidence")
+    if (isinstance(confidence, bool) or not isinstance(confidence, (int, float))
+            or not math.isfinite(confidence) or not 0 < confidence < 1):
+        raise Refused("public learning requires memory_residual_confidence in (0, 1) for the stationary residual bound")
     if lifecycle is None:
         return
-    if public is None:
-        raise Refused("model lifecycle requires a public learning policy: the control Learner consumes the committed market law")
     if not lifecycle.get("learner_directory"):
         raise Refused("public learning with a model lifecycle requires learner_directory")
     if not os.path.isabs(public.get("directory", "")):
@@ -533,9 +514,9 @@ def initial_config(policy, venue, symbol, rules, directory):
     runtime = policy["runtime"]
     allowed = {"timeout_ms", "maximum_record_bytes", "reconnects", "ping_interval_ms",
                "silence_timeout_ms", "queue_capacity", "maximum_batch_records",
-               "maximum_core_wal_bytes", "maximum_evidence_wal_bytes", "storage_budget",
-               "core_wal_segment_bytes", "evidence_wal_segment_bytes", "runlog", "alerts",
-               "evidence_wal_retained_segments", "core_wal_checkpoint", "wal_group_commit"}
+               "maximum_core_wal_bytes", "storage_budget",
+               "core_wal_segment_bytes", "runlog", "alerts",
+               "core_wal_checkpoint", "wal_group_commit"}
     if not isinstance(runtime, dict) or runtime.keys() - allowed:
         raise Refused("unexpected first-install runtime settings")
     caps = dict.fromkeys(("post_only", "cancel", "amend_loses_priority", "reduce_only_limit",
@@ -601,10 +582,9 @@ def main(argv=None):
                     help="operator-declared server clock uncertainty bound, verified at runtime")
     ap.add_argument("--exclusive-request-scopes", required=True, action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
-    ap.add_argument("--public-learning", help="public market learning policy file (observation contract and resource bounds; no economic scope). The learner-evidence process then learns the market from this instance's committed Core WAL; its directory defaults to DIR/public-learner")
+    ap.add_argument("--public-learning", help="public market learning policy file (observation contract and resource bounds; no economic scope). The learner process then learns the market from this instance's committed Core WAL; its directory defaults to DIR/public-learner")
     ap.add_argument("--public-learning-origin-ns", type=int, help="fixed time origin of the public learner's model clock (ns); required with --public-learning")
     ap.add_argument("--core-archive-max-bytes", type=int, help="limit archived Core WAL bytes (core_archive_retention). Core WAL for an authorized operating period is retained. Omit to keep every archived segment.")
-    ap.add_argument("--evidence-archive-max-bytes", type=int, help="limit archived Evidence WAL bytes (evidence_archive_retention). Omit to keep every archived segment.")
     ap.add_argument("--lifecycle", help="model_lifecycle policy file (the control Learner's state directory and warm-up trade count); the service then installs the model and control snapshot that Learner publishes from this instance's committed WAL")
     ap.add_argument("--evaluation-expires-ns", type=int, help="absolute authorization end T (ns) of the public no-send evaluation; the Learner builds its model and snapshot for this T and the terminal correction is anchored on it")
     a = ap.parse_args(argv)
@@ -702,8 +682,7 @@ def main(argv=None):
             sys.stderr.write(
                 "mm-mkconfig: public no-send lifecycle: Core authorization end T set to %d ns; "
                 "no order/exposure/exit authorization has been granted.\n" % expires)
-        for field, limit in (("core_archive_retention", a.core_archive_max_bytes),
-                             ("evidence_archive_retention", a.evidence_archive_max_bytes)):
+        for field, limit in (("core_archive_retention", a.core_archive_max_bytes),):
             if limit is not None:
                 if isinstance(limit, bool) or not 0 < limit <= U64:
                     raise Refused(f"{field}: maximum bytes must be a positive u64 integer")
@@ -734,7 +713,6 @@ def main(argv=None):
             c["core"]["requests"]["budget"]["limits"],
             a.transport_drain_ms, a.server_uncertainty_ms)
         c["core_wal"] = os.path.join(out, "core.wal")
-        c["evidence_wal"] = os.path.join(out, "evidence.wal")
         c["stop_file"] = os.path.join(out, "stop")
         if c.get("storage_budget") is not None:
             c["storage_budget"]["directory"] = out

@@ -5,10 +5,7 @@
 mod fill_learning;
 
 use super::*;
-use crate::{
-    daemon::ConfigFile,
-    learning_store::{CoreWatermark, PendingIndex, RecordBookmark, RecordReader},
-};
+use crate::daemon::ConfigFile;
 use mm_core::{
     control::{
         interval::Interval,
@@ -20,6 +17,7 @@ use mm_core::{
             CommandGeometry, CommandOperation, CommandQuote,
             ExecutionEvidence, ExecutionLaw,
             ExecutionQualification, MarketFeature, MarketLaw, MarketQualification,
+            MarketMemoryInitialization, MemoryInitializationBound, MemoryResidualMethod,
             MarketSupport, Model, Watermark,
         },
         reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
@@ -255,7 +253,7 @@ pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermark
                 (sequence, hash),
             )?;
             watermarks.public_learner =
-                Some(floor.map_or(0, |floor| sequence.min(floor.saturating_sub(1))));
+                Some(floor.map_or(0, |floor| sequence.min(floor).saturating_sub(1)));
         }
     }
     let Some(policy) = &config.model_lifecycle else {
@@ -280,10 +278,7 @@ pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermark
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    // The bound affects publication, not consumption of committed evidence.
-    let mut checkpoint_policy = policy.clone();
-    checkpoint_policy.memory_initialization_bound = None;
-    fingerprint(&("control-learner-v22", checkpoint_policy, binding))
+    fingerprint(&("control-learner-v24", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -472,9 +467,15 @@ struct ExecutionStatistics {
     attempts_total: u64,
     exposure_seconds: f64,
     tracked_orders: u64,
-    through: Option<CoreWatermark>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    learning_bookmark: Option<RecordBookmark>,
+    markouts: [MarkoutStatistics; mm_core::learning::MARKOUT_HORIZONS_S.len()],
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkoutStatistics {
+    mature: u64,
+    unavailable: u64,
+    signed_price_delta_atoms: i128,
 }
 
 impl ExecutionStatistics {
@@ -590,6 +591,27 @@ impl ExecutionStatistics {
                     && quantity < track.total_atoms
                 {
                     self.partial_fills = self.partial_fills.saturating_add(1);
+                }
+            }
+            "markout" | "markout_unavailable" => {
+                let Some(index) = mm_core::learning::MARKOUT_HORIZONS_S
+                    .iter()
+                    .position(|horizon| record["horizon_s"].as_u64() == Some(*horizon))
+                else {
+                    return;
+                };
+                let statistics = &mut self.markouts[index];
+                if let (Some(mark), Some(fill), Some(side)) = (
+                    record["mark_price_atoms"].as_i64(),
+                    record["fill_price"].as_i64(),
+                    record["side"].as_i64(),
+                ) {
+                    statistics.mature = statistics.mature.saturating_add(1);
+                    let delta = (i128::from(mark) - i128::from(fill)) * i128::from(side.signum());
+                    statistics.signed_price_delta_atoms =
+                        statistics.signed_price_delta_atoms.saturating_add(delta);
+                } else {
+                    statistics.unavailable = statistics.unavailable.saturating_add(1);
                 }
             }
             _ => {}
@@ -1377,22 +1399,18 @@ impl AttemptPublicSample {
         let operation = [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend]
             .get(usize::from(self.operation)).copied()?;
         let geometry = self.origin.command_geometry(units)?;
-        let (event, trade_lots) = match &self.public_event {
+        let event = match &self.public_event {
             AttemptPublicEvent::Trade(trade) => {
                 if trade.quantity <= 0 || trade.quantity % units.lot != 0 {
                     return None;
                 }
-                let lots = trade.quantity / units.lot;
-                let edges = kernel::TRADE_LOT_BOUNDARIES;
-                let index = edges.partition_point(|&edge| edge <= lots).checked_sub(1)?;
-                (EventTag::AggregateTrade { aggressor: trade.side },
-                    Some((edges[index], edges.get(index + 1).map(|&edge| edge - 1))))
+                EventTag::AggregateTrade { aggressor: trade.side }
             }
             AttemptPublicEvent::Touch { bid_improved: Some(up), ask_improved: None } =>
-                (EventTag::TouchShift { side: 1, up: *up }, None),
+                EventTag::TouchShift { side: 1, up: *up },
             AttemptPublicEvent::Touch { bid_improved: None, ask_improved: Some(up) } =>
-                (EventTag::TouchShift { side: -1, up: *up }, None),
-            AttemptPublicEvent::ReviewDeadline => (EventTag::Horizon, None),
+                EventTag::TouchShift { side: -1, up: *up },
+            AttemptPublicEvent::ReviewDeadline => EventTag::Horizon,
             _ => return None,
         };
         let (start_ns, end_ns) = if event == EventTag::Horizon {
@@ -1404,7 +1422,7 @@ impl AttemptPublicSample {
                 edges.get(index).copied().unwrap_or(horizon).min(horizon))
         };
         (end_ns > 0 && (event == EventTag::Horizon || start_ns < end_ns))
-            .then_some(CommandEffectKey { operation, geometry, event, start_ns, end_ns, trade_lots })
+            .then_some(CommandEffectKey { operation, geometry, event, start_ns, end_ns })
     }
 
     /// First committed decision input after the attempt. A late result says
@@ -2068,6 +2086,7 @@ struct LearnerState {
     wal_position: Option<mm_core::journal::ReadPosition>,
     statistics: MarketStatistics,
     execution: ExecutionStatistics,
+    pending_markouts: Vec<mm_core::learning::PendingMarkout>,
     fill_learning: fill_learning::FillLearning,
     attempt_public_evidence: AttemptPublicEvidence,
     windows: OperatingWindows,
@@ -2113,6 +2132,8 @@ impl LearnerState {
         let hash = mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid learner WAL hash")?;
         let position = self.position.take();
         let mut wal_position = self.wal_position.take();
+        let execution = &mut self.execution;
+        let pending_markouts = &mut self.pending_markouts;
         let statistics = &mut self.statistics;
         let windows = &mut self.windows;
         let attempt_public_evidence = &mut self.attempt_public_evidence;
@@ -2122,6 +2143,15 @@ impl LearnerState {
         let constraints = &mut self.constraints;
         let mut failure = None;
         let mut visit = |sequence: u64, hash: [u8; 32], _pos, before: &State, event: &Event, after: &State| -> Result<()> {
+            let records = mm_core::learning::records_remembering(
+                before, event, after, pending_markouts, sequence,
+            );
+            if records.iter().any(|record| record["kind"] == "learning_gap") {
+                return Err(format!("execution learning gap at Core record {sequence}"));
+            }
+            for record in &records {
+                execution.consume(record);
+            }
             attempt_public_evidence.observe(sequence, hash, before, event, after);
             fill_learning.observe(sequence, hash, before, event, after);
             inventory_exits.observe(before, after, event);
@@ -2153,6 +2183,8 @@ impl LearnerState {
                 (sequence, previous),
                 cut.sequence,
                 &mut wal_position,
+                &super::LEARNER_DECODED_EVENTS,
+                |_| true,
                 &mut visit,
             )?;
             if actual != hash {
@@ -2166,6 +2198,8 @@ impl LearnerState {
                 cut.sequence,
                 Some(hash),
                 &mut wal_position,
+                Some(&super::LEARNER_DECODED_EVENTS),
+                |_| true,
                 &mut visit,
             )?)
         };
@@ -2177,35 +2211,7 @@ impl LearnerState {
         self.position = Some((cut.sequence, hash, state));
         Ok(())
     }
-    /// Consume the Trader's learning records after the stored watermark.
-    fn consume_learning(&mut self, directory: &Path) -> Result<()> {
-        let mut reader = match (&self.execution.through, &self.execution.learning_bookmark) {
-            (Some(through), Some(bookmark)) => RecordReader::resume(directory, bookmark, through)?,
-            (None, None) => RecordReader::open(directory)?,
-            _ => return Err("learning checkpoint watermark and bookmark must be present together".into()),
-        };
-        let Some((wal_sequence, wal_hash, _)) = &self.position else {
-            return Ok(());
-        };
-        while let Some((through, records)) = reader.next_batch()? {
-            if through.sequence > *wal_sequence {
-                break;
-            }
-            if through.sequence == *wal_sequence && through.chain_hash != mm_core::journal::hex(wal_hash) {
-                return Err("learning batch differs from the Core checkpoint".into());
-            }
-            let bookmark = reader.bookmark().cloned().ok_or("learning batch lacks its bookmark")?;
-            for record in &records {
-                self.execution.consume(record);
-            }
-            self.execution.through = Some(through);
-            self.execution.learning_bookmark = Some(bookmark);
-            if self.execution.through.as_ref().is_some_and(|cut| cut.sequence == *wal_sequence) {
-                return Ok(());
-            }
-        }
-        Err("published learning evidence has not reached the verified Core cut".into())
-    }
+
 }
 
 // ---------------------------------------------------------------- model and snapshot
@@ -2213,7 +2219,11 @@ impl LearnerState {
 fn market_law(
     candidate: &super::public_learner::MarketCandidate,
     imbalance_levels: usize,
-    policy: &Policy,
+    previous: Option<&MarketLaw>,
+    memory_initialization: Option<MarketMemoryInitialization>,
+    through: &Watermark,
+    residual_confidence: f64,
+    formed_ns: u64,
 ) -> Result<MarketLaw> {
     let qualification = candidate.prospective.as_ref().map(|p| MarketQualification {
         records: p.records,
@@ -2230,7 +2240,7 @@ fn market_law(
             chain_sha256: p.scored_through.chain_hash.clone(),
         },
     });
-    let law = MarketLaw {
+    let mut law = MarketLaw {
         time_origin_ns: candidate.time_origin_ns,
         instrument: candidate.instrument.clone(),
         parameters: candidate.parameters.clone(),
@@ -2244,12 +2254,177 @@ fn market_law(
             chain_sha256: candidate.trained_through.chain_hash.clone(),
         },
         qualification,
-        memory_initialization_bound: policy.memory_initialization_bound.as_ref()
-            .filter(|proof| proof.parameters_sha256 == candidate.parameters_sha256)
-            .cloned(),
+        memory_initialization,
+        memory_initialization_bound: None,
     };
+    if previous.is_some_and(|previous| law.shares_memory_basis(previous)) {
+        law.memory_initialization_bound = previous.and_then(|previous| previous.memory_initialization_bound.clone());
+    }
+    if law.memory_initialization_bound.is_none() {
+        law.memory_initialization_bound = Some(stationary_memory_bound(
+            &law, through, residual_confidence, formed_ns,
+        )?);
+    }
     law.validate()?;
     Ok(law)
+}
+
+fn stationary_memory_bound(
+    law: &MarketLaw,
+    through: &Watermark,
+    confidence: f64,
+    formed_ns: u64,
+) -> Result<MemoryInitializationBound> {
+    if !(confidence.is_finite() && confidence > 0.0 && confidence < 1.0) {
+        return Err("invalid stationary memory residual confidence".into());
+    }
+    let branching = law.parameters.integrated()?;
+    let (rho, witness) = mm_core::joint::numeric::stability_certificate(
+        &branching, 0.0, 10_000,
+    )?;
+    let baseline_scale = law.parameters.channels.iter().zip(&witness)
+        .map(|(channel, weight)| (channel.cap / weight).next_up())
+        .fold(0.0f64, f64::max);
+    let witness_mass = witness.iter().try_fold(0.0f64, |sum, weight| {
+        let total = (sum + weight).next_up();
+        total.is_finite().then_some(total).ok_or("stationary Hawkes witness mass overflow")
+    })?;
+    let subcritical_gap = (1.0 - rho).next_down();
+    if !baseline_scale.is_finite() || subcritical_gap <= 0.0 {
+        return Err("stationary Hawkes residual is not finitely bounded".into());
+    }
+    let stationary_rate = ((baseline_scale * witness_mass).next_up() / subcritical_gap).next_up();
+    let failure_probability = (1.0 - confidence).next_down();
+    let coordinate_count = law.parameters.beta.len() as f64;
+    // Each event adds beta * g(mark) to h, so integrating the decayed
+    // contribution beta * exp(-beta * age) gives at most one event-rate unit.
+    let upper_by_decay = law.parameters.beta.iter().map(|_| {
+        let upper = ((stationary_rate * coordinate_count).next_up() / failure_probability).next_up();
+        if !upper.is_finite() || upper < 0.0 {
+            return Err("stationary Hawkes residual bound overflow".into());
+        }
+        Ok(upper)
+    }).collect::<Result<Vec<_>>>()?;
+    let through = through.clone();
+    let evidence_sha256 = fingerprint(&(
+        "memory-residual-bound-v3",
+        MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+        &law.parameters_sha256,
+        &through,
+        formed_ns,
+        formed_ns,
+        confidence,
+        &upper_by_decay,
+    ))?;
+    Ok(MemoryInitializationBound {
+        evidence_sha256,
+        assumption_parameters_sha256: law.parameters_sha256.clone(),
+        through,
+        formed_from_ns: formed_ns,
+        formed_through_ns: formed_ns,
+        upper_by_decay,
+        confidence,
+        method: MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+    })
+}
+
+fn reconstruct_market_memory(
+    config: &ConfigFile,
+    law: &MarketLaw,
+    through: &Watermark,
+) -> Result<MarketMemoryInitialization> {
+    let chain_hash = mm_core::journal::parse_hex(&through.chain_sha256)
+        .ok_or("invalid market memory reconstruction watermark")?;
+    let lot = config.binding.contract.units().lot;
+    if lot <= 0 {
+        return Err("invalid contract lot for market memory reconstruction".into());
+    }
+    let mut memory = mm_core::joint::hawkes::Memory::empty(&law.parameters, 0.0)?;
+    let mut trades = 0u64;
+    let mut last_trade_receive_ns = None;
+    let mut last_recovery_ns = None;
+    let mut position = None;
+    let state = Engine::inspect_history_through_bookmarks(
+        &config.core_wal,
+        config.maximum_record_bytes,
+        through.sequence,
+        Some(chain_hash),
+        &mut position,
+        None,
+        |event| matches!(event, Event::MarketRecovered { .. } | Event::EvidenceApplied { .. }),
+        |_, _, _, before, event, after| {
+            if let Event::MarketRecovered { now_ns } = event {
+                if *now_ns < law.time_origin_ns {
+                    return Ok(());
+                }
+                memory = mm_core::joint::hawkes::Memory::empty(
+                    &law.parameters,
+                    law.model_time(*now_ns)?,
+                )?;
+                trades = 0;
+                last_trade_receive_ns = None;
+                last_recovery_ns = Some(*now_ns);
+                return Ok(());
+            }
+            let Event::EvidenceApplied { frame, .. } = event else {
+                return Ok(());
+            };
+            let Some(trade) = frame.joint_aggregate_trade()? else {
+                return Ok(());
+            };
+            if before.last_public_trade.as_ref().is_some_and(|previous| {
+                previous.trade_id == trade.trade_id
+            }) || after.last_public_trade.as_ref().is_none_or(|accepted| {
+                accepted.trade_id != trade.trade_id
+            }) {
+                return Ok(());
+            }
+            if trade.receive_ns < law.time_origin_ns {
+                return Ok(());
+            }
+            if trade.quantity <= 0 || trade.quantity % lot != 0 {
+                return Err("historical public trade is outside the lot lattice".into());
+            }
+            memory.advance(&law.parameters, law.model_time(trade.receive_ns)?)?;
+            let channel = law.channel_for_aggressor(trade.side)?;
+            memory.excite(
+                &law.parameters,
+                channel,
+                &mm_core::joint::hawkes::Mark {
+                    quantity: trade.quantity / lot,
+                    offset: 0,
+                },
+            )?;
+            trades = trades.checked_add(1).ok_or("market memory trade count overflow")?;
+            last_trade_receive_ns = Some(trade.receive_ns);
+            Ok(())
+        },
+    )?;
+    if state.model_unavailable.is_some() {
+        return Err("causal history unavailable: market observation has not recovered".into());
+    }
+    let formed_ns = state.clock_ns.max(law.time_origin_ns);
+    memory.advance(&law.parameters, law.model_time(formed_ns)?)?;
+    let evidence_sha256 = fingerprint(&(
+        "market-memory-core-wal-replay-v2",
+        through,
+        law.time_origin_ns,
+        &law.parameters_sha256,
+        formed_ns,
+        last_recovery_ns,
+        &memory.h,
+        trades,
+        last_trade_receive_ns,
+    ))?;
+    Ok(MarketMemoryInitialization {
+        evidence_sha256,
+        through: through.clone(),
+        formed_ns,
+        last_recovery_ns,
+        memory_h: memory.h,
+        trades,
+        last_trade_receive_ns,
+    })
 }
 
 #[derive(Serialize)]
@@ -2258,6 +2433,8 @@ struct Status<'a> {
     wal_sequence: Option<u64>,
     law_sha256: Option<&'a str>,
     execution_fills: u64,
+    pending_markouts: usize,
+    markouts: &'a [MarkoutStatistics],
     execution_latency_samples: usize,
     cancel_confirmation_samples: usize,
     amend_confirmation_samples: usize,
@@ -2325,13 +2502,11 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     let contract_sha256 = fingerprint(&config.binding.contract)?;
     let authorization_sha256 = fingerprint(&config.core.mandate)?;
     let mut current = LearnerState::restore(directory, &contract)?;
-    let index = crate::daemon::state_dir(config).join("learning");
     let units = *config.binding.contract.units();
     let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
     let progress = |learner: &LearnerState| {
         let sequence = learner.position.as_ref().map_or(0, |(sequence, _, _)| *sequence);
-        let learning = learner.execution.through.as_ref().map_or(0, |cut| cut.sequence);
-        (sequence, learning, learner.wal_position)
+        (sequence, learner.wal_position)
     };
     let mut saved_progress = progress(&current);
     let mut previous_progress = saved_progress;
@@ -2348,12 +2523,55 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         let committed = super::public_learner::Committed::read(public).ok();
         let candidate = committed.as_ref().and_then(|c| c.incumbent());
         if let Some(candidate) = candidate {
-            let needs_model = model.as_ref().is_none_or(|(m, _)| m.market.parameters_sha256 != candidate.parameters_sha256);
+            let needs_model = model.as_ref().is_none_or(|(m, _)| {
+                m.market.parameters_sha256 != candidate.parameters_sha256
+                    || current.position.as_ref().is_some_and(|(sequence, _, state)| {
+                        state.model.is_none()
+                            && (m.built_through.sequence != *sequence
+                                || m.market.memory_initialization.as_ref().is_some_and(|initialization| {
+                                    initialization.through.sequence != *sequence
+                                }))
+                    })
+            });
             if needs_model {
                 let built = (|| -> Result<Model> {
-                    let market = market_law(candidate, public.imbalance_levels, policy)?;
-                    let (seq, hash) = current.position.as_ref().map(|p| (p.0, mm_core::journal::hex(&p.1))).unwrap_or((0, "0".repeat(64)));
-                    let through = Watermark { sequence: seq, chain_sha256: hash };
+                    let previous_market = model.as_ref().map(|(m, _)| &m.market)
+                        .or_else(|| last_publication.as_ref().map(|publication| &publication.model.market));
+                    let (seq, hash, state) = current.position.as_ref()
+                        .ok_or("market candidate lacks a verified Core cut")?;
+                    let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
+                    let mut market = market_law(
+                        candidate, public.imbalance_levels, previous_market, None, &through,
+                        public.memory_residual_confidence, state.clock_ns.max(candidate.time_origin_ns),
+                    )?;
+                    let reusable_initialization = previous_market
+                        .filter(|previous| previous.shares_memory_basis(&market))
+                        .and_then(|previous| previous.memory_initialization.as_ref())
+                        .filter(|initialization| initialization.through == through)
+                        .cloned();
+                    let initialization = match reusable_initialization {
+                        Some(initialization) => Some(initialization),
+                        None => match reconstruct_market_memory(config, &market, &through) {
+                            Ok(initialization) => Some(initialization),
+                            Err(reason) if reason.starts_with("causal history unavailable:") => {
+                                current.last_refusal = Some(format!("memory history: {reason}"));
+                                None
+                            }
+                            Err(reason) => return Err(reason),
+                        },
+                    };
+                    market.memory_initialization = initialization;
+                    if market.memory_initialization.as_ref().is_none_or(|initialization| {
+                        initialization.last_recovery_ns.is_some()
+                    }) {
+                        market.memory_initialization_bound = stationary_memory_bound(
+                            &market,
+                            &through,
+                            public.memory_residual_confidence,
+                            state.clock_ns.max(candidate.time_origin_ns),
+                        ).ok();
+                    }
+                    market.validate()?;
                     let execution = current.execution.law(&current.statistics, &market.parameters_sha256, through.clone(), None, Vec::new())?;
                     let expires_ns = config.core.mandate.expires_ns.ok_or("mandate lacks the authorization end T")?;
                     let m = Model::new(contract_sha256.clone(), market, execution, public.support.clone(), expires_ns, through);
@@ -2369,21 +2587,18 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 }
             }
         }
-        // Follow the Trader's committed cut.
-        if let Some(cut) = PendingIndex::published_cut(&index)? {
+        if let Some(cut) = CoreWatermark::read(config)? {
+            if let Some((sequence, hash, _)) = &current.position
+                && (*sequence > cut.sequence
+                    || (*sequence == cut.sequence && mm_core::journal::hex(hash) != cut.chain_hash))
+            {
+                return Err("control Learner checkpoint disagrees with the committed Core cut".into());
+            }
             if current.position.as_ref().is_none_or(|p| p.0 < cut.sequence) {
                 let law_sha256 = candidate.map(|candidate| candidate.parameters_sha256.as_str())
                     .or_else(|| model.as_ref().map(|(m, _)| m.market.parameters_sha256.as_str()));
-                if let Err(reason) = current.advance(config, &cut, law_sha256, authorization, money_scale) {
-                    current.last_refusal = Some(format!("advance: {reason}"));
-                }
-            }
-        }
-        if current.position.as_ref().is_some_and(|(sequence, _, _)| {
-            current.execution.through.as_ref().is_none_or(|through| through.sequence < *sequence)
-        }) {
-            if let Err(reason) = current.consume_learning(&index) {
-                current.last_refusal = Some(format!("learning records: {reason}"));
+                // A failed visit must never publish or checkpoint partial statistics.
+                current.advance(config, &cut, law_sha256, authorization, money_scale)?;
             }
         }
         // Publish the model (with the current execution law) and the snapshot.
@@ -2451,35 +2666,62 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     sequence: *seq,
                     chain_sha256: mm_core::journal::hex(hash),
                 };
-                let constraints = current.constraints.clone().unwrap_or(OperatingConstraints {
-                    running_risk: authorization.initial_risk_multiplier,
-                    resources: vec![0.0; RESOURCE_DIMENSIONS.len()],
-                });
-                let operating_risk_status = state.operating_risk_status(now_ns);
-                let statistical_until =
-                    ControlSnapshot::statistical_valid_until(m, continuation, now_ns);
-                let eligibility = OperatingEligibility {
-                    statistical_scope_valid: statistical_until.is_some(),
-                    operating_budget_valid: current.windows.budget_valid(authorization),
-                    model_risk_valid: operating_risk_status.refusal().is_none(),
-                    operating_risk_status,
-                    constraint_infeasible: false,
-                };
-                let valid_until_ns = statistical_until
-                    .unwrap_or_else(|| m.expires_ns.min(continuation.valid_until_ns));
-                let refresh = last_snapshot.is_none_or(|previous| {
-                    previous.authorization_sha256 != authorization_sha256
-                        || (now_ns > previous.published_at_ns
-                            && (previous.eligibility != eligibility
-                                || previous.constraints != constraints
-                                || &previous.continuation != continuation
-                                || previous.valid_until_ns != valid_until_ns))
-                });
-                let inventory_values = if refresh && m.evidence_covered_by(&evidence_through) {
-                    if let Some(prior) = last_snapshot.filter(|prior| &prior.continuation == continuation) {
-                        Some(prior.inventory_values.clone())
+                if let Some(constraints) = current.constraints.clone() {
+                    let operating_risk_status = state.operating_risk_status(now_ns);
+                    let statistical_until =
+                        ControlSnapshot::statistical_valid_until(m, continuation, now_ns);
+                    let eligibility = OperatingEligibility {
+                        statistical_scope_valid: statistical_until.is_some(),
+                        operating_budget_valid: current.windows.budget_valid(authorization),
+                        model_risk_valid: operating_risk_status.refusal().is_none(),
+                        operating_risk_status,
+                        constraint_infeasible: false,
+                    };
+                    let evidence_until_ns = statistical_until
+                        .unwrap_or_else(|| m.expires_ns.min(continuation.valid_until_ns))
+                        .min(continuation.operating_end_ns);
+                    let refresh_ns = ((authorization.review_seconds * 1e9).ceil() as u64).max(1);
+                    let valid_until_ns = evidence_until_ns.min(now_ns.saturating_add(refresh_ns));
+                    let refresh = last_snapshot.is_none_or(|previous| {
+                        previous.authorization_sha256 != authorization_sha256
+                            || (now_ns > previous.published_at_ns
+                                && (previous.eligibility != eligibility
+                                    || previous.constraints != constraints
+                                    || &previous.continuation != continuation
+                                    || previous.valid_until_ns > evidence_until_ns
+                                    || now_ns >= previous.valid_until_ns))
+                    });
+                    let solve_slot = if refresh && m.evidence_covered_by(&evidence_through) {
+                        match super::LEARNER_NUMERICAL_WORK.try_lock() {
+                            Ok(slot) => Some(slot),
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                if last_snapshot.is_some_and(|previous| {
+                                    previous.eligibility != eligibility
+                                        || previous.constraints != constraints
+                                        || &previous.continuation != continuation
+                                        || previous.authorization_sha256 != authorization_sha256
+                                        || previous.valid_until_ns <= now_ns
+                                        || previous.valid_until_ns > evidence_until_ns
+                                }) {
+                                    snapshot = None;
+                                }
+                                None
+                            }
+                            Err(std::sync::TryLockError::Poisoned(_)) => {
+                                return Err("Learner numerical work lock poisoned".into());
+                            }
+                        }
                     } else {
-                        match continuation.inventory_policy.solve(continuation.maximum_remaining_seconds) {
+                        None
+                    };
+                    let inventory_values = if let Some(_slot) = solve_slot {
+                        match state.solve_inventory_reference(
+                            now_ns, m, continuation, &constraints, authorization.review_seconds,
+                            valid_until_ns,
+                        ).and_then(|(values, actions)| {
+                            continuation.validate_inventory_reference(&values)?;
+                            Ok((values, actions))
+                        }) {
                             Ok(values) => Some(values),
                             Err(reason) => {
                                 snapshot = None;
@@ -2487,31 +2729,44 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                                 None
                             }
                         }
+                    } else {
+                        None
+                    };
+                    if let Some((inventory_values, inventory_actions)) = inventory_values {
+                        snapshot = Some(ControlSnapshot {
+                            sha256_cache: Default::default(),
+                            schema_version: SNAPSHOT_SCHEMA_VERSION,
+                            model_sha256: sha.clone(),
+                            authorization_sha256: authorization_sha256.clone(),
+                            published_at_ns: now_ns,
+                            valid_until_ns,
+                            expires_ns: m.expires_ns,
+                            evidence_through: evidence_through.clone(),
+                            review_seconds: authorization.review_seconds,
+                            continuation: continuation.clone(),
+                            inventory_values,
+                            inventory_actions,
+                            constraints,
+                            eligibility,
+                        });
+                    }
+                    if let Some(candidate) = snapshot.as_ref() {
+                        let coverage = state.check_inventory_funding(m, candidate, now_ns).and_then(|()| state.inventory_lattice(
+                            now_ns, m.support.maximum_inventory_lots, continuation.maximum_gross_lots,
+                        )).and_then(|lattice| candidate.inventory_values.require_lattice_coverage(&lattice));
+                        if let Err(reason) = coverage {
+                            snapshot = None;
+                            current.last_refusal = Some(format!("inventory lattice: {reason}"));
+                        }
+                    }
+                    if snapshot.is_some() {
+                        current.last_refusal = eligibility.refusal().map(str::to_owned);
+                    } else if !m.evidence_covered_by(&evidence_through) {
+                        current.last_refusal = Some("Unknown: the local operating evidence cut does not cover the model evidence".into());
                     }
                 } else {
-                    None
-                };
-                if let Some(inventory_values) = inventory_values {
-                    snapshot = Some(ControlSnapshot {
-                        sha256_cache: Default::default(),
-                        schema_version: SNAPSHOT_SCHEMA_VERSION,
-                        model_sha256: sha.clone(),
-                        authorization_sha256: authorization_sha256.clone(),
-                        published_at_ns: now_ns,
-                        valid_until_ns,
-                        expires_ns: m.expires_ns,
-                        evidence_through,
-                        review_seconds: authorization.review_seconds,
-                        continuation: continuation.clone(),
-                        inventory_values,
-                        constraints,
-                        eligibility,
-                    });
-                }
-                if snapshot.is_some() {
-                    current.last_refusal = eligibility.refusal().map(str::to_owned);
-                } else if !m.evidence_covered_by(&evidence_through) {
-                    current.last_refusal = Some("Unknown: the local operating evidence cut does not cover the model evidence".into());
+                    snapshot = None;
+                    current.last_refusal = Some("Unknown: operating constraint prices have no committed evidence".into());
                 }
             } else {
                 snapshot = None;
@@ -2538,17 +2793,21 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             });
         }
         let current_progress = progress(&current);
-        let (sequence, learned, position) = current_progress;
-        let (saved_sequence, _, saved_position) = saved_progress;
+        let (sequence, position) = current_progress;
+        let (saved_sequence, saved_position) = saved_progress;
         let wal_budget_reached = (checkpoint_records > 0
             && sequence.saturating_sub(saved_sequence) >= checkpoint_records)
             || position.zip(saved_position).is_some_and(|(position, saved)| {
                 position.checkpoint_due_after(saved, checkpoint_bytes)
             });
-        let settled = learned == sequence && current_progress == previous_progress;
-        if current_progress != saved_progress && (saved_sequence == 0 || wal_budget_reached || settled) {
-            current.save(directory, &contract)?;
-            saved_progress = current_progress;
+        let settled = current_progress == previous_progress;
+        let required_save = saved_sequence == 0 || wal_budget_reached;
+        if current_progress != saved_progress && (required_save || settled) {
+            let slot = super::try_learner_work()?;
+            if required_save || slot.is_some() {
+                current.save(directory, &contract)?;
+                saved_progress = current_progress;
+            }
         }
         previous_progress = current_progress;
         let scope = config.core.mandate.identification.as_ref();
@@ -2593,6 +2852,8 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 wal_sequence: current.position.as_ref().map(|p| p.0),
                 law_sha256: current.statistics.law_sha256.as_deref(),
                 execution_fills: current.execution.fills,
+                pending_markouts: current.pending_markouts.len(),
+                markouts: &current.execution.markouts,
                 execution_latency_samples: current.execution.timed_post_confirmations.len(),
                 cancel_confirmation_samples: current.execution.timed_cancel_confirmations.len(),
                 amend_confirmation_samples: current.execution.timed_amend_confirmations.len(),

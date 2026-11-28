@@ -8,7 +8,6 @@ pub mod auth;
 pub mod execution;
 pub mod fees;
 pub mod instrument;
-pub mod learning_store;
 pub mod market;
 pub mod network;
 pub mod outcome;
@@ -171,9 +170,7 @@ pub mod watchdog;
 
 pub mod broker;
 
-pub mod wal_bench;
 
-pub mod evidence_report;
 /// The Trader's model lifecycle: install the model and control snapshot the
 /// independent control Learner publishes; retire and recover epochs.
 pub mod model_lifecycle;

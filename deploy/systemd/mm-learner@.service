@@ -1,4 +1,4 @@
-# Learning Core of one instance: the `learner-evidence` entry of the same
+# Learning Core of one instance: the `learner` entry of the same
 # config. Two workers in one process read the Trader's committed Core WAL:
 # the public market Learner keeps the QR-Hawkes law (public-committed.json)
 # and the control Learner calibrates the execution law and qualifies finite
@@ -33,7 +33,7 @@ Group=mm
 EnvironmentFile=/etc/mm/%i.env
 UnsetEnvironment=BINANCE_API_KEY BINANCE_API_SECRET
 Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_LEARNER_POLL_S=30
-ExecStart=/bin/sh -c 'exec "$MM_BIN" --venue "$VENUE" --environment "${ENVIRONMENT:-live}" --symbol "$SYMBOL" learner-evidence --config "$MM_STATE_ROOT/%i/config.json" --poll-seconds "$MM_LEARNER_POLL_S"'
+ExecStart=/bin/sh -c 'exec "$MM_BIN" --venue "$VENUE" --environment "${ENVIRONMENT:-live}" --symbol "$SYMBOL" learner --config "$MM_STATE_ROOT/%i/config.json" --poll-seconds "$MM_LEARNER_POLL_S"'
 KillMode=control-group
 TimeoutStopSec=30
 # Its checkpoint is durable before the Trader archives what it covers: a

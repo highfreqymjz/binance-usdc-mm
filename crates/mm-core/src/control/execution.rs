@@ -28,6 +28,9 @@ pub struct OrderBelief {
     /// The order is confirmed resting at the venue (a placement that is
     /// still pending or unknown is reachable exposure, not a resting quote).
     pub resting: bool,
+    /// First local confirmation of this resting generation.
+    #[serde(default)]
+    pub confirmed_resting_since_ns: Option<u64>,
     /// A cancel or amendment of this order is unresolved.
     pub command_pending: bool,
     pub reduce_only: bool,
@@ -119,6 +122,13 @@ impl ExecutionBelief {
             // A covered depth update supplies a displayed-queue range.
             // The public book cannot identify the order's exact priority.
             let ahead = displayed.map(|lots| Interval::new(0.0, lots as f64)).transpose()?;
+            let confirmed_resting_since_ns = if fact.resting {
+                Some(self.orders.get(&key)
+                    .and_then(|prior| prior.confirmed_resting_since_ns)
+                    .unwrap_or(now_ns))
+            } else {
+                None
+            };
             self.orders.insert(
                 key,
                 OrderBelief {
@@ -130,6 +140,7 @@ impl ExecutionBelief {
                     queue_ahead_lots: ahead,
                     filled_lots: fact.filled_atoms / lot,
                     resting: fact.resting,
+                    confirmed_resting_since_ns,
                     command_pending: fact.command_pending,
                     reduce_only: fact.reduce_only,
                 },

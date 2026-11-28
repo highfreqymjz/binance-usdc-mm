@@ -27,7 +27,6 @@ dir=$root/$instance
 config=$dir/config.json
 emergency=$dir/emergency
 core_wal=$emergency/core.wal
-evidence_wal=$emergency/evidence.wal
 
 if [[ ! -f $config ]]; then
   echo "mm-watchdog-run: $config is missing" >&2
@@ -85,7 +84,6 @@ set +e
 "$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
   watchdog --config "$config" --approved-config-sha256 "$approved_config_sha" \
   --emergency-wal "$core_wal" \
-  --emergency-evidence "$evidence_wal" \
   ${args[@]+"${args[@]}"} >"$dir/watchdog-report.new" &
 child=$!
 # The launcher remains MAINPID so it can retain the final report. Forward

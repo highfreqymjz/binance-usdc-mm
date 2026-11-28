@@ -1,5 +1,11 @@
 # 配置与证据来源
 
+## 系统清理原则
+
+新路径接管并通过恢复、核账与学习验证后，一并删除退役的实现、旧格式读写器、兼容分支、命令、配置、部署引用、专用测试及操作说明。生产只接受当前格式。释放旧数据前，先核对权威事实、未决义务及消费水位已完整交接。
+
+本项目服务于单人维护、单交易对、双核服务器上的盈利型做市系统。每项复杂度都按三点判断：是否影响真实盈利能力，是否可能造成资金损失、重复下单或无法恢复真实仓位，是否影响模型依据真实数据持续自适应。三项均不受影响的功能应删除或合并。保留最小可靠的权威事实、未决义务、唯一账务入账、学习增量和恢复状态；优先消除重复持久化、重复归档认证、重复诊断、配置与入口。迁移必须先切换并核实实际消费者，不得削弱风险保护或未经授权开启真实交易。历史运行证据保持原样。
+
 正式生成器只结合经营授权、交易所实际规则、主机资源与具备来源的实时学习状态。账户来源与运行模式独立：公共 Shadow 只有公共行情，账户 Shadow 使用经授权的真实只读账户；未取得的实际账户、费率及保证金事实保留 Unknown，不伪造账户账本。正式经济资格与发送隔离见[最终设计](FINAL_SYSTEM_DESIGN.md) §7、§11。动作规模和档数来自真实合法离散域、支持域与账户资源，由控制器在线构造。
 
 | 来源 | 最终字段及责任 |
@@ -17,10 +23,12 @@
 
 `core.mandate.operating.local_continuation` 引用经授权的联合包络证据。证据身份 `evidence_sha256` 和 `market_parameters_sha256` 使用 SHA-256 十六进制字符串。 `operating_end_ns` 与授权 T 一致，`valid_from_ns` 和 `valid_until_ns` 指定有效单调时钟域。`maximum_remaining_seconds`、`maximum_gross_lots` 及已安装市场模型的支持决定局部评价范围。`mark_variance_ticks2_per_second` 是条件方差率区间。
 
-`inventory_policy` 提供冻结参考续策的库存生成元输入。`states` 按真实有符号 `lots` 严格递增，每个状态给出转移 `jumps`（`target_lots`、`rate_per_second`）、流量向量 `rate` 和终端处置向量 `disposal`。授权同时绑定 `maximum_step_seconds`、`poisson_tail_tolerance`、`maximum_solver_work` 和冻结及降维误差向量 `model_error`。Learner 求值并在快照发布库存续值区间。离散 Funding 路径仍需有效的现金流覆盖证据。
+Learner 从共享执行模型构造库存生成元与经营流量。授权的 `inventory_boundary` 包含按有符号 `lots` 严格递增的 `terminal`，每项含 `lots` 和终端处置向量 `disposal`。授权同时绑定 `maximum_step_seconds`、`poisson_tail_tolerance`、`maximum_solver_work`、`time_value_tolerance`、Funding 结算表 `funding` 和冻结及降维误差向量 `model_error`。Learner 求值并在快照发布库存续值区间。Funding 结算表须由有效的现金流覆盖证据支持。 `time_value_tolerance` 每个分量必须是 `[0, 正有限数]`，单位与对应奖励分量一致。求解器使用短段均匀化与仿射算子平方传播，按经济容差发布节点和开区间包络。`funding` 每项给出 `settlement_ns`、`remaining_seconds` 和按 `terminal` 顺序排列的 `cash_by_state`。下一时点及现金包络须通过当前官方预测校验，确切结算节点采用结算后价值，首步结算奖励计一次。
 
-`resting_bid` 和 `resting_ask` 提供扣除库存续值后的每 lot 订单残余，字段为 `per_second`、`before_end_jumps` 和 `disposal`。`maker_notional`、`profit`、`running_risk` 及按 `venue_requests`、`capital_money_seconds` 排列的 `resources` 均使用 `{lower, upper}` 区间。`pending_command` 和 `uncovered_command` 给出整条命令路径的回报界，排除当前初始请求。缺少适用证据、库存格外后继或求解超预算时，普通经济评价为 Unknown。
+`resting_orders` 提供扣除库存续值后的整笔订单残余包络。`resting_inventory_reference` 声明这些残余证据覆盖的库存续值向量区间，须包含发布表的所有库存节点和时间区间。没有在簿订单证据时该字段可为 `null`。每条证据以 `side`、`price_ticks`、切点评估的队前量 `ahead_lots` 区间，包含两端的 `minimum_remaining_lots`、`maximum_remaining_lots`，以及 `minimum_observed_age_ns`、`maximum_observed_age_ns` 匹配，向量字段为 `per_second`、`before_end_jumps` 和 `disposal`。向量必须按同一参考续策覆盖证据域内的后续队列演变及联合订单影响，且各订单贡献之和须包络联合残余。年龄以本地首次确认当前代际已挂单为起点，部分成交保留该时钟，新报价与改单的新代际以零开始。证据须包络切点之后的年龄演变以及实际生效时钟未被完全观测的误差。非零剩余量的整个可达范围都要有覆盖。`maker_notional`、`profit`、`running_risk` 及按 `venue_requests`、`capital_money_seconds` 排列的 `resources` 均使用 `{lower, upper}` 区间。`pending_command` 和 `uncovered_command` 给出整条命令路径的回报界，排除当前初始请求。 `pending_execution_effect` 使用相同奖励向量，认证完整联合未决执行系统相对降维核的整段有符号差，须共同覆盖 Keep 与所有获准单命令候选及其域内成交耦合、Funding 和退出。存在未决义务时，缺少此证据的候选记录 Unknown 原因，其他候选继续按各自覆盖与硬风险评价。缺少适用证据、库存格外后继或求解超预算时，普通经济评价为 Unknown。
 
+
+报价尺寸和 FIFO 价值面直接从当前执行模型的有效成交校准单元推导。成交单元的条件几何必须覆盖当前队列与市场特征，单元的校准数量上限提供可截断的共享服务量支持。授权续值不再重复声明 `side`、`price_ticks`、`ahead_lots` 与 `maximum_lots` 组成的静态 `shared_quote_service` 域。报价面的 `reference_fifo_value` 合并已生效报价的预期净成交、库存边际前缀、队列条件残余及初始请求成本。有曲面证据的价量目标进入经济差分，报价面上界非正的新挂直接排除。发送新挂要求报价面及实际切换收益的下界均严格为正。改单报价面以移除旧代际为参考，实际经济差分以带旧队列的 Keep 为基准，并另算命令竞态和切换净收益。存在可分配的未决义务时，`pending_quote_effect` 须提供把全部在途义务还原后，目标已生效与其缺席参考之间相对收益的有符号修正。它与约束价格共用奖励向量。只有这项证据和 `pending_execution_effect` 均覆盖，报价才可进入比较。同一未决身份继续禁止普通撤改冲突。
 
 普通增险的经营资格由快照资格四项共同确定：统计适用域（市场律已合格且执行律已识别）、经营预算（最近完成窗口未连续低于底线）、独立的有限期模型风险评估与快照有效性。当前缺少条件财富界，损失触及概率为 Unknown，模型风险资格关闭。独立硬风控继续处理敞口、压力风险和保护义务。默认授权不允许用累计盈余补贴完整条件经济价值为负的独立交易。单步奖励向量、续策价值、终端修正和乘子共同评价当前主动集，分值下界超过基准上界才选中。
 
@@ -34,7 +42,7 @@
 
 固定授权资本上限与专用账户动态资本授权必须明确区分；后者只在明确授权的账户和范围内使用实时权益，外部注资须重新核验权限及参考权益。亏损预算的权益锚及已消耗亏损在授权期内不随报价或 Funding 重设。分别核算交易所实际保证金、未反映在途义务、手续费及独立保守风险储备；禁止重复扣减。现有持仓加双边未结量的算法是保守储备，未经实际规则核验不得称为交易所精确保证金公式。
 
-预热、校准和真实自身订单反馈是必需的生产输入。统计初始约束影子价格来源、更新公式、前瞻评分和证据缺口必须可追溯；参数有效性和动作资格不得以固定预热分钟数、默认成交概率或硬编码损失概率替代。持久统计、参数及待成熟标签不属于应删除的回放数据。
+预热、校准和真实自身订单反馈是必需的生产输入。`public_learning.memory_residual_confidence` 必须声明联合记忆残差界的置信水平。该界以缺失历史来自平稳次临界 Hawkes 主导过程为统计假设，配置和证据都须保留这一来源。统计初始约束影子价格来源、更新公式、前瞻评分和证据缺口必须可追溯；参数有效性和动作资格不得以固定预热分钟数或默认成交概率替代。持久统计、参数及待成熟标签不属于应删除的回放数据。
 
 ## 新增输入的责任来源
 

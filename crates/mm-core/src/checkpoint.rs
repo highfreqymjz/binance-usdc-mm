@@ -33,7 +33,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"BMMCKP01";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Larger checkpoint files are refused before they are read.
 pub const MAXIMUM_BYTES: u64 = 1 << 30;
 
@@ -59,28 +59,10 @@ pub struct Header {
     pub requests_ready: [bool; 2],
     /// Required current state schema; no absent-field historical decoding.
     pub state_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) learning: Option<LearningCheckpoint>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LearningCheckpoint {
-    pub derivation: u32,
-    pub position: crate::journal::ReadPosition,
-    pub pending: Vec<crate::learning::PendingMarkout>,
-}
-
-impl LearningCheckpoint {
-    pub(crate) const DERIVATION: u32 = 1;
-}
-
-impl Header {
-    pub(crate) fn has_current_learning(&self) -> bool {
-        self.learning
-            .as_ref()
-            .is_some_and(|learning| learning.derivation == LearningCheckpoint::DERIVATION)
-    }
+    /// Frame bookmark for incremental recovery. Seed checkpoints created by
+    /// watchdog takeover are anchored by the destination segment header.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) wal_position: Option<crate::journal::ReadPosition>,
 }
 /// Why a checkpoint cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,15 +164,11 @@ pub fn list(journal: &Path) -> Result<Vec<(u64, PathBuf)>> {
 
 /// Serialize `state` as the checkpoint after record `sequence` with frame
 /// hash `chain_hash`. Refused unless the bytes decode back to the same state.
-pub fn encode(state: &State, sequence: u64, chain_hash: [u8; 32]) -> Result<Vec<u8>> {
-    encode_with_learning(state, sequence, chain_hash, None)
-}
-
-pub(crate) fn encode_with_learning(
+pub fn encode(
     state: &State,
     sequence: u64,
     chain_hash: [u8; 32],
-    learning: Option<LearningCheckpoint>,
+    wal_position: Option<crate::journal::ReadPosition>,
 ) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(state).map_err(err)?;
     let header = Header {
@@ -202,7 +180,7 @@ pub(crate) fn encode_with_learning(
         state_sha256: hex(&Sha256::digest(&body)),
         requests_ready: ready(state),
         state_version: crate::engine::STATE_VERSION,
-        learning,
+        wal_position,
     };
     let head = serde_json::to_vec(&header).map_err(err)?;
     let mut bytes = Vec::with_capacity(body.len() + head.len() + 44);
@@ -286,8 +264,33 @@ fn parse_state(header: &Header, body: &[u8]) -> std::result::Result<State, Refus
     };
     let opening_anchor = state.operating_opening.as_ref()
         .and_then(|opening| opening.wal_anchor.as_ref());
-    if opening_anchor.is_some_and(|anchor| !valid_operating_anchor(anchor)) {
+    if state.operating_opening.is_some() && opening_anchor.is_none_or(|anchor| !valid_operating_anchor(anchor)) {
         return Err(invalid("checkpoint operating opening disagrees with its WAL anchor"));
+    }
+    let in_operating_range = |sequence: u64| {
+        opening_anchor.is_some_and(|anchor| sequence > anchor.sequence)
+            && sequence <= header.sequence
+    };
+    let projection = &state.operating_ledger;
+    if let Some(closing) = &projection.closing
+        && (closing.wal_anchor.as_ref().is_none_or(|anchor| {
+            !valid_operating_anchor(anchor)
+                || opening_anchor.is_none_or(|opening| anchor.sequence <= opening.sequence)
+        }) || state.operating_opening.as_ref().is_none_or(|opening| {
+            closing.completed_ns <= opening.completed_ns
+        }))
+    {
+        return Err(invalid("checkpoint operating close disagrees with its opening or WAL anchor"));
+    }
+    let in_operating_range = |sequence| {
+        in_operating_range(sequence)
+            && projection.closing.as_ref().and_then(|cut| cut.wal_anchor.as_ref())
+                .is_none_or(|anchor| sequence <= anchor.sequence)
+    };
+    if projection.bookings.keys().any(|sequence| !in_operating_range(*sequence))
+        || projection.first_unprojected_sequence.is_some_and(|sequence| !in_operating_range(sequence))
+    {
+        return Err(invalid("checkpoint financial projection lies outside its operating WAL range"));
     }
     // Anything the state does not deserialize faithfully shows up here.
     if serde_json::to_vec(&state).map_err(|e| invalid(&err(e)))? != body

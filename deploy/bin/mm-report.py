@@ -6,8 +6,9 @@ usage: mm-report.py RUN_DIR [--bin exchange-connectors] [--out DIR] [--pack]
 Reads (never writes) RUN_DIR: config.json, runlog/, both alerts files, report.json,
 the WAL files' sizes and archive/. Writes DIR/summary.md and DIR/summary.json
 (DIR defaults to ./mm-report-<run>-<UTC time>). With --bin it also runs the
-binary's offline, read-only `wal-verify` (core WAL) and `evidence-report`
-(evidence WAL) and merges their JSON. With --pack it writes DIR.tar.gz holding
+binary's offline, read-only `wal-verify` on Core WAL and includes its result.
+Connection, book and latency diagnostics are drawn from the retained runlog.
+With --pack it writes DIR.tar.gz holding
 only the two summaries, the runlog files and the active and previous alerts: no WAL bytes.
 
 Exit code: 0; 2 when a --bin tool reported failure (the summaries are still
@@ -229,9 +230,6 @@ def runlog_summary(directory, loaded=None):
             "records_per_s_median": round(statistics.median(rates), 1),
             "records_per_s_max": round(max(rates), 1),
         }
-    starts = [e for e in events if e.get("reason") == "process_start"]
-    out["process_starts"] = [{"wall_ms": e.get("wall_ms"), "mono_ns": e.get("mono_ns"),
-                              "resume": (e.get("values") or {}).get("resume")} for e in starts]
     return out
 
 
@@ -264,7 +262,6 @@ def allocated_bytes(directory):
 
 def storage(run, config):
     core = config.get("core_wal") or os.path.join(run, "core.wal")
-    evidence = config.get("evidence_wal") or os.path.join(run, "evidence.wal")
 
     def journal(path):
         return [path] + [p for p in glob.glob(path + ".seg*") if re.search(r"\.seg\d{6,}$", p)]
@@ -282,23 +279,17 @@ def storage(run, config):
             return []
 
     core_archive = existing_archive(core)
-    evidence_archive = existing_archive(evidence)
-    archive = set(core_archive) | set(evidence_archive)
+    archive = set(core_archive)
     alerts = ((config.get("alerts") or {}).get("file")) or os.path.join(run, "alerts.jsonl")
     runlog = ((config.get("runlog") or {}).get("directory")) or os.path.join(run, "runlog")
     out = {
         "core_wal_bytes": size(journal(core)),
-        "evidence_wal_bytes": size(journal(evidence)),
         "checkpoint_bytes": size(glob.glob(core + ".ckpt*")),
         "core_archive_bytes": size(core_archive),
-        "evidence_archive_bytes": size(evidence_archive),
         "archive_bytes": size(archive),
         "archive_files": len(archive),
-        "archive_compressed_files": len([p for p in archive if re.search(r"\.seg[0-9]{6,}\.", p)]),
-        "learning_bytes": size(glob.glob(os.path.join(os.path.dirname(core), "learning", "*"))),
         "alerts_bytes": size([alerts, alerts + ".previous"]),
-        "incident_bytes": size(glob.glob(os.path.join(runlog, "incident-*.json"))
-                               + glob.glob(os.path.join(runlog, "incident-*.json.after.ndjson"))),
+        "runlog_bytes": size(glob.glob(os.path.join(runlog, "runlog-*.ndjson"))),
         "quarantine_files": len(glob.glob(os.path.join(os.path.dirname(core), "quarantine", "*"))),
     }
     budget = config.get("storage_budget") or {}
@@ -367,14 +358,9 @@ def verdict(s):
             reasons.append("failures %d" % last["failures"])
         if last.get("repaired_tails"):
             reasons.append("repaired WAL tails %d" % len(last["repaired_tails"]))
-    for name in ("wal_verify", "evidence_report"):
-        t = s.get(name)
-        if t is not None and t.get("exit_code") != 0:
-            reasons.append("%s failed (exit %s)" % (name, t.get("exit_code")))
-    ev = (s.get("evidence_report") or {}).get("report") or {}
-    gaps = (ev.get("book") or {}).get("gaps")
-    if gaps:
-        reasons.append("book sequence gaps %d" % gaps)
+    verification = s.get("wal_verify")
+    if verification is not None and verification.get("exit_code") != 0:
+        reasons.append("wal-verify failed (exit %s)" % verification.get("exit_code"))
     runtime = s.get("runtime") or {}
     if not runtime.get("status_available"):
         reasons.append("status.json unavailable")
@@ -459,23 +445,19 @@ def markdown(s):
     lines += ["", "## 告警", "", "按类别：%s；计划外 %d 条。" % (json.dumps(a["by_kind"], ensure_ascii=False), a["unexpected"])]
     if s.get("last_report"):
         lines += ["", "## 最后一次运行报告（report.json）", "", "```", json.dumps(s["last_report"], ensure_ascii=False), "```"]
-    for name, title in (("wal_verify", "wal-verify（core WAL）"), ("evidence_report", "evidence-report（evidence WAL）")):
-        t = s.get(name)
-        if t is None:
-            continue
-        lines += ["", "## " + title, "", "退出码 %s。" % t.get("exit_code")]
-        rep = t.get("report") or {}
-        if name == "evidence_report" and rep.get("summary"):
-            lines += ["```"] + rep["summary"] + ["```"]
-        elif rep:
-            lines += ["```", json.dumps({k: rep[k] for k in list(rep)[:12]}, ensure_ascii=False)[:3000], "```"]
+    verification = s.get("wal_verify")
+    if verification is not None:
+        lines += ["", "## wal-verify（Core WAL）", "", "退出码 %s。" % verification.get("exit_code")]
+        report = verification.get("report") or {}
+        if report:
+            lines += ["```", json.dumps(report, ensure_ascii=False)[:3000], "```"]
     return "\n".join(lines) + "\n"
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("run_dir")
-    ap.add_argument("--bin", help="exchange-connectors binary: also run wal-verify and evidence-report")
+    ap.add_argument("--bin", help="exchange-connectors binary: also run wal-verify on Core WAL")
     ap.add_argument("--out")
     ap.add_argument("--pack", action="store_true", help="also write OUT.tar.gz (summaries, runlog, alerts)")
     a = ap.parse_args(argv)
@@ -524,18 +506,8 @@ def main(argv=None):
     failed = False
     if a.bin:
         core = config.get("core_wal") or os.path.join(run, "core.wal")
-        evidence = config.get("evidence_wal") or os.path.join(run, "evidence.wal")
         s["wal_verify"] = run_tool(a.bin, ident, ["wal-verify", "--wal", core])
-        s["evidence_report"] = run_tool(a.bin, ident, ["evidence-report", "--wal", evidence])
-        failed = any(s[k]["exit_code"] != 0 for k in ("wal_verify", "evidence_report"))
-        # One process, one run of the receive clock: the start's wall time
-        # turns exchange-minus-receive into an absolute delay estimate.
-        ev = s["evidence_report"].get("report") or {}
-        starts = s["runlog"]["process_starts"]
-        offset = ((ev.get("exchange_time") or {}).get("offset_ms") or {}).get("p50")
-        if len(starts) == 1 and offset is not None and (ev.get("exchange_time") or {}).get("runs") == 1:
-            st = starts[0]
-            s["evidence_report"]["latency_p50_ms_estimate"] = round(st["wall_ms"] - st["mono_ns"] / 1e6 - offset, 1)
+        failed = s["wal_verify"]["exit_code"] != 0
     s["verdict"] = verdict(s)
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "summary.json"), "w") as f:

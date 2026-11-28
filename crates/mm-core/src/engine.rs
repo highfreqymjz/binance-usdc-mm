@@ -19,16 +19,16 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 117;
+pub const STATE_VERSION: u32 = 123;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -180,7 +180,7 @@ impl AccountMargin {
     ) -> Result<()> {
         let reachable = reachable_atoms.saturating_abs();
         let margin = contract.required_margin(contract.notional(price, reachable)?)?;
-        let added = reachable.saturating_sub(self.held_atoms);
+        let added = reachable.saturating_sub(self.held_atoms).max(0);
         let added_margin = if added == 0 {
             0
         } else {
@@ -223,6 +223,8 @@ pub struct Intent {
     pub receipt: Option<Receipt>,
     pub request_serial: Option<u64>,
     pub previous_price: Option<i64>,
+    #[serde(default)]
+    pub economic_cancel_filled: Option<i64>,
 }
 fn required_attempted_ns<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -268,6 +270,9 @@ pub struct DecisionRecord {
     pub send_authorized: bool,
     /// Fingerprint of the order and command facts at the decision.
     pub execution_signature: String,
+    /// Fingerprint of the market and account facts relevant to quote valuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub economic_observation: Option<String>,
 }
 impl DecisionRecord {
     pub fn sha256(&self) -> Result<String> {
@@ -705,16 +710,10 @@ pub enum Event {
         expires_ns: u64,
     },
     Restart,
-    /// After a `Restart`: the previous run of a service without account
-    /// access stopped cleanly (its evidence WAL ends with a clean stop
-    /// record, `evidence_sequence`), so its `shutdown_requested` halt is not
-    /// an incident. Refused unless that halt is latched and the kernel holds
-    /// no exposure at all: flat, every order terminal, no command waiting,
-    /// prepared, attempted or unknown. A service with account access clears
-    /// it only through a complete reconciliation (`ClearTrip`).
-    ClearCleanShutdown {
-        evidence_sequence: u64,
-    },
+    /// Final durable result after workers stop and Core records are committed.
+    ServiceStopped { clean: bool },
+    /// Clear the expected shutdown halt using the immediately preceding run.
+    ClearCleanShutdown { stop_sequence: u64 },
     /// The service's monotonic clock and the wall clock diverged (the host
     /// slept, or the process was suspended or stalled): time passed that
     /// the kernel clock did not see. Derived health is dropped, the position
@@ -771,9 +770,6 @@ pub struct VenueSweep {
     pub open_algo_orders: Option<u64>,
     pub algo_checked_ns: Option<u64>,
 }
-/// Learning evidence held between drains (`Engine::take_learning`).
-const LEARNING_OUTBOX: usize = 65_536;
-pub const LEARNING_EVIDENCE_HALT: &str = "learning_evidence_unavailable";
 #[derive(Debug, Clone, Default)]
 struct PendingCommandIndex {
     ids: imbl::OrdSet<u64>,
@@ -853,6 +849,12 @@ impl OwnDisplayedIndex {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
+    /// Cleared by every subsequent mutation, including restart.
+    #[serde(deserialize_with = "required_option")]
+    pub service_stop: Option<ServiceStop>,
+    /// Consumed from the final record of the preceding run by Restart.
+    #[serde(deserialize_with = "required_option")]
+    pub previous_service_stop: Option<ServiceStop>,
     pub source_epochs: BTreeMap<String, u64>,
     pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
     #[serde(deserialize_with = "required_option")]
@@ -949,6 +951,7 @@ pub struct State {
     pub recovery: Option<crate::recovery::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating_opening: Option<OperatingOpening>,
+    pub operating_ledger: crate::operating_ledger::OperatingLedger,
     pub transport_evidence: BTreeMap<u64, String>,
     pub requests: crate::request_budget::ManagedRequests,
     #[serde(deserialize_with = "required_option")]
@@ -970,6 +973,13 @@ pub struct State {
 }
 /// The authorized opening cut and its transfer-adjusted equity in 10^-18
 /// settlement units. Subsequent reconciliations cannot reset this basis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceStop {
+    pub sequence: u64,
+    pub clean: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingOpening {
@@ -1232,6 +1242,8 @@ impl State {
             .checked_mul(1_000_000)
             .ok_or("protective cancel lifetime overflow")?;
         Ok(Self {
+            service_stop: None,
+            previous_service_stop: None,
             source_epochs: BTreeMap::new(),
             public_sources: BTreeMap::new(),
             funding_forecast: None,
@@ -1278,6 +1290,7 @@ impl State {
             source_receive_ns: BTreeMap::new(),
             recovery: None,
             operating_opening: None,
+            operating_ledger: Default::default(),
             transport_evidence: BTreeMap::new(),
             requests,
             last_public_trade: None,
@@ -1590,7 +1603,7 @@ impl State {
     pub(crate) fn check_prefix_exposure(&self, mark: i64) -> Result<(i64, i64)> {
         let mandate = &self.config.mandate;
         let active = self.active_orders();
-        if active.len() > self.config.maximum_orders {
+        if active.len().max(self.execution_obligations()?.len()) > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
         }
         let (low, high) = self.reachable_inventory()?;
@@ -1610,8 +1623,53 @@ impl State {
         Ok((low, high))
     }
 
+    /// All executable passive obligations, including commands waiting for
+    /// dependencies. Amend generations are alternatives for one order, so
+    /// reserve the largest residual and every old/prospective price.
+    fn execution_obligations(&self) -> Result<BTreeMap<u64, OwnDisplay>> {
+        let mut obligations = BTreeMap::new();
+        for (&id, _) in self.active_orders() {
+            if let Some(display) = self.own_displayed_contribution(id)? { obligations.insert(id, display); }
+        }
+        for (_, intent) in self.pending_commands() {
+            match &intent.command.action {
+                Action::Post { key, side, price, lots } if !self.orders.contains_key(&key.id) => {
+                    let (price, quantity) = self.units(*price, *lots)?;
+                    obligations.insert(key.id, OwnDisplay {
+                        side: i64::from(*side), prices: vec![price], size: i128::from(quantity),
+                    });
+                }
+                Action::Amend { key, price, total_lots, .. } => {
+                    let managed = self.orders.get(&key.id).ok_or("pending amendment lacks an order")?;
+                    if managed.order.terminal { continue; }
+                    let (price, total) = self.units(*price, *total_lots)?;
+                    let residual = total.checked_sub(managed.order.filled).ok_or("pending residual overflow")?.max(0);
+                    let display = obligations.entry(key.id).or_insert_with(|| OwnDisplay {
+                        side: managed.order.side, prices: vec![managed.price], size: 0,
+                    });
+                    display.size = display.size.max(i128::from(residual));
+                    if !display.prices.contains(&price) { display.prices.push(price); }
+                    if let Some(previous) = intent.previous_price {
+                        if !display.prices.contains(&previous) { display.prices.push(previous); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(obligations)
+    }
+
     fn reachable_inventory(&self) -> Result<(i64, i64)> {
-        let [buy, sell] = self.own_displayed_index()?.remaining_by_side;
+        self.reachable_inventory_from(&self.execution_obligations()?)
+    }
+
+    fn reachable_inventory_from(&self, obligations: &BTreeMap<u64, OwnDisplay>) -> Result<(i64, i64)> {
+        let mut buy = 0i128;
+        let mut sell = 0i128;
+        for display in obligations.values() {
+            let total = if display.side > 0 { &mut buy } else { &mut sell };
+            *total = total.checked_add(display.size).ok_or("exposure overflow")?;
+        }
         let position = i128::from(self.ledger.position);
         let low = i64::try_from(position.checked_sub(sell).ok_or("exposure overflow")?)
             .map_err(|_| "exposure overflow")?;
@@ -1620,31 +1678,277 @@ impl State {
         Ok((low, high))
     }
 
-    fn funded_margin(&self, health: &AccountHealth, now: u64) -> Result<AccountMargin> {
+    /// Inventory lattice for the Learner's frozen account cut. The legal
+    /// domain for an individual quote is checked separately at its price.
+    pub fn inventory_lattice(
+        &self,
+        now_ns: u64,
+        maximum_inventory_lots: i64,
+        maximum_gross_lots: u32,
+    ) -> Result<std::ops::RangeInclusive<i64>> {
+        self.check_risk_horizon(now_ns)?;
+        if !self.position_confirmed || self.unsettled_terminal_ids().iter().any(|id| {
+            self.orders.get(id).is_none_or(|managed| {
+                let report = &self.terminal_reports[id];
+                report.order.generation != managed.generation
+                    || report.filled.saturating_sub(managed.order.filled) > managed.order.remaining_bound()
+            })
+        }) {
+            return Err("Unknown: inventory lattice requires confirmed inventory and bounded execution obligations".into());
+        }
+        let mandate = &self.config.mandate;
+        let contract = &self.config.contract;
+        let lot = contract.units().lot;
+        let (low, high) = self.reachable_inventory()?;
+        if lot <= 0 || low % lot != 0 || high % lot != 0 || self.ledger.position % lot != 0 {
+            return Err("Unknown: account obligations outside the inventory lot lattice".into());
+        }
+        let (margin, price) = self.direct_post_margin(now_ns)?
+            .ok_or("Unknown: inventory lattice requires a reconciled private account")?;
+        let price = self.own_displayed_bounds()?.keys().map(|&(_, open_price)| open_price)
+            .fold(price, i64::max);
+        let outstanding = high.checked_sub(low).ok_or("inventory obligation overflow")? / lot;
+        let fixed_gross = mandate.max_gross_quantity_atoms.fixed();
+        let gross_cap = fixed_gross
+            .map_or(i64::from(maximum_gross_lots), |atoms| (atoms / lot).min(i64::from(maximum_gross_lots)));
+        let net_cap = mandate.max_absolute_quantity_atoms
+            .map_or(maximum_inventory_lots, |atoms| (atoms / lot).min(maximum_inventory_lots));
+        if net_cap < 0 || gross_cap < 0 {
+            return Err("invalid inventory lattice support".into());
+        }
+        let funded_gross = fixed_gross.is_none();
+        let capacity = net_cap.min(gross_cap.saturating_sub(outstanding).max(0))
+            .min(i64::MAX / lot - outstanding);
+        let (mut funded, mut upper) = (0, capacity);
+        while funded < upper {
+            let middle = upper - (upper - funded) / 2;
+            let quantity = (middle + if funded_gross { outstanding } else { 0 }) * lot;
+            if margin.check(contract, price, quantity).is_ok() {
+                funded = middle;
+            } else {
+                upper = middle - 1;
+            }
+        }
+        // Retain actual and still executable obligations even after funding
+        // shrinks, including the interval between the position and flat.
+        let minimum = (low / lot).min(if mandate.allows_side(-1) { -funded } else { 0 });
+        let maximum = (high / lot).max(if mandate.allows_side(1) { funded } else { 0 });
+        if minimum < -maximum_inventory_lots || maximum > maximum_inventory_lots {
+            return Err("Unknown: live inventory obligations exceed model support".into());
+        }
+        Ok(minimum..=maximum)
+    }
+
+    /// Enumerate the common quote geometry before applying lot-specific gates.
+    fn inventory_reference_candidates(
+        &self,
+        mut inputs: ControlInputs<'_>,
+        model: &Model,
+        lattice: &std::ops::RangeInclusive<i64>,
+        continuation: &crate::control::snapshot::LocalContinuation,
+    ) -> Result<Vec<crate::control::select::Candidate>> {
+        // The actual-cut caps do not apply at another inventory coordinate.
+        // Each quote is gated below using its own price and reachable domain.
+        let max = model.support.maximum_order_lots
+            .min(lattice.end().saturating_sub(*lattice.start()))
+            .min(inputs.contract.limits.max_quantity / inputs.lot_atoms)
+            .min(i64::from(continuation.maximum_gross_lots));
+        inputs.bid_lots = self.config.mandate.allows_side(1).then_some(max);
+        inputs.ask_lots = self.config.mandate.allows_side(-1).then_some(max);
+        // Actual obligations still constrain the quote gate below. They are
+        // not incumbents of the reference policy defined solely over lots.
+        inputs.orders.clear();
+        inputs.cancel_allowed = false;
+        inputs.amend_allowed = false;
+        let candidates = crate::control::select::active_set(&inputs, model)?;
+        Ok(candidates.into_iter().filter(|candidate| {
+            candidate.requests <= inputs.request_headroom
+                && matches!(candidate.plan.commands.as_slice(), [command]
+                    if matches!(command.action, Action::Post { .. }))
+        }).collect())
+    }
+
+    /// Build and value a frozen reference strategy on the Learner's account cut.
+    pub fn solve_inventory_reference(
+        &self,
+        now_ns: u64,
+        model: &Model,
+        continuation: &crate::control::snapshot::LocalContinuation,
+        constraints: &crate::control::reward::OperatingConstraints,
+        review_seconds: f64,
+        certified_until_ns: u64,
+    ) -> Result<(crate::control::inventory::InventoryValues, Vec<Option<crate::control::inventory::ReferenceQuote>>)> {
+        self.check_model_contract(model)?;
+        self.check_model_available()?;
+        let installed = self.model.as_ref().ok_or("Unknown: reference inventory has no installed model")?;
+        if !model.market.shares_memory_basis(&installed.market) {
+            return Err("Unknown: candidate model needs a new market memory epoch".into());
+        }
+        let mut market = self.market.clone().ok_or("Unknown: reference inventory lacks market state")?;
+        if let Some(reason) = &market.degraded {
+            return Err(format!("Unknown: reference inventory lacks covered market memory: {reason}"));
+        }
+        let own = self.own_displayed_index()?;
+        market.observe_book(
+            &model.market, &self.book, &own.totals,
+            self.reference_imbalance(now_ns, model.support.maximum_market_age_ns),
+        )?;
+        let inputs = self.control_inputs_for_model(model, &market, now_ns, false)?;
+        let lattice = self.inventory_lattice(
+            now_ns, model.support.maximum_inventory_lots, continuation.maximum_gross_lots,
+        )?;
+        if certified_until_ns <= now_ns || certified_until_ns > continuation.operating_end_ns {
+            return Err("invalid inventory reference certification window".into());
+        }
+        let remaining = crate::control::interval::Interval::new(
+            (continuation.operating_end_ns - certified_until_ns) as f64 / 1e9,
+            (continuation.operating_end_ns - now_ns) as f64 / 1e9,
+        )?;
+        let horizon = review_seconds.min(remaining.upper);
+        let contract = &self.config.contract;
+        let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
+        let settlement = &continuation.inventory_boundary;
+        let mut work = settlement.maximum_solver_work;
+        let count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
+            .map_err(|_| "inventory lattice exceeds solver budget")?;
+        work = work.checked_sub(count).ok_or("inventory lattice exceeds solver budget")?;
+        let candidates = self.inventory_reference_candidates(inputs.clone(), model, &lattice, continuation)?;
+        let obligations = self.execution_obligations()?;
+        let reachable = self.reachable_inventory_from(&obligations)?;
+        let (base_margin, base_worst_price) = self.direct_post_margin_from(now_ns, &obligations)?
+            .ok_or("Unknown: reference quote requires reconciled account margin")?;
+        let quote_checks = count.checked_mul(candidates.len()).ok_or("inventory quote work overflow")?;
+        work = work.checked_sub(quote_checks).ok_or("inventory quote checks exceed solver budget")?;
+        let mut states = Vec::with_capacity(count);
+        let mut alternatives = Vec::with_capacity(count);
+        let mut reference_evaluator = None;
+        let mark = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("reference mark overflow")?;
+        let worst_open_price = obligations.values()
+            .flat_map(|order| order.prices.iter().copied()).fold(mark.max(base_worst_price), i64::max);
+        for lots in lattice.clone() {
+            let index = settlement.terminal.binary_search_by_key(&lots, |state| state.lots)
+                .map_err(|_| "Unknown: terminal disposal does not cover the reference lattice")?;
+            let legal_quotes = candidates.iter().filter(|candidate| {
+                self.check_inventory_reference_quote(
+                    model, now_ns, &lattice, lots, continuation.maximum_gross_lots,
+                    &obligations, reachable, base_margin, base_worst_price,
+                    &candidate.plan.commands[0].action,
+                ).is_ok()
+            }).collect::<Vec<_>>();
+            let worst_price = legal_quotes.iter().filter_map(|candidate| candidate.plan.commands.first())
+                .try_fold(worst_open_price, |worst, command| -> Result<i64> {
+                    let Some((_, ticks)) = self.quote_side_price(&command.action)? else { return Ok(worst) };
+                    let price = ticks.checked_mul(inputs.tick_atoms).ok_or("reference quote price overflow")?;
+                    Ok(worst.max(price))
+                })?;
+            let waiting_quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
+                .map_err(|_| "reference waiting exposure overflow")?;
+            let command_quantity = i64::from(continuation.maximum_gross_lots).checked_mul(inputs.lot_atoms)
+                .ok_or("reference command exposure overflow")?;
+            let waiting_capital = contract.required_margin(contract.notional(mark, waiting_quantity)?)?
+                as f64 / money_scale;
+            let command_capital = contract.required_margin(contract.notional(worst_price, command_quantity)?)?
+                as f64 / money_scale;
+            let (waiting, choices) = crate::control::select::inventory_reference_rows(
+                &inputs, model, continuation, &lattice, lots, &legal_quotes, horizon, waiting_capital,
+                command_capital, &settlement.terminal[index].disposal, &mut reference_evaluator, &mut work,
+            )?;
+            states.push(waiting);
+            alternatives.push(choices);
+        }
+        let policy = settlement.on_lattice(&lattice, states, &mut work)?;
+        let (policy, values) = policy.solve_reference(
+            continuation.maximum_remaining_seconds, remaining, alternatives, constraints, &mut work,
+        )?;
+        let actions = policy.reference_actions();
+        Ok((values, actions))
+    }
+
+    /// Check one passive reference quote at a counterfactual lot coordinate
+    /// on the frozen account cut, retaining all executable order obligations.
+    fn check_inventory_reference_quote(
+        &self,
+        model: &Model,
+        now_ns: u64,
+        lattice: &std::ops::RangeInclusive<i64>,
+        inventory_lots: i64,
+        maximum_gross_lots: u32,
+        obligations: &BTreeMap<u64, OwnDisplay>,
+        reachable: (i64, i64),
+        base_margin: AccountMargin,
+        base_worst_price: i64,
+        action: &Action,
+    ) -> Result<()> {
+        if !lattice.contains(&inventory_lots) {
+            return Err("reference quote origin outside inventory lattice".into());
+        }
+        let contract = &self.config.contract;
+        let mandate = &self.config.mandate;
+        let lot = contract.units().lot;
+        if lot <= 0 {
+            return Err("invalid reference quote lot size".into());
+        }
+        let position = inventory_lots.checked_mul(lot).ok_or("reference inventory overflow")?;
+        let Action::Post { key, side, price, lots } = action else {
+            return Err("expected a new passive reference quote".into());
+        };
+        if !contract.capabilities.post_only || self.orders.contains_key(&key.id)
+            || obligations.contains_key(&key.id) || !matches!(*side, -1 | 1)
+        {
+            return Err("invalid reference post".into());
+        }
+        let side = i64::from(*side);
+        let (price, additional) = self.units(*price, *lots)?;
+        contract.limits.check(price, additional, false)?;
+        self.quote_gate_for_model(action, now_ns, Some(model))?;
+        if obligations.len().max(self.active_orders().len()).saturating_add(1)
+            > self.config.maximum_orders
+        {
+            return Err("reference quote exceeds active order capacity".into());
+        }
+        let (actual_low, actual_high) = reachable;
+        let shift = i128::from(position) - i128::from(self.ledger.position);
+        let low = i64::try_from(i128::from(actual_low) + shift - if side < 0 { i128::from(additional) } else { 0 })
+            .map_err(|_| "reference low exposure overflow")?;
+        let high = i64::try_from(i128::from(actual_high) + shift + if side > 0 { i128::from(additional) } else { 0 })
+            .map_err(|_| "reference high exposure overflow")?;
+        mandate.exposure(low, high)?;
+        if low % lot != 0 || high % lot != 0 || !lattice.contains(&(low / lot)) || !lattice.contains(&(high / lot)) {
+            return Err("reference quote successor outside inventory lattice".into());
+        }
+        let gross = i128::from(high) - i128::from(low) + i128::from(position).abs();
+        if gross > i128::from(maximum_gross_lots) * i128::from(lot)
+            || mandate.max_gross_quantity_atoms.fixed().is_some_and(|limit| gross > i128::from(limit))
+            || matches!(mandate.max_gross_quantity_atoms, crate::risk::GrossQuantityLimit::Unauthorized)
+        {
+            return Err("reference quote exceeds authorized gross exposure".into());
+        }
+        let quantity = mandate.max_gross_quantity_atoms.funding_quantity(position, low, high)?;
+        let mut margin = base_margin;
+        margin.reserve_fee(contract.execution_fee_reserve(price, additional, false, now_ns)?)?;
+        margin.check(contract, price.max(base_worst_price), quantity)
+    }
+
+    fn funded_margin_from(
+        &self,
+        health: &AccountHealth,
+        now: u64,
+        obligations: &BTreeMap<u64, OwnDisplay>,
+    ) -> Result<AccountMargin> {
         let contract = &self.config.contract;
         let mut margin =
             AccountMargin::at_position(health, self.ledger.position, &self.config.mandate);
-        for (&id, managed) in self.active_orders() {
-            // Passive fills take their resting price. A sell IOC may execute
-            // above its limit, and a market order has no limit on either side.
-            let price = if managed.reduce_only {
-                match self.commands.get(&id).map(|intent| &intent.command.action) {
-                    Some(Action::Reduce {
-                        side: 1,
-                        limit: Some(_),
-                        ..
-                    }) => managed.price,
-                    _ => contract.limits.max_price,
-                }
-            } else {
-                managed.price
-            };
-            let fee = contract.execution_fee_reserve(
-                price,
-                managed.order.remaining_bound(),
-                managed.reduce_only,
-                now,
-            )?;
+        for (&id, display) in obligations {
+            let reduce_only = self.orders.get(&id).is_some_and(|order| order.reduce_only);
+            let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
+            let mut fee = 0;
+            for &open_price in &display.prices {
+                let mut price = open_price;
+                if reduce_only && !matches!(self.commands.get(&id).map(|intent| &intent.command.action),
+                    Some(Action::Reduce { side: 1, limit: Some(_), .. }))
+                { price = contract.limits.max_price; }
+                fee = fee.max(contract.execution_fee_reserve(price, quantity, reduce_only, now)?);
+            }
             margin.reserve_fee(fee)?;
         }
         Ok(margin)
@@ -1656,11 +1960,21 @@ impl State {
         if self.health.is_none() {
             return Ok(None);
         }
+        let obligations = self.execution_obligations()?;
+        self.direct_post_margin_from(now, &obligations)
+    }
+
+    fn direct_post_margin_from(
+        &self,
+        now: u64,
+        obligations: &BTreeMap<u64, OwnDisplay>,
+    ) -> Result<Option<(AccountMargin, i64)>> {
+        if self.health.is_none() {
+            return Ok(None);
+        }
         let health = self.marked(self.reconciled(now)?)?;
-        let margin = self.funded_margin(&health, now)?;
-        let worst_price = self
-            .active_orders()
-            .map(|(_, order)| order.price)
+        let margin = self.funded_margin_from(&health, now, obligations)?;
+        let worst_price = obligations.values().flat_map(|order| order.prices.iter().copied())
             .fold(health.mark_price, i64::max);
         Ok(Some((margin, worst_price)))
     }
@@ -1669,13 +1983,13 @@ impl State {
         self.check_risk_horizon(now)?;
         let h = self.marked(self.healthy(now)?)?;
         let (low, high) = self.check_prefix_exposure(h.mark_price)?;
-        let active = self.active_orders().map(|(_, order)| order);
+        let obligations = self.execution_obligations()?;
         let quantity = self
             .config
             .mandate
             .max_gross_quantity_atoms
             .funding_quantity(self.ledger.position, low, high)?;
-        let price = active.map(|o| o.price).fold(h.mark_price, i64::max);
+        let price = obligations.values().flat_map(|order| order.prices.iter().copied()).fold(h.mark_price, i64::max);
         let position_notional = self.config.contract.notional(
             h.mark_price,
             self.ledger
@@ -1683,7 +1997,7 @@ impl State {
                 .checked_abs()
                 .ok_or("position overflow")?,
         )?;
-        self.funded_margin(&h, now)?
+        self.funded_margin_from(&h, now, &obligations)?
             .check(&self.config.contract, price, quantity)?;
         let (own, needed) = self.position_margin(&h, position_notional)?;
         if own < needed {
@@ -1729,10 +2043,7 @@ impl State {
         if !self.position_confirmed || self.has_unsettled_terminal_reports()
             || self.safety.health.is_none()
             || self.ledger.missing_fees() != 0
-            || self.pending_commands().any(|(_, intent)| {
-                intent.status == CommandStatus::Waiting
-                    && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
-            })
+
         {
             return Err("operating stress requires reconciled inventory, orders and fees".into());
         }
@@ -1750,17 +2061,15 @@ impl State {
         let mut gross = held;
         let mut loss = held_loss;
         let mut margin_price = upper_mark;
-        for (&id, order) in self.active_orders() {
-            let Some(display) = self.own_displayed_contribution(id)? else {
-                continue;
-            };
-            if order.reduce_only {
+        let obligations = self.execution_obligations()?;
+        for (&id, display) in &obligations {
+            if self.orders.get(&id).is_some_and(|order| order.reduce_only) {
                 return Err("operating stress requires priced passive obligations".into());
             }
             let quantity = i64::try_from(display.size).map_err(|_| "stress quantity overflow")?;
             gross = gross.checked_add(quantity).ok_or("stress quantity overflow")?;
             let mut order_loss = 0;
-            for price in display.prices {
+            for &price in &display.prices {
                 margin_price = margin_price.max(price);
                 let adverse = if display.side > 0 {
                     price.saturating_sub(lower_mark)
@@ -1793,7 +2102,7 @@ impl State {
             .funding_quantity(self.ledger.position, low_inventory, high_inventory)?;
         let held_notional = contract.notional(upper_mark, held)?;
         let (equity, required) = self.position_margin(&health, held_notional)?;
-        let mut funding = self.funded_margin(&health, now)?;
+        let mut funding = self.funded_margin_from(&health, now, &obligations)?;
         funding.reserve_fee(loss)?;
         Ok(loss <= stress.maximum_incremental_loss_product_atoms
             && stressed_wealth >= mandate.protected_product_atoms
@@ -1890,6 +2199,7 @@ impl State {
                     receipt: None,
                     request_serial: None,
                     previous_price: None,
+                    economic_cancel_filled: None,
                 },
             );
         }
@@ -2121,11 +2431,7 @@ impl State {
     }
     /// The model's calibrated market support (final design §14.3): a post or
     /// amend outside it is `OutOfDomain`.
-    fn support_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
-        let model = self
-            .model
-            .as_ref()
-            .ok_or("OutOfDomain: no installed model declares a support")?;
+    fn support_gate(&self, model: &Model, action: &Action, now_ns: u64) -> Result<()> {
         let support = &model.support;
         let (kind, lots) = match action {
             Action::Post { lots, .. } => ("post", *lots),
@@ -2188,8 +2494,18 @@ impl State {
     /// `identification_only`: the active set is the identification set
     /// (final design §11), ranked by information rather than value.
     pub fn control_inputs(&self, now_ns: u64, identification_only: bool) -> Result<ControlInputs<'_>> {
-        let model = self.model.as_ref().ok_or("no installed model")?;
+        let model = self.model.as_deref().ok_or("no installed model")?;
         let market = self.market.as_ref().ok_or("no market state")?;
+        self.control_inputs_for_model(model, market, now_ns, identification_only)
+    }
+
+    fn control_inputs_for_model(
+        &self,
+        model: &Model,
+        market: &MarketState,
+        now_ns: u64,
+        identification_only: bool,
+    ) -> Result<ControlInputs<'_>> {
         if let Some(reason) = market.degraded.as_ref().or(self.model_unavailable.as_ref()) {
             return Err(format!("market coordinates unavailable: {reason}"));
         }
@@ -2214,7 +2530,6 @@ impl State {
             return Err("BTCUSDT reference ticker outside the model freshness".into());
         }
         let memory_error_by_decay = model.market.memory_error_at(self.model_since_ns, now_ns)?;
-        model.market.validate_memory_tolerance(&memory_error_by_decay)?;
         let touch = self.external_touch()?;
         let spread = touch.spread_ticks();
         let support = &model.support;
@@ -2320,7 +2635,16 @@ impl State {
             memory_error_by_decay,
             features: market.features.clone(),
             orders: self.execution.orders.values().cloned().collect(),
-            pending_execution: self.pending_commands().next().is_some() || self.has_unsettled_terminal_reports(),
+            unresolved_order_ids: self.pending_commands().filter_map(|(_, intent)| match &intent.command.action {
+                Action::Post { key, .. } | Action::Amend { key, .. } | Action::Cancel { key } => Some(key.id),
+                Action::Reduce { .. } => None,
+            }).collect(),
+            reachable_inventory_lots: [low / units.lot, high / units.lot],
+            own_price_bounds: self.execution_obligations()?.values().flat_map(|order| {
+                order.prices.iter().map(|price| (order.side as i8, price / units.tick))
+            }).collect(),
+            unallocated_execution: self.has_unsettled_terminal_reports()
+                || self.pending_commands().any(|(_, intent)| matches!(intent.command.action, Action::Reduce { .. })),
             bid_lots,
             ask_lots,
             amend_allowed: contract.capabilities.amend_loses_priority,
@@ -2359,9 +2683,9 @@ impl State {
             .position
             .checked_abs()
             .ok_or("position overflow")?;
-        let [buy, sell] = self.own_displayed_index()?.remaining_by_side;
-        let quantity = buy
-            .checked_add(sell)
+        let (low, high) = self.reachable_inventory()?;
+        let quantity = i128::from(high)
+            .checked_sub(i128::from(low))
             .and_then(|remaining| remaining.checked_add(i128::from(position)))
             .and_then(|gross| i64::try_from(gross).ok())
             .ok_or("exposure overflow")?;
@@ -2388,17 +2712,33 @@ impl State {
             )?
         } else {
             let control = self.economic_control(now_ns)?;
-            crate::control::select::decide(&inputs, model, crate::control::select::EconomicInputs {
-                continuation: &control.continuation,
-                inventory_values: &control.inventory_values,
-                constraints: &control.constraints,
-                basis_sha256: control.sha256()?,
-                review_seconds: control.review_seconds,
-                valid_until_ns: control.valid_until_ns,
-            }, |action| {
-                self.passive_quote_eligibility(action, now_ns)?;
-                self.price_band_gate(action, now_ns)
-            })?
+            let reference_action = control.inventory_action(inputs.inventory_lots)?;
+            let review_ns = now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64)
+                .min(control.valid_until_ns).min(model.expires_ns);
+            crate::control::select::follow_reference(
+                &inputs,
+                model,
+                control.sha256()?,
+                review_ns,
+                reference_action,
+                |plan| {
+                    let [command] = plan.commands.as_slice() else {
+                        return Err("published reference plan needs exactly one command".into());
+                    };
+                    self.quote_gate(&command.action, now_ns)?;
+                    let preview = self.preview_plan(plan, now_ns, review_ns)?;
+                    if preview.commands.get(&command.id).is_none_or(|intent| intent.status != CommandStatus::Prepared) {
+                        return Err("candidate could not activate under current order obligations".into());
+                    }
+                    preview.check_risk(now_ns)?;
+                    if matches!(command.action, Action::Post { .. } | Action::Amend { .. })
+                        && let Some(reason) = preview.operating_risk_status(now_ns).refusal()
+                    {
+                        return Err(reason.into());
+                    }
+                    Ok(())
+                },
+            )?
         };
         let review_ns = decision.review_ns.min(model.expires_ns);
         let mut plan = Plan::default();
@@ -2407,17 +2747,17 @@ impl State {
             && send_authorized
         {
             let chosen = &decision.evaluated[index];
+            // The published reference has already compiled and previewed this plan at this cut.
+            let selected_plan = &chosen.candidate.plan;
             let eligible = if decision.identification {
-                self.identification_admits(&chosen.candidate.plan, now_ns)?
+                self.identification_admits(selected_plan, now_ns)?
             } else {
                 !chosen.candidate.risk_increasing
                     || model.execution.qualified_at(now_ns)
                         && self.economic_control(now_ns).is_ok_and(|control| control.eligibility.allows_economic_action())
-                        && self.preview_plan(&chosen.candidate.plan, now_ns, review_ns)
-                            .is_ok_and(|projected| projected.operating_risk_status(now_ns).refusal().is_none())
             };
             if eligible {
-                plan = chosen.candidate.plan.clone();
+                plan = selected_plan.clone();
                 certificate = Some(DecisionCertificate {
                     model_sha256: decision.model_sha256.clone(),
                     basis_sha256: decision.basis_sha256.clone(),
@@ -2437,6 +2777,8 @@ impl State {
             review_ns,
             send_authorized,
             execution_signature: self.execution_signature()?,
+            economic_observation: scope.is_none()
+                .then(|| self.economic_observation()).transpose()?,
         })
     }
     pub fn active_identification_scope(&self, now_ns: u64) -> Option<&crate::risk::IdentificationScope> {
@@ -2460,7 +2802,47 @@ impl State {
         if !control.covers(now_ns) {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
+        let model = self.model.as_deref().ok_or("Funding validation lacks an installed model")?;
+        self.check_inventory_funding(model, control, now_ns)?;
         Ok(control)
+    }
+
+    /// Tie the next published settlement to the current official forecast.
+    /// The schedule encloses the cash over the whole certified mark domain.
+    pub fn check_inventory_funding(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        let forecast = self.funding_forecast.as_ref().ok_or("Unknown: Funding forecast unavailable")?;
+        let until = forecast.next_funding_ms.checked_sub(forecast.event_ms)
+            .and_then(|duration| duration.checked_mul(1_000_000))
+            .and_then(|duration| forecast.receive_ns.checked_add(duration))
+            .ok_or("Funding settlement clock overflow")?;
+        if until <= now_ns { return Err("Unknown: Funding forecast settlement has elapsed".into()); }
+        let next = control.continuation.inventory_boundary.funding.iter()
+            .filter(|cash| cash.settlement_ns > now_ns).min_by_key(|cash| cash.settlement_ns);
+        if until > control.continuation.operating_end_ns {
+            if next.is_some() { return Err("Unknown: published Funding precedes the official next settlement".into()); }
+            return Ok(());
+        }
+        let cash = next.filter(|cash| cash.settlement_ns == until)
+            .ok_or("Unknown: inventory continuation lacks the next Funding boundary")?;
+        let units = self.config.contract.units();
+        let money = self.config.contract.notional(units.tick, units.lot)? as f64
+            / 10_f64.powi(i32::from(self.config.contract.money_decimals));
+        let rate = forecast.rate_atoms as f64 / 10_f64.powi(i32::from(forecast.rate_scale));
+        let mark = crate::control::interval::Interval::new(
+            model.support.minimum_mark_ticks as f64, model.support.maximum_mark_ticks as f64,
+        )?;
+        for &lots in control.inventory_values.lots() {
+            let index = control.continuation.inventory_boundary.terminal
+                .binary_search_by_key(&lots, |state| state.lots)
+                .map_err(|_| "Unknown: published inventory outside authorized Funding domain")?;
+            let bound = cash.cash_by_state.get(index)
+                .ok_or("Unknown: no Funding cash bound for published inventory")?;
+            let expected = mark.scale(-(lots as f64) * money * rate)?;
+            if bound.lower > expected.lower || bound.upper < expected.upper {
+                return Err("Unknown: inventory Funding cash does not enclose current rate and mark support".into());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn decision_basis_sha256(&self, identification: bool, now_ns: u64) -> Result<String> {
@@ -2534,8 +2916,11 @@ impl State {
             || !record.decision.identification
                 && record.review_ns > self.economic_control(now_ns)?.valid_until_ns
             || record.review_ns <= now_ns
-            || record.review_ns > model.expires_ns
+            || record.review_ns != record.decision.review_ns.min(model.expires_ns)
             || record.execution_signature != self.execution_signature()?
+            || record.economic_observation.as_ref().is_some_and(|observation| {
+                !self.economic_observation().is_ok_and(|current| &current == observation)
+            })
         {
             return Err("decision does not bind the current cut".into());
         }
@@ -2553,8 +2938,7 @@ impl State {
                 };
                 let chosen = record.decision.evaluated.get(index).ok_or("decision candidate index is invalid")?;
                 if !record.send_authorized
-                    || crate::joint::controller::fingerprint(&chosen.candidate.plan)?
-                        != crate::joint::controller::fingerprint(&record.plan)?
+                    || chosen.candidate.plan != record.plan
                     || certificate.checked_ns != now_ns
                     || certificate.expires_ns != record.review_ns
                     || certificate.model_sha256 != record.decision.model_sha256
@@ -2566,6 +2950,12 @@ impl State {
                     || certificate.risk_increasing != chosen.candidate.risk_increasing
                 {
                     return Err("decision certificate does not describe its plan".into());
+                }
+                if !certificate.identification {
+                    let inputs = self.control_inputs(now_ns, false)?;
+                    if record.decision.selected_plan(&inputs)? != record.plan {
+                        return Err("economic plan does not match the committed desired state".into());
+                    }
                 }
                 if certificate.risk_increasing {
                     if certificate.identification {
@@ -2625,6 +3015,11 @@ impl State {
                     return Err(refusal.into());
                 }
                 for command in &record.plan.commands {
+                    if let Action::Cancel { key } = &command.action {
+                        let filled = self.orders.get(&key.id).ok_or("economic cancel target missing")?.order.filled;
+                        self.commands.get_mut(&command.id).ok_or("missing decided cancel")?
+                            .economic_cancel_filled = Some(filled);
+                    }
                     if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
                         let intent = self
                             .commands
@@ -2657,9 +3052,14 @@ impl State {
         self.settle_identification()
     }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
+        self.quote_gate_for_model(action, now_ns, self.model.as_deref())
+    }
+
+    fn quote_gate_for_model(&self, action: &Action, now_ns: u64, model: Option<&Model>) -> Result<()> {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
-            self.support_gate(action, now_ns)?;
+            let model = model.ok_or("OutOfDomain: no model declares a support")?;
+            self.support_gate(model, action, now_ns)?;
             self.authority_rate_gate(now_ns)?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
@@ -2834,6 +3234,9 @@ impl State {
         if self.book.invalid.is_some() {
             return Err("passive quote requires valid canonical book".into());
         }
+        if self.execution_obligations()?.values().any(|order| order.side != side
+            && order.prices.iter().any(|&own| if side > 0 { price >= own } else { price <= own }))
+        { return Err("quote crosses a reachable opposite own order".into()); }
         let depth_bid = *self
             .book
             .bids
@@ -3053,7 +3456,7 @@ impl State {
         }
         let action = &intent.command.action;
         match action {
-            Action::Cancel { .. } => return self.check_cancel_target(&intent.command),
+            Action::Cancel { .. } => return self.check_cancel_intent(intent),
             Action::Reduce { side, lots, .. } => {
                 let quantity = lots
                     .checked_mul(self.config.contract.units().lot)
@@ -3064,8 +3467,7 @@ impl State {
         }
         self.check_intent_model(intent, now_ns)?;
         let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
-        let memory_error_by_decay = model.market.memory_error_at(self.model_since_ns, now_ns)?;
-        model.market.validate_memory_tolerance(&memory_error_by_decay)?;
+        model.market.memory_error_at(self.model_since_ns, now_ns)?;
         self.check_live_operating_commitment(intent, now_ns)?;
         self.check_risk(now_ns)?;
         self.quote_gate(action, now_ns)?;
@@ -3086,6 +3488,16 @@ impl State {
             || order.order.terminal
         {
             return Err("cancel target no longer matches its live generation".into());
+        }
+        Ok(())
+    }
+    fn check_cancel_intent(&self, intent: &Intent) -> Result<()> {
+        self.check_cancel_target(&intent.command)?;
+        if let Some(filled_at_decision) = intent.economic_cancel_filled {
+            let order_id = Self::target(&intent.command)?;
+            if self.orders.get(&order_id).is_none_or(|order| order.order.filled != filled_at_decision) {
+                return Err("economic cancel target filled after valuation".into());
+            }
         }
         Ok(())
     }
@@ -3188,6 +3600,41 @@ impl State {
         Ok(format!("active-v1:{fingerprint}"))
     }
 
+    fn economic_observation(&self) -> Result<String> {
+        crate::joint::controller::fingerprint(&(
+            (self.book.epoch, self.book.sequence, self.book.receive_ns, &self.book.invalid),
+            (&self.last_ticker, &self.last_public_trade, &self.last_reference_ticker),
+            (&self.official_mark, &self.reference_price, &self.funding_forecast),
+            (&self.health, self.position_confirmed, self.ledger.position, self.ledger.cash_product_atoms),
+            self.pending_command_headroom()?,
+        ))
+    }
+
+    pub fn decision_review_at(&self, now_ns: u64) -> Result<u64> {
+        let Some(last) = &self.last_decision else {
+            return Ok(now_ns);
+        };
+        if last.decision.now_ns == now_ns {
+            return now_ns.checked_add(1).ok_or_else(|| "decision review clock exhausted".into());
+        }
+        if now_ns >= last.review_ns
+            || last.execution_signature != self.execution_signature()?
+        {
+            return Ok(now_ns);
+        }
+        let identification = self.active_identification_scope(now_ns).is_some();
+        if identification != last.decision.identification
+            || !self.decision_basis_sha256(identification, now_ns)
+                .is_ok_and(|basis| basis == last.decision.basis_sha256)
+        {
+            return Ok(now_ns);
+        }
+        if !identification && last.economic_observation.as_ref() != Some(&self.economic_observation()?) {
+            return Ok(now_ns);
+        }
+        Ok(last.review_ns)
+    }
+
     /// Exclusive deadline for a live write, including the independent scope
     /// when the plan is funded by the identification budget.
     pub fn feedback_send_deadline_ns(&self, id: u64) -> Result<u64> {
@@ -3254,7 +3701,7 @@ impl State {
             return false;
         }
         match &intent.command.action {
-            Action::Cancel { .. } => self.check_cancel_target(&intent.command).is_ok(),
+            Action::Cancel { .. } => self.check_cancel_intent(intent).is_ok(),
             Action::Reduce { side, lots, .. } => lots
                 .checked_mul(self.config.contract.units().lot)
                 .is_some_and(|quantity| self.check_reduce(command_id, *side, quantity).is_ok()),
@@ -3306,19 +3753,17 @@ impl State {
             && !self.has_unsettled_terminal_reports()
             && self.pending_command_index().ids.is_empty()
     }
-    fn capture_operating_opening(
+    fn capture_operating_boundary(
         &mut self,
         snapshot: &crate::recovery::Snapshot,
         report: &crate::recovery::Report,
     ) {
         let mandate = &self.config.mandate;
-        if self.operating_opening.is_some()
-            || mandate
-                .operating_start_not_before_ns
-                .is_none_or(|start| snapshot.started_ns < start)
-            || mandate
-                .expires_ns
-                .is_none_or(|end| snapshot.completed_ns >= end)
+        let Some(end) = mandate.expires_ns else { return };
+        let opening = self.operating_opening.is_none();
+        if (opening && (mandate.operating_start_not_before_ns
+            .is_none_or(|start| snapshot.started_ns < start) || snapshot.completed_ns >= end))
+            || (!opening && (snapshot.started_ns < end || self.operating_ledger.closing.is_some()))
             || self.adapter_binding.is_none()
             || !snapshot.complete_orders
             || !snapshot.complete_fills
@@ -3341,21 +3786,33 @@ impl State {
             .ledger
             .exact_trading_cash_ratio(snapshot.money_decimals)
         {
-            self.operating_opening = Some(OperatingOpening {
+            let boundary = Some(OperatingOpening {
                 reconciliation_sha256: report.snapshot_hash.clone(),
                 completed_ns: snapshot.completed_ns,
                 trading_cash_18,
                 wal_anchor: None,
             });
+            if opening {
+                self.operating_opening = boundary;
+            } else {
+                self.operating_ledger.closing = boundary;
+            }
         }
     }
-    fn bind_operating_opening(&mut self, sequence: u64, frame_hash: [u8; 32]) {
-        if let Some(opening) = &mut self.operating_opening {
-            opening.wal_anchor = Some(OperatingWalAnchor {
+    fn bind_operating_boundary(&mut self, sequence: u64, frame_hash: [u8; 32]) {
+        for boundary in [&mut self.operating_opening, &mut self.operating_ledger.closing]
+            .into_iter().flatten().filter(|boundary| boundary.wal_anchor.is_none())
+        {
+            boundary.wal_anchor = Some(OperatingWalAnchor {
                 sequence,
                 chain_sha256: crate::journal::hex(&frame_hash),
             });
         }
+    }
+    fn record_operating_bookings(&mut self, sequence: u64, before: &State, event: &Event) {
+        let mut projection = std::mem::take(&mut self.operating_ledger);
+        projection.record(sequence, before, event, self);
+        self.operating_ledger = projection;
     }
     /// Require settled facts before removing the model used by protection.
     pub fn check_model_retirement(&self, now_ns: u64) -> Result<()> {
@@ -3906,6 +4363,9 @@ impl State {
         Ok(())
     }
     fn apply_event_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
+        if !matches!(event, Event::Restart) {
+            self.service_stop = None;
+        }
         match event {
             Event::Initialize { .. } => return Err("duplicate core initialization".into()),
             Event::RequestExclusiveWindows {
@@ -4158,7 +4618,7 @@ impl State {
                             o.order.side == fact.side && o.order.remaining_bound() >= live
                         })
                 });
-                self.capture_operating_opening(snapshot, &report);
+                self.capture_operating_boundary(snapshot, &report);
                 self.recovery = Some(report);
                 self.health = None;
                 self.safety.health = None;
@@ -4761,6 +5221,39 @@ impl State {
                     market.trades = carried.trades;
                     market.last_trade_receive_ns = carried.last_trade_receive_ns;
                     formed_ns = carried.formed_ns.min(*now_ns);
+                } else {
+                    if let Some(initial) = model.market.memory_initialization.as_ref() {
+                        let memory_trade_origin_ns = initial
+                            .last_recovery_ns
+                            .unwrap_or(model.market.time_origin_ns)
+                            .max(model.market.time_origin_ns);
+                        if initial.through.sequence != self.sequence
+                            || initial.last_trade_receive_ns
+                                != self.last_public_trade.as_ref()
+                                    .filter(|trade| trade.receive_ns >= memory_trade_origin_ns)
+                                    .map(|trade| trade.receive_ns)
+                            || initial.formed_ns > *now_ns
+                        {
+                            return Err("market memory reconstruction does not match the installation cut".into());
+                        }
+                        let mut memory = crate::joint::hawkes::Memory::from_state(
+                            &model.market.parameters,
+                            model.model_time(initial.formed_ns)?,
+                            initial.memory_h.clone(),
+                        )?;
+                        memory.advance(&model.market.parameters, model.model_time(*now_ns)?)?;
+                        market.memory = memory;
+                        market.trades = initial.trades;
+                        market.last_trade_receive_ns = initial.last_trade_receive_ns;
+                        formed_ns = model.market.memory_initialization_bound.as_ref()
+                            .filter(|bound| bound.formed_from_ns <= initial.formed_ns)
+                            .map_or(initial.formed_ns, |bound| bound.formed_from_ns);
+                    } else if let Some(bound) = model.market.memory_initialization_bound.as_ref()
+                        && bound.through.sequence == self.sequence
+                        && bound.formed_from_ns <= *now_ns
+                    {
+                        formed_ns = bound.formed_from_ns;
+                    }
                 }
                 self.model_epoch = self
                     .model_epoch
@@ -5136,13 +5629,16 @@ impl State {
                 if !matches!(
                     intent.status,
                     CommandStatus::Waiting | CommandStatus::Prepared
-                ) || !matches!(
-                    intent.command.action,
-                    Action::Post { .. } | Action::Amend { .. }
                 ) {
-                    return Err("only an unsent Maker command can be withdrawn".into());
+                    return Err("only an unsent command can be withdrawn".into());
                 }
-                let Err(reason) = self.unsent_maker_eligibility(&intent, *now_ns) else {
+                let eligibility = match intent.command.action {
+                    Action::Post { .. } | Action::Amend { .. } => self.unsent_maker_eligibility(&intent, *now_ns),
+                    Action::Cancel { .. } if intent.status == CommandStatus::Prepared
+                        && intent.economic_cancel_filled.is_some() => self.check_cancel_intent(&intent),
+                    _ => return Err("command has no withdrawable economic admission".into()),
+                };
+                let Err(reason) = eligibility else {
                     return Err("quote still passes its admission gates; not withdrawn".into());
                 };
                 if intent.status == CommandStatus::Prepared {
@@ -5194,7 +5690,7 @@ impl State {
                     return Err("stale or already attempted intent".into());
                 }
                 match &intent.command.action {
-                    Action::Cancel { .. } => {}
+                    Action::Cancel { .. } => self.check_cancel_intent(&intent)?,
                     Action::Reduce { side, lots, .. } => {
                         let quantity = lots
                             .checked_mul(self.config.contract.units().lot)
@@ -5667,8 +6163,19 @@ impl State {
                     self.safety.renewal = None;
                 }
             }
-            Event::ClearCleanShutdown { .. } => {
-                if !self.halted.contains(SHUTDOWN_HALT) || !self.session_settled() {
+            Event::ServiceStopped { clean } => {
+                if *clean && (!self.session_settled() || self.ledger.missing_fees() != 0) {
+                    return Err("clean stop requires settled obligations and complete fees".into());
+                }
+                self.service_stop = Some(ServiceStop {
+                    sequence: self.sequence.checked_add(1).ok_or("stop sequence overflow")?,
+                    clean: *clean,
+                });
+            }
+            Event::ClearCleanShutdown { stop_sequence } => {
+                if !self.previous_service_stop.as_ref().is_some_and(|stop| {
+                    stop.clean && stop.sequence == *stop_sequence
+                }) || !self.halted.contains(SHUTDOWN_HALT) || !self.session_settled() {
                     return Err(
                         "clean-shutdown clear requires a latched shutdown halt and no exposure"
                             .into(),
@@ -5681,6 +6188,7 @@ impl State {
                 }
             }
             Event::Restart => {
+                self.previous_service_stop = self.service_stop.take();
                 self.funding_forecast = None;
                 for source in self.public_sources.values_mut() {
                     source.gap = Some(crate::input::PublicGap::ProcessRestart);
@@ -5771,11 +6279,6 @@ pub struct Engine {
     verified: Vec<VerifiedCheckpoint>,
     /// Journal head sequence and appended bytes at the last checkpoint.
     since: (u64, u64),
-    /// Own-order learning evidence not yet drained (`crate::learning`):
-    /// outside the state, never journaled.
-    learning: Vec<serde_json::Value>,
-    learning_complete: bool,
-    markouts: Vec<crate::learning::PendingMarkout>,
     /// Commands handed to the venue since this process started (each a real
     /// send attempt; observability only, never journaled).
     taken_commands: u64,
@@ -5846,7 +6349,7 @@ pub struct CheckpointWork {
     state: Arc<State>,
     sequence: u64,
     hash: [u8; 32],
-    learning: crate::checkpoint::LearningCheckpoint,
+    wal_position: crate::journal::ReadPosition,
     journal: PathBuf,
     maximum_bytes: Option<u64>,
     removed_temporaries: Vec<PathBuf>,
@@ -5862,17 +6365,16 @@ pub struct CheckpointFile {
 struct VerifiedCheckpoint {
     sequence: u64,
     path: PathBuf,
-    learning: bool,
 }
 impl CheckpointWork {
     /// Encodes the state, verifies that it reads back as itself, and writes
     /// it durably as the checkpoint of its journal. Touches no kernel state.
     pub fn write(self) -> Result<CheckpointFile> {
-        let bytes = crate::checkpoint::encode_with_learning(
+        let bytes = crate::checkpoint::encode(
             &self.state,
             self.sequence,
             self.hash,
-            Some(self.learning),
+            Some(self.wal_position),
         )?;
         if let Some(maximum) = self.maximum_bytes
             && bytes.len() as u64 > maximum
@@ -5961,9 +6463,8 @@ fn wire(state: Option<&State>, event: &Event) -> Result<serde_json::Value> {
     Ok(payload)
 }
 /// Inverse of `wire`, given the state the event was applied to.
-fn unwire(state: Option<&State>, payload: &serde_json::Value) -> Result<Event> {
-    if frame_ref(payload).is_some() {
-        let mut payload = payload.clone();
+fn unwire(state: Option<&State>, mut payload: serde_json::Value) -> Result<Event> {
+    if frame_ref(&payload).is_some() {
         let frame = frame_mut(&mut payload).ok_or("evidence frame missing")?;
         if !frame.contains_key("identity") {
             let state = state.ok_or("core journal missing initialization")?;
@@ -5986,9 +6487,143 @@ fn unwire(state: Option<&State>, payload: &serde_json::Value) -> Result<Event> {
                 }
             }
         }
-        return serde_json::from_value(payload).map_err(|e| e.to_string());
     }
-    serde_json::from_value(payload.clone()).map_err(|e| e.to_string())
+    serde_json::from_value(payload).map_err(|e| e.to_string())
+}
+
+/// Process-local reuse of decoded events. The reader must validate every frame
+/// before consulting this cache, and each consumer applies events independently.
+#[derive(Default)]
+pub struct DecodedWalEvents(Mutex<DecodedWalWindow>);
+
+#[derive(Default)]
+struct DecodedWalWindow {
+    frames: HashMap<[u8; 32], DecodedWalFrame>,
+    order: VecDeque<[u8; 32]>,
+    wire_bytes: usize,
+}
+
+struct DecodedWalFrame {
+    sequence: u64,
+    previous_hash: [u8; 32],
+    identity: Option<crate::joint::controller::Identity>,
+    event: Arc<Event>,
+    wire_bytes: usize,
+}
+
+impl DecodedWalEvents {
+    fn lookup(&self, state: Option<&State>, hash: [u8; 32]) -> Option<(u64, [u8; 32], Arc<Event>)> {
+        let window = self.0.lock().ok()?;
+        let frame = window.frames.get(&hash)?;
+        if let Some(identity) = &frame.identity
+            && state.map(|state| &state.config.contract.identity) != Some(identity)
+        {
+            return None;
+        }
+        Some((frame.sequence, frame.previous_hash, Arc::clone(&frame.event)))
+    }
+
+    fn decode(&self, state: Option<&State>, record: &mut crate::journal::Record, wire_bytes: usize) -> Result<Arc<Event>> {
+        const MAXIMUM_WIRE_BYTES: usize = 4 * 1024 * 1024;
+        const MAXIMUM_FRAMES: usize = 4096;
+        let payload = std::mem::take(&mut record.payload);
+        if wire_bytes > MAXIMUM_WIRE_BYTES || wire_bytes == 0 {
+            return unwire(state, payload).map(Arc::new);
+        }
+        let identity = if frame_ref(&payload).is_some_and(|frame| !frame.contains_key("identity")) {
+            Some(&state.ok_or("core journal missing initialization")?.config.contract.identity)
+        } else {
+            None
+        };
+        let Ok(mut window) = self.0.lock() else {
+            return unwire(state, payload).map(Arc::new);
+        };
+        let key = record.frame_hash;
+        if let Some(frame) = window.frames.get(&key) {
+            if frame.identity.as_ref() == identity {
+                return Ok(Arc::clone(&frame.event));
+            }
+            return unwire(state, payload).map(Arc::new);
+        }
+        let event = Arc::new(unwire(state, payload)?);
+        while window.frames.len() >= MAXIMUM_FRAMES || window.wire_bytes + wire_bytes > MAXIMUM_WIRE_BYTES {
+            let oldest = window.order.pop_front().expect("nonempty decoded WAL window");
+            let removed = window.frames.remove(&oldest).expect("decoded WAL frame is indexed");
+            window.wire_bytes -= removed.wire_bytes;
+        }
+        window.order.push_back(key);
+        window.wire_bytes += wire_bytes;
+        window.frames.insert(key, DecodedWalFrame {
+            sequence: record.sequence,
+            previous_hash: record.previous_hash,
+            identity: identity.cloned(),
+            event: Arc::clone(&event),
+            wire_bytes,
+        });
+        Ok(event)
+    }
+}
+
+#[cfg(test)]
+mod decoded_wal_tests {
+    use super::*;
+
+    #[test]
+    fn cached_wal_read_reuses_event_and_still_checks_chain() -> Result<()> {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos();
+        let path = std::env::temp_dir().join(format!("mm-cached-wal-{}-{unique}", std::process::id()));
+        let result = (|| {
+            let limit = 4096;
+            let previous = [7; 32];
+            let mut journal = Journal::create_at(&path, limit, 2, previous)?;
+            journal.append(&serde_json::json!({"MarketRecovered": {"now_ns": 10}}))?;
+            drop(journal);
+            let cache = DecodedWalEvents::default();
+            let mut reader = Journal::reader(&path, limit)?;
+            let (mut record, miss) = reader.next_cached(|hash| cache.lookup(None, hash))
+                .ok_or("missing uncached record")??;
+            assert!(miss.is_none());
+            let event = cache.decode(None, &mut record, reader.frame_payload_bytes())?;
+            assert!(record.payload.is_null());
+            let mut reader = Journal::reader(&path, limit)?;
+            let (hit, cached) = reader.next_cached(|hash| cache.lookup(None, hash))
+                .ok_or("missing cached record")??;
+            assert_eq!(hit.sequence, record.sequence);
+            assert_eq!(hit.previous_hash, previous);
+            assert_eq!(hit.frame_hash, record.frame_hash);
+            assert!(hit.payload.is_null());
+            assert!(Arc::ptr_eq(&event, &cached.ok_or("cache miss")?));
+            let mut reader = Journal::reader(&path, limit)?;
+            assert_eq!(
+                reader.next_cached(|hash| {
+                    cache.lookup(None, hash).map(|(sequence, _, event)| (sequence, [0; 32], event))
+                }).ok_or("missing cache chain check")?.unwrap_err(),
+                "journal chain failure",
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(path);
+        result
+    }
+
+    #[test]
+    fn decoded_frames_are_shared_and_evicted_by_wire_budget() -> Result<()> {
+        let cache = DecodedWalEvents::default();
+        let frame = |digest, now_ns| crate::journal::Record {
+            sequence: 2,
+            previous_hash: [1; 32],
+            payload: serde_json::json!({"MarketRecovered": {"now_ns": now_ns}}),
+            frame_hash: [digest; 32],
+        };
+        let bytes = 3 * 1024 * 1024;
+        let decoded = cache.decode(None, &mut frame(2, 10), bytes)?;
+        assert!(Arc::ptr_eq(&decoded, &cache.decode(None, &mut frame(2, 10), bytes)?));
+        let other = cache.decode(None, &mut frame(3, 20), bytes)?;
+        assert!(matches!(other.as_ref(), Event::MarketRecovered { now_ns: 20 }));
+        assert!(!Arc::ptr_eq(&decoded, &cache.decode(None, &mut frame(2, 10), bytes)?));
+        Ok(())
+    }
 }
 type Object = serde_json::Map<String, serde_json::Value>;
 fn frame_ref(payload: &serde_json::Value) -> Option<&Object> {
@@ -6091,22 +6726,11 @@ impl Replay {
             return Ok(None);
         }
         self.validate_next(record)?;
-        let event = unwire(self.state.as_ref(), &record.payload).map_err(|e| self.refuse(e))?;
-        self.apply_decoded(record, &event).map(Some)
+        let event = unwire(self.state.as_ref(), record.payload.clone()).map_err(|e| self.refuse(e))?;
+        self.apply_decoded(record, &event, None).map(Some)
     }
     fn covers(&self, sequence: u64) -> bool {
         self.base.is_some_and(|(base, _)| sequence <= base)
-    }
-    fn resume_at(&self, cut: (u64, [u8; 32])) -> Self {
-        Self {
-            base: Some(cut),
-            state: self.state.clone(),
-            expected: self.expected,
-            linked: false,
-            replayed: 0,
-            mismatch: None,
-            target: false,
-        }
     }
     fn validate_next(&mut self, record: &crate::journal::Record) -> Result<()> {
         if let Some((_, hash)) = self.base
@@ -6130,17 +6754,32 @@ impl Replay {
     }
     fn visit_observed<F>(
         &mut self,
-        record: &crate::journal::Record,
+        mut record: crate::journal::Record,
+        cached: Option<&Event>,
         reader: &crate::journal::RecordReader,
+        decoded_events: Option<&DecodedWalEvents>,
+        observes: &impl Fn(&Event) -> bool,
         visit: &mut F,
     ) -> Result<()>
     where
         F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
     {
-        self.validate_next(record)?;
-        let before = self.state.clone();
-        let event = unwire(before.as_ref(), &record.payload).map_err(|e| self.refuse(e))?;
-        self.apply_decoded(record, &event)?;
+        self.validate_next(&record)?;
+        let shared;
+        let owned;
+        let event = if let Some(cached) = cached {
+            cached
+        } else if let Some(cache) = decoded_events {
+            shared = cache.decode(self.state.as_ref(), &mut record, reader.frame_payload_bytes())
+                .map_err(|e| self.refuse(e))?;
+            shared.as_ref()
+        } else {
+            owned = unwire(self.state.as_ref(), std::mem::take(&mut record.payload))
+                .map_err(|e| self.refuse(e))?;
+            &owned
+        };
+        let before = if observes(event) { self.state.clone() } else { None };
+        self.apply_decoded(&record, event, before.as_ref())?;
         if let Some(before) = before.as_ref() {
             let after = self
                 .state
@@ -6151,7 +6790,7 @@ impl Replay {
                 reader.head().1,
                 reader.read_position(),
                 before,
-                &event,
+                event,
                 after,
             )?;
         }
@@ -6161,6 +6800,7 @@ impl Replay {
         &mut self,
         record: &crate::journal::Record,
         event: &Event,
+        observed_before: Option<&State>,
     ) -> Result<serde_json::Value> {
         let result = (|| {
             let payload = if self.target {
@@ -6184,11 +6824,15 @@ impl Replay {
                     self.state = Some(State::new((**config).clone())?)
                 }
                 (Some(state), event) => {
-                    let may_open = matches!(event, Event::Reconciliation(_))
-                        && state.operating_opening.is_none();
+                    let projecting = state.operating_opening.is_some()
+                        && state.operating_ledger.closing.is_none();
+                    let owned_before = (projecting && observed_before.is_none()).then(|| state.clone());
                     state.apply_inner(event)?;
-                    if may_open {
-                        state.bind_operating_opening(record.sequence, record.frame_hash);
+                    if matches!(event, Event::Reconciliation(_)) {
+                        state.bind_operating_boundary(record.sequence, record.frame_hash);
+                    }
+                    if projecting && let Some(before) = observed_before.or(owned_before.as_ref()) {
+                        state.record_operating_bookings(record.sequence, before, event);
                     }
                 }
                 _ => return Err("core journal missing initialization".to_string()),
@@ -6220,8 +6864,20 @@ impl Replay {
     }
 }
 impl Engine {
-    fn assemble(state: State, journal: Journal, path: &Path) -> Self {
-        let since = (journal.head().0, journal.appended_bytes());
+    fn assemble(
+        state: State,
+        journal: Journal,
+        path: &Path,
+        restored_checkpoint: Option<u64>,
+    ) -> Self {
+        let next = journal.head().0;
+        let pending_close = state.operating_ledger.closing.as_ref()
+            .and_then(|close| close.wal_anchor.as_ref())
+            .filter(|anchor| restored_checkpoint.is_none_or(|sequence| sequence < anchor.sequence));
+        let since = (
+            pending_close.map_or(next, |anchor| anchor.sequence),
+            journal.appended_bytes(),
+        );
         Self {
             state: Arc::new(state),
             journal,
@@ -6230,266 +6886,15 @@ impl Engine {
             checkpoints: None,
             verified: Vec::new(),
             since,
-            learning: Vec::new(),
-            learning_complete: true,
-            markouts: Vec::new(),
             taken_commands: 0,
         }
     }
-    /// Drains the learning evidence of the commits since the last call.
-    pub fn take_learning(&mut self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut self.learning)
-    }
-    /// An omitted outbox record must never be covered by a durable cursor.
-    pub fn learning_outbox_complete(&self) -> bool {
-        self.learning_complete
-    }
-    pub fn has_pending_learning(&self) -> bool {
-        !self.learning.is_empty()
-    }
-    /// A durable canonical WAL boundary for an external learning batch.
-    pub fn learning_watermark(&mut self) -> Result<(u64, String)> {
-        let (sequence, hash) = self.journal_cut()?;
-        Ok((sequence, crate::journal::hex(&hash)))
+    /// Latest durable Core boundary, including only fsync-completed records.
+    pub fn committed_watermark(&self) -> (u64, String) {
+        let (next, hash) = self.journal.durable_head();
+        (next.saturating_sub(1), crate::journal::hex(&hash))
     }
 
-    fn verify_pending_markouts(
-        expected: &[crate::learning::PendingMarkout],
-        stored: &[crate::learning::PendingMarkout],
-    ) -> Result<()> {
-        let mut expected: Vec<_> = expected.iter().collect();
-        let mut stored: Vec<_> = stored.iter().collect();
-        expected.sort_by_key(|entry| entry.trade_id);
-        stored.sort_by_key(|entry| entry.trade_id);
-        if expected != stored {
-            return Err("learning pending labels disagree with canonical WAL".into());
-        }
-        Ok(())
-    }
-    fn audit_learning_recovery(
-        audit_reader: &mut crate::journal::RecordReader,
-        mut audit: Replay,
-        mut reconstructed: Vec<crate::learning::PendingMarkout>,
-        from: Option<(u64, &str)>,
-        pending: &[crate::learning::PendingMarkout],
-        head: Option<(u64, [u8; 32])>,
-    ) -> Result<Option<(Replay, crate::journal::ReadPosition, (u64, [u8; 32]))>> {
-        let start_sequence = from.map_or(0, |(sequence, _)| sequence);
-        let mut verified_cursor = None;
-        if let Some(cut) = audit.base
-            && cut.0 == start_sequence
-        {
-            if from.is_some_and(|(_, expected)| expected != crate::journal::hex(&cut.1)) {
-                return Err("learning cursor does not belong to the canonical WAL chain".into());
-            }
-            Self::verify_pending_markouts(&reconstructed, pending)?;
-            verified_cursor = Some((audit.resume_at(cut), audit_reader.read_position(), cut));
-        }
-        while let Some(row) = audit_reader.next() {
-            let row = row?;
-            let before = audit.state.clone();
-            audit.validate_next(&row)?;
-            let event = unwire(before.as_ref(), &row.payload)?;
-            audit.apply_decoded(&row, &event)?;
-            if let (Some(before), Some(after)) = (before.as_ref(), audit.state.as_ref()) {
-                if row.sequence <= start_sequence && !reconstructed.is_empty() {
-                    let old_derivation_affected = match &event {
-                        Event::ClockDiscontinuity { .. } => true,
-                        Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => {
-                            before.source_sequences.get(&frame.source)
-                                == after.source_sequences.get(&frame.source)
-                                && frame.facts.iter().any(|fact| match fact {
-                                    crate::input::Fact::OfficialMark(mark) => {
-                                        crate::learning::duplicate_mark_changes_labels(
-                                            &reconstructed,
-                                            mark,
-                                        )
-                                    }
-                                    _ => false,
-                                })
-                        }
-                        _ => false,
-                    };
-                    if old_derivation_affected {
-                        return Err("learning archive lacks evidence of the markout derivation version; verify or replace the archive using a versioned storage contract".into());
-                    }
-                }
-                let records = crate::learning::records_remembering(
-                    before,
-                    &event,
-                    after,
-                    &mut reconstructed,
-                    row.sequence,
-                );
-                if records
-                    .iter()
-                    .any(|record| record["kind"] == "learning_gap")
-                {
-                    return Err(
-                        "canonical evidence cannot establish complete learning coverage".into(),
-                    );
-                }
-            }
-            if row.sequence == start_sequence {
-                let (_, hash) = audit_reader.head();
-                if from.is_some_and(|(_, expected)| expected != crate::journal::hex(&hash)) {
-                    return Err("learning cursor does not belong to the canonical WAL chain".into());
-                }
-                Self::verify_pending_markouts(&reconstructed, pending)?;
-                let cut = (row.sequence, hash);
-                verified_cursor = Some((audit.resume_at(cut), audit_reader.read_position(), cut));
-            }
-        }
-        if (from.is_some() && verified_cursor.is_none())
-            || head.is_some_and(|head| audit_reader.head() != head)
-        {
-            return Err("learning recovery did not verify the complete canonical WAL".into());
-        }
-        audit.finish(audit_reader.head())?;
-        Ok(verified_cursor)
-    }
-
-    /// Recover only learning evidence missed after a verified durable cursor.
-    /// This reuses canonical WAL application and never replays external sends.
-    pub fn recover_learning<F>(
-        &mut self,
-        from: Option<(u64, &str)>,
-        mut pending: Vec<crate::learning::PendingMarkout>,
-        mut append: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&[serde_json::Value], u64, &str) -> Result<()>,
-    {
-        self.journal.commit()?;
-        let start_sequence = from.map_or(0, |(sequence, _)| sequence);
-        // Audit coverage and outstanding labels before the sink may append.
-        // Checkpoints with current learning evidence bound the audited prefix.
-        let path = &self.path;
-        let maximum = self.journal.maximum_record_bytes();
-        let head = self.journal.head();
-        if from.is_none() && !pending.is_empty() {
-            return Err("learning pending labels lack a durable cursor".into());
-        }
-        let anchor = if let Some(verified) = self
-            .verified
-            .iter()
-            .rev()
-            .find(|verified| verified.learning && verified.sequence <= start_sequence)
-        {
-            let mut checkpoint = crate::checkpoint::load(&verified.path)?;
-            if checkpoint.header.sequence != verified.sequence
-                || !checkpoint.header.has_current_learning()
-            {
-                return Err("verified checkpoint lost its current learning anchor".into());
-            }
-            let learning = checkpoint
-                .header
-                .learning
-                .take()
-                .ok_or("missing learning anchor")?;
-            let cut = (checkpoint.header.sequence, checkpoint.chain_hash()?);
-            Some((Replay::from(checkpoint)?, learning, cut))
-        } else {
-            None
-        };
-        let bookmark = anchor
-            .as_ref()
-            .map(|(_, learning, cut)| (learning.position, *cut));
-        let open = || {
-            if let Some((position, cut)) = bookmark {
-                Journal::reader_after_position(path, maximum, position, cut)
-            } else {
-                Journal::learning_genesis_reader(path, maximum)
-            }
-        };
-        let mut audit_reader = open()?;
-        let (audit, reconstructed) = match anchor {
-            Some((replay, learning, _)) => (replay, learning.pending),
-            None => (Replay::scratch(), Vec::new()),
-        };
-        let verified_cursor = Self::audit_learning_recovery(
-            &mut audit_reader,
-            audit,
-            reconstructed,
-            from,
-            &pending,
-            Some(head),
-        )?;
-        if verified_cursor
-            .as_ref()
-            .is_some_and(|(replay, _, _)| replay.expected == head.0)
-        {
-            self.markouts = pending;
-            self.learning.clear();
-            self.learning_complete = true;
-            return Ok(());
-        }
-        drop(audit_reader);
-        let (mut replay, mut reader) = if let Some((replay, position, cut)) = verified_cursor {
-            let reader = Journal::reader_after_position(path, maximum, position, cut)?;
-            (replay, reader)
-        } else {
-            (Replay::scratch(), open()?)
-        };
-        let mut batch = Vec::new();
-        let mut batch_rows = 0usize;
-        let mut batch_bytes = 0usize;
-        let mut through = None;
-        while let Some(row) = reader.next() {
-            let row = row?;
-            let before = replay.state.clone();
-            replay.validate_next(&row)?;
-            let event = unwire(before.as_ref(), &row.payload)?;
-            replay.apply_decoded(&row, &event)?;
-            let records =
-                if let (Some(before), Some(after)) = (before.as_ref(), replay.state.as_ref()) {
-                    crate::learning::records_remembering(
-                        before,
-                        &event,
-                        after,
-                        &mut pending,
-                        row.sequence,
-                    )
-                } else {
-                    Vec::new()
-                };
-            if records.iter().any(|r| r["kind"] == "learning_gap") {
-                return Err(
-                    "canonical evidence cannot establish complete learning coverage".into(),
-                );
-            }
-            batch_bytes = batch_bytes
-                .checked_add(
-                    serde_json::to_vec(&records)
-                        .map_err(|e| e.to_string())?
-                        .len(),
-                )
-                .ok_or("learning recovery batch overflow")?;
-            batch.extend(records);
-            batch_rows += 1;
-            let hash = reader.head().1;
-            if batch_rows >= 256 || batch_bytes >= (1 << 20) {
-                append(&batch, row.sequence, &crate::journal::hex(&hash))?;
-                through = None;
-                batch.clear();
-                batch_rows = 0;
-                batch_bytes = 0;
-            } else {
-                through = Some((row.sequence, hash));
-            }
-        }
-        if reader.head() != head {
-            return Err("learning recovery did not reach the current canonical WAL head".into());
-        }
-        if let Some((sequence, hash)) = through {
-            append(&batch, sequence, &crate::journal::hex(&hash))?;
-        }
-        pending.sort_by_key(|entry| entry.trade_id);
-        self.markouts = pending;
-        self.learning.clear();
-        self.learning_complete = true;
-        Ok(())
-    }
     pub fn create(path: &Path, config: Config, max_record: usize) -> Result<Self> {
         let state = State::new(config.clone())?;
         let mut journal = Journal::create(path, max_record)?;
@@ -6497,7 +6902,7 @@ impl Engine {
             state_version: STATE_VERSION,
             config: Box::new(config),
         })?;
-        Ok(Self::assemble(state, journal, path))
+        Ok(Self::assemble(state, journal, path, None))
     }
     /// Validate frame hashes and checkpoint bindings in one sequential pass.
     /// The state machine is never invoked on the journal payloads.
@@ -6516,7 +6921,7 @@ impl Engine {
                 let Event::Initialize {
                     state_version,
                     config,
-                } = unwire(None, &record.payload)?
+                } = unwire(None, record.payload)?
                 else {
                     return Err("missing Core initialization identity".into());
                 };
@@ -6575,7 +6980,10 @@ impl Engine {
     pub fn checkpoint_due(&self) -> bool {
         self.checkpoints.is_some_and(|policy| {
             let (next, _) = self.journal.head();
-            next.saturating_sub(self.since.0) >= policy.every_records
+            let operating_close_reached = self.state.operating_ledger.closing.as_ref()
+                .and_then(|close| close.wal_anchor.as_ref())
+                .is_some_and(|anchor| anchor.sequence >= self.since.0);
+            operating_close_reached || next.saturating_sub(self.since.0) >= policy.every_records
                 || self.journal.appended_bytes().saturating_sub(self.since.1) >= policy.every_bytes
         })
     }
@@ -6586,20 +6994,12 @@ impl Engine {
     /// completes it with `checkpoint_finish_through` or `checkpoint_failed`. One
     /// checkpoint at a time: the caller begins the next only after it has
     /// finished or failed this one.
-    pub fn checkpoint_begin(
-        &mut self,
-        learning_cut: (u64, &str),
-        pending: &[crate::learning::PendingMarkout],
-    ) -> Result<CheckpointWork> {
+    pub fn checkpoint_begin(&mut self) -> Result<CheckpointWork> {
         self.journal.commit()?;
         let (next, hash) = self.journal.head();
         // A failed attempt waits one interval before the next.
         self.since = (next, self.journal.appended_bytes());
         let sequence = next.checked_sub(1).ok_or("empty core journal")?;
-        if learning_cut.0 != sequence || learning_cut.1 != crate::journal::hex(&hash) {
-            return Err("checkpoint learning watermark differs from the committed WAL head".into());
-        }
-        Self::verify_pending_markouts(&self.markouts, pending)?;
         // This engine holds the writer lock: no checkpoint of its own is in
         // progress, and an offline writer's temporary file is locked.
         let removed_temporaries = crate::checkpoint::remove_stale_temporaries(&self.path)?;
@@ -6607,11 +7007,7 @@ impl Engine {
             state: self.state.clone(),
             sequence,
             hash,
-            learning: crate::checkpoint::LearningCheckpoint {
-                derivation: crate::checkpoint::LearningCheckpoint::DERIVATION,
-                position: self.journal.committed_position()?,
-                pending: self.markouts.clone(),
-            },
+            wal_position: self.journal.committed_position()?,
             journal: self.path.clone(),
             maximum_bytes: self.checkpoints.map(|policy| policy.maximum_bytes),
             removed_temporaries,
@@ -6641,7 +7037,6 @@ impl Engine {
         self.verified.push(VerifiedCheckpoint {
             sequence,
             path: path.clone(),
-            learning: true,
         });
         // Without a policy (a manual call) nothing is retired: only a
         // configured retention may end the full-replay path.
@@ -6670,9 +7065,8 @@ impl Engine {
             .collect();
         crate::checkpoint::remove(&removed)?;
         self.update_companion_bytes()?;
-        let archive_through = (self.verified.len() >= retained
-            && self.verified.iter().all(|verified| verified.learning))
-        .then_some(oldest_sequence.saturating_sub(1).min(archive_through));
+        let archive_through = (self.verified.len() >= retained)
+            .then_some(oldest_sequence.saturating_sub(1).min(archive_through));
         let archived = if let Some(limit) = archive_through {
             self.journal.archive_through(limit)
         } else {
@@ -6712,7 +7106,7 @@ impl Engine {
             .is_some()
         {
             return Ok(Err(
-                "Core WAL carries operating-period audit evidence pending an independent archive handoff".into(),
+                "operating-period Core WAL is retained pending checkpoint reconciliation and recovery validation".into(),
             ));
         }
         let Some(policy) = self.checkpoints else {
@@ -6726,14 +7120,11 @@ impl Engine {
             .iter()
             .filter(|verified| {
                 verified.sequence >= covered
-                    && verified.learning
                     && crate::checkpoint::load(&verified.path).is_ok_and(|checkpoint| {
-                        if checkpoint.header.sequence != verified.sequence
-                            || !checkpoint.header.has_current_learning()
-                        {
+                        if checkpoint.header.sequence != verified.sequence {
                             return false;
                         }
-                        let Some(learning) = &checkpoint.header.learning else {
+                        let Some(position) = checkpoint.header.wal_position else {
                             return false;
                         };
                         let Ok(hash) = checkpoint.chain_hash() else {
@@ -6742,7 +7133,7 @@ impl Engine {
                         Journal::verify_read_position(
                             &self.path,
                             self.journal.maximum_record_bytes(),
-                            learning.position,
+                            position,
                             (verified.sequence, hash),
                         )
                         .is_ok()
@@ -6752,75 +7143,13 @@ impl Engine {
         if valid < policy.retained {
             return Ok(Err(format!(
                 "{valid} of {} retained checkpoints covering record {covered} are on disk and \
-                 valid with current learning anchors: archived segments are kept",
+                 valid with authenticated WAL bookmarks: archived segments are kept",
                 policy.retained
             )));
         }
         crate::journal::prune_archive(&self.path, limit).map(Ok)
     }
 
-    /// Authenticate an independent audit copy while holding the Core writer
-    /// fence. Local copies can be released only with current recovery anchors.
-    pub fn handoff_core_audit(
-        path: &Path,
-        max_record: usize,
-        destination: &Path,
-        release: Option<(usize, (u64, &str), &[crate::learning::PendingMarkout])>,
-        verify_scope: impl FnOnce(&State) -> Result<()>,
-        verify_consumers: impl FnOnce(u64) -> Result<()>,
-    ) -> Result<crate::journal::AuditHandoff> {
-        crate::journal::handoff_audit_prefix(
-            path,
-            max_record,
-            destination,
-            release.is_some(),
-            || verify_scope(&Self::inspect_state(path, max_record, TailPolicy::Strict)?),
-            |through| {
-                verify_consumers(through)?;
-                let (required, learning_cut, pending) = release
-                    .filter(|(count, _, _)| *count > 0)
-                    .ok_or("Core audit release requires current checkpoints")?;
-                let checkpoints = crate::checkpoint::list(path)?;
-                if checkpoints.len() < required {
-                    return Err(format!(
-                        "Core audit release has {} of {required} required checkpoints",
-                        checkpoints.len(),
-                    ));
-                }
-                for (sequence, file) in checkpoints.into_iter().take(required) {
-                    if sequence <= through || sequence > learning_cut.0 {
-                        return Err(
-                            "Core checkpoint falls outside the retained learning range".into()
-                        );
-                    }
-                    let mut checkpoint = crate::checkpoint::load(&file)?;
-                    if checkpoint.header.sequence != sequence
-                        || !checkpoint.header.has_current_learning()
-                    {
-                        return Err("Core audit release requires current learning anchors".into());
-                    }
-                    let learning = checkpoint
-                        .header
-                        .learning
-                        .take()
-                        .ok_or("Core checkpoint is missing its learning anchor")?;
-                    let cut = (sequence, checkpoint.chain_hash()?);
-                    let replay = Replay::from(checkpoint)?;
-                    let mut reader =
-                        Journal::reader_after_position(path, max_record, learning.position, cut)?;
-                    Self::audit_learning_recovery(
-                        &mut reader,
-                        replay,
-                        learning.pending,
-                        Some(learning_cut),
-                        pending,
-                        None,
-                    )?;
-                }
-                Ok(())
-            },
-        )
-    }
     /// Count this journal's checkpoint files against its byte budget.
     fn update_companion_bytes(&mut self) -> Result<()> {
         let bytes = crate::checkpoint::companion_bytes(&self.path)?;
@@ -6872,10 +7201,6 @@ impl Engine {
         }
         self.group = group.is_some();
         Ok(())
-    }
-    /// Runs before every core fsync; see `Journal::set_barrier`.
-    pub fn set_journal_barrier(&mut self, barrier: crate::journal::Barrier) {
-        self.journal.set_barrier(barrier);
     }
     /// Make every accepted record durable.
     pub fn commit_pending(&mut self) -> Result<()> {
@@ -7038,30 +7363,13 @@ impl Engine {
             }
             CommitMode::Standard => self.journal.append_class(&payload, class)?,
         };
-        if matches!(&event, Event::Reconciliation(_)) && self.state.operating_opening.is_none() {
-            next.bind_operating_opening(sequence, self.journal.head().1);
+        if matches!(&event, Event::Reconciliation(_)) {
+            next.bind_operating_boundary(sequence, self.journal.head().1);
         }
-        // Keep the committed account fact even if the evidence outbox is
-        // exhausted. A separate durable halt makes any omitted learning
-        // records explicit and stops new risk while protection can continue.
-        let records = crate::learning::records_remembering(
-            &self.state,
-            &event,
-            &next,
-            &mut self.markouts,
-            sequence,
-        );
-        let capacity = LEARNING_OUTBOX.saturating_sub(self.learning.len());
-        let evidence_gap =
-            records.len() > capacity || records.iter().any(|r| r["kind"] == "learning_gap");
-        self.learning_complete &= !evidence_gap;
-        self.learning.extend(records.into_iter().take(capacity));
+        if self.state.operating_opening.is_some() && self.state.operating_ledger.closing.is_none() {
+            next.record_operating_bookings(sequence, &self.state, &event);
+        }
         self.state = Arc::new(next);
-        if evidence_gap && !self.state.halted.contains(LEARNING_EVIDENCE_HALT) {
-            self.commit(Event::Trip {
-                reason: LEARNING_EVIDENCE_HALT.into(),
-            })?;
-        }
         Ok(sequence)
     }
     /// Commands handed to the venue since this process started.
@@ -7111,7 +7419,7 @@ impl Engine {
         accounting_time: crate::request_budget::TimeRange,
     ) -> Result<()> {
         let intent = self.state.commands.get(&command_id).ok_or("missing cancel intent")?;
-        self.state.check_cancel_target(&intent.command)?;
+        self.state.check_cancel_intent(intent)?;
         self.commit_from(Event::Attempt {
             command_id,
             now_ns,
@@ -7213,6 +7521,51 @@ impl Engine {
         Ok(())
     }
 
+    fn recovery_reader(
+        path: &Path,
+        max_record: usize,
+        policy: TailPolicy,
+        checkpoint: Option<&crate::checkpoint::Checkpoint>,
+    ) -> Result<crate::journal::RecordReader> {
+        if let Some(checkpoint) = checkpoint
+            && let Some(position) = checkpoint.header.wal_position
+        {
+            let cut = (checkpoint.header.sequence, checkpoint.chain_hash()?);
+            return Journal::reader_after_position_with_policy(path, max_record, policy, position, cut);
+        }
+        Journal::reader_with_policy(path, max_record, policy)
+    }
+
+    /// Verify the retained frames a recovery would read against its work bound.
+    /// Account binding and state transitions are checked by recovery itself.
+    pub fn verify_recovery_bound(
+        path: &Path,
+        max_record: usize,
+        policy: TailPolicy,
+        maximum_records: usize,
+    ) -> Result<()> {
+        let mut reader = None;
+        for (_, candidate) in crate::checkpoint::list(path)? {
+            if let Ok(checkpoint) = crate::checkpoint::load(&candidate)
+                && let Ok(anchored) = Self::recovery_reader(path, max_record, policy, Some(&checkpoint))
+            {
+                reader = Some(anchored);
+                break;
+            }
+        }
+        let reader = match reader {
+            Some(reader) => reader,
+            None => Self::recovery_reader(path, max_record, policy, None)?,
+        };
+        for (index, record) in reader.enumerate() {
+            if index >= maximum_records {
+                return Err("primary WAL exceeds watchdog takeover bound".into());
+            }
+            record?;
+        }
+        Ok(())
+    }
+
     /// Reconstruct the last verified state without taking a writer lock or
     /// changing the journal, checkpoints, or temporary files. Startup callers
     /// use this to check persisted identity before recovery is allowed to
@@ -7231,7 +7584,13 @@ impl Engine {
                     continue;
                 }
             };
-            let mut reader = Journal::reader_with_policy(path, max_record, policy)?;
+            let mut reader = match Self::recovery_reader(path, max_record, policy, Some(&checkpoint)) {
+                Ok(reader) => reader,
+                Err(reason) => {
+                    last_refusal = Some(reason);
+                    continue;
+                }
+            };
             let mut replay = Replay::from(checkpoint)?;
             let attempt: Result<()> = reader.try_for_each(|record| {
                 let record = record?;
@@ -7265,13 +7624,16 @@ impl Engine {
     }
     /// Inspect the verified chain through a selected sequence. When the consumer
     /// has a durable cut, require its committed hash before accepting the result.
-    /// Expose the verified physical boundary of each record to the visitor.
+    /// Replay every record. Expose its verified physical boundary and state
+    /// transition to the visitor only when the observation predicate matches.
     pub fn inspect_history_through_bookmarks<F>(
         path: &Path,
         max_record: usize,
         sequence: u64,
         chain_hash: Option<[u8; 32]>,
         position: &mut Option<crate::journal::ReadPosition>,
+        decoded_events: Option<&DecodedWalEvents>,
+        observes: impl Fn(&Event) -> bool,
         mut visit: F,
     ) -> Result<State>
     where
@@ -7287,7 +7649,7 @@ impl Engine {
             ));
         }
         let reader = Journal::reader(path, max_record)?;
-        Self::inspect_history_from_genesis(reader, sequence, chain_hash, position, &mut visit, None)
+        Self::inspect_history_from_genesis(reader, sequence, chain_hash, position, decoded_events, &observes, &mut visit)
     }
 
     fn inspect_history_from_genesis<F>(
@@ -7295,107 +7657,30 @@ impl Engine {
         sequence: u64,
         chain_hash: Option<[u8; 32]>,
         position: &mut Option<crate::journal::ReadPosition>,
+        decoded_events: Option<&DecodedWalEvents>,
+        observes: &impl Fn(&Event) -> bool,
         visit: &mut F,
-        archive_boundary: Option<u64>,
     ) -> Result<State>
     where
         F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
     {
         let mut replay = Replay::scratch();
-        while let Some(row) = reader.next() {
-            let row = row?;
+        while let Some(row) = reader.next_cached(|hash| decoded_events?.lookup(replay.state.as_ref(), hash)) {
+            let (row, cached) = row?;
             let at_cut = row.sequence == sequence;
             if at_cut && chain_hash.is_some_and(|expected| expected != reader.head().1) {
                 return Err("causal history cut belongs to a different Core WAL chain".into());
             }
-            replay.visit_observed(&row, &reader, visit)?;
+            replay.visit_observed(row, cached.as_deref(), &reader, decoded_events, observes, visit)?;
             if at_cut {
                 let (state, _) = replay.finish(reader.head())?;
                 *position = Some(reader.read_position());
-                if let Some(boundary) = archive_boundary
-                    && !reader.has_reached_segment(boundary)
-                {
-                    reader.authenticate_archive_boundary(boundary)?;
-                }
                 return Ok(state);
             }
         }
         Err("causal history cut is not retained in the Core WAL".into())
     }
-    /// Inspect the required range, offering earlier retained frames as context.
-    /// An archived prefix can be replaced by a usable checkpoint strictly
-    /// before the first required frame. Otherwise use the original archived
-    /// segments and verify the chain from genesis.
-    pub fn inspect_retained_history<F>(
-        path: &Path,
-        max_record: usize,
-        first: u64,
-        last: u64,
-        audit_archive: Option<&Path>,
-        mut visit: F,
-    ) -> Result<State>
-    where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
-    {
-        if first < 2 || first > last {
-            return Err("invalid retained Core WAL range".into());
-        }
-        if audit_archive.is_some() {
-            let (reader, boundary) =
-                Journal::original_history_reader(path, max_record, audit_archive)?;
-            return Self::inspect_history_from_genesis(
-                reader, last, None, &mut None, &mut visit, boundary,
-            );
-        }
-        let Some(gap) = crate::journal::gap(path)? else {
-            return Self::inspect_history_through_bookmarks(
-                path, max_record, last, None, &mut None, visit,
-            );
-        };
-        for (sequence, checkpoint_path) in crate::checkpoint::list(path)? {
-            if sequence >= first {
-                continue;
-            }
-            let Ok(checkpoint) = crate::checkpoint::load(&checkpoint_path) else {
-                continue;
-            };
-            if checkpoint.header.sequence != sequence {
-                continue;
-            }
-            let Ok(mut replay) = Replay::from(checkpoint) else {
-                continue;
-            };
-            let mut reader = Journal::reader(path, max_record)?;
-            let Some(start) = reader
-                .by_ref()
-                .find(|row| row.as_ref().map_or(true, |row| row.sequence > sequence))
-            else {
-                continue;
-            };
-            let mut record = start?;
-            if replay.validate_next(&record).is_err() {
-                continue;
-            }
-            loop {
-                replay.visit_observed(&record, &reader, &mut visit)?;
-                if record.sequence == last {
-                    return replay.finish(reader.head()).map(|(state, _)| state);
-                }
-                record = reader
-                    .next()
-                    .ok_or("closing Core WAL frame is not retained")??;
-            }
-        }
-        let (reader, boundary) =
-            Journal::original_history_reader(path, max_record, None).map_err(|reason| {
-                format!(
-                    "no retained checkpoint anchors the requested Core WAL range: {}. {reason}",
-                    gap.describe(path)
-                )
-            })?;
-        Self::inspect_history_from_genesis(reader, last, None, &mut None, &mut visit, boundary)
-    }
-    /// Resume from a verified cut and expose each successor's physical boundary.
+    /// Resume from a verified cut and observe selected successors.
     pub fn inspect_history_after_bookmarks<F>(
         path: &Path,
         max_record: usize,
@@ -7403,6 +7688,8 @@ impl Engine {
         after: (u64, [u8; 32]),
         through: u64,
         position: &mut Option<crate::journal::ReadPosition>,
+        decoded_events: &DecodedWalEvents,
+        observes: impl Fn(&Event) -> bool,
         mut visit: F,
     ) -> Result<(State, [u8; 32])>
     where
@@ -7411,6 +7698,10 @@ impl Engine {
         if through < after.0 {
             return Err("requested WAL cut precedes the supplied replay state".into());
         }
+        let saved = position.ok_or("learner state lacks its WAL bookmark")?;
+        let mut reader = Journal::reader_after_position_with_policy(
+            path, max_record, TailPolicy::RepairTorn, saved, after,
+        )?;
         if through == after.0 {
             return Ok((state, after.1));
         }
@@ -7423,20 +7714,17 @@ impl Engine {
             mismatch: None,
             target: false,
         };
-        let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
-        if let Some(saved) = *position {
-            reader.seek_after(saved, after)?;
-        }
-        while let Some(row) = reader.next() {
-            let row = row?;
+        while let Some(row) = reader.next_cached(|hash| decoded_events.lookup(replay.state.as_ref(), hash)) {
+            let (row, cached) = row?;
             if replay.covers(row.sequence) {
                 continue;
             }
             if row.sequence > through {
                 break;
             }
-            replay.visit_observed(&row, &reader, &mut visit)?;
-            if row.sequence == through {
+            let at_cut = row.sequence == through;
+            replay.visit_observed(row, cached.as_deref(), &reader, Some(decoded_events), &observes, &mut visit)?;
+            if at_cut {
                 let head = reader.head();
                 let (state, _) = replay.finish(head)?;
                 *position = Some(reader.read_position());
@@ -7481,15 +7769,9 @@ impl Engine {
                 }
             };
             let sequence = checkpoint.header.sequence;
-            let learning = checkpoint.header.has_current_learning();
-            let learning_position = checkpoint
-                .header
-                .learning
-                .as_ref()
-                .filter(|_| learning)
-                .map(|anchor| anchor.position);
+            let wal_position = checkpoint.header.wal_position;
             let checkpoint_hash = checkpoint.chain_hash()?;
-            if let Some(position) = learning_position
+            if let Some(position) = wal_position
                 && let Err(reason) = Journal::reader_after_position(
                     path,
                     max_record,
@@ -7498,14 +7780,14 @@ impl Engine {
                 )
             {
                 rejected.push(format!(
-                    "{}: learning WAL bookmark: {reason}",
+                    "{}: checkpoint WAL bookmark: {reason}",
                     candidate.display()
                 ));
                 continue;
             }
             let mut replay = Replay::from(checkpoint)?;
             let visit = |record: &crate::journal::Record| replay.visit(record).map(|_| ());
-            let attempt = if let Some(position) = learning_position {
+            let attempt = if let Some(position) = wal_position {
                 Journal::resume_after_position(
                     path,
                     max_record,
@@ -7526,11 +7808,10 @@ impl Engine {
                 Ok((journal, head)) => match replay.finish(head) {
                     Ok((state, mut origin)) => {
                         origin.rejected = rejected;
-                        let mut engine = Self::assemble(state, journal, path);
+                        let mut engine = Self::assemble(state, journal, path, Some(sequence));
                         engine.verified.push(VerifiedCheckpoint {
                             sequence,
                             path: candidate,
-                            learning,
                         });
                         engine.hygiene(&refused, &mut origin)?;
                         engine.apply(Event::Restart)?;
@@ -7575,7 +7856,7 @@ impl Engine {
         })?;
         let (state, mut origin) = replay.finish(journal.head())?;
         origin.rejected = rejected;
-        let mut engine = Self::assemble(state, journal, path);
+        let mut engine = Self::assemble(state, journal, path, None);
         engine.hygiene(&refused, &mut origin)?;
         engine.apply(Event::Restart)?;
         Ok(Resumed {
@@ -7666,6 +7947,12 @@ impl Engine {
             });
         }
         let exit = exit.map(|(exit, _)| exit);
+        if let Some((command_id, _)) = self.state.pending_commands().find(|(_, intent)| {
+            intent.status == CommandStatus::Prepared && intent.economic_cancel_filled.is_some()
+                && self.state.check_cancel_intent(intent).is_err()
+        }) {
+            return Ok(Work::Withdraw { command_id });
+        }
         // A stop of a session that could have orders at the venue (a
         // deadman was armed, or it ever had an order) sweeps the venue:
         // the kernel's own cancels above, then every ordinary and every
@@ -7812,17 +8099,7 @@ impl Engine {
         if self.state.model.is_some()
             && (self.state.control.is_some() || self.state.active_identification_scope(now_ns).is_some())
         {
-            // Committed execution changes can end a hold before its review
-            // timer. Covered silence alone cannot.
-            let at_ns = match &self.state.last_decision {
-                Some(last) if last.execution_signature == self.state.execution_signature()? => {
-                    last.review_ns
-                }
-                Some(last) if last.decision.now_ns == now_ns => now_ns
-                    .checked_add(1)
-                    .ok_or("decision review clock exhausted")?,
-                _ => now_ns,
-            };
+            let at_ns = self.state.decision_review_at(now_ns)?;
             return Ok(if now_ns >= at_ns {
                 Work::Decide { at_ns: now_ns }
             } else {
@@ -7862,12 +8139,13 @@ impl Engine {
         if source == destination || maximum_records == 0 {
             return Err("invalid emergency journal bounds".into());
         }
-        let _ = Journal::reader_with_policy(source, max_record, policy)?;
-        // Every source row read counts against the takeover bound.
-        let mut pass = |replay: &mut Replay,
+        let open_source = |checkpoint: Option<&crate::checkpoint::Checkpoint>| {
+            Self::recovery_reader(source, max_record, policy, checkpoint)
+        };
+        let mut pass = |mut reader: crate::journal::RecordReader,
+                        replay: &mut Replay,
                         sink: &mut Option<Journal>|
          -> Result<(u64, [u8; 32], Option<TornTail>)> {
-            let mut reader = Journal::reader_with_policy(source, max_record, policy)?;
             for (index, row) in reader.by_ref().enumerate() {
                 if index >= maximum_records {
                     return Err("source journal exceeds takeover record bound".into());
@@ -7888,8 +8166,13 @@ impl Engine {
             let Ok(checkpoint) = crate::checkpoint::load(&candidate) else {
                 continue;
             };
+            let reader = match open_source(Some(&checkpoint)) {
+                Ok(reader) => reader,
+                Err(_) if checkpoint.header.wal_position.is_some() => continue,
+                Err(reason) => return Err(reason),
+            };
             let mut replay = Replay::from(checkpoint.clone())?;
-            let verified = pass(&mut replay, &mut None)
+            let verified = pass(reader, &mut replay, &mut None)
                 .and_then(|(next, hash, _)| replay.finish((next, hash)).map(|_| ()));
             match verified {
                 Ok(()) => {
@@ -7900,32 +8183,35 @@ impl Engine {
                 Err(reason) => return Err(reason),
             }
         }
-        let (mut replay, journal) = match chosen {
+        let (mut replay, journal, reader) = match chosen {
             Some(checkpoint) => {
+                let reader = open_source(Some(&checkpoint))?;
                 // The fork continues the chain where the checkpoint stands.
                 let sequence = checkpoint.header.sequence;
                 let hash = checkpoint.chain_hash()?;
                 let journal = Journal::create_at(destination, max_record, sequence + 1, hash)?;
-                let bytes = crate::checkpoint::encode(&checkpoint.state, sequence, hash)?;
+                let bytes = crate::checkpoint::encode(&checkpoint.state, sequence, hash, None)?;
                 crate::checkpoint::write(destination, sequence, &bytes)?;
-                (Replay::from(checkpoint)?, journal)
+                (Replay::from(checkpoint)?, journal, reader)
             }
-            None => (Replay::scratch(), Journal::create(destination, max_record)?),
+            None => {
+                let reader = open_source(None)?;
+                (Replay::scratch(), Journal::create(destination, max_record)?, reader)
+            }
         };
         replay.target = true;
         let mut sink = Some(journal);
-        let (next, hash, torn) = pass(&mut replay, &mut sink)?;
+        let (next, hash, torn) = pass(reader, &mut replay, &mut sink)?;
         let base = replay.base;
         let (state, _) = replay
             .finish((next, hash))
             .map_err(|e| format!("takeover source: {e}"))?;
         let journal = sink.ok_or("takeover journal missing")?;
-        let mut engine = Self::assemble(state, journal, destination);
+        let mut engine = Self::assemble(state, journal, destination, base.map(|(sequence, _)| sequence));
         if let Some((sequence, _)) = base {
             engine.verified.push(VerifiedCheckpoint {
                 sequence,
                 path: crate::checkpoint::path(destination, sequence),
-                learning: false,
             });
         }
         engine.apply(Event::Restart)?;

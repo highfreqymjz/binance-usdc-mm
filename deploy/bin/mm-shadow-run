@@ -55,7 +55,7 @@ for name in ("binding", "core"):
 b = c["binding"]
 if (b["venue"], b["environment"], b["contract"]["identity"]["instrument"]) != (venue, environment, symbol):
     problems.append("config identity does not match the service environment")
-for key in ("core_wal", "evidence_wal", "stop_file"):
+for key in ("core_wal", "stop_file"):
     if os.path.dirname(os.path.abspath(c[key])) != os.path.abspath(run):
         problems.append(key + " is not in " + run)
 if problems:

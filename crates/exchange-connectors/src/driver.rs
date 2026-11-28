@@ -369,7 +369,7 @@ impl Driver {
         tier: mm_core::engine::ExitTier,
         residual: Option<&str>,
     ) {
-        use crate::runlog::{Category, Event, Reason, Summary};
+        use crate::runlog::{Category, Event, Reason};
         let reduce = u64::from(tier == mm_core::engine::ExitTier::Reduce);
         let mut event = Event::new(Category::Emergency, Reason::EmergencyPlanPrepared)
             .wal_seq(engine.state().sequence)
@@ -379,11 +379,7 @@ impl Driver {
             event = event.detail(residual);
         }
         self.runlog.emit(event);
-        self.runlog.incident(
-            Reason::EmergencyPlanPrepared,
-            None,
-            Summary::of(engine.state()),
-        );
+        self.runlog.fault(Reason::EmergencyPlanPrepared, residual, engine.state());
     }
     pub fn admit_stream(
         &mut self,

@@ -2,9 +2,9 @@
 use super::{COVERAGE_MISSES, Event, State, Watermark};
 use mm_core::{
     control::{
-        fill::{FillCell, FillCellKey, FillOutcome, MAX_CALIBRATED_FILL_LOTS, OrderForecast},
+        fill::{FillCell, FillCellKey, FillOutcome, OrderForecast},
         interval::Interval,
-        kernel::{ARRIVAL_BOUNDARIES_NS, TRADE_LOT_BOUNDARIES},
+        kernel::ARRIVAL_BOUNDARIES_NS,
         model::MarketSupport,
     },
     facts::PublicTrade,
@@ -183,8 +183,16 @@ impl FillLearning {
             self.tracks.retain(|_, tracks| tracks.values().any(|track| !track.expired(state.clock_ns, age_ns)));
         }
         let mut tracked = false;
+        let mut shared_key = label.key;
+        shared_key.context.quote.remaining_lots = 1;
+        shared_key.context.quote.passive_offset_ticks = 0;
+        shared_key.context.spread_ticks = 1;
+        shared_key.context.ahead_microlots = 0;
+        shared_key.context.imbalance_micros = 0;
+        shared_key.context.reference_imbalance_micros =
+            shared_key.context.reference_imbalance_micros.map(|_| 0);
         if (self.tracks.contains_key(law) || self.tracks.len() < 4)
-            && let Ok(key) = serde_json::to_string(&label.key)
+            && let Ok(key) = serde_json::to_string(&shared_key)
         {
             let tracks = self.tracks.entry(law.clone()).or_default();
             if !tracks.contains_key(&key) && tracks.len() >= MAX_CALIBRATION_TRACKS_PER_LAW {
@@ -346,17 +354,9 @@ impl FillLearning {
                         interrupted.push((id, origin.clone(), ExposureEnd::UnsupportedArrival));
                         return false;
                     }
-                    let Some(trade_lot_band) = TRADE_LOT_BOUNDARIES
-                        .partition_point(|&edge| edge <= trade.quantity / units.lot)
-                        .checked_sub(1)
-                    else {
-                        interrupted.push((id, origin.clone(), ExposureEnd::UnsupportedArrival));
-                        return false;
-                    };
                     let arrival_band = ARRIVAL_BOUNDARIES_NS.partition_point(|&edge| edge <= delay);
                     let Some(cell) = origin.forecast.conditional.iter().find(|row| {
                         row.key.arrival_band == arrival_band
-                            && row.key.trade_lot_band == trade_lot_band
                             && delay < row.key.end_ns
                     }) else {
                         interrupted.push((id, origin.clone(), ExposureEnd::UnsupportedArrival));
@@ -443,7 +443,8 @@ impl FillLearning {
                     Action::Post { side, .. } => *side == context.quote.side,
                     _ => true,
                 })
-                || !(1..=MAX_CALIBRATED_FILL_LOTS).contains(&context.quote.remaining_lots)
+                || context.quote.remaining_lots <= 0
+                || context.quote.remaining_lots > model.support.maximum_order_lots
                 || self.awaiting.contains_key(&key.id)
                 || forecast.conditional.is_empty()
                 || before
@@ -648,6 +649,13 @@ struct OutcomeStatistics {
     mark_sum: f64,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct RightCensoredQuantity {
+    samples: u64,
+    marks: u64,
+    mark_sum: f64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct SufficientStatistics {
     samples: u64,
@@ -658,12 +666,18 @@ struct SufficientStatistics {
     first_origin: Option<Watermark>,
     through: Option<Watermark>,
     outcomes: Vec<OutcomeStatistics>,
+    right_censored_quantities: BTreeMap<i64, RightCensoredQuantity>,
     scored_exact: u64,
     scored_joint: u64,
     fill_brier: f64,
     lots_squared_error: f64,
     joint_squared_error: f64,
     zero_joint_squared_error: f64,
+    structural_hazard_sum: f64,
+    structural_hazard_lower_sum: f64,
+    structural_hazard_upper_sum: f64,
+    structural_hazard_samples: u64,
+    structural_positive: u64,
 }
 
 impl SufficientStatistics {
@@ -671,10 +685,13 @@ impl SufficientStatistics {
         Self {
             samples: 0, positive: 0, censored: 0, price_matches: 0,
             oldest_ns: u64::MAX, first_origin: None, through: None,
-            outcomes: vec![OutcomeStatistics::default(); (key.maximum_lots() + 1) as usize],
+            outcomes: vec![OutcomeStatistics::default(); key.quantity_bands().len()],
+            right_censored_quantities: BTreeMap::new(),
             scored_exact: 0, scored_joint: 0, fill_brier: 0.0,
             lots_squared_error: 0.0, joint_squared_error: 0.0,
             zero_joint_squared_error: 0.0,
+            structural_hazard_sum: 0.0, structural_hazard_lower_sum: 0.0,
+            structural_hazard_upper_sum: 0.0, structural_hazard_samples: 0, structural_positive: 0,
         }
     }
 
@@ -684,7 +701,34 @@ impl SufficientStatistics {
             && self.outcomes.iter().skip(1).any(|outcome| outcome.marks > 0)
     }
 
-    fn observe(&mut self, label: &PendingLabel, outcome: Option<&Outcome>, through: &Watermark) {
+    fn extend_support(&mut self, previous: FillCellKey, expanded: FillCellKey) {
+        let previous_bands = previous.quantity_bands();
+        let expanded_bands = expanded.quantity_bands();
+        if expanded_bands.len() <= self.outcomes.len() {
+            return;
+        }
+        let mut outcomes = vec![OutcomeStatistics::default(); expanded_bands.len()];
+        for (index, statistics) in self.outcomes.iter().enumerate() {
+            let lower = previous_bands[index].0;
+            let expanded_index = expanded_bands
+                .partition_point(|&(_, upper)| upper < lower);
+            if let Some(target) = outcomes.get_mut(expanded_index) {
+                target.exact += statistics.exact;
+                target.possible += statistics.possible;
+                target.marks += statistics.marks;
+                target.mark_sum += statistics.mark_sum;
+            }
+        }
+        self.outcomes = outcomes;
+    }
+
+    fn observe(
+        &mut self,
+        label: &PendingLabel,
+        outcome: Option<&Outcome>,
+        through: &Watermark,
+        support_key: FillCellKey,
+    ) {
         self.samples += 1;
         self.censored += u64::from(outcome.is_none());
         self.price_matches += u64::from(label.price_match);
@@ -693,14 +737,39 @@ impl SufficientStatistics {
         self.through = Some(through.clone());
         if let Some(outcome) = outcome {
             self.positive += u64::from(outcome.filled_lots > 0);
-            if let Some(statistics) = usize::try_from(outcome.filled_lots).ok()
-                .and_then(|lots| self.outcomes.get_mut(lots))
+            if label.price_match && let Some(tail) = label.origin.forecast.conditional.iter()
+                .find(|forecast| forecast.key == label.key)
+                .and_then(|forecast| forecast.structural_fill_tails.first())
+            {
+                let lower = tail.lower.clamp(0.0, 1.0 - f64::EPSILON);
+                let upper = tail.upper.clamp(0.0, 1.0 - f64::EPSILON);
+                let probability = tail.midpoint().clamp(0.0, 1.0 - f64::EPSILON);
+                if upper > 0.0 {
+                    self.structural_hazard_sum += -(-probability).ln_1p();
+                    self.structural_hazard_lower_sum += -(-lower).ln_1p();
+                    self.structural_hazard_upper_sum += -(-upper).ln_1p();
+                    self.structural_hazard_samples += 1;
+                    self.structural_positive += u64::from(outcome.filled_lots > 0);
+                }
+            }
+            let bands = support_key.quantity_bands();
+            let band = bands.partition_point(|&(_, upper)| upper < outcome.filled_lots);
+            if let Some(statistics) = self.outcomes.get_mut(band)
             {
                 statistics.exact += 1;
                 statistics.possible += 1;
                 if let Some(mark) = outcome.mark_move_ticks {
                     statistics.marks += 1;
                     statistics.mark_sum += mark;
+                }
+            }
+            let order_lots = label.key.context.quote.remaining_lots;
+            if outcome.filled_lots == order_lots && order_lots > 0 {
+                let censored = self.right_censored_quantities.entry(order_lots).or_default();
+                censored.samples += 1;
+                if let Some(mark) = outcome.mark_move_ticks {
+                    censored.marks += 1;
+                    censored.mark_sum += mark;
                 }
             }
         } else if label.price_match {
@@ -712,18 +781,50 @@ impl SufficientStatistics {
         }
     }
 
-    fn estimates(&self) -> (f64, f64, f64) {
+    fn estimates(&self, key: FillCellKey) -> (f64, f64, f64) {
         let mut fill = 0.0;
         let mut lots = 0.0;
         let mut joint = 0.0;
-        for (quantity, outcome) in self.outcomes.iter().enumerate() {
-            let mass = outcome.exact as f64 / self.samples.max(1) as f64;
-            if quantity > 0 {
+        let bands = key.quantity_bands();
+        let mut censored_by_band = vec![RightCensoredQuantity::default(); bands.len()];
+        let mut censored_quantity_sums = vec![0.0; bands.len()];
+        for (&quantity, censored) in &self.right_censored_quantities {
+            if quantity >= key.maximum_lots() {
+                continue;
+            }
+            let band = bands.partition_point(|&(_, upper)| upper < quantity);
+            if let Some(total) = censored_by_band.get_mut(band) {
+                total.samples += censored.samples;
+                total.marks += censored.marks;
+                total.mark_sum += censored.mark_sum;
+                censored_quantity_sums[band] += quantity as f64 * censored.samples as f64;
+            }
+        }
+        for (index, ((lower, upper), outcome)) in bands.into_iter().zip(&self.outcomes).enumerate() {
+            let quantity = lower as f64 + (upper - lower) as f64 / 2.0;
+            let censored = &censored_by_band[index];
+            let exact = outcome.exact.saturating_sub(censored.samples);
+            let mass = exact as f64 / self.samples.max(1) as f64;
+            if lower > 0 {
                 fill += mass;
             }
-            lots += mass * quantity as f64;
-            if outcome.marks > 0 {
-                joint += mass * quantity as f64 * outcome.mark_sum / outcome.marks as f64;
+            lots += mass * quantity;
+            let marks = outcome.marks.saturating_sub(censored.marks);
+            let mark_sum = outcome.mark_sum - censored.mark_sum;
+            if marks > 0 {
+                joint += mass * quantity * mark_sum / marks as f64;
+            }
+            if censored.samples > 0 {
+                let censored_mass = censored.samples as f64 / self.samples.max(1) as f64;
+                fill += censored_mass;
+                let expected_lots = (censored_quantity_sums[index]
+                    + key.maximum_lots() as f64 * censored.samples as f64)
+                    / (2.0 * censored.samples as f64);
+                lots += censored_mass * expected_lots;
+                if censored.marks > 0 {
+                    joint += censored_mass * expected_lots
+                        * censored.mark_sum / censored.marks as f64;
+                }
             }
         }
         (fill, lots, joint)
@@ -757,23 +858,73 @@ impl SufficientStatistics {
         (log / (2.0 * samples as f64)).sqrt()
     }
 
-    fn bounds(&self, lots: usize, support: Interval, frozen_training_samples: Option<u64>) -> mm_core::Result<(Interval, Interval)> {
+    fn fill_rate_log_multiplier(&self, frozen_training_samples: u64) -> Option<Interval> {
+        let samples = self.structural_hazard_samples;
+        if samples < 2 {
+            return None;
+        }
+        let n = samples as f64;
+        let baseline_hazard = self.structural_hazard_sum / n;
+        if !baseline_hazard.is_finite() || baseline_hazard <= 0.0 {
+            return None;
+        }
+        let radius = self.calibration_radius(samples, Some(frozen_training_samples));
+        let observed = (self.structural_positive as f64 + 1.0) / (n + 2.0);
+        let lower_probability = (self.structural_positive as f64 / n - radius).max(0.0);
+        let upper_probability = (self.structural_positive as f64 / n + radius)
+            .min(1.0 - f64::EPSILON);
+        let shrink = n / (n + 4.0);
+        let estimate = ((-(-observed).ln_1p() / baseline_hazard).ln() * shrink)
+            .clamp(-20.0, 20.0);
+        let lower_baseline = self.structural_hazard_upper_sum / n;
+        let upper_baseline = self.structural_hazard_lower_sum / n;
+        let observed_hazard_lower = -(-lower_probability).ln_1p();
+        let observed_hazard_upper = -(-upper_probability).ln_1p();
+        let lower = ((observed_hazard_lower / lower_baseline).ln() * shrink)
+            .clamp(-20.0, 20.0);
+        let upper = if upper_baseline > 0.0 {
+            ((observed_hazard_upper / upper_baseline).ln() * shrink).clamp(-20.0, 20.0)
+        } else {
+            20.0
+        };
+        Interval::new(lower.min(estimate), upper.max(estimate)).ok()
+    }
+
+    fn bounds(&self, key: FillCellKey, lots: usize, support: Interval, frozen_training_samples: Option<u64>) -> mm_core::Result<(Interval, Interval)> {
+        let (lower, upper) = key.quantity_bands()[lots];
         let statistics = &self.outcomes[lots];
+        let censored_in_band = self.right_censored_quantities.iter()
+            .filter(|(quantity, _)| lower <= **quantity && **quantity <= upper && **quantity < key.maximum_lots())
+            .map(|(_, censored)| censored)
+            .fold(RightCensoredQuantity::default(), |mut total, censored| {
+                total.samples += censored.samples;
+                total.marks += censored.marks;
+                total.mark_sum += censored.mark_sum;
+                total
+            });
+        let censored_from_lower_bands: u64 = self.right_censored_quantities.iter()
+            .filter(|(quantity, _)| **quantity < lower && **quantity < key.maximum_lots())
+            .map(|(_, censored)| censored.samples)
+            .sum();
+        let exact = statistics.exact.saturating_sub(censored_in_band.samples);
+        let possible = statistics.possible.saturating_add(censored_from_lower_bands);
+        let marks = statistics.marks.saturating_sub(censored_in_band.marks);
+        let mark_sum = statistics.mark_sum - censored_in_band.mark_sum;
         let n = self.samples as f64;
         let radius = self.calibration_radius(self.samples, frozen_training_samples);
         let probability = Interval {
-            lower: (statistics.exact as f64 / n - radius).next_down().max(0.0),
-            upper: (statistics.possible as f64 / n + radius).next_up().min(1.0),
+            lower: (exact as f64 / n - radius).next_down().max(0.0),
+            upper: (possible as f64 / n + radius).next_up().min(1.0),
         };
         let mark = if probability.lower == 0.0 {
             support
         } else {
             let product_support = support.hull(Interval::point(0.0));
-            let missing = statistics.possible.checked_sub(statistics.marks)
+            let missing = possible.checked_sub(marks)
                 .ok_or("Mark observations exceed possible outcomes")?;
             // An unobserved product can be zero (a different fill amount)
             // or the Mark move at the corresponding fill amount.
-            let sum = Interval::point(statistics.mark_sum)
+            let sum = Interval::point(mark_sum)
                 .add(product_support.scale(missing as f64)?)?;
             let spread = product_support.width() * radius;
             let numerator = sum.scale(1.0 / n)?.add(Interval::new(-spread, spread)?)?;
@@ -801,11 +952,29 @@ impl SufficientStatistics {
         })
     }
 
-    fn fill_tail(&self, lots: usize, frozen_training_samples: Option<u64>) -> Option<Interval> {
-        let exact: u64 = self.outcomes.get(lots..)?.iter().map(|outcome| outcome.exact).sum();
+    fn fill_tail(
+        &self,
+        key: FillCellKey,
+        minimum_lots: i64,
+        frozen_training_samples: Option<u64>,
+    ) -> Option<Interval> {
+        let bands = key.quantity_bands();
+        let index = bands.partition_point(|&(_, upper)| upper < minimum_lots);
+        let observed_exact: u64 = self.outcomes.get(index..)?.iter().map(|outcome| outcome.exact).sum();
         let one_lot = self.outcomes.get(1)?;
         let censored_at_price = one_lot.possible.checked_sub(one_lot.exact)?;
-        let possible = exact.checked_add(censored_at_price)?;
+        let right_censored: u64 = self.right_censored_quantities.iter()
+            .filter(|(quantity, _)| **quantity < minimum_lots)
+            .map(|(_, censored)| censored.samples)
+            .sum();
+        let threshold_band_lower = bands.get(index)?.0;
+        let censored_in_threshold_band: u64 = self.right_censored_quantities.iter()
+            .filter(|(quantity, _)| threshold_band_lower <= **quantity && **quantity < minimum_lots)
+            .map(|(_, censored)| censored.samples)
+            .sum();
+        let exact = observed_exact.checked_sub(censored_in_threshold_band)?;
+        let possible = exact.checked_add(censored_at_price)?
+            .checked_add(right_censored)?;
         if possible > self.samples || self.samples == 0 {
             return None;
         }
@@ -822,6 +991,11 @@ impl SufficientStatistics {
         self.positive += other.positive;
         self.censored += other.censored;
         self.price_matches += other.price_matches;
+        self.structural_hazard_sum += other.structural_hazard_sum;
+        self.structural_hazard_lower_sum += other.structural_hazard_lower_sum;
+        self.structural_hazard_upper_sum += other.structural_hazard_upper_sum;
+        self.structural_hazard_samples += other.structural_hazard_samples;
+        self.structural_positive += other.structural_positive;
         self.oldest_ns = self.oldest_ns.min(other.oldest_ns);
         if let Some(through) = &other.through {
             self.through = Some(through.clone());
@@ -829,6 +1003,12 @@ impl SufficientStatistics {
         for (target, source) in self.outcomes.iter_mut().zip(&other.outcomes) {
             target.exact += source.exact;
             target.possible += source.possible;
+            target.marks += source.marks;
+            target.mark_sum += source.mark_sum;
+        }
+        for (&quantity, source) in &other.right_censored_quantities {
+            let target = self.right_censored_quantities.entry(quantity).or_default();
+            target.samples += source.samples;
             target.marks += source.marks;
             target.mark_sum += source.mark_sum;
         }
@@ -880,12 +1060,18 @@ impl CalibrationTrack {
         if previous.is_some_and(|cut| cut.sequence >= label.origin.through.sequence) {
             return;
         }
+        if label.key.context.quote.remaining_lots > self.key.context.quote.remaining_lots {
+            let previous = self.key;
+            self.key.context.quote.remaining_lots = label.key.context.quote.remaining_lots;
+            self.training.extend_support(previous, self.key);
+            self.scoring.extend_support(previous, self.key);
+        }
         if self.scoring.samples == 0 && !self.training.ready(minimum_fills, None) {
-            self.training.observe(label, outcome, through);
+            self.training.observe(label, outcome, through, self.key);
             return;
         }
-        let forecast = self.training.estimates();
-        self.scoring.observe(label, outcome, through);
+        let forecast = self.training.estimates(label.key);
+        self.scoring.observe(label, outcome, through, self.key);
         if let Some(outcome) = outcome {
             self.scoring.score(outcome, forecast);
         }
@@ -909,9 +1095,9 @@ impl CalibrationTrack {
             return None;
         }
         let mut outcomes = Vec::with_capacity(training.outcomes.len());
-        for lots in 0..training.outcomes.len() {
-            let (probability, mark) = training.bounds(lots, self.mark_support, None).ok()?;
-            let (observed, observed_mark) = scored.bounds(lots, self.mark_support, frozen_training_samples).ok()?;
+        for (band, (lower, upper)) in self.key.quantity_bands().into_iter().enumerate() {
+            let (probability, mark) = training.bounds(self.key, band, self.mark_support, None).ok()?;
+            let (observed, observed_mark) = scored.bounds(self.key, band, self.mark_support, frozen_training_samples).ok()?;
             if probability.lower > observed.upper || observed.lower > probability.upper
                 || mark.lower > observed_mark.upper || observed_mark.lower > mark.upper
             {
@@ -919,7 +1105,9 @@ impl CalibrationTrack {
             }
             outcomes.push(FillOutcome {
                 probability: probability.hull(observed),
-                mark_move_ticks: mark.hull(observed_mark),
+                // A mean Mark for a quantity interval cannot bound the
+                // quantity-weighted Mark without its within-band covariance.
+                mark_move_ticks: if lower == upper { mark.hull(observed_mark) } else { self.mark_support },
             });
         }
         let price_bounds = |statistics: &SufficientStatistics, training_samples| {
@@ -934,6 +1122,7 @@ impl CalibrationTrack {
             return None;
         }
         let price_match = trained_price.hull(scored_price);
+        let fill_rate_log_multiplier = scored.fill_rate_log_multiplier(training.samples);
         let trained_fill_given_price = training.fill_given_price_bounds(None)?;
         let scored_fill_given_price = scored.fill_given_price_bounds(frozen_training_samples)?;
         if trained_fill_given_price.upper < scored_fill_given_price.lower
@@ -951,14 +1140,14 @@ impl CalibrationTrack {
         let masses: Vec<_> = outcomes.iter().map(|outcome| outcome.probability).collect();
         mm_core::control::interval::nominal_probabilities(&masses).ok()?;
         let mut fill_tails = Vec::with_capacity(outcomes.len().saturating_sub(1));
-        for lots in 1..outcomes.len() {
-            let predicted = training.fill_tail(lots, None)?;
-            let observed = scored.fill_tail(lots, frozen_training_samples)?;
+        for &(minimum_lots, _) in self.key.quantity_bands().iter().skip(1) {
+            let predicted = training.fill_tail(self.key, minimum_lots, None)?;
+            let observed = scored.fill_tail(self.key, minimum_lots, frozen_training_samples)?;
             if predicted.lower > observed.upper || observed.lower > predicted.upper {
                 return None;
             }
             let tail = predicted.hull(observed);
-            fill_tails.push(if lots == 1 {
+            fill_tails.push(if minimum_lots == 1 {
                 tail.clamp(fill_probability.lower, fill_probability.upper).ok()?
             } else {
                 tail
@@ -966,6 +1155,7 @@ impl CalibrationTrack {
         }
         Some(FillCell {
             key: self.key, outcomes, price_match, fill_tails,
+            fill_rate_log_multiplier,
             trained_through: training.through.clone()?,
             first_scored_at: scored.first_origin.clone()?,
             scored_through: scored.through.clone()?,

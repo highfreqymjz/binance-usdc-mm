@@ -10,8 +10,9 @@
 //! mark change it implies, and the one reward vector of §8.2. Nothing here
 //! enumerates hidden public paths: every quantity is a function of the
 //! observed memory, the displayed external depth and the released laws.
-use super::fill::{FillCellKey, FillContext, FillMoments, FillOutcome};
+use super::fill::{FillCellKey, FillContext, FillMoments, ProjectedFill, projected_fill_tail};
 use super::interval::Interval;
+use super::inventory::{InventoryReviewOutcome, InventoryReviewRow, InventoryState};
 use super::market::Touch;
 use super::model::{CommandOperation, ExecutionLaw, MarketLaw};
 use crate::joint::control::OrderKey;
@@ -30,6 +31,14 @@ pub struct KernelOrder {
     pub remaining_lots: i64,
     /// External lots ahead at its price.
     pub ahead_lots: Interval,
+    pub resting_age: RestingAge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RestingAge {
+    Entry,
+    Confirmed(u64),
+    Unknown,
 }
 
 /// A funding settlement inside the step horizon: the step is cut there.
@@ -76,7 +85,6 @@ pub struct KernelInput<'a> {
 /// Shared strata for prediction and prospective execution evidence.
 pub const ARRIVAL_BOUNDARIES_NS: [u64; 6] =
     [1_000_000, 5_000_000, 20_000_000, 100_000_000, 500_000_000, 2_000_000_000];
-pub const TRADE_LOT_BOUNDARIES: [i64; 4] = [1, 5, 17, 65];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,7 +116,8 @@ pub struct StepRow {
     pub time_support_seconds: Interval,
     pub reward: ValueVector,
     pub fills: Vec<Fill>,
-    execution: Option<(usize, Vec<FillOutcome>)>,
+    execution: Option<(usize, Vec<ProjectedFill>)>,
+    structural_execution: Option<(usize, Vec<Interval>)>,
     exact_execution: bool,
     trade_channel_mass: Option<(usize, f64)>,
     service_lots_upper: Option<i64>,
@@ -165,19 +174,15 @@ impl CommandTransition {
 
 impl StepRow {
     pub(super) fn command_effect_key(
-        &self, input: &KernelInput<'_>, command: &CommandTransition,
-    ) -> Result<super::model::CommandEffectKey> {
-        use super::model::{CommandEffectKey, CommandGeometry};
-        Ok(CommandEffectKey {
-            operation: command.operation,
-            geometry: CommandGeometry::at_touch(
-                &input.touch, command.previous(&input.orders)?, command.requested.as_ref(),
-            )?,
+        &self, operation: CommandOperation, geometry: super::model::CommandGeometry,
+    ) -> super::model::CommandEffectKey {
+        super::model::CommandEffectKey {
+            operation,
+            geometry,
             event: self.event,
             start_ns: (self.time_support_seconds.lower * 1e9).round() as u64,
             end_ns: (self.time_support_seconds.upper * 1e9).round() as u64,
-            trade_lots: self.trade_lot_support,
-        })
+        }
     }
 
     pub fn fill_key(&self, input: &KernelInput<'_>, order: usize) -> Result<Option<FillCellKey>> {
@@ -185,9 +190,9 @@ impl StepRow {
         if !matches!(self.event, EventTag::AggregateTrade { aggressor } if aggressor == -target.side) {
             return Ok(None);
         }
-        let Some((lower, _)) = self.trade_lot_support else { return Ok(None) };
+        let Some((_lower, _)) = self.trade_lot_support else { return Ok(None) };
         let context = FillContext::new(&input.touch, target, &input.law.features, input.features)?;
-        Ok(Some(FillCellKey::for_trade(context, lower, self.time_support_seconds)?))
+        Ok(Some(FillCellKey::for_trade(context, self.time_support_seconds)?))
     }
 
     /// The public mass is unchanged. Subdivide only the conditional execution
@@ -196,17 +201,24 @@ impl StepRow {
         self.execution.as_ref().is_some_and(|(target, _)| *target == order)
     }
 
+    pub fn structural_fill_tails(&self, order: usize) -> Option<&[Interval]> {
+        self.structural_execution.as_ref()
+            .filter(|(target, _)| *target == order)
+            .map(|(_, tails)| tails.as_slice())
+    }
+
     pub fn realizations(&self, input: &KernelInput<'_>) -> Result<Vec<(Interval, Self)>> {
         let Some((order, outcomes)) = &self.execution else {
             return Ok(vec![(Interval::point(1.0), self.clone())]);
         };
         let mut branches = Vec::new();
-        for (lots, outcome) in outcomes.iter().enumerate().filter(|(_, outcome)| outcome.probability.upper > 0.0) {
+        for fill in outcomes.iter().filter(|fill| fill.outcome.probability.upper > 0.0) {
+            let outcome = fill.outcome;
             let mut row = self.clone();
             row.execution = None;
             row.exact_execution = true;
-            row.fills = if lots == 0 { Vec::new() } else {
-                vec![Fill { order: *order, lots: Interval::point(lots as f64) }]
+            row.fills = if fill.lots.upper == 0.0 { Vec::new() } else {
+                vec![Fill { order: *order, lots: fill.lots }]
             };
             let origin = input.touch.mark_ticks as f64;
             let fill_mark = outcome.mark_move_ticks.clamp(
@@ -227,14 +239,17 @@ impl StepRow {
             && *target == order
         {
             use super::reward::conditional_interval_mixture;
-            let quantities: Vec<_> = outcomes.iter().enumerate().map(|(lots, outcome)| {
-                (outcome.probability, Interval::point(lots as f64))
+            let quantities: Vec<_> = outcomes.iter().map(|fill| {
+                (fill.outcome.probability, fill.lots)
             }).collect();
-            let markout = outcomes.iter().enumerate().map(|(lots, outcome)| {
-                Ok((outcome.probability, outcome.mark_move_ticks.scale(lots as f64)?))
+            let markout = outcomes.iter().map(|fill| {
+                Ok((fill.outcome.probability, fill.outcome.mark_move_ticks.mul(fill.lots)?))
             }).collect::<Result<Vec<_>>>()?;
+            let mark_support = outcomes.iter().map(|fill| fill.outcome.mark_move_ticks)
+                .reduce(Interval::hull).ok_or("empty conditional fill projection")?;
+            let (probability, _) = projected_fill_tail(outcomes, 1, mark_support)?;
             return Ok(FillMoments {
-                probability: Interval::point(1.0).sub(outcomes[0].probability)?.probability()?,
+                probability,
                 lots: conditional_interval_mixture(&quantities)?.clamp(0.0, maximum_lots as f64)?,
                 lot_mark_ticks: Some(conditional_interval_mixture(&markout)?),
             });
@@ -267,7 +282,7 @@ impl StepRow {
                 _ => return Err("invalid fill side".into()),
             };
             if self.exact_execution {
-                // A calibrated realization conditions on one exact order outcome.
+                // A calibrated realization conditions on one order's quantity band.
                 return Ok(signed);
             }
             // An aggregate notification can match one own price or miss all.
@@ -277,24 +292,79 @@ impl StepRow {
     }
 }
 
-pub(super) fn clean_command_reward(input: &KernelInput<'_>, elapsed: Interval) -> Result<ValueVector> {
-    RewardContext::from_input(input).row(&input.orders, &[], Interval::point(0.0), elapsed, None)
-}
-
 pub(super) fn settled_command_fill_reward(
-    input: &KernelInput<'_>, order: &KernelOrder, lots: i64, elapsed: Interval,
+    input: &KernelInput<'_>, terminal: &StepRow, order: &KernelOrder, lots: i64,
     fee_rate: f64, fee_rounding_scale: u8,
 ) -> Result<ValueVector> {
+    let inventory_after = input.inventory_lots.checked_add(i64::from(order.side) * lots)
+        .ok_or("settled command inventory overflow")?;
     let mut reward = RewardContext::from_input(input);
     reward.maker_fee_rate = fee_rate;
     let mut value = reward.row(
         std::slice::from_ref(order),
         &[Fill { order: 0, lots: Interval::point(lots as f64) }],
-        Interval::point(0.0), elapsed, None,
+        Interval::point(0.0), Interval::point(0.0), None,
     )?;
+    let exposure = Interval::point(input.inventory_lots as f64)
+        .hull(Interval::point(inventory_after as f64));
+    let nearest = if exposure.contains(0.0) { 0.0 }
+        else { exposure.lower.abs().min(exposure.upper.abs()) };
+    let farthest = exposure.lower.abs().max(exposure.upper.abs());
+    let absolute = Interval::new(nearest, farthest)?.scale(input.money_per_lot_tick)?;
+    value.running_risk = absolute.mul(absolute)?.mul(input.mark_variance_ticks2_per_second)?
+        .mul(terminal.time_support_seconds)?.max(Interval::point(0.0));
     let rounding = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
     value.profit = value.profit.add(Interval::new(-rounding, rounding)?)?;
     Ok(value)
+}
+
+impl StepRow {
+    pub(super) fn command_terminal(
+        &self, input: &KernelInput<'_>, inventory: i64, orders: &[KernelOrder], capital_seconds: Interval,
+    ) -> Result<Self> {
+        let mut terminal = self.clone();
+        terminal.execution = None;
+        terminal.exact_execution = false;
+        terminal.fills.clear();
+        if let EventTag::AggregateTrade { aggressor } = self.event {
+            // Command outcomes do not identify the conditional fill law at
+            // the terminal public event. Bound service without reusing it.
+            for (index, order) in orders.iter().enumerate().filter(|(_, order)| order.side == -aggressor) {
+                let maximum = order.remaining_lots.min(self.service_lots_upper.unwrap_or(i64::MAX));
+                if maximum > 0 {
+                    terminal.fills.push(Fill { order: index, lots: Interval::new(0.0, maximum as f64)? });
+                }
+            }
+            terminal.fills.sort_unstable_by_key(|fill| orders[fill.order].price_ticks);
+        }
+        let mut context = RewardContext::from_input(input);
+        context.inventory_lots = inventory;
+        terminal.reward = context.row(
+            orders, &[], self.mark_change_ticks, self.time_support_seconds,
+            self.command_funding(input, inventory),
+        )?;
+        for at_price in terminal.fills.chunk_by(|left, right| {
+            orders[left.order].price_ticks == orders[right.order].price_ticks
+        }) {
+            let (_, maximum) = fill_total_bounds(orders, at_price, self.service_lots_upper)?;
+            let aggregate = Fill { order: at_price[0].order, lots: Interval::new(0.0, maximum as f64)? };
+            terminal.reward = terminal.reward.hull(&context.row(
+                orders, &[aggregate], self.mark_change_ticks, self.time_support_seconds, None,
+            )?)?;
+        }
+        terminal.reward.resources[CAPITAL_SECONDS] = capital_seconds;
+        Ok(terminal)
+    }
+
+    fn command_funding(&self, input: &KernelInput<'_>, inventory: i64) -> Option<f64> {
+        if self.event != EventTag::Horizon {
+            return None;
+        }
+        input.funding_at_horizon.map(|term| {
+            -(inventory as f64) * input.touch.mark_ticks as f64 * input.money_per_lot_tick * term.rate
+        })
+    }
+
 }
 
 fn fill_total_bounds(
@@ -319,6 +389,170 @@ fn fill_total_bounds(
     Ok((low, high))
 }
 
+/// Model a no-command review with the same public rows and execution
+/// realizations used to value outstanding quotes.
+pub(crate) fn waiting_inventory_state(
+    input: &KernelInput<'_>,
+    rows: &[StepRow],
+    lattice: &std::ops::RangeInclusive<i64>,
+    disposal: ValueVector,
+    work: &mut usize,
+) -> Result<InventoryState> {
+    if input.funding_at_horizon.is_some() || input.requests != 0.0 {
+        return Err("reference waiting review must exclude funding and requests".into());
+    }
+    let reviews = rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
+        let outcomes = row.realizations(input)?.into_iter().map(|(probability, realization)| {
+            Ok(InventoryReviewOutcome {
+                probability,
+                signed_fill_lots: realization.signed_fill_bounds(&input.orders)?,
+                reward: realization.reward,
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(InventoryReviewRow {
+            probability: row.probability, elapsed_seconds: row.elapsed_seconds, outcomes,
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    InventoryState::from_review(input.inventory_lots, lattice, &reviews, disposal, work)
+}
+
+/// Build a common public-review cycle for one passive command and the
+/// other executable orders. Conditional command probabilities are shared
+/// with Trader; concurrent fills are bounded jointly by physical capacity.
+/// The caller must account for every outstanding obligation and supply an
+/// upper bound on margin occupied throughout the cycle in capital_money.
+pub(crate) fn command_inventory_state(
+    input: &KernelInput<'_>,
+    rows: &[StepRow],
+    command: &CommandTransition,
+    fee_rounding_scale: u8,
+    lattice: &std::ops::RangeInclusive<i64>,
+    disposal: ValueVector,
+    work: &mut usize,
+) -> Result<InventoryState> {
+    use super::model::{CommandEffect, CommandGeometry};
+
+    if input.funding_at_horizon.is_some() || input.requests != 1.0 || fee_rounding_scale > 18 {
+        return Err("invalid reference command review economics".into());
+    }
+    let previous = command.previous(&input.orders)?;
+    let requested = command.requested.as_ref();
+    command.requested_at_cut(&input.orders)?;
+    let order = previous.or(requested).ok_or("missing reference command order")?;
+    if !matches!(order.side, -1 | 1) {
+        return Err("invalid reference command side".into());
+    }
+    let geometry = CommandGeometry::at_touch(&input.touch, previous, requested)?;
+    let all_prices = previous.into_iter().chain(requested).map(|quote| Interval::point(quote.price_ticks as f64))
+        .reduce(Interval::hull).ok_or("missing reference command price")?;
+    let mark = Interval::point(input.touch.mark_ticks as f64);
+    let mark_change = input.mark_support_ticks.sub(mark)?;
+    let fee_quantum = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
+    let origin = Interval::point(input.inventory_lots as f64);
+    let reward_context = RewardContext::from_input(input);
+    let mut other_bounds = (0i64, 0i64);
+    let mut other_notional = Interval::point(0.0);
+    let mut other_edge = Interval::point(0.0);
+    let mut other_fee_lots = 0i64;
+    // No private joint law identifies these fills conditional on a command
+    // result. Enclose all executions without multiplying marginal laws.
+    for quote in input.orders.iter().filter(|quote| Some(&quote.key) != command.previous.as_ref()) {
+        if !matches!(quote.side, -1 | 1) || quote.remaining_lots <= 0 || quote.price_ticks <= 0 {
+            return Err("invalid concurrent reference order".into());
+        }
+        if quote.side > 0 {
+            other_bounds.1 = other_bounds.1.checked_add(quote.remaining_lots).ok_or("reference buy support overflow")?;
+        } else {
+            other_bounds.0 = other_bounds.0.checked_sub(quote.remaining_lots).ok_or("reference sell support overflow")?;
+        }
+        other_fee_lots = other_fee_lots.checked_add(quote.remaining_lots).ok_or("reference fee support overflow")?;
+        let quantity = Interval::new(0.0, quote.remaining_lots as f64)?;
+        let price = Interval::point(quote.price_ticks as f64);
+        other_notional = other_notional.add(quantity.mul(price)?)?;
+        other_edge = other_edge.add(quantity.scale(f64::from(quote.side))?
+            .mul(input.mark_support_ticks.sub(price)?)?)?;
+    }
+    let reviews = rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
+        let key = row.command_effect_key(command.operation, geometry);
+        let cell = input.execution.command_effect(key, input.now_ns)
+            .ok_or("Unknown: reference command lacks applicable private execution evidence")?;
+        let elapsed = row.time_support_seconds;
+        let outcomes = cell.outcomes().map(|(probability, effect)| {
+            let (minimum, maximum, price) = match effect {
+                CommandEffect::Applied if command.operation == super::model::CommandOperation::Cancel => {
+                    // A confirmed Cancel has removed the referenced generation.
+                    // Its later execution mass is zero. Any fill ordered before
+                    // the cancellation is represented by the separate settled
+                    // fill outcomes, so no residual-order continuation applies.
+                    (0, 0, all_prices)
+                }
+                CommandEffect::Applied => {
+                    return Err("Unknown: applied reference quote lacks post-review order continuation".into());
+                }
+                CommandEffect::Rejected if command.operation == super::model::CommandOperation::Post => {
+                    (0, 0, all_prices)
+                }
+                CommandEffect::Rejected => {
+                    return Err("Unknown: rejected Cancel or Amend leaves the prior order active without continuation".into());
+                }
+                CommandEffect::OldGenerationTerminated => (0, 0, all_prices),
+                CommandEffect::Outstanding | CommandEffect::Unresolved => {
+                    return Err("Unknown: unresolved reference quote lacks joint order continuation".into());
+                }
+                CommandEffect::SettledFill(fill) => {
+                    let fee_rate = fill.maker_fee_millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
+                    if fee_rate != input.maker_fee_rate || fill.fee_rounding_scale != fee_rounding_scale {
+                        return Err("Unknown: reference command fill fee differs from the current schedule".into());
+                    }
+                    if fill.shape.lots <= 0 || fill.shape.lots > order.remaining_lots
+                        || (!fill.shape.terminal && fill.shape.lots == order.remaining_lots)
+                    {
+                        return Err("invalid settled reference command fill quantity".into());
+                    }
+                    if !fill.shape.terminal {
+                        return Err("Unknown: partial reference fill lacks residual-order continuation".into());
+                    }
+                    (fill.shape.lots, fill.shape.lots, Interval::point(order.price_ticks as f64))
+                }
+            };
+            if minimum < 0 || minimum > maximum {
+                return Err("invalid reference command fill support".into());
+            }
+            let target = if order.side > 0 { (minimum, maximum) } else { (-maximum, -minimum) };
+            let bounds = (
+                target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
+                target.1.checked_add(other_bounds.1).ok_or("reference maximum fill overflow")?,
+            );
+            let filled = Interval::new(minimum as f64, maximum as f64)?;
+            let signed = Interval::new(target.0 as f64, target.1 as f64)?;
+            let mut reward = reward_context.row(&[], &[], mark_change, elapsed, None)?;
+            reward.maker_notional = filled.mul(price)?.add(other_notional)?.scale(input.money_per_lot_tick)?
+                .max(Interval::point(0.0));
+            let fee_slack = filled.add(Interval::point(other_fee_lots as f64))?.scale(fee_quantum)?.upper;
+            let fees = reward.maker_notional.scale(input.maker_fee_rate)?
+                .add(Interval::new(-fee_slack, fee_slack)?)?;
+            reward.profit = reward.profit.add(
+                signed.mul(input.mark_support_ticks.sub(price)?)?.add(other_edge)?.scale(input.money_per_lot_tick)?,
+            )?.sub(fees)?;
+            let prefix = Interval::new(
+                target.0.min(0).checked_add(other_bounds.0).ok_or("reference minimum prefix overflow")? as f64,
+                target.1.max(0).checked_add(other_bounds.1).ok_or("reference maximum prefix overflow")? as f64,
+            )?;
+            let exposure = origin.add(prefix)?.scale(input.money_per_lot_tick)?;
+            let nearest = if exposure.contains(0.0) { 0.0 }
+                else { exposure.lower.abs().min(exposure.upper.abs()) };
+            let farthest = exposure.lower.abs().max(exposure.upper.abs());
+            reward.running_risk = Interval::new(nearest, farthest)?.mul(Interval::new(nearest, farthest)?)?
+                .mul(input.mark_variance_ticks2_per_second)?.mul(elapsed)?.max(Interval::point(0.0));
+            reward.resources[CAPITAL_SECONDS] = Interval::new(0.0, input.capital_money)?.mul(elapsed)?
+                .max(Interval::point(0.0));
+            Ok(InventoryReviewOutcome { probability, signed_fill_lots: bounds, reward })
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(InventoryReviewRow { probability: row.probability, elapsed_seconds: row.elapsed_seconds, outcomes })
+    }).collect::<Result<Vec<_>>>()?;
+    InventoryState::from_review(input.inventory_lots, lattice, &reviews, disposal, work)
+}
+
 /// Evaluate the step rows. The rows enclose the whole probability law: their
 /// probabilities sum to an interval containing 1.
 pub fn evaluate(input: &KernelInput<'_>) -> Result<Vec<StepRow>> {
@@ -333,17 +567,31 @@ pub struct Evaluator {
     memory_error_by_decay: Vec<f64>,
     excitation: Vec<Vec<Vec<f64>>>,
     channels: usize,
-    cache: std::collections::HashMap<Vec<u64>, Integrals>,
+    cache: std::collections::HashMap<(u64, u64), Integrals>,
+    boundaries: std::collections::HashMap<u64, HazardBoundary>,
     mark_laws: Vec<crate::joint::hawkes::MarkLaw>,
-    service_tails: std::collections::HashMap<ServiceTailKey, Vec<f64>>,
+    service_tails: std::collections::HashMap<ServiceTailKey, std::collections::HashMap<i64, Interval>>,
+    quantity_bands: std::collections::BTreeMap<(FillCellKey, i64), Vec<(i64, i64)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ServiceTailKey {
     channel: usize,
     quantity_support: (i64, Option<i64>),
-    front_bits: u64,
-    service_bits: u64,
+    mass_bits: u64,
+    front_bits: [u64; 2],
+    service_bits: [u64; 2],
+}
+impl ServiceTailKey {
+    fn new(channel: usize, quantity_support: (i64, Option<i64>), mass: f64, ahead: Interval, service: Interval) -> Self {
+        Self {
+            channel,
+            quantity_support,
+            mass_bits: mass.to_bits(),
+            front_bits: [ahead.lower.to_bits(), ahead.upper.to_bits()],
+            service_bits: [service.lower.to_bits(), service.upper.to_bits()],
+        }
+    }
 }
 impl Evaluator {
     pub fn new(input: &KernelInput<'_>) -> Result<Self> {
@@ -378,8 +626,10 @@ impl Evaluator {
             memory_error_by_decay: input.memory_error_by_decay.to_vec(),
             excitation: p.excitation.clone(),
             cache: std::collections::HashMap::new(),
+            boundaries: std::collections::HashMap::new(),
             mark_laws: p.channels.iter().map(|channel| channel.marks.clone()).collect(),
             service_tails: std::collections::HashMap::new(),
+            quantity_bands: std::collections::BTreeMap::new(),
         })
     }
     /// Whether `input` shares this evaluator's market state and laws.
@@ -396,74 +646,64 @@ impl Evaluator {
             && p.channels.iter().map(|channel| &channel.marks).eq(self.mark_laws.iter())
     }
     fn integrals(&mut self, a: f64, b: f64) -> Result<Integrals> {
-        let key = vec![a.to_bits(), b.to_bits()];
+        let key = (a.to_bits(), b.to_bits());
         if let Some(cached) = self.cache.get(&key) {
             return Ok(cached.clone());
         }
-        let integrals = self.hazards.first_arrival(a, b, self.channels)?;
+        for time in [a, b] {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.boundaries.entry(time.to_bits()) {
+                entry.insert(self.hazards.boundary(time)?);
+            }
+        }
+        let integrals = self.hazards.first_arrival(a, b, &self.boundaries[&key.0], &self.boundaries[&key.1])?;
         self.cache.insert(key, integrals.clone());
         Ok(integrals)
     }
 
-    /// Check the post-activation fill law on the already computed public rows.
-    /// An individual fill cell qualifies only when the joint service allocation
-    /// reduces to one own order on the passive side.
-    pub(super) fn requested_fill_valid_until(
+    /// Conditional quantity and Mark atoms on one already computed public row.
+    pub(super) fn requested_fill_outcomes(
         &mut self,
         input: &KernelInput<'_>,
-        rows: &[StepRow],
+        row: &StepRow,
         target: &KernelOrder,
-        orders: &[KernelOrder],
-    ) -> Result<Option<u64>> {
-        if orders.iter().filter(|order| order.side == target.side && order.remaining_lots > 0).count() != 1 {
+    ) -> Result<Option<(Vec<ProjectedFill>, u64)>> {
+        if !matches!(row.event, EventTag::AggregateTrade { aggressor } if aggressor == -target.side)
+            || row.probability.upper <= 0.0
+        {
             return Ok(None);
         }
+        let (Some((channel, mass)), Some(support)) = (row.trade_channel_mass, row.trade_lot_support) else {
+            return Ok(None);
+        };
         let context = FillContext::new(&input.touch, target, &input.law.features, input.features)?;
+        let key = FillCellKey::for_trade(context, row.time_support_seconds)?;
+        let Some(evidence) = input.execution.fill_cell(key, input.now_ns) else {
+            return Ok(None);
+        };
         let service = input.execution.service_fraction.upper;
-        let mut valid_until = None::<u64>;
-        for row in rows {
-            if !matches!(row.event, EventTag::AggregateTrade { aggressor } if aggressor == -target.side)
-                || row.probability.upper <= 0.0
-            {
-                continue;
-            }
-            let (Some((channel, mass)), Some(support)) = (row.trade_channel_mass, row.trade_lot_support) else {
-                continue;
-            };
-            let key = FillCellKey::for_trade(context, support.0, row.time_support_seconds)?;
-            let Some(evidence) = input.execution.fill_cell(key, input.now_ns) else {
-                continue;
-            };
-            let upper_service = if service == 0.0 {
-                0.0
-            } else {
-                support.1.map_or(f64::INFINITY, |last| last as f64 * service)
-            };
-            let maximum = ((upper_service - target.ahead_lots.lower).floor()
-                .clamp(0.0, target.remaining_lots as f64) as usize)
-                .min(evidence.outcomes.len().saturating_sub(1));
-            let marks = &self.mark_laws[channel];
-            let key = ServiceTailKey {
-                channel,
-                quantity_support: support,
-                front_bits: target.ahead_lots.lower.to_bits(),
-                service_bits: service.to_bits(),
-            };
-            let caps = self.service_tails.entry(key).or_insert_with(|| vec![1.0]);
-            extend_fill_tail_caps(support, mass, marks, target.ahead_lots.lower, service, maximum, caps)?;
-            if evidence.outcomes_with_service(&caps[..=maximum]).is_some() {
-                valid_until = Some(valid_until.map_or(evidence.valid_until_ns, |until| until.min(evidence.valid_until_ns)));
-            }
-        }
-        Ok(valid_until)
+        let mark_support = input.mark_support_ticks.sub(Interval::point(input.touch.mark_ticks as f64))?;
+        let upper_service = if service == 0.0 {
+            0.0
+        } else {
+            support.1.map_or(f64::INFINITY, |last| last as f64 * service)
+        };
+        let maximum = (upper_service - target.ahead_lots.lower).floor()
+            .clamp(0.0, target.remaining_lots as f64) as i64;
+        let marks = &self.mark_laws[channel];
+        let key = ServiceTailKey::new(channel, support, mass, target.ahead_lots, input.execution.service_fraction);
+        let bands = self.quantity_bands.entry((evidence.key, maximum))
+            .or_insert_with(|| FillCellKey::quantity_bands_through(maximum));
+        let tails = shared_service_tails(
+            &mut self.service_tails, key, marks, bands,
+        )?;
+        Ok(evidence.outcomes_with_service_for_bands(&tails, mass, maximum, mark_support, bands)
+            .map(|outcomes| (outcomes, evidence.valid_until_ns)))
     }
     pub fn evaluate(&mut self, input: &KernelInput<'_>) -> Result<Vec<StepRow>> {
         input.validate()?;
         if !self.matches(input) {
             return Err("kernel input does not share the evaluator's market state".into());
         }
-        let p = &input.law.parameters;
-        let n = self.channels;
         let horizon = input.horizon_seconds;
         let mut breaks: Vec<_> = ARRIVAL_BOUNDARIES_NS.into_iter()
             .map(|ns| ns as f64 / 1e9)
@@ -474,6 +714,14 @@ impl Evaluator {
         breaks.sort_by(|a, b| a.partial_cmp(b).expect("finite breakpoints"));
         breaks.dedup();
 
+        let bids = Ladder::build(input, 1)?;
+        let asks = Ladder::build(input, -1)?;
+        let trade_channels = self.mark_laws.iter().enumerate().map(|(channel, marks)| {
+            let aggressor = input.law.aggressor_of_channel(channel)?;
+            let ladder = if aggressor < 0 { &bids } else { &asks };
+            let cells = ladder.quantity_cells(marks, input.execution.service_fraction)?;
+            Ok((aggressor, ladder, cells))
+        }).collect::<Result<Vec<_>>>()?;
         let mut rows = Vec::new();
         let money = input.money_per_lot_tick;
         let q0 = input.inventory_lots;
@@ -485,16 +733,13 @@ impl Evaluator {
             }
             let integrals = self.integrals(a, b)?;
             // Same-price aggregate notifications on each channel.
-            for channel in 0..n {
-                let aggressor = input.law.aggressor_of_channel(channel)?;
-                let passive: i8 = -aggressor;
+            for (channel, (aggressor, ladder, cells)) in trade_channels.iter().enumerate() {
+                let aggressor = *aggressor;
                 let (probability, elapsed) = integrals.channel(channel, a, b);
                 if probability.upper <= 0.0 {
                     continue;
                 }
-                let ladder = Ladder::build(input, passive)?;
-                let marks = &p.channels[channel].marks;
-                let cells = ladder.quantity_cells(marks, input.execution.service_fraction)?;
+                let marks = &self.mark_laws[channel];
                 for cell in cells {
                     let row_probability = probability.mul(cell.probability)?.probability()?;
                     if row_probability.upper <= 0.0 {
@@ -510,29 +755,35 @@ impl Evaluator {
                         .collect();
                     let execution = if let [(order, _, ahead)] = ladder.own.as_slice() {
                         let context = FillContext::new(&input.touch, &input.orders[*order], &input.law.features, input.features)?;
-                        let key = FillCellKey::for_trade(
-                            context, cell.quantity_support.0, Interval::new(a, b)?,
-                        )?;
+                        let key = FillCellKey::for_trade(context, Interval::new(a, b)?)?;
                         let maximum = fills.iter().find(|fill| fill.order == *order)
-                            .map_or(0, |fill| fill.lots.upper as usize);
+                            .map_or(0, |fill| fill.lots.upper as i64);
                         if let Some(evidence) = input.execution.fill_cell(key, input.now_ns) {
-                            let maximum = maximum.min(evidence.outcomes.len().saturating_sub(1));
-                            let service_upper = input.execution.service_fraction.upper;
-                            let key = ServiceTailKey {
-                                channel,
-                                quantity_support: cell.quantity_support,
-                                front_bits: ahead.lower.to_bits(),
-                                service_bits: service_upper.to_bits(),
-                            };
-                            let caps = self.service_tails.entry(key).or_insert_with(|| vec![1.0]);
-                            extend_fill_tail_caps(
-                                cell.quantity_support, cell.probability.lower, marks,
-                                ahead.lower, service_upper, maximum, caps,
+                            let mark_support = input.mark_support_ticks
+                                .sub(Interval::point(input.touch.mark_ticks as f64))?;
+                            let key = ServiceTailKey::new(channel, cell.quantity_support,
+                                cell.probability.lower, *ahead, input.execution.service_fraction);
+                            let bands = self.quantity_bands.entry((evidence.key, maximum))
+                                .or_insert_with(|| FillCellKey::quantity_bands_through(maximum));
+                            let tails = shared_service_tails(
+                                &mut self.service_tails, key, marks, bands,
                             )?;
-                            evidence.outcomes_with_service(&caps[..=maximum]).map(|outcomes| (*order, outcomes))
+                            evidence.outcomes_with_service_for_bands(
+                                &tails, cell.probability.lower, maximum, mark_support, bands,
+                            )
+                                .map(|outcomes| (*order, outcomes))
                         } else {
                             None
                         }
+                    } else {
+                        None
+                    };
+                    let structural_execution = if let [(order, _, ahead)] = ladder.own.as_slice() {
+                        let key = ServiceTailKey::new(channel, cell.quantity_support, cell.probability.lower,
+                            *ahead, input.execution.service_fraction);
+                        let maximum = input.orders[*order].remaining_lots;
+                        let bands = FillCellKey::quantity_bands_through(maximum);
+                        Some((*order, shared_service_tails(&mut self.service_tails, key, marks, &bands)?))
                     } else {
                         None
                     };
@@ -571,6 +822,7 @@ impl Evaluator {
                         reward,
                         fills,
                         execution,
+                        structural_execution,
                         exact_execution: false,
                         trade_channel_mass: Some((channel, cell.probability.lower)),
                         service_lots_upper: cell.service_lots_upper,
@@ -638,6 +890,7 @@ impl Evaluator {
                         reward,
                         fills: Vec::new(),
                         execution: None,
+                        structural_execution: None,
                         exact_execution: false,
                         trade_channel_mass: None,
                         service_lots_upper: None,
@@ -650,7 +903,10 @@ impl Evaluator {
             }
         }
         // Nothing by the horizon.
-        let survival = self.hazards.survival(horizon)?;
+        let survival = match self.boundaries.get(&horizon.to_bits()) {
+            Some(boundary) => boundary.survival,
+            None => self.hazards.boundary(horizon)?.survival,
+        };
         let elapsed = Interval::point(horizon);
         let funding = input
             .funding_at_horizon
@@ -670,6 +926,7 @@ impl Evaluator {
             reward,
             fills: Vec::new(),
             execution: None,
+            structural_execution: None,
             exact_execution: false,
             trade_channel_mass: None,
             service_lots_upper: None,
@@ -748,6 +1005,12 @@ struct Hazards {
     beta: Vec<f64>,
     shift: [Interval; 2],
 }
+
+struct HazardBoundary {
+    decay: Vec<Interval>,
+    rates: Vec<Interval>,
+    survival: Interval,
+}
 /// First-arrival integrals of one segment, by source.
 #[derive(Clone)]
 struct Integrals {
@@ -803,20 +1066,28 @@ fn event_probability(mean: Interval) -> Result<Interval> {
 }
 
 impl Hazards {
-    fn rate(&self, channel: usize, u: f64) -> Result<Interval> {
-        let mut rate = Interval::point(self.baseline[channel]);
-        for (&coefficient, &beta) in self.coefficients[channel].iter().zip(&self.beta) {
-            rate = rate.add(coefficient.mul(exponential_decay(Interval::point(u), beta)?)?)?;
-        }
-        Ok(rate.max(Interval::point(0.0)))
+    fn boundary(&self, time: f64) -> Result<HazardBoundary> {
+        let decay = self.beta.iter().map(|&beta| exponential_decay(Interval::point(time), beta))
+            .collect::<Result<Vec<_>>>()?;
+        let rates = self.baseline.iter().zip(&self.coefficients).map(|(&baseline, row)| {
+            row.iter().zip(&decay).try_fold(Interval::point(baseline), |rate, (&coefficient, &factor)| {
+                rate.add(coefficient.mul(factor)?)
+            }).map(|rate| rate.max(Interval::point(0.0)))
+        }).collect::<Result<Vec<_>>>()?;
+        let survival = if time == 0.0 {
+            Interval::point(1.0)
+        } else {
+            let mean = self.compensator(Interval::point(time), std::iter::repeat_n(Interval::point(1.0), self.beta.len()))?;
+            let empty = crate::joint::hawkes::batch::empty_probability;
+            Interval::new(empty(mean.upper).next_down(), empty(mean.lower).next_up())?.probability()?
+        };
+        Ok(HazardBoundary { decay, rates, survival })
     }
     /// Integrated public and touch intensities over [a, b].
-    fn compensator(&self, a: f64, b: f64) -> Result<Interval> {
-        let width = Interval::point(b).sub(Interval::point(a))?.clamp(0.0, b)?;
+    fn compensator(&self, width: Interval, decay: impl Iterator<Item = Interval>) -> Result<Interval> {
         let baseline = Interval::sum(self.baseline.iter().copied().map(Interval::point))?;
         let mut total = baseline.add(self.shift[0])?.add(self.shift[1])?.mul(width)?;
-        for (k, &beta) in self.beta.iter().enumerate() {
-            let decay_at_start = exponential_decay(Interval::point(a), beta)?;
+        for (k, (&beta, decay_at_start)) in self.beta.iter().zip(decay).enumerate() {
             let loss = event_probability(width.scale(beta)?.max(Interval::point(0.0)))?;
             let exposure = decay_at_start.mul(loss)?
                 .div_positive(Interval::point(beta))?.clamp(0.0, width.upper)?;
@@ -826,26 +1097,19 @@ impl Hazards {
         }
         Ok(total.max(Interval::point(0.0)))
     }
-    fn survival(&self, u: f64) -> Result<Interval> {
-        if u == 0.0 {
-            return Ok(Interval::point(1.0));
-        }
-        let mean = self.compensator(0.0, u)?;
-        let empty = crate::joint::hawkes::batch::empty_probability;
-        Interval::new(empty(mean.upper).next_down(), empty(mean.lower).next_up())?.probability()
-    }
     /// Enclose the first-arrival mass and first time moment for each source.
-    fn first_arrival(&self, a: f64, b: f64, n: usize) -> Result<Integrals> {
-        let before = self.survival(a)?;
-        let after = self.survival(b)?;
-        let occupancy = before.mul(event_probability(self.compensator(a, b)?)?)?.probability()?;
+    fn first_arrival(&self, a: f64, b: f64, start: &HazardBoundary, end: &HazardBoundary) -> Result<Integrals> {
+        let before = start.survival;
+        let after = end.survival;
+        let width = Interval::point(b).sub(Interval::point(a))?.clamp(0.0, b)?;
+        let occupancy = before.mul(event_probability(self.compensator(width, start.decay.iter().copied())?)?)?.probability()?;
         let survival = Interval::new(after.lower, before.upper)?;
+        let n = start.rates.len();
         let mut rates = Vec::with_capacity(n + 2);
-        for channel in 0..n {
-            rates.push(Interval::new(self.rate(channel, b)?.lower, self.rate(channel, a)?.upper)?);
+        for (left, right) in start.rates.iter().zip(&end.rates) {
+            rates.push(Interval::new(right.lower, left.upper)?);
         }
         rates.extend(self.shift);
-        let width = Interval::point(b).sub(Interval::point(a))?;
         let total_rate = Interval::sum(rates.iter().copied())?;
         let mut values = Vec::with_capacity(n + 2);
         for rate in rates {
@@ -881,31 +1145,65 @@ struct LadderCell {
     service_lots_upper: Option<i64>,
 }
 
-fn extend_fill_tail_caps(
-    (first, last): (i64, Option<i64>),
-    cell_mass: f64,
+fn shared_service_tails(
+    cache: &mut std::collections::HashMap<ServiceTailKey, std::collections::HashMap<i64, Interval>>,
+    key: ServiceTailKey,
     marks: &crate::joint::hawkes::MarkLaw,
-    ahead: f64,
-    service_upper: f64,
-    maximum: usize,
-    caps: &mut Vec<f64>,
-) -> Result<()> {
-    for lots in caps.len()..=maximum {
-        let required = ((ahead + lots as f64).next_down() / service_upper)
-            .next_down().ceil();
-        let cap = if service_upper <= 0.0 || last.is_some_and(|last| required > last as f64) {
-            0.0
-        } else if required <= first as f64 || !required.is_finite() || required >= i64::MAX as f64
-            || cell_mass.next_down() <= 0.0
-        {
-            1.0
-        } else {
-            let mass = marks.quantity_interval_mass_below_range(0, required as i64, last)?;
-            (mass.next_up() / cell_mass.next_down()).next_up().min(1.0)
+    bands: &[(i64, i64)],
+) -> Result<Vec<Interval>> {
+    use std::collections::hash_map::Entry;
+
+    let tails = cache.entry(key).or_default();
+    bands.iter().skip(1).map(|&(lots, _)| {
+        let tail = match tails.entry(lots) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(structural_service_tail(marks, key, lots)?),
         };
-        caps.push(cap);
-    }
-    Ok(())
+        Ok(tail)
+    }).collect()
+}
+
+fn structural_service_tail(marks: &crate::joint::hawkes::MarkLaw, key: ServiceTailKey, lots: i64) -> Result<Interval> {
+    let (first, last) = key.quantity_support;
+    let cell_mass = f64::from_bits(key.mass_bits);
+    let rounded_lots = lots as f64;
+    let lot_bound = match (rounded_lots as i128).cmp(&i128::from(lots)) {
+        std::cmp::Ordering::Less => Interval::new(rounded_lots, rounded_lots.next_up())?,
+        std::cmp::Ordering::Equal => Interval::point(rounded_lots),
+        std::cmp::Ordering::Greater => Interval::new(rounded_lots.next_down(), rounded_lots)?,
+    };
+    let tail_at = |queue: f64, fraction: f64, lower: bool| -> Result<f64> {
+        if fraction <= 0.0 {
+            return Ok(0.0);
+        }
+        let needed = Interval::point(queue).add(lot_bound)?;
+        if needed.upper / fraction >= f64::MAX {
+            return Ok(if lower { 0.0 } else { 1.0 });
+        }
+        let required = needed.div_positive(Interval::point(fraction))?;
+        let threshold = if lower { required.upper } else { required.lower }.ceil();
+        if threshold >= i64::MAX as f64 {
+            return Ok(if lower { 0.0 } else { 1.0 });
+        }
+        let threshold = threshold as i64;
+        if threshold <= first {
+            return Ok(1.0);
+        }
+        if last.is_some_and(|upper| threshold > upper) {
+            return Ok(0.0);
+        }
+        let numerator = marks.quantity_interval_mass_below_range(0, threshold, last)?;
+        if lower {
+            Ok((numerator.next_down() / cell_mass.next_up()).next_down().clamp(0.0, 1.0))
+        } else if cell_mass.next_down() <= 0.0 {
+            Ok(1.0)
+        } else {
+            Ok((numerator.next_up() / cell_mass.next_down()).next_up().clamp(0.0, 1.0))
+        }
+    };
+    let ahead = key.front_bits.map(f64::from_bits);
+    let service = key.service_bits.map(f64::from_bits);
+    Interval::new(tail_at(ahead[1], service[0], true)?, tail_at(ahead[0], service[1], false)?)
 }
 
 impl Ladder {
@@ -914,35 +1212,25 @@ impl Ladder {
         marks: &crate::joint::hawkes::MarkLaw,
         service_fraction: Interval,
     ) -> Result<Vec<LadderCell>> {
-        let boundaries = TRADE_LOT_BOUNDARIES;
-        let mut cells = Vec::with_capacity(boundaries.len());
-        for (index, &lower) in boundaries.iter().enumerate() {
-            let upper = boundaries.get(index + 1).copied();
-            let probability =
-                marks.quantity_interval_mass_below_range(0, lower, upper.map(|v| v - 1))?;
-            if probability <= 0.0 {
-                continue;
-            }
-            let last = upper.map_or(f64::INFINITY, |v| (v - 1) as f64);
-            let upper_service = if service_fraction.upper == 0.0 { 0.0 } else { last * service_fraction.upper };
-            let mut fills = Vec::new();
-            for (order, lots, start) in &self.own {
-                let minimum = (lower as f64 * service_fraction.lower - start.upper)
-                    .floor()
-                    .clamp(0.0, *lots as f64);
-                let maximum = (upper_service - start.lower).floor().clamp(minimum, *lots as f64);
-                if maximum > 0.0 {
-                    fills.push((*order, Interval::new(minimum, maximum)?));
-                }
-            }
-            cells.push(LadderCell {
-                probability: Interval::point(probability),
-                fills,
-                quantity_support: (lower, upper.map(|value| value - 1)),
-                service_lots_upper: upper_service.is_finite().then_some(upper_service.floor() as i64),
-            });
+        let probability = marks.quantity_interval_mass_below_range(0, 1, None)?;
+        if probability <= 0.0 {
+            return Ok(Vec::new());
         }
-        Ok(cells)
+        let upper_service = if service_fraction.upper == 0.0 { 0.0 } else { f64::INFINITY };
+        let mut fills = Vec::new();
+        for (order, lots, start) in &self.own {
+            let minimum = (service_fraction.lower - start.upper).floor().clamp(0.0, *lots as f64);
+            let maximum = (upper_service - start.lower).floor().clamp(minimum, *lots as f64);
+            if maximum > 0.0 {
+                fills.push((*order, Interval::new(minimum, maximum)?));
+            }
+        }
+        Ok(vec![LadderCell {
+            probability: Interval::point(probability),
+            fills,
+            quantity_support: (1, None),
+            service_lots_upper: None,
+        }])
     }
 
     fn build(input: &KernelInput<'_>, passive: i8) -> Result<Self> {
@@ -1035,7 +1323,7 @@ impl RewardContext {
             .mul(exposure_money)?
             .mul(self.variance)?
             .mul(elapsed)?;
-        let mut resources = vec![Interval::point(0.0); super::reward::RESOURCE_DIMENSIONS.len()];
+        let mut resources = [Interval::point(0.0); super::reward::RESOURCE_COUNT];
         resources[REQUESTS] = Interval::point(self.requests);
         resources[CAPITAL_SECONDS] = elapsed.scale(self.capital_money)?;
         let reward = ValueVector {
@@ -1063,66 +1351,27 @@ mod tests {
             shift: [Interval::point(0.0); 2],
         };
         let value = |hazards: &Hazards| -> Result<Interval> {
-            let fill = hazards.first_arrival(0.0, 1.0, 1)?.channel(0, 0.0, 1.0).0;
+            let start = hazards.boundary(0.0)?;
+            let end = hazards.boundary(1.0)?;
+            let fill = hazards.first_arrival(0.0, 1.0, &start, &end)?.channel(0, 0.0, 1.0).0;
             super::super::reward::conditional_interval_mixture(&[
                 (fill, Interval::point(-1.0)),
-                (hazards.survival(1.0)?, Interval::point(1.0)),
+                (end.survival, Interval::point(1.0)),
             ])
         };
         assert!(value(&hazards)?.lower > 0.0);
         hazards.coefficients[0][0] = Interval::new(0.0, 2.0)?;
-        let fill = hazards.first_arrival(0.0, 1.0, 1)?.channel(0, 0.0, 1.0).0;
+        let start = hazards.boundary(0.0)?;
+        let end = hazards.boundary(1.0)?;
+        let fill = hazards.first_arrival(0.0, 1.0, &start, &end)?.channel(0, 0.0, 1.0).0;
         let score = value(&hazards)?;
         for coefficient in [0.0, 1.0, 2.0] {
             let survival = (-0.1 - coefficient * (1.0 - (-1.0_f64).exp())).exp();
-            assert!(hazards.survival(1.0)?.contains(survival));
+            assert!(end.survival.contains(survival));
             assert!(fill.contains(1.0 - survival));
             assert!(score.contains(2.0 * survival - 1.0));
         }
         assert!(score.lower < 0.0 && score.upper > 0.0);
-        Ok(())
-    }
-
-    #[test]
-    fn paired_quantity_cells_have_identical_public_mass() -> Result<()> {
-        let law = MarkLaw {
-            bins: vec![MarkBin {
-                lower: 1,
-                upper: 8,
-                offset: 0,
-                probability: 1.0,
-            }],
-            tail_start: 9,
-            tail_probability: 0.0,
-            tail_success: 0.5,
-            tail_offset: 0,
-        };
-        let keep = Ladder {
-            own: vec![],
-        };
-        let post = Ladder {
-            own: vec![(0, 2, Interval::point(0.0)), (1, 2, Interval::point(2.0))],
-        };
-        let service = Interval::point(1.0);
-        let keep_cells = keep.quantity_cells(&law, service)?;
-        let post_cells = post.quantity_cells(&law, service)?;
-        assert_eq!(keep_cells.len(), post_cells.len());
-        let mut mass = 0.0;
-        let mut second_moment = 0.0;
-        for (keep, post) in keep_cells.iter().zip(&post_cells) {
-            assert_eq!(keep.probability, post.probability);
-            assert_eq!(keep.quantity_support, post.quantity_support);
-            assert!(keep.fills.is_empty());
-            mass += post.probability.lower;
-            let mut fill = 0.0;
-            for (_, lots) in &post.fills {
-                assert_eq!(lots.lower, lots.upper);
-                fill += lots.lower;
-            }
-            second_moment += post.probability.lower * fill * fill;
-        }
-        assert_eq!(mass, 1.0);
-        assert_eq!(second_moment, 94.0 / 8.0);
         Ok(())
     }
 
@@ -1134,6 +1383,7 @@ mod tests {
             price_ticks,
             remaining_lots: 2,
             ahead_lots: Interval::point(0.0),
+            resting_age: RestingAge::Entry,
         });
         let row = StepRow {
             event: EventTag::AggregateTrade { aggressor: -1 },
@@ -1142,6 +1392,7 @@ mod tests {
             time_support_seconds: Interval::point(0.1),
             reward: ValueVector::zero(),
             execution: None,
+            structural_execution: None,
             exact_execution: false,
             trade_channel_mass: Some((0, 1.0)),
             service_lots_upper: None,

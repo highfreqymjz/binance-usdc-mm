@@ -470,6 +470,27 @@ impl Ledger {
     pub fn recorded_trade(&self, id: u64) -> Option<&Trade> {
         self.trades.get(&id)
     }
+    /// Booked trades and metadata changes between two successive ledger cuts.
+    pub fn trade_changes<'a>(
+        &'a self,
+        after: &'a Self,
+    ) -> impl Iterator<Item = (Option<&'a Trade>, &'a Trade)> {
+        self.trades.diff(&after.trades).filter_map(|change| match change {
+            imbl::ordmap::DiffItem::Add(_, trade) => Some((None, trade)),
+            imbl::ordmap::DiffItem::Update { old: (_, old), new: (_, trade) } => {
+                Some((Some(old), trade))
+            }
+            imbl::ordmap::DiffItem::Remove(..) => None,
+        })
+    }
+
+    /// Newly booked cash identities between two successive ledger cuts.
+    pub fn new_cash_ids<'a>(&'a self, after: &'a Self) -> impl Iterator<Item = &'a str> {
+        self.cash_events.diff(&after.cash_events).filter_map(|change| match change {
+            imbl::ordmap::DiffItem::Add(id, _) => Some(id.as_str()),
+            _ => None,
+        })
+    }
     /// Exact booked cash identity, including zero-value events. In the
     /// current sparse maps, absent event metadata means zero/non-capital.
     pub fn recorded_cash(&self, id: &str) -> Option<(i128, i128, bool)> {
@@ -488,5 +509,45 @@ impl Ledger {
     /// check this difference before installing either private cache.
     pub fn fee_residual(&self) -> i128 {
         self.fee_residual_total - self.cash_residual_total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn booking_changes_include_late_fees_and_exclude_duplicate_notifications() -> Result<()> {
+        let opening = Ledger::new("TEST".into(), 0);
+        let mut booked = opening.clone();
+        let mut trade = Trade {
+            symbol: "TEST".into(),
+            id: 17,
+            side: 1,
+            quantity: 2,
+            price: 3,
+            maker: Some(true),
+            execution_ms: Some(4),
+            fee: None,
+            fee_residual: 0,
+        };
+        booked.trade(trade.clone())?;
+        booked.trade(trade.clone())?;
+        booked.cash_flow("receipt".into(), 10, 0, false)?;
+        booked.cash_flow("receipt".into(), 10, 0, false)?;
+        assert_eq!(opening.trade_changes(&booked).collect::<Vec<_>>(), vec![(None, &trade)]);
+        assert_eq!(opening.new_cash_ids(&booked).collect::<Vec<_>>(), vec!["receipt"]);
+
+        let mut completed = booked.clone();
+        trade.fee = Some(1);
+        trade.fee_residual = 2;
+        completed.trade(trade.clone())?;
+        completed.trade(trade.clone())?;
+        assert_eq!(
+            booked.trade_changes(&completed).collect::<Vec<_>>(),
+            vec![(booked.recorded_trade(trade.id), &trade)],
+        );
+        assert_eq!(booked.new_cash_ids(&completed).count(), 0);
+        Ok(())
     }
 }

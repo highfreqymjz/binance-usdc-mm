@@ -1,23 +1,22 @@
 //! Conditional Maker execution at the shared public first-arrival boundary.
 use super::{
     interval::{Interval, nominal_probabilities},
-    kernel::{KernelOrder, TRADE_LOT_BOUNDARIES},
+    kernel::KernelOrder,
     market::Touch,
     model::{CommandQuote, MarketFeature, Watermark},
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_CALIBRATED_FILL_LOTS: i64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillContext {
     pub quote: CommandQuote,
     pub spread_ticks: i64,
-    pub ahead_band: u32,
-    pub imbalance: i8,
-    pub reference_imbalance: Option<i8>,
+    pub ahead_microlots: i64,
+    pub imbalance_micros: i32,
+    pub reference_imbalance_micros: Option<i32>,
 }
 
 impl FillContext {
@@ -27,42 +26,57 @@ impl FillContext {
         features: &[MarketFeature],
         values: &[f64],
     ) -> Result<Self> {
-        let (imbalance, reference_imbalance) = Self::market_bands(touch, features, values);
+        let (imbalance_micros, reference_imbalance_micros) = Self::market_features(touch, features, values);
         Ok(Self {
             quote: CommandQuote::at_touch(order, touch)?,
             spread_ticks: touch.spread_ticks(),
-            ahead_band: Self::ahead_band(order.ahead_lots.upper),
-            imbalance,
-            reference_imbalance,
+            ahead_microlots: Self::ahead_microlots(order.ahead_lots.upper),
+            imbalance_micros,
+            reference_imbalance_micros,
         })
     }
 
-    pub(super) fn market_bands(
+    pub(super) fn ahead_microlots(ahead: f64) -> i64 {
+        (ahead * 1_000_000.0).round() as i64
+    }
+
+    pub(super) fn market_features(
         touch: &Touch,
         features: &[MarketFeature],
         values: &[f64],
-    ) -> (i8, Option<i8>) {
-        let direction = |value: f64| {
-            if value > 0.25 {
-                1
-            } else if value < -0.25 {
-                -1
-            } else {
-                0
-            }
-        };
+    ) -> (i32, Option<i32>) {
         let depth: f64 = touch.depth_lots.iter().map(|&lots| lots as f64).sum();
         let imbalance = (touch.depth_lots[0] as f64 - touch.depth_lots[1] as f64) / depth.max(1.0);
         let reference_imbalance = features
             .iter()
             .position(|feature| *feature == MarketFeature::ReferenceImbalance)
             .and_then(|index| values.get(index).copied())
-            .map(direction);
-        (direction(imbalance), reference_imbalance)
+            .map(|value| (value.clamp(-1.0, 1.0) * 1_000_000.0).round() as i32);
+        (((imbalance.clamp(-1.0, 1.0) * 1_000_000.0).round() as i32), reference_imbalance)
     }
 
-    pub(super) fn ahead_band(ahead_upper_lots: f64) -> u32 {
-        (ahead_upper_lots.ceil() as u64).checked_ilog2().map_or(0, |band| band + 1)
+    pub(super) fn shares_service_domain(self, other: Self) -> bool {
+        self.quote.side == other.quote.side
+            && self.reference_imbalance_micros.is_some() == other.reference_imbalance_micros.is_some()
+    }
+
+    pub fn feature_distance(self, other: Self) -> Option<f64> {
+        if !self.shares_service_domain(other) {
+            return None;
+        }
+        let price = (self.quote.passive_offset_ticks - other.quote.passive_offset_ticks)
+            .unsigned_abs() as f64;
+        let spread = (self.spread_ticks as f64 / other.spread_ticks as f64).ln().abs();
+        let imbalance = (self.imbalance_micros - other.imbalance_micros).unsigned_abs() as f64 / 1_000_000.0;
+        let queue_a = (self.ahead_microlots as f64 / 1_000_000.0).ln_1p();
+        let queue_b = (other.ahead_microlots as f64 / 1_000_000.0).ln_1p();
+        let queue = (queue_a - queue_b).abs();
+        let reference = match (self.reference_imbalance_micros, other.reference_imbalance_micros) {
+            (Some(a), Some(b)) => (a - b).unsigned_abs() as f64 / 1_000_000.0,
+            (None, None) => 0.0,
+            _ => return None,
+        };
+        Some(price + spread + imbalance + reference + queue)
     }
 }
 
@@ -72,33 +86,49 @@ pub struct FillCellKey {
     pub context: FillContext,
     pub arrival_band: usize,
     pub end_ns: u64,
-    pub trade_lot_band: usize,
 }
 
 impl FillCellKey {
     pub(super) fn for_trade(
         context: FillContext,
-        lower_lots: i64,
         time_support_seconds: Interval,
     ) -> Result<Self> {
         use super::kernel::ARRIVAL_BOUNDARIES_NS;
         let start_ns = (time_support_seconds.lower * 1e9).round() as u64;
-        let trade_lot_band = TRADE_LOT_BOUNDARIES.binary_search(&lower_lots)
-            .map_err(|_| "aggregate lot band is outside the execution partition")?;
         Ok(Self {
             context,
             arrival_band: ARRIVAL_BOUNDARIES_NS.partition_point(|&edge| edge <= start_ns),
             end_ns: (time_support_seconds.upper * 1e9).round() as u64,
-            trade_lot_band,
         })
     }
 
     pub fn maximum_lots(self) -> i64 {
-        TRADE_LOT_BOUNDARIES
-            .get(self.trade_lot_band + 1)
-            .map_or(self.context.quote.remaining_lots, |next| {
-                (next - 1).min(self.context.quote.remaining_lots)
-            })
+        self.context.quote.remaining_lots
+    }
+
+    /// Keep zero and one lot exact, then double the width of each quantity
+    /// segment so support grows logarithmically with order size.
+    pub fn quantity_bands(self) -> Vec<(i64, i64)> {
+        Self::quantity_bands_through(self.maximum_lots())
+    }
+
+    pub(super) fn quantity_bands_through(maximum: i64) -> Vec<(i64, i64)> {
+        if maximum < 0 {
+            return Vec::new();
+        }
+        let exact_through = maximum.min(1);
+        let mut bands = (0..=exact_through).map(|lots| (lots, lots)).collect::<Vec<_>>();
+        let mut lower = 2_i64;
+        while lower <= maximum {
+            let width = lower;
+            let upper = lower.checked_add(width - 1).unwrap_or(i64::MAX).min(maximum);
+            bands.push((lower, upper));
+            if upper == maximum {
+                break;
+            }
+            lower = upper + 1;
+        }
+        bands
     }
 }
 
@@ -112,17 +142,56 @@ pub struct FillOutcome {
     pub mark_move_ticks: Interval,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct ProjectedFill {
+    pub lots: Interval,
+    pub outcome: FillOutcome,
+}
+
+/// Tail probability and joint endpoint Mark moment for a FIFO quantity cutoff.
+pub(super) fn projected_fill_tail(
+    outcomes: &[ProjectedFill], minimum_lots: i64, mark_support: Interval,
+) -> Result<(Interval, Interval)> {
+    use super::reward::conditional_interval_mixture;
+
+    if minimum_lots <= 0 {
+        return Err("FIFO tail cutoff must be positive".into());
+    }
+    let threshold = minimum_lots as f64;
+    let zero = Interval::point(0.0);
+    let mut probabilities = Vec::with_capacity(outcomes.len());
+    let mut mark_moments = Vec::with_capacity(outcomes.len());
+    for atom in outcomes {
+        let (indicator, mark) = if atom.lots.upper < threshold {
+            (zero, zero)
+        } else if atom.lots.lower >= threshold {
+            (Interval::point(1.0), atom.outcome.mark_move_ticks)
+        } else {
+            // A partial band only identifies its unconditional Mark mean.
+            // The retained subset may have any Mark in the full support.
+            (Interval::new(0.0, 1.0)?, zero.hull(mark_support))
+        };
+        probabilities.push((atom.outcome.probability, indicator));
+        mark_moments.push((atom.outcome.probability, mark));
+    }
+    Ok((
+        conditional_interval_mixture(&probabilities)?.probability()?,
+        conditional_interval_mixture(&mark_moments)?,
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillCell {
     pub key: FillCellKey,
-    /// Array index is the filled lots. Index zero includes unmatched prices.
+    /// Indexed by the cell's quantity bands. The zero band includes unmatched prices.
     pub outcomes: Vec<FillOutcome>,
     /// Probability that an aggregate notification is at the quote price.
     pub price_match: Interval,
-    /// Cumulative probabilities P(F >= k), stored for k = 1 through the
-    /// largest supported fill.
+    /// Cumulative probabilities at each positive quantity band's lower edge.
     pub fill_tails: Vec<Interval>,
+    /// Prospective log-rate correction learned from scored own-order labels.
+    pub fill_rate_log_multiplier: Option<Interval>,
     pub trained_through: Watermark,
     pub first_scored_at: Watermark,
     pub scored_through: Watermark,
@@ -138,37 +207,86 @@ pub struct FillCell {
 impl FillCell {
     /// Project the joint constraints on the shared FIFO tails onto each
     /// quantity atom. The public row's mass is independent of this projection.
-    pub(super) fn outcomes_with_service(&self, tail_caps: &[f64]) -> Option<Vec<FillOutcome>> {
-        let count = self.outcomes.len();
+    pub(super) fn outcomes_with_service_for_bands(
+        &self,
+        structural_tails: &[Interval],
+        quantity_cell_mass: f64,
+        maximum_lots: i64,
+        mark_support: Interval,
+        bands: &[(i64, i64)],
+    ) -> Option<Vec<ProjectedFill>> {
+        if maximum_lots < 0 {
+            return None;
+        }
+        let count = bands.len();
+        if bands.last().map(|band| band.1) != Some(maximum_lots)
+            || structural_tails.len() != count.saturating_sub(1)
+        {
+            return None;
+        }
+        // The trained price match is marginal over public quantities. Bound
+        // it on this quantity row before coupling it to the structural tail.
+        let price = if quantity_cell_mass == 1.0 {
+            self.price_match
+        } else if quantity_cell_mass.next_down() > 0.0 {
+            let mass = Interval::new(quantity_cell_mass.next_down(), quantity_cell_mass.next_up().min(1.0)).ok()?;
+            let joint = intersection_probability(self.price_match, mass).ok()?;
+            Interval::new(
+                (joint.lower / mass.upper).next_down().max(0.0),
+                (joint.upper / mass.lower).next_up().min(1.0),
+            ).ok()?
+        } else {
+            Interval::new(0.0, 1.0).ok()?
+        };
         let mut tails = Vec::with_capacity(count + 1);
         tails.push(Interval::point(1.0));
-        for (index, tail) in self.fill_tails.iter().enumerate() {
-            let upper = self.price_match.upper.min(tail_caps.get(index + 1).copied().unwrap_or(0.0));
-            tails.push(tail.clamp(0.0, upper).ok()?);
+        for &tail in structural_tails {
+            let calibrated = match self.fill_rate_log_multiplier {
+                Some(rate) => calibrate_hazard_tail(tail, rate).ok()?,
+                None => tail,
+            };
+            tails.push(intersection_probability(calibrated, price).ok()?);
         }
         tails.push(Interval::point(0.0));
-        // T_k - T_{k+1} is the probability of exactly k lots. Each pass
-        // propagates the feasible ranges across this chain in one direction.
-        for (k, outcome) in self.outcomes.iter().enumerate().rev() {
-            let implied = tails[k + 1].add(outcome.probability).ok()?;
-            tails[k] = tails[k].clamp(implied.lower, implied.upper).ok()?;
+        // Enforce monotone service tails. The final zero tail is exact.
+        for index in 1..tails.len() {
+            tails[index].upper = tails[index].upper.min(tails[index - 1].upper);
         }
-        for (k, outcome) in self.outcomes.iter().enumerate() {
-            let implied = tails[k].sub(outcome.probability).ok()?;
-            tails[k + 1] = tails[k + 1].clamp(implied.lower, implied.upper).ok()?;
+        for index in (1..tails.len()).rev() {
+            tails[index - 1].lower = tails[index - 1].lower.max(tails[index].lower);
         }
-        let mut possible = self.outcomes.clone();
-        for (k, outcome) in possible.iter_mut().enumerate() {
-            let implied = tails[k].sub(tails[k + 1]).ok()?;
-            outcome.probability = outcome.probability.clamp(implied.lower, implied.upper).ok()?;
+        if tails.iter().any(|tail| tail.lower > tail.upper) {
+            return None;
         }
-        possible.truncate(count.min(tail_caps.len()));
-        let mass = Interval::sum(possible.iter().map(|outcome| outcome.probability)).ok()?;
-        mass.contains(1.0).then_some(possible)
+        let trained_bands = self.key.quantity_bands();
+        let mut projected = Vec::with_capacity(count);
+        for (index, &(lower, upper)) in bands.iter().enumerate() {
+            let trained_band = trained_bands.get(index).copied();
+            let implied = tails[index].sub(tails[index + 1]).ok()?.clamp(0.0, 1.0).ok()?;
+            let outcome = FillOutcome {
+                probability: implied,
+                // Quantity support comes from shared FIFO structure. Local
+                // Mark evidence is used only when its complete trained band
+                // matches this projection.
+                mark_move_ticks: trained_band
+                    .filter(|&(trained_lower, trained_upper)| {
+                        lower == trained_lower && upper == trained_upper
+                    })
+                    .and_then(|_| self.outcomes.get(index))
+                    .map_or(mark_support, |outcome| outcome.mark_move_ticks),
+            };
+            projected.push(ProjectedFill {
+                lots: Interval::new(lower as f64, upper as f64).ok()?,
+                outcome,
+            });
+        }
+        let mass = Interval::sum(projected.iter().map(|fill| fill.outcome.probability)).ok()?;
+        mass.contains(1.0).then_some(projected)
     }
 
     pub(super) fn validate(&self, through: &Watermark) -> Result<()> {
         use super::kernel::ARRIVAL_BOUNDARIES_NS;
+        let quantity_bands = self.key.quantity_bands();
         self.trained_through.validate()?;
         self.first_scored_at.validate()?;
         self.scored_through.validate()?;
@@ -185,15 +303,13 @@ impl FillCell {
             || ARRIVAL_BOUNDARIES_NS
                 .get(self.key.arrival_band)
                 .is_some_and(|&end| self.key.end_ns > end)
-            || self.key.trade_lot_band >= TRADE_LOT_BOUNDARIES.len()
             || context.spread_ticks <= 0
             || !matches!(context.quote.side, -1 | 1)
-            || !(1..=MAX_CALIBRATED_FILL_LOTS).contains(&context.quote.remaining_lots)
-            || !(-1..=1).contains(&context.imbalance)
-            || context
-                .reference_imbalance
-                .is_some_and(|value| !(-1..=1).contains(&value))
-            || self.outcomes.len() != (self.key.maximum_lots() + 1) as usize
+            || context.quote.remaining_lots <= 0
+            || context.ahead_microlots < 0
+            || !(-1_000_000..=1_000_000).contains(&context.imbalance_micros)
+            || context.reference_imbalance_micros.is_some_and(|value| !(-1_000_000..=1_000_000).contains(&value))
+            || self.outcomes.len() != quantity_bands.len()
             || self.fill_tails.len() + 1 != self.outcomes.len()
             || self.training_samples == 0
             || self.scored_samples == 0
@@ -228,9 +344,65 @@ impl FillCell {
                 return Err("conditional fill tail outside unit interval".into());
             }
         }
-        if self.outcomes_with_service(&[1.0; MAX_CALIBRATED_FILL_LOTS as usize + 1]).is_none() {
+        if self.fill_rate_log_multiplier.is_some_and(|rate| {
+            rate.validate().is_err() || !rate.lower.is_finite() || !rate.upper.is_finite()
+        }) {
+            return Err("invalid structural fill-rate correction".into());
+        }
+        let mark_support = self.outcomes.iter().fold(Interval::point(0.0), |support, outcome| {
+            support.hull(outcome.mark_move_ticks)
+        });
+        if self.outcomes_with_service_for_bands(
+            &self.fill_tails, 1.0, self.key.maximum_lots(), mark_support,
+            &quantity_bands,
+        ).is_none() {
             return Err("conditional fill tails and quantity atoms are inconsistent".into());
         }
+        Ok(())
+    }
+}
+
+pub(crate) fn calibrate_hazard_tail(tail: Interval, rate: Interval) -> Result<Interval> {
+    tail.validate()?;
+    rate.validate()?;
+    let multiplier = rate.exp()?;
+    let transform = |probability: f64, exponent: f64| {
+        if probability >= 1.0 {
+            1.0
+        } else if probability <= 0.0 {
+            0.0
+        } else {
+            -((exponent * (-probability).ln_1p()).exp_m1())
+        }
+    };
+    Interval::new(
+        transform(tail.lower, multiplier.lower).next_down().max(0.0),
+        transform(tail.upper, multiplier.upper).next_up().min(1.0),
+    )
+}
+
+fn intersection_probability(left: Interval, right: Interval) -> Result<Interval> {
+    let complement = (1.0 - right.lower).next_up();
+    Interval::new(
+        (left.lower - complement).next_down().max(0.0),
+        left.upper.min(right.upper),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn price_match_and_service_keep_dependence_uncertainty() -> Result<()> {
+        let intersection = intersection_probability(Interval::point(0.75), Interval::point(0.5))?;
+        assert!(intersection.contains(0.25));
+        assert_eq!(intersection.upper, 0.5);
+        assert!(intersection.lower >= 0.25 - 1e-15);
+        assert_eq!(
+            intersection_probability(Interval::point(1.0), Interval::point(0.0))?,
+            Interval::point(0.0),
+        );
         Ok(())
     }
 }
@@ -259,6 +431,9 @@ impl FillMoments {
 pub struct ConditionalFillForecast {
     pub key: FillCellKey,
     pub moments: FillMoments,
+    /// Uncalibrated FIFO service tails for this public-arrival row, aligned
+    /// with the positive lower edges in `key.quantity_bands()`.
+    pub structural_fill_tails: Vec<Interval>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

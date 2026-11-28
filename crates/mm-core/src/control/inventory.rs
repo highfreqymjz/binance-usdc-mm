@@ -1,225 +1,1487 @@
 use super::interval::Interval;
-use super::reward::ValueVector;
+use super::reward::{CAPITAL_SECONDS, MixtureScratch, OperatingConstraints, OrderedMixture, REQUESTS, ValueVector, validate_mixture_mass_iter};
 use crate::Result;
 use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, ops::Range};
 
+#[derive(Debug, Clone, PartialEq)]
+struct InventoryJump {
+    pub target_lots: i64,
+    pub rate_per_second: Interval,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InventoryState {
+    pub lots: i64,
+    jumps: Vec<InventoryJump>,
+    pub rate: ValueVector,
+    pub disposal: ValueVector,
+    pub reference_action: Option<ReferenceQuote>,
+}
+
+/// A passive quote selected for one inventory coordinate by the Learner.
+/// Prices are expressed in venue ticks and quantity in exchange lots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InventoryJump {
-    pub target_lots: i64,
-    pub rate_per_second: f64,
+pub struct ReferenceQuote {
+    /// Inventory coordinate at which the quote was selected.
+    pub inventory_lots: i64,
+    pub side: i8,
+    pub price_ticks: i64,
+    pub lots: i64,
+    /// Certified lower and upper bounds on advantage over waiting, per second.
+    pub improvement_per_second: Interval,
+    /// Worst paired advantage against every evaluated alternative and waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranking_margin_per_second: Option<Interval>,
+}
+
+/// Conditional outcome at the next review cut under one reference action.
+/// Each branch carries the entire step reward, including any realized fill.
+pub(crate) struct InventoryReviewOutcome {
+    pub probability: Interval,
+    pub signed_fill_lots: (i64, i64),
+    pub reward: ValueVector,
+}
+
+pub(crate) struct InventoryReviewRow {
+    pub probability: Interval,
+    pub elapsed_seconds: Interval,
+    pub outcomes: Vec<InventoryReviewOutcome>,
+}
+
+impl InventoryState {
+    /// Freeze a renewal approximation at the current market cut. Each
+    /// transition uses expected occurrences per review divided by expected
+    /// review duration. All step rewards enter the running flow once.
+    pub(crate) fn from_review(
+        lots: i64,
+        lattice: &std::ops::RangeInclusive<i64>,
+        rows: &[InventoryReviewRow],
+        disposal: ValueVector,
+        work: &mut usize,
+    ) -> Result<Self> {
+        let outcome_count = rows.iter().try_fold(0usize, |total, row| {
+            total.checked_add(row.outcomes.len()).ok_or("inventory review work overflow")
+        })?;
+        charge(work, outcome_count.checked_add(rows.len()).ok_or("inventory review work overflow")?)?;
+        let mut scratch = MixtureScratch::default();
+        let duration = scratch.interval(rows.iter().map(|row| (row.probability, row.elapsed_seconds)))?;
+        if duration.lower <= 0.0 {
+            return Err("Unknown: reference review has no positive expected duration bound".into());
+        }
+        let rewards = rows.iter().map(|row| {
+            let conditional = row.outcomes.iter().map(|outcome| (outcome.probability, &outcome.reward));
+            Ok((row.probability, ValueVector::conditional_mixture_with(conditional, &mut scratch)?))
+        }).collect::<Result<Vec<_>>>()?;
+        let rate = ValueVector::conditional_mixture(&rewards)?
+            .scale(Interval::point(1.0).div_positive(duration)?)?;
+
+        let mut targets = std::collections::BTreeSet::new();
+        let live_outcomes = rows.iter().filter(|row| row.probability.upper > 0.0)
+            .flat_map(|row| &row.outcomes).filter(|outcome| outcome.probability.upper > 0.0);
+        for outcome in live_outcomes {
+            let (low, high) = outcome.signed_fill_lots;
+            let start = lots.checked_add(low).ok_or("reference inventory overflow")?;
+            let end = lots.checked_add(high).ok_or("reference inventory overflow")?;
+            if start > end || !lattice.contains(&start) || !lattice.contains(&end) {
+                return Err("Unknown: reference review exceeds inventory lattice".into());
+            }
+            let width = usize::try_from(i128::from(end) - i128::from(start) + 1)
+                .map_err(|_| "reference fill support exceeds work budget")?;
+            charge(work, width)?;
+            targets.extend((start..=end).filter(|&target| target != lots));
+        }
+        charge(work, targets.len().checked_mul(outcome_count).ok_or("reference work overflow")?)?;
+        let mut jumps = Vec::with_capacity(targets.len());
+        let mut events = Vec::with_capacity(rows.len());
+        for target_lots in targets {
+            let change = target_lots.checked_sub(lots).ok_or("reference inventory overflow")?;
+            events.clear();
+            for row in rows {
+                events.push((row.probability, jump_probability(&row.outcomes, change)?));
+            }
+            let probability = scratch.interval(events.iter().copied())?.probability()?;
+            let intensity = probability.div_positive(duration)?;
+            if intensity.upper > 0.0 {
+                jumps.push(InventoryJump {
+                    target_lots,
+                    rate_per_second: Interval::new(intensity.lower.max(0.0), intensity.upper)?,
+                });
+            }
+        }
+        Ok(Self { lots, jumps, rate, disposal, reference_action: None })
+    }
+}
+
+/// The simplex can put at most the feasible mass on outcomes permitting the
+/// jump, and must put at least the feasible mass on outcomes requiring it.
+fn jump_probability(outcomes: &[InventoryReviewOutcome], change: i64) -> Result<Interval> {
+    let zero = Interval::point(0.0);
+    let one = Interval::point(1.0);
+    let (mut required, mut optional, mut excluded) = (zero, zero, zero);
+    for outcome in outcomes {
+        let (low, high) = outcome.signed_fill_lots;
+        let bucket = if low == change && high == change {
+            &mut required
+        } else if (low..=high).contains(&change) {
+            &mut optional
+        } else {
+            &mut excluded
+        };
+        *bucket = bucket.add(outcome.probability)?;
+    }
+    // Conditional branch probabilities were validated when mixing the rewards.
+    let lower = required.lower.max(one.sub(optional.add(excluded)?)?.lower).max(0.0);
+    let upper = required.add(optional)?.upper.min(one.sub(excluded)?.upper).min(1.0);
+    Interval::new(lower, upper)
+}
+
+impl InventoryState {
+    fn exit_rate(&self) -> Result<Interval> {
+        Interval::sum(self.jumps.iter().map(|jump| jump.rate_per_second))
+    }
+
+    fn validate_in(&self, lattice: &[InventoryState]) -> Result<()> {
+        self.rate.validate()?;
+        self.disposal.validate()?;
+        if self.jumps.windows(2).any(|pair| pair[0].target_lots >= pair[1].target_lots) {
+            return Err("inventory generator targets must be sorted and unique".into());
+        }
+        for jump in &self.jumps {
+            jump.rate_per_second.validate()?;
+            if jump.rate_per_second.lower < 0.0 || jump.rate_per_second.upper <= 0.0
+                || jump.target_lots == self.lots
+                || lattice.binary_search_by_key(&jump.target_lots, |row| row.lots).is_err()
+            {
+                return Err("invalid inventory generator jump".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn value_rate(
+        &self,
+        origin: &ValueVector,
+        mut successor: impl FnMut(i64) -> Result<ValueVector>,
+    ) -> Result<ValueVector> {
+        self.jumps.iter().try_fold(self.rate.clone(), |flow, jump| {
+            let delta = successor(jump.target_lots)?.sub(origin)?;
+            flow.add(&delta.scale(jump.rate_per_second)?)
+        })
+    }
+
+    fn advantage_rate(
+        &self,
+        incumbent: &Self,
+        origin: Interval,
+        constraints: &OperatingConstraints,
+        mut successor: impl FnMut(i64) -> Result<Interval>,
+    ) -> Result<Interval> {
+        let mut advantage = constraints.score(&self.rate.sub(&incumbent.rate)?)?;
+        let mut candidate = self.jumps.iter().peekable();
+        let mut baseline = incumbent.jumps.iter().peekable();
+        let zero = Interval::point(0.0);
+        while let Some(target) = candidate.peek().map(|jump| jump.target_lots)
+            .into_iter().chain(baseline.peek().map(|jump| jump.target_lots)).min()
+        {
+            let rate_at = |jumps: &mut std::iter::Peekable<std::slice::Iter<'_, InventoryJump>>| {
+                if jumps.peek().is_some_and(|jump| jump.target_lots == target) {
+                    jumps.next().map_or(zero, |jump| jump.rate_per_second)
+                } else {
+                    zero
+                }
+            };
+            let rate_difference = rate_at(&mut candidate).sub(rate_at(&mut baseline))?;
+            if rate_difference != zero {
+                let continuation_difference = successor(target)?.sub(origin)?;
+                advantage = advantage.add(rate_difference.mul(continuation_difference)?)?;
+            }
+        }
+        Ok(advantage)
+    }
+}
+
+/// A settlement at T - remaining_seconds, conditional on inventory at settlement.
+/// cash_by_state contains signed money amounts in the policy's state order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryFunding {
+    pub settlement_ns: u64,
+    pub remaining_seconds: f64,
+    pub cash_by_state: Vec<Interval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InventoryState {
+pub struct InventoryTerminal {
     pub lots: i64,
-    pub jumps: Vec<InventoryJump>,
-    pub rate: ValueVector,
     pub disposal: ValueVector,
 }
 
-/// Evidence for a frozen reference policy on the reachable inventory lattice.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InventoryPolicy {
-    pub states: Vec<InventoryState>,
+pub struct InventoryBoundary {
+    pub terminal: Vec<InventoryTerminal>,
     pub maximum_step_seconds: f64,
     pub poisson_tail_tolerance: f64,
     pub maximum_solver_work: usize,
+    /// Absolute permitted time-envelope excess, in each reward's economic units.
+    pub time_value_tolerance: ValueVector,
+    /// Complete certified Funding schedule for this operating horizon.
+    pub funding: Vec<InventoryFunding>,
     pub model_error: ValueVector,
+}
+
+pub(crate) struct InventoryPolicy {
+    states: Vec<InventoryState>,
+    maximum_step_seconds: f64,
+    poisson_tail_tolerance: f64,
+    maximum_solver_work: usize,
+    time_value_tolerance: ValueVector,
+    funding: Vec<InventoryFunding>,
+    model_error: ValueVector,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryValues {
-    step: f64,
     horizon: f64,
     lots: Vec<i64>,
+    nodes: Vec<f64>,
+    /// Values exactly at nodes, after any settlement at the current cut.
+    points: Vec<Vec<ValueVector>>,
+    /// Enclosures on the open intervals between adjacent nodes.
     bands: Vec<Vec<ValueVector>>,
+    /// Forward differences on adjacent inventory edges, at nodes and in bands.
+    point_deltas: Vec<Vec<Option<ValueVector>>>,
+    band_deltas: Vec<Vec<Option<ValueVector>>>,
 }
 
-impl InventoryPolicy {
-    pub(super) fn validate(&self) -> Result<()> {
-        self.model_error.validate()?;
-        if self.states.is_empty()
-            || !self.maximum_step_seconds.is_finite()
-            || self.maximum_step_seconds <= 0.0
-            || !(0.0 < self.poisson_tail_tolerance && self.poisson_tail_tolerance < 1.0)
-            || self.maximum_solver_work == 0
-            || self.states.windows(2).any(|pair| pair[0].lots >= pair[1].lots)
-        {
-            return Err("invalid inventory reference policy".into());
-        }
-        for state in &self.states {
-            state.rate.validate()?;
-            state.disposal.validate()?;
-            for jump in &state.jumps {
-                if !jump.rate_per_second.is_finite()
-                    || jump.rate_per_second <= 0.0
-                    || jump.target_lots == state.lots
-                    || self.states.binary_search_by_key(&jump.target_lots, |row| row.lots).is_err()
-                {
-                    return Err("invalid inventory generator jump".into());
+/// Range extrema reused within a single decision over one published lattice.
+pub(super) struct InventoryQuery<'a> {
+    values: &'a InventoryValues,
+    tiles: HashMap<(bool, usize, usize, usize, usize), ValueVector>,
+    tile_limit: usize,
+}
+
+impl<'a> InventoryQuery<'a> {
+    pub(super) fn new(values: &'a InventoryValues) -> Self {
+        // One entry per source cell at most. A miss beyond this limit still
+        // returns the same enclosure by scanning the source rectangle.
+        let tile_limit = values.points.len().saturating_add(values.bands.len())
+            .saturating_mul(values.lots.len());
+        Self { values, tiles: HashMap::new(), tile_limit }
+    }
+
+    pub(super) fn evaluate(&mut self, inventory: (i64, i64), remaining: Interval) -> Result<ValueVector> {
+        let (start, end) = self.values.covered_indices(inventory)?;
+        let (points, bands) = self.values.time_slices(remaining)?;
+        let lots = start..end + 1;
+        let mut result = None;
+        for (is_band, times, source) in [
+            (false, points, &self.values.points),
+            (true, bands, &self.values.bands),
+        ] {
+            // The small, common case stays on the contiguous scan path.
+            if times.len().saturating_mul(lots.len()) <= 4 {
+                if let Some(value) = rectangle_hull(source, times, lots.clone())? {
+                    include_hull(&mut result, &value)?;
+                }
+                continue;
+            }
+            for time in dyadic_blocks(times) {
+                for lot in dyadic_blocks(lots.clone()) {
+                    let key = (is_band, time.start, time.end, lot.start, lot.end);
+                    if let Some(value) = self.tiles.get(&key) {
+                        include_hull(&mut result, value)?;
+                        continue;
+                    }
+                    let value = rectangle_hull(source, time.clone(), lot.clone())?
+                        .ok_or("empty inventory query tile")?;
+                    include_hull(&mut result, &value)?;
+                    if time.len().saturating_mul(lot.len()) > 1 && self.tiles.len() < self.tile_limit {
+                        self.tiles.insert(key, value);
+                    }
                 }
             }
+        }
+        result.ok_or_else(|| "Unknown: inventory query has no time coverage".into())
+    }
+}
+
+fn dyadic_blocks(mut range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+    std::iter::from_fn(move || {
+        let length = range.len();
+        if length == 0 {
+            return None;
+        }
+        let size = 1 << range.start.trailing_zeros().min(length.ilog2());
+        let start = range.start;
+        range.start += size;
+        Some(start..range.start)
+    })
+}
+
+fn include_hull(result: &mut Option<ValueVector>, value: &ValueVector) -> Result<()> {
+    *result = Some(match result.take() {
+        Some(previous) => previous.hull(value)?,
+        None => value.clone(),
+    });
+    Ok(())
+}
+
+fn rectangle_hull(
+    source: &[Vec<ValueVector>],
+    times: Range<usize>,
+    lots: Range<usize>,
+) -> Result<Option<ValueVector>> {
+    let mut result = None;
+    for row in &source[times] {
+        for value in &row[lots.clone()] {
+            include_hull(&mut result, value)?;
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InventoryMarginals {
+    pub increase: Option<ValueVector>,
+    pub decrease: Option<ValueVector>,
+}
+
+/// Affine semigroup action v -> transition*v + flow.
+#[derive(Clone)]
+struct Propagator {
+    seconds: f64,
+    transition: Vec<Vec<Interval>>,
+    flow: Vec<ValueVector>,
+}
+
+struct SparsePropagation {
+    rows: Vec<Vec<(usize, Interval)>>,
+    intensity: f64,
+    stride: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SegmentPropagation<'a> {
+    Dense(&'a [Propagator], usize),
+    Sparse(&'a SparsePropagation, usize),
+}
+
+fn charge(work: &mut usize, amount: usize) -> Result<()> {
+    *work = work.checked_sub(amount).ok_or("inventory solver budget exhausted")?;
+    Ok(())
+}
+
+struct PoissonWeights {
+    terms: Vec<(Interval, Interval)>,
+    tail: Interval,
+}
+
+impl PoissonWeights {
+    fn new(duration: Interval, intensity: f64, tolerance: f64, work: &mut usize) -> Result<Self> {
+        let mean = duration.mul(Interval::point(intensity))?;
+        let one = Interval::point(1.0);
+        let mut weight = Interval::point(0.0).sub(mean)?.exp()?.probability()?;
+        let mut terms = Vec::new();
+        loop {
+            charge(work, 1)?;
+            let holding_count = Interval::point((terms.len() + 1) as f64);
+            terms.push((weight, duration.mul(weight)?.div_positive(holding_count)?));
+            weight = weight.mul(mean)?.div_positive(holding_count)?.probability()?;
+            // Start at the first omitted mass. Every subsequent mass ratio
+            // is at most mean/(k+2) after retaining terms 0 through k.
+            let ratio = mean.div_positive(Interval::point((terms.len() + 1) as f64))?;
+            if ratio.upper < 1.0 {
+                let upper = weight.div_positive(one.sub(ratio)?)?.upper;
+                if upper <= tolerance {
+                    return Ok(Self { terms, tail: Interval::new(0.0, upper)? });
+                }
+            }
+        }
+    }
+}
+
+impl Propagator {
+    fn apply(&self, values: &[ValueVector], work: &mut usize) -> Result<Vec<ValueVector>> {
+        charge(work, values.len().checked_mul(values.len()).ok_or("inventory work overflow")?)?;
+        if self.transition.len() != values.len() || self.flow.len() != values.len() {
+            return Err("inventory propagation dimension mismatch".into());
+        }
+        let notional = OrderedMixture::new(values.iter().map(|value| value.maker_notional))?;
+        let profit = OrderedMixture::new(values.iter().map(|value| value.profit))?;
+        let risk = OrderedMixture::new(values.iter().map(|value| value.running_risk))?;
+        let requests = OrderedMixture::new(values.iter().map(|value| value.resources[REQUESTS]))?;
+        let capital = OrderedMixture::new(values.iter().map(|value| value.resources[CAPITAL_SECONDS]))?;
+        let mut scratch = MixtureScratch::default();
+        self.transition.iter().zip(&self.flow).map(|(row, flow)| {
+            validate_mixture_mass_iter(row.iter().map(|&probability| (probability, ())))?;
+            ValueVector {
+                maker_notional: notional.interval(row, &mut scratch)?,
+                profit: profit.interval(row, &mut scratch)?,
+                running_risk: risk.interval(row, &mut scratch)?,
+                resources: [requests.interval(row, &mut scratch)?, capital.interval(row, &mut scratch)?],
+            }.add(flow)
+        }).collect()
+    }
+
+    fn square(&self, work: &mut usize) -> Result<Self> {
+        let n = self.flow.len();
+        charge(work, n.checked_pow(3).ok_or("inventory work overflow")?)?;
+        let mut scratch = MixtureScratch::default();
+        for row in &self.transition {
+            validate_mixture_mass_iter(row.iter().map(|&probability| (probability, ())))?;
+        }
+        let mut transition = vec![Vec::with_capacity(n); n];
+        for column in 0..n {
+            let ordered = OrderedMixture::new(self.transition.iter().map(|row| row[column]))?;
+            for (probabilities, output) in self.transition.iter().zip(&mut transition) {
+                output.push(ordered.interval(probabilities, &mut scratch)?.probability()?);
+            }
+        }
+        Ok(Self { seconds: self.seconds * 2.0, transition, flow: self.apply(&self.flow, work)? })
+    }
+}
+
+impl InventoryBoundary {
+    /// Bind a generated reference policy to the terminal and settlement
+    /// evidence for the live lattice. Jump rates and flow come from the
+    /// generated states, even when the authorized boundary domain is wider.
+    pub(crate) fn on_lattice(
+        &self,
+        lattice: &std::ops::RangeInclusive<i64>,
+        states: Vec<InventoryState>,
+        work: &mut usize,
+    ) -> Result<InventoryPolicy> {
+        self.validate()?;
+        charge(work, states.len())?;
+        if states.is_empty() || !states.iter().map(|state| state.lots).eq(lattice.clone()) {
+            return Err("Unknown: generated states do not cover the live inventory lattice".into());
+        }
+        let indices = states.iter().map(|state| {
+            let index = self.terminal.binary_search_by_key(&state.lots, |boundary| boundary.lots)
+                .map_err(|_| "Unknown: authorized terminal disposal does not cover the live inventory lattice")?;
+            if self.terminal[index].disposal != state.disposal {
+                return Err("generated inventory state changes authorized terminal disposal".into());
+            }
+            Ok(index)
+        }).collect::<Result<Vec<_>>>()?;
+        charge(work, indices.len().checked_mul(self.funding.len()).ok_or("inventory funding work overflow")?)?;
+        let funding = self.funding.iter().map(|settlement| {
+            let cash_by_state = indices.iter().map(|&index| {
+                settlement.cash_by_state.get(index).copied()
+                    .ok_or_else(|| "Unknown: authorized Funding does not cover the live inventory lattice".into())
+            }).collect::<Result<Vec<_>>>()?;
+            Ok(InventoryFunding {
+                settlement_ns: settlement.settlement_ns,
+                remaining_seconds: settlement.remaining_seconds,
+                cash_by_state,
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        let policy = InventoryPolicy {
+            states,
+            maximum_step_seconds: self.maximum_step_seconds,
+            poisson_tail_tolerance: self.poisson_tail_tolerance,
+            maximum_solver_work: self.maximum_solver_work,
+            time_value_tolerance: self.time_value_tolerance.clone(),
+            funding,
+            model_error: self.model_error.clone(),
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        self.model_error.validate()?;
+        self.time_value_tolerance.validate()?;
+        let tolerance = &self.time_value_tolerance;
+        if self.terminal.is_empty()
+            || !self.maximum_step_seconds.is_finite() || self.maximum_step_seconds <= 0.0
+            || !(0.0 < self.poisson_tail_tolerance && self.poisson_tail_tolerance < 1.0)
+            || self.maximum_solver_work == 0
+            || self.terminal.windows(2).any(|pair| pair[0].lots >= pair[1].lots)
+            || [tolerance.maker_notional, tolerance.profit, tolerance.running_risk].iter()
+                .chain(&tolerance.resources).any(|bound| bound.lower != 0.0 || bound.upper <= 0.0)
+        {
+            return Err("invalid inventory boundary evidence".into());
+        }
+        for state in &self.terminal {
+            state.disposal.validate()?;
+        }
+        let mut previous = -1.0;
+        for funding in &self.funding {
+            if !funding.remaining_seconds.is_finite() || funding.remaining_seconds < 0.0
+                || funding.remaining_seconds <= previous || funding.cash_by_state.len() != self.terminal.len()
+            {
+                return Err("invalid inventory Funding schedule".into());
+            }
+            for cash in &funding.cash_by_state { cash.validate()?; }
+            previous = funding.remaining_seconds;
         }
         Ok(())
     }
+}
 
-    pub fn solve(&self, horizon: f64) -> Result<InventoryValues> {
-        self.validate()?;
-        if !horizon.is_finite() || horizon <= 0.0 {
-            return Err("invalid inventory solver horizon".into());
-        }
-        let exit_rates = self.states.iter().map(|state| {
-            Interval::sum(state.jumps.iter().map(|jump| Interval::point(jump.rate_per_second)))
-        }).collect::<Result<Vec<_>>>()?;
-        let intensity = exit_rates.iter().map(|rate| rate.upper).fold(0.0_f64, f64::max);
-        let maximum_step = if intensity > 0.0 {
-            self.maximum_step_seconds.min(intensity.recip())
-        } else {
-            self.maximum_step_seconds
-        };
-        let steps = (horizon / maximum_step).ceil().max(1.0) as usize;
-        let stride = self.states.iter().try_fold(0usize, |sum, state| {
-            sum.checked_add(1)?.checked_add(state.jumps.len())
-        }).ok_or("inventory generator size overflow")?;
-        let mut work = self.maximum_solver_work;
-        let charge = |budget: &mut usize| -> Result<()> {
-            *budget = budget.checked_sub(stride).ok_or("inventory solver budget exhausted")?;
-            Ok(())
-        };
-        if steps > work / stride {
-            return Err("inventory time lattice exceeds solver budget".into());
-        }
-        let step = horizon / steps as f64;
-        if step <= 0.0 {
-            return Err("inventory time step underflow".into());
-        }
-        let lots = self.states.iter().map(|state| state.lots).collect::<Vec<_>>();
-        let mut values = self.states.iter().map(|state| state.disposal.clone()).collect::<Vec<_>>();
-        let rates = self.states.iter().map(|state| state.rate.clone()).collect::<Vec<_>>();
-        let zero = ValueVector::zero();
-        let model_error = self.model_error.hull(&zero)?;
-        let max_rate = rates.iter().try_fold(zero.clone(), |bound, rate| bound.hull(rate))?;
-        let step_interval = Interval::point(step);
-        let local_flow = Interval::new(0.0, step)?;
-        let mut bands = Vec::with_capacity(steps);
-        if intensity == 0.0 {
-            for _ in 0..steps {
-                charge(&mut work)?;
-                let band = values.iter().zip(&rates).map(|(value, rate)| {
-                    value.add(&rate.scale(local_flow)?)?.add(&model_error)
-                }).collect::<Result<Vec<_>>>()?;
-                bands.push(band);
-                for (value, rate) in values.iter_mut().zip(&rates) {
-                    *value = value.add(&rate.scale(step_interval)?)?;
-                }
-            }
-            return Ok(InventoryValues { step, horizon, lots, bands });
-        }
-        let uniform_rate = Interval::point(intensity);
-        let mut transitions = Vec::with_capacity(lots.len());
-        for (index, state) in self.states.iter().enumerate() {
+impl InventoryPolicy {
+    fn validate(&self) -> Result<()> {
+        self.states.iter().try_for_each(|state| state.validate_in(&self.states))
+    }
+
+    fn uniformized_rows(&self, intensity: f64) -> Result<Vec<Vec<(usize, Interval)>>> {
+        let lambda = Interval::point(intensity);
+        self.states.iter().enumerate().map(|(index, state)| {
+            let exit = state.exit_rate()?;
             let mut row = Vec::with_capacity(state.jumps.len() + 1);
-            row.push((index, Interval::point(1.0)
-                .sub(exit_rates[index].div_positive(uniform_rate)?)?.probability()?));
+            row.push((index, Interval::point(1.0).sub(exit.div_positive(lambda)?)?.probability()?));
             for jump in &state.jumps {
-                let target = lots.binary_search(&jump.target_lots)
-                    .map_err(|_| "inventory jump left its state lattice")?;
-                row.push((target, Interval::point(jump.rate_per_second)
-                    .div_positive(uniform_rate)?.probability()?));
+                let target = self.states.binary_search_by_key(&jump.target_lots, |state| state.lots)
+                    .map_err(|_| "inventory jump outside lattice")?;
+                row.push((target, jump.rate_per_second.div_positive(lambda)?.probability()?));
             }
-            transitions.push(row);
-        }
-        let poisson_mean = step_interval.mul(uniform_rate)?;
-        let no_events = Interval::point(0.0).sub(poisson_mean)?.exp()?.probability()?;
-        let event_mass = Interval::point(1.0).sub(no_events)?.probability()?;
-        for _ in 0..steps {
-            charge(&mut work)?;
-            let support = values.iter().try_fold(zero.clone(), |bound, value| bound.hull(value))?;
-            let band = values.iter().map(|value| {
-                value.add(&support.sub(value)?.scale(Interval::new(0.0, event_mass.upper)?)?)?
-                    .add(&max_rate.scale(local_flow)?)?
-                    .add(&model_error)
-            }).collect::<Result<Vec<_>>>()?;
-            bands.push(band);
+            Ok(row)
+        }).collect()
+    }
 
-            // Uniformize the augmented affine system with top block [L, rate].
-            // After k jumps the affine contribution is bounded by k*rate/intensity.
-            let flow = rates.iter().map(|rate| {
-                rate.scale(Interval::point(1.0).div_positive(uniform_rate)?)
+    fn short_propagator(&self, duration: f64, intensity: f64, work: &mut usize) -> Result<Propagator> {
+        let n = self.states.len();
+        charge(work, n.checked_mul(n).ok_or("inventory matrix size overflow")?)?;
+        let zero = Interval::point(0.0);
+        let mut transition = vec![vec![zero; n]; n];
+        for (index, row) in transition.iter_mut().enumerate() { row[index] = Interval::point(1.0); }
+        let stochastic = self.uniformized_rows(intensity)?;
+        let weights = PoissonWeights::new(Interval::point(duration), intensity, self.poisson_tail_tolerance, work)?;
+        let mut total = vec![vec![zero; n]; n];
+        let mut term_flow = self.states.iter().map(|state| state.rate.clone()).collect::<Vec<_>>();
+        let mut cumulative_flow = term_flow.clone();
+        let mut flow = vec![ValueVector::zero(); n];
+        let max_rate = self.states.iter().try_fold(ValueVector::zero(), |bound, state| bound.hull(&state.rate))?;
+        let stride = self.states.iter().try_fold(n, |size, state| size.checked_add(state.jumps.len()))
+            .and_then(|size| size.checked_mul(n)).ok_or("inventory work overflow")?;
+        let mut scratch = MixtureScratch::default();
+        for (k, &(weight, coefficient)) in weights.terms.iter().enumerate() {
+            charge(work, stride)?;
+            // Given k arrivals, the k+1 holding intervals each have mean duration/(k+1).
+            for (value, cumulative) in flow.iter_mut().zip(&cumulative_flow) {
+                *value = value.add(&cumulative.scale(coefficient)?)?;
+            }
+            for (row, term) in total.iter_mut().zip(&transition) {
+                for (value, next) in row.iter_mut().zip(term) { *value = value.add(next.mul(weight)?)?; }
+            }
+            if k + 1 == weights.terms.len() {
+                break;
+            }
+
+            transition = stochastic.iter().map(|row| {
+                (0..n).map(|column| row.iter().try_fold(zero, |sum, &(target, probability)| {
+                    sum.add(probability.mul(transition[target][column])?)
+                })).collect::<Result<Vec<_>>>()
             }).collect::<Result<Vec<_>>>()?;
-            let mut term = values;
-            let mut weight = no_events;
-            let mut total = term.iter().map(|value| value.scale(weight)).collect::<Result<Vec<_>>>()?;
-            let mut mass = weight;
-            let mut k = 0usize;
-            loop {
-                let tail = Interval::point(1.0).sub(mass)?.probability()?;
-                let first_moment_tail = if k == 0 {
-                    poisson_mean
-                } else {
-                    poisson_mean.mul(tail.add(weight)?.probability()?)?
-                };
-                if tail.upper <= self.poisson_tail_tolerance
-                    && first_moment_tail.upper <= self.poisson_tail_tolerance
-                {
-                    let remaining = support.scale(Interval::new(0.0, tail.upper)?)?.add(
-                        &max_rate.scale(Interval::new(0.0, first_moment_tail.upper)?
-                            .div_positive(uniform_rate)?)?
-                    )?;
-                    values = total.into_iter().map(|value| value.add(&remaining))
-                        .collect::<Result<Vec<_>>>()?;
-                    break;
-                }
-                charge(&mut work)?;
-                k += 1;
-                weight = weight.mul(poisson_mean)?
-                    .div_positive(Interval::point(k as f64))?.probability()?;
-                term = transitions.iter().zip(&flow).map(|(row, flow)| {
-                    row.iter().try_fold(flow.clone(), |value, &(target, probability)| {
-                        value.add(&term[target].scale(probability)?)
-                    })
-                }).collect::<Result<Vec<_>>>()?;
-                for (value, next) in total.iter_mut().zip(&term) {
-                    *value = value.add(&next.scale(weight)?)?;
-                }
-                mass = mass.add(weight)?;
+            term_flow = stochastic.iter().map(|row| {
+                ValueVector::conditional_mixture_with(
+                    row.iter().map(|&(target, probability)| (probability, &term_flow[target])),
+                    &mut scratch,
+                )
+            }).collect::<Result<Vec<_>>>()?;
+            for (sum, term) in cumulative_flow.iter_mut().zip(&term_flow) {
+                *sum = sum.add(term)?;
             }
         }
-        Ok(InventoryValues { step, horizon, lots, bands })
+        for row in &mut total {
+            for probability in row {
+                *probability = probability.add(weights.tail)?.probability()?;
+            }
+        }
+        let remainder = max_rate.scale(Interval::point(duration).mul(weights.tail)?)?;
+        for value in &mut flow { *value = value.add(&remainder)?; }
+        Ok(Propagator { seconds: duration, transition: total, flow })
+    }
+
+    fn sparse_action(
+        &self, sparse: &SparsePropagation, duration: Interval, weights: &PoissonWeights,
+        values: &[ValueVector], work: &mut usize,
+    ) -> Result<Vec<ValueVector>> {
+        let rates = self.states.iter().map(|state| state.rate.clone()).collect::<Vec<_>>();
+        let hull = |items: &[ValueVector]| items.iter().try_fold(ValueVector::zero(), |bound, value| bound.hull(value));
+        let tail_bound = hull(values)?.add(&hull(&rates)?.scale(duration)?)?;
+        let mut terminal = values.to_vec();
+        let mut rate_term = rates;
+        let mut cumulative = rate_term.clone();
+        let mut output = vec![ValueVector::zero(); values.len()];
+        let mut next = output.clone();
+        let mut scratch = MixtureScratch::default();
+        let mut apply = |input: &mut Vec<ValueVector>, next: &mut Vec<ValueVector>| {
+            for (value, row) in next.iter_mut().zip(&sparse.rows) {
+                *value = ValueVector::conditional_mixture_with(
+                    row.iter().map(|&(target, probability)| (probability, &input[target])), &mut scratch,
+                )?;
+            }
+            std::mem::swap(input, next);
+            Ok::<_, String>(())
+        };
+        for (k, &(weight, flow_weight)) in weights.terms.iter().enumerate() {
+            charge(work, sparse.stride)?;
+            for ((value, terminal), cumulative) in output.iter_mut().zip(&terminal).zip(&cumulative) {
+                *value = value.add(&terminal.scale(weight)?)?.add(&cumulative.scale(flow_weight)?)?;
+            }
+            if k + 1 == weights.terms.len() {
+                break;
+            }
+            apply(&mut terminal, &mut next)?;
+            apply(&mut rate_term, &mut next)?;
+            for (sum, rate) in cumulative.iter_mut().zip(&rate_term) {
+                *sum = sum.add(rate)?;
+            }
+        }
+        let remainder = tail_bound.scale(weights.tail)?;
+        for value in &mut output { *value = value.add(&remainder)?; }
+        Ok(output)
+    }
+
+    /// One synchronous local improvement over the publication's remaining-time domain.
+    /// Each row of alternatives contains other qualified actions for the
+    /// corresponding inventory, with the same terminal disposal contract.
+    pub fn solve_reference(
+        mut self,
+        horizon: f64,
+        remaining: Interval,
+        alternatives: Vec<Vec<InventoryState>>,
+        constraints: &OperatingConstraints,
+        work: &mut usize,
+    ) -> Result<(Self, InventoryValues)> {
+        remaining.validate()?;
+        if alternatives.len() != self.states.len()
+            || remaining.lower < 0.0 || remaining.upper <= 0.0 || remaining.upper > horizon
+        {
+            return Err("invalid inventory improvement domain".into());
+        }
+        *work = (*work).min(self.maximum_solver_work);
+        let values = self.solve(horizon, &[remaining.lower, remaining.upper], work)?;
+        let mut query = InventoryQuery::new(&values);
+        charge(work, self.states.len())?;
+        let (points, bands) = values.time_slices(remaining)?;
+        let slices = points.len().checked_add(bands.len()).ok_or("inventory query work overflow")?;
+        let mut scored_values = vec![None; self.states.len()];
+        let mut value_at = |lots, work: &mut usize| {
+            let (index, _) = values.covered_indices((lots, lots))?;
+            if let Some(score) = scored_values[index] {
+                return Ok(score);
+            }
+            charge(work, slices)?;
+            let score = constraints.score(&query.evaluate((lots, lots), remaining)?)?;
+            scored_values[index] = Some(score);
+            Ok::<_, String>(score)
+        };
+        let mut changes = Vec::new();
+        for (index, (incumbent, mut choices)) in self.states.iter().zip(alternatives).enumerate() {
+            if choices.is_empty() {
+                continue;
+            }
+            let origin = value_at(incumbent.lots, work)?;
+            let mut compare = |left: &InventoryState, right: &InventoryState, work: &mut usize| {
+                let work_units = left.jumps.len().checked_add(right.jumps.len())
+                    .and_then(|count| count.checked_add(1)).ok_or("inventory work overflow")?;
+                charge(work, work_units)?;
+                left.advantage_rate(right, origin, constraints, |lots| value_at(lots, work))
+            };
+            let mut best = None;
+            let mut best_lower = 0.0;
+            let mut advantages = Vec::with_capacity(choices.len());
+            for (choice_index, choice) in choices.iter().enumerate() {
+                if choice.lots != incumbent.lots || choice.disposal != incumbent.disposal {
+                    return Err("reference action changes inventory or terminal disposal contract".into());
+                }
+                choice.validate_in(&self.states)?;
+                let candidate = compare(choice, incumbent, work)?;
+                if candidate.lower > best_lower {
+                    best_lower = candidate.lower;
+                    best = Some(choice_index);
+                }
+                advantages.push(candidate);
+            }
+            if let Some(mut winner) = best {
+                // The difference of wait-relative scores is already sufficient
+                // for disjoint intervals. Use a paired generator only on overlap.
+                let mut paired = |winner: usize, rival: usize, work: &mut usize| {
+                    charge(work, 1)?;
+                    let separated = advantages[winner].sub(advantages[rival])?;
+                    if separated.lower > 0.0 || separated.upper < 0.0 {
+                        return Ok(separated);
+                    }
+                    compare(&choices[winner], &choices[rival], work)
+                };
+                for rival in 0..choices.len() {
+                    if rival != winner && advantages[rival].lower > 0.0
+                        && paired(rival, winner, work)?.lower > 0.0
+                    {
+                        winner = rival;
+                    }
+                }
+                let improvement = advantages[winner];
+                let mut margin = Some(improvement);
+                for rival in 0..choices.len() {
+                    if rival == winner {
+                        continue;
+                    }
+                    let gap = paired(winner, rival, work)?;
+                    if gap.lower <= 0.0 {
+                        margin = None;
+                        break;
+                    }
+                    margin = margin.map(|prior| prior.min(gap));
+                }
+                let mut action = choices.swap_remove(winner);
+                if let Some(quote) = &mut action.reference_action {
+                    quote.inventory_lots = action.lots;
+                    quote.improvement_per_second = improvement;
+                    quote.ranking_margin_per_second = margin;
+                }
+                changes.push((index, action));
+            }
+        }
+        if changes.is_empty() {
+            return Ok((self, values));
+        }
+        for (index, action) in changes {
+            self.states[index] = action;
+        }
+        let values = self.solve(horizon, &[], work)?;
+        Ok((self, values))
+    }
+
+    pub(crate) fn reference_actions(&self) -> Vec<Option<ReferenceQuote>> {
+        self.states.iter().map(|state| state.reference_action.clone()).collect()
+    }
+
+    /// Dyadic scaling and squaring reuses each affine propagation operator.
+    /// Only error-selected query bands and settlement boundaries are published.
+    fn solve(&self, horizon: f64, query_boundaries: &[f64], work: &mut usize) -> Result<InventoryValues> {
+        self.validate()?;
+        if !horizon.is_finite() || horizon <= 0.0
+            || self.funding.last().is_some_and(|cash| cash.remaining_seconds > horizon)
+        { return Err("invalid inventory solver horizon".into()); }
+        let intensity = self.uniformization_rate()?;
+        let mut values = self.states.iter().map(|state| state.disposal.clone()).collect::<Vec<_>>();
+        let mut result = InventoryValues { horizon, lots: self.states.iter().map(|state| state.lots).collect(),
+            nodes: vec![0.0], points: vec![values.clone()], bands: Vec::new(),
+            point_deltas: Vec::new(), band_deltas: Vec::new() };
+        let mut boundaries: Vec<_> = query_boundaries.iter().copied()
+            .filter(|&cut| 0.0 < cut && cut < horizon)
+            .chain(self.funding.iter().map(|cash| cash.remaining_seconds))
+            .chain(std::iter::once(horizon))
+            .collect();
+        boundaries.sort_unstable_by(f64::total_cmp);
+        boundaries.dedup();
+        let mut funding = self.funding.iter().peekable();
+        let mut start = 0.0;
+        for end in boundaries {
+            if end > start && intensity == 0.0 {
+                charge(work, self.states.len())?;
+                let duration = Interval::point(end).sub(Interval::point(start))?;
+                let mut band = Vec::with_capacity(values.len());
+                for (value, state) in values.iter_mut().zip(&self.states) {
+                    let next = value.add(&state.rate.scale(duration)?)?;
+                    // With no jumps, every attainable path is affine here.
+                    band.push(value.hull(&next)?);
+                    *value = next;
+                }
+                result.nodes.push(end);
+                result.points.push(values.clone());
+                result.bands.push(band);
+            } else if end > start {
+                let mut duration = end - start;
+                let mut depth = 0usize;
+                while duration > self.maximum_step_seconds || duration > intensity.recip() {
+                    duration *= 0.5;
+                    depth += 1;
+                }
+                let n = self.states.len();
+                let entries = self.states.iter().try_fold(n, |sum, state| sum.checked_add(state.jumps.len()))
+                    .ok_or("inventory work overflow")?;
+                let sparse_stride = entries.checked_mul(3).ok_or("inventory work overflow")?;
+                let steps = 1usize.checked_shl(depth as u32);
+                let estimate_duration = match steps {
+                    Some(steps) => Interval::point(end).sub(Interval::point(start))?
+                        .div_positive(Interval::point(steps as f64))?,
+                    None => Interval::point(duration),
+                };
+                let terms = PoissonWeights::new(estimate_duration, intensity, self.poisson_tail_tolerance, work)?
+                    .terms.len();
+                let square = n.saturating_pow(2);
+                let dense_work = entries.saturating_mul(n).saturating_mul(terms)
+                    .saturating_add(n.saturating_pow(3).saturating_add(square).saturating_mul(depth))
+                    .saturating_add(square.saturating_mul(2));
+                if let Some(steps) = steps.filter(|steps| {
+                    // Reserve another traversal for a first split of the time envelope.
+                    let sparse_work = steps.saturating_mul(sparse_stride).saturating_mul(terms)
+                        .saturating_mul(2).saturating_add(entries.saturating_mul(4));
+                    sparse_work < dense_work && sparse_work <= *work
+                }) {
+                    charge(work, entries)?;
+                    let sparse = SparsePropagation { rows: self.uniformized_rows(intensity)?, intensity, stride: sparse_stride };
+                    values = self.publish_segment(start, end, &values,
+                        SegmentPropagation::Sparse(&sparse, steps), work, &mut result)?;
+                } else {
+                    let mut powers = vec![self.short_propagator(duration, intensity, work)?];
+                    for _ in 0..depth {
+                        powers.push(powers.last().ok_or("missing inventory propagator")?.square(work)?);
+                    }
+                    values = self.publish_segment(start, end, &values,
+                        SegmentPropagation::Dense(&powers, depth), work, &mut result)?;
+                }
+            }
+            if let Some(funding) = funding.next_if(|cash| cash.remaining_seconds == end) {
+                // At the boundary itself the cash has settled. For every
+                // earlier cut (larger remaining time) it belongs to the future.
+                for (value, cash) in values.iter_mut().zip(&funding.cash_by_state) {
+                    value.profit = value.profit.add(*cash)?;
+                }
+            }
+            start = end;
+        }
+        let error = self.model_error.hull(&ValueVector::zero())?;
+        for value in result.points.iter_mut().chain(&mut result.bands).flatten() {
+            *value = value.add(&error)?;
+        }
+        let delta_work = result.points.len().checked_add(result.bands.len())
+            .and_then(|slices| slices.checked_mul(result.lots.len().saturating_sub(1)))
+            .ok_or("inventory marginal work overflow")?;
+        charge(work, delta_work)?;
+        result.point_deltas = result.deltas(&result.points)?;
+        result.band_deltas = result.deltas(&result.bands)?;
+        Ok(result)
+    }
+
+    fn publish_segment(&self, start: f64, end: f64, values: &[ValueVector],
+        propagation: SegmentPropagation<'_>, work: &mut usize, output: &mut InventoryValues) -> Result<Vec<ValueVector>>
+    {
+        let duration = Interval::point(end).sub(Interval::point(start))?;
+        let (mut next, correction_time) = match propagation {
+            SegmentPropagation::Dense(powers, level) => (
+                powers[level].apply(values, work)?, duration.sub(Interval::point(powers[level].seconds))?,
+            ),
+            SegmentPropagation::Sparse(sparse, steps) => {
+                let step = duration.div_positive(Interval::point(steps as f64))?;
+                let weights = PoissonWeights::new(step, sparse.intensity, self.poisson_tail_tolerance, work)?;
+                let mut next = self.sparse_action(sparse, step, &weights, values, work)?;
+                for _ in 1..steps {
+                    next = self.sparse_action(sparse, step, &weights, &next, work)?;
+                }
+                (next, Interval::point(0.0))
+            }
+        };
+        charge(work, self.states.len())?;
+        // dH/dh = exp(hL)(LH(0)+r). A stochastic semigroup contracts
+        // the componentwise global hull of the initial derivative.
+        let derivatives = self.states.iter().zip(values).map(|(state, value)| {
+            state.value_rate(value, |lots| {
+                let target = self.states.binary_search_by_key(&lots, |state| state.lots)
+                    .map_err(|_| "inventory jump outside lattice")?;
+                Ok(values[target].clone())
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        let derivative = derivatives.iter().try_fold(ValueVector::zero(), |bound, local| bound.hull(local))?;
+        // H''(h) = exp(hL)LH'(0). The chord error is bounded by h^2/8
+        // times the curvature magnitude, and vanishes for affine value paths.
+        let curvature = self.states.iter().zip(&derivatives).try_fold(
+            ValueVector::zero(), |bound, (state, origin)| {
+                let local = state.jumps.iter().try_fold(ValueVector::zero(), |sum, jump| {
+                    let target = self.states.binary_search_by_key(&jump.target_lots, |state| state.lots)
+                        .map_err(|_| "inventory jump outside lattice")?;
+                    sum.add(&derivatives[target].sub(origin)?.scale(jump.rate_per_second)?)
+                })?;
+                bound.hull(&local)
+            },
+        )?;
+        if correction_time != Interval::point(0.0) {
+            let correction = derivative.scale(correction_time)?;
+            for value in &mut next { *value = value.add(&correction)?; }
+        }
+        let flow = derivative.scale(Interval::new(0.0, duration.upper)?)?;
+        let chord_factor = duration.mul(duration)?.scale(0.125)?.upper;
+        let chord_error = curvature.scale(Interval::new(-chord_factor, chord_factor)?)?;
+        let bands = values.iter().zip(&next).map(|(left, right)| {
+            left.add(&flow)?.intersect(&left.hull(right)?.add(&chord_error)?)
+        }).collect::<Result<Vec<_>>>()?;
+        let within = |band: &ValueVector, endpoints: &ValueVector| -> bool {
+            let fits = |range: Interval, exact: Interval, tolerance: Interval| {
+                exact.lower - range.lower <= tolerance.upper && range.upper - exact.upper <= tolerance.upper
+            };
+            fits(band.profit, endpoints.profit, self.time_value_tolerance.profit)
+                && fits(band.maker_notional, endpoints.maker_notional, self.time_value_tolerance.maker_notional)
+                && fits(band.running_risk, endpoints.running_risk, self.time_value_tolerance.running_risk)
+                && band.resources.iter().zip(&endpoints.resources).zip(&self.time_value_tolerance.resources)
+                    .all(|((&range, &exact), &tolerance)| fits(range, exact, tolerance))
+        };
+        let accepted = bands.iter().zip(values.iter().zip(&next)).try_fold(true, |ok, (band, (left, right))| {
+            Ok::<_, String>(ok && within(band, &left.hull(right)?))
+        })?;
+        if accepted {
+            output.nodes.push(end);
+            output.points.push(next.clone());
+            output.bands.push(bands);
+            return Ok(next);
+        }
+        let midpoint = start + (end - start) * 0.5;
+        if midpoint <= start || midpoint >= end { return Err("inventory time envelope precision exhausted".into()); }
+        let finer;
+        let child = match propagation {
+            SegmentPropagation::Dense(_, 0) => {
+                let intensity = self.uniformization_rate()?;
+                finer = [self.short_propagator((end - start) * 0.5, intensity, work)?];
+                SegmentPropagation::Dense(&finer, 0)
+            }
+            SegmentPropagation::Dense(powers, level) => SegmentPropagation::Dense(powers, level - 1),
+            SegmentPropagation::Sparse(sparse, steps) => SegmentPropagation::Sparse(sparse, (steps / 2).max(1)),
+        };
+        let middle = self.publish_segment(start, midpoint, values, child, work, output)?;
+        self.publish_segment(midpoint, end, &middle, child, work, output)
+    }
+
+    fn uniformization_rate(&self) -> Result<f64> {
+        self.states.iter().try_fold(0.0_f64, |upper, state| Ok(upper.max(state.exit_rate()?.upper)))
     }
 }
 
 impl InventoryValues {
-    pub(super) fn validate(&self, policy: &InventoryPolicy, horizon: f64) -> Result<()> {
-        if self.horizon != horizon || !self.step.is_finite() || self.step <= 0.0
-            || !self.lots.iter().copied().eq(policy.states.iter().map(|state| state.lots))
-            || self.bands.is_empty()
-            || self.bands.iter().any(|band| band.len() != self.lots.len())
-        {
-            return Err("invalid published inventory values".into());
-        }
-        for value in self.bands.iter().flatten() {
-            value.validate()?;
+    pub(super) fn require_reference_envelope(&self, reference: &ValueVector) -> Result<()> {
+        let contains = |outer: Interval, inner: Interval| {
+            outer.lower <= inner.lower && outer.upper >= inner.upper
+        };
+        for value in self.points.iter().chain(&self.bands).flatten() {
+            if !contains(reference.profit, value.profit)
+                || !contains(reference.maker_notional, value.maker_notional)
+                || !contains(reference.running_risk, value.running_risk)
+                || reference.resources.len() != value.resources.len()
+                || reference.resources.iter().zip(&value.resources).any(|(&outer, &inner)| !contains(outer, inner))
+            {
+                return Err("Unknown: inventory value outside resting-order residual evidence".into());
+            }
         }
         Ok(())
     }
 
-    pub(super) fn evaluate(&self, lots: i64, remaining: Interval) -> Result<ValueVector> {
+    pub(crate) fn lots(&self) -> &[i64] {
+        &self.lots
+    }
+
+    fn deltas(&self, slices: &[Vec<ValueVector>]) -> Result<Vec<Vec<Option<ValueVector>>>> {
+        slices.iter().map(|slice| {
+            self.lots.windows(2).zip(slice.windows(2)).map(|(lots, values)| {
+                if lots[0].checked_add(1) == Some(lots[1]) {
+                    Ok(Some(values[1].sub(&values[0])?))
+                } else {
+                    Ok(None)
+                }
+            }).collect()
+        }).collect()
+    }
+
+    pub(super) fn validate(&self, boundary: &InventoryBoundary, horizon: f64) -> Result<()> {
+        if self.horizon != horizon || self.nodes.first() != Some(&0.0) || self.nodes.last() != Some(&horizon)
+            || self.nodes.iter().any(|time| !time.is_finite())
+            || self.nodes.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.points.len() != self.nodes.len() || self.bands.len() + 1 != self.nodes.len()
+            || self.lots.is_empty()
+            || self.lots.windows(2).any(|pair| pair[0] >= pair[1])
+            || boundary.funding.iter().any(|cash| self.nodes.binary_search_by(|time| time.total_cmp(&cash.remaining_seconds)).is_err())
+        { return Err("invalid published inventory values".into()); }
+        for band in self.points.iter().chain(&self.bands) {
+            if band.len() != self.lots.len() { return Err("invalid inventory band width".into()); }
+            for value in band { value.validate()?; }
+        }
+        let error = boundary.model_error.hull(&ValueVector::zero())?;
+        for (&lots, point) in self.lots.iter().zip(&self.points[0]) {
+            let index = boundary.terminal.binary_search_by_key(&lots, |state| state.lots)
+                .map_err(|_| "published inventory exceeds authorized terminal disposal domain")?;
+            if *point != boundary.terminal[index].disposal.add(&error)? {
+                return Err("published inventory changes authorized terminal disposal".into());
+            }
+        }
+        if self.point_deltas != self.deltas(&self.points)? || self.band_deltas != self.deltas(&self.bands)? {
+            return Err("invalid published inventory marginal values".into());
+        }
+        Ok(())
+    }
+
+    fn covered_indices(&self, inventory: (i64, i64)) -> Result<(usize, usize)> {
+        let start = self.lots.binary_search(&inventory.0).map_err(|_| "Unknown: inventory outside reference lattice")?;
+        let end = self.lots.binary_search(&inventory.1).map_err(|_| "Unknown: inventory outside reference lattice")?;
+        if end < start || i128::from(inventory.1) - i128::from(inventory.0) != (end - start) as i128 {
+            return Err("Unknown: successor inventory interval has uncovered lattice points".into());
+        }
+        Ok((start, end))
+    }
+
+    pub fn require_lattice_coverage(&self, lattice: &std::ops::RangeInclusive<i64>) -> Result<()> {
+        self.covered_indices((*lattice.start(), *lattice.end())).map(|_| ())
+    }
+
+    fn time_slices(&self, remaining: Interval) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>)> {
         remaining.validate()?;
         if remaining.lower < 0.0 || remaining.upper > self.horizon {
             return Err("Unknown: remaining time outside inventory value coverage".into());
         }
-        let index = self.lots.binary_search(&lots)
-            .map_err(|_| "Unknown: inventory outside the reference policy lattice")?;
-        let band = |time: f64| ((time / self.step) as usize).min(self.bands.len() - 1);
-        let first = band(remaining.lower);
-        let last = band(remaining.upper);
-        self.bands[first + 1..=last].iter().try_fold(self.bands[first][index].clone(), |value, band| {
-            value.hull(&band[index])
-        })
+        let first = self.nodes.partition_point(|&time| time < remaining.lower);
+        let last = self.nodes.partition_point(|&time| time <= remaining.upper);
+        let first_band = self.nodes.partition_point(|&time| time <= remaining.lower).saturating_sub(1);
+        let last_band = self.nodes.partition_point(|&time| time < remaining.upper).min(self.bands.len());
+        Ok((first..last, first_band..last_band))
+    }
+
+    pub fn marginals(&self, lots: i64, remaining: Interval) -> Result<InventoryMarginals> {
+        let (index, _) = self.covered_indices((lots, lots))?;
+        let first_edge = index.saturating_sub(1);
+        let last_edge = index.min(self.lots.len().saturating_sub(2));
+        let edges = self.edge_values(first_edge, last_edge, remaining)?;
+        let decrease = match index.checked_sub(1) {
+            Some(_) => edges.get(index - 1 - first_edge).and_then(Option::as_ref)
+                .map(|delta| delta.scale(Interval::point(-1.0))).transpose()?,
+            None => None,
+        };
+        let increase = if index < self.lots.len() - 1 {
+            edges.get(index - first_edge).cloned().flatten()
+        } else { None };
+        Ok(InventoryMarginals { increase, decrease })
+    }
+
+    /// Read the inventory edges in fill order, starting at the current lot.
+    pub(crate) fn marginal_path(
+        &self,
+        lots: i64,
+        direction: i64,
+        count: usize,
+        remaining: Interval,
+    ) -> Result<Vec<Option<ValueVector>>> {
+        if direction != 1 && direction != -1 {
+            return Err("invalid inventory marginal direction".into());
+        }
+        let (index, _) = self.covered_indices((lots, lots))?;
+        let available = if direction > 0 {
+            self.lots.len().saturating_sub(index + 1)
+        } else {
+            index
+        };
+        let count = count.min(available);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let first_edge = if direction > 0 {
+            index
+        } else {
+            index.checked_sub(count).ok_or("inventory marginal path exceeds lattice")?
+        };
+        let last_edge = first_edge.checked_add(count - 1).ok_or("inventory marginal path overflow")?;
+        let edges = self.edge_values(first_edge, last_edge, remaining)?;
+        if direction > 0 {
+            Ok(edges)
+        } else {
+            edges.into_iter().rev()
+                .map(|value| value.map(|delta| delta.scale(Interval::point(-1.0))).transpose())
+                .collect()
+        }
+    }
+
+    fn edge_values(
+        &self,
+        first_edge: usize,
+        last_edge: usize,
+        remaining: Interval,
+    ) -> Result<Vec<Option<ValueVector>>> {
+        if first_edge > last_edge || last_edge >= self.lots.len() - 1 {
+            return Ok(Vec::new());
+        }
+        let (points, bands) = self.time_slices(remaining)?;
+        let width = last_edge - first_edge + 1;
+        let mut result: Vec<Option<ValueVector>> = vec![None; width];
+        let mut available = vec![true; width];
+        let mut saw_slice = false;
+        for slice in points.map(|time| &self.point_deltas[time])
+            .chain(bands.map(|time| &self.band_deltas[time]))
+        {
+            saw_slice = true;
+            for (offset, edge) in (first_edge..=last_edge).enumerate() {
+                if !available[offset] {
+                    continue;
+                }
+                let Some(delta) = slice.get(edge).and_then(Option::as_ref) else {
+                    available[offset] = false;
+                    result[offset] = None;
+                    continue;
+                };
+                result[offset] = Some(match result[offset].take() {
+                    Some(prior) => prior.hull(delta)?,
+                    None => delta.clone(),
+                });
+            }
+        }
+        if !saw_slice {
+            return Err("Unknown: inventory query has no time coverage".into());
+        }
+        Ok(result)
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn affine_action_reuses_orders_across_distinct_probability_supports() -> Result<()> {
+        let zero = Interval::point(0.0);
+        let uncertain = Interval::new(0.25, 0.75)?;
+        let transition = vec![
+            vec![uncertain, uncertain, zero],
+            vec![zero, uncertain, uncertain],
+            vec![zero, zero, Interval::point(1.0)],
+        ];
+        let values = [2.0, -4.0, 8.0].map(|offset| ValueVector {
+            maker_notional: Interval::point(10.0 + offset),
+            profit: Interval { lower: offset, upper: offset + 1.0 },
+            running_risk: Interval::point(10.0 - offset),
+            resources: [Interval::point(offset.abs()), Interval::point(2.0)],
+        });
+        let propagator = Propagator {
+            seconds: 1.0,
+            transition,
+            flow: vec![profit(1.0), profit(-2.0), profit(3.0)],
+        };
+        let mut work = 9;
+        let actual = propagator.apply(&values, &mut work)?;
+        assert_eq!(work, 0);
+        for ((row, flow), actual) in propagator.transition.iter().zip(&propagator.flow).zip(actual) {
+            let expected = ValueVector::conditional_mixture_iter(row.iter().copied().zip(&values))?.add(flow)?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jump_probability_matches_indicator_mixture() -> Result<()> {
+        let outcomes = [((1, 1), (0.125, 0.5)), ((1, 2), (0.125, 0.5)), ((0, 0), (0.25, 0.5))]
+            .into_iter().map(|(signed_fill_lots, (lower, upper))| {
+                Ok(InventoryReviewOutcome {
+                    signed_fill_lots,
+                    probability: Interval::new(lower, upper)?,
+                    reward: ValueVector::zero(),
+                })
+            }).collect::<Result<Vec<_>>>()?;
+        for change in -1..=3 {
+            let expected = MixtureScratch::default().interval(outcomes.iter().map(|outcome| {
+                let (low, high) = outcome.signed_fill_lots;
+                let indicator = Interval {
+                    lower: u8::from(low == change && high == change).into(),
+                    upper: u8::from((low..=high).contains(&change)).into(),
+                };
+                (outcome.probability, indicator)
+            }))?;
+            let actual = jump_probability(&outcomes, change)?;
+            assert!((actual.lower - expected.lower).abs() <= 1e-14);
+            assert!((actual.upper - expected.upper).abs() <= 1e-14);
+        }
+        let one = jump_probability(&outcomes, 1)?;
+        assert!(one.contains(0.125) && one.contains(0.75));
+        Ok(())
+    }
+
+    fn profit(value: f64) -> ValueVector {
+        ValueVector { profit: Interval::point(value), ..ValueVector::zero() }
+    }
+
+    fn policy() -> InventoryPolicy {
+        let tolerance = Interval::new(0.0, 0.01).unwrap();
+        InventoryPolicy {
+            states: vec![
+                InventoryState {
+                    lots: 0,
+                    jumps: vec![InventoryJump { target_lots: 1, rate_per_second: Interval::point(10.0) }],
+                    rate: profit(2.0),
+                    disposal: profit(0.0),
+                    reference_action: None,
+                },
+                InventoryState { lots: 1, jumps: Vec::new(), rate: profit(5.0), disposal: profit(0.0), reference_action: None },
+            ],
+            maximum_step_seconds: 1.0,
+            poisson_tail_tolerance: 1e-12,
+            maximum_solver_work: 100_000,
+            time_value_tolerance: ValueVector {
+                maker_notional: tolerance, profit: tolerance, running_risk: tolerance,
+                resources: [tolerance; 2],
+            },
+            funding: Vec::new(),
+            model_error: ValueVector::zero(),
+        }
+    }
+
+    #[test]
+    fn sparse_and_dense_enclose_signed_affine_action() -> Result<()> {
+        let mut policy = policy();
+        policy.states[0].rate = profit(-2.0);
+        let values = [profit(-4.0), profit(3.0)];
+        let mut work = policy.maximum_solver_work;
+        let intensity = policy.uniformization_rate()?;
+        let duration = 0.08_f64;
+        let time = Interval::new(duration.next_down(), duration.next_up())?;
+        let weights = PoissonWeights::new(time, intensity, policy.poisson_tail_tolerance, &mut work)?;
+        let sparse = SparsePropagation { rows: policy.uniformized_rows(intensity)?, intensity, stride: 9 };
+        let sparse = policy.sparse_action(&sparse, time, &weights, &values, &mut work)?;
+        let dense = policy.short_propagator(duration, intensity, &mut work)?.apply(&values, &mut work)?;
+        let stay = (-10.0 * duration).exp();
+        let expected = [
+            3.0 - 7.0 * stay + 5.0 * duration - 0.7 * (1.0 - stay),
+            3.0 + 5.0 * duration,
+        ];
+        for ((sparse, dense), expected) in sparse.iter().zip(&dense).zip(expected) {
+            assert!(sparse.profit.contains(expected) && dense.profit.contains(expected));
+            assert!(sparse.profit.width() < 1e-9 && dense.profit.width() < 1e-9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_banded_grid_solves_across_funding_below_dense_work_budget() -> Result<()> {
+        let mut policy = policy();
+        policy.states[0].rate = profit(-2.0);
+        for lots in 2..128 {
+            let jumps = if lots < 127 {
+                vec![InventoryJump { target_lots: lots + 1, rate_per_second: Interval::point(10.0) }]
+            } else {
+                vec![]
+            };
+            policy.states.push(InventoryState {
+                lots, jumps, rate: profit(5.0), disposal: profit(0.0), reference_action: None,
+            });
+        }
+        let funding_time = 0.3_f64;
+        let horizon = 0.55_f64;
+        let mut cash_by_state = vec![Interval::point(2.0); policy.states.len()];
+        cash_by_state[0] = Interval::point(-7.0);
+        policy.funding.push(InventoryFunding {
+            settlement_ns: 250_000_000, remaining_seconds: funding_time, cash_by_state,
+        });
+        let mut work = 1_000_000;
+        assert!(work < policy.states.len().pow(3));
+        let values = policy.solve(horizon, &[], &mut work)?;
+        let mut query = InventoryQuery::new(&values);
+        let expected = |t: f64| {
+            let flow = 5.0 * t - 0.7 * (1.0 - (-10.0 * t).exp());
+            let cash = if t > funding_time { 2.0 - 9.0 * (-10.0 * (t - funding_time)).exp() } else { 0.0 };
+            flow + cash
+        };
+        for t in [0.12, funding_time, 0.31, 0.42, horizon] {
+            let value = query.evaluate((0, 0), Interval::point(t))?.profit;
+            assert!(value.contains(expected(t)), "{t}: {value:?}");
+        }
+        let endpoint = query.evaluate((0, 0), Interval::point(horizon))?.profit;
+        assert!(endpoint.width() < 1e-7);
+        let error = policy.solve(horizon, &[], &mut 32).unwrap_err();
+        assert!(error.contains("solver budget exhausted"));
+        Ok(())
+    }
+
+    #[test]
+    fn reference_advantage_cancels_shared_point_jump_rates() -> Result<()> {
+        let incumbent = policy().states.remove(0);
+        let mut candidate = incumbent.clone();
+        candidate.rate = profit(3.0);
+        let constraints = OperatingConstraints { running_risk: 0.0, resources: vec![0.0; 2] };
+        let wide = Interval::new(-100.0, 100.0)?;
+        let advantage = candidate.advantage_rate(&incumbent, wide, &constraints, |_| {
+            Err("equal point jump rate should not need a successor lookup".into())
+        })?;
+        assert!(advantage.lower > 0.0 && advantage.contains(1.0));
+
+        candidate.jumps[0].rate_per_second = Interval::new(9.0, 11.0)?;
+        let advantage = candidate.advantage_rate(&incumbent, Interval::point(0.0), &constraints, |_| {
+            Ok(Interval::point(10.0))
+        })?;
+        assert!(advantage.contains(-9.0) && advantage.contains(11.0));
+        Ok(())
+    }
+
+    #[test]
+    fn paired_reference_ranking_cancels_shared_continuation() -> Result<()> {
+        let mut waiting = policy();
+        waiting.states[0].jumps.clear();
+        waiting.states[0].rate = profit(0.0);
+        waiting.states[1].rate = profit(0.0);
+        waiting.states[1].disposal.profit = Interval::new(-10.0, 10.0)?;
+        let make_quote = |price, flow| {
+            let mut quote = waiting.states[0].clone();
+            quote.rate = profit(flow);
+            quote.jumps.push(InventoryJump { target_lots: 1, rate_per_second: Interval::point(1.0) });
+            quote.reference_action = Some(ReferenceQuote {
+                inventory_lots: 0,
+                side: 1,
+                price_ticks: price,
+                lots: 1,
+                improvement_per_second: Interval::point(0.0),
+                ranking_margin_per_second: None,
+            });
+            quote
+        };
+        let alternatives = vec![vec![make_quote(1, 20.0), make_quote(2, 21.0)], vec![]];
+        let constraints = OperatingConstraints { running_risk: 0.0, resources: vec![0.0; 2] };
+        let mut work = waiting.maximum_solver_work;
+        let (solved, _) = waiting.solve_reference(1.0, Interval::new(0.125, 0.25)?,
+            alternatives, &constraints, &mut work)?;
+        let actions = solved.reference_actions();
+        let chosen = actions[0].as_ref().ok_or("missing preferred reference quote")?;
+        assert_eq!(chosen.price_ticks, 2);
+        assert!(chosen.improvement_per_second.width() > 10.0);
+        let margin = chosen.ranking_margin_per_second.ok_or("missing paired ranking margin")?;
+        assert!(margin.contains(1.0) && margin.lower > 0.99);
+        Ok(())
+    }
+
+    #[test]
+    fn reference_quote_requires_positive_advantage_throughout_time_domain() -> Result<()> {
+        let waiting_policy = || {
+            let mut waiting = policy();
+            waiting.states[0].jumps.clear();
+            waiting.states[0].rate = profit(0.0);
+            waiting.states[1].rate = profit(-1.0);
+            waiting
+        };
+        let waiting = waiting_policy();
+        let mut quote = waiting.states[0].clone();
+        quote.rate = profit(0.5);
+        quote.jumps.push(InventoryJump { target_lots: 1, rate_per_second: Interval::point(1.0) });
+        quote.reference_action = Some(ReferenceQuote {
+            inventory_lots: 0,
+            side: 1,
+            price_ticks: 1,
+            lots: 1,
+            improvement_per_second: Interval::point(0.0),
+            ranking_margin_per_second: None,
+        });
+        let constraints = OperatingConstraints { running_risk: 0.0, resources: vec![0.0; 2] };
+        let mut work = waiting.maximum_solver_work;
+        let (valid, _) = waiting.solve_reference(
+            1.0, Interval::new(0.125, 0.25)?, vec![vec![quote.clone()], vec![]], &constraints, &mut work,
+        )?;
+        assert!(valid.reference_actions()[0].as_ref().is_some_and(|action| {
+            action.improvement_per_second.lower > 0.0 && action.improvement_per_second.contains(0.25)
+        }));
+        let waiting = waiting_policy();
+        let mut work = waiting.maximum_solver_work;
+        let (invalid, _) = waiting.solve_reference(
+            1.0, Interval::new(0.125, 0.75)?, vec![vec![quote], vec![]], &constraints, &mut work,
+        )?;
+        assert!(invalid.reference_actions()[0].is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn affine_uniformization_matches_absorbing_chain() -> Result<()> {
+        let policy = policy();
+        let mut work = policy.maximum_solver_work;
+        let short = policy.short_propagator(0.05, policy.uniformization_rate()?, &mut work)?;
+        let doubled = short.square(&mut work)?;
+        for propagator in [short, doubled] {
+            let t = propagator.seconds;
+            let survival = (-10.0 * t).exp();
+            let terminal = [profit(3.0), profit(7.0)];
+            let value = propagator.apply(&terminal, &mut work)?;
+            let expected = 3.0 * survival + 7.0 * (1.0 - survival) + 5.0 * t - 0.3 * (1.0 - survival);
+            assert!(value[0].profit.contains(expected), "{:?} omits {expected}", value[0].profit);
+            assert!(value[1].profit.contains(7.0 + 5.0 * t));
+            assert!(value[0].profit.upper - value[0].profit.lower < 1e-8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jump_free_day_solves_wide_lattice_with_linear_budget() -> Result<()> {
+        let mut policy = policy();
+        let count = 1024;
+        policy.states = (0..count).map(|lots| InventoryState {
+            lots: lots as i64,
+            jumps: Vec::new(),
+            rate: profit(-2.0),
+            disposal: profit(lots as f64),
+            reference_action: None,
+        }).collect();
+        policy.funding.push(InventoryFunding {
+            settlement_ns: 1,
+            remaining_seconds: 36_000.0,
+            cash_by_state: vec![Interval::point(3.0); count],
+        });
+        let mut work = 8 * count;
+        let values = policy.solve(86_400.0, &[36_000.0], &mut work)?;
+        assert_eq!(values.nodes, vec![0.0, 36_000.0, 86_400.0]);
+        assert_eq!(work, 8 * count - 2 * count - 5 * (count - 1));
+        let mut query = InventoryQuery::new(&values);
+        for (time, cash) in [(36_000.0, 0.0), (86_400.0, 3.0)] {
+            let value = query.evaluate((1000, 1000), Interval::point(time))?.profit;
+            assert!(value.contains(1000.0 - 2.0 * time + cash));
+            assert!(value.width() < 1e-8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn day_long_path_refines_by_error_instead_of_jump_count() -> Result<()> {
+        let mut policy = policy();
+        policy.states[0].rate = profit(5.0);
+        policy.funding.push(InventoryFunding {
+            settlement_ns: 1,
+            remaining_seconds: 36_000.0,
+            cash_by_state: vec![Interval::point(3.0); 2],
+        });
+        let mut work = policy.maximum_solver_work;
+        let values = policy.solve(86_400.0, &[], &mut work)?;
+        assert!(values.nodes.len() <= 16, "{:?}", values.nodes);
+        assert!(values.nodes.contains(&36_000.0));
+        assert_eq!(values.nodes.last(), Some(&86_400.0));
+        let mut query = InventoryQuery::new(&values);
+        for (t, cash) in [(18_000.0, 0.0), (36_000.0, 0.0), (48_000.0, 3.0), (86_400.0, 3.0)] {
+            let value = query.evaluate((0, 1), Interval::point(t))?.profit;
+            assert!(value.contains(5.0 * t + cash), "{value:?} at {t}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_queries_match_scan_across_unaligned_ranges() -> Result<()> {
+        let rows = |count| (0..count).map(|time| {
+            (0..9).map(|lot| profit(f64::from((time * 11 - lot * 7) % 13))).collect()
+        }).collect();
+        let values = InventoryValues {
+            horizon: 8.0,
+            lots: (-4..=4).collect(),
+            nodes: (0..=8).map(f64::from).collect(),
+            points: rows(9),
+            bands: rows(8),
+            point_deltas: Vec::new(),
+            band_deltas: Vec::new(),
+        };
+        let mut query = InventoryQuery::new(&values);
+        for first in 0..=8 {
+            for last in first..=8 {
+                for start in [0.0, 0.5, 2.0, 3.5, 8.0] {
+                    for end in [0.0, 1.0, 4.5, 7.0, 8.0] {
+                        if end < start { continue; }
+                        let time = Interval::new(start, end)?;
+                        let (points, bands) = values.time_slices(time)?;
+                        let lots = first..last + 1;
+                        let point = rectangle_hull(&values.points, points, lots.clone())?;
+                        let band = rectangle_hull(&values.bands, bands, lots)?;
+                        let expected = match (point, band) {
+                            (Some(point), Some(band)) => point.hull(&band)?,
+                            (Some(value), None) | (None, Some(value)) => value,
+                            (None, None) => return Err("test query lacks time coverage".into()),
+                        };
+                        assert_eq!(query.evaluate((first as i64 - 4, last as i64 - 4), time)?, expected);
+                    }
+                }
+            }
+        }
+        assert!(!query.tiles.is_empty());
+        assert!(query.tiles.len() <= query.tile_limit);
+        Ok(())
     }
 }

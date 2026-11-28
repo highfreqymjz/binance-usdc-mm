@@ -1,4 +1,4 @@
-//! Single-writer evidence service with bounded stream workers and durable raw input.
+//! Single-writer trading service with bounded ingress and durable canonical facts.
 //! Runs observation/recovery ingress; it never synthesizes model or account permits.
 use crate::{
     Result,
@@ -7,8 +7,8 @@ use crate::{
     stream::{self, Record},
 };
 use mm_core::{
-    engine::{CheckpointPolicy, Config, Engine, Event, WAL_BUDGET_HALT},
-    journal::{ArchiveLimit, Class, GroupCommit, Journal, TailPolicy, TornTail},
+    engine::{CheckpointPolicy, Config, Engine, Event},
+    journal::{ArchiveLimit, GroupCommit, TailPolicy, TornTail},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -142,7 +142,7 @@ pub struct ConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_lifecycle: Option<crate::model_lifecycle::Policy>,
     /// Public market learning by the independent learner process
-    /// (`learner-evidence`): it reads this instance's committed Core WAL and
+    /// (`learner`): it reads this instance's committed Core WAL and
     /// keeps a market model candidate. It needs and grants no economic
     /// scope and installs no model independently of `model_lifecycle`,
     /// whose own learner covers the same evidence.
@@ -150,8 +150,6 @@ pub struct ConfigFile {
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
     #[serde(default = "default_wal_bytes")]
     pub maximum_core_wal_bytes: u64,
-    #[serde(default = "default_wal_bytes")]
-    pub maximum_evidence_wal_bytes: u64,
     /// Distance below `maximum_core_wal_bytes` at which the core stops
     /// admitting risk and latches `wal_budget`. Default: one eighth.
     #[serde(default)]
@@ -164,7 +162,7 @@ pub struct ConfigFile {
     /// `repair_torn` quarantines and drops that one record on resume.
     #[serde(default)]
     pub wal_tail_policy: TailPolicy,
-    /// Group commit of public observation records in both WALs.
+    /// Group commit of public observation records in the Core WAL.
     #[serde(default)]
     pub wal_group_commit: GroupCommitConfig,
     /// Rotate the core WAL into segment files of about this size. With
@@ -179,22 +177,9 @@ pub struct ConfigFile {
     /// Optional Core archive deletion limits. Operating audit WAL is retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_archive_retention: Option<ArchiveLimit>,
-    /// Optional Evidence archive deletion limits. Default: keep everything.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_archive_retention: Option<ArchiveLimit>,
     /// Sample allocated bytes and filesystem headroom before admitting traffic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_budget: Option<crate::storage_budget::Config>,
-    /// Rotate the evidence WAL into segment files of about this size.
-    #[serde(default)]
-    pub evidence_wal_segment_bytes: Option<u64>,
-    /// Sealed evidence segments kept in place besides segment 0 (the identity
-    /// header) and the active one; older ones move to `archive/` and leave
-    /// the evidence byte budget. Evidence is never replayed into the core, so
-    /// a sealed segment is covered once it is durable. None (default): keep
-    /// every segment in place.
-    #[serde(default)]
-    pub evidence_wal_retained_segments: Option<usize>,
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
     /// Read-only status socket (`<instance>/status.sock`). Absent: no status
@@ -223,7 +208,6 @@ pub struct ConfigFile {
     pub binding: Binding,
     pub core: Config,
     pub core_wal: PathBuf,
-    pub evidence_wal: PathBuf,
     pub stop_file: PathBuf,
     /// Ingress records the stream workers may queue ahead of the service.
     /// Sized for venue bursts (3 600+ book messages within a few
@@ -258,10 +242,6 @@ pub struct ConfigFile {
     /// When the monotonic clock is taken to have missed time (`ClockJumpConfig`).
     #[serde(default)]
     pub clock_jump: ClockJumpConfig,
-    /// Optional local command run on each newly archived segment
-    /// (`ArchiveCompression`). None (default): off.
-    #[serde(default)]
-    pub archive_compression: Option<ArchiveCompression>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -515,17 +495,14 @@ struct ObservedUsage {
     received_ms: u64,
     counters: std::collections::BTreeMap<String, u64>,
 }
-/// Persist the original response before any canonical event refers to it.
-/// This and the next authorization share the same single-writer FIFO.
+/// Commit service completion before the next authorization in the writer FIFO.
 fn persist_official_completion(
-    journal: &EvidenceLog,
     public: &mut PublicRequests,
     engine: &mut Engine,
     record: &Record,
     wall_ms: u64,
     minimum_request_ns: u64,
 ) -> Result<()> {
-    journal.input(record, false)?;
     let authority = record.validate_authority()?;
     if authority.request_started_ns >= minimum_request_ns {
         if let Some((sent_ms, received_ms)) = record.payload["sent_ms"]
@@ -680,124 +657,6 @@ fn apply_official_record(
         })?;
     }
     applied
-}
-/// Offline compression of archived WAL segments by a local command, run as
-/// argv (absolute program path first, no shell, only `PATH` in its
-/// environment) with the archived segment's path appended, one segment at
-/// a time on a worker thread, killed after `timeout_ms`. The command owns
-/// the result: it may write `<segment>.<ext>` and remove the original.
-/// Archive retention counts every `<segment>[.<suffix>]` file of a segment
-/// together. A failure is logged and leaves the segment as it was; the
-/// running service never reads archived segments.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArchiveCompression {
-    pub command: Vec<String>,
-    #[serde(default = "default_compression_timeout_ms")]
-    pub timeout_ms: u64,
-}
-fn default_compression_timeout_ms() -> u64 {
-    120_000
-}
-pub const MAXIMUM_COMPRESSION_TIMEOUT_MS: u64 = 600_000;
-impl ArchiveCompression {
-    fn validate(&self) -> Result<()> {
-        let Some(program) = self.command.first() else {
-            return Err("archive_compression.command needs a program".into());
-        };
-        if !Path::new(program).is_absolute() {
-            return Err("archive_compression program must be an absolute path".into());
-        }
-        if self
-            .command
-            .iter()
-            .any(|a| a.is_empty() || a.contains('\0'))
-        {
-            return Err("archive_compression arguments must be non-empty, without NUL".into());
-        }
-        if self.timeout_ms == 0 || self.timeout_ms > MAXIMUM_COMPRESSION_TIMEOUT_MS {
-            return Err(format!(
-                "archive_compression.timeout_ms must be within 1..={MAXIMUM_COMPRESSION_TIMEOUT_MS}"
-            ));
-        }
-        Ok(())
-    }
-}
-/// The worker running `ArchiveCompression` jobs.
-struct Compressor {
-    jobs: Option<mpsc::SyncSender<PathBuf>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    timeout: Duration,
-}
-impl Compressor {
-    fn start(config: Option<&ArchiveCompression>, runlog: &crate::runlog::RunLog) -> Self {
-        let Some(config) = config.cloned() else {
-            return Self {
-                jobs: None,
-                stop: Arc::new(AtomicBool::new(true)),
-                worker: None,
-                timeout: Duration::ZERO,
-            };
-        };
-        let (tx, rx) = mpsc::sync_channel::<PathBuf>(1024);
-        let stop = Arc::new(AtomicBool::new(false));
-        let timeout = Duration::from_millis(config.timeout_ms);
-        let (flag, runlog) = (stop.clone(), runlog.clone());
-        let worker = std::thread::spawn(move || {
-            use crate::runlog::{Category, Event as Log, Reason};
-            while let Ok(segment) = rx.recv() {
-                if flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let mut argv = config.command.clone();
-                argv.push(segment.to_string_lossy().into_owned());
-                let started = Instant::now();
-                let event = match crate::alerts::run_command(&argv, b"", timeout) {
-                    Ok(()) => Log::new(Category::Wal, Reason::ArchiveCompressed)
-                        .detail(&file_name(&segment)),
-                    Err(reason) => Log::new(Category::Wal, Reason::ArchiveCompressFailed)
-                        .detail(&format!("{}: {reason}", file_name(&segment))),
-                };
-                runlog.emit(event.value("elapsed_ms", started.elapsed().as_millis() as u64));
-            }
-        });
-        Self {
-            jobs: Some(tx),
-            stop,
-            worker: Some(worker),
-            timeout,
-        }
-    }
-    fn submit(&self, runlog: &crate::runlog::RunLog, segments: &[PathBuf]) {
-        use crate::runlog::{Category, Event as Log, Reason};
-        let Some(jobs) = &self.jobs else {
-            return;
-        };
-        for segment in segments {
-            if jobs.try_send(segment.clone()).is_err() {
-                runlog.emit(
-                    Log::new(Category::Wal, Reason::ArchiveCompressFailed)
-                        .detail(&format!("{}: compression queue full", file_name(segment))),
-                );
-            }
-        }
-    }
-    /// Lets the job in progress finish (bounded by its timeout), skips the
-    /// rest: they stay uncompressed, as archived.
-    fn finish(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        drop(self.jobs.take());
-        if let Some(worker) = self.worker.take() {
-            let deadline = Instant::now() + self.timeout + Duration::from_secs(1);
-            while !worker.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if worker.is_finished() {
-                let _ = worker.join();
-            }
-        }
-    }
 }
 /// The service clock is monotonic and, on macOS and Linux, stops while the
 /// host sleeps: a backlog read after waking would look fresh. Each loop turn
@@ -1322,8 +1181,8 @@ fn validate_scheduler_timing(
 const BINANCE_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
 /// Pure public observations are fsynced in batches bounded by a record count
 /// and an age. Every order, cancel or service request is still preceded by a
-/// durable record whose fsync covers the evidence WAL and every earlier core
-/// record (`Engine::deferrable`, `Journal::set_barrier`).
+/// durable record whose fsync covers every earlier Core
+/// record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct GroupCommitConfig {
@@ -1350,51 +1209,9 @@ impl GroupCommitConfig {
         })
     }
 }
-/// The evidence WAL, shared with the core journal's fsync barrier.
-#[derive(Clone)]
-struct EvidenceLog(Arc<Mutex<Journal>>);
-impl EvidenceLog {
-    fn with<R>(&self, f: impl FnOnce(&mut Journal) -> Result<R>) -> Result<R> {
-        f(&mut *self
-            .0
-            .lock()
-            .map_err(|_| "evidence journal lock poisoned")?)
-    }
-    fn append(&self, evidence: &Evidence) -> Result<u64> {
-        self.with(|j| j.append(evidence))
-    }
-    /// A raw stream record. Public observations are group-committed; the
-    /// parsed payload is dropped when the raw frame is kept, since it is
-    /// `serde_json::from_str(raw)` by construction.
-    fn input(&self, record: &Record, deferred: bool) -> Result<u64> {
-        let compact = matches!(record.kind.as_str(), "public" | "private") && record.raw.is_some();
-        let stored = Evidence::Input(Record {
-            payload: if compact {
-                serde_json::Value::Null
-            } else {
-                record.payload.clone()
-            },
-            ..record.clone()
-        });
-        self.with(|j| {
-            if deferred {
-                j.append_deferred(&stored, Class::Routine)
-            } else {
-                j.append(&stored)
-            }
-        })
-    }
-}
-#[derive(Serialize, Deserialize)]
-enum Evidence {
-    Initialize { binding_hash: String },
-    Input(Record),
-    Fault { private: bool, reason: String },
-    Stopped { clean: bool },
-}
 #[derive(Serialize)]
 pub struct Report {
-    /// Incomplete final records dropped on resume (core WAL, evidence WAL).
+    /// Incomplete final Core records dropped on resume.
     pub repaired_tails: Vec<TornTail>,
     pub clean_shutdown: bool,
     pub decision_shadow_no_send: bool,
@@ -1536,7 +1353,7 @@ impl ConfigFile {
         self.binding.validate()?;
         if let Some(observation) = self.observation_scheduler() {
             self.validate_shadow_fence()?;
-            if [&self.core_wal, &self.evidence_wal, &self.stop_file].iter().any(|path| {
+            if [&self.core_wal, &self.stop_file].iter().any(|path| {
                 same_file(&observation.authority, path)
             }) {
                 return Err("account Shadow lease path overlaps the instance's evidence or stop path".into());
@@ -1618,10 +1435,7 @@ impl ConfigFile {
         }
         // The wal_budget halt latches one maximum record before the watermark;
         // without that room the service would start halted.
-        if [self.core_wal_segment_bytes, self.evidence_wal_segment_bytes]
-            .into_iter()
-            .flatten()
-            .any(|bytes| bytes <= 84)
+        if self.core_wal_segment_bytes.is_some_and(|bytes| bytes <= 84)
         {
             return Err("WAL segment size below one record".into());
         }
@@ -1707,21 +1521,15 @@ impl ConfigFile {
             || self.maximum_record_bytes == 0
             || self.timeout_ms == 0
             || self.maximum_core_wal_bytes < self.maximum_record_bytes as u64
-            || self.maximum_evidence_wal_bytes < self.maximum_record_bytes as u64
-            || self.core_wal == self.evidence_wal
             || self.stop_file == self.core_wal
-            || self.stop_file == self.evidence_wal
         {
             return Err("invalid service identity/resources/paths".into());
-        }
-        if let Some(compression) = &self.archive_compression {
-            compression.validate()?;
         }
         if let Some(alerts) = &self.alerts {
             alerts.validate()?;
             for path in [&alerts.file, &alerts.previous_file()] {
-                if [&self.core_wal, &self.evidence_wal].iter().any(|wal| beside_wal(path, wal))
-                    || [&self.core_wal, &self.evidence_wal, &self.stop_file]
+                if beside_wal(path, &self.core_wal)
+                    || [&self.core_wal, &self.stop_file]
                         .iter().any(|other| same_file(path, other))
                 {
                     return Err("active and rotated alerts must be separate from WAL and stop files".into());
@@ -1730,7 +1538,7 @@ impl ConfigFile {
         }
         if let Some(runlog) = &self.runlog {
             runlog.validate()?;
-            if [&self.core_wal, &self.evidence_wal, &self.stop_file]
+            if [&self.core_wal, &self.stop_file]
                 .iter()
                 .any(|p| p.starts_with(&runlog.directory))
             {
@@ -1958,7 +1766,7 @@ pub(crate) fn run_stoppable(
     }
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
-    // checkpoint files, append Restart, create evidence WALs, or arm egress.
+    // checkpoint files, append Restart, create Core WALs, or arm egress.
     if resume {
         let state = Engine::inspect_state(
             &config.core_wal,
@@ -1974,7 +1782,7 @@ pub(crate) fn run_stoppable(
         .storage_budget
         .as_ref()
         .map(|budget| {
-            let mut paths = vec![config.core_wal.as_path(), config.evidence_wal.as_path()];
+            let mut paths = vec![config.core_wal.as_path()];
             if let Some(alerts) = &config.alerts {
                 paths.push(&alerts.file);
             }
@@ -2024,59 +1832,9 @@ pub(crate) fn run_stoppable(
     let (soft, reserved) = config.core_wal_reserves();
     engine.set_journal_reserves(soft, reserved)?;
     config.binding.bind_engine(&mut engine)?;
-    let hash = mm_core::joint::controller::fingerprint(&config.binding)?;
-    // The final evidence record of the previous run: its stop record, when
-    // it got as far as writing one.
-    let mut last_stop: Option<(u64, bool)> = None;
-    let mut journal = if resume {
-        let mut first = true;
-        let (journal, repaired) = Journal::resume_with_policy(
-            &config.evidence_wal,
-            config.maximum_record_bytes,
-            config.wal_tail_policy,
-            |row| {
-                if first {
-                    let Evidence::Initialize { binding_hash } =
-                        serde_json::from_value(row.payload.clone())
-                            .map_err(|_| "invalid service evidence header")?
-                    else {
-                        return Err("missing service evidence header".into());
-                    };
-                    if binding_hash != hash {
-                        return Err("service evidence identity mismatch".into());
-                    }
-                    first = false;
-                }
-                last_stop = row
-                    .payload
-                    .get("Stopped")
-                    .and_then(|s| s.get("clean"))
-                    .and_then(serde_json::Value::as_bool)
-                    .map(|clean| (row.sequence, clean));
-                Ok(())
-            },
-        )?;
-        if first {
-            return Err("empty evidence journal".into());
-        }
-        repaired_tails.extend(repaired);
-        journal
-    } else {
-        let mut j = Journal::create(&config.evidence_wal, config.maximum_record_bytes)?;
-        j.append(&Evidence::Initialize { binding_hash: hash })?;
-        j
-    };
-    journal.set_maximum_bytes(config.maximum_evidence_wal_bytes)?;
-    // Evidence records are logged before the core applies them, so none can be
-    // refused early. Its watermark only halts the core while room remains.
-    journal.set_reserves(config.maximum_evidence_wal_bytes / 8, 0)?;
-    journal.set_segment_bytes(config.evidence_wal_segment_bytes)?;
     let group = config.wal_group_commit.bounds();
-    if let Some(bounds) = group {
-        journal.set_group_commit(bounds)?;
-    }
-    let journal = EvidenceLog(Arc::new(Mutex::new(journal)));
-    bind_evidence(&mut engine, &journal, group)?;
+    engine.set_group_commit(group)?;
+    let last_stop = engine.state().previous_service_stop.clone();
     // The run report is only written at exit; a repair must be visible now.
     for tail in &repaired_tails {
         eprintln!(
@@ -2129,14 +1887,22 @@ pub(crate) fn run_stoppable(
             ("account_observation", i128::from(account_observation)),
         ],
     );
-    // A failed configured logger must not look like healthy disabled logging.
-    // Funded execution needs durable incident evidence; retain the driver so
-    // cancellation/reconciliation can still protect existing venue exposure.
-    if runlog_guard.is_none() && (config.runlog.is_some() || config.execution.is_some()) {
-        engine.apply(Event::Trip {
-            reason: "incident_evidence_unavailable".into(),
-        })?;
+    if runlog_guard.is_none() && config.runlog.is_some() {
+        alerts.emit(
+            crate::alerts::Kind::IncidentDiagnostics,
+            "configured runlog could not start; see service stderr",
+            Some(engine.state().sequence),
+        );
     }
+    let mut incident_failure_reported = false;
+    let mut report_incident_failure = |sequence| {
+        if !incident_failure_reported && runlog.persistence_errors() > 0 {
+            incident_failure_reported = true;
+            let reason = "runlog diagnostics are incomplete";
+            eprintln!("{reason}");
+            alerts.emit(crate::alerts::Kind::IncidentDiagnostics, reason, Some(sequence));
+        }
+    };
     if resume {
         resume_after_stop(
             &config,
@@ -2169,41 +1935,12 @@ pub(crate) fn run_stoppable(
     // process or its control socket.
     let status_path = state_dir(&config).join("status.json");
     let mut status_written: Option<Instant> = None;
-    // Own-order learning evidence (final design §9.2): its own durable store.
-    let learning_dir = state_dir(&config).join("learning");
-    let opened = crate::learning_store::Store::open(learning_dir, base_ns, learner_reads_wal);
-    let mut learning_failure = opened.as_ref().err().cloned();
-    let mut learning = opened.ok();
-    if let Some(store) = &mut learning {
-        let from = store.durable_watermark();
-        let mut through = from.clone();
-        let recovered = engine.recover_learning(
-            from.as_ref().map(|w| (w.sequence, w.chain_hash.as_str())),
-            store.pending(),
-            |records, sequence, chain_hash| {
-                let next = crate::learning_store::CoreWatermark {
-                    sequence,
-                    chain_hash: chain_hash.into(),
-                };
-                store.append_through(records, through.as_ref(), &next)?;
-                through = Some(next);
-                Ok(())
-            },
-        );
-        if let Err(reason) = recovered {
-            learning_failure = Some(reason);
-        }
-    }
-    if let Some(reason) = &learning_failure {
-        engine.apply(Event::Trip {
-            reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
-        })?;
-        runlog.emit(
-            Log::new(Category::Process, Reason::RunlogDropped)
-                .detail(&format!("learning WAL recovery unavailable: {reason}")),
-        );
-    }
-    let mut learning_reported = 0u64;
+    let mut published_core_cut = if learner_reads_wal {
+        engine.commit_pending()?;
+        Some(crate::model_lifecycle::CoreWatermark::publish(&state_dir(&config), &engine)?)
+    } else {
+        None
+    };
     // The checkpoint being encoded and written off the single writer: its
     // result, when it began, and the writer's own time spent beginning it.
     let mut checkpoint_job: Option<(
@@ -2246,17 +1983,11 @@ pub(crate) fn run_stoppable(
         }
         runlog.emit(event);
     }
-    let compressor = Compressor::start(config.archive_compression.as_ref(), &runlog);
     // The Engine checks Core recovery and operating audit dependencies
     // before deleting archived segments.
-    let retire = |runlog: &crate::runlog::RunLog, wal: &Path, core: Option<&Engine>| {
-        let result = if let Some(engine) = core {
-            config.core_archive_retention.map(|limit| engine.prune_archive(limit))
-        } else {
-            config.evidence_archive_retention.map(|limit| {
-                mm_core::journal::prune_archive(wal, limit).map(Ok)
-            })
-        };
+    let retire = |runlog: &crate::runlog::RunLog, engine: &Engine| {
+        let wal = config.core_wal.as_path();
+        let result = config.core_archive_retention.map(|limit| engine.prune_archive(limit));
         let Some(result) = result else { return };
         match result {
         Ok(Err(withheld)) => runlog.emit(
@@ -2483,8 +2214,7 @@ pub(crate) fn run_stoppable(
     let mut records = 0u64;
     let mut maximum_ingress_lag_ns = 0u64;
     let mut last_ingress_lag_ns = None;
-    let mut learning_flushed: Option<Instant> = None;
-    let mut learner_cut_published = Instant::now();
+    let mut core_cut_published = Instant::now();
     let mut failures = 0u64;
     let mut shutdown_deadline = None;
     let mut clean_shutdown = false;
@@ -2588,16 +2318,7 @@ pub(crate) fn run_stoppable(
     let result = (|| -> Result<()> {
         loop {
             if let Some(driver) = &mut driver { driver.begin_mutation_turn(); }
-            if runlog.persistence_errors() > 0
-                && !engine
-                    .state()
-                    .halted
-                    .contains("incident_evidence_unavailable")
-            {
-                engine.apply(Event::Trip {
-                    reason: "incident_evidence_unavailable".into(),
-                })?;
-            }
+            report_incident_failure(engine.state().sequence);
             // Sticky: no cancel/flatten is attempted because every request
             // would be refused locally. Resting orders fall to the venue
             // dead-man timer; the notice records the residual exposure.
@@ -2605,14 +2326,7 @@ pub(crate) fn run_stoppable(
                 engine.apply(Event::Trip {
                     reason: "compliance_halt".into(),
                 })?;
-                append_fault(
-                    &journal,
-                    &alerts,
-                    Evidence::Fault {
-                        private: config.private,
-                        reason: notice,
-                    },
-                )?;
+                report_input_fault(&runlog, &alerts, engine.state(), config.private, notice);
                 failures += 1;
                 return Err(
                     "compliance halt; service stopped and restart is refused until the halt file is cleared"
@@ -2695,7 +2409,7 @@ pub(crate) fn run_stoppable(
                         now_ns: authority_minimum_request_ns,
                     })?;
                 }
-                commit(&journal, &mut engine)?;
+                engine.commit_pending()?;
                 let detail = format!(
                     "monotonic clock advanced {} ms while the wall clock advanced {} ms",
                     jump.mono_gap_ns / 1_000_000,
@@ -2713,10 +2427,6 @@ pub(crate) fn run_stoppable(
                     &detail,
                     Some(engine.state().sequence),
                 );
-                journal.append(&Evidence::Fault {
-                    private: false,
-                    reason: format!("{CLOCK_JUMP}: {detail}"),
-                })?;
                 // Everything queued was read before the jump was seen: the
                 // public backlog is dropped (as shed records, not as an
                 // overload), the book resubscribed from a snapshot.
@@ -2740,7 +2450,7 @@ pub(crate) fn run_stoppable(
                 if let Some(driver) = &mut driver {
                     driver.reset_clock_epoch(&mut engine)?;
                 }
-                commit(&journal, &mut engine)?;
+                engine.commit_pending()?;
             }
             for _ in 0..config.maximum_batch_records {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
@@ -2781,7 +2491,6 @@ pub(crate) fn run_stoppable(
                                 return Err("foreign official response identity".into());
                             }
                             persist_official_completion(
-                                &journal,
                                 public,
                                 &mut engine,
                                 &record,
@@ -2804,14 +2513,7 @@ pub(crate) fn run_stoppable(
                                 authority_minimum_request_ns,
                             ) {
                                 failures = failures.saturating_add(1);
-                                append_fault(
-                                    &journal,
-                                    &alerts,
-                                    Evidence::Fault {
-                                        private: false,
-                                        reason,
-                                    },
-                                )?;
+                                report_input_fault(&runlog, &alerts, engine.state(), false, reason);
                             }
                         }
 
@@ -2918,21 +2620,14 @@ pub(crate) fn run_stoppable(
                 }
                 // Overloads first: they decide what the next record is worth.
                 if overload_private.latest().is_some() {
-                    commit(&journal, &mut engine)?;
+                    engine.commit_pending()?;
                     runlog.emit(
                         Log::new(Category::Connection, Reason::PrivateIngressOverload).stream(true),
                     );
                     session.disconnect(&mut engine, true)?;
-                    append_fault(
-                        &journal,
-                        &alerts,
-                        Evidence::Fault {
-                            private: true,
-                            reason: "private ingress overload: evidence lost".into(),
-                        },
-                    )?;
+                    report_input_fault(&runlog, &alerts, engine.state(), true, "private ingress overload: evidence lost".into());
                     failures += 1;
-                    commit(&journal, &mut engine)?;
+                    engine.commit_pending()?;
                     stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
                     return Err(
                         "private evidence queue overloaded; private evidence cannot be shed, \
@@ -2951,22 +2646,15 @@ pub(crate) fn run_stoppable(
                         driver.reset_recovery(&mut engine)?;
                     }
                     restart_public.request(connection);
-                    append_fault(
-                        &journal,
-                        &alerts,
-                        Evidence::Fault {
-                            private: false,
-                            reason: format!(
+                    report_input_fault(&runlog, &alerts, engine.state(), false, format!(
                                 "public ingress overload: backlog of connection {connection} dropped"
-                            ),
-                        },
-                    )?;
+                            ));
                     failures += 1;
                     if overloads.exceeded(Instant::now()) {
                         engine.apply(Event::Trip {
                             reason: PUBLIC_OVERLOAD_HALT.into(),
                         })?;
-                        commit(&journal, &mut engine)?;
+                        engine.commit_pending()?;
                         note_overload(&runlog, &mut overload_pending, overload_dropped);
                         stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
                         return Err(format!(
@@ -3024,18 +2712,11 @@ pub(crate) fn run_stoppable(
                 {
                     if !public_stopped {
                         public_stopped = true;
-                        commit(&journal, &mut engine)?;
+                        engine.commit_pending()?;
                         session.disconnect_public(&mut engine, PUBLIC_WAL_RESERVE)?;
-                        append_fault(
-                            &journal,
-                            &alerts,
-                            Evidence::Fault {
-                                private: false,
-                                reason: format!(
+                        report_input_fault(&runlog, &alerts, engine.state(), false, format!(
                                     "{PUBLIC_WAL_RESERVE}: public observation stopped for this run"
-                                ),
-                            },
-                        )?;
+                                ));
                         runlog.emit(
                             Log::new(Category::Connection, Reason::PublicStoppedWalReserve)
                                 .stream(false)
@@ -3054,19 +2735,7 @@ pub(crate) fn run_stoppable(
                         {
                             return Err("foreign stream record identity".into());
                         }
-                        let appended = Instant::now();
-                        // Only public observations wait for the group commit;
-                        // private and control records stay durable at once.
-                        journal.input(&record, group.is_some() && record.kind == "public")?;
-                        latency.record_since(Stage::EvidenceAppend, appended);
                         connections.record(&runlog, &record);
-                        if journal.with(|j| Ok(j.past_soft_watermark()))?
-                            && !engine.state().halted.contains(WAL_BUDGET_HALT)
-                        {
-                            engine.apply(Event::Trip {
-                                reason: WAL_BUDGET_HALT.into(),
-                            })?;
-                        }
                         records = records.checked_add(1).ok_or("record count overflow")?;
                         let now = base_ns
                             .checked_add(
@@ -3112,14 +2781,7 @@ pub(crate) fn run_stoppable(
                                 driver.reset_recovery(&mut engine)?;
                             }
                             restart_private.request(record.connection);
-                            append_fault(
-                                &journal,
-                                &alerts,
-                                Evidence::Fault {
-                                    private: true,
-                                    reason: "input delivery deadline exceeded".into(),
-                                },
-                            )?;
+                            report_input_fault(&runlog, &alerts, engine.state(), true, "input delivery deadline exceeded".into());
                             runlog.emit(
                                 Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
                                     .stream(true)
@@ -3227,11 +2889,11 @@ pub(crate) fn run_stoppable(
                                     ),
                             );
                         }
-                        // No commit here (PR 87): each journal commits on its
+                        // No commit here (PR 87): the Core journal commits on its
                         // own when a group bound is reached at an append
                         // (`Journal::append_deferred`), the batch is committed
                         // at its end, and every send's durable attempt commits
-                        // all before it, raw evidence first (`bind_evidence`).
+                        // all before it, the canonical fact prefix included.
                         if let Err(reason) = applied {
                             let private = record.kind.starts_with("private");
                             runlog.emit(
@@ -3252,25 +2914,18 @@ pub(crate) fn run_stoppable(
                                 );
                             }
                             failures += 1;
-                            append_fault(
-                                &journal,
-                                &alerts,
-                                Evidence::Fault {
-                                    private: record.kind.starts_with("private"),
-                                    reason,
-                                },
-                            )?;
+                            report_input_fault(&runlog, &alerts, engine.state(), record.kind.starts_with("private"), reason);
                         }
                     }
                     Err((private, reason)) => {
-                        commit(&journal, &mut engine)?;
+                        engine.commit_pending()?;
                         runlog.emit(
                             Log::new(Category::Connection, Reason::StreamWorkerExhausted)
                                 .stream(private)
                                 .detail(&reason),
                         );
                         session.disconnect(&mut engine, private)?;
-                        append_fault(&journal, &alerts, Evidence::Fault { private, reason })?;
+                        report_input_fault(&runlog, &alerts, engine.state(), private, reason);
                         failures += 1;
                         return Err(
                             "stream worker exhausted; service remains recovery-locked".into()
@@ -3308,52 +2963,18 @@ pub(crate) fn run_stoppable(
             let committing = Instant::now();
             let admission_flushing = engine.journal_flush_in_progress()?;
             if !admission_flushing {
-                commit(&journal, &mut engine)?;
+                engine.commit_pending()?;
             }
             latency.record_since(Stage::WalCommit, committing);
             // An order write not yet at its socket is checked once against
             // what this batch committed; a record alone never revokes it.
-            if !admission_flushing && let Some(keep) = config.evidence_wal_retained_segments {
-                let (archived, notes) = journal.with(|j| {
-                    if j.sealed_segments() > keep + 1 {
-                        let archived = j.archive_sealed(keep);
-                        return Ok((archived, j.take_archive_notes()));
-                    }
-                    Ok((Ok(Vec::new()), Vec::new()))
-                })?;
-                log_archive_notes(&runlog, &notes);
-                let archived = archived?;
-                compressor.submit(&runlog, &archived);
-                if !archived.is_empty() {
-                    retire(&runlog, &config.evidence_wal, None);
-                }
-            }
             if !admission_flushing && checkpoint_job.is_none() && engine.checkpoint_due() {
                 let started = Instant::now();
                 // Retiring a WAL segment must not erase unexported evidence.
                 // The writer makes the journal durable and takes the state;
                 // encoding, the read-back check and the synced write run on
                 // their own thread.
-                let begun = flush_learning(&mut engine, &mut learning, &mut learning_failure, true)
-                    .and_then(|_| {
-                        let store = learning.as_ref().ok_or("learning store unavailable")?;
-                        let cut = store.durable_watermark().ok_or("learning checkpoint lacks a durable watermark")?;
-                        engine.checkpoint_begin((cut.sequence, &cut.chain_hash), &store.pending())
-                    });
-                if learning_failure.is_some() {
-                    if let Some(driver) = &mut driver {
-                        driver.invalidate_pending();
-                    }
-                    if !engine
-                        .state()
-                        .halted
-                        .contains(mm_core::engine::LEARNING_EVIDENCE_HALT)
-                    {
-                        engine.apply(Event::Trip {
-                            reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
-                        })?;
-                    }
-                }
+                let begun = engine.checkpoint_begin();
                 let spawned = begun.and_then(|work| {
                     let (sender, receiver) = std::sync::mpsc::channel();
                     std::thread::Builder::new()
@@ -3466,13 +3087,8 @@ pub(crate) fn run_stoppable(
                         runlog.emit(checkpoint);
                         log_removed_temporaries(&runlog, &report.removed_temporaries);
                         log_archive_notes(&runlog, &report.archive_notes);
-                        // The operating report verifies original Core frames.
-                        // A compression hook can replace the original files.
-                        if engine.state().config.mandate.operating_start_not_before_ns.is_none() {
-                            compressor.submit(&runlog, &report.archived);
-                        }
                         if !report.archived.is_empty() {
-                            retire(&runlog, &config.core_wal, Some(&engine));
+                            retire(&runlog, &engine);
                         }
                     }
                     Err(reason) => runlog.emit(
@@ -3504,7 +3120,7 @@ pub(crate) fn run_stoppable(
             if let Some(reason) = fee_schedule_lapse(&config.binding, wall_now / 1_000_000)
                 && session.expire_fee_schedule(&mut engine, &reason, now)?
             {
-                commit(&journal, &mut engine)?;
+                engine.commit_pending()?;
                 runlog.emit(
                     Log::new(Category::Gate, Reason::FeeScheduleExpired)
                         .wal_seq(engine.state().sequence)
@@ -3631,14 +3247,7 @@ pub(crate) fn run_stoppable(
                 engine.apply(Event::Trip {
                     reason: "driver_failure".into(),
                 })?;
-                append_fault(
-                    &journal,
-                    &alerts,
-                    Evidence::Fault {
-                        private: true,
-                        reason,
-                    },
-                )?;
+                report_input_fault(&runlog, &alerts, engine.state(), true, reason);
                 failures += 1;
                 return Err("scheduler driver lost authority or failed; service stopped".into());
             }
@@ -3652,86 +3261,34 @@ pub(crate) fn run_stoppable(
             alert_watch.observe(&alerts, engine.state());
             let admission_flushing = engine.journal_flush_in_progress()?;
             if !admission_flushing {
-                latency.record_fsyncs(engine.journal_fsyncs(), journal.with(|j| Ok(j.fsyncs()))?);
+                latency.record_fsyncs(engine.journal_fsyncs());
             }
             latency.flush_if_due(&runlog);
             if !admission_flushing && status_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 status_written = Some(Instant::now());
                 let _ = write_status(&status_path, engine.state());
             }
-            // Learning evidence is published in groups: one publication is
-            // three fsyncs on this thread (records, index, directory), and
-            // the Core WAL already holds every record durably. A checkpoint
-            // and the stop still publish through the head before they act.
-            if !admission_flushing
-                && learning_flushed.is_none_or(|t| t.elapsed() >= LEARNING_GROUP_COMMIT)
+            if learner_reads_wal && !admission_flushing
+                && core_cut_published.elapsed() >= Duration::from_secs(1)
             {
-                learning_flushed = Some(Instant::now());
-                // The failure latches; report it once, not every loop turn.
-                let already_failed = learning_failure.is_some();
-                let published_sequence = learning.as_ref()
-                    .and_then(|store| store.durable_watermark())
-                    .map_or(0, |cut| cut.sequence);
-                let _ = published_sequence;
-                let publish_cut = learner_reads_wal
-                    && learner_cut_published.elapsed() >= Duration::from_secs(1);
-                if publish_cut {
-                    learner_cut_published = Instant::now();
-                }
-                if let Err(reason) =
-                    flush_learning(&mut engine, &mut learning, &mut learning_failure, publish_cut)
-                    && !already_failed
-                {
-                    if let Some(driver) = &mut driver {
-                        driver.invalidate_pending();
+                core_cut_published = Instant::now();
+                let (sequence, _) = engine.committed_watermark();
+                if published_core_cut.as_ref().is_none_or(|cut| sequence > cut.sequence) {
+                    match crate::model_lifecycle::CoreWatermark::publish(&state_dir(&config), &engine) {
+                        Ok(cut) => published_core_cut = Some(cut),
+                        Err(reason) => runlog.emit(
+                            Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                                .wal_seq(engine.state().sequence)
+                                .detail(&format!("committed Core watermark: {reason}")),
+                        ),
                     }
-                    if !engine
-                        .state()
-                        .halted
-                        .contains(mm_core::engine::LEARNING_EVIDENCE_HALT)
-                    {
-                        engine.apply(Event::Trip {
-                            reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
-                        })?;
-                    }
-                    runlog.emit(
-                        crate::runlog::Event::new(
-                            crate::runlog::Category::Process,
-                            crate::runlog::Reason::RunlogDropped,
-                        )
-                        .detail(&format!("learning evidence store: {reason}")),
-                    );
-                }
-                let learning_dropped = learning.as_ref().map_or(0, |store| store.dropped);
-                if learning_dropped > learning_reported {
-                    if let Some(driver) = &mut driver {
-                        driver.invalidate_pending();
-                    }
-                    if !engine
-                        .state()
-                        .halted
-                        .contains(mm_core::engine::LEARNING_EVIDENCE_HALT)
-                    {
-                        engine.apply(Event::Trip {
-                            reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
-                        })?;
-                    }
-                    learning_reported = learning_dropped;
-                    runlog.emit(
-                        crate::runlog::Event::new(
-                            crate::runlog::Category::Process,
-                            crate::runlog::Reason::RunlogDropped,
-                        )
-                        .value("learning_records_dropped", learning_dropped)
-                        .detail("learning evidence store at its cap or failing"),
-                    );
                 }
             }
             if let Some(driver) = &mut driver {
                 if driver.unsent_dispatch() {
                     driver.revalidate_pending(&mut engine, &session)?;
                     if driver.dispatch_needs_commit() {
-                        commit(&journal, &mut engine)?;
+                        engine.commit_pending()?;
                     }
                 }
                 driver.finish_mutation_turn();
@@ -3786,27 +3343,13 @@ pub(crate) fn run_stoppable(
         // Final order state transitions and stop-exit records are evidence too.
         eprintln!("shutdown: committing final evidence, elapsed_ms={}",
             shutdown_teardown_started.elapsed().as_millis());
-        let learning_flushed =
-            flush_learning(&mut engine, &mut learning, &mut learning_failure, true);
-        if learning_flushed.is_err() {
-            clean_shutdown = false;
-            if !engine
-                .state()
-                .halted
-                .contains(mm_core::engine::LEARNING_EVIDENCE_HALT)
-            {
-                engine.apply(Event::Trip {
-                    reason: mm_core::engine::LEARNING_EVIDENCE_HALT.into(),
-                })?;
-            }
-        }
-        let committed = commit(&journal, &mut engine);
+        let committed = engine.commit_pending();
         result?;
         committed?;
-        learning_flushed?;
-        journal.append(&Evidence::Stopped {
-            clean: clean_shutdown,
-        })?;
+        engine.apply(Event::ServiceStopped { clean: clean_shutdown })?;
+        if learner_reads_wal {
+            crate::model_lifecycle::CoreWatermark::publish(&state_dir(&config), &engine)?;
+        }
         Ok(Report {
             repaired_tails,
             clean_shutdown,
@@ -3834,9 +3377,8 @@ pub(crate) fn run_stoppable(
             },
         })
     })();
-    eprintln!("shutdown: finishing archive and diagnostics, elapsed_ms={}",
+    eprintln!("shutdown: finishing diagnostics, elapsed_ms={}",
         shutdown_teardown_started.elapsed().as_millis());
-    compressor.finish();
     latency.flush(&runlog);
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);
     alert_watch.observe(&alerts, engine.state());
@@ -3847,6 +3389,16 @@ pub(crate) fn run_stoppable(
             Some(engine.state().sequence),
         );
     }
+    crate::runlog::exit(
+        &runlog,
+        runlog_guard,
+        report
+            .as_ref()
+            .map(|r| r.clean_shutdown)
+            .map_err(String::as_str),
+        engine.state(),
+    );
+    report_incident_failure(engine.state().sequence);
     if let (Some(guard), Some(sink)) = (alerts_guard, &config.alerts) {
         // Bounded: a stuck command cannot hold the process past its timeout.
         if guard
@@ -3859,26 +3411,6 @@ pub(crate) fn run_stoppable(
             );
         }
     }
-    crate::runlog::exit(
-        &runlog,
-        runlog_guard,
-        report
-            .as_ref()
-            .map(|r| r.clean_shutdown)
-            .map_err(String::as_str),
-        engine.state(),
-    );
-    if runlog.persistence_errors() > 0 {
-        engine.apply(Event::Trip {
-            reason: "incident_evidence_unavailable".into(),
-        })?;
-        commit(&journal, &mut engine)?;
-        journal.append(&Evidence::Stopped { clean: false })?;
-        return Err(
-            "incident evidence persistence failed, including final flush; shutdown is unclean"
-                .into(),
-        );
-    }
     report
 }
 /// Longest one turn drains ingress before it serves the clock, the driver and
@@ -3888,47 +3420,6 @@ const MAXIMUM_DRAIN: Duration = Duration::from_millis(50);
 const IDLE_PARK: Duration = Duration::from_millis(5);
 /// Shortest interval between two published status snapshots.
 const STATUS_INTERVAL: Duration = Duration::from_millis(50);
-/// Longest time learning records wait in the Core outbox before publication.
-const LEARNING_GROUP_COMMIT: Duration = Duration::from_millis(250);
-/// Publish a complete committed WAL interval or latch an explicit gap.
-/// A failed append can be rebuilt from canonical WAL on the next restart;
-/// this process must not skip over it by publishing a later watermark.
-fn flush_learning(
-    engine: &mut Engine,
-    store: &mut Option<crate::learning_store::Store>,
-    failure: &mut Option<String>,
-    must_cover_head: bool,
-) -> Result<()> {
-    if let Some(reason) = failure.as_ref() {
-        return Err(reason.clone());
-    }
-    let result: Result<()> = (|| {
-        if !engine.learning_outbox_complete() {
-            return Err("learning outbox incomplete; canonical WAL recovery required".into());
-        }
-        let store = store.as_mut().ok_or("learning store unavailable")?;
-        if !must_cover_head && !engine.has_pending_learning() && store.durable_watermark().is_some()
-        {
-            return Ok(());
-        }
-        let (sequence, chain_hash) = engine.learning_watermark()?;
-        let through = crate::learning_store::CoreWatermark {
-            sequence,
-            chain_hash,
-        };
-        let from = store.durable_watermark();
-        if from.as_ref() == Some(&through) {
-            return Ok(());
-        }
-        let records = engine.take_learning();
-        store.append_through(&records, from.as_ref(), &through)?;
-        Ok(())
-    })();
-    if let Err(reason) = &result {
-        *failure = Some(reason.clone());
-    }
-    result
-}
 /// The start of a stop (stop file or duration): this run's own
 /// `shutdown_requested` halt, which no reconciliation of this run may clear
 /// (only the halt the previous run left may be cleared that way), and the
@@ -3947,15 +3438,12 @@ fn begin_stop(
     }
     Ok(())
 }
-/// How the previous run ended, from the final record of the evidence WAL.
-/// After a clean stop its `shutdown_requested` halt is expected, not an
-/// incident: a service without account access (no `private`, no
-/// `execution`) clears it at once, since the kernel holds no exposure; any
-/// other service keeps it until its first complete reconciliation. After
-/// any other ending the halt stays latched and an alert says so.
+/// Use the preceding run's final Core record to clear an expected shutdown
+/// immediately for public-only services, or after full account reconciliation.
+/// An unclean ending keeps its halt latched and raises an alert.
 fn resume_after_stop(
     config: &ConfigFile,
-    last_stop: Option<(u64, bool)>,
+    last_stop: Option<mm_core::engine::ServiceStop>,
     engine: &mut Engine,
     session: &mut Session,
     runlog: &crate::runlog::RunLog,
@@ -3967,13 +3455,13 @@ fn resume_after_stop(
     let latched = engine.state().halted.contains(SHUTDOWN_HALT);
     let sequence = engine.state().sequence;
     match last_stop {
-        Some((evidence_sequence, true)) => {
+        Some(mm_core::engine::ServiceStop { sequence: stop_sequence, clean: true }) => {
             let public_only = !config.private && config.execution.is_none();
             let mut event = Log::new(Category::Process, Reason::ResumeAfterCleanStop)
                 .wal_seq(sequence)
-                .value("evidence_seq", evidence_sequence);
+                .value("stop_sequence", stop_sequence);
             if latched && public_only {
-                match engine.apply(Event::ClearCleanShutdown { evidence_sequence }) {
+                match engine.apply(Event::ClearCleanShutdown { stop_sequence }) {
                     Ok(_) => event = event.value("cleared", 1),
                     Err(reason) => event = event.value("cleared", 0).detail(&reason),
                 }
@@ -3988,8 +3476,8 @@ fn resume_after_stop(
         }
         ending => {
             let reason = match ending {
-                Some((evidence_sequence, _)) => format!(
-                    "previous run stopped without settling (evidence record {evidence_sequence})"
+                Some(stop) => format!(
+                    "previous run stopped without settling (Core record {})", stop.sequence
                 ),
                 None => "previous run ended without a stop record (crash, kill or error)".into(),
             };
@@ -4039,36 +3527,22 @@ fn log_archive_notes(runlog: &crate::runlog::RunLog, notes: &[mm_core::journal::
         runlog.emit(event.value("segment", note.index));
     }
 }
-/// Raw evidence is durable before any core record derived from it, and so
-/// before every send that follows a durable core record: every core fsync,
-/// including one a group bound starts inside a core append, first commits the
-/// evidence WAL.
-fn bind_evidence(
-    engine: &mut Engine,
-    journal: &EvidenceLog,
-    group: Option<GroupCommit>,
-) -> Result<()> {
-    let barrier = journal.clone();
-    engine.set_journal_barrier(Box::new(move || barrier.with(|j| j.commit())));
-    engine.set_group_commit(group)
-}
-/// An evidence fault, journaled, then sent to the alert sink.
-fn append_fault(
-    journal: &EvidenceLog,
+/// Bounded diagnostics share the canonical fact's committed sequence.
+fn report_input_fault(
+    runlog: &crate::runlog::RunLog,
     alerts: &crate::alerts::Alerts,
-    fault: Evidence,
-) -> Result<u64> {
-    let appended = journal.append(&fault);
-    if let Evidence::Fault { reason, .. } = &fault {
-        alerts.fault(reason);
-    }
-    appended
-}
-/// Evidence first: the core barrier would do it too, but the evidence WAL may
-/// hold records the core has not turned into its own yet.
-fn commit(journal: &EvidenceLog, engine: &mut Engine) -> Result<()> {
-    journal.with(|j| j.commit())?;
-    engine.commit_pending()
+    state: &mm_core::engine::State,
+    private: bool,
+    reason: String,
+) {
+    use crate::runlog::{Category, Event as Log, Reason};
+    runlog.emit(
+        Log::new(Category::Connection, Reason::InputFault)
+            .stream(private)
+            .wal_seq(state.sequence)
+            .detail(&reason),
+    );
+    alerts.fault(&reason);
 }
 /// Whether the book left by a committed `public` record needs a fresh
 /// subscription: it is invalid, or not usable even at the instant the record
@@ -4182,16 +3656,7 @@ pub fn clear_request_cooldown(
     let wal_seq = engine.state().sequence;
     let detail = format!("cleared cooldown until {blocked_until_ms} ms: {note}");
     if let Some(runlog) = &config.runlog {
-        match crate::runlog::start(
-            runlog,
-            Instant::now(),
-            wall_ns(),
-            crate::runlog::Meta {
-                version: env!("CARGO_PKG_VERSION"),
-                config_hash: crate::hash(&serde_json::to_vec(config).unwrap_or_default()),
-                pid: std::process::id(),
-            },
-        ) {
+        match crate::runlog::start(runlog, Instant::now(), wall_ns()) {
             Ok((log, guard)) => {
                 log.emit(
                     Log::new(Category::Gate, Reason::RequestCooldownCleared)
@@ -4280,16 +3745,7 @@ pub fn clear_operator_halt(
     engine.commit_pending()?;
     let wal_seq = engine.state().sequence;
     if let Some(runlog) = &config.runlog {
-        match crate::runlog::start(
-            runlog,
-            Instant::now(),
-            wall_ns(),
-            crate::runlog::Meta {
-                version: env!("CARGO_PKG_VERSION"),
-                config_hash: crate::hash(&serde_json::to_vec(config).unwrap_or_default()),
-                pid: std::process::id(),
-            },
-        ) {
+        match crate::runlog::start(runlog, Instant::now(), wall_ns()) {
             Ok((log, guard)) => {
                 log.emit(
                     Log::new(Category::Gate, Reason::OperatorHaltCleared)
@@ -4319,38 +3775,6 @@ fn write_status(path: &Path, state: &mm_core::engine::State) -> Result<()> {
     let tmp = path.with_extension("json.new");
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
-}
-pub fn handoff_core_audit(
-    config: &ConfigFile,
-    audit_archive: &Path,
-    release_local_copies: bool,
-) -> Result<mm_core::journal::AuditHandoff> {
-    let checkpoints = config.core_wal_checkpoint;
-    let (_retention, learning) = if release_local_copies {
-        if !checkpoints.enabled {
-            return Err("Core audit release requires enabled checkpoints".into());
-        }
-        (
-            crate::model_lifecycle::learner::try_lock_archive(config)?,
-            Some(crate::learning_store::audit_recovery_cut(&state_dir(config).join("learning"))?),
-        )
-    } else {
-        (None, None)
-    };
-    let release = learning.as_ref().map(|(_, cut, pending)| {
-        (checkpoints.retained, (cut.sequence, cut.chain_hash.as_str()), pending.as_slice())
-    });
-    Engine::handoff_core_audit(
-        &config.core_wal, config.maximum_record_bytes, audit_archive, release,
-        |state| config.binding.check_state(state),
-        |through| {
-            let retained = crate::model_lifecycle::learner::archive_watermarks(config)?.limit();
-            if retained < through {
-                return Err(format!("a Learner still requires Core WAL after record {retained}"));
-            }
-            Ok(())
-        },
-    )
 }
 
 pub fn state_dir(config: &ConfigFile) -> PathBuf {

@@ -3,11 +3,11 @@
 //! publishes and the Trader installs; it authorizes no send by itself.
 use super::{fill::{FillCell, FillCellKey}, interval::Interval};
 use crate::Result;
-use crate::joint::hawkes::{EventKind, Parameters};
+use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 14;
+pub const MODEL_SCHEMA_VERSION: u32 = 19;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,30 +66,105 @@ pub struct MarketQualification {
     pub scored_through: Watermark,
 }
 
-/// A supplied deterministic bound on omitted prehistory, on the model's
-/// receipt clock. Each entry bounds every source channel for that decay.
+/// A confidence bound on omitted prehistory, on the model's receipt clock.
+/// Each entry bounds every source channel for that decay under the declared
+/// stationary subcritical Hawkes assumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryResidualMethod {
+    StationarySubcriticalHawkesMarkov,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryInitializationBound {
-    pub parameters_sha256: String,
     pub evidence_sha256: String,
+    /// Parameter identity used for the stationary process dominating the
+    /// omitted prehistory. A reused bound keeps its original assumption.
+    pub assumption_parameters_sha256: String,
+    pub through: Watermark,
     pub formed_from_ns: u64,
     pub formed_through_ns: u64,
     pub upper_by_decay: Vec<f64>,
-    /// Required absolute residual-error tolerance in the same decay order.
-    pub absolute_tolerance_by_decay: Vec<f64>,
+    /// Joint coverage confidence for the residual coordinates under `method`.
+    pub confidence: f64,
+    pub method: MemoryResidualMethod,
 }
 impl MemoryInitializationBound {
     pub fn validate(&self) -> Result<()> {
-        if !is_sha256(&self.parameters_sha256)
-            || !is_sha256(&self.evidence_sha256)
+        self.through.validate()?;
+        if !is_sha256(&self.evidence_sha256)
+            || !is_sha256(&self.assumption_parameters_sha256)
             || self.formed_from_ns > self.formed_through_ns
             || self.upper_by_decay.is_empty()
             || self.upper_by_decay.iter().any(|bound| !bound.is_finite() || *bound < 0.0)
-            || self.absolute_tolerance_by_decay.len() != self.upper_by_decay.len()
-            || self.absolute_tolerance_by_decay.iter().any(|tolerance| !tolerance.is_finite() || *tolerance <= 0.0)
+            || !self.confidence.is_finite()
+            || !(0.0..1.0).contains(&self.confidence)
         {
             return Err("invalid initial market memory bound evidence".into());
+        }
+        let expected = crate::joint::controller::fingerprint(&(
+            "memory-residual-bound-v3",
+            self.method,
+            &self.assumption_parameters_sha256,
+            &self.through,
+            self.formed_from_ns,
+            self.formed_through_ns,
+            self.confidence,
+            &self.upper_by_decay,
+        ))?;
+        if expected != self.evidence_sha256 {
+            return Err("initial market memory bound digest mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+/// Exact analytic memory reconstructed from committed public trades at a
+/// specific Core WAL cut. It contains observed events only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketMemoryInitialization {
+    pub evidence_sha256: String,
+    pub through: Watermark,
+    pub formed_ns: u64,
+    pub last_recovery_ns: Option<u64>,
+    pub memory_h: Vec<Vec<f64>>,
+    pub trades: u64,
+    pub last_trade_receive_ns: Option<u64>,
+}
+impl MarketMemoryInitialization {
+    fn validate(
+        &self,
+        parameters: &Parameters,
+        parameters_sha256: &str,
+        time_origin_ns: u64,
+    ) -> Result<()> {
+        self.through.validate()?;
+        if !is_sha256(&self.evidence_sha256)
+            || self.formed_ns < time_origin_ns
+            || self.last_recovery_ns.is_some_and(|at| at < time_origin_ns || at > self.formed_ns)
+            || (self.trades == 0) != self.last_trade_receive_ns.is_none()
+        {
+            return Err("invalid market memory initialization identity or cut".into());
+        }
+        Memory::validate_coordinates(parameters, &self.memory_h)?;
+        if self.last_trade_receive_ns.is_some_and(|at| at > self.formed_ns) {
+            return Err("market memory initialization trade follows its formation cut".into());
+        }
+        let expected = crate::joint::controller::fingerprint(&(
+            "market-memory-core-wal-replay-v2",
+            &self.through,
+            time_origin_ns,
+            parameters_sha256,
+            self.formed_ns,
+            self.last_recovery_ns,
+            &self.memory_h,
+            self.trades,
+            self.last_trade_receive_ns,
+        ))?;
+        if expected != self.evidence_sha256 {
+            return Err("market memory initialization digest mismatch".into());
         }
         Ok(())
     }
@@ -108,6 +183,7 @@ pub struct MarketLaw {
     pub features: Vec<MarketFeature>,
     pub trained_through: Watermark,
     pub qualification: Option<MarketQualification>,
+    pub memory_initialization: Option<MarketMemoryInitialization>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_initialization_bound: Option<MemoryInitializationBound>,
 }
@@ -131,12 +207,16 @@ impl MarketLaw {
             return Err("invalid market law identity or covariates".into());
         }
         self.parameters.validate(0.0, 10_000)?;
+        if let Some(initialization) = &self.memory_initialization {
+            initialization.validate(
+                &self.parameters,
+                &self.parameters_sha256,
+                self.time_origin_ns,
+            )?;
+        }
         if let Some(bound) = &self.memory_initialization_bound {
             bound.validate()?;
-            if bound.parameters_sha256 != self.parameters_sha256
-                || bound.upper_by_decay.len() != self.parameters.beta.len()
-                || bound.absolute_tolerance_by_decay.len() != self.parameters.beta.len()
-            {
+            if bound.upper_by_decay.len() != self.parameters.beta.len() {
                 return Err("initial memory bound does not match the market law".into());
             }
         }
@@ -224,45 +304,6 @@ impl MarketLaw {
             Ok(decay.scale(bound)?.upper.min(bound))
         }).collect()
     }
-
-    /// The earliest elapsed time at which every residual coordinate meets
-    /// its configured absolute tolerance.
-    pub fn memory_warmup_seconds(&self) -> Result<f64> {
-        let proof = self.memory_initialization_bound.as_ref()
-            .ok_or("market memory has no absolute initialization bound")?;
-        proof.upper_by_decay.iter().zip(&proof.absolute_tolerance_by_decay)
-            .zip(&self.parameters.beta)
-            .try_fold(0.0f64, |duration, ((&bound, &tolerance), &beta)| {
-                if !beta.is_finite() || beta <= 0.0 {
-                    return Err("market memory decay rate must be positive".into());
-                }
-                let coordinate = if bound <= tolerance {
-                    0.0
-                } else {
-                    ((bound.ln() - tolerance.ln()) / beta).max(0.0)
-                };
-                if !coordinate.is_finite() {
-                    return Err("market memory warmup duration overflows".into());
-                }
-                Ok(duration.max(coordinate))
-            })
-    }
-
-    /// Enforce the absolute residual tolerance without discarding the residual
-    /// vector, which callers still propagate into rates and action values.
-    pub fn validate_memory_tolerance(&self, error_by_decay: &[f64]) -> Result<()> {
-        let proof = self.memory_initialization_bound.as_ref()
-            .ok_or("market memory has no absolute initialization bound")?;
-        if error_by_decay.len() != proof.absolute_tolerance_by_decay.len() {
-            return Err("market memory residual does not match its tolerance coordinates".into());
-        }
-        if error_by_decay.iter().zip(&proof.absolute_tolerance_by_decay)
-            .any(|(&error, &tolerance)| error > tolerance)
-        {
-            return Err("market memory residual exceeds its absolute error tolerance".into());
-        }
-        Ok(())
-    }
 }
 
 /// Seconds since the model's fixed time origin, exact to f64 over 2^53 ns.
@@ -282,7 +323,7 @@ mod memory_tests {
     use crate::joint::hawkes::{Channel, MarkBin, MarkLaw};
 
     #[test]
-    fn absolute_error_needs_evidence_for_the_actual_formation_cut() -> Result<()> {
+    fn memory_residual_bound_is_formation_cut_scoped() -> Result<()> {
         let origin = 1_000_000_000;
         let formed = origin + 1_000_000_000;
         let parameters_sha256 = "1".repeat(64);
@@ -312,31 +353,38 @@ mod memory_tests {
             features: vec![MarketFeature::Intercept],
             trained_through: Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
             qualification: None,
+            memory_initialization: None,
             memory_initialization_bound: None,
         };
         law.validate()?;
         let late = formed + 60_000_000_000;
         assert!(law.memory_error_at(Some(formed), late).is_err());
 
-        law.memory_initialization_bound = Some(MemoryInitializationBound {
-            parameters_sha256: "3".repeat(64),
+        let mut proof = MemoryInitializationBound {
             evidence_sha256: "4".repeat(64),
+            assumption_parameters_sha256: parameters_sha256.clone(),
+            through: Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
             formed_from_ns: formed,
             formed_through_ns: formed,
             upper_by_decay: vec![2.0, 4.0],
-            absolute_tolerance_by_decay: vec![1.0, 1.0],
-        });
-        assert!(law.validate().is_err());
-        law.memory_initialization_bound.as_mut().unwrap().parameters_sha256 = parameters_sha256;
+            confidence: 0.999,
+            method: MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+        };
+        proof.evidence_sha256 = crate::joint::controller::fingerprint(&(
+            "memory-residual-bound-v3",
+            proof.method,
+            &proof.assumption_parameters_sha256,
+            &proof.through,
+            proof.formed_from_ns,
+            proof.formed_through_ns,
+            proof.confidence,
+            &proof.upper_by_decay,
+        ))?;
+        law.memory_initialization_bound = Some(proof);
         law.validate()?;
         assert!(law.memory_error_at(Some(formed + 1), late).is_err());
         assert_eq!(law.memory_error_at(Some(formed), formed)?, vec![2.0, 4.0]);
 
-        // With eps = (1, 1), the slow decay dominates at 2 ln 2 seconds.
-        for (elapsed, ready) in [(1_380_000_000, false), (1_390_000_000, true)] {
-            let residual = law.memory_error_at(Some(formed), formed + elapsed)?;
-            assert_eq!(residual.iter().all(|&upper| upper <= 1.0), ready);
-        }
         Ok(())
     }
 }
@@ -382,7 +430,6 @@ pub struct CommandEffectKey {
     pub event: super::kernel::EventTag,
     pub start_ns: u64,
     pub end_ns: u64,
-    pub trade_lots: Option<(i64, Option<i64>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -393,6 +440,29 @@ pub struct CommandEffectCell {
     /// and unresolved paths conditional on this public row.
     pub probabilities: [Interval; 5],
     pub settled_fills: Vec<CommandFillOutcome>,
+}
+
+pub(super) enum CommandEffect<'a> {
+    Applied,
+    Rejected,
+    OldGenerationTerminated,
+    Outstanding,
+    Unresolved,
+    SettledFill(&'a CommandFillOutcome),
+}
+
+impl CommandEffectCell {
+    pub(super) fn outcomes(&self) -> impl Iterator<Item = (Interval, CommandEffect<'_>)> {
+        self.probabilities.into_iter().zip([
+            CommandEffect::Applied,
+            CommandEffect::Rejected,
+            CommandEffect::OldGenerationTerminated,
+            CommandEffect::Outstanding,
+            CommandEffect::Unresolved,
+        ]).chain(self.settled_fills.iter().map(|fill| {
+            (fill.probability, CommandEffect::SettledFill(fill))
+        })).filter(|(probability, _)| probability.upper > 0.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -518,10 +588,49 @@ impl ExecutionLaw {
         self.fill_cells.iter().any(|cell| now_ns < cell.valid_until_ns)
     }
 
-    pub fn fill_cell(&self, key: FillCellKey, now_ns: u64) -> Option<&FillCell> {
-        let index = self.fill_cells.binary_search_by_key(&key, |cell| cell.key).ok()?;
-        let cell = &self.fill_cells[index];
-        (now_ns < cell.valid_until_ns).then_some(cell)
+    /// Reuse qualified local Mark evidence with a shared structural service
+    /// law, including requested quantities outside the local training support.
+    pub fn fill_cell(&self, key: FillCellKey, now_ns: u64) -> Option<FillCell> {
+        let distance = |candidate: FillCellKey| {
+            (candidate.arrival_band == key.arrival_band && candidate.end_ns == key.end_ns)
+                .then(|| candidate.context.feature_distance(key.context)).flatten()
+        };
+        let candidates = self.fill_cells.iter()
+            .filter(|cell| {
+                now_ns < cell.valid_until_ns
+            })
+            .filter_map(|cell| distance(cell.key).map(|distance| (cell, distance)))
+            .collect::<Vec<_>>();
+        let (source, nearest_distance) = candidates.iter()
+            .min_by(|(left, left_distance), (right, right_distance)| {
+                left_distance.total_cmp(right_distance)
+                    .then_with(|| right.training_samples.cmp(&left.training_samples))
+            })?;
+        let mut cell = (**source).clone();
+        let nearest_radius = nearest_distance.min(1.0);
+        let mark_support = cell.outcomes.iter()
+            .map(|outcome| outcome.mark_move_ticks)
+            .reduce(Interval::hull)?;
+        for outcome in &mut cell.outcomes {
+            outcome.probability.lower = (outcome.probability.lower - nearest_radius).max(0.0);
+            outcome.probability.upper = (outcome.probability.upper + nearest_radius).min(1.0);
+            let padding = mark_support.width() * nearest_radius;
+            outcome.mark_move_ticks.lower = (outcome.mark_move_ticks.lower - padding).max(mark_support.lower);
+            outcome.mark_move_ticks.upper = (outcome.mark_move_ticks.upper + padding).min(mark_support.upper);
+        }
+        for (neighbor, distance) in candidates {
+            let radius = distance.min(1.0);
+            let widen_probability = |mut interval: Interval| {
+                interval.lower = (interval.lower - radius).max(0.0);
+                interval.upper = (interval.upper + radius).min(1.0);
+                interval
+            };
+            cell.price_match = cell.price_match.hull(widen_probability(neighbor.price_match));
+            for (target, source) in cell.fill_tails.iter_mut().zip(&neighbor.fill_tails) {
+                *target = target.hull(widen_probability(*source));
+            }
+        }
+        Some(cell)
     }
 
     pub fn qualified_at(&self, now_ns: u64) -> bool {
@@ -593,12 +702,10 @@ impl ExecutionLaw {
                 let key = cell.key;
                 key.geometry.validate(key.operation)?;
                 use super::kernel::EventTag;
-                let valid_row = match (key.event, key.trade_lots) {
-                    (EventTag::Horizon, None) => key.start_ns == key.end_ns,
-                    (EventTag::TouchShift { side: -1 | 1, .. }, None) => key.start_ns < key.end_ns,
-                    (EventTag::AggregateTrade { aggressor: -1 | 1 }, Some((lo, hi))) => {
-                        key.start_ns < key.end_ns && lo > 0 && hi.is_none_or(|hi| hi >= lo)
-                    }
+                let valid_row = match key.event {
+                    EventTag::Horizon => key.start_ns == key.end_ns,
+                    EventTag::TouchShift { side: -1 | 1, .. }
+                    | EventTag::AggregateTrade { aggressor: -1 | 1 } => key.start_ns < key.end_ns,
                     _ => false,
                 };
                 if key.end_ns == 0 || !valid_row
@@ -724,6 +831,16 @@ impl Model {
         self.execution.validate()?;
         self.support.validate()?;
         self.built_through.validate()?;
+        if self.market.memory_initialization_bound.as_ref().is_some_and(|bound| {
+            !self.built_through.covers(&bound.through)
+        }) {
+            return Err("model residual bound follows its publication cut".into());
+        }
+        if self.market.memory_initialization.as_ref().is_some_and(|initialization| {
+            !self.built_through.covers(&initialization.through)
+        }) {
+            return Err("model memory initialization follows its publication cut".into());
+        }
         if self.expires_ns <= self.market.time_origin_ns {
             return Err("model authorization end precedes its clock origin".into());
         }

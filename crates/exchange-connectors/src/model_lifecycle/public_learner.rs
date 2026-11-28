@@ -7,7 +7,6 @@
 use super::*;
 use crate::{
     daemon::ConfigFile,
-    learning_store::{CoreWatermark, PendingIndex},
     learning_window::{PublicEvent, PublicRun, Spec},
     model_lifecycle::learner,
 };
@@ -29,13 +28,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SNAPSHOT: &str = "public-state-v6.json.gz";
+const SNAPSHOT: &str = "public-state-v7.json.gz";
 const WINDOW_FORMAT: &str = "public-runs-v4";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-btcusdt-v2";
 const STATUS: &str = "public-learner.json";
 const COMMITTED: &str = "public-committed.json";
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 15;
+const CANDIDATE_VERSION: u32 = 16;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -68,6 +67,8 @@ pub struct PublicLearning {
     /// Declared deployment latency of the Hawkes plan (s).
     pub execution_latency_seconds: f64,
     pub holdout_fraction: f64,
+    /// Joint confidence for stationary-subcritical residual memory bounds.
+    pub memory_residual_confidence: f64,
 }
 impl PublicLearning {
     pub fn validate(&self) -> Result<()> {
@@ -79,6 +80,9 @@ impl PublicLearning {
             || self.maximum_market_age_ns == 0
             || !(self.execution_latency_seconds.is_finite() && self.execution_latency_seconds > 0.0)
             || !(self.holdout_fraction > 0.0 && self.holdout_fraction < 1.0)
+            || !(self.memory_residual_confidence.is_finite()
+                && self.memory_residual_confidence > 0.0
+                && self.memory_residual_confidence < 1.0)
         {
             return Err(
                 "invalid public learning policy: an absolute directory, positive levels, window, \
@@ -110,7 +114,7 @@ pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<Str
 
 fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
     mm_core::joint::controller::fingerprint(&(
-        "public-market-checkpoint-v16",
+        "public-market-checkpoint-v17",
         binding,
         policy.time_origin_ns,
         &policy.schema,
@@ -121,6 +125,7 @@ fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<Str
         policy.scoring_records,
         policy.execution_latency_seconds,
         policy.holdout_fraction,
+        policy.memory_residual_confidence,
     ))
 }
 
@@ -776,6 +781,11 @@ impl PublicState {
                 }
                 Ok(())
             };
+            let observes = |event: &Event| match event {
+                Event::BookInvalid { .. } | Event::ClockDiscontinuity { .. } => true,
+                Event::EvidenceApplied { frame, .. } => LearningReceipt::observes_history_frame(frame),
+                _ => false,
+            };
             if let Some((sequence, previous, state)) = position {
                 if sequence > cut.sequence {
                     return Err("public learner has already passed the published cut".into());
@@ -787,6 +797,8 @@ impl PublicState {
                     (sequence, previous),
                     cut.sequence,
                     &mut wal_position,
+                    &super::LEARNER_DECODED_EVENTS,
+                    observes,
                     &mut visit,
                 )?;
                 if actual != hash {
@@ -800,6 +812,8 @@ impl PublicState {
                     cut.sequence,
                     Some(hash),
                     &mut wal_position,
+                    Some(&super::LEARNER_DECODED_EVENTS),
+                    observes,
                     &mut visit,
                 )?)
             }
@@ -1642,8 +1656,13 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     current.publish_committed(directory, &checkpoint, &contract)?;
     let mut running: Option<std::thread::JoinHandle<Result<Scored>>> = None;
     let mut saved_at = Instant::now();
+    let mut saved_sequence = current.position.as_ref().map_or(0, |position| position.0);
+    let mut saved_position = current.wal_position;
+    let checkpoint_bytes = match config.core_wal_checkpoint.every_bytes {
+        0 => config.core_wal_reserves().0.max(config.maximum_record_bytes as u64),
+        bytes => bytes,
+    };
     let mut status_at = Instant::now();
-    let index = crate::daemon::state_dir(config).join("learning");
     current.status(directory, &contract, false, &recovery)?;
     let mut checkpoint_pending = false;
     let mut status_pending = false;
@@ -1690,7 +1709,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         // Leave the read position at the warmup cut until its law is ready.
         // Records committed during the build then enter the incremental trainer.
         if running.is_none()
-            && let Some(cut) = PendingIndex::published_cut(&index)?
+            && let Some(cut) = CoreWatermark::read(config)?
         {
             if let Some((sequence, _, _)) = &current.position
                 && *sequence > cut.sequence
@@ -1879,6 +1898,8 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     .name("public-market-fit".into())
                     .spawn(move || {
                         lower_priority();
+                        let _slot = super::LEARNER_NUMERICAL_WORK.lock()
+                            .map_err(|_| "Learner numerical work lock poisoned")?;
                         fit(
                             &policy,
                             &contract,
@@ -1974,10 +1995,22 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         }
         checkpoint_pending |= changed;
         status_pending |= changed;
-        if decided || (checkpoint_pending && saved_at.elapsed() >= poll) {
-            current.save(directory, &checkpoint, &contract)?;
-            checkpoint_pending = false;
-            saved_at = Instant::now();
+        let sequence = current.position.as_ref().map_or(0, |position| position.0);
+        let record_budget = config.core_wal_checkpoint.every_records;
+        let required_save = decided || (checkpoint_pending && (saved_sequence == 0
+            || (record_budget > 0 && sequence.saturating_sub(saved_sequence) >= record_budget)
+            || current.wal_position.zip(saved_position).is_some_and(|(position, saved)| {
+                position.checkpoint_due_after(saved, checkpoint_bytes)
+            })));
+        if required_save || (checkpoint_pending && saved_at.elapsed() >= poll) {
+            let slot = super::try_learner_work()?;
+            if required_save || slot.is_some() {
+                current.save(directory, &checkpoint, &contract)?;
+                checkpoint_pending = false;
+                saved_at = Instant::now();
+                saved_sequence = sequence;
+                saved_position = current.wal_position;
+            }
         }
         // The Trader publishes a cut every second: the status follows the
         // decisions at once and the position at its own pace.

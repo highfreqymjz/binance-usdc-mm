@@ -1,50 +1,21 @@
-//! Discardable diagnostics run log and incident snapshots.
+//! Bounded diagnostics for process, trading and recovery events.
 //!
 //! Answers "why did it reconnect / not quote / stop". The WALs remain the
 //! source for accounting and recovery. Discardable debug emitters only
-//! try_send into a bounded queue; file I/O runs on a separate writer. Durable
-//! incident failures latch a counter so the reactor can suspend new risk.
-pub mod incident_archive;
+//! try_send into a bounded queue; file I/O runs on a separate writer.
+//! Write failures are surfaced through a diagnostic counter.
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-#[derive(Default)]
-pub struct IncidentUsage {
-    pub snapshots: usize,
-    pub bytes: u64,
-}
-
-impl IncidentUsage {
-    /// Measure the same files charged against the writer's incident limits.
-    pub fn add_entry(&mut self, entry: &std::fs::DirEntry) -> std::io::Result<()> {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let snapshot = name.starts_with("incident-") && name.ends_with(".json");
-        let sidecar = name.starts_with("incident-") && name.ends_with(".json.after.ndjson");
-        let temporary = name.starts_with(".incident-") && name.ends_with(".json.tmp");
-        if snapshot || sidecar || temporary {
-            let bytes = match entry.metadata() {
-                Ok(metadata) => metadata.len(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            self.snapshots = self.snapshots.saturating_add(usize::from(snapshot));
-            self.bytes = self.bytes.saturating_add(bytes);
-        }
-        Ok(())
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,23 +25,13 @@ pub struct Config {
     pub maximum_file_bytes: u64,
     #[serde(default = "d_file_age")]
     pub maximum_file_age_ms: u64,
-    /// Ordinary debug retention, separate from durable incidents and learning.
+    /// Retention for event and fault diagnostics.
     #[serde(default = "d_window")]
     pub debug_window_ms: u64,
     #[serde(default = "d_total_bytes")]
     pub maximum_total_bytes: u64,
     #[serde(default = "d_queue")]
     pub queue_capacity: usize,
-    /// Incident snapshots keep records from this trailing window.
-    #[serde(default = "d_window")]
-    pub incident_window_ms: u64,
-    #[serde(default = "d_ring")]
-    pub maximum_incident_records: usize,
-    #[serde(default = "d_incidents")]
-    pub maximum_incident_files: usize,
-    /// Combined size of incident snapshots and their after-window files.
-    #[serde(default = "d_incident_bytes")]
-    pub maximum_incident_bytes: u64,
     #[serde(default = "d_latency")]
     pub latency_window_ms: u64,
 }
@@ -89,15 +50,6 @@ fn d_queue() -> usize {
 fn d_window() -> u64 {
     60_000
 }
-fn d_ring() -> usize {
-    20_000
-}
-fn d_incident_bytes() -> u64 {
-    320 << 20
-}
-fn d_incidents() -> usize {
-    32
-}
 fn d_latency() -> u64 {
     10_000
 }
@@ -110,10 +62,6 @@ impl Config {
             debug_window_ms: d_window(),
             maximum_total_bytes: d_total_bytes(),
             queue_capacity: d_queue(),
-            incident_window_ms: d_window(),
-            maximum_incident_records: d_ring(),
-            maximum_incident_files: d_incidents(),
-            maximum_incident_bytes: d_incident_bytes(),
             latency_window_ms: d_latency(),
         }
     }
@@ -125,10 +73,6 @@ impl Config {
             || self.maximum_file_age_ms == 0
             || !(30_000..=60_000).contains(&self.debug_window_ms)
             || self.queue_capacity == 0
-            || self.incident_window_ms == 0
-            || self.maximum_incident_records == 0
-            || self.maximum_incident_files == 0
-            || self.maximum_incident_bytes < self.maximum_file_bytes
             || self.latency_window_ms == 0
         {
             return Err("invalid run log bounds".into());
@@ -148,6 +92,7 @@ pub enum Category {
     Command,
     Trip,
     Emergency,
+    Fault,
     Recovery,
     Latency,
     Runlog,
@@ -182,6 +127,7 @@ pub enum Reason {
     ReconnectBookInvalid,
     ReconnectPrivateApplyFailed,
     StreamWorkerExhausted,
+    InputFault,
     ApplyFailed,
     BookInvalid,
     BookRestored,
@@ -220,7 +166,6 @@ pub enum Reason {
     RecoveryAbandoned,
     RecoveryMismatch,
     LatencyIngressLag,
-    LatencyEvidenceAppend,
     LatencySessionApply,
     LatencyDriverTick,
     RunlogDropped,
@@ -294,8 +239,6 @@ pub enum Reason {
     ClockJump,
     // Added with the archive retention guard and compression hook.
     ArchivePruneWithheld,
-    ArchiveCompressed,
-    ArchiveCompressFailed,
     // Added with the consecutive-instability reconnect budget.
     ConnectionRotated,
     // Added with the bounded rate-limit cooldown and its operator release.
@@ -424,6 +367,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
         "reconnect_private_apply_failed",
     ),
     (Reason::StreamWorkerExhausted, "stream_worker_exhausted"),
+    (Reason::InputFault, "input_fault"),
     (Reason::ApplyFailed, "apply_failed"),
     (Reason::BookInvalid, "book_invalid"),
     (Reason::BookRestored, "book_restored"),
@@ -485,7 +429,6 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::RecoveryAbandoned, "recovery_abandoned"),
     (Reason::RecoveryMismatch, "recovery_mismatch"),
     (Reason::LatencyIngressLag, "latency_ingress_lag"),
-    (Reason::LatencyEvidenceAppend, "latency_evidence_append"),
     (Reason::LatencySessionApply, "latency_session_apply"),
     (Reason::LatencyDriverTick, "latency_driver_tick"),
     (Reason::RunlogDropped, "runlog_dropped"),
@@ -552,8 +495,6 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ResumeAfterUncleanStop, "resume_after_unclean_stop"),
     (Reason::ClockJump, "clock_jump"),
     (Reason::ArchivePruneWithheld, "archive_prune_withheld"),
-    (Reason::ArchiveCompressed, "archive_compressed"),
-    (Reason::ArchiveCompressFailed, "archive_compress_failed"),
     (Reason::ConnectionRotated, "connection_rotated"),
     (Reason::RequestCooldownCleared, "request_cooldown_cleared"),
     (Reason::ServerClockOutOfBounds, "server_clock_out_of_bounds"),
@@ -791,69 +732,8 @@ pub(crate) fn diagnostic_fits(value: &serde_json::Value) -> bool {
     serde_json::to_vec(value).is_ok_and(|encoded| encoded.len() <= 16 * 1024)
 }
 
-/// Key state copied into an incident file. No secrets or account identifiers.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-pub struct Summary {
-    pub wal_sequence: u64,
-    pub clock_ns: u64,
-    pub position: i64,
-    pub halted: Vec<String>,
-    pub book_invalid: Option<String>,
-    pub account_health: bool,
-    pub model_fault: Option<String>,
-    /// Recoverable model outage (no new risk, not a halt) and its count.
-    pub model_unavailable: Option<String>,
-    pub model_outages: u64,
-    pub open_orders: u64,
-    pub pending_commands: u64,
-    pub unknown_commands: u64,
-    pub recovery_completed_ns: Option<u64>,
-    pub recovery_issues: Vec<String>,
-}
-impl Summary {
-    pub fn of(state: &mm_core::engine::State) -> Self {
-        use mm_core::engine::CommandStatus as S;
-        let mut pending_commands = 0;
-        let mut unknown_commands = 0;
-        for (_, intent) in state.pending_commands() {
-            pending_commands += 1;
-            if intent.status == S::Unknown {
-                unknown_commands += 1;
-            }
-        }
-        Self {
-            wal_sequence: state.sequence,
-            clock_ns: state.clock_ns,
-            position: state.ledger.position,
-            halted: state.halted.iter().map(|h| redact(h)).collect(),
-            book_invalid: state.book.invalid.as_deref().map(redact),
-            account_health: state.health.is_some(),
-            model_fault: state.model_fault.as_deref().map(redact),
-            model_unavailable: state.model_unavailable.as_deref().map(redact),
-            model_outages: state.model_outages,
-            open_orders: state.active_orders().len() as u64,
-            pending_commands,
-            unknown_commands,
-            recovery_completed_ns: state.recovery.as_ref().map(|r| r.completed_ns),
-            recovery_issues: state
-                .recovery
-                .as_ref()
-                .map(|r| r.issues.iter().take(32).map(|i| redact(i)).collect())
-                .unwrap_or_default(),
-        }
-    }
-}
-
-struct IncidentRequest {
-    trigger: Reason,
-    detail: Option<String>,
-    mono_ns: u64,
-    wall_ms: u64,
-    summary: Summary,
-}
 enum Message {
     Entry(Box<Entry>),
-    Incident(Box<IncidentRequest>),
     Close,
 }
 /// State shared by emitters and the writer. It holds no sender, so the
@@ -862,8 +742,6 @@ struct Shared {
     seq: AtomicU64,
     dropped: AtomicU64,
     persistence_errors: AtomicU64,
-    // Incidents that did not fit the queue; the writer takes them after draining.
-    overflow: Mutex<Vec<IncidentRequest>>,
     origin: Instant,
     base_ns: u64,
 }
@@ -900,7 +778,7 @@ impl RunLog {
             .as_ref()
             .map_or(0, |(_, s)| s.dropped.load(Ordering::Relaxed))
     }
-    /// Durable incident failures require new-risk suspension by the reactor.
+    /// Diagnostic persistence failures since startup.
     pub fn persistence_errors(&self) -> u64 {
         self.inner
             .as_ref()
@@ -935,60 +813,65 @@ impl RunLog {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 shared.dropped.fetch_add(1, Ordering::Relaxed);
+                if event.category == Category::Fault {
+                    shared.persistence_errors.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Err(TrySendError::Disconnected(_)) => {
                 shared.dropped.fetch_add(1, Ordering::Relaxed);
-                // A dead writer cannot preserve the next incident either.
                 shared.persistence_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
-    /// Requests an atomic incident file with the recent ring and `summary`.
-    pub fn incident(&self, trigger: Reason, detail: Option<&str>, summary: Summary) {
-        let Some((tx, shared)) = &self.inner else {
+    pub fn fault(
+        &self,
+        reason: Reason,
+        detail: Option<&str>,
+        state: &mm_core::engine::State,
+    ) {
+        if !self.enabled() {
             return;
-        };
-        let request = IncidentRequest {
-            trigger,
-            detail: detail.map(redact),
-            mono_ns: shared.mono_ns(),
-            wall_ms: wall_ms(),
-            summary,
-        };
-        match tx.try_send(Message::Incident(Box::new(request))) {
-            Ok(()) => {}
-            Err(TrySendError::Full(Message::Incident(request))) => {
-                // Never wait on the trading thread: try_lock, bounded backlog.
-                if let Ok(mut overflow) = shared.overflow.try_lock()
-                    && overflow.len() < 4
-                {
-                    overflow.push(*request);
-                    return;
-                }
-                shared.dropped.fetch_add(1, Ordering::Relaxed);
-                shared.persistence_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        const ID_LIMIT: usize = 32;
+        let active = state.active_orders();
+        let open_orders = active.len();
+        let active_order_ids: Vec<_> = active.take(ID_LIMIT).map(|(id, _)| *id).collect();
+        let mut pending_command_ids = Vec::new();
+        let mut pending_commands = 0;
+        let mut unknown_commands = 0;
+        for (id, intent) in state.pending_commands() {
+            pending_commands += 1;
+            if intent.status == mm_core::engine::CommandStatus::Unknown {
+                unknown_commands += 1;
             }
-            Err(_) => {
-                shared.dropped.fetch_add(1, Ordering::Relaxed);
-                shared.persistence_errors.fetch_add(1, Ordering::Relaxed);
+            if pending_command_ids.len() < ID_LIMIT {
+                pending_command_ids.push(id);
             }
         }
+        let mut event = Event::new(Category::Fault, reason)
+            .wal_seq(state.sequence)
+            .value("position", state.ledger.position)
+            .value("open_orders", open_orders as u64)
+            .value("pending_commands", pending_commands)
+            .value("unknown_commands", unknown_commands);
+        if let Some(detail) = detail {
+            event = event.detail(detail);
+        }
+        event.diagnostic = Some(serde_json::json!({
+            "model_sha256": state.model.as_ref().and_then(|model| model.sha256().ok()),
+            "control_sha256": state.control.as_ref().and_then(|control| control.sha256().ok()),
+            "active_order_ids": active_order_ids,
+            "pending_command_ids": pending_command_ids,
+            "recovery_completed_ns": state.recovery.as_ref().map(|recovery| recovery.completed_ns),
+        }));
+        self.emit(event);
     }
-}
-
-/// Process metadata written into each incident file.
-#[derive(Debug, Clone, Serialize)]
-pub struct Meta {
-    pub version: &'static str,
-    pub config_hash: String,
-    pub pid: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stats {
     pub written: u64,
     pub write_errors: u64,
-    pub incidents: u64,
     pub files: u64,
 }
 /// Owns the writer thread. `finish` waits a bounded time for the final flush.
@@ -1039,13 +922,11 @@ impl Guard {
     }
 }
 
-/// Starts the writer thread. Failure disables durable incident capture;
-/// callers must withhold new risk while preserving protective operations.
+/// Starts the bounded diagnostic writer thread.
 pub fn start(
     config: &Config,
     origin: Instant,
     base_ns: u64,
-    meta: Meta,
 ) -> crate::Result<(RunLog, Guard)> {
     config.validate()?;
     std::fs::create_dir_all(&config.directory).map_err(|e| e.to_string())?;
@@ -1054,12 +935,11 @@ pub fn start(
         seq: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
         persistence_errors: AtomicU64::new(0),
-        overflow: Mutex::new(Vec::new()),
         origin,
         base_ns,
     });
     let (done_tx, done) = mpsc::sync_channel(1);
-    let mut writer = Writer::new(config.clone(), meta, shared.clone());
+    let mut writer = Writer::new(config.clone(), shared.clone());
     let thread = std::thread::Builder::new()
         .name("runlog".into())
         .spawn(move || {
@@ -1080,48 +960,28 @@ pub fn start(
     ))
 }
 
-struct AfterIncident {
-    file: std::fs::File,
-    trigger_ns: u64,
-    until_ns: u64,
-    records: usize,
-    bytes: u64,
-}
 struct Writer {
     config: Config,
-    meta: Meta,
     file: Option<(std::io::BufWriter<std::fs::File>, PathBuf, u64, Instant)>,
     file_index: u64,
-    ring: VecDeque<(u64, String)>,
-    ring_bytes: u64,
     last_dropped: u64,
     stats: Stats,
     prefix: String,
     shared: Arc<Shared>,
-    // Last written incident per trigger, to coalesce repeats (e.g. emergency rounds).
-    last_incident: Vec<(Reason, Instant)>,
-    suppressed: u64,
     last_maintenance: Instant,
-    after_incidents: Vec<AfterIncident>,
 }
 impl Writer {
-    fn new(config: Config, meta: Meta, shared: Arc<Shared>) -> Self {
-        let prefix = format!("runlog-{:013}-{}-", wall_ms(), meta.pid);
+    fn new(config: Config, shared: Arc<Shared>) -> Self {
+        let prefix = format!("runlog-{:013}-{}-", wall_ms(), std::process::id());
         Self {
             config,
-            meta,
             file: None,
             file_index: 0,
-            ring: VecDeque::new(),
-            ring_bytes: 0,
             last_dropped: 0,
             stats: Stats::default(),
             prefix,
             shared,
-            last_incident: Vec::new(),
-            suppressed: 0,
             last_maintenance: Instant::now(),
-            after_incidents: Vec::new(),
         }
     }
     fn run(&mut self, rx: mpsc::Receiver<Message>) {
@@ -1143,27 +1003,16 @@ impl Writer {
             {
                 match message {
                     Message::Entry(entry) => self.write_entry(&entry),
-                    Message::Incident(request) => self.write_incident(*request),
                     Message::Close => open = false,
                 }
                 if !open {
                     break;
                 }
             }
-            let overflow = self
-                .shared
-                .overflow
-                .lock()
-                .map(|mut o| std::mem::take(&mut *o))
-                .unwrap_or_default();
-            for request in overflow {
-                self.write_incident(request);
-            }
             self.note_drops();
             self.flush();
             if !open || self.last_maintenance.elapsed() >= Duration::from_secs(1) {
                 self.last_maintenance = Instant::now();
-                self.maintain_after_incidents(!open);
                 if self
                     .file
                     .as_ref()
@@ -1172,15 +1021,6 @@ impl Writer {
                     self.file = None;
                 }
                 self.prune();
-                let cutoff = self
-                    .shared
-                    .mono_ns()
-                    .saturating_sub(self.config.incident_window_ms.saturating_mul(1_000_000));
-                while self.ring.front().is_some_and(|(time, _)| *time < cutoff) {
-                    if let Some((_, line)) = self.ring.pop_front() {
-                        self.ring_bytes = self.ring_bytes.saturating_sub(line.len() as u64 + 1);
-                    }
-                }
             }
         }
     }
@@ -1217,14 +1057,15 @@ impl Writer {
     }
     fn write_entry(&mut self, entry: &Entry) {
         let Ok(line) = serde_json::to_string(entry) else {
-            self.stats.write_errors += 1;
+            self.write_failure();
             return;
         };
-        self.capture_after_incidents(entry.mono_ns, &line);
-        self.remember(entry.mono_ns, line.clone());
         let bytes = line.len() as u64 + 1;
         if bytes > self.config.maximum_file_bytes {
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            if entry.category == Category::Fault {
+                self.write_failure();
+            }
             return;
         }
         let rotate = self.file.as_ref().is_some_and(|(_, _, size, opened)| {
@@ -1240,29 +1081,15 @@ impl Writer {
             self.open();
         }
         let Some((file, _, size, _)) = &mut self.file else {
-            self.stats.write_errors += 1;
+            self.write_failure();
             return;
         };
         if file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok() {
             *size = size.saturating_add(bytes);
             self.stats.written += 1;
         } else {
-            self.stats.write_errors += 1;
+            self.write_failure();
             self.file = None;
-        }
-    }
-    fn remember(&mut self, mono_ns: u64, line: String) {
-        self.ring_bytes = self.ring_bytes.saturating_add(line.len() as u64 + 1);
-        self.ring.push_back((mono_ns, line));
-        let horizon =
-            mono_ns.saturating_sub(self.config.incident_window_ms.saturating_mul(1_000_000));
-        while self.ring.len() > self.config.maximum_incident_records
-            || self.ring_bytes > self.config.maximum_file_bytes
-            || self.ring.front().is_some_and(|(w, _)| *w < horizon)
-        {
-            if let Some((_, line)) = self.ring.pop_front() {
-                self.ring_bytes = self.ring_bytes.saturating_sub(line.len() as u64 + 1);
-            }
         }
     }
     fn open(&mut self) {
@@ -1286,24 +1113,23 @@ impl Writer {
                 self.stats.files += 1;
                 self.file = Some((std::io::BufWriter::new(file), path, 0, Instant::now()));
             }
-            Err(_) => self.stats.write_errors += 1,
+            Err(_) => self.write_failure(),
         }
     }
     fn flush(&mut self) {
         if let Some((file, _, _, _)) = &mut self.file
             && file.flush().is_err()
         {
-            self.stats.write_errors += 1;
+            self.write_failure();
             self.file = None;
         }
     }
     /// Ordinary debug segments rotate at most each second and expire after
-    /// the configured trailing window (one segment of granularity). Incident
-    /// and learning files are excluded from this discardable byte/time cap.
+    /// the configured trailing window (one segment of granularity).
     fn prune(&mut self) -> bool {
         let current = self.file.as_ref().map(|(_, p, _, _)| p.clone());
         let Ok(dir) = std::fs::read_dir(&self.config.directory) else {
-            self.stats.write_errors += 1;
+            self.write_failure();
             return false;
         };
         let age = Duration::from_millis(self.config.maximum_file_age_ms.min(1_000));
@@ -1345,232 +1171,10 @@ impl Writer {
         }
         total <= reserve_floor
     }
-    fn incident_failure(&mut self) {
+    fn write_failure(&mut self) {
         self.stats.write_errors += 1;
-        self.shared
-            .persistence_errors
-            .fetch_add(1, Ordering::Relaxed);
+        self.shared.persistence_errors.fetch_add(1, Ordering::Relaxed);
     }
-    fn close_after_incident(&mut self, mut after: AfterIncident, status: &str) {
-        let footer = serde_json::json!({
-            "kind":"incident_after_closed", "status":status,
-            "observed_until_ns":self.shared.mono_ns(),
-            "requested_until_ns":after.until_ns,"records":after.records,
-        });
-        let result = serde_json::to_vec(&footer)
-            .map_err(std::io::Error::other)
-            .and_then(|mut bytes| {
-                bytes.push(b'\n');
-                after.file.write_all(&bytes)?;
-                after.file.sync_all()
-            });
-        if result.is_err() {
-            self.incident_failure();
-        }
-    }
-    fn capture_after_incidents(&mut self, mono_ns: u64, line: &str) {
-        for mut after in std::mem::take(&mut self.after_incidents) {
-            if mono_ns > after.until_ns {
-                self.close_after_incident(after, "window_elapsed");
-                continue;
-            }
-            if mono_ns < after.trigger_ns {
-                self.after_incidents.push(after);
-                continue;
-            }
-            let bytes = line.len() as u64 + 1;
-            // Reserve space for the final status record. Capacity cannot
-            // silently turn an incomplete incident into a complete bundle.
-            if after.records >= self.config.maximum_incident_records
-                || after.bytes.saturating_add(bytes).saturating_add(512)
-                    > self.config.maximum_file_bytes
-            {
-                self.close_after_incident(after, "capacity_exceeded");
-                self.incident_failure();
-                continue;
-            }
-            if after.file.write_all(line.as_bytes()).is_err()
-                || after.file.write_all(b"\n").is_err()
-            {
-                self.incident_failure();
-                continue;
-            }
-            after.records += 1;
-            after.bytes += bytes;
-            self.after_incidents.push(after);
-        }
-    }
-    fn maintain_after_incidents(&mut self, closing: bool) {
-        let now = self.shared.mono_ns();
-        for after in std::mem::take(&mut self.after_incidents) {
-            if closing || now >= after.until_ns {
-                self.close_after_incident(
-                    after,
-                    if closing {
-                        "process_exit_available_window_only"
-                    } else {
-                        "window_elapsed"
-                    },
-                );
-            } else if after.file.sync_data().is_err() {
-                self.incident_failure();
-            } else {
-                self.after_incidents.push(after);
-            }
-        }
-    }
-    fn write_incident(&mut self, request: IncidentRequest) {
-        // Repeats of one trigger within a sixth of the window add nothing the
-        // next file will not hold; they are counted instead.
-        let quiet = Duration::from_millis((self.config.incident_window_ms / 6).max(1));
-        if let Some((_, at)) = self
-            .last_incident
-            .iter()
-            .find(|(r, _)| *r == request.trigger)
-            && at.elapsed() < quiet
-        {
-            self.suppressed += 1;
-            return;
-        }
-        // Unresolved incidents are evidence: reaching capacity must never
-        // delete the oldest one. A separate operator archive can free space.
-        let usage = std::fs::read_dir(&self.config.directory).and_then(|entries| {
-            let mut usage = IncidentUsage::default();
-            for entry in entries {
-                usage.add_entry(&entry?)?;
-            }
-            Ok(usage)
-        });
-        let Ok(usage) = usage else {
-            self.incident_failure();
-            return;
-        };
-        if usage.snapshots >= self.config.maximum_incident_files {
-            self.incident_failure();
-            return;
-        }
-        self.flush();
-        let name = format!(
-            "incident-{:013}-{}-{}-{:04}.json",
-            request.wall_ms, self.meta.pid, self.shared.base_ns, self.stats.incidents
-        );
-        let after_name = format!("{name}.after.ndjson");
-        let until_ns = request
-            .mono_ns
-            .saturating_add(self.config.incident_window_ms.saturating_mul(1_000_000));
-        let mut body = Vec::new();
-        let header = serde_json::json!({
-            "format": "runlog-incident-v1",
-            "incident_id": name,
-            "severity": "error",
-            "trigger": request.trigger,
-            "source_fact_ids": {"status":"see records source/epoch/hash/wal_seq"},
-            "model_id":null,"posterior_id":null,"value_id":null,"risk_id":null,
-            "before": {"status":"frozen available records; bounded by bytes and count",
-                "requested_window_ms":self.config.incident_window_ms,
-                "maximum_records":self.config.maximum_incident_records,
-                "maximum_record_bytes":self.config.maximum_file_bytes},
-            "after": {"file":after_name,"requested_until_ns":until_ns,
-                "status":"closure is authoritative only in the sidecar footer; absence is Unknown"},
-            "predicted_vs_observed":null,
-            "latency": {"status":"available stage histogram records; bucket upper bounds"},
-            "unknowns":["root cause unconfirmed","unprovided model/posterior/value/risk identities",
-                "unobserved exchange effects","post-window availability until sidecar closure"],
-            "suspected_layer":null,
-            "safe_action":"NotVerified: inspect Core WAL and independent protection",
-            "repair_hint":"reconcile the first divergent durable fact before resuming new risk",
-            "detail": request.detail,
-            "mono_ns": request.mono_ns,
-            "wall_ms": request.wall_ms,
-            "version": self.meta.version,
-            "config_hash": self.meta.config_hash,
-            "pid": self.meta.pid,
-            "dropped_total": self.shared.dropped.load(Ordering::Relaxed),
-            "suppressed_incidents": self.suppressed,
-            "summary": request.summary,
-        });
-        let Ok(header) = serde_json::to_vec(&header) else {
-            self.stats.write_errors += 1;
-            self.shared
-                .persistence_errors
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        // Splice the ring (already-serialized lines) into the header object.
-        body.extend_from_slice(&header[..header.len() - 1]);
-        body.extend_from_slice(b",\"records\":[");
-        for (i, (_, line)) in self.ring.iter().enumerate() {
-            if i > 0 {
-                body.push(b',');
-            }
-            body.extend_from_slice(line.as_bytes());
-        }
-        body.extend_from_slice(b"]}\n");
-        // Reserve the unwritten part of each open sidecar, including the
-        // one for this snapshot. Existing incidents are never evicted.
-        let after_reserve = self.after_incidents.iter().fold(
-            self.config.maximum_file_bytes,
-            |reserve, after| reserve.saturating_add(self.config.maximum_file_bytes.saturating_sub(after.bytes)),
-        );
-        if usage.bytes.saturating_add(body.len() as u64).saturating_add(after_reserve)
-            > self.config.maximum_incident_bytes
-        {
-            self.incident_failure();
-            return;
-        }
-        match write_atomic(&self.config.directory, &name, &body) {
-            Ok(()) => {
-                self.stats.incidents += 1;
-                self.last_incident.retain(|(r, _)| *r != request.trigger);
-                self.last_incident.push((request.trigger, Instant::now()));
-                use std::os::unix::fs::OpenOptionsExt;
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(self.config.directory.join(after_name))
-                    .and_then(|file| {
-                        file.sync_all()?;
-                        std::fs::File::open(&self.config.directory)?.sync_all()?;
-                        Ok(file)
-                    }) {
-                    Ok(file) => self.after_incidents.push(AfterIncident {
-                        file,
-                        trigger_ns: request.mono_ns,
-                        until_ns,
-                        records: 0,
-                        bytes: 0,
-                    }),
-                    Err(_) => self.incident_failure(),
-                }
-            }
-            Err(_) => {
-                self.stats.write_errors += 1;
-                self.shared
-                    .persistence_errors
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-}
-
-/// Write and fsync a temp file, publish without overwriting any existing
-/// incident, and fsync directory metadata. Readers see a complete snapshot.
-fn write_atomic(dir: &Path, name: &str, body: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let temp = dir.join(format!(".{name}.tmp"));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    file.write_all(body)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::hard_link(&temp, dir.join(name))?;
-    std::fs::File::open(dir)?.sync_all()?;
-    std::fs::remove_file(&temp)?;
-    std::fs::File::open(dir)?.sync_all()
 }
 
 /// Log2-bucket latency histogram, flushed as one record per stage per window.
@@ -1616,7 +1220,6 @@ impl Histogram {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     IngressLag,
-    EvidenceAppend,
     SessionApply,
     DriverTick,
     /// Canonical book construction completed (decode→book stage boundary).
@@ -1639,7 +1242,7 @@ pub enum Stage {
     Private,
     /// Order/account reconciled with venue truth (reconciled stage boundary).
     Reconciled,
-    /// The end-of-turn group commit of both WALs (fsync included).
+    /// The end-of-turn Core group commit (fsync included).
     WalCommit,
     /// Receive → each full-chain mark (`stage_marks::Mark`).
     ReceiveToDecode,
@@ -1661,32 +1264,31 @@ impl Stage {
     fn index(self) -> usize {
         match self {
             Self::IngressLag => 0,
-            Self::EvidenceAppend => 1,
-            Self::SessionApply => 2,
-            Self::DriverTick => 3,
-            Self::Book => 4,
-            Self::Belief => 5,
-            Self::QVI => 6,
-            Self::Plan => 7,
-            Self::Admit => 8,
-            Self::Durable => 9,
-            Self::Send => 10,
-            Self::Ack => 11,
-            Self::Private => 12,
-            Self::Reconciled => 13,
-            Self::WalCommit => 14,
-            Self::ReceiveToDecode => 15,
-            Self::ReceiveToBook => 16,
-            Self::ReceiveToObserve => 17,
-            Self::ReceiveToBelief => 18,
-            Self::ReceiveToDecide => 19,
-            Self::ReceiveToPlan => 20,
-            Self::ReceiveToAdmit => 21,
-            Self::ReceiveToDurable => 22,
-            Self::ReceiveToSend => 23,
-            Self::ReceiveToAck => 24,
-            Self::ReceiveToPrivate => 25,
-            Self::ReceiveToReconciled => 26,
+            Self::SessionApply => 1,
+            Self::DriverTick => 2,
+            Self::Book => 3,
+            Self::Belief => 4,
+            Self::QVI => 5,
+            Self::Plan => 6,
+            Self::Admit => 7,
+            Self::Durable => 8,
+            Self::Send => 9,
+            Self::Ack => 10,
+            Self::Private => 11,
+            Self::Reconciled => 12,
+            Self::WalCommit => 13,
+            Self::ReceiveToDecode => 14,
+            Self::ReceiveToBook => 15,
+            Self::ReceiveToObserve => 16,
+            Self::ReceiveToBelief => 17,
+            Self::ReceiveToDecide => 18,
+            Self::ReceiveToPlan => 19,
+            Self::ReceiveToAdmit => 20,
+            Self::ReceiveToDurable => 21,
+            Self::ReceiveToSend => 22,
+            Self::ReceiveToAck => 23,
+            Self::ReceiveToPrivate => 24,
+            Self::ReceiveToReconciled => 25,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1707,9 +1309,8 @@ impl Stage {
         }
     }
 }
-const STAGES: [(Stage, Reason); 27] = [
+const STAGES: [(Stage, Reason); 26] = [
     (Stage::IngressLag, Reason::LatencyIngressLag),
-    (Stage::EvidenceAppend, Reason::LatencyEvidenceAppend),
     (Stage::SessionApply, Reason::LatencySessionApply),
     (Stage::DriverTick, Reason::LatencyDriverTick),
     (Stage::Book, Reason::LatencyBook),
@@ -1773,12 +1374,11 @@ pub(crate) fn peak_rss_bytes() -> Option<u64> {
 pub struct Latency {
     window: Duration,
     started: Instant,
-    stages: [Histogram; 27],
+    stages: [Histogram; 26],
     batches: Batches,
-    /// WAL batch fsyncs (core, evidence) reported so far, and at the last
-    /// flush: each batch summary carries those of its window.
-    fsyncs: (u64, u64),
-    flushed_fsyncs: (u64, u64),
+    /// Core batch fsync totals and the last reported total.
+    fsyncs: u64,
+    flushed_fsyncs: u64,
     rates: Rates,
 }
 /// The separated operational rates: real market/private events applied,
@@ -1803,8 +1403,8 @@ impl Latency {
             started: Instant::now(),
             stages: Default::default(),
             batches: Batches::default(),
-            fsyncs: (0, 0),
-            flushed_fsyncs: (0, 0),
+            fsyncs: 0,
+            flushed_fsyncs: 0,
             rates: Rates::default(),
         }
     }
@@ -1819,9 +1419,9 @@ impl Latency {
         r.sends = r.sends.saturating_add(delta.sends);
         r.fills = r.fills.saturating_add(delta.fills);
     }
-    /// The WALs' batch fsync totals so far (`Journal::fsyncs`).
-    pub fn record_fsyncs(&mut self, core: u64, evidence: u64) {
-        self.fsyncs = (core, evidence);
+    /// The Core WAL batch fsync total (`Journal::fsyncs`).
+    pub fn record_fsyncs(&mut self, core: u64) {
+        self.fsyncs = core;
     }
     /// Records one loop turn that drained `records` ingress records; idle
     /// turns (none drained) are not counted.
@@ -1877,11 +1477,7 @@ impl Latency {
                     .value("max", b.max)
                     .value(
                         "core_fsyncs",
-                        self.fsyncs.0.saturating_sub(self.flushed_fsyncs.0),
-                    )
-                    .value(
-                        "evidence_fsyncs",
-                        self.fsyncs.1.saturating_sub(self.flushed_fsyncs.1),
+                        self.fsyncs.saturating_sub(self.flushed_fsyncs),
                     ),
             );
             self.flushed_fsyncs = self.fsyncs;
@@ -1911,7 +1507,7 @@ impl Latency {
 
 /// Diffs committed engine state into change records: halts (Trip), book
 /// validity, per-feed health, the first quoting blocker and recovery reports.
-/// Requests an incident on a new halt or a reconciliation mismatch.
+/// Records a diagnostic fault on a new halt or reconciliation mismatch.
 #[derive(Default)]
 pub struct Watch {
     started: bool,
@@ -2003,7 +1599,7 @@ impl Watch {
             }
             self.halted = state.halted.clone();
             if let Some((reason, halt)) = incident {
-                log.incident(reason, Some(&halt), Summary::of(state));
+                log.fault(reason, Some(&halt), state);
             }
         }
         if state.book.invalid != self.book_invalid {
@@ -2078,7 +1674,7 @@ impl Watch {
                         .detail(detail),
                 );
                 if !first {
-                    log.incident(Reason::RecoveryMismatch, Some(detail), Summary::of(state));
+                    log.fault(Reason::RecoveryMismatch, Some(detail), state);
                 }
             }
             self.recovery = recovery;
@@ -2098,12 +1694,7 @@ pub fn open(
     let Some(config) = config else {
         return (RunLog::disabled(), None);
     };
-    let meta = Meta {
-        version: env!("CARGO_PKG_VERSION"),
-        config_hash: config_hash.to_owned(),
-        pid: std::process::id(),
-    };
-    match start(config, origin, base_ns, meta) {
+    match start(config, origin, base_ns) {
         Ok((log, guard)) => {
             let mut event = Event::new(Category::Process, Reason::ProcessStart)
                 .hash(config_hash)
@@ -2122,7 +1713,7 @@ pub fn open(
     }
 }
 
-/// Records the exit cause, writes an incident unless the stop was clean, and
+/// Records the exit cause, logs a fault on an unclean stop, and
 /// closes the writer within a bounded wait.
 pub fn exit(
     log: &RunLog,
@@ -2143,11 +1734,11 @@ pub fn exit(
     }
     log.emit(event);
     if reason != Reason::ProcessExitClean {
-        log.incident(reason, detail, Summary::of(state));
+        log.fault(reason, detail, state);
     }
     if let Some(guard) = guard {
         if guard.finish(Duration::from_secs(2)).is_none() {
-            eprintln!("run log final flush is unverified; incident evidence is incomplete");
+            eprintln!("run log final flush is unverified");
         }
     }
 }

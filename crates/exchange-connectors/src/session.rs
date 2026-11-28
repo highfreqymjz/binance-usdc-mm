@@ -128,6 +128,10 @@ fn causal_gap(after: &mm_core::engine::State) -> Option<String> {
         .map(|(source, cursor)| format!("{source}: {:?}", cursor.gap))
 }
 impl<'a> LearningReceipt<'a> {
+    pub(crate) fn observes_history_frame(frame: &Frame) -> bool {
+        !frame.source.starts_with("private/") && frame.source != "public/transport"
+    }
+
     /// Reconstruct a Learner observation from one committed EvidenceApplied record.
     pub(crate) fn from_history(
         before: &'a mm_core::engine::State,
@@ -137,7 +141,7 @@ impl<'a> LearningReceipt<'a> {
         record_sequence: u64,
     ) -> Result<Option<Self>> {
         // The own-order learner consumes private facts separately.
-        if frame.source.starts_with("private/") || frame.source == "public/transport" {
+        if !Self::observes_history_frame(frame) {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -439,10 +443,7 @@ impl Session {
             if self.public_shadow() && !state.public_shadow_halts_clear() {
                 return Ok(());
             }
-            match &state.last_decision {
-                None => true,
-                Some(last) => now_ns >= last.review_ns || last.execution_signature != state.execution_signature()?,
-            }
+            now_ns >= state.decision_review_at(now_ns)?
         } else {
             let id = state
                 .commands

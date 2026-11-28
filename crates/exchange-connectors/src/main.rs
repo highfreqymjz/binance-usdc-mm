@@ -47,13 +47,13 @@ impl From<TailPolicy> for mm_core::journal::TailPolicy {
 enum Mode {
     /// The independent Learners: the public market law and the control
     /// snapshot, both from this instance's committed Core WAL.
-    LearnerEvidence {
+    Learner {
         #[arg(long)]
         config: PathBuf,
         #[arg(long, default_value_t = 30)]
         poll_seconds: u64,
     },
-    /// Independently fence and recover a failed owner into separate emergency WALs.
+    /// Independently fence and recover a failed owner into an emergency Core WAL.
     Watchdog {
         #[arg(long)]
         config: PathBuf,
@@ -62,8 +62,6 @@ enum Mode {
         approved_config_sha256: String,
         #[arg(long)]
         emergency_wal: PathBuf,
-        #[arg(long)]
-        emergency_evidence: PathBuf,
         #[arg(long, default_value_t = 1000000)]
         maximum_source_records: usize,
         /// Incomplete final record of the primary core WAL: refuse, or fork without it.
@@ -91,32 +89,14 @@ enum Mode {
         socket: Option<PathBuf>,
         #[arg(long, required_unless_present = "socket")]
         state_dir: Option<PathBuf>,
-        #[arg(long, requires = "state_dir")]
+        /// Refresh until the viewer exits.
+        #[arg(long)]
         watch: bool,
-    },
-    /// Read-only terminal monitor: connect the instance status socket and
-    /// refresh the status panel until `q`. Exiting closes only the viewer,
-    /// never the trading process.
-    Monitor {
-        #[arg(long)]
-        socket: PathBuf,
         /// The same instance's public-learner.json, for saved recovery evidence.
-        #[arg(long)]
+        #[arg(long, requires_all = ["socket", "watch"])]
         learner_status: Option<PathBuf>,
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
-    },
-    /// List durable incident snapshots and recent runlog records.
-    Incidents {
-        #[arg(long)]
-        runlog_dir: PathBuf,
-    },
-    /// Archive one sealed incident in this runlog directory.
-    ArchiveIncident {
-        #[arg(long)]
-        runlog_dir: PathBuf,
-        #[arg(long)]
-        incident: String,
     },
     /// Real Run: the single-writer public/private evidence and execution
     /// service until stop-file.
@@ -212,77 +192,12 @@ enum Mode {
         #[arg(long)]
         wal: PathBuf,
     },
-    /// Offline and read-only: data-quality report of an evidence WAL (in
-    /// place, sealed segments and archive/): hash chain, counts, connections
-    /// and disconnect reasons, book sequence continuity, snapshots, receive
-    /// clock, exchange-minus-receive time, silences and rates per data
-    /// category, faults. JSON on stdout, a summary on stderr; exits non-zero
-    /// when the chain is damaged.
-    EvidenceReport {
-        #[arg(long)]
-        wal: PathBuf,
-    },
-    /// Reconcile account trading results across two flat Core WAL cuts.
+    /// Reconcile the closed operating period recorded in a Core checkpoint.
     OperatingReport {
         #[arg(long)]
-        wal: PathBuf,
-        #[arg(long)]
-        audit_archive: Option<PathBuf>,
-        #[arg(long)]
-        opening_sequence: u64,
-        #[arg(long)]
-        closing_sequence: u64,
+        checkpoint: PathBuf,
     },
-    /// Copy and authenticate the archived Core WAL prefix while the writer is stopped.
-    HandoffCoreAudit {
-        #[arg(long)]
-        config: PathBuf,
-        #[arg(long)]
-        audit_archive: PathBuf,
-        #[arg(long)]
-        release_local_copies: bool,
-    },
-    /// Compress sealed learning segments while preserving every canonical batch.
-    CompactLearning {
-        #[arg(long)]
-        dir: PathBuf,
-    },
-    /// Offline WAL write benchmark of the disk under --dir: the service's
-    /// journal path (evidence plus core WAL, evidence fsync barrier, group
-    /// commit, segment rotation) for --records records, then its files are
-    /// removed. Prints a JSON report; exits non-zero below
-    /// --require-records-per-s.
-    WalBench {
-        #[arg(long)]
-        dir: PathBuf,
-        #[arg(long, default_value_t = 100_000)]
-        records: u64,
-        /// Evidence payload filler bytes (265: frames of about 443 bytes, the
-        /// mean of recorded Binance evidence).
-        #[arg(long, default_value_t = 265)]
-        record_bytes: usize,
-        #[arg(long, default_value_t = 3)]
-        core_records_per_record: u32,
-        /// Core payload filler bytes (0: frames of about 185 bytes; live
-        /// Binance core frames average 177).
-        #[arg(long, default_value_t = 0)]
-        core_record_bytes: usize,
-        /// Take wal_group_commit, the segment size and maximum_record_bytes
-        /// from this service config instead of the flags below.
-        #[arg(long, conflicts_with_all = ["group_records", "group_age_ms", "segment_bytes", "no_group_commit"])]
-        config: Option<PathBuf>,
-        #[arg(long)]
-        group_records: Option<usize>,
-        #[arg(long)]
-        group_age_ms: Option<u64>,
-        /// Fsync every record on its own (`wal_group_commit.enabled=false`).
-        #[arg(long)]
-        no_group_commit: bool,
-        #[arg(long, default_value_t = 67_108_864)]
-        segment_bytes: u64,
-        #[arg(long)]
-        require_records_per_s: Option<f64>,
-    },
+
 }
 fn now_ms() -> Result<u64> {
     u64::try_from(
@@ -328,7 +243,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             config,
             approved_config_sha256,
             emergency_wal,
-            emergency_evidence,
             maximum_source_records,
             tail_policy,
             seconds,
@@ -353,7 +267,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             let result = exchange_connectors::watchdog::run(
                 config,
                 emergency_wal.clone(),
-                emergency_evidence.clone(),
                 *maximum_source_records,
                 seconds.map(Duration::from_secs),
             )?;
@@ -361,6 +274,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Mode::Status {
             socket: Some(socket),
+            watch: false,
             ..
         } => {
             let value = read_status_socket(socket, cli.maximum_bytes)?;
@@ -383,10 +297,12 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Mode::Monitor {
-            socket,
+        Mode::Status {
+            socket: Some(socket),
+            watch: true,
             learner_status,
             interval_ms,
+            ..
         } => {
             use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
@@ -428,10 +344,10 @@ fn run_cli(cli: Cli) -> Result<()> {
                                     print_learner_recovery(path);
                                 }
                             }
-                            Err(reason) => eprintln!("monitor: {reason}"),
+                            Err(reason) => eprintln!("status: {reason}"),
                         }
                     }
-                    Err(reason) => eprintln!("monitor: {reason}"),
+                    Err(reason) => eprintln!("status: {reason}"),
                 }
                 print!(
                     "q: quit viewer · r: refresh · interval {} ms\n> ",
@@ -441,76 +357,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                 match input.recv_timeout(interval) {
                     Ok(()) | Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            Ok(())
-        }
-        Mode::ArchiveIncident {
-            runlog_dir,
-            incident,
-        } => {
-            let archived =
-                exchange_connectors::runlog::incident_archive::archive(&runlog_dir, &incident)?;
-            println!("{}", archived.display());
-            Ok(())
-        }
-        Mode::Incidents { runlog_dir } => {
-            use std::fs;
-            let entries = fs::read_dir(&runlog_dir).map_err(|e| format!("runlog dir read: {e}"))?;
-            let mut files: Vec<_> = entries
-                .collect::<std::io::Result<_>>()
-                .map_err(|e| format!("runlog entry read: {e}"))?;
-            let mut usage = exchange_connectors::runlog::IncidentUsage::default();
-            for entry in &files {
-                usage
-                    .add_entry(entry)
-                    .map_err(|e| format!("incident usage: {e}"))?;
-            }
-            println!(
-                "incident_snapshots={} incident_bytes={}",
-                usage.snapshots, usage.bytes,
-            );
-            files.sort_by_key(|e| e.file_name());
-            let snapshots = files.iter().rev().filter(|file| {
-                let name = file.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("incident-")
-                    && name.ends_with(".json")
-                    && file.file_type().is_ok_and(|kind| kind.is_file())
-            });
-            for snapshot in snapshots {
-                let path = snapshot.path();
-                let mut after_name = snapshot.file_name();
-                after_name.push(".after.ndjson");
-                let after_path = runlog_dir.join(after_name);
-                if after_path.is_file() {
-                    println!("incident={} after={}", path.display(), after_path.display());
-                } else {
-                    println!("incident={} after=Unknown", path.display());
-                }
-            }
-            for file in files
-                .iter()
-                .rev()
-                .filter(|file| file.file_name().to_string_lossy().starts_with("runlog-"))
-                .take(10)
-            {
-                let path = file.path();
-                let content =
-                    fs::read_to_string(&path).map_err(|e| format!("read {path:?}: {e}"))?;
-                for line in content.lines() {
-                    if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
-                        let category = entry
-                            .get("category")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("?");
-                        let reason = entry.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
-                        let wal_seq = entry.get("wal_seq").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let detail = entry.get("detail").and_then(|v| v.as_str()).unwrap_or("");
-                        println!(
-                            "wal_seq={wal_seq} category={category} reason={reason} detail={detail}",
-                        );
-                    }
                 }
             }
             Ok(())
@@ -562,7 +408,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::LearnerEvidence {
+        Mode::Learner {
             config,
             poll_seconds,
         } => {
@@ -655,6 +501,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             socket: None,
             state_dir,
             watch,
+            interval_ms,
+            ..
         } => loop {
             let state_dir = state_dir
                 .as_ref()
@@ -667,7 +515,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             if !*watch {
                 break Ok(());
             }
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis((*interval_ms).max(1)));
         },
         Mode::Query {
             query,
@@ -821,123 +669,12 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Mode::CompactLearning { dir } => {
-            let report = exchange_connectors::learning_store::compact(dir)?;
-            write_json(&mut std::io::stdout().lock(), &report)
-        }
-        Mode::HandoffCoreAudit {
-            config,
-            audit_archive,
-            release_local_copies,
-        } => {
-            use exchange_connectors::daemon;
-            let config = daemon::load(config, cli.maximum_bytes)?;
-            config.validate()?;
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err(
-                    "Core audit handoff scope differs from the service configuration".into(),
-                );
-            }
-            let report = daemon::handoff_core_audit(&config, audit_archive, *release_local_copies)?;
-            write_json(&mut std::io::stdout().lock(), &report)
-        }
-        Mode::OperatingReport {
-            wal,
-            audit_archive,
-            opening_sequence,
-            closing_sequence,
-        } => {
+        Mode::OperatingReport { checkpoint } => {
             if cli.environment != Environment::Live {
                 return Err("operating report requires a live account scope".into());
             }
-            let report = exchange_connectors::operating_report::run(
-                wal,
-                cli.maximum_bytes,
-                *opening_sequence,
-                *closing_sequence,
-                &cli.symbol,
-                audit_archive.as_deref(),
-            )?;
+            let report = exchange_connectors::operating_report::run(checkpoint, &cli.symbol)?;
             write_json(&mut std::io::stdout().lock(), &report)
-        }
-        Mode::EvidenceReport { wal } => {
-            let report = exchange_connectors::evidence_report::run(
-                &exchange_connectors::evidence_report::Options {
-                    wal: wal.clone(),
-                    venue: cli.venue,
-                    symbol: cli.symbol.clone(),
-                    maximum_record_bytes: cli.maximum_bytes,
-                },
-            )?;
-            write_json(&mut std::io::stdout().lock(), &report)?;
-            for line in report.summary() {
-                eprintln!("{line}");
-            }
-            if !report.verified() {
-                return Err("evidence WAL chain verification failed".into());
-            }
-            Ok(())
-        }
-        Mode::WalBench {
-            dir,
-            records,
-            record_bytes,
-            core_records_per_record,
-            core_record_bytes,
-            config,
-            group_records,
-            group_age_ms,
-            no_group_commit,
-            segment_bytes,
-            require_records_per_s,
-        } => {
-            let (group, segment_bytes, maximum_record_bytes) = if let Some(path) = config {
-                let c = exchange_connectors::daemon::load(path, cli.maximum_bytes)?;
-                (
-                    c.wal_group_commit,
-                    c.evidence_wal_segment_bytes.or(c.core_wal_segment_bytes),
-                    c.maximum_record_bytes,
-                )
-            } else {
-                let mut group = exchange_connectors::daemon::GroupCommitConfig {
-                    enabled: !no_group_commit,
-                    ..Default::default()
-                };
-                if let Some(n) = group_records {
-                    group.maximum_records = *n;
-                }
-                if let Some(n) = group_age_ms {
-                    group.maximum_age_ms = *n;
-                }
-                (group, Some(*segment_bytes), cli.maximum_bytes)
-            };
-            let mut report =
-                exchange_connectors::wal_bench::run(&exchange_connectors::wal_bench::Options {
-                    directory: dir.clone(),
-                    records: *records,
-                    record_bytes: *record_bytes,
-                    core_records_per_record: *core_records_per_record,
-                    core_record_bytes: *core_record_bytes,
-                    group,
-                    segment_bytes,
-                    maximum_record_bytes,
-                })?;
-            if let Some(required) = require_records_per_s {
-                report.required_records_per_s = Some(*required);
-                report.passed = Some(report.records_per_s >= *required);
-            }
-            write_json(&mut std::io::stdout().lock(), &report)?;
-            if report.passed == Some(false) {
-                return Err(format!(
-                    "wal-bench: {:.0} records/s is below the required {}",
-                    report.records_per_s,
-                    require_records_per_s.unwrap_or_default()
-                ));
-            }
-            Ok(())
         }
     }
 }

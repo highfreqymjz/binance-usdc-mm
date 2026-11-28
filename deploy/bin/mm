@@ -5,10 +5,9 @@
 #
 # Commands:
 #   status   --socket <path>      Print the latest core status snapshot and exit.
-#   monitor  --socket <path> [--interval-ms N]  Read-only terminal status panel.
-#   incidents --runlog-dir <dir>  List Incident Ring records and evidence references.
+#   status   --socket <path> --watch           Read-only terminal status panel.
 #
-# Restricts the operator entry point to the three read-only commands.
+# Restricts the operator entry point to read-only status.
 # The viewer never gains any control permission — status.sock is GetStatus-only.
 set -euo pipefail
 
@@ -20,12 +19,12 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 case ${1:-} in
-  status | monitor | incidents)
+  status)
     command=$1
     shift
     exec "$BIN" --venue "${VENUE:?set VENUE from the instance environment}" \
       --symbol "${SYMBOL:?set SYMBOL from the instance environment}" \
       --environment "${ENVIRONMENT:?set ENVIRONMENT from the instance environment}" "$command" "$@"
     ;;
-  *) echo "usage: mm {status|monitor|incidents} [arguments]" >&2; exit 64 ;;
+  *) echo "usage: mm status [arguments]" >&2; exit 64 ;;
 esac

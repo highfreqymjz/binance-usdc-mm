@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 
 /// Resource dimensions of `ValueVector::resources`, in order.
 pub const RESOURCE_DIMENSIONS: &[&str] = &["venue_requests", "capital_money_seconds"];
+pub const RESOURCE_COUNT: usize = 2;
 pub const REQUESTS: usize = 0;
 pub const CAPITAL_SECONDS: usize = 1;
+pub type ResourceVector = [Interval; RESOURCE_COUNT];
 
 /// A vector of enclosures: Maker notional (money), economic profit
 /// (money), running risk (money²·s as integrated q²v) and the resources
@@ -19,28 +21,44 @@ pub struct ValueVector {
     pub maker_notional: Interval,
     pub profit: Interval,
     pub running_risk: Interval,
-    pub resources: Vec<Interval>,
+    pub resources: ResourceVector,
 }
 impl ValueVector {
     /// Enclose a mixture whose branch probabilities sum to one. Probability
     /// intervals are conditional on the same market cell for every branch.
     pub fn conditional_mixture(branches: &[(Interval, Self)]) -> Result<Self> {
-        validate_mixture_mass(branches)?;
-        for (_, value) in branches {
+        Self::conditional_mixture_iter(branches.iter().map(|(probability, value)| (*probability, value)))
+    }
+
+    /// Mix borrowed branch values without constructing a temporary owned
+    /// branch vector. The iterator must be cloneable because every component
+    /// is enclosed with the same conditional probability set.
+    pub fn conditional_mixture_iter<'a, I>(branches: I) -> Result<Self>
+    where
+        I: Iterator<Item = (Interval, &'a Self)> + Clone,
+    {
+        Self::conditional_mixture_with(branches, &mut MixtureScratch::default())
+    }
+
+    pub(super) fn conditional_mixture_with<'a, I>(branches: I, scratch: &mut MixtureScratch) -> Result<Self>
+    where
+        I: Iterator<Item = (Interval, &'a Self)> + Clone,
+    {
+        validate_mixture_mass_iter(branches.clone())?;
+        for (_, value) in branches.clone() {
             value.validate()?;
         }
-        let mut endpoints = Vec::with_capacity(branches.len());
-        let mut suffix_mass = vec![0.0; branches.len()];
         let mut mix = |component: &dyn Fn(&Self) -> Interval| {
-            mixture_component(branches, component, &mut endpoints, &mut suffix_mass)
+            scratch.mix(branches.clone(), component)
         };
         Ok(Self {
             maker_notional: mix(&|value| value.maker_notional)?,
             profit: mix(&|value| value.profit)?,
             running_risk: mix(&|value| value.running_risk)?,
-            resources: (0..RESOURCE_DIMENSIONS.len())
-                .map(|index| mix(&|value| value.resources[index]))
-                .collect::<Result<_>>()?,
+            resources: [
+                mix(&|value| value.resources[REQUESTS])?,
+                mix(&|value| value.resources[CAPITAL_SECONDS])?,
+            ],
         })
     }
 
@@ -50,16 +68,13 @@ impl ValueVector {
             maker_notional: zero,
             profit: zero,
             running_risk: zero,
-            resources: vec![zero; RESOURCE_DIMENSIONS.len()],
+            resources: [zero; RESOURCE_COUNT],
         }
     }
     pub fn validate(&self) -> Result<()> {
         self.maker_notional.validate()?;
         self.profit.validate()?;
         self.running_risk.validate()?;
-        if self.resources.len() != RESOURCE_DIMENSIONS.len() {
-            return Err("value vector resource dimension mismatch".into());
-        }
         for resource in &self.resources {
             resource.validate()?;
         }
@@ -72,12 +87,10 @@ impl ValueVector {
             maker_notional: op(self.maker_notional, other.maker_notional)?,
             profit: op(self.profit, other.profit)?,
             running_risk: op(self.running_risk, other.running_risk)?,
-            resources: self
-                .resources
-                .iter()
-                .zip(&other.resources)
-                .map(|(&a, &b)| op(a, b))
-                .collect::<Result<_>>()?,
+            resources: [
+                op(self.resources[REQUESTS], other.resources[REQUESTS])?,
+                op(self.resources[CAPITAL_SECONDS], other.resources[CAPITAL_SECONDS])?,
+            ],
         })
     }
     pub fn add(&self, other: &Self) -> Result<Self> {
@@ -86,17 +99,19 @@ impl ValueVector {
     pub fn sub(&self, other: &Self) -> Result<Self> {
         self.combine(other, Interval::sub)
     }
+    pub(super) fn intersect(&self, other: &Self) -> Result<Self> {
+        self.combine(other, |left, right| left.clamp(right.lower, right.upper))
+    }
     pub fn scale(&self, factor: Interval) -> Result<Self> {
         self.validate()?;
         Ok(Self {
             maker_notional: self.maker_notional.mul(factor)?,
             profit: self.profit.mul(factor)?,
             running_risk: self.running_risk.mul(factor)?,
-            resources: self
-                .resources
-                .iter()
-                .map(|value| value.mul(factor))
-                .collect::<Result<_>>()?,
+            resources: [
+                self.resources[REQUESTS].mul(factor)?,
+                self.resources[CAPITAL_SECONDS].mul(factor)?,
+            ],
         })
     }
     /// The componentwise hull of two enclosures.
@@ -107,33 +122,115 @@ impl ValueVector {
             maker_notional: self.maker_notional.hull(other.maker_notional),
             profit: self.profit.hull(other.profit),
             running_risk: self.running_risk.hull(other.running_risk),
-            resources: self
-                .resources
-                .iter()
-                .zip(&other.resources)
-                .map(|(&a, &b)| a.hull(b))
-                .collect(),
+            resources: [
+                self.resources[REQUESTS].hull(other.resources[REQUESTS]),
+                self.resources[CAPITAL_SECONDS].hull(other.resources[CAPITAL_SECONDS]),
+            ],
         })
     }
 }
 
-pub(super) fn conditional_interval_mixture(branches: &[(Interval, Interval)]) -> Result<Interval> {
-    validate_mixture_mass(branches)?;
-    for (_, value) in branches {
-        value.validate()?;
-    }
-    mixture_component(branches, |value| *value, &mut Vec::with_capacity(branches.len()),
-        &mut vec![0.0; branches.len()])
+/// Mix branch economics jointly before taking an interval envelope. This
+/// preserves the branch correlation between profit, risk, and resources that
+/// is lost when each vector component is enclosed independently first.
+pub fn conditional_score_mixture(
+    branches: &[(Interval, ValueVector)],
+    constraints: &OperatingConstraints,
+) -> Result<Interval> {
+    let scored = branches
+        .iter()
+        .map(|(probability, value)| Ok((*probability, constraints.score(value)?)))
+        .collect::<Result<Vec<_>>>()?;
+    conditional_interval_mixture(&scored)
 }
 
-fn validate_mixture_mass<T>(branches: &[(Interval, T)]) -> Result<()> {
+pub(super) fn conditional_interval_mixture(branches: &[(Interval, Interval)]) -> Result<Interval> {
+    conditional_interval_mixture_iter(branches.iter().copied())
+}
+
+pub(super) fn conditional_interval_mixture_iter<I>(branches: I) -> Result<Interval>
+where
+    I: Iterator<Item = (Interval, Interval)> + Clone,
+{
+    MixtureScratch::default().interval(branches)
+}
+
+#[derive(Default)]
+pub(super) struct MixtureScratch {
+    endpoints: Vec<(Interval, f64)>,
+    suffix_mass: Vec<f64>,
+}
+
+/// Endpoint orders reusable across probability rows applied to one column.
+pub(super) struct OrderedMixture {
+    lower: Vec<(usize, f64)>,
+    negative_upper: Vec<(usize, f64)>,
+}
+
+impl OrderedMixture {
+    pub(super) fn new(values: impl Iterator<Item = Interval>) -> Result<Self> {
+        let mut lower = Vec::new();
+        let mut negative_upper = Vec::new();
+        for (index, value) in values.enumerate() {
+            value.validate()?;
+            lower.push((index, value.lower));
+            negative_upper.push((index, -value.upper));
+        }
+        for endpoints in [&mut lower, &mut negative_upper] {
+            endpoints.sort_unstable_by(|left, right| left.1.total_cmp(&right.1));
+        }
+        Ok(Self { lower, negative_upper })
+    }
+
+    pub(super) fn interval(&self, probabilities: &[Interval], scratch: &mut MixtureScratch) -> Result<Interval> {
+        if probabilities.len() != self.lower.len() {
+            return Err("conditional mixture dimension mismatch".into());
+        }
+        let mut minimum = |order: &[(usize, f64)]| {
+            scratch.endpoints.clear();
+            scratch.endpoints.extend(order.iter().filter_map(|&(index, endpoint)| {
+                let probability = probabilities[index];
+                (probability.upper > 0.0).then_some((probability, endpoint))
+            }));
+            let support_lower = scratch.endpoints.first().ok_or("empty mixture")?.1;
+            scratch.suffix_mass.resize(scratch.endpoints.len(), 0.0);
+            Ok::<_, String>(minimum_mixture_sorted(&scratch.endpoints, &mut scratch.suffix_mass)?.max(support_lower))
+        };
+        Interval::new(minimum(&self.lower)?, -minimum(&self.negative_upper)?)
+    }
+}
+
+impl MixtureScratch {
+    pub(super) fn interval<I>(&mut self, branches: I) -> Result<Interval>
+    where
+        I: Iterator<Item = (Interval, Interval)> + Clone,
+    {
+        validate_mixture_mass_iter(branches.clone())?;
+        for (_, value) in branches.clone() {
+            value.validate()?;
+        }
+        self.mix(branches, std::convert::identity)
+    }
+
+    fn mix<T, I>(&mut self, branches: I, component: impl Fn(T) -> Interval + Copy) -> Result<Interval>
+    where
+        I: Iterator<Item = (Interval, T)> + Clone,
+    {
+        mixture_component_iter(branches, component, &mut self.endpoints, &mut self.suffix_mass)
+    }
+}
+
+pub(super) fn validate_mixture_mass_iter<T, I>(branches: I) -> Result<()>
+where
+    I: Iterator<Item = (Interval, T)>,
+{
     let mut mass = Interval::point(0.0);
     for (probability, _) in branches {
         probability.validate()?;
         if probability.lower < 0.0 || probability.upper > 1.0 {
             return Err("invalid conditional branch probability".into());
         }
-        mass = mass.add(*probability)?;
+        mass = mass.add(probability)?;
     }
     if !mass.contains(1.0) {
         return Err("conditional branch probabilities cannot sum to one".into());
@@ -141,23 +238,29 @@ fn validate_mixture_mass<T>(branches: &[(Interval, T)]) -> Result<()> {
     Ok(())
 }
 
-fn mixture_component<T>(
-    branches: &[(Interval, T)],
-    component: impl Fn(&T) -> Interval,
+fn mixture_component_iter<T, I>(
+    branches: I,
+    component: impl Fn(T) -> Interval + Copy,
     endpoints: &mut Vec<(Interval, f64)>,
-    suffix_mass: &mut [f64],
-) -> Result<Interval> {
-    let supported = || branches.iter().filter(|(probability, _)| probability.upper > 0.0);
+    suffix_mass: &mut Vec<f64>,
+) -> Result<Interval>
+where
+    I: Iterator<Item = (Interval, T)> + Clone,
+{
+    let supported = || branches.clone().filter(|(probability, _)| probability.upper > 0.0);
     let support = supported().map(|(_, value)| component(value)).reduce(Interval::hull)
         .ok_or("conditional mixture has no supported outcome")?;
-    if support.lower == support.upper || supported().count() == 1 {
+    let support_count = supported().count();
+    if support.lower == support.upper || support_count == 1 {
         return Ok(support);
     }
     endpoints.clear();
-    endpoints.extend(supported().map(|(p, value)| (*p, component(value).lower)));
+    endpoints.extend(supported().map(|(p, value)| (p, component(value).lower)));
+    suffix_mass.resize(endpoints.len(), 0.0);
     let lower = minimum_mixture(endpoints, suffix_mass)?;
     endpoints.clear();
-    endpoints.extend(supported().map(|(p, value)| (*p, -component(value).upper)));
+    endpoints.extend(supported().map(|(p, value)| (p, -component(value).upper)));
+    suffix_mass.resize(endpoints.len(), 0.0);
     let upper = -minimum_mixture(endpoints, suffix_mass)?;
     Interval::new(lower.max(support.lower), upper.min(support.upper))
 }
@@ -170,6 +273,10 @@ fn minimum_mixture(
     suffix_mass: &mut [f64],
 ) -> Result<f64> {
     endpoints.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    minimum_mixture_sorted(endpoints, suffix_mass)
+}
+
+fn minimum_mixture_sorted(endpoints: &[(Interval, f64)], suffix_mass: &mut [f64]) -> Result<f64> {
     let mut mandatory = Interval::point(0.0);
     for ((probability, _), suffix) in endpoints.iter().zip(suffix_mass.iter_mut()).rev() {
         *suffix = mandatory.lower;
@@ -217,9 +324,8 @@ impl OperatingConstraints {
         let mut score = value
             .profit
             .sub(value.running_risk.scale(self.running_risk)?)?;
-        for (&weight, &cost) in self.resources.iter().zip(&value.resources) {
-            score = score.sub(cost.scale(weight)?)?;
-        }
+        score = score.sub(value.resources[REQUESTS].scale(self.resources[REQUESTS])?)?;
+        score = score.sub(value.resources[CAPITAL_SECONDS].scale(self.resources[CAPITAL_SECONDS])?)?;
         Ok(score)
     }
 }
