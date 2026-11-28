@@ -187,6 +187,14 @@ pub enum Query {
     /// Binance `GET /fapi/v1/leverageBracket`: the account's notional
     /// brackets (maintenance margin ratio and cumulative amount).
     LeverageBracket,
+    /// Binance USDⓈ-M account quantitative-trading restriction status.
+    ApiTradingStatus,
+    /// Binance USDⓈ-M user order-rate limits.
+    OrderRateLimit,
+    /// Binance USDⓈ-M symbol-specific funding cap/floor configuration.
+    FundingInfo,
+    /// Binance USDⓈ-M historical funding settlements for the requested symbol.
+    FundingHistory,
 }
 #[derive(Clone)]
 pub struct Client {
@@ -417,6 +425,16 @@ impl Client {
             Query::LeverageBracket => {
                 params.insert("symbol".into(), symbol.into());
                 ("GET", "/fapi/v1/leverageBracket", true)
+            }
+            Query::ApiTradingStatus => ("GET", "/fapi/v1/apiTradingStatus", true),
+            Query::OrderRateLimit => ("GET", "/fapi/v1/rateLimit/order", true),
+            Query::FundingInfo => {
+                ("GET", "/fapi/v1/fundingInfo", false)
+            }
+            Query::FundingHistory => {
+                params.insert("symbol".into(), symbol.into());
+                params.insert("limit".into(), "1000".into());
+                ("GET", "/fapi/v1/fundingRate", false)
             }
             Query::Order => {
                 params.insert("symbol".into(), symbol.into());
