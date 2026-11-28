@@ -273,7 +273,7 @@ pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermark
     )?;
     // Retain both the checkpoint frame and any earlier scoring prior.
     watermarks.lifecycle_learner = Some(sequence.min(refilter_floor.unwrap_or(sequence)).saturating_sub(1));
-    if let Some(input) = read::<FitPublicInput<super::public_learner::CandidateRetention>>(
+    if let Some(input) = read::<FitPublicInput<serde::de::IgnoredAny>>(
         &dir.join(FIT_PUBLIC_INPUT),
     )?
         && input.contract == contract
@@ -499,6 +499,49 @@ impl LearnerState {
     }
 }
 
+pub(super) fn migrate_pinned_public_input(
+    config: &ConfigFile,
+    public_policy: &super::public_learner::PublicLearning,
+) -> Result<()> {
+    let Some(policy) = &config.model_lifecycle else {
+        return Ok(());
+    };
+    let directory = &policy.learner_directory;
+    let _worker_lock = super::public_learner::lock_checkpoint(directory)?;
+    let retention_lock = release_retention_lock(directory)?;
+    retention_lock.lock().map_err(|error| error.to_string())?;
+    let path = directory.join(FIT_PUBLIC_INPUT);
+    let Some(mut pinned) = read::<FitPublicInput>(&path)? else {
+        return Ok(());
+    };
+    let contract = identity(policy, &config.binding)?;
+    if pinned.contract != contract
+        || read::<Answer>(&directory.join(RESPONSE))?.is_some_and(|answer| answer.request == pinned.request)
+        || pinned.publication.has_anchor() && pinned.request_bookmark.is_some()
+    {
+        return Ok(());
+    }
+    let trader = policy.directory.clone()
+        .unwrap_or_else(|| crate::daemon::state_dir(config).join("model"));
+    let Some(request) = read::<Request>(&trader.join(REQUEST))? else {
+        return Ok(());
+    };
+    if request.contract != contract
+        || request.release_schema != mm_core::contracts::RELEASE_SCHEMA_VERSION
+        || mm_core::joint::controller::fingerprint(&request)? != pinned.request
+    {
+        return Ok(());
+    }
+    let saved = match pinned.request_bookmark {
+        Some((sequence, position)) if sequence == request.cut.sequence => Some(position),
+        Some(_) => return Err("pinned public release bookmark has a different sequence".into()),
+        None => None,
+    };
+    let position = pinned.publication.migrate_release_anchor(config, public_policy, &request.cut, saved)?;
+    pinned.request_bookmark = Some((request.cut.sequence, position));
+    publish(&path, &pinned)
+}
+
 pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     config.validate()?;
     let policy = config
@@ -513,25 +556,22 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     if directory == &trader || poll.is_zero() {
         return Err("invalid learner directory or polling interval".into());
     }
-    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(directory.join("learner.lock"))
-        .map_err(|e| e.to_string())?;
-    lock.try_lock()
-        .map_err(|e| format!("learner state already in use: {e}"))?;
+    let _lock = super::public_learner::lock_checkpoint(directory)?;
     let contract = identity(policy, &config.binding)?;
     let mut current = LearnerState::restore(directory, &contract)?;
     let mut answered = read::<Answer>(&directory.join(RESPONSE))?.map(|a| a.request);
     let pin_path = directory.join(FIT_PUBLIC_INPUT);
-    if let Some(pinned) = read::<FitPublicInput>(&pin_path)?
-        && (pinned.contract != contract || answered.as_ref() == Some(&pinned.request))
-    {
-        clear_control_file(&pin_path)?;
+    if let Some(pinned) = read::<FitPublicInput>(&pin_path)? {
+        if pinned.contract != contract || answered.as_ref() == Some(&pinned.request) {
+            clear_control_file(&pin_path)?;
+        } else if (!pinned.publication.has_anchor() || pinned.request_bookmark.is_none())
+            && let Some(request) = read::<Request>(&trader.join(REQUEST))?
+            && request.contract == contract
+            && request.release_schema == mm_core::contracts::RELEASE_SCHEMA_VERSION
+            && mm_core::joint::controller::fingerprint(&request)? == pinned.request
+        {
+            return Err("pinned public release requires migrate-public-checkpoint before startup".into());
+        }
     }
     let mut scorer = scoring::Scorer::open(directory)?;
     let mut economic_value = economic_value::Evaluator::default();
@@ -656,6 +696,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         _ => {
                             let publication = super::public_learner::Committed::read(public_policy)?;
                             publication.check_request(public_policy, &config.binding, &cut)?;
+                            if !publication.has_anchor() {
+                                return Err("awaiting a public publication with a committed WAL anchor".into());
+                            }
                             let pinned = FitPublicInput {
                                 contract: contract.clone(),
                                 request: id.clone(),
@@ -669,9 +712,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     };
                     drop(retention_lock);
                     let request_position = match pinned.request_bookmark {
-                        Some((sequence, position)) if sequence == cut.sequence => Some(position),
+                        Some((sequence, position)) if sequence == cut.sequence => position,
                         Some(_) => return Err("pinned public release bookmark has a different sequence".into()),
-                        None => None,
+                        None => return Err("pinned public release requires migrate-public-checkpoint".into()),
                     };
                     let public_market = super::public_learner::ReleaseSource {
                         policy: public_policy.clone(),

@@ -36,7 +36,7 @@ fn verify_candidate_lineage(
     candidates: &[&MarketCandidate],
     checkpoint_cut: &CoreWatermark,
     release_cut: Option<&CoreWatermark>,
-) -> Result<Option<ReadPosition>> {
+) -> Result<Option<(ReadPosition, Option<ReadPosition>)>> {
     let mut evidence_cuts = Vec::new();
     for candidate in candidates {
         evidence_cuts.push((&candidate.trained_through, Some(candidate.training_position)));
@@ -74,6 +74,8 @@ fn verify_candidate_lineage(
         position.ok_or("candidate lineage lacks its training bookmark")?,
         (anchor.sequence, anchor_hash),
     )?;
+    let mut checkpoint_position = None;
+    let mut release_position = None;
     for (cut, bookmark) in cuts {
         let expected_hash = mm_core::journal::parse_hex(&cut.chain_hash)
             .ok_or("invalid candidate WAL hash")?;
@@ -85,8 +87,17 @@ fn verify_candidate_lineage(
         if bookmark.is_some_and(|bookmark| bookmark != reached_position) {
             return Err("candidate WAL bookmark does not match the retained frame".into());
         }
+        if cut.sequence == checkpoint_cut.sequence {
+            checkpoint_position = Some(reached_position);
+        }
+        if release_cut.is_some_and(|release| cut.sequence == release.sequence) {
+            release_position = Some(reached_position);
+        }
     }
-    Ok(Some(reader.position()))
+    Ok(Some((
+        checkpoint_position.ok_or("candidate lineage has no verified checkpoint bookmark")?,
+        release_position,
+    )))
 }
 
 fn advance_lineage(reader: &mut mm_core::journal::RecordReader, target: u64) -> Result<()> {
@@ -526,40 +537,17 @@ impl PublicationAnchor {
     }
 }
 
-/// The archive writer only needs the evidence cuts, including for pins
-/// carried over from before publication anchors.
-#[derive(Deserialize)]
-pub(super) struct CandidateRetention {
-    trained_through: CoreWatermark,
-    evidence: RetainedCandidateEvidence,
-}
-
-#[derive(Deserialize)]
-struct RetainedCandidateEvidence {
-    method: RetainedCandidateMethod,
-    seed_cut: Option<CoreWatermark>,
-}
-
-#[derive(Deserialize)]
-enum RetainedCandidateMethod {
-    Warmup,
-    Online,
-}
-
-impl Committed<CandidateRetention> {
+impl Committed<serde::de::IgnoredAny> {
     pub(super) fn retention_floor(&self, request_sequence: Option<u64>) -> Result<u64> {
-        let candidate = self.incumbent.as_ref()
-            .ok_or("awaiting a qualified public market candidate")?;
-        if let (Some(_), Some(request)) = (&self.anchor, request_sequence) {
-            let checkpoint = self.checkpoint_cut.as_ref().ok_or("public anchor has no WAL cut")?;
-            return Ok(checkpoint.sequence.min(request));
+        if self.incumbent.is_none() {
+            return Err("pinned public release lacks its candidate".into());
         }
-        let trained = candidate.trained_through.sequence;
-        match (&candidate.evidence.method, &candidate.evidence.seed_cut) {
-            (RetainedCandidateMethod::Warmup, None) => Ok(trained),
-            (RetainedCandidateMethod::Online, Some(seed_cut)) => Ok(trained.min(seed_cut.sequence)),
-            _ => Err("public candidate retention evidence is inconsistent".into()),
-        }
+        let (Some(_), Some(request)) = (&self.anchor, request_sequence) else {
+            // A pending migration must keep all of its remaining evidence.
+            return Ok(0);
+        };
+        let checkpoint = self.checkpoint_cut.as_ref().ok_or("public anchor has no WAL cut")?;
+        Ok(checkpoint.sequence.min(request))
     }
 }
 
@@ -567,6 +555,39 @@ impl Committed {
     pub(super) fn read(policy: &PublicLearning) -> Result<Self> {
         learner::read(&policy.directory.join(COMMITTED))?
             .ok_or_else(|| "awaiting a committed public learner publication".into())
+    }
+
+    pub(super) fn has_anchor(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    pub(super) fn migrate_release_anchor(
+        &mut self,
+        config: &ConfigFile,
+        policy: &PublicLearning,
+        cut: &CoreWatermark,
+        request_position: Option<ReadPosition>,
+    ) -> Result<ReadPosition> {
+        self.check_request(policy, &config.binding, cut)?;
+        let candidate = self.incumbent.as_ref().ok_or("public release lacks its candidate")?;
+        let checkpoint = self.checkpoint_cut.as_ref().ok_or("public release lacks its checkpoint cut")?;
+        let (position, verified_request) = verify_candidate_lineage(
+            &config.core_wal, config.maximum_record_bytes, &[candidate], checkpoint, Some(cut),
+        )?.ok_or("public release migration found no candidate lineage")?;
+        let verified_request = verified_request.ok_or("public release migration found no request bookmark")?;
+        if request_position.is_some_and(|saved| saved != verified_request) {
+            return Err("pinned public release bookmark does not match the retained frame".into());
+        }
+        let sha256 = PublicationAnchor::digest(
+            &self.checkpoint_identity, &self.learner_contract, checkpoint, position, candidate,
+        )?;
+        if let Some(anchor) = &self.anchor
+            && (anchor.position != position || anchor.sha256 != sha256)
+        {
+            return Err("pinned public release anchor differs from its evidence".into());
+        }
+        self.anchor = Some(PublicationAnchor { position, sha256 });
+        Ok(verified_request)
     }
 
     pub(super) fn check_request(
@@ -600,7 +621,7 @@ pub(super) struct ReleaseSource {
     pub maximum_record_bytes: usize,
     pub cut: CoreWatermark,
     pub published: Committed,
-    pub request_position: Option<ReadPosition>,
+    pub request_position: ReadPosition,
 }
 
 impl ReleaseSource {
@@ -621,38 +642,33 @@ impl ReleaseSource {
         {
             return Err("committed public market candidate has inconsistent identity or evidence".into());
         }
-        if let Some(anchor) = published.anchor {
-            let expected = PublicationAnchor::digest(
-                &published.checkpoint_identity,
-                &published.learner_contract,
-                &checkpoint,
-                anchor.position,
-                &candidate,
-            )?;
-            if expected != anchor.sha256 {
-                return Err("public release anchor differs from the committed candidate".into());
-            }
-            let request_position = self.request_position.ok_or("public release lacks its request bookmark")?;
-            let (first, first_position, last, last_position) = if self.cut.sequence < checkpoint.sequence {
-                (&self.cut, request_position, &checkpoint, anchor.position)
-            } else {
-                (&checkpoint, anchor.position, &self.cut, request_position)
-            };
-            let first_hash = mm_core::journal::parse_hex(&first.chain_hash)
-                .ok_or("invalid public release anchor WAL hash")?;
-            let last_hash = mm_core::journal::parse_hex(&last.chain_hash)
-                .ok_or("invalid public release terminal WAL hash")?;
-            let mut reader = mm_core::journal::Journal::reader_after_position(
-                &self.wal, self.maximum_record_bytes, first_position, (first.sequence, first_hash),
-            )?;
-            advance_lineage(&mut reader, last.sequence)?;
-            if reader.head().1 != last_hash || reader.position() != last_position {
-                return Err("public release WAL cuts do not match the same retained chain".into());
-            }
+        let anchor = published.anchor.ok_or("public release requires migrate-public-checkpoint")?;
+        let expected = PublicationAnchor::digest(
+            &published.checkpoint_identity,
+            &published.learner_contract,
+            &checkpoint,
+            anchor.position,
+            &candidate,
+        )?;
+        if expected != anchor.sha256 {
+            return Err("public release anchor differs from the committed candidate".into());
+        }
+        let request_position = self.request_position;
+        let (first, first_position, last, last_position) = if self.cut.sequence < checkpoint.sequence {
+            (&self.cut, request_position, &checkpoint, anchor.position)
         } else {
-            verify_candidate_lineage(
-                &self.wal, self.maximum_record_bytes, &[&candidate], &checkpoint, Some(&self.cut),
-            )?.ok_or("public release verification ended without its WAL lineage")?;
+            (&checkpoint, anchor.position, &self.cut, request_position)
+        };
+        let first_hash = mm_core::journal::parse_hex(&first.chain_hash)
+            .ok_or("invalid public release anchor WAL hash")?;
+        let last_hash = mm_core::journal::parse_hex(&last.chain_hash)
+            .ok_or("invalid public release terminal WAL hash")?;
+        let mut reader = mm_core::journal::Journal::reader_after_position(
+            &self.wal, self.maximum_record_bytes, first_position, (first.sequence, first_hash),
+        )?;
+        advance_lineage(&mut reader, last.sequence)?;
+        if reader.head().1 != last_hash || reader.position() != last_position {
+            return Err("public release WAL cuts do not match the same retained chain".into());
         }
         Ok(candidate)
     }
@@ -1525,7 +1541,7 @@ fn candidate_path(directory: &Path, candidate: &MarketCandidate) -> PathBuf {
     ))
 }
 
-fn lock_checkpoint(directory: &Path) -> Result<fs::File> {
+pub(super) fn lock_checkpoint(directory: &Path) -> Result<fs::File> {
     fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
     let lock = OpenOptions::new()
         .create(true)
@@ -1593,8 +1609,9 @@ pub fn migrate_checkpoint(config: &ConfigFile) -> Result<()> {
     let contract = identity(policy, &config.binding)?;
     let checkpoint = checkpoint_identity(policy, &config.binding)?;
     let (mut current, recovery) = restore_checkpoint(config, policy, &checkpoint, &contract)?;
+    learner::migrate_pinned_public_input(config, policy)?;
     if !recovery.checkpoint_loaded {
-        return Err("no public checkpoint to migrate".into());
+        return Ok(());
     }
     if current.checkpoint_candidates().next().is_none() {
         return authenticate_checkpoint(config, &current);
@@ -1610,7 +1627,7 @@ pub fn migrate_checkpoint(config: &ConfigFile) -> Result<()> {
         let candidates: Vec<_> = current.checkpoint_candidates()
             .map(|(candidate, _)| candidate)
             .collect();
-        let verified = verify_candidate_lineage(
+        let (verified, _) = verify_candidate_lineage(
             &config.core_wal, config.maximum_record_bytes, &candidates, &cut, None,
         )?.ok_or("public checkpoint migration found no candidate lineage")?;
         if current.wal_position.is_some_and(|saved| saved != verified) {

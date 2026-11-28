@@ -1514,6 +1514,31 @@ pub fn mode_signature(state: &EngineState) -> Result<String> {
     ))
 }
 type ExitKey = (u64, Vec<u8>);
+
+fn forecast_limit_admitted(
+    limits: &crate::rules::LimitRules,
+    price: &super::parametric::Price,
+    lots: i64,
+    reduce_only: bool,
+    observed_coordinates: &[f64],
+    physical_coordinates: &[f64],
+) -> bool {
+    let (Ok(observed), Ok(physical)) = (
+        price.at_coordinates(observed_coordinates),
+        price.at_coordinates(physical_coordinates),
+    ) else {
+        return false;
+    };
+    if physical != observed {
+        return false;
+    }
+    let price_atoms = observed.checked_mul(limits.units.tick);
+    let quantity = lots.checked_mul(limits.units.lot);
+    price_atoms.zip(quantity).is_some_and(|(price, quantity)| {
+        limits.check(price, quantity, reduce_only).is_ok()
+    })
+}
+
 struct JointExitPolicy<'a> {
     kernel: JointKernel<'a>,
     artifact: &'a Artifact,
@@ -1576,7 +1601,12 @@ impl JointExitPolicy<'_> {
         Ok(&rule.action_id)
     }
 
-    fn check_action(&self, state: &JointPosterior, action: &str) -> Result<()> {
+    fn check_action(
+        &self,
+        state: &JointPosterior,
+        action: &str,
+        limits: &crate::rules::LimitRules,
+    ) -> Result<()> {
         use super::parametric::{CatalogCommandAction, SideState, TemplateAction};
         let known = self
             .kernel
@@ -1632,11 +1662,15 @@ impl JointExitPolicy<'_> {
                             }
                         }
                     }
-                    TemplateAction::Reduce { side, lots, .. } => {
+                    TemplateAction::Reduce { side, lots, price } => {
                         // Resolve every prior order before a new reduction;
                         // pending fills must not make the command reverse risk.
                         if ![-1, 1].contains(side)
                             || *lots <= 0
+                            || !forecast_limit_admitted(
+                                limits, price, *lots, true,
+                                &state.known_coordinates, &branch.state.coordinates,
+                            )
                             || i128::from(inventory_lots) * i128::from(*side) >= 0
                             || orders.iter().any(|(_, order)| !matches!(order, SideState::Empty))
                             || commands.iter().any(|command| {

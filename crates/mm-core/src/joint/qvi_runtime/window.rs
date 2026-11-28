@@ -9,7 +9,7 @@ use super::*;
 use super::super::action_domain::{PortfolioLeg, portfolio_distance, portfolio_legs};
 use std::collections::BTreeMap;
 
-pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v10";
+pub(super) const PAIRED_POLICY_VERSION: &str = "fixed-T-maker-notional-v11";
 pub(super) const ONLINE_POLICY_VERSION: &str = "local-maker-notional-v1";
 
 /// Counterfactual dispatch at the review boundary. The release's venue
@@ -356,23 +356,12 @@ impl<'a> WindowPolicy<'a> {
                 if side != exit_side || lots <= 0 {
                     return Ok(false);
                 }
-                let Some(quantity) = lots.checked_mul(limits.units.lot) else {
-                    return Ok(false);
-                };
-                let Ok(observed_ticks) = price.at_coordinates(&state.known_coordinates) else {
-                    return Ok(false);
-                };
-                let Ok(physical_ticks) = price.at_coordinates(&branch.state.coordinates) else {
-                    return Ok(false);
-                };
                 // One observable command must freeze one exact venue price
                 // in every retained physical branch.
-                let Some(price_atoms) = observed_ticks.checked_mul(limits.units.tick) else {
-                    return Ok(false);
-                };
-                if physical_ticks != observed_ticks
-                    || limits.check(price_atoms, quantity, reduce_only).is_err()
-                {
+                if !forecast_limit_admitted(
+                    limits, price, lots, reduce_only,
+                    &state.known_coordinates, &branch.state.coordinates,
+                ) {
                     return Ok(false);
                 }
                 required += i128::from(lots);
@@ -426,7 +415,7 @@ impl<'a> WindowPolicy<'a> {
             .iter()
             .find(|rule| rule.mode == state.known_mode)
             .ok_or("fixed exit policy lacks observed execution mode")?;
-        self.exit().check_action(&state, &rule.action_id)?;
+        self.exit().check_action(&state, &rule.action_id, self.limit_rules)?;
         let flow = self.artifact.model.modes[state.known_mode]
             .flows
             .iter()
