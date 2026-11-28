@@ -361,7 +361,28 @@ impl Client {
         timestamp_ms: u64,
         client_id: Option<&str>,
     ) -> Result<Response> {
-        let (wire, private) = self.query_wire(query, symbol, client_id)?;
+        self.query_with_time_range(
+            query,
+            symbol,
+            credentials,
+            timestamp_ms,
+            client_id,
+            None,
+            None,
+        )
+    }
+    pub fn query_with_time_range(
+        &self,
+        query: Query,
+        symbol: &str,
+        credentials: Option<&Credentials>,
+        timestamp_ms: u64,
+        client_id: Option<&str>,
+        start_time_ms: Option<u64>,
+        end_time_ms: Option<u64>,
+    ) -> Result<Response> {
+        let (wire, private) =
+            self.query_wire_with_time_range(query, symbol, client_id, start_time_ms, end_time_ms)?;
         let credentials = if private {
             Some(credentials.ok_or("private query requires credentials")?)
         } else {
@@ -381,7 +402,28 @@ impl Client {
         symbol: &str,
         client_id: Option<&str>,
     ) -> Result<(crate::execution::WireRequest, bool)> {
+        self.query_wire_with_time_range(query, symbol, client_id, None, None)
+    }
+    pub fn query_wire_with_time_range(
+        &self,
+        query: Query,
+        symbol: &str,
+        client_id: Option<&str>,
+        start_time_ms: Option<u64>,
+        end_time_ms: Option<u64>,
+    ) -> Result<(crate::execution::WireRequest, bool)> {
         crate::validate_symbol(symbol)?;
+        if start_time_ms.is_some() || end_time_ms.is_some() {
+            if !matches!(query, Query::FundingHistory) {
+                return Err("time range applies only to funding-history".into());
+            }
+            if start_time_ms
+                .zip(end_time_ms)
+                .is_some_and(|(start, end)| start > end)
+            {
+                return Err("funding-history startTime exceeds endTime".into());
+            }
+        }
         let mut params = BTreeMap::new();
         let (method, path, private) = match query {
             Query::Mark => {
@@ -426,14 +468,20 @@ impl Client {
                 params.insert("symbol".into(), symbol.into());
                 ("GET", "/fapi/v1/leverageBracket", true)
             }
+            // Omit symbol so Binance returns symbol-level indicators and
+            // ACCOUNT-wide indicators such as TMV in one response.
             Query::ApiTradingStatus => ("GET", "/fapi/v1/apiTradingStatus", true),
             Query::OrderRateLimit => ("GET", "/fapi/v1/rateLimit/order", true),
-            Query::FundingInfo => {
-                ("GET", "/fapi/v1/fundingInfo", false)
-            }
+            Query::FundingInfo => ("GET", "/fapi/v1/fundingInfo", false),
             Query::FundingHistory => {
                 params.insert("symbol".into(), symbol.into());
                 params.insert("limit".into(), "1000".into());
+                if let Some(start) = start_time_ms {
+                    params.insert("startTime".into(), start.to_string());
+                }
+                if let Some(end) = end_time_ms {
+                    params.insert("endTime".into(), end.to_string());
+                }
                 ("GET", "/fapi/v1/fundingRate", false)
             }
             Query::Order => {
@@ -577,5 +625,92 @@ impl Client {
             retry_after_seconds,
             counters,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Client, Query};
+    use crate::{Environment, Venue};
+    use std::time::Duration;
+
+    fn client() -> Client {
+        Client::new(
+            Venue::Binance,
+            Environment::Live,
+            Duration::from_secs(1),
+            1024,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn binance_account_and_funding_queries_use_documented_routes_and_parameters() {
+        let client = client();
+        let (status, status_private) = client
+            .query_wire(Query::ApiTradingStatus, "BTCUSDC", None)
+            .unwrap();
+        assert_eq!(status.path, "/fapi/v1/apiTradingStatus");
+        assert!(status_private);
+        assert!(status.parameters.is_empty());
+
+        let (limits, limits_private) = client
+            .query_wire(Query::OrderRateLimit, "BTCUSDC", None)
+            .unwrap();
+        assert_eq!(limits.path, "/fapi/v1/rateLimit/order");
+        assert!(limits_private);
+        assert!(limits.parameters.is_empty());
+
+        let (funding_info, info_private) = client
+            .query_wire(Query::FundingInfo, "BTCUSDC", None)
+            .unwrap();
+        assert_eq!(funding_info.path, "/fapi/v1/fundingInfo");
+        assert!(!info_private);
+        assert!(funding_info.parameters.is_empty());
+
+        let (history, history_private) = client
+            .query_wire_with_time_range(
+                Query::FundingHistory,
+                "BTCUSDC",
+                None,
+                Some(1_000),
+                Some(2_000),
+            )
+            .unwrap();
+        assert_eq!(history.path, "/fapi/v1/fundingRate");
+        assert!(!history_private);
+        assert_eq!(
+            history.parameters.get("limit").map(String::as_str),
+            Some("1000")
+        );
+        assert_eq!(
+            history.parameters.get("startTime").map(String::as_str),
+            Some("1000")
+        );
+        assert_eq!(
+            history.parameters.get("endTime").map(String::as_str),
+            Some("2000")
+        );
+    }
+
+    #[test]
+    fn funding_history_rejects_invalid_or_unrelated_time_ranges() {
+        let client = client();
+        assert!(
+            client
+                .query_wire_with_time_range(
+                    Query::FundingHistory,
+                    "BTCUSDC",
+                    None,
+                    Some(2),
+                    Some(1)
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .query_wire_with_time_range(Query::Account, "BTCUSDC", None, Some(1), None)
+                .is_err()
+        );
     }
 }

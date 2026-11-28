@@ -344,19 +344,29 @@ pub(crate) fn handoff_audit_prefix(
     {
         return Err("Core audit destination must be a separate directory".into());
     }
-    let writer_fence = OpenOptions::new().read(true).write(true).open(path).map_err(err)?;
+    let writer_fence = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(err)?;
     writer_fence.try_lock().map_err(err)?;
     verify_scope()?;
     let reader = Journal::reader(path, max_record)?;
-    let first_retained = reader.scan.segments.get(1)
-        .map(|(index, _)| *index).filter(|&index| index > 1)
+    let first_retained = reader
+        .scan
+        .segments
+        .get(1)
+        .map(|(index, _)| *index)
+        .filter(|&index| index > 1)
         .ok_or("Core WAL has no archived prefix")?;
     if std::fs::canonicalize(&source_archive).is_ok_and(|local| destination == local) {
         return Err("Core audit destination is the local archive directory".into());
     }
     let canonical = |index| {
         let file = segment_path(path, index);
-        file.file_name().map(|name| destination.join(name)).ok_or("invalid Core WAL segment name")
+        file.file_name()
+            .map(|name| destination.join(name))
+            .ok_or("invalid Core WAL segment name")
     };
     copy_audit_segment(path, &canonical(0)?)?;
     let mut local_copies = Vec::new();
@@ -372,9 +382,15 @@ pub(crate) fn handoff_audit_prefix(
                 if !std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_file()) {
                     return Err(format!("original Core WAL segment {index} is unavailable"));
                 }
-                File::open(&target).and_then(|file| file.sync_all()).map_err(err)?;
+                File::open(&target)
+                    .and_then(|file| file.sync_all())
+                    .map_err(err)?;
             }
-            result => return Err(format!("invalid local Core audit segment {index}: {result:?}")),
+            result => {
+                return Err(format!(
+                    "invalid local Core audit segment {index}: {result:?}"
+                ));
+            }
         }
     }
     sync_directory(&destination)?;
@@ -408,17 +424,26 @@ pub(crate) fn handoff_audit_prefix(
 fn copy_audit_segment(source: &Path, target: &Path) -> Result<()> {
     match std::fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_file() && same_content(source, target)? => {
-            return File::open(target).and_then(|file| file.sync_all()).map_err(err);
+            return File::open(target)
+                .and_then(|file| file.sync_all())
+                .map_err(err);
         }
         Ok(_) => return Err(format!("Core audit copy differs at {}", target.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(err(error)),
     }
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map_err(err)?.as_nanos();
-    let name = target.file_name().ok_or("invalid Core audit destination name")?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(err)?
+        .as_nanos();
+    let name = target
+        .file_name()
+        .ok_or("invalid Core audit destination name")?;
     let temporary = directory(target).join(format!(
-        ".{}.{}.{}.tmp", name.to_string_lossy(), std::process::id(), nonce,
+        ".{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        nonce,
     ));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -710,8 +735,16 @@ impl Scan {
             anchor,
         })
     }
-    fn seek_to_cut(&mut self, pos: ReadPosition, cut: (u64, [u8; 32]), authenticate: bool) -> Result<bool> {
-        let Ok(index) = self.segments.binary_search_by_key(&pos.segment, |entry| entry.0) else {
+    fn seek_to_cut(
+        &mut self,
+        pos: ReadPosition,
+        cut: (u64, [u8; 32]),
+        authenticate: bool,
+    ) -> Result<bool> {
+        let Ok(index) = self
+            .segments
+            .binary_search_by_key(&pos.segment, |entry| entry.0)
+        else {
             return Ok(false);
         };
         let path = &self.segments[index].1;
@@ -724,7 +757,11 @@ impl Scan {
         }
         let mut header = [0; SEGMENT_HEADER as usize];
         file.read_exact(&mut header).map_err(err)?;
-        let magic = if pos.segment == 0 { MAGIC_V2 } else { SEGMENT_MAGIC };
+        let magic = if pos.segment == 0 {
+            MAGIC_V2
+        } else {
+            SEGMENT_MAGIC
+        };
         let first = u64::from_le_bytes(header[8..16].try_into().map_err(err)?);
         if &header[..8] != magic || first == 0 || first > cut.0 {
             return Err("checkpoint WAL segment header mismatch".into());
@@ -742,7 +779,9 @@ impl Scan {
                 start
             }
             (true, Some(start)) => {
-                let size = pos.offset.checked_sub(start)
+                let size = pos
+                    .offset
+                    .checked_sub(start)
                     .and_then(|size| size.checked_sub(FRAMING))
                     .filter(|&size| size > 0 && size <= self.max_record as u64)
                     .ok_or("invalid checkpoint WAL frame length")?;
@@ -782,9 +821,15 @@ impl Scan {
                 let bytes = prefix.metadata().map_err(err)?.len();
                 let mut header = [0; SEGMENT_HEADER as usize];
                 prefix.read_exact(&mut header).map_err(err)?;
-                let magic = if *segment == 0 { MAGIC_V2 } else { SEGMENT_MAGIC };
+                let magic = if *segment == 0 {
+                    MAGIC_V2
+                } else {
+                    SEGMENT_MAGIC
+                };
                 let start = u64::from_le_bytes(header[8..16].try_into().map_err(err)?);
-                if &header[..8] != magic || start == 0 || start >= first
+                if &header[..8] != magic
+                    || start == 0
+                    || start >= first
                     || previous_first.is_some_and(|previous| start <= previous)
                 {
                     return Err("checkpoint WAL prefix segment header mismatch".into());
@@ -833,7 +878,9 @@ impl Scan {
                 if directory(&next_path) != directory(archive) {
                     return Err(err(error));
                 }
-                let name = next_path.file_name().ok_or("journal segment lacks a file name")?;
+                let name = next_path
+                    .file_name()
+                    .ok_or("journal segment lacks a file name")?;
                 let archived = archive.join(name);
                 if !std::fs::symlink_metadata(&archived).is_ok_and(|metadata| metadata.is_file()) {
                     return Err(err(error));
@@ -1058,23 +1105,26 @@ pub struct ReadPosition {
 impl RecordReader {
     /// Verify the same chain used to read the archived records up through
     /// the first live segment, even if a requested cut precedes it.
-    pub(crate) fn authenticate_archive_boundary(&mut self, first_retained: u64) -> Result<(u64, [u8; 32])> {
+    pub(crate) fn authenticate_archive_boundary(
+        &mut self,
+        first_retained: u64,
+    ) -> Result<(u64, [u8; 32])> {
         loop {
             let prefix = self.head();
             if !self.verify_successor()? {
                 return Err("no retained frame authenticates the Core audit prefix".into());
             }
-            if self.position().segment >= first_retained {
+            if self.read_position().segment >= first_retained {
                 return Ok(prefix);
             }
         }
     }
 
     pub(crate) fn has_reached_segment(&self, segment: u64) -> bool {
-        self.position().segment >= segment
+        self.read_position().segment >= segment
     }
 
-    pub fn position(&self) -> ReadPosition {
+    pub fn read_position(&self) -> ReadPosition {
         ReadPosition {
             segment: self.scan.segments[self.scan.current].0,
             offset: self.scan.offset,
@@ -1088,7 +1138,6 @@ impl RecordReader {
     pub(crate) fn seek_after(&mut self, pos: ReadPosition, cut: (u64, [u8; 32])) -> Result<bool> {
         self.scan.seek_to_cut(pos, cut, false)
     }
-
 
     /// Authenticate the next contiguous frame without allocating its event payload.
     /// Callers use this for proof of lineage, when no state transition is needed.
@@ -1418,10 +1467,17 @@ impl Journal {
     pub fn allow_reader_group(&mut self) -> Result<()> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         for (_, path) in segments(&self.path)? {
-            let segment = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path).map_err(err)?;
-            if !segment.metadata().map_err(err)?.is_file() { return Err("journal segment is not regular".into()); }
-            segment.set_permissions(std::fs::Permissions::from_mode(0o640)).map_err(err)?;
+            let segment = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(err)?;
+            if !segment.metadata().map_err(err)?.is_file() {
+                return Err("journal segment is not regular".into());
+            }
+            segment
+                .set_permissions(std::fs::Permissions::from_mode(0o640))
+                .map_err(err)?;
         }
         self.reader_group = true;
         Ok(())
@@ -1480,7 +1536,11 @@ impl Journal {
     /// again at the first retained continuation segment.
     pub fn archive_sealed(&mut self, keep: usize) -> Result<Vec<PathBuf>> {
         let movable = self.sealed.len()
-            - usize::from(self.sealed.front().is_some_and(|segment| segment.index == 0));
+            - usize::from(
+                self.sealed
+                    .front()
+                    .is_some_and(|segment| segment.index == 0),
+            );
         self.archive_oldest(movable.saturating_sub(keep))
     }
     /// Move to `archive/` every sealed continuation segment whose records all
@@ -1509,7 +1569,11 @@ impl Journal {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
-        let position = usize::from(self.sealed.front().is_some_and(|segment| segment.index == 0));
+        let position = usize::from(
+            self.sealed
+                .front()
+                .is_some_and(|segment| segment.index == 0),
+        );
         let count = count.min(self.sealed.len().saturating_sub(position));
         if count == 0 {
             return Ok(Vec::new());
@@ -1530,7 +1594,9 @@ impl Journal {
         let mut moved = Vec::new();
         // Oldest first, so a crash leaves a contiguous retained run.
         for _ in 0..count {
-            let Sealed { index, path, bytes, .. } = self.sealed[position].clone();
+            let Sealed {
+                index, path, bytes, ..
+            } = self.sealed[position].clone();
             let name = archive.join(path.file_name().ok_or("segment without a name")?);
             let target = if name.symlink_metadata().is_err() {
                 std::fs::rename(&path, &name).map_err(err)?;
@@ -1601,7 +1667,8 @@ impl Journal {
         #[cfg(unix)]
         if self.reader_group {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o640)).map_err(err)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o640))
+                .map_err(err)?;
         }
         file.write_all(&header).map_err(err)?;
         file.sync_all().map_err(err)?;
@@ -1926,7 +1993,11 @@ impl Journal {
     ) -> Result<RecordReader> {
         let mut reader = Self::reader(path, max_record)?;
         if !reader.scan.seek_to_cut(position, cut, true)?
-            || reader.head() != (cut.0.checked_add(1).ok_or("journal sequence overflow")?, cut.1)
+            || reader.head()
+                != (
+                    cut.0.checked_add(1).ok_or("journal sequence overflow")?,
+                    cut.1,
+                )
         {
             return Err("consumer bookmark no longer retained".into());
         }
@@ -1934,7 +2005,12 @@ impl Journal {
     }
 
     /// Authenticate a durable consumer bookmark before using it for archival.
-    pub fn verify_read_position(path: &Path, max_record: usize, position: ReadPosition, cut: (u64, [u8; 32])) -> Result<()> {
+    pub fn verify_read_position(
+        path: &Path,
+        max_record: usize,
+        position: ReadPosition,
+        cut: (u64, [u8; 32]),
+    ) -> Result<()> {
         let mut reader = Self::reader_after_position(path, max_record, position, cut)?;
         // Archival also needs a retained successor that extends this frame.
         if !reader.verify_successor()? {
@@ -1947,9 +2023,15 @@ impl Journal {
     pub(crate) fn learning_genesis_reader(path: &Path, max_record: usize) -> Result<RecordReader> {
         let reader = Self::reader(path, max_record)?;
         if reader.head() != (1, [0; 32])
-            || reader.scan.segments.get(1).is_some_and(|(first, _)| *first > 1)
+            || reader
+                .scan
+                .segments
+                .get(1)
+                .is_some_and(|(first, _)| *first > 1)
         {
-            return Err("learning recovery requires a current checkpoint after Core WAL archival".into());
+            return Err(
+                "learning recovery requires a current checkpoint after Core WAL archival".into(),
+            );
         }
         Ok(reader)
     }
@@ -1960,7 +2042,10 @@ impl Journal {
         audit_archive: Option<&Path>,
     ) -> Result<(RecordReader, Option<u64>)> {
         let reader = Self::reader(path, max_record)?;
-        let boundary = reader.scan.segments.get(1)
+        let boundary = reader
+            .scan
+            .segments
+            .get(1)
             .map(|(index, _)| *index)
             .filter(|index| *index > 1);
         let mut reader = Self::with_original_archive_prefix(path, reader, audit_archive)?;
@@ -1981,14 +2066,18 @@ impl Journal {
         if let Some((first, _)) = reader.scan.segments.get(1)
             && *first > 1
         {
-            let archive = audit_archive.map(Path::to_path_buf)
+            let archive = audit_archive
+                .map(Path::to_path_buf)
                 .unwrap_or_else(|| directory(path).join("archive"));
             if audit_archive.is_some() {
                 let genesis = archive.join(path.file_name().ok_or("invalid Core WAL name")?);
                 if !std::fs::symlink_metadata(&genesis).is_ok_and(|metadata| metadata.is_file())
                     || !same_content(path, &genesis)?
                 {
-                    return Err("independent Core audit segment zero differs from the retained original".into());
+                    return Err(
+                        "independent Core audit segment zero differs from the retained original"
+                            .into(),
+                    );
                 }
             }
             let mut prefix = Vec::new();

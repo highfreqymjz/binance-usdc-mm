@@ -4,9 +4,9 @@
 
 ## Binance 合同接线状态
 
-最终设计 §2.1、§2.2 定义 Binance 可观察数据、账户、REST 与订单合同。合同中的端点清单不代表它们都已进入生产刷新流程。当前 `rest::Query` 已提供 `apiTradingStatus`、`rateLimit/order`、`fundingInfo` 与 `fundingRate` 的请求构造入口，其中 Funding 历史目前只构造单次最多 1000 条的符号查询，尚未接入按时间游标的后台核账分页及结算身份归集。上述四项也尚未由自动恢复/定期刷新调度消费，因此账户限制和 Funding 规则不能据此视为已核验或生产有效门禁。
+最终设计 §2.1、§2.2 定义 Binance 可观察数据、账户、REST 与订单合同。合同中的端点清单不代表它们都已进入生产刷新流程。当前 `rest::Query` 和 `query` CLI 已提供 `apiTradingStatus`、`rateLimit/order`、`fundingInfo` 与 `fundingRate` 请求入口。Funding 历史支持指定 `startTime`/`endTime` 查询，但目前没有自动分段分页器，也未接入后台核账和结算身份归集。上述四项尚未由自动恢复/定期刷新调度消费，因此账户限制和 Funding 规则不能据此视为已核验或生产有效门禁。
 
-BTCUSDT 独立只读 `ReferenceMarket` 尚无生产订阅及类型隔离接线，Lead–Lag 输入保持 NotVerified。跨合约 `ORDER_TRADE_UPDATE` 与 `TRADE_LITE` 当前仍由解码器按外来 symbol 返回错误，未实现“策略事实隔离，同时触发共享账户风险刷新”的合同。目标账户权限、合约过滤器、限制状态、账户配置及实盘订单路径仍须用官方当前文档和目标账户响应验收。源码请求构造、单元测试或编译均不构成实机验收。
+BTCUSDT 独立只读 `ReferenceMarket` 尚无生产订阅及类型隔离接线，Lead–Lag 输入保持 NotVerified。跨合约 `ORDER_TRADE_UPDATE` 与 `TRADE_LITE` 已从目标合约策略事实中隔离，并触发账户风险刷新，避免外来 symbol 事件被作为解码错误拒绝；其他合约的仓位和订单仍须通过账户核账确认，不能直接并入目标合约账本。目标账户权限、合约过滤器、限制状态、账户配置及实盘订单路径仍须用官方当前文档和目标账户响应验收。源码请求构造、单元测试或编译均不构成实机验收。
 
 | 范围 | 当前源码 | 待验收 |
 |---|---|---|

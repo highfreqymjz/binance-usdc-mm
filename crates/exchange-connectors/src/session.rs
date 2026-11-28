@@ -102,7 +102,10 @@ pub(crate) struct ShadowEvaluation {
     pub evaluated_ns: u64,
     pub decision_elapsed_ns: u64,
     /// Inclusive wall time by stage (`qvi::profile::Stage`).
-    pub stages: Vec<(mm_core::joint::qvi::profile::Stage, mm_core::joint::qvi::profile::StageTime)>,
+    pub stages: Vec<(
+        mm_core::joint::qvi::profile::Stage,
+        mm_core::joint::qvi::profile::StageTime,
+    )>,
     pub prior_review_ns: Option<u64>,
     pub scheduled_review_ns: Option<u64>,
     pub proposal: Result<mm_core::joint::qvi_runtime::Proposal>,
@@ -157,25 +160,32 @@ impl ShadowCoverage {
         } else {
             self.checked_post_decisions += 1;
         }
-        let Some(keep) = root.candidates.iter().find(|row| row.action == root.baseline)
+        let Some(keep) = root
+            .candidates
+            .iter()
+            .find(|row| row.action == root.baseline)
             .filter(|row| row.plan.commands.is_empty())
         else {
             return Some("keep_baseline_unavailable");
         };
-        let mut posts = root.candidates.iter().filter(|row| {
-            root.checked_post_actions.contains(&row.action)
-        }).peekable();
+        let mut posts = root
+            .candidates
+            .iter()
+            .filter(|row| root.checked_post_actions.contains(&row.action))
+            .peekable();
         if posts.peek().is_none() {
             return Some("post_value_unavailable");
         }
         if keep.represented_maker_notional.is_none() || keep.represented_wealth_change.is_none() {
             return Some("keep_continuation_unbounded");
         }
-        let posts: Vec<_> = posts.filter(|post| {
-            post.represented_maker_notional.is_some()
-                && post.represented_wealth_change.is_some()
-                && post.represented_delta.is_some()
-        }).collect();
+        let posts: Vec<_> = posts
+            .filter(|post| {
+                post.represented_maker_notional.is_some()
+                    && post.represented_wealth_change.is_some()
+                    && post.represented_delta.is_some()
+            })
+            .collect();
         if posts.is_empty() {
             return Some("post_continuation_unbounded");
         }
@@ -186,46 +196,61 @@ impl ShadowCoverage {
         });
         if conditional {
             self.conditional_represented_comparisons += u64::from(represented);
-            return Some(if represented { "conditional_public_scope" } else { "represented_risk_unavailable" });
+            return Some(if represented {
+                "conditional_public_scope"
+            } else {
+                "represented_risk_unavailable"
+            });
         }
         self.represented_comparisons += u64::from(represented);
         if keep.prefix_risk_refusal.is_some() {
             return Some("keep_prefix_refused");
         }
-        let posts: Vec<_> = posts.into_iter().filter(|post| {
-            post.conditioned_maker_notional.is_some()
-        }).collect();
+        let posts: Vec<_> = posts
+            .into_iter()
+            .filter(|post| post.conditioned_maker_notional.is_some())
+            .collect();
         if keep.conditioned_maker_notional.is_none() || posts.is_empty() {
             return Some("conditioned_maker_notional_unavailable");
         }
         self.conditioned_maker_comparisons += 1;
-        let calibrated: Vec<_> = posts.into_iter().filter(|post| {
-            root.qualified_improvement(post).is_some()
-        }).collect();
+        let calibrated: Vec<_> = posts
+            .into_iter()
+            .filter(|post| root.qualified_improvement(post).is_some())
+            .collect();
         if calibrated.is_empty() {
             return Some("calibrated_profit_comparison_unavailable");
         }
         self.calibrated_profit_comparisons += 1;
-        let loss_eligible = calibrated.into_iter().filter(|post| {
-            post.meets_modeled_loss_limit(evaluation.economic_limits)
-        }).collect::<Vec<_>>();
+        let loss_eligible = calibrated
+            .into_iter()
+            .filter(|post| post.meets_modeled_loss_limit(evaluation.economic_limits))
+            .collect::<Vec<_>>();
         if loss_eligible.is_empty() {
             return Some("conditioned_loss_touch_unqualified");
         }
         self.loss_limit_comparisons += 1;
-        let mut path_eligible = loss_eligible.into_iter().filter(|post| {
-            [keep, *post].iter().all(|row| {
-                row.same_policy_path_risk.is_some_and(|risk| risk.upper == 0.0)
+        let mut path_eligible = loss_eligible
+            .into_iter()
+            .filter(|post| {
+                [keep, *post].iter().all(|row| {
+                    row.same_policy_path_risk
+                        .is_some_and(|risk| risk.upper == 0.0)
+                })
             })
-        }).peekable();
+            .peekable();
         if path_eligible.peek().is_none() {
             return Some("same_policy_path_risk_unqualified");
         }
         self.qualified_comparisons += 1;
         let readiness = &proposal.readiness;
-        if !(readiness.risk_increasing && !readiness.identification
-            && readiness.observation.ready() && readiness.belief.ready()
-            && readiness.value.ready() && readiness.action.ready() && readiness.path_risk.ready()
+        if !(readiness.risk_increasing
+            && !readiness.identification
+            && readiness.observation.ready()
+            && readiness.belief.ready()
+            && readiness.value.ready()
+            && readiness.action.ready()
+            && readiness.path_risk.ready()
             && path_eligible.any(|post| post.plan == proposal.plan))
         {
             return Some("operating_strategy_unqualified");
@@ -262,42 +287,55 @@ impl DecisionJob {
         let now_ns = self.delivery.now_ns;
         let started = std::time::Instant::now();
         let valuation = (|| {
-            let artifact = self.state.continuous.as_ref().ok_or("economic job lacks a release")?;
+            let artifact = self
+                .state
+                .continuous
+                .as_ref()
+                .ok_or("economic job lacks a release")?;
             let (artifact_hash, _) = artifact.identity()?;
-            let observation_only = self.shadow.as_ref().is_some_and(|job| !job.account_observation);
-            let valuation = self.delivery.delivered(&self.state, artifact.time_origin_ns).map(|delivered| {
-                let sample = self.learner.evaluate(
-                    &self.state,
-                    self.input_cut,
-                    &artifact_hash,
-                    &self.delivery,
-                    &delivered,
-                    observation_only,
-                );
-                (delivered, sample)
-            });
+            let observation_only = self
+                .shadow
+                .as_ref()
+                .is_some_and(|job| !job.account_observation);
+            let valuation = self
+                .delivery
+                .delivered(&self.state, artifact.time_origin_ns)
+                .map(|delivered| {
+                    let sample = self.learner.evaluate(
+                        &self.state,
+                        self.input_cut,
+                        &artifact_hash,
+                        &self.delivery,
+                        &delivered,
+                        observation_only,
+                    );
+                    (delivered, sample)
+                });
             Ok::<_, String>((artifact, artifact_hash, valuation))
         })();
         let Some(shadow) = self.shadow else {
             let sequence = self.state.sequence;
-            let result = valuation
-                .and_then(|(_, _, valuation)| valuation)
-                .and_then(|(delivered, sample)| {
-                    self.state.clone().bind_economic_result(
-                        delivered,
-                        sample.and_then(|sample| sample.proposal),
-                    )
-                });
+            let result = valuation.and_then(|(_, _, valuation)| valuation).and_then(
+                |(delivered, sample)| {
+                    self.state
+                        .clone()
+                        .bind_economic_result(delivered, sample.and_then(|sample| sample.proposal))
+                },
+            );
             return DecisionResult::Real { sequence, result };
         };
         DecisionResult::Shadow(valuation.and_then(|(artifact, artifact_hash, valuation)| {
             let sample = valuation.and_then(|(delivered, sample)| {
                 let sample = sample?;
                 if let Ok(proposal) = &sample.proposal {
-                    self.state.check_economic_proposal(proposal, &delivered, !shadow.account_observation)
-                        .map_err(|reason| crate::model_lifecycle::learner::economic_value::transport_deadline(
-                            "verify response", &reason,
-                        ))?;
+                    self.state
+                        .check_economic_proposal(proposal, &delivered, !shadow.account_observation)
+                        .map_err(|reason| {
+                            crate::model_lifecycle::learner::economic_value::transport_deadline(
+                                "verify response",
+                                &reason,
+                            )
+                        })?;
                 }
                 Ok(sample)
             });
@@ -309,8 +347,11 @@ impl DecisionJob {
                     Vec::new(),
                 ),
             };
-            let scheduled_review_ns = proposal.as_ref().ok()
-                .map(|p| artifact.model_deadline_ns(p.decision.next_review)).transpose()?;
+            let scheduled_review_ns = proposal
+                .as_ref()
+                .ok()
+                .map(|p| artifact.model_deadline_ns(p.decision.next_review))
+                .transpose()?;
             Ok(ShadowEvaluation {
                 artifact_hash,
                 account_observation: shadow.account_observation,
@@ -347,12 +388,14 @@ struct ActiveDecision {
 
 impl Drop for ActiveDecision {
     fn drop(&mut self) {
-        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 struct DecisionWorker {
-    input: std::sync::mpsc::SyncSender<(DecisionJob, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    input:
+        std::sync::mpsc::SyncSender<(DecisionJob, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     results: std::sync::mpsc::Receiver<DecisionResult>,
 }
 
@@ -362,25 +405,31 @@ impl DecisionWorker {
         let (output, results) = std::sync::mpsc::sync_channel(1);
         // The worker owns only immutable snapshots. Closing its channels
         // and cancelling its active task releases the session without joining.
-        let _worker = std::thread::Builder::new().name("economic-learner-client".into())
+        let _worker = std::thread::Builder::new()
+            .name("economic-learner-client".into())
             .spawn(move || {
                 // Background refinement ranks below the single writer, its
                 // ingress and the real-time filter (final design §12): at
                 // nice 19 and on the last processor, as the model fits.
                 crate::model_lifecycle::lower_priority();
                 while let Ok((job, cancelled)) = jobs.recv() {
-                    let result = mm_core::joint::qvi::with_decision_cancellation(cancelled, || job.evaluate());
+                    let result = mm_core::joint::qvi::with_decision_cancellation(cancelled, || {
+                        job.evaluate()
+                    });
                     if output.send(result).is_err() {
                         break;
                     }
                 }
-            }).map_err(|e| e.to_string())?;
+            })
+            .map_err(|e| e.to_string())?;
         Ok(Self { input, results })
     }
 }
 
 impl Clone for DecisionJobs {
-    fn clone(&self) -> Self { Self::default() }
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 pub(crate) struct LearningReceipt<'a> {
@@ -646,7 +695,9 @@ impl Session {
         self.decision_shadow = decision_shadow;
         self.account_observation = account_observation;
     }
-    pub(crate) fn take_shadow_evaluations(&mut self) -> impl Iterator<Item = ShadowEvaluation> + '_ {
+    pub(crate) fn take_shadow_evaluations(
+        &mut self,
+    ) -> impl Iterator<Item = ShadowEvaluation> + '_ {
         self.shadow_evaluations.get_mut().drain(..)
     }
 
@@ -655,36 +706,52 @@ impl Session {
     }
 
     pub(crate) fn economic_cut_pending(&self, published_sequence: u64) -> bool {
-        self.decision_jobs.borrow().active.as_ref()
+        self.decision_jobs
+            .borrow()
+            .active
+            .as_ref()
             .is_some_and(|job| job.wal_sequence > published_sequence)
     }
 
-    pub(crate) fn poll_decisions(&mut self, engine: &mut Engine, quiet_ns: Option<u64>) -> Result<()> {
+    pub(crate) fn poll_decisions(
+        &mut self,
+        engine: &mut Engine,
+        quiet_ns: Option<u64>,
+    ) -> Result<()> {
         // Real admission must occur at the ingress cut, not while draining
         // a batch that can already contain conflicting venue evidence.
         let jobs = self.decision_jobs.get_mut();
         if let Some(active) = &jobs.active
-            && (active.model_epoch != engine.state().model_epoch || self.model.is_none()
+            && (active.model_epoch != engine.state().model_epoch
+                || self.model.is_none()
                 || !self.decision_shadow && active.sequence != engine.state().sequence)
         {
-            active.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            active
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if !self.decision_shadow && quiet_ns.is_none() {
             return Ok(());
         }
         if jobs.active.is_some() {
-            let worker = jobs.worker.as_ref().ok_or("missing active economic worker")?;
+            let worker = jobs
+                .worker
+                .as_ref()
+                .ok_or("missing active economic worker")?;
             let result = match worker.results.try_recv() {
                 Ok(result) => result,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("economic worker exited without a result".into()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err("economic worker exited without a result".into());
+                }
             };
             jobs.active = None;
             match result {
                 DecisionResult::Shadow(result) => {
                     let mut result = result?;
                     let current = engine.state().model_epoch == result.model_epoch
-                        && engine.state().sequence == result.sequence && self.model.is_some();
+                        && engine.state().sequence == result.sequence
+                        && self.model.is_some();
                     if current {
                         self.shadow_review_ns.set(result.scheduled_review_ns);
                     }
@@ -710,36 +777,47 @@ impl Session {
                                     use crate::stage_marks::{Mark, stamp};
                                     stamp(Mark::Qvi);
                                     if deadline {
-                                        self.compute_deadlines.set(self.compute_deadlines.get() + 1);
+                                        self.compute_deadlines
+                                            .set(self.compute_deadlines.get() + 1);
                                     }
                                     if admits_send {
                                         self.proposals.set(self.proposals.get() + 1);
                                         stamp(Mark::Proposal);
                                         stamp(Mark::Admit);
                                     } else if let Some(config) = &self.model {
-                                        engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+                                        engine.prepare_protective_cancels(
+                                            Self::cancel_ttl_ns(engine, config)?,
+                                            now_ns,
+                                        )?;
                                     }
                                 } else {
-                                    self.superseded_snapshots.set(self.superseded_snapshots.get().saturating_add(1));
+                                    self.superseded_snapshots
+                                        .set(self.superseded_snapshots.get().saturating_add(1));
                                 }
                             }
                             Err(reason) => {
                                 Self::record_decision_refusal(engine, reason, now_ns)?;
                                 if let Some(config) = &self.model {
-                                    engine.prepare_protective_cancels(Self::cancel_ttl_ns(engine, config)?, now_ns)?;
+                                    engine.prepare_protective_cancels(
+                                        Self::cancel_ttl_ns(engine, config)?,
+                                        now_ns,
+                                    )?;
                                 }
                             }
                         }
                     } else {
-                        self.superseded_snapshots.set(self.superseded_snapshots.get().saturating_add(1));
+                        self.superseded_snapshots
+                            .set(self.superseded_snapshots.get().saturating_add(1));
                     }
                 }
             }
         }
         if let Some(job) = jobs.latest.take() {
             let (model_epoch, sequence) = (job.state.model_epoch, job.state.sequence);
-            if model_epoch != engine.state().model_epoch || self.model.is_none()
-                || engine.state().model_fault.is_some() || engine.state().model_unavailable.is_some()
+            if model_epoch != engine.state().model_epoch
+                || self.model.is_none()
+                || engine.state().model_fault.is_some()
+                || engine.state().model_unavailable.is_some()
                 || !self.decision_shadow && sequence != engine.state().sequence
             {
                 return Ok(());
@@ -750,9 +828,16 @@ impl Session {
             };
             let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let wal_sequence = job.input_cut.0;
-            worker.input.try_send((job, cancelled.clone()))
+            worker
+                .input
+                .try_send((job, cancelled.clone()))
                 .map_err(|e| format!("economic worker could not accept job: {e}"))?;
-            jobs.active = Some(ActiveDecision { model_epoch, sequence, wal_sequence, cancelled });
+            jobs.active = Some(ActiveDecision {
+                model_epoch,
+                sequence,
+                wal_sequence,
+                cancelled,
+            });
             self.decisions.set(self.decisions.get() + 1);
         }
         Ok(())
@@ -834,7 +919,9 @@ impl Session {
         let jobs = self.decision_jobs.get_mut();
         jobs.latest = None;
         if let Some(active) = &jobs.active {
-            active.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            active
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -947,7 +1034,11 @@ impl Session {
             let before = engine.state().sequence;
             self.poll_decisions(engine, Some(now_ns))?;
             if engine.state().sequence != before
-                || self.decision_jobs.get_mut().active.as_ref()
+                || self
+                    .decision_jobs
+                    .get_mut()
+                    .active
+                    .as_ref()
                     .is_some_and(|active| active.sequence == before)
             {
                 return Ok(());
@@ -1070,7 +1161,8 @@ impl Session {
             // packet can schedule valuation only at the posterior's time.
             if signature.is_some()
                 && (engine.state().continuous_state.is_none()
-                    || engine.state().continuous_time != Some(model_time)) {
+                    || engine.state().continuous_time != Some(model_time))
+            {
                 return Ok(());
             }
             if engine.state().continuous_state.is_none() {
@@ -1113,8 +1205,12 @@ impl Session {
                     Self::apply_silence(engine, config, flow_id, now_ns, coverage_complete)?;
                 }
             }
-            if self.decision_shadow && signature.is_none()
-                && self.shadow_review_ns.get().is_some_and(|deadline| now_ns < deadline)
+            if self.decision_shadow
+                && signature.is_none()
+                && self
+                    .shadow_review_ns
+                    .get()
+                    .is_some_and(|deadline| now_ns < deadline)
             {
                 return Ok(());
             }
@@ -1149,7 +1245,8 @@ impl Session {
                 if self.public_shadow() && !engine.state().public_shadow_halts_clear() {
                     return Ok(());
                 }
-                self.decision_opportunities.set(self.decision_opportunities.get().saturating_add(1));
+                self.decision_opportunities
+                    .set(self.decision_opportunities.get().saturating_add(1));
                 let (next, chain_hash) = engine.chain_head();
                 let job = DecisionJob {
                     learner,
@@ -1159,15 +1256,26 @@ impl Session {
                         support: config.support.clone(),
                         maximum_market_age_ns: config.maximum_market_age_ns,
                     },
-                    input_cut: (next.checked_sub(1).ok_or("missing economic input WAL cut")?, chain_hash),
+                    input_cut: (
+                        next.checked_sub(1)
+                            .ok_or("missing economic input WAL cut")?,
+                        chain_hash,
+                    ),
                     shadow: self.decision_shadow.then(|| ShadowJob {
                         account_observation: self.account_observation,
                         frame: shadow_frame,
                         prior_review_ns: self.shadow_review_ns.get(),
                     }),
                 };
-                if self.decision_jobs.borrow_mut().latest.replace(job).is_some() {
-                    self.superseded_snapshots.set(self.superseded_snapshots.get().saturating_add(1));
+                if self
+                    .decision_jobs
+                    .borrow_mut()
+                    .latest
+                    .replace(job)
+                    .is_some()
+                {
+                    self.superseded_snapshots
+                        .set(self.superseded_snapshots.get().saturating_add(1));
                 }
             }
             Ok(())
@@ -1195,7 +1303,9 @@ impl Session {
         } else if mm_core::joint::qvi::outside_value_support(&reason) {
             engine.apply(Event::ModelUnavailable { reason, now_ns })?;
         } else if mm_core::contracts::market_evidence_unavailable(&reason) {
-            if engine.state().continuous_state.is_some() && engine.state().model_unavailable.is_none() {
+            if engine.state().continuous_state.is_some()
+                && engine.state().model_unavailable.is_none()
+            {
                 engine.apply(Event::ModelUnavailable { reason, now_ns })?;
             }
         } else {
@@ -1214,8 +1324,12 @@ impl Session {
     pub fn decisions(&self) -> (u64, u64) {
         (self.decisions.get(), self.proposals.get())
     }
-    pub fn decision_opportunities(&self) -> u64 { self.decision_opportunities.get() }
-    pub fn superseded_snapshots(&self) -> u64 { self.superseded_snapshots.get() }
+    pub fn decision_opportunities(&self) -> u64 {
+        self.decision_opportunities.get()
+    }
+    pub fn superseded_snapshots(&self) -> u64 {
+        self.superseded_snapshots.get()
+    }
     fn cancel_ttl_ns(engine: &Engine, config: &ModelIngress) -> Result<u64> {
         match &config.recovery {
             Some(policy) => Ok(policy.cancel_ttl_ns),
@@ -1345,7 +1459,9 @@ impl Session {
                 // snapshot after a reconnect, an invalid book, a historical
                 // trade): the release's own contract is that the posterior
                 // freezes so the Learner can begin a new observation epoch.
-                Err(reason) if reason == UNRELEASED_BATCH || reason == UNRESOLVED_PUBLIC_TRADE_TIME => {
+                Err(reason)
+                    if reason == UNRELEASED_BATCH || reason == UNRESOLVED_PUBLIC_TRADE_TIME =>
+                {
                     if engine.state().model_unavailable.is_none() {
                         engine.apply(Event::ModelUnavailable {
                             reason,
@@ -1362,14 +1478,15 @@ impl Session {
         } else {
             None
         };
-        let shadow_frame = (self.decision_shadow && self.model.is_some() && !metadata_only && !unsupported_query)
-            .then(|| ShadowFrame {
-                source: frame.source.clone(),
-                epoch: frame.epoch,
-                sequence: frame.sequence,
-                receive_ns: frame.receive_ns,
-                evidence_hash: frame.evidence_hash.clone(),
-            });
+        let shadow_frame =
+            (self.decision_shadow && self.model.is_some() && !metadata_only && !unsupported_query)
+                .then(|| ShadowFrame {
+                    source: frame.source.clone(),
+                    epoch: frame.epoch,
+                    sequence: frame.sequence,
+                    receive_ns: frame.receive_ns,
+                    evidence_hash: frame.evidence_hash.clone(),
+                });
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: Box::new(frame),
             applied_ns: apply_ns,
@@ -1774,22 +1891,23 @@ impl Session {
                     if observed.side != managed.order.side {
                         return Err("terminal side conflicts with managed order".into());
                     }
-                    let mut receipts = state
-                        .attempted_commands_for_order(id)
-                        .filter_map(|command_id| {
-                            let intent = state.commands.get(&command_id)?;
-                            if matches!(intent.command.action, Action::Amend { .. }) {
-                                return None;
-                            }
-                            crate::reconcile::private_terminal_receipt(
-                                &self.binding,
-                                state,
-                                command_id,
-                                observed,
-                                receive_ns,
-                            )
-                            .ok()
-                        });
+                    let mut receipts =
+                        state
+                            .attempted_commands_for_order(id)
+                            .filter_map(|command_id| {
+                                let intent = state.commands.get(&command_id)?;
+                                if matches!(intent.command.action, Action::Amend { .. }) {
+                                    return None;
+                                }
+                                crate::reconcile::private_terminal_receipt(
+                                    &self.binding,
+                                    state,
+                                    command_id,
+                                    observed,
+                                    receive_ns,
+                                )
+                                .ok()
+                            });
                     let mut receipt = receipts.next();
                     if receipts.next().is_some() {
                         return Err("ambiguous private terminal command".into());
@@ -1850,20 +1968,31 @@ impl Session {
             new_identities,
         } = self.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = v["e"].as_str();
+        let foreign_contract_event = private::is_foreign_trade_event(
+            &evidence.raw,
+            &self.binding.contract.identity.instrument,
+        );
         let paired_account = event == Some("ACCOUNT_UPDATE")
-            && v["T"].as_u64().is_some_and(|t| Some(t) == self.last_managed_trade_ms)
-            && crate::binance_account::corroborates_fill(&self.binding, engine.state(), v).unwrap_or(false);
-        let last_managed_trade_ms = evidence.fills.first()
+            && v["T"]
+                .as_u64()
+                .is_some_and(|t| Some(t) == self.last_managed_trade_ms)
+            && crate::binance_account::corroborates_fill(&self.binding, engine.state(), v)
+                .unwrap_or(false);
+        let last_managed_trade_ms = evidence
+            .fills
+            .first()
             .filter(|f| external == 0 && f.fee.is_some() && evidence.fills.len() == 1)
             .map(|f| f.event_ms);
         // The fill classifier cannot see an external resting order before its
         // first execution. A namespace match alone is not proof of ownership.
         let unknown_order = evidence.orders.iter().any(|order| {
-            order.client_id.as_deref()
+            order
+                .client_id
+                .as_deref()
                 .and_then(|client| self.binding.order_id(client).ok())
                 .is_none_or(|id| !engine.state().orders.contains_key(&id))
         });
-        let requires_account_refresh = external > 0 || unknown_order
+        let requires_account_refresh = foreign_contract_event || external > 0 || unknown_order
             // Fully identified managed-order updates are applied through the
             // same frame and do not require a full account read. A removal
             // carries no quantities or executions, so recovery must verify it.
@@ -2077,9 +2206,13 @@ impl Session {
         } = self.fills.stage(&self.binding, engine.state(), evidence)?;
         let carried_facts = !extra.is_empty();
         extra.retain(|fact| match fact {
-            mm_core::input::Fact::Cash { id, delta, residual, capital, .. } => {
-                engine.state().ledger.recorded_cash(id) != Some((*delta, *residual, *capital))
-            }
+            mm_core::input::Fact::Cash {
+                id,
+                delta,
+                residual,
+                capital,
+                ..
+            } => engine.state().ledger.recorded_cash(id) != Some((*delta, *residual, *capital)),
             _ => true,
         });
         if carried_facts && extra.is_empty() && evidence.fills.is_empty() {
@@ -2112,11 +2245,14 @@ impl Session {
             now_ns,
             false,
         );
-        let committed = engine
-            .state()
-            .source_sequences
-            .get(source)
-            .is_some_and(|(accepted, hash)| *accepted == sequence && *hash == evidence.evidence_hash);
+        let committed =
+            engine
+                .state()
+                .source_sequences
+                .get(source)
+                .is_some_and(|(accepted, hash)| {
+                    *accepted == sequence && *hash == evidence.evidence_hash
+                });
         if committed {
             self.fills.commit(new_identities);
         }
@@ -2285,7 +2421,10 @@ fn correlated_cancelled_amendment(
     let tick = binding.contract.units().tick;
     let mut match_command = None;
     for command_id in state.attempted_commands_for_order(order_id) {
-        let intent = state.commands.get(&command_id).ok_or("missing amendment attempt")?;
+        let intent = state
+            .commands
+            .get(&command_id)
+            .ok_or("missing amendment attempt")?;
         if intent.request_serial.is_none()
             || receive_ns < intent.created_ns
             || intent

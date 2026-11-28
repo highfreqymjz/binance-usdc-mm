@@ -162,6 +162,12 @@ enum Mode {
         money_decimals: Option<u8>,
         #[arg(long)]
         client_id: Option<String>,
+        /// Inclusive UTC milliseconds for the `funding-history` query.
+        #[arg(long)]
+        start_time_ms: Option<u64>,
+        /// Inclusive UTC milliseconds for the `funding-history` query.
+        #[arg(long)]
+        end_time_ms: Option<u64>,
         /// Directory checked for, and receiving, compliance_halt.json.
         #[arg(long, default_value = ".")]
         state_dir: PathBuf,
@@ -408,12 +414,16 @@ fn run_cli(cli: Cli) -> Result<()> {
                         let published = value.get_mut("status").map(serde_json::Value::take);
                         let status = published
                             .ok_or_else(|| {
-                                value.get("error").and_then(serde_json::Value::as_str)
-                                    .unwrap_or("snapshot missing").to_owned()
+                                value
+                                    .get("error")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("snapshot missing")
+                                    .to_owned()
                             })
-                            .and_then(|published| serde_json::from_value::<mm_core::status::Status>(
-                                published,
-                            ).map_err(|reason| reason.to_string()));
+                            .and_then(|published| {
+                                serde_json::from_value::<mm_core::status::Status>(published)
+                                    .map_err(|reason| reason.to_string())
+                            });
                         match status {
                             Ok(status) => {
                                 print_monitor_panel(&status);
@@ -438,10 +448,12 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Mode::ArchiveIncident { runlog_dir, incident } => {
-            let archived = exchange_connectors::runlog::incident_archive::archive(
-                &runlog_dir, &incident,
-            )?;
+        Mode::ArchiveIncident {
+            runlog_dir,
+            incident,
+        } => {
+            let archived =
+                exchange_connectors::runlog::incident_archive::archive(&runlog_dir, &incident)?;
             println!("{}", archived.display());
             Ok(())
         }
@@ -453,7 +465,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                 .map_err(|e| format!("runlog entry read: {e}"))?;
             let mut usage = exchange_connectors::runlog::IncidentUsage::default();
             for entry in &files {
-                usage.add_entry(entry).map_err(|e| format!("incident usage: {e}"))?;
+                usage
+                    .add_entry(entry)
+                    .map_err(|e| format!("incident usage: {e}"))?;
             }
             println!(
                 "incident_snapshots={} incident_bytes={}",
@@ -572,7 +586,10 @@ fn run_cli(cli: Cli) -> Result<()> {
                     .name("public-market-learner".into())
                     .spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            exchange_connectors::model_lifecycle::public_learner::serve(&public_config, poll)
+                            exchange_connectors::model_lifecycle::public_learner::serve(
+                                &public_config,
+                                poll,
+                            )
                         }))
                         .unwrap_or_else(|_| Err("public market learner panicked".into()));
                         let _ = public_finished.send(result);
@@ -664,6 +681,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             query,
             money_decimals,
             client_id,
+            start_time_ms,
+            end_time_ms,
             state_dir,
         } => {
             if money_decimals.is_some() && !matches!(query, Query::LeverageBracket) {
@@ -678,7 +697,13 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             // Preserve the exact unsigned request identity with the response;
             // credentials and signatures must never enter this evidence.
-            let (wire, private) = client.query_wire(*query, &cli.symbol, client_id.as_deref())?;
+            let (wire, private) = client.query_wire_with_time_range(
+                *query,
+                &cli.symbol,
+                client_id.as_deref(),
+                *start_time_ms,
+                *end_time_ms,
+            )?;
             let credentials = if private {
                 Some(Credentials::from_env(cli.venue)?)
             } else {
@@ -686,12 +711,14 @@ fn run_cli(cli: Cli) -> Result<()> {
             };
             let requested_ms = now_ms()?;
             let started = Instant::now();
-            let r = client.query(
+            let r = client.query_with_time_range(
                 *query,
                 &cli.symbol,
                 credentials.as_ref(),
                 requested_ms,
                 client_id.as_deref(),
+                *start_time_ms,
+                *end_time_ms,
             )?;
             let received_ms = now_ms()?;
             let elapsed_ns = u64::try_from(started.elapsed().as_nanos())
@@ -705,11 +732,16 @@ fn run_cli(cli: Cli) -> Result<()> {
                 && !payload["code"].as_i64().is_some_and(|code| code < 0);
             let normalized = match (accepted, query, money_decimals) {
                 (true, Query::Commission, _) => {
-                    let (maker, taker) = exchange_connectors::fees::commission_for_symbol(&cli.symbol, &r.body)?;
+                    let (maker, taker) =
+                        exchange_connectors::fees::commission_for_symbol(&cli.symbol, &r.body)?;
                     Some(serde_json::json!({"maker_fee_millibp":maker, "taker_fee_millibp":taker}))
                 }
                 (true, Query::LeverageBracket, Some(scale)) => {
-                    let tiers = exchange_connectors::reconcile::brackets_for_symbol(&cli.symbol, *scale, &r.body)?;
+                    let tiers = exchange_connectors::reconcile::brackets_for_symbol(
+                        &cli.symbol,
+                        *scale,
+                        &r.body,
+                    )?;
                     Some(serde_json::json!({"money_decimals":scale, "maintenance":tiers}))
                 }
                 _ => None,
@@ -801,7 +833,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             let report = exchange_connectors::learning_store::compact(dir)?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::HandoffCoreAudit { config, audit_archive, release_local_copies } => {
+        Mode::HandoffCoreAudit {
+            config,
+            audit_archive,
+            release_local_copies,
+        } => {
             use exchange_connectors::daemon;
             let config = daemon::load(config, cli.maximum_bytes)?;
             config.validate()?;
@@ -809,17 +845,28 @@ fn run_cli(cli: Cli) -> Result<()> {
                 || config.binding.environment != cli.environment
                 || config.binding.contract.identity.instrument != cli.symbol
             {
-                return Err("Core audit handoff scope differs from the service configuration".into());
+                return Err(
+                    "Core audit handoff scope differs from the service configuration".into(),
+                );
             }
             let report = daemon::handoff_core_audit(&config, audit_archive, *release_local_copies)?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::OperatingReport { wal, audit_archive, opening_sequence, closing_sequence } => {
+        Mode::OperatingReport {
+            wal,
+            audit_archive,
+            opening_sequence,
+            closing_sequence,
+        } => {
             if cli.environment != Environment::Live {
                 return Err("operating report requires a live account scope".into());
             }
             let report = exchange_connectors::action_evidence::operating::run(
-                wal, cli.maximum_bytes, *opening_sequence, *closing_sequence, &cli.symbol,
+                wal,
+                cli.maximum_bytes,
+                *opening_sequence,
+                *closing_sequence,
+                &cli.symbol,
                 audit_archive.as_deref(),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)

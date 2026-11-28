@@ -66,10 +66,18 @@ pub(crate) fn text(v: &Value) -> Result<String> {
         _ => Err("missing private identifier".into()),
     }
 }
-pub(crate) fn reported_fee(amount: &Value, asset: Option<&str>, binding: &Binding) -> (Option<i128>, i128) {
+pub(crate) fn reported_fee(
+    amount: &Value,
+    asset: Option<&str>,
+    binding: &Binding,
+) -> (Option<i128>, i128) {
     let amount = text(amount).ok();
-    crate::fees::reported(amount.as_deref(), asset, &binding.contract.identity.settlement_currency,
-        binding.contract.money_decimals)
+    crate::fees::reported(
+        amount.as_deref(),
+        asset,
+        &binding.contract.identity.settlement_currency,
+        binding.contract.money_decimals,
+    )
 }
 /// Documented Binance user-data events that carry no fill: recorded as
 /// evidence with no facts; `Session::private` decides what each one latches
@@ -92,6 +100,15 @@ pub const BINANCE_RECORDED_EVENTS: &[&str] = &[
     "GRID_UPDATE",
     "ALGO_UPDATE",
 ];
+pub(crate) fn is_foreign_trade_event(raw: &Value, target_symbol: &str) -> bool {
+    let value = raw.get("data").unwrap_or(raw);
+    let symbol = match value["e"].as_str() {
+        Some("ORDER_TRADE_UPDATE") => value["o"]["s"].as_str(),
+        Some("TRADE_LITE") => value["s"].as_str(),
+        _ => None,
+    };
+    symbol.is_some_and(|symbol| symbol != target_symbol)
+}
 pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     binding.validate()?;
     let root: Value = serde_json::from_slice(raw).map_err(|_| "invalid private JSON")?;
@@ -101,12 +118,18 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     let h = hash(raw);
     let u = binding.contract.units();
     let v = root.get("data").unwrap_or(&root);
+    if is_foreign_trade_event(&root, &binding.contract.identity.instrument) {
+        return Ok(PrivateEvidence {
+            fills,
+            orders,
+            removed,
+            raw: root,
+            evidence_hash: h,
+        });
+    }
     if v["e"] == "ORDER_TRADE_UPDATE" {
         let o = &v["o"];
         let symbol = text(&o["s"])?;
-        if symbol != binding.contract.identity.instrument {
-            return Err("foreign private symbol".into());
-        }
         if o["ps"].as_str() != Some("BOTH") {
             return Err("private order outside one-way position mode".into());
         }
@@ -163,9 +186,6 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
         // once). It proves nothing about the order's state.
         // https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Trade-Lite
         let symbol = text(&v["s"])?;
-        if symbol != binding.contract.identity.instrument {
-            return Err("foreign private symbol".into());
-        }
         fills.push(Fill {
             external_id: text(&v["t"])?,
             client_id: v["c"].as_str().map(str::to_owned),
@@ -211,11 +231,21 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
 }
 /// Core trade id for a venue execution; stable across stream and history.
 pub fn trade_identity(binding: &Binding, symbol: &str, external_id: &str) -> Result<(u64, String)> {
-    scoped_trade_identity(binding.venue, binding.environment, &binding.contract.identity.account, symbol, external_id)
+    scoped_trade_identity(
+        binding.venue,
+        binding.environment,
+        &binding.contract.identity.account,
+        symbol,
+        external_id,
+    )
 }
 
 pub(crate) fn scoped_trade_identity(
-    venue: crate::Venue, environment: crate::Environment, account: &str, symbol: &str, external_id: &str,
+    venue: crate::Venue,
+    environment: crate::Environment,
+    account: &str,
+    symbol: &str,
+    external_id: &str,
 ) -> Result<(u64, String)> {
     let identity = serde_json::to_string(&(venue, environment, account, symbol, external_id))
         .map_err(|e| e.to_string())?;
@@ -265,7 +295,11 @@ impl FillRegistry {
                 return Err("unknown managed order; reconciliation required".into());
             }
             let (trade_id, identity) = trade_identity(binding, &f.symbol, &f.external_id)?;
-            match self.ids.get(&trade_id).or_else(|| new_identities.get(&trade_id)) {
+            match self
+                .ids
+                .get(&trade_id)
+                .or_else(|| new_identities.get(&trade_id))
+            {
                 Some(old) if old != &identity => {
                     return Err("external fill identity collision".into());
                 }
@@ -300,5 +334,31 @@ impl FillRegistry {
         for (id, identity) in new_identities {
             self.ids.insert(id, identity);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_foreign_trade_event;
+    use serde_json::json;
+
+    #[test]
+    fn foreign_trade_events_are_separated_from_the_target_contract_ledger() {
+        assert!(is_foreign_trade_event(
+            &json!({"e":"TRADE_LITE", "s":"BTCUSDT"}),
+            "BTCUSDC"
+        ));
+        assert!(is_foreign_trade_event(
+            &json!({"e":"ORDER_TRADE_UPDATE", "o":{"s":"BTCUSDT"}}),
+            "BTCUSDC"
+        ));
+        assert!(is_foreign_trade_event(
+            &json!({"data":{"e":"TRADE_LITE", "s":"BTCUSDT"}}),
+            "BTCUSDC"
+        ));
+        assert!(!is_foreign_trade_event(
+            &json!({"e":"TRADE_LITE", "s":"BTCUSDC"}),
+            "BTCUSDC"
+        ));
     }
 }

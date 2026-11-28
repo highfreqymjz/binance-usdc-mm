@@ -819,7 +819,10 @@ impl PendingCommandIndex {
 
     fn insert(&mut self, command_id: u64, order_id: u64) {
         self.ids.insert(command_id);
-        self.by_order.entry(order_id).or_default().insert(command_id);
+        self.by_order
+            .entry(order_id)
+            .or_default()
+            .insert(command_id);
     }
 
     fn remove(&mut self, command_id: u64, order_id: u64) {
@@ -1471,9 +1474,7 @@ impl State {
             }
             JointObservation::Private { .. } => Some("private-fill".into()),
             JointObservation::Reconciliation { .. } => Some("reconciled-execution".into()),
-            JointObservation::SettledFunding { .. } => {
-                Some("funding-settlement".into())
-            }
+            JointObservation::SettledFunding { .. } => Some("funding-settlement".into()),
             JointObservation::NoMessage { .. } | JointObservation::Side { .. } => None,
         };
         let operator_error = transition
@@ -1532,16 +1533,22 @@ impl State {
         if self.retained_continuous.is_none()
             && let (Some(artifact), Some(joint)) = (&self.continuous, &self.continuous_joint)
         {
-            let core_sequence = self.continuous_sources.as_ref()
+            let core_sequence = self
+                .continuous_sources
+                .as_ref()
                 .map_or(self.sequence, |sources| sources.core_sequence);
             let hypotheses = &artifact.model.hypotheses;
             self.retained_continuous = Some(ExecutionPosterior {
                 artifact_sha256: artifact.identity()?.0,
-                execution_coordinates: hypotheses.iter()
+                execution_coordinates: hypotheses
+                    .iter()
                     .map(|hypothesis| hypothesis.execution_coordinate_sha256.clone())
                     .collect::<Option<Vec<_>>>()
                     .unwrap_or_default(),
-                hypotheses: hypotheses.iter().map(|hypothesis| hypothesis.id.clone()).collect(),
+                hypotheses: hypotheses
+                    .iter()
+                    .map(|hypothesis| hypothesis.id.clone())
+                    .collect(),
                 probabilities: hypothesis_marginal(joint, hypotheses.len())?,
                 core_sequence,
             });
@@ -1713,13 +1720,15 @@ impl State {
         Ok(health)
     }
     pub(crate) fn committed_operating_opening(&self, now_ns: u64) -> Option<&OperatingOpening> {
-        self.operating_opening.as_ref().filter(|cut| {
-            cut.completed_ns <= now_ns && cut.wal_anchor.is_some()
-        })
+        self.operating_opening
+            .as_ref()
+            .filter(|cut| cut.completed_ns <= now_ns && cut.wal_anchor.is_some())
     }
     pub(crate) fn committed_operating_opening_sha256(&self, now_ns: u64) -> Result<Option<String>> {
         self.committed_operating_opening(now_ns)
-            .map(|opening| crate::joint::controller::fingerprint(&("operating-opening-v1", opening)))
+            .map(|opening| {
+                crate::joint::controller::fingerprint(&("operating-opening-v1", opening))
+            })
             .transpose()
     }
     /// Booked prefix wealth change since the authorized opening. Modelled
@@ -1732,18 +1741,23 @@ impl State {
             return Ok(None);
         };
         let money_decimals = self.config.contract.money_decimals;
-        let current = if self.ledger.position == 0 {
-            self.ledger.exact_trading_cash_ratio(money_decimals)?.0
-        } else {
-            let Some(mark) = self.official_mark.as_ref().filter(|mark| {
-                mark.price_atoms == health.mark_price && mark.receive_ns <= now_ns
-            }) else {
-                return Ok(None);
+        let current =
+            if self.ledger.position == 0 {
+                self.ledger.exact_trading_cash_ratio(money_decimals)?.0
+            } else {
+                let Some(mark) = self.official_mark.as_ref().filter(|mark| {
+                    mark.price_atoms == health.mark_price && mark.receive_ns <= now_ns
+                }) else {
+                    return Ok(None);
+                };
+                self.ledger
+                    .exact_trading_wealth(mark.price_atoms, money_decimals)?
             };
-            self.ledger.exact_trading_wealth(mark.price_atoms, money_decimals)?
-        };
-        Ok(Some(current.checked_sub(opening.trading_cash_18)
-            .ok_or("booked operating wealth change overflow")?))
+        Ok(Some(
+            current
+                .checked_sub(opening.trading_cash_18)
+                .ok_or("booked operating wealth change overflow")?,
+        ))
     }
     /// Whether a public-only Core may value a hypothetical action: no
     /// emergency and no latched halt other than the reconciliation it can
@@ -1786,8 +1800,14 @@ impl State {
         delivered: &Delivered,
         observation_only: bool,
     ) -> Result<()> {
-        let artifact = self.continuous.as_ref().ok_or("economic result lacks an installed release")?;
-        let posterior = self.continuous_joint.as_ref().ok_or("economic result lacks an installed posterior")?;
+        let artifact = self
+            .continuous
+            .as_ref()
+            .ok_or("economic result lacks an installed release")?;
+        let posterior = self
+            .continuous_joint
+            .as_ref()
+            .ok_or("economic result lacks an installed posterior")?;
         self.check_delivered(delivered, proposal.now_ns)?;
         self.check_assessment_scope(artifact, proposal, true)?;
         let adds_risk = crate::joint::qvi_runtime::Artifact::adds_risk(&proposal.plan);
@@ -1801,13 +1821,16 @@ impl State {
             || proposal.engine_sequence != self.sequence
             || proposal.now_ns != delivered.received_ns
             || proposal.decision.time != delivered.time
-            || proposal.readiness.posterior_hash != crate::joint::controller::fingerprint(posterior)?
+            || proposal.readiness.posterior_hash
+                != crate::joint::controller::fingerprint(posterior)?
             || proposal.readiness.fact_watermark_hash != self.feedback_fact_watermark_hash()?
-            || proposal.readiness.authorization_hash != crate::joint::qvi_runtime::feedback_authorization_hash(self)?
+            || proposal.readiness.authorization_hash
+                != crate::joint::qvi_runtime::feedback_authorization_hash(self)?
             || artifact.model_deadline_ns(proposal.decision.next_review)? <= proposal.now_ns
-            || observation_only && (!proposal.decision.unidentified
-                || proposal.readiness.identification
-                || proposal.readiness.admits_send())
+            || observation_only
+                && (!proposal.decision.unidentified
+                    || proposal.readiness.identification
+                    || proposal.readiness.admits_send())
         {
             return Err("economic proposal does not bind the evaluated Trader state".into());
         }
@@ -1815,7 +1838,10 @@ impl State {
             && (comparison.operating_opening_sha256
                 != self.committed_operating_opening_sha256(proposal.now_ns)?
                 || comparison.booked_operating_wealth_change_18
-                    != self.booked_operating_wealth_change_18(proposal.now_ns).ok().flatten())
+                    != self
+                        .booked_operating_wealth_change_18(proposal.now_ns)
+                        .ok()
+                        .flatten())
         {
             return Err("economic proposal differs from the committed operating cut".into());
         }
@@ -2023,8 +2049,11 @@ impl State {
     /// (`conditional_public_reference`), not the equity itself.
     pub fn conditional_public_account(&self) -> bool {
         let caps = &self.config.contract.capabilities;
-        !(caps.post_only || caps.cancel || caps.amend_loses_priority
-            || caps.reduce_only_limit || caps.reduce_only_market)
+        !(caps.post_only
+            || caps.cancel
+            || caps.amend_loses_priority
+            || caps.reduce_only_limit
+            || caps.reduce_only_market)
             && self.health.is_none()
             && self.safety.health.is_none()
     }
@@ -2217,8 +2246,10 @@ impl State {
         if active.len() > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
         }
-        let (low, high) =
-            crate::orders::exposure_of(self.ledger.position, active.map(|(_, order)| &order.order))?;
+        let (low, high) = crate::orders::exposure_of(
+            self.ledger.position,
+            active.map(|(_, order)| &order.order),
+        )?;
         self.config.mandate.exposure(low, high)?;
         self.exit_depth_gate(low, high, mark)?;
         // Gross: |position| plus every remaining order on both sides.
@@ -2273,7 +2304,8 @@ impl State {
         }
         let health = self.marked(self.reconciled(now)?)?;
         let margin = self.funded_margin(&health, now)?;
-        let worst_price = self.active_orders()
+        let worst_price = self
+            .active_orders()
             .map(|(_, order)| order.price)
             .fold(health.mark_price, i64::max);
         Ok(Some((margin, worst_price)))
@@ -2446,7 +2478,9 @@ impl State {
                 .filter(|i| i.status == CommandStatus::Abandoned)
                 .map(|i| i.resolved_evidence.clone().unwrap_or_default())
         }) {
-            return Err(format!("control plan contains an illegal execution prefix: {reason}").into());
+            return Err(
+                format!("control plan contains an illegal execution prefix: {reason}").into(),
+            );
         }
         Ok(())
     }
@@ -2454,7 +2488,8 @@ impl State {
         self.activate_ready_prefix(now, None)
     }
     fn activate_ready_prefix(&mut self, now: u64, valuation_plan: Option<&Plan>) -> Result<()> {
-        let ids: Vec<_> = self.pending_commands()
+        let ids: Vec<_> = self
+            .pending_commands()
             .filter(|(_, intent)| intent.status == CommandStatus::Waiting)
             .map(|(id, _)| id)
             .collect();
@@ -2630,10 +2665,9 @@ impl State {
             return Ok(None);
         }
         let kernel_version = artifact.current_joint_kernel_version()?;
-        record.operator_error.control_value_budget(
-            &kernel_version,
-            record.support_projection,
-        )
+        record
+            .operator_error
+            .control_value_budget(&kernel_version, record.support_projection)
     }
 
     /// Qualification for consumers whose payoff has no error transport.
@@ -2810,19 +2844,34 @@ impl State {
             .and_then(|a| a.action_support.as_ref())
             .ok_or("OutOfDomain: the release declares no action support domain")?;
         let (kind, order_id, side, price, lots) = match action {
-            Action::Post { key, side, price, lots } => {
-                ("post", key.id, i64::from(*side), *price, *lots)
-            }
-            Action::Amend { key, price, total_lots, .. } => (
+            Action::Post {
+                key,
+                side,
+                price,
+                lots,
+            } => ("post", key.id, i64::from(*side), *price, *lots),
+            Action::Amend {
+                key,
+                price,
+                total_lots,
+                ..
+            } => (
                 "amend",
                 key.id,
-                self.orders.get(&key.id).ok_or("unknown amend order")?.order.side,
+                self.orders
+                    .get(&key.id)
+                    .ok_or("unknown amend order")?
+                    .order
+                    .side,
                 *price,
                 *total_lots,
             ),
             _ => return Ok(()),
         };
-        if !manifest.kinds.iter().any(|k| k == kind) || lots <= 0 || lots > manifest.maximum_order_lots {
+        if !manifest.kinds.iter().any(|k| k == kind)
+            || lots <= 0
+            || lots > manifest.maximum_order_lots
+        {
             return Err(format!(
                 "OutOfDomain: {kind} of {lots} lots outside the action support"
             ));
@@ -2846,32 +2895,49 @@ impl State {
             let mut reaches_level = managed.price == atoms;
             if !reaches_level
                 && atoms < managed.price
-                && matches!(managed.order.pending, Pending::Amend { .. } | Pending::UnknownAmend { .. })
+                && matches!(
+                    managed.order.pending,
+                    Pending::Amend { .. } | Pending::UnknownAmend { .. }
+                )
             {
                 // The stored price is a margin bound during an amendment.
                 // The original and requested prices may each still be live.
-                let (previous_price, requested_ticks) = self.pending_commands_for_order(id)
+                let (previous_price, requested_ticks) = self
+                    .pending_commands_for_order(id)
                     .find_map(|(_, intent)| match &intent.command.action {
                         Action::Amend { key, price, .. }
-                            if key.id == id && matches!(
-                                intent.status,
-                                CommandStatus::Prepared | CommandStatus::Attempted | CommandStatus::Unknown
-                            ) => Some((intent.previous_price, *price)),
+                            if key.id == id
+                                && matches!(
+                                    intent.status,
+                                    CommandStatus::Prepared
+                                        | CommandStatus::Attempted
+                                        | CommandStatus::Unknown
+                                ) =>
+                        {
+                            Some((intent.previous_price, *price))
+                        }
                         _ => None,
                     })
                     .ok_or("OutOfDomain: unresolved amendment has no price evidence")?;
-                let next_price = requested_ticks.checked_mul(units.tick).ok_or("amend price overflow")?;
+                let next_price = requested_ticks
+                    .checked_mul(units.tick)
+                    .ok_or("amend price overflow")?;
                 reaches_level = previous_price == Some(atoms) || next_price == atoms;
             }
             if reaches_level {
                 let quantity = managed.order.remaining_bound();
-                total_own = total_own.checked_add(i128::from(quantity)).ok_or("level quantity overflow")?;
+                total_own = total_own
+                    .checked_add(i128::from(quantity))
+                    .ok_or("level quantity overflow")?;
                 if id == order_id {
                     target_at_level = quantity;
                 }
             }
         }
-        let already_filled = self.orders.get(&order_id).map_or(0, |order| order.order.filled);
+        let already_filled = self
+            .orders
+            .get(&order_id)
+            .map_or(0, |order| order.order.filled);
         let requested_remaining = requested.saturating_sub(already_filled).max(0);
         let projected_own = total_own
             .checked_add(i128::from((requested_remaining - target_at_level).max(0)))
@@ -2928,15 +2994,25 @@ impl State {
             .ok_or("missing canonical ask")?
             .0;
         let source = crate::input::PublicStream::BookTicker.source();
-        let ttl_ns = self.config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
+        let ttl_ns = self
+            .config
+            .safety_policy
+            .health_ttl_ms
+            .checked_mul(1_000_000)
             .ok_or("public health TTL overflow")?;
-        let (bid, ask) = self.last_ticker.as_ref().filter(|ticker| {
-            ticker.receive_ns >= self.book.receive_ns
-                && now_ns.checked_sub(ticker.receive_ns).is_some_and(|age| age < ttl_ns)
-                && self.public_sources.get(source).is_some_and(|cursor| {
-                    !cursor.identified_gap() && cursor.last_receive_ns == ticker.receive_ns
-                })
-        }).map_or((depth_bid, depth_ask), |ticker| (ticker.bid, ticker.ask));
+        let (bid, ask) = self
+            .last_ticker
+            .as_ref()
+            .filter(|ticker| {
+                ticker.receive_ns >= self.book.receive_ns
+                    && now_ns
+                        .checked_sub(ticker.receive_ns)
+                        .is_some_and(|age| age < ttl_ns)
+                    && self.public_sources.get(source).is_some_and(|cursor| {
+                        !cursor.identified_gap() && cursor.last_receive_ns == ticker.receive_ns
+                    })
+            })
+            .map_or((depth_bid, depth_ask), |ticker| (ticker.bid, ticker.ask));
         if bid >= ask || (side > 0 && price >= ask) || (side < 0 && price <= bid) {
             return Err("post-only quote at or through opposite touch".into());
         }
@@ -2957,8 +3033,7 @@ impl State {
                 // Valuation uses the released execution law on a detached
                 // preview. Transport capabilities belong to live activation.
                 if (!hypothetical && !caps.post_only)
-                    || self.active_orders().len()
-                        >= self.config.maximum_orders
+                    || self.active_orders().len() >= self.config.maximum_orders
                     || self.orders.contains_key(&key.id)
                 {
                     return Err("unsupported post or reused order identity".into());
@@ -3190,21 +3265,39 @@ impl State {
         Ok(())
     }
     fn check_live_operating_commitment(&self, intent: &Intent, now_ns: u64) -> Result<()> {
-        if !matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. }) {
+        if !matches!(
+            intent.command.action,
+            Action::Post { .. } | Action::Amend { .. }
+        ) {
             return Ok(());
         }
-        if !intent.decision_certificate.as_ref().is_some_and(|certificate| certificate.identification) {
+        if !intent
+            .decision_certificate
+            .as_ref()
+            .is_some_and(|certificate| certificate.identification)
+        {
             return Err(crate::joint::qvi_runtime::OPERATING_PROFIT_UNVERIFIED.into());
         }
-        let scope = self.config.mandate.identification.as_ref()
+        let scope = self
+            .config
+            .mandate
+            .identification
+            .as_ref()
             .ok_or("identification order lacks independent authorization")?;
         let id = format!("identification:{}", intent.command.id);
         if !matches!(intent.command.action, Action::Post { .. })
             || now_ns >= scope.expires_ns
-            || !self.safety.identification_cycles.get(&id).is_some_and(|cycle| cycle.0 == intent.command.id)
+            || !self
+                .safety
+                .identification_cycles
+                .get(&id)
+                .is_some_and(|cycle| cycle.0 == intent.command.id)
             || !self.safety.reservations.contains_key(&id)
         {
-            return Err("identification order lacks an active scope and committed experiment reserve".into());
+            return Err(
+                "identification order lacks an active scope and committed experiment reserve"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -3219,11 +3312,17 @@ impl State {
     /// when the plan is funded by the identification budget.
     pub fn feedback_send_deadline_ns(&self, id: u64) -> Result<u64> {
         let deadline = self.feedback_review_deadline_ns(id)?;
-        let certificate = self.commands.get(&id)
+        let certificate = self
+            .commands
+            .get(&id)
             .and_then(|intent| intent.decision_certificate.as_ref())
             .ok_or("missing Maker certificate")?;
         if certificate.identification {
-            let scope = self.config.mandate.identification.as_ref()
+            let scope = self
+                .config
+                .mandate
+                .identification
+                .as_ref()
                 .ok_or("identification order lacks independent authorization")?;
             return Ok(deadline.min(scope.expires_ns));
         }
@@ -3330,14 +3429,21 @@ impl State {
 
     fn unsettled_terminal_ids(&self) -> &imbl::OrdSet<u64> {
         self.unsettled_terminal_ids.get_or_init(|| {
-            self.terminal_reports.iter()
-                .filter_map(|(&id, report)| self.terminal_report_unsettled(id, report).then_some(id))
+            self.terminal_reports
+                .iter()
+                .filter_map(|(&id, report)| {
+                    self.terminal_report_unsettled(id, report).then_some(id)
+                })
                 .collect()
         })
     }
 
-    pub(crate) fn unsettled_terminal_reports(&self) -> impl Iterator<Item = (&u64, &TerminalReport)> + '_ {
-        self.unsettled_terminal_ids().iter().map(|id| (id, &self.terminal_reports[id]))
+    pub(crate) fn unsettled_terminal_reports(
+        &self,
+    ) -> impl Iterator<Item = (&u64, &TerminalReport)> + '_ {
+        self.unsettled_terminal_ids()
+            .iter()
+            .map(|id| (id, &self.terminal_reports[id]))
     }
 
     pub(crate) fn has_unsettled_terminal_reports(&self) -> bool {
@@ -3361,7 +3467,9 @@ impl State {
             || mandate
                 .operating_start_not_before_ns
                 .is_none_or(|start| snapshot.started_ns < start)
-            || mandate.expires_ns.is_none_or(|end| snapshot.completed_ns >= end)
+            || mandate
+                .expires_ns
+                .is_none_or(|end| snapshot.completed_ns >= end)
             || self.adapter_binding.is_none()
             || !snapshot.complete_orders
             || !snapshot.complete_fills
@@ -3373,13 +3481,17 @@ impl State {
             || self.ledger.missing_fees() != 0
             || !self.session_settled()
             || self.venue_sweep.open_algo_orders != Some(0)
-            || self.venue_sweep.algo_checked_ns.is_none_or(|time| {
-                time < snapshot.started_ns || time > snapshot.completed_ns
-            })
+            || self
+                .venue_sweep
+                .algo_checked_ns
+                .is_none_or(|time| time < snapshot.started_ns || time > snapshot.completed_ns)
         {
             return;
         }
-        if let Ok((trading_cash_18, _)) = self.ledger.exact_trading_cash_ratio(snapshot.money_decimals) {
+        if let Ok((trading_cash_18, _)) = self
+            .ledger
+            .exact_trading_cash_ratio(snapshot.money_decimals)
+        {
             self.operating_opening = Some(OperatingOpening {
                 reconciliation_sha256: report.snapshot_hash.clone(),
                 completed_ns: snapshot.completed_ns,
@@ -3405,14 +3517,21 @@ impl State {
             return Err("model epoch retirement requires an inactive or frozen posterior".into());
         }
         if !self.session_settled() {
-            return Err("model epoch retirement requires flat inventory and settled execution".into());
+            return Err(
+                "model epoch retirement requires flat inventory and settled execution".into(),
+            );
         }
         if !self.conditional_public_account()
             && (!self.position_confirmed
-                || self.recovery.as_ref().is_none_or(|report| !report.issues.is_empty())
+                || self
+                    .recovery
+                    .as_ref()
+                    .is_none_or(|report| !report.issues.is_empty())
                 || self.reconciled(now_ns).is_err())
         {
-            return Err("model epoch retirement requires authoritative account reconciliation".into());
+            return Err(
+                "model epoch retirement requires authoritative account reconciliation".into(),
+            );
         }
         Ok(())
     }
@@ -3429,9 +3548,10 @@ impl State {
         if now < self.reduce_retry_ns {
             return Err("reduce_refusal_backoff");
         }
-        if self.pending_commands().any(|(_, intent)| {
-            matches!(intent.command.action, Action::Reduce { .. })
-        }) {
+        if self
+            .pending_commands()
+            .any(|(_, intent)| matches!(intent.command.action, Action::Reduce { .. }))
+        {
             return Err("reduce_in_flight");
         }
         let position = self.ledger.position;
@@ -3656,7 +3776,8 @@ impl State {
     }
     fn active_order_ids(&self) -> &imbl::OrdSet<u64> {
         self.active_order_ids.get_or_init(|| {
-            self.orders.iter()
+            self.orders
+                .iter()
                 .filter_map(|(&id, order)| (!order.order.terminal).then_some(id))
                 .collect()
         })
@@ -3664,14 +3785,20 @@ impl State {
 
     fn refresh_order_indexes(&mut self, id: u64) {
         if let Some(active) = self.active_order_ids.get_mut() {
-            if self.orders.get(&id).is_some_and(|order| !order.order.terminal) {
+            if self
+                .orders
+                .get(&id)
+                .is_some_and(|order| !order.order.terminal)
+            {
                 active.insert(id);
             } else {
                 active.remove(&id);
             }
         }
         if self.unsettled_terminal_ids.get().is_some() {
-            let unsettled = self.terminal_reports.get(&id)
+            let unsettled = self
+                .terminal_reports
+                .get(&id)
                 .is_some_and(|report| self.terminal_report_unsettled(id, report));
             if let Some(ids) = self.unsettled_terminal_ids.get_mut() {
                 if unsettled {
@@ -3685,7 +3812,9 @@ impl State {
 
     /// Managed orders that may still execute, in ascending order ID.
     pub fn active_orders(&self) -> impl ExactSizeIterator<Item = (&u64, &ManagedOrder)> + '_ {
-        self.active_order_ids().iter().map(|id| (id, &self.orders[id]))
+        self.active_order_ids()
+            .iter()
+            .map(|id| (id, &self.orders[id]))
     }
 
     fn pending_command_index(&self) -> &PendingCommandIndex {
@@ -3696,8 +3825,10 @@ impl State {
                 index.note_command(id, order_id);
                 if matches!(
                     intent.status,
-                    CommandStatus::Waiting | CommandStatus::Prepared
-                        | CommandStatus::Attempted | CommandStatus::Unknown
+                    CommandStatus::Waiting
+                        | CommandStatus::Prepared
+                        | CommandStatus::Attempted
+                        | CommandStatus::Unknown
                 ) {
                     index.insert(id, order_id);
                 }
@@ -3721,10 +3852,16 @@ impl State {
 
     /// Unresolved commands in ascending command ID order.
     pub fn pending_commands(&self) -> impl Iterator<Item = (u64, &Intent)> + '_ {
-        self.pending_command_index().ids.iter().map(|&id| (id, &self.commands[&id]))
+        self.pending_command_index()
+            .ids
+            .iter()
+            .map(|&id| (id, &self.commands[&id]))
     }
 
-    pub(crate) fn pending_commands_for_order(&self, order_id: u64) -> impl Iterator<Item = (u64, &Intent)> + '_ {
+    pub(crate) fn pending_commands_for_order(
+        &self,
+        order_id: u64,
+    ) -> impl Iterator<Item = (u64, &Intent)> + '_ {
         self.pending_command_index()
             .by_order
             .get(&order_id)
@@ -3736,14 +3873,23 @@ impl State {
     /// Unresolved send attempts for this managed order, ordered by command ID.
     pub fn attempted_commands_for_order(&self, order_id: u64) -> impl Iterator<Item = u64> + '_ {
         self.pending_commands_for_order(order_id)
-            .filter(|(_, intent)| matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown))
+            .filter(|(_, intent)| {
+                matches!(
+                    intent.status,
+                    CommandStatus::Attempted | CommandStatus::Unknown
+                )
+            })
             .map(|(id, _)| id)
     }
 
     /// Active and unknown send attempts in ascending command ID order.
     pub fn outstanding_attempts(&self) -> impl Iterator<Item = (u64, &Intent)> + '_ {
-        self.pending_commands()
-            .filter(|(_, intent)| matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown))
+        self.pending_commands().filter(|(_, intent)| {
+            matches!(
+                intent.status,
+                CommandStatus::Attempted | CommandStatus::Unknown
+            )
+        })
     }
 
     /// Attempts whose acknowledgement deadline elapsed, in command order.
@@ -3836,13 +3982,20 @@ impl State {
         if proposal.artifact_hash != artifact_hash
             || proposal.identity != artifact.model.identity
             || proposal.information_sequence != self.sequence
-            || proposal.account_version != self.health.as_ref().map_or(0, |health| health.facts_version)
+            || proposal.account_version
+                != self
+                    .health
+                    .as_ref()
+                    .map_or(0, |health| health.facts_version)
             || proposal.expires_ns != artifact.expires_ns
             || proposal.feedback_cancel_ttl_ns != self.feedback_cancel_ttl_ns
             || proposal.readiness.artifact_hash != artifact_hash
             || proposal.feedback_candidate_hash()? != proposal.readiness.candidate_hash
         {
-            return Err("economic result differs from its committed model, account, or action identity".into());
+            return Err(
+                "economic result differs from its committed model, account, or action identity"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -3850,7 +4003,12 @@ impl State {
     fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
         self.apply_scoped_assessment(event, joint_frame, false)
     }
-    fn apply_scoped_assessment(&mut self, event: &Event, joint_frame: bool, preassessed: bool) -> Result<()> {
+    fn apply_scoped_assessment(
+        &mut self,
+        event: &Event,
+        joint_frame: bool,
+        preassessed: bool,
+    ) -> Result<()> {
         // A transport ACK/query is not a private-stream observation. Retain
         // the causal posterior before changing the authoritative order FSM.
         // Framed facts are consumed atomically by their actual JointFrame.
@@ -3935,7 +4093,8 @@ impl State {
             let price = mark.price_atoms;
             let contract = &self.config.contract;
             let liquidation_loss = (|| -> Result<i128> {
-                let wealth = self.loss_wealth(self.ledger.trading_wealth(price, contract.money_decimals)?)?;
+                let wealth =
+                    self.loss_wealth(self.ledger.trading_wealth(price, contract.money_decimals)?)?;
                 let loss = self
                     .config
                     .mandate
@@ -4102,7 +4261,12 @@ impl State {
     fn apply_event(&mut self, event: &Event) -> Result<()> {
         self.apply_event_scoped(event, false, false)
     }
-    fn apply_event_scoped(&mut self, event: &Event, joint_frame: bool, preassessed: bool) -> Result<()> {
+    fn apply_event_scoped(
+        &mut self,
+        event: &Event,
+        joint_frame: bool,
+        preassessed: bool,
+    ) -> Result<()> {
         match event {
             Event::Initialize { .. } => return Err("duplicate core initialization".into()),
             Event::RequestExclusiveWindows {
@@ -4526,15 +4690,19 @@ impl State {
                     .source_sequences
                     .get(&frame.source)
                     .is_some_and(|(s, h)| *s == frame.sequence && *h == frame.evidence_hash);
-                let execution_receipt = joint.as_ref().filter(|_| !repeated).map_or(Ok(()), |input| {
-                    frame.validate_joint_execution_receipt(self, &input.observation)
-                });
+                let execution_receipt = joint
+                    .as_ref()
+                    .filter(|_| !repeated)
+                    .map_or(Ok(()), |input| {
+                        frame.validate_joint_execution_receipt(self, &input.observation)
+                    });
                 let previously_booked_funding: Vec<_> = joint
                     .iter()
                     .filter_map(|input| match &input.observation {
-                        crate::joint::belief_qvi::JointObservation::SettledFunding { settlements, .. } => {
-                            Some(settlements)
-                        }
+                        crate::joint::belief_qvi::JointObservation::SettledFunding {
+                            settlements,
+                            ..
+                        } => Some(settlements),
                         _ => None,
                     })
                     .flat_map(|settlements| settlements.keys())
@@ -4566,14 +4734,18 @@ impl State {
                         execution_receipt?;
                         let mut new_funding = None;
                         if let crate::joint::belief_qvi::JointObservation::SettledFunding {
-                            settlements, ..
+                            settlements,
+                            ..
                         } = &input.observation
                         {
                             if settlements.is_empty()
-                                || frame.settled_funding_cash(self.config.contract.money_decimals)?
+                                || frame
+                                    .settled_funding_cash(self.config.contract.money_decimals)?
                                     != *settlements
                             {
-                                return Err("joint funding differs from its canonical cash facts".into());
+                                return Err(
+                                    "joint funding differs from its canonical cash facts".into()
+                                );
                             }
                             if previously_booked_funding.len() == settlements.len() {
                                 return Ok(());
@@ -4611,16 +4783,25 @@ impl State {
                             && self.continuous_state.is_some()
                         {
                             self.apply_scoped(
-                                &Event::ModelUnavailable { reason, now_ns: frame.receive_ns },
+                                &Event::ModelUnavailable {
+                                    reason,
+                                    now_ns: frame.receive_ns,
+                                },
                                 false,
                             )?;
                             return Ok(());
                         }
                         match self.apply_joint_evidence(input, frame.receive_ns) {
-                            Err(reason) if reason == crate::joint::belief_qvi::UNCOVERED_PUBLIC_INTERVAL => {
+                            Err(reason)
+                                if reason
+                                    == crate::joint::belief_qvi::UNCOVERED_PUBLIC_INTERVAL =>
+                            {
                                 unavailable = true;
                                 self.apply_scoped(
-                                    &Event::ModelUnavailable { reason, now_ns: frame.receive_ns },
+                                    &Event::ModelUnavailable {
+                                        reason,
+                                        now_ns: frame.receive_ns,
+                                    },
                                     false,
                                 )
                             }
@@ -5462,7 +5643,10 @@ impl State {
                 if proposal.engine_sequence != self.sequence {
                     return Err("parallel controller or stale readiness assessment".into());
                 }
-                let artifact = self.continuous.as_ref().ok_or("continuous value artifact missing")?;
+                let artifact = self
+                    .continuous
+                    .as_ref()
+                    .ok_or("continuous value artifact missing")?;
                 self.check_assessment_scope(artifact, proposal, preassessed)?;
                 if proposal.readiness.admits_send() {
                     return Err("authorized proposal cannot be recorded as a refusal".into());
@@ -6256,7 +6440,8 @@ impl State {
                     ) {
                         let target = if intent.status == CommandStatus::Prepared {
                             let target = Self::target(&intent.command)?;
-                            let order = self.orders.get_mut(&target).ok_or("missing unsent order")?;
+                            let order =
+                                self.orders.get_mut(&target).ok_or("missing unsent order")?;
                             order.order.reject_command()?;
                             if let Some(price) = intent.previous_price {
                                 order.price = price;
@@ -6344,8 +6529,12 @@ pub struct AssessedDecision {
     event: Event,
 }
 impl AssessedDecision {
-    pub fn admits_send(&self) -> bool { matches!(self.event, Event::ContinuousDecision { .. }) }
-    pub fn compute_deadline(&self) -> bool { matches!(self.event, Event::ContinuousComputeDeadline { .. }) }
+    pub fn admits_send(&self) -> bool {
+        matches!(self.event, Event::ContinuousDecision { .. })
+    }
+    pub fn compute_deadline(&self) -> bool {
+        matches!(self.event, Event::ContinuousComputeDeadline { .. })
+    }
 }
 
 impl State {
@@ -6357,17 +6546,27 @@ impl State {
     ) -> Result<AssessedDecision> {
         let now_ns = delivered.received_ns;
         let result = result.and_then(|proposal| {
-            self.check_economic_proposal(&proposal, &delivered, false).map_err(|reason| {
-                format!("{}: economic Learner could not verify response: {reason}", crate::joint::qvi::COMPUTE_DEADLINE)
-            })?;
+            self.check_economic_proposal(&proposal, &delivered, false)
+                .map_err(|reason| {
+                    format!(
+                        "{}: economic Learner could not verify response: {reason}",
+                        crate::joint::qvi::COMPUTE_DEADLINE
+                    )
+                })?;
             Ok(proposal)
         });
         let event = match result {
             Ok(proposal) => {
                 if proposal.readiness.admits_send() {
-                    Event::ContinuousDecision { proposal: Box::new(proposal), delivered }
+                    Event::ContinuousDecision {
+                        proposal: Box::new(proposal),
+                        delivered,
+                    }
                 } else {
-                    Event::ContinuousAssessment { proposal: Box::new(proposal), delivered }
+                    Event::ContinuousAssessment {
+                        proposal: Box::new(proposal),
+                        delivered,
+                    }
                 }
             }
             Err(reason) if crate::joint::qvi::compute_deadline(&reason) => {
@@ -6376,7 +6575,10 @@ impl State {
             }
             Err(reason) => return Err(reason),
         };
-        Ok(AssessedDecision { snapshot: self, event })
+        Ok(AssessedDecision {
+            snapshot: self,
+            event,
+        })
     }
 }
 /// Incremental refilter of one candidate model from its causal observation prior:
@@ -6452,13 +6654,18 @@ impl Refilter {
 
     pub fn scored_posterior(&self) -> Result<ScoredPosterior> {
         let state = self.filter.as_ref().ok_or("candidate prior unavailable")?;
-        let materialized = state.continuous.as_ref().ok_or("missing candidate artifact")?;
+        let materialized = state
+            .continuous
+            .as_ref()
+            .ok_or("missing candidate artifact")?;
         let base_states = self.artifact.catalog_states()?;
         let states = materialized.catalog_states()?;
         if !states.starts_with(base_states) {
             return Err("candidate frontier changes released execution addresses".into());
         }
-        let frontier_builds = materialized.lineage.as_ref()
+        let frontier_builds = materialized
+            .lineage
+            .as_ref()
             .map_or_else(Vec::new, |lineage| lineage.builds.clone());
         Ok(ScoredPosterior {
             artifact: self.artifact_hash()?,
@@ -6517,8 +6724,12 @@ impl Refilter {
         let mut artifact = self.artifact.clone();
         let mut consumed = 0_usize;
         for build in &result.frontier_builds {
-            let end = consumed.checked_add(build.appended).ok_or("scored frontier size overflow")?;
-            let states = result.appended_states.get(consumed..end)
+            let end = consumed
+                .checked_add(build.appended)
+                .ok_or("scored frontier size overflow")?;
+            let states = result
+                .appended_states
+                .get(consumed..end)
                 .ok_or("scored frontier batch exceeds its execution states")?;
             artifact = artifact.extend_frontier(&build.compiled, states)?;
             if artifact.catalog_states()?.get(base_len..) != Some(&result.appended_states[..end]) {
@@ -6531,7 +6742,10 @@ impl Refilter {
         }
         artifact.check_joint_value_support(&result.joint)?;
         let projected = artifact.model.known_projection(&result.joint)?;
-        if !artifact.model.modes.get(projected.mode)
+        if !artifact
+            .model
+            .modes
+            .get(projected.mode)
             .is_some_and(|mode| mode.flows.iter().any(|flow| flow.id == result.flow))
         {
             return Err("scored posterior flow absent from its compiled row".into());
@@ -7199,8 +7413,18 @@ impl Replay {
         let event = unwire(before.as_ref(), &record.payload).map_err(|e| self.refuse(e))?;
         self.apply_decoded(record, &event)?;
         if let Some(before) = before.as_ref() {
-            let after = self.state.as_ref().ok_or("core journal missing initialization")?;
-            visit(record.sequence, reader.head().1, reader.position(), before, &event, after)?;
+            let after = self
+                .state
+                .as_ref()
+                .ok_or("core journal missing initialization")?;
+            visit(
+                record.sequence,
+                reader.head().1,
+                reader.read_position(),
+                before,
+                &event,
+                after,
+            )?;
         }
         Ok(())
     }
@@ -7217,7 +7441,13 @@ impl Replay {
                 serde_json::Value::Null
             };
             match (&mut self.state, event) {
-                (None, Event::Initialize { state_version, config }) => {
+                (
+                    None,
+                    Event::Initialize {
+                        state_version,
+                        config,
+                    },
+                ) => {
                     if *state_version != STATE_VERSION {
                         return Err(format!(
                             "core journal state version {state_version}; expected {STATE_VERSION}"
@@ -7225,7 +7455,10 @@ impl Replay {
                     }
                     self.state = Some(State::new((**config).clone())?)
                 }
-                (Some(state), Event::ContinuousDecision { .. } | Event::ContinuousAssessment { .. }) => {
+                (
+                    Some(state),
+                    Event::ContinuousDecision { .. } | Event::ContinuousAssessment { .. },
+                ) => {
                     // The verified journal contains the result checked when
                     // committed. Recover its effect without solving again.
                     state.apply_scoped_assessment(event, false, true)?;
@@ -7333,7 +7566,7 @@ impl Engine {
                 return Err("learning cursor does not belong to the canonical WAL chain".into());
             }
             Self::verify_pending_markouts(&reconstructed, pending)?;
-            verified_cursor = Some((audit.resume_at(cut), audit_reader.position(), cut));
+            verified_cursor = Some((audit.resume_at(cut), audit_reader.read_position(), cut));
         }
         while let Some(row) = audit_reader.next() {
             let row = row?;
@@ -7388,7 +7621,7 @@ impl Engine {
                 }
                 Self::verify_pending_markouts(&reconstructed, pending)?;
                 let cut = (row.sequence, hash);
-                verified_cursor = Some((audit.resume_at(cut), audit_reader.position(), cut));
+                verified_cursor = Some((audit.resume_at(cut), audit_reader.read_position(), cut));
             }
         }
         if (from.is_some() && verified_cursor.is_none())
@@ -7433,13 +7666,19 @@ impl Engine {
             {
                 return Err("verified checkpoint lost its current learning anchor".into());
             }
-            let learning = checkpoint.header.learning.take().ok_or("missing learning anchor")?;
+            let learning = checkpoint
+                .header
+                .learning
+                .take()
+                .ok_or("missing learning anchor")?;
             let cut = (checkpoint.header.sequence, checkpoint.chain_hash()?);
             Some((Replay::from(checkpoint)?, learning, cut))
         } else {
             None
         };
-        let bookmark = anchor.as_ref().map(|(_, learning, cut)| (learning.position, *cut));
+        let bookmark = anchor
+            .as_ref()
+            .map(|(_, learning, cut)| (learning.position, *cut));
         let open = || {
             if let Some((position, cut)) = bookmark {
                 Journal::reader_after_position(path, maximum, position, cut)
@@ -7453,7 +7692,12 @@ impl Engine {
             None => (Replay::scratch(), Vec::new()),
         };
         let verified_cursor = Self::audit_learning_recovery(
-            &mut audit_reader, audit, reconstructed, from, &pending, Some(head),
+            &mut audit_reader,
+            audit,
+            reconstructed,
+            from,
+            &pending,
+            Some(head),
         )?;
         if verified_cursor
             .as_ref()
@@ -7482,21 +7726,23 @@ impl Engine {
             replay.validate_next(&row)?;
             let event = unwire(before.as_ref(), &row.payload)?;
             replay.apply_decoded(&row, &event)?;
-            let records = if let (Some(before), Some(after)) = (before.as_ref(), replay.state.as_ref())
-            {
-                crate::learning::records_remembering(
-                    before,
-                    &event,
-                    after,
-                    &mut pending,
-                    row.sequence,
-                    &mut predictor,
-                )
-            } else {
-                Vec::new()
-            };
+            let records =
+                if let (Some(before), Some(after)) = (before.as_ref(), replay.state.as_ref()) {
+                    crate::learning::records_remembering(
+                        before,
+                        &event,
+                        after,
+                        &mut pending,
+                        row.sequence,
+                        &mut predictor,
+                    )
+                } else {
+                    Vec::new()
+                };
             if records.iter().any(|r| r["kind"] == "learning_gap") {
-                return Err("canonical evidence cannot establish complete learning coverage".into());
+                return Err(
+                    "canonical evidence cannot establish complete learning coverage".into(),
+                );
             }
             batch_bytes = batch_bytes
                 .checked_add(
@@ -7553,7 +7799,11 @@ impl Engine {
         while let Some(record) = reader.next() {
             let record = record?;
             if record.sequence == 1 {
-                let Event::Initialize { state_version, config } = unwire(None, &record.payload)? else {
+                let Event::Initialize {
+                    state_version,
+                    config,
+                } = unwire(None, &record.payload)?
+                else {
                     return Err("missing Core initialization identity".into());
                 };
                 if state_version != STATE_VERSION {
@@ -7708,7 +7958,7 @@ impl Engine {
         self.update_companion_bytes()?;
         let archive_through = (self.verified.len() >= retained
             && self.verified.iter().all(|verified| verified.learning))
-            .then_some(oldest_sequence.saturating_sub(1).min(archive_through));
+        .then_some(oldest_sequence.saturating_sub(1).min(archive_through));
         let archived = if let Some(limit) = archive_through {
             self.journal.archive_through(limit)
         } else {
@@ -7740,7 +7990,13 @@ impl Engine {
         &self,
         limit: crate::journal::ArchiveLimit,
     ) -> Result<std::result::Result<Vec<crate::journal::Pruned>, String>> {
-        if self.state.config.mandate.operating_start_not_before_ns.is_some() {
+        if self
+            .state
+            .config
+            .mandate
+            .operating_start_not_before_ns
+            .is_some()
+        {
             return Ok(Err(
                 "Core WAL carries operating-period audit evidence pending an independent archive handoff".into(),
             ));
@@ -7800,11 +8056,15 @@ impl Engine {
         verify_consumers: impl FnOnce(u64) -> Result<()>,
     ) -> Result<crate::journal::AuditHandoff> {
         crate::journal::handoff_audit_prefix(
-            path, max_record, destination, release.is_some(),
+            path,
+            max_record,
+            destination,
+            release.is_some(),
             || verify_scope(&Self::inspect_state(path, max_record, TailPolicy::Strict)?),
             |through| {
                 verify_consumers(through)?;
-                let (required, learning_cut, pending) = release.filter(|(count, _, _)| *count > 0)
+                let (required, learning_cut, pending) = release
+                    .filter(|(count, _, _)| *count > 0)
                     .ok_or("Core audit release requires current checkpoints")?;
                 let checkpoints = crate::checkpoint::list(path)?;
                 if checkpoints.len() < required {
@@ -7815,19 +8075,32 @@ impl Engine {
                 }
                 for (sequence, file) in checkpoints.into_iter().take(required) {
                     if sequence <= through || sequence > learning_cut.0 {
-                        return Err("Core checkpoint falls outside the retained learning range".into());
+                        return Err(
+                            "Core checkpoint falls outside the retained learning range".into()
+                        );
                     }
                     let mut checkpoint = crate::checkpoint::load(&file)?;
-                    if checkpoint.header.sequence != sequence || !checkpoint.header.has_current_learning() {
+                    if checkpoint.header.sequence != sequence
+                        || !checkpoint.header.has_current_learning()
+                    {
                         return Err("Core audit release requires current learning anchors".into());
                     }
-                    let learning = checkpoint.header.learning.take()
+                    let learning = checkpoint
+                        .header
+                        .learning
+                        .take()
                         .ok_or("Core checkpoint is missing its learning anchor")?;
                     let cut = (sequence, checkpoint.chain_hash()?);
                     let replay = Replay::from(checkpoint)?;
-                    let mut reader = Journal::reader_after_position(path, max_record, learning.position, cut)?;
+                    let mut reader =
+                        Journal::reader_after_position(path, max_record, learning.position, cut)?;
                     Self::audit_learning_recovery(
-                        &mut reader, replay, learning.pending, Some(learning_cut), pending, None,
+                        &mut reader,
+                        replay,
+                        learning.pending,
+                        Some(learning_cut),
+                        pending,
+                        None,
                     )?;
                 }
                 Ok(())
@@ -7969,7 +8242,10 @@ impl Engine {
             likelihood: filter.continuous_likelihood.clone(),
         };
         // Install the candidate with the frontier rows reached by the refilter.
-        let materialized = filter.continuous.as_deref().ok_or("refilter lost its artifact")?;
+        let materialized = filter
+            .continuous
+            .as_deref()
+            .ok_or("refilter lost its artifact")?;
         if materialized.identity()? != artifact.identity()? {
             return Err("refilter grew another release".into());
         }
@@ -8134,11 +8410,18 @@ impl Engine {
     }
     fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
         check_refilter_boundary(&event, self.journal.head().0)?;
-        if let Event::EvidenceApplied { frame, joint: Some(_), .. } = &event
+        if let Event::EvidenceApplied {
+            frame,
+            joint: Some(_),
+            ..
+        } = &event
             && !frame.continuous_trade_time_qualified(self.state.last_public_trade.as_ref())
             && !self.state.public_duplicate(frame)?
         {
-            return Err("new aggregate trade joint evidence requires a qualified continuous receive time".into());
+            return Err(
+                "new aggregate trade joint evidence requires a qualified continuous receive time"
+                    .into(),
+            );
         }
         if let Event::JointEvidence { observation, .. } = &event
             && !matches!(
@@ -8148,10 +8431,13 @@ impl Engine {
         {
             return Err("new received observations require an authoritative evidence frame".into());
         }
-        if let Event::Attempt { command_id, now_ns, .. } = &event
+        if let Event::Attempt {
+            command_id, now_ns, ..
+        } = &event
             && let Some(intent) = self.state.commands.get(command_id)
         {
-            self.state.check_live_operating_commitment(intent, *now_ns)?;
+            self.state
+                .check_live_operating_commitment(intent, *now_ns)?;
         }
         let mut next = self.state.as_ref().clone();
         if let Some(snapshot) = assessed {
@@ -8285,18 +8571,32 @@ impl Engine {
         if !Arc::ptr_eq(&assessment.snapshot, &self.state) {
             return Ok(false);
         }
-        let next_command_id = self.state.commands.keys().next_back().copied().unwrap_or(0)
-            .checked_add(1).ok_or("command id overflow")?;
+        let next_command_id = self
+            .state
+            .commands
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("command id overflow")?;
         if now_ns < self.state.clock_ns
             || now_ns >= self.state.risk_send_deadline_ns()?
-            || !matches!(self.next_work(now_ns, next_command_id)?, Work::DecideContinuous { .. })
+            || !matches!(
+                self.next_work(now_ns, next_command_id)?,
+                Work::DecideContinuous { .. }
+            )
         {
             return Ok(false);
         }
         if let Event::ContinuousDecision { proposal, .. }
-            | Event::ContinuousAssessment { proposal, .. } = &assessment.event
+        | Event::ContinuousAssessment { proposal, .. } = &assessment.event
         {
-            let artifact = self.state.continuous.as_ref().ok_or("continuous value artifact missing")?;
+            let artifact = self
+                .state
+                .continuous
+                .as_ref()
+                .ok_or("continuous value artifact missing")?;
             if now_ns < proposal.now_ns
                 || now_ns >= proposal.expires_ns
                 || now_ns >= artifact.model_deadline_ns(proposal.decision.next_review)?
@@ -8305,7 +8605,9 @@ impl Engine {
             }
         }
         if self.journal.risk_headroom_exhausted() && !self.state.halted.contains(WAL_BUDGET_HALT) {
-            self.commit(Event::Trip { reason: WAL_BUDGET_HALT.into() })?;
+            self.commit(Event::Trip {
+                reason: WAL_BUDGET_HALT.into(),
+            })?;
             return Ok(false);
         }
         self.commit_assessment(assessment)?;
@@ -8409,7 +8711,7 @@ impl Engine {
             replay.visit_observed(&row, &reader, visit)?;
             if at_cut {
                 let (state, _) = replay.finish(reader.head())?;
-                *position = Some(reader.position());
+                *position = Some(reader.read_position());
                 if let Some(boundary) = archive_boundary
                     && !reader.has_reached_segment(boundary)
                 {
@@ -8439,8 +8741,11 @@ impl Engine {
             return Err("invalid retained Core WAL range".into());
         }
         if audit_archive.is_some() {
-            let (reader, boundary) = Journal::original_history_reader(path, max_record, audit_archive)?;
-            return Self::inspect_history_from_genesis(reader, last, None, &mut None, &mut visit, boundary);
+            let (reader, boundary) =
+                Journal::original_history_reader(path, max_record, audit_archive)?;
+            return Self::inspect_history_from_genesis(
+                reader, last, None, &mut None, &mut visit, boundary,
+            );
         }
         let Some(gap) = crate::journal::gap(path)? else {
             return Self::inspect_history_through_bookmarks(
@@ -8461,9 +8766,10 @@ impl Engine {
                 continue;
             };
             let mut reader = Journal::reader(path, max_record)?;
-            let Some(start) = reader.by_ref().find(|row| {
-                row.as_ref().map_or(true, |row| row.sequence > sequence)
-            }) else {
+            let Some(start) = reader
+                .by_ref()
+                .find(|row| row.as_ref().map_or(true, |row| row.sequence > sequence))
+            else {
                 continue;
             };
             let mut record = start?;
@@ -8475,15 +8781,18 @@ impl Engine {
                 if record.sequence == last {
                     return replay.finish(reader.head()).map(|(state, _)| state);
                 }
-                record = reader.next().ok_or("closing Core WAL frame is not retained")??;
+                record = reader
+                    .next()
+                    .ok_or("closing Core WAL frame is not retained")??;
             }
         }
-        let (reader, boundary) = Journal::original_history_reader(path, max_record, None).map_err(|reason| {
-            format!(
-                "no retained checkpoint anchors the requested Core WAL range: {}. {reason}",
-                gap.describe(path)
-            )
-        })?;
+        let (reader, boundary) =
+            Journal::original_history_reader(path, max_record, None).map_err(|reason| {
+                format!(
+                    "no retained checkpoint anchors the requested Core WAL range: {}. {reason}",
+                    gap.describe(path)
+                )
+            })?;
         Self::inspect_history_from_genesis(reader, last, None, &mut None, &mut visit, boundary)
     }
     /// Resume from a verified cut and expose each successor's physical boundary.
@@ -8530,7 +8839,7 @@ impl Engine {
             if row.sequence == through {
                 let head = reader.head();
                 let (state, _) = replay.finish(head)?;
-                *position = Some(reader.position());
+                *position = Some(reader.read_position());
                 return Ok((state, head.1));
             }
         }
@@ -8573,23 +8882,37 @@ impl Engine {
             };
             let sequence = checkpoint.header.sequence;
             let learning = checkpoint.header.has_current_learning();
-            let learning_position = checkpoint.header.learning.as_ref()
+            let learning_position = checkpoint
+                .header
+                .learning
+                .as_ref()
                 .filter(|_| learning)
                 .map(|anchor| anchor.position);
             let checkpoint_hash = checkpoint.chain_hash()?;
             if let Some(position) = learning_position
                 && let Err(reason) = Journal::reader_after_position(
-                    path, max_record, position, (sequence, checkpoint_hash),
+                    path,
+                    max_record,
+                    position,
+                    (sequence, checkpoint_hash),
                 )
             {
-                rejected.push(format!("{}: learning WAL bookmark: {reason}", candidate.display()));
+                rejected.push(format!(
+                    "{}: learning WAL bookmark: {reason}",
+                    candidate.display()
+                ));
                 continue;
             }
             let mut replay = Replay::from(checkpoint)?;
             let visit = |record: &crate::journal::Record| replay.visit(record).map(|_| ());
             let attempt = if let Some(position) = learning_position {
                 Journal::resume_after_position(
-                    path, max_record, policy, position, (sequence, checkpoint_hash), visit,
+                    path,
+                    max_record,
+                    policy,
+                    position,
+                    (sequence, checkpoint_hash),
+                    visit,
                 )
             } else {
                 Journal::resume_with_policy(path, max_record, policy, visit)
@@ -8723,8 +9046,10 @@ impl Engine {
             return Err("scheduler clock regression".into());
         }
         if self.state.pending_commands().any(|(_, intent)| {
-            matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared)
-                && now_ns >= intent.expires_ns
+            matches!(
+                intent.status,
+                CommandStatus::Waiting | CommandStatus::Prepared
+            ) && now_ns >= intent.expires_ns
         }) {
             return Ok(Work::ExpireUnsent { at_ns: now_ns });
         }
