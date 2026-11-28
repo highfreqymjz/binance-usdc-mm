@@ -1052,6 +1052,15 @@ impl qvi::RootActionComparison {
 pub(crate) const OPERATING_PROFIT_UNVERIFIED: &str =
     "net profit from the authorization start through disposal has no qualified lower bound";
 
+pub(crate) fn feedback_authorization_hash(state: &EngineState) -> Result<String> {
+    controller::fingerprint(&(
+        &state.config.contract,
+        &state.config.mandate,
+        state.health.as_ref().map(|health| health.facts_version),
+        state.requests.budget.version,
+    ))
+}
+
 impl qvi::RootComparison {
     /// Return the calibrated nonnegative profit advantage at an executable root.
     pub fn qualified_improvement(&self, candidate: &qvi::RootActionComparison) -> Option<f64> {
@@ -1286,7 +1295,7 @@ impl Proposal {
         posterior: &JointPosterior,
     ) -> Result<()> {
         let Some(comparison) = &self.decision.error_report.root_comparison else {
-            return Ok(());
+            return Err("economic result lacks a root comparison".into());
         };
         let selected = match &self.decision.choice {
             qvi::Choice::Wait(action) | qvi::Choice::Intervene(action) => action,
@@ -1294,8 +1303,15 @@ impl Proposal {
                 return Err("a root continuation comparison has no selected action".into());
             }
         };
+        let mut actions = std::collections::BTreeSet::new();
         let mut found = false;
         for candidate in &comparison.candidates {
+            if candidate.action.is_empty() || !actions.insert(candidate.action.as_str()) {
+                return Err("root comparison has an empty or duplicate action".into());
+            }
+            if candidate.action == comparison.baseline && Artifact::adds_risk(&candidate.plan) {
+                return Err("root comparison baseline adds new risk".into());
+            }
             if &candidate.action != selected {
                 if candidate.modeled_continuation.is_some() || candidate.represented_commitments.is_some() {
                     return Err("unselected action carried continuation evidence".into());
@@ -1351,8 +1367,8 @@ impl Proposal {
                 window::check_commitment_funding(artifact, state, &forecast, self.now_ns, &self.plan, graph)?;
             }
         }
-        if !found {
-            return Err("root comparison lacks its selected action".into());
+        if !found || !actions.contains(comparison.baseline.as_str()) {
+            return Err("root comparison lacks its selected action or baseline".into());
         }
         Ok(())
     }
@@ -4089,12 +4105,7 @@ impl Artifact {
                 decision, plan, joint_solution_hash, state.feedback_cancel_ttl_ns,
             )?,
             terminal_hash: controller::fingerprint(&(artifact_hash, terminal_time))?,
-            authorization_hash: controller::fingerprint(&(
-                &state.config.contract,
-                &state.config.mandate,
-                state.health.as_ref().map(|h| h.facts_version),
-                state.requests.budget.version,
-            ))?,
+            authorization_hash: feedback_authorization_hash(state)?,
             checked_ns: now_ns,
             expires_ns: self.expires_ns,
             risk_increasing,

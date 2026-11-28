@@ -1780,6 +1780,7 @@ impl State {
             || proposal.decision.time != delivered.time
             || proposal.readiness.posterior_hash != crate::joint::controller::fingerprint(posterior)?
             || proposal.readiness.fact_watermark_hash != self.feedback_fact_watermark_hash()?
+            || proposal.readiness.authorization_hash != crate::joint::qvi_runtime::feedback_authorization_hash(self)?
             || artifact.model_deadline_ns(proposal.decision.next_review)? <= proposal.now_ns
             || observation_only && (!proposal.decision.unidentified
                 || proposal.readiness.identification

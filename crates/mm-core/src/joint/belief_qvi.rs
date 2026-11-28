@@ -4584,6 +4584,7 @@ impl Model {
         }
         let range = trade.native_range()?;
         let q = trade.quantity / law.lot_atoms;
+        let represented_service = trade.normal_quantity.unwrap_or(trade.quantity) / law.lot_atoms;
         let may_include_rpi = trade.normal_quantity != Some(trade.quantity);
         // Buy aggressors consume asks on channel 0; sell aggressors consume
         // bids on channel 1. Predicted sweeps use the same mapping.
@@ -4655,7 +4656,7 @@ impl Model {
                         approximation, nonnegative_product_upper(source_density, mark_mass)?,
                     )?;
                 }
-                let legs = sweep_fill_legs(&positions, q, law.lot_atoms)?;
+                let legs = sweep_fill_legs(&positions, represented_service, law.lot_atoms)?;
                 let mut transport = source.execution_transport(law)?;
                 transport.apply_sweep(side, &legs, law.lot_atoms)?;
                 let mode = if legs.is_empty() {
@@ -4675,8 +4676,12 @@ impl Model {
                 self.visit_joint_physical_path(law, &source, &binding, Some(sweep), Some(transport.state),
                     || law.sweep_reference(&binding, sweep), &reset, field, field, i, prior.time,
                     positive_product(source.mass, rate)?, |mut destination| {
-                        let service_lower = if pooled_service { 0 } else { q };
-                        destination.advance_fifo_queue(side, &positions, service_lower, Some(q));
+                        let (service_lower, service_upper) = if pooled_service {
+                            (0, q)
+                        } else {
+                            (represented_service, represented_service)
+                        };
+                        destination.advance_fifo_queue(side, &positions, service_lower, Some(service_upper));
                         if let Some(pending) = destination.pending.get_mut(source.pending.len()) {
                             pending.public_range = Some(range);
                         }
@@ -7826,7 +7831,7 @@ impl JointKernel<'_> {
             "joint-normalization-neumaier-v1",
             "joint-complete-execution-support-v1",
             projection::VERSION,
-            "joint-source-theta-receipt-law-v59-display-service",
+            "joint-source-theta-receipt-law-v60-display-service",
             "physical-risk-sweep-decay-tube-v2",
             "marked-sweep-endpoint-projection-v1",
             first_arrival::WAIT_PROOF_VERSION,
