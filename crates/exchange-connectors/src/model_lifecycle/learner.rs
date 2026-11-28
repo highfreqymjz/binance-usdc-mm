@@ -2474,6 +2474,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         match continuation.inventory_policy.solve(continuation.maximum_remaining_seconds) {
                             Ok(values) => Some(values),
                             Err(reason) => {
+                                snapshot = None;
                                 current.last_refusal = Some(format!("inventory continuation: {reason}"));
                                 None
                             }

@@ -5570,17 +5570,23 @@ impl State {
                 if trade.side != order.order.side {
                     return Err("execution side mismatch".into());
                 }
-                let position_delta = order.order.fill(trade.id, trade.quantity)?;
-                order.order.close_if_filled();
-                self.refresh_order_indexes(*order_id);
-                if self.ledger.trade(trade.clone())? != position_delta {
-                    return Err("ledger and order fill identity disagree".into());
+                let booked_delta = self.ledger.trade(trade.clone())?;
+                let current_generation = *generation == Some(order.generation);
+                if current_generation {
+                    let position_delta = order.order.fill(trade.id, trade.quantity)?;
+                    order.order.close_if_filled();
+                    if booked_delta != position_delta {
+                        return Err("ledger and order fill identity disagree".into());
+                    }
+                    self.refresh_order_indexes(*order_id);
+                } else {
+                    self.position_confirmed = false;
+                    self.halted.insert("account_refresh_required".into());
                 }
                 self.health = None;
                 self.safety.health = None;
-                if generation.is_none() {
-                    self.position_confirmed = false;
-                    self.halted.insert("account_refresh_required".into());
+                if !current_generation {
+                    return Ok(());
                 }
                 self.settle_terminal_after_fact(*order_id, joint_frame)?;
                 let deferred: Vec<_> = self

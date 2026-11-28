@@ -653,8 +653,6 @@ pub(crate) fn decide(
 
         let resting = resting_lots(orders, support.maximum_order_lots)?;
         let (minimum_fill, maximum_fill) = row.signed_fill_bounds(orders)?;
-        // Each bound is affine in signed fill until inventory changes sign.
-        let flat_fill = inputs.inventory_lots.saturating_neg().clamp(minimum_fill, maximum_fill);
         let at_fill = |fill: i64| -> Result<ValueVector> {
             let inventory = inputs.inventory_lots.checked_add(fill).ok_or("successor inventory overflow")?;
             if inventory.unsigned_abs() > support.maximum_inventory_lots as u64 {
@@ -667,11 +665,9 @@ pub(crate) fn decide(
             continuation.evaluate(economic.inventory_values, inventory, residual, remaining)
         };
         let mut value = at_fill(minimum_fill)?;
-        if maximum_fill != minimum_fill {
-            value = value.hull(&at_fill(maximum_fill)?)?;
-            if minimum_fill < flat_fill && flat_fill < maximum_fill {
-                value = value.hull(&at_fill(flat_fill)?)?;
-            }
+        // The solved continuation can have interior extrema on the inventory grid.
+        for fill in minimum_fill.saturating_add(1)..=maximum_fill {
+            value = value.hull(&at_fill(fill)?)?;
         }
         row.reward.add(&value)
     };

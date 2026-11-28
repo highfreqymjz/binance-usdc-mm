@@ -17,7 +17,9 @@
 
 `core.mandate.operating.local_continuation` 引用经授权的联合包络证据。证据身份 `evidence_sha256` 和 `market_parameters_sha256` 使用 SHA-256 十六进制字符串。 `operating_end_ns` 与授权 T 一致，`valid_from_ns` 和 `valid_until_ns` 指定有效单调时钟域。`maximum_remaining_seconds`、`maximum_gross_lots` 及已安装市场模型的支持决定局部评价范围。`mark_variance_ticks2_per_second` 是条件方差率区间。
 
-`long_inventory`、`short_inventory`、`resting_bid` 和 `resting_ask` 各给出 `per_second`、`before_end_jumps`、`disposal` 三个每 lot 向量。`maker_notional`、`profit`、`running_risk` 及按 `venue_requests`、`capital_money_seconds` 顺序排列的 `resources` 均使用 `{lower, upper}` 区间。区间需覆盖同一局部续策的联合条件值，包括费用、Funding、误差和独立处置政策对应的残余义务。`pending_command` 和 `uncovered_command` 使用相同的向量结构，量纲为整条命令路径的回报，排除当前初始请求。两项无界时显式填写 null，对应有正概率质量的候选分支返回 Unknown。没有适用证据时，普通经济评价为 Unknown。
+`inventory_policy` 提供冻结参考续策的库存生成元输入。`states` 按真实有符号 `lots` 严格递增，每个状态给出转移 `jumps`（`target_lots`、`rate_per_second`）、流量向量 `rate` 和终端处置向量 `disposal`。授权同时绑定 `maximum_step_seconds`、`poisson_tail_tolerance`、`maximum_solver_work` 和冻结及降维误差向量 `model_error`。Learner 求值并在快照发布库存续值区间。离散 Funding 路径仍需有效的现金流覆盖证据。
+
+`resting_bid` 和 `resting_ask` 提供扣除库存续值后的每 lot 订单残余，字段为 `per_second`、`before_end_jumps` 和 `disposal`。`maker_notional`、`profit`、`running_risk` 及按 `venue_requests`、`capital_money_seconds` 排列的 `resources` 均使用 `{lower, upper}` 区间。`pending_command` 和 `uncovered_command` 给出整条命令路径的回报界，排除当前初始请求。缺少适用证据、库存格外后继或求解超预算时，普通经济评价为 Unknown。
 
 
 普通增险的经营资格由快照资格四项共同确定：统计适用域（市场律已合格且执行律已识别）、经营预算（最近完成窗口未连续低于底线）、独立的有限期模型风险评估与快照有效性。当前缺少条件财富界，损失触及概率为 Unknown，模型风险资格关闭。独立硬风控继续处理敞口、压力风险和保护义务。默认授权不允许用累计盈余补贴完整条件经济价值为负的独立交易。单步奖励向量、续策价值、终端修正和乘子共同评价当前主动集，分值下界超过基准上界才选中。
