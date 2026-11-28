@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeMap};
 /// A canonical batch whose signature the release gives no observation law.
 const UNRELEASED_BATCH: &str = "canonical batch outside released observation schema";
+const UNRESOLVED_PUBLIC_TRADE_TIME: &str =
+    "aggregate trade requires a qualified continuous receive time or covered batch";
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub binding: Binding,
@@ -1437,13 +1439,25 @@ impl Session {
             && engine.state().model_unavailable.is_none()
             && engine.state().model_fault.is_none()
         {
-            match self.joint_frame(engine.state(), &frame, signature.as_deref()) {
+            let state = engine.state();
+            let resolved_trade_time = frame.source != mm_core::input::PublicStream::AggregateTrade.source()
+                || (state.last_public_trade.as_ref().is_none_or(|trade| trade.receive_ns < frame.receive_ns)
+                    && frame.facts.iter().any(|fact| {
+                        matches!(fact, mm_core::input::Fact::PublicObservation(observation)
+                            if observation.sampled_receive_ns == Some(frame.receive_ns))
+                    }));
+            let input = if resolved_trade_time {
+                self.joint_frame(state, &frame, signature.as_deref())
+            } else {
+                Err(UNRESOLVED_PUBLIC_TRADE_TIME.into())
+            };
+            match input {
                 Ok(input) => Some(Box::new(input)),
                 // A batch the release has no observation law for (a book
                 // snapshot after a reconnect, an invalid book, a historical
                 // trade): the release's own contract is that the posterior
                 // freezes so the Learner can begin a new observation epoch.
-                Err(reason) if reason == UNRELEASED_BATCH => {
+                Err(reason) if reason == UNRELEASED_BATCH || reason == UNRESOLVED_PUBLIC_TRADE_TIME => {
                     if engine.state().model_unavailable.is_none() {
                         engine.apply(Event::ModelUnavailable {
                             reason,

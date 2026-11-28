@@ -179,6 +179,9 @@ impl Ledger {
     pub fn trade_count(&self) -> usize {
         self.trades.len()
     }
+    pub fn cash_event_count(&self) -> usize {
+        self.cash_events.len()
+    }
     pub fn new(symbol: String, cash: i128) -> Self {
         Self {
             symbol,

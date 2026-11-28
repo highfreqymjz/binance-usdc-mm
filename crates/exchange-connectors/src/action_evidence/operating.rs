@@ -31,6 +31,7 @@ pub struct Report {
     pub fills_without_proved_operating_time: usize,
     /// Fees on these fills in 10^-18 settlement units, net of rebates.
     pub booked_trade_fees_18: i128,
+    pub booked_gross_execution_cash_18: i128,
     pub observed_maker_notional_atoms: i128,
     pub possible_external_maker_notional_atoms: i128,
     pub exact_booked_trading_profit_18: i128,
@@ -54,6 +55,9 @@ pub struct Report {
     pub funding_receipts_without_reported_income_time: usize,
     pub booked_funding_atoms: i128,
     pub booked_funding_residual_18: i128,
+    pub booked_other_trading_cash_receipts: usize,
+    pub booked_other_trading_cash_18: i128,
+    pub booked_capital_receipts: usize,
     pub unresolved_evidence: Vec<&'static str>,
 }
 
@@ -68,7 +72,9 @@ struct Opening {
     authorized: bool,
     decimals: u8,
     cash_18: i128,
+    units_per_atom: i128,
     booked_trade_count: usize,
+    booked_cash_count: usize,
     consumed_loss_atoms: i128,
     exit: Option<(String, u64)>,
 }
@@ -124,6 +130,9 @@ pub fn run(
     let mut funding_receipts_without_reported_income_time = 0usize;
     let mut funding_atoms = 0i128;
     let mut funding_residual = 0i128;
+    let mut other_trading_cash_receipts = 0usize;
+    let mut other_trading_cash_18 = 0i128;
+    let mut capital_receipts = 0usize;
     let mut live_binding = None;
     let mut continuous_clock_coverage = true;
     let mut disposal_scope_changed = false;
@@ -152,7 +161,7 @@ pub fn run(
                     return Err("opening reconciliation must precede operating expiry".into());
                 }
                 let snapshot_hash = controller::fingerprint(&snap)?;
-                let (cash_18, _) = after.ledger.exact_trading_cash_ratio(snap.money_decimals)?;
+                let (cash_18, units_per_atom) = after.ledger.exact_trading_cash_ratio(snap.money_decimals)?;
                 let authorized = before.operating_opening.is_none()
                     && after.operating_opening.as_ref().is_some_and(|cut| {
                         cut.reconciliation_sha256 == snapshot_hash
@@ -175,7 +184,9 @@ pub fn run(
                     authorized,
                     decimals: snap.money_decimals,
                     cash_18,
+                    units_per_atom,
                     booked_trade_count: after.ledger.trade_count(),
+                    booked_cash_count: after.ledger.cash_event_count(),
                     consumed_loss_atoms: after.safety.consumed_loss,
                     exit: disposal_boundary(after, end),
                 });
@@ -212,14 +223,24 @@ pub fn run(
 
             record_fill_times(&mut fills, before, event, after)?;
             let mut record_cash = |id: &str, reported_income_ms: Option<u64>| -> Result<()> {
-                if !mm_core::input::is_funding_cash_identity(id)
-                    || before.ledger.recorded_cash(id).is_some()
-                {
+                if before.ledger.recorded_cash(id).is_some() {
                     return Ok(());
                 }
-                let Some((atoms, residual, false)) = after.ledger.recorded_cash(id) else {
+                let Some((atoms, residual, capital)) = after.ledger.recorded_cash(id) else {
                     return Ok(());
                 };
+                if capital {
+                    capital_receipts += 1;
+                    return Ok(());
+                }
+                if !mm_core::input::is_funding_cash_identity(id) {
+                    other_trading_cash_18 = atoms.checked_mul(open.units_per_atom)
+                        .and_then(|amount| amount.checked_add(residual))
+                        .and_then(|amount| other_trading_cash_18.checked_add(amount))
+                        .ok_or("other trading cash overflow")?;
+                    other_trading_cash_receipts += 1;
+                    return Ok(());
+                }
                 booked_funding_receipts += 1;
                 funding_receipts_without_reported_income_time += usize::from(reported_income_ms.is_none());
                 funding_atoms = funding_atoms.checked_add(atoms).ok_or("funding atoms overflow")?;
@@ -255,6 +276,10 @@ pub fn run(
     if final_state.ledger.trade_count().checked_sub(open.booked_trade_count) != Some(fills.len()) {
         return Err("operating period fill evidence does not cover the ledger trade count".into());
     }
+    let cash_receipts = booked_funding_receipts + other_trading_cash_receipts + capital_receipts;
+    if final_state.ledger.cash_event_count().checked_sub(open.booked_cash_count) != Some(cash_receipts) {
+        return Err("operating period cash evidence does not cover the ledger cash count".into());
+    }
     let closing_reconciliation_sha256 = controller::fingerprint(&close)?;
     let verified_window = continuous_clock_coverage.then_some((open.start, open.end));
     let (observed, possible) = booked_maker_notional(&final_state, &fills, verified_window)?;
@@ -263,15 +288,40 @@ pub fn run(
     }).count();
     let (cash_18, units_per_atom) = final_state.ledger.exact_trading_cash_ratio(open.decimals)?;
     let mut booked_trade_fees_18: i128 = 0;
+    let mut execution_cash_atoms = 0i128;
+    let mut signed_execution_quantity = 0i128;
     for id in fills.keys() {
         let trade = final_state.ledger.recorded_trade(*id).ok_or("period fill missing from ledger")?;
+        let side = i128::from(trade.side);
+        signed_execution_quantity = signed_execution_quantity
+            .checked_add(side * i128::from(trade.quantity))
+            .ok_or("signed execution quantity overflow")?;
+        let notional = final_state.config.contract.notional(trade.price, trade.quantity)?;
+        execution_cash_atoms = notional.checked_mul(side)
+            .and_then(|signed| execution_cash_atoms.checked_sub(signed))
+            .ok_or("gross execution cash overflow")?;
         let fee = trade.fee.ok_or("settled operating period contains a missing fee")?;
         booked_trade_fees_18 = fee.checked_mul(units_per_atom)
             .and_then(|atoms| atoms.checked_add(trade.fee_residual))
             .and_then(|amount| booked_trade_fees_18.checked_add(amount))
             .ok_or("booked trade fees overflow")?;
     }
+    if signed_execution_quantity != 0 {
+        return Err("operating fills do not reconcile the two flat positions".into());
+    }
     let booked = cash_18.checked_sub(open.cash_18).ok_or("booked trading profit overflow")?;
+    let booked_gross_execution_cash_18 = execution_cash_atoms.checked_mul(units_per_atom)
+        .ok_or("gross execution cash outside exact range")?;
+    let funding_cash_18 = funding_atoms.checked_mul(units_per_atom)
+        .and_then(|amount| amount.checked_add(funding_residual))
+        .ok_or("funding cash outside exact range")?;
+    let reconstructed = booked_gross_execution_cash_18.checked_sub(booked_trade_fees_18)
+        .and_then(|amount| amount.checked_add(funding_cash_18))
+        .and_then(|amount| amount.checked_add(other_trading_cash_18))
+        .ok_or("reconstructed trading cash outside exact range")?;
+    if reconstructed != booked {
+        return Err("reconstructed operating cash differs from the committed ledger".into());
+    }
     let floor = booked.div_euclid(units_per_atom);
     let ceiling = floor + i128::from(booked.rem_euclid(units_per_atom) != 0);
     let mut unresolved_evidence = vec!["external_counterparty_qualification"];
@@ -286,6 +336,9 @@ pub fn run(
     }
     if booked_funding_receipts != 0 {
         unresolved_evidence.push("funding_settlement_time_attribution_for_booked_profit");
+    }
+    if other_trading_cash_receipts != 0 {
+        unresolved_evidence.push("other_trading_cash_attribution_for_booked_profit");
     }
     if disposal_scope_changed {
         unresolved_evidence.push("operating_disposal_scope_changed");
@@ -343,6 +396,7 @@ pub fn run(
         distinct_booked_fills: fills.len(),
         fills_without_proved_operating_time,
         booked_trade_fees_18,
+        booked_gross_execution_cash_18,
         observed_maker_notional_atoms: observed,
         possible_external_maker_notional_atoms: possible,
         exact_booked_trading_profit_18: booked,
@@ -360,6 +414,9 @@ pub fn run(
         funding_receipts_without_reported_income_time,
         booked_funding_atoms: funding_atoms,
         booked_funding_residual_18: funding_residual,
+        booked_other_trading_cash_receipts: other_trading_cash_receipts,
+        booked_other_trading_cash_18: other_trading_cash_18,
+        booked_capital_receipts: capital_receipts,
         unresolved_evidence,
     })
 }

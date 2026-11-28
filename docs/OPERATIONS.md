@@ -145,7 +145,7 @@ WAL 序号、链哈希和观测时钟均一致时安装 Learner 的候选。落�
 
 允许报价的执行服务须配置 `model_lifecycle`，以便 Trader 向独立 Learner 提交经济求值请求。仅执行紧急保护的服务可单独运行。
 
-`operating-report` 可按同一账户、合约及经营授权下的两条已提交平仓核账记录读取 Core WAL。起点须早于 T，终点核账须在 T 或之后发起。为两处切面选用实际 WAL 序号。以 `authorized_opening` 核对所选起点是否匹配 Core 首次固定经营起点的核账切面。如果模型在开账后安装，报表可从 T 前的提交记录取得获批处置期限。处置范围改变时，报表保留账面结果并标记对应的期限证据。`fills_without_proved_operating_time` 统计无法用当前时钟证据证明在起止核账之间发生的已入账成交。该计数非零时，未决证据中列出 `execution_time_attribution_for_booked_profit`。授权可在 `economic_limits.off_ledger_cash` 提供 `lower_atoms` 和 `upper_atoms`。区间按合约结算 atoms 表示从授权起点至处置结束的账外奖励减经营成本，授权来源应覆盖这些金额及其期间。已入账项目从区间中排除。根动作利润诊断及 `operating-report` 使用该区间，缺少账外金额时保留未决证据。解读调整后利润差额时，按授权证据核对账外金额期间与实际入账情况。价值准备度检查授权起点和完整利润界。普通 Post 和 Amend 的发送复检仍返回 `net profit from the authorization start through disposal has no qualified lower bound`。
+`operating-report` 可按同一账户、合约及经营授权下的两条已提交平仓核账记录读取 Core WAL。起点须早于 T，终点核账须在 T 或之后发起。为两处切面选用实际 WAL 序号。以 `authorized_opening` 核对所选起点是否匹配 Core 首次固定经营起点的核账切面。如果模型在开账后安装，报表可从 T 前的提交记录取得获批处置期限。处置范围改变时，报表保留账面结果并标记对应的期限证据。`fills_without_proved_operating_time` 统计无法用当前时钟证据证明在起止核账之间发生的已入账成交。该计数非零时，未决证据中列出 `execution_time_attribution_for_booked_profit`。报告使用成交现金、费用、Funding 和其他交易现金重算两处账本的交易现金差，并核对新增成交、现金及资本流身份计数。其他交易现金在报告中单列，出现时标记 `other_trading_cash_attribution_for_booked_profit`。授权可在 `economic_limits.off_ledger_cash` 提供 `lower_atoms` 和 `upper_atoms`。区间按合约结算 atoms 表示从授权起点至处置结束的账外奖励减经营成本，授权来源应覆盖这些金额及其期间。已入账项目从区间中排除。根动作利润诊断及 `operating-report` 使用该区间，缺少账外金额时保留未决证据。解读调整后利润差额时，按授权证据核对账外金额期间与实际入账情况。价值准备度检查授权起点和完整利润界。普通 Post 和 Amend 的发送复检仍返回 `net profit from the authorization start through disposal has no qualified lower bound`。
 
 ```sh
 exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \

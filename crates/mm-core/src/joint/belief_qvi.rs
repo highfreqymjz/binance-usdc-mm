@@ -3291,9 +3291,10 @@ impl Model {
                     }
                 }
             }
-            for arrival in private_arrivals(law, pending)? {
+            visit_private_arrivals(law, pending, |arrival| {
                 hazard += arrival.rates[i];
-            }
+                Ok(())
+            })?;
         }
         nonnegative_joint(hazard)
     }
@@ -3411,12 +3412,11 @@ fn completion_quantities(law: &JointLaw, binding: &PhysicalEventBinding) -> Resu
     Ok((total, filled))
 }
 
-#[derive(Debug, Clone)]
-struct PrivateArrival {
+struct PrivateArrival<'a> {
     leg: Option<usize>,
     quantity_atoms: i64,
     completion: bool,
-    rates: Vec<f64>,
+    rates: &'a [f64],
 }
 
 /// Return the terminal mark law for this clock, not a second arrival rate.
@@ -3453,25 +3453,17 @@ fn private_sizes(law: &NotificationLaw, remaining: i64) -> impl Iterator<Item = 
     })
 }
 
-fn private_fill_rates(
-    law: &JointLaw,
-    pending: &PendingNotification,
-    leg: usize,
-    quantity: i64,
+fn private_fill_rates<'a>(
+    law: &'a NotificationLaw,
+    phase: usize,
+    terminal: Option<&'a CommandCompletionBinding>,
     completion: bool,
     size_weight: f64,
-) -> Result<Vec<f64>> {
-    let terminal = eligible_completion(pending, Some((leg, quantity)))?;
-    Ok(law
-        .delivery
-        .hypotheses
-        .iter()
-        .enumerate()
-        .map(|(i, phase)| {
-            let p = terminal.map_or(0.0, |c| c.fill_probability[i][pending.phase]);
-            phase.private_rates[pending.phase] * size_weight * if completion { p } else { 1.0 - p }
-        })
-        .collect())
+) -> impl Iterator<Item = f64> + 'a {
+    law.hypotheses.iter().enumerate().map(move |(i, hypothesis)| {
+        let p = terminal.map_or(0.0, |c| c.fill_probability[i][phase]);
+        hypothesis.private_rates[phase] * size_weight * if completion { p } else { 1.0 - p }
+    })
 }
 
 /// Sum of all private *first receipt* intensities on this phase, without
@@ -3508,22 +3500,22 @@ fn private_receipt_rate(
     Ok(rate)
 }
 
-/// One enumeration defines the event-time hazard, observed filter, prediction
-/// and lost-source marginalization. Fill plus terminal is a marked single
-/// arrival, never a product of independent event hazards.
-fn private_arrivals(law: &JointLaw, pending: &PendingNotification) -> Result<Vec<PrivateArrival>> {
-    let mut arrivals = Vec::new();
+/// Shared marked rows for the nominal event-time hazard and first-arrival
+/// prediction. The visitor borrows a single scratch row for all marks.
+fn visit_private_arrivals(
+    law: &JointLaw,
+    pending: &PendingNotification,
+    mut visit: impl FnMut(PrivateArrival<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut rates = Vec::new();
     if let Some(contract) = eligible_completion(pending, None)? {
-        arrivals.push(PrivateArrival {
+        rates.extend(contract.rates_per_second.iter().map(|row| row[pending.phase]));
+        visit(PrivateArrival {
             leg: None,
             quantity_atoms: 0,
             completion: true,
-            rates: contract
-                .rates_per_second
-                .iter()
-                .map(|row| row[pending.phase])
-                .collect(),
-        });
+            rates: &rates,
+        })?;
     }
     for (leg, fill) in pending.fills.iter().enumerate() {
         let remaining = remaining_fill_atoms(fill)?;
@@ -3542,21 +3534,28 @@ fn private_arrivals(law: &JointLaw, pending: &PendingNotification) -> Result<Vec
         check_notification_size_mass(total)?;
         for (quantity_atoms, weight) in quantities {
             let size_weight = weight / total;
+            let terminal = eligible_completion(pending, Some((leg, quantity_atoms)))?;
             for completion in [false, true] {
-                let rates =
-                    private_fill_rates(law, pending, leg, quantity_atoms, completion, size_weight)?;
+                rates.clear();
+                rates.extend(private_fill_rates(
+                    &law.delivery,
+                    pending.phase,
+                    terminal,
+                    completion,
+                    size_weight,
+                ));
                 if rates.iter().any(|rate| *rate > 0.0) {
-                    arrivals.push(PrivateArrival {
+                    visit(PrivateArrival {
                         leg: Some(leg),
                         quantity_atoms,
                         completion,
-                        rates,
-                    });
+                        rates: &rates,
+                    })?;
                 }
             }
         }
     }
-    Ok(arrivals)
+    Ok(())
 }
 
 /// Apply the identified receipt to its physical owner only after selecting its clock.
@@ -4431,7 +4430,7 @@ impl Model {
                     let rate = nonnegative_joint(run.probability * intensity)?;
                     Ok((run.lower, run.upper, run.g_bar, rate))
                 });
-                let active = runs.into_iter().map(|(lower, upper, rate)| {
+                let active = runs.into_iter().map(|(lower, upper, rate)| -> Result<(i64, i64, f64, f64)> {
                     let g_bar = excitation(lower, upper)?;
                     if !rate.is_finite() || rate <= 0.0 || !(g_bar > 0.0 && g_bar <= 1.0) {
                         return Err("invalid pooled sweep rate or excitation".into());
@@ -4823,27 +4822,24 @@ impl Model {
         leg: &DeliveredFillLeg,
         completion: Option<&DeliveredCommandCompletion>,
     ) -> Result<Vec<JointBranch>> {
-        if leg.quantity_atoms <= 0
-            || leg.price_atoms <= 0
-            || leg.fee_atoms.is_none() && leg.fee_residual != 0
-        {
-            return Err("invalid authoritative private fill quantities or fee".into());
-        }
+        validate_fill_record(leg)?;
         let mut branches = Vec::new();
+        let mut weights = Vec::new();
         for branch in &prior.branches {
             Self::visit_fill_owners(branch, leg, completion, |k, l, pending| {
                 let remaining = remaining_fill_atoms(&pending.fills[l])?;
                 let Some(size) = notification_size_weight(&law.delivery, remaining, leg.quantity_atoms)? else {
                     return Ok(());
                 };
-                let weights = private_fill_rates(
-                    law,
-                    pending,
-                    l,
-                    leg.quantity_atoms,
+                let terminal = eligible_completion(pending, Some((l, leg.quantity_atoms)))?;
+                weights.clear();
+                weights.extend(private_fill_rates(
+                    &law.delivery,
+                    pending.phase,
+                    terminal,
                     completion.is_some(),
                     size,
-                )?;
+                ));
                 if let Some(mut next) = self.joint_reweight(branch, &weights)? {
                     apply_private_receipt(law, &mut next, k, Some((l, leg)), completion.is_some())?;
                     branches.push(next);
@@ -6206,9 +6202,9 @@ impl JointKernel<'_> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::Emissions);
         let mut groups = MarkedArrivals::new();
         for (k, pending) in branch.pending.iter().enumerate() {
-            for arrival in private_arrivals(self.law, pending)? {
-                let Some(mut next) = self.model.joint_reweight(branch, &arrival.rates)? else {
-                    continue;
+            visit_private_arrivals(self.law, pending, |arrival| {
+                let Some(mut next) = self.model.joint_reweight(branch, arrival.rates)? else {
+                    return Ok(());
                 };
                 let completion = if arrival.completion {
                     let terminal = pending
@@ -6277,7 +6273,8 @@ impl JointKernel<'_> {
                 }
                 next.pending.retain(pending_notification_unresolved);
                 groups.entry(key).or_default().push(next);
-            }
+                Ok(())
+            })?;
         }
         self.model
             .immediate_emissions(self.law, branch, flow, None, |label, next, _| {
