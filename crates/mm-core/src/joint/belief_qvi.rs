@@ -4087,7 +4087,7 @@ impl Model {
         tail: f64,
         measure: &mut JointBranchMeasure,
         forecast: Option<std::sync::Arc<super::market::PublicForecastCache>>,
-        mut absorb: Option<&mut dyn FnMut(&JointPosterior, f64) -> Result<()>>,
+        mut absorb: Option<&mut dyn FnMut(&JointBranch, f64, f64) -> Result<()>>,
     ) -> Result<()> {
         let _timer = qvi::profile::stage(qvi::profile::Stage::PointRows);
         // The Poisson series is cut where its tail is below the release's
@@ -4123,7 +4123,9 @@ impl Model {
                 }
             }
             if occupation > 0.0 && let Some(sink) = absorb.as_mut() {
-                sink(current, occupation)?;
+                for branch in &current.branches {
+                    sink(branch, current.time, occupation)?;
+                }
             }
             if stop && departure_upper > 0.0 && measure.bounded() {
                 let reach = current.branches.iter().try_fold(0.0, |sum, branch| {
@@ -4168,7 +4170,7 @@ impl Model {
         dt: f64,
         memo: &SourceRowMemo,
         measure: &mut JointBranchMeasure,
-        absorb: &mut Option<&mut dyn FnMut(&JointPosterior, f64) -> Result<()>>,
+        absorb: &mut Option<&mut dyn FnMut(&JointBranch, f64, f64) -> Result<()>>,
     ) -> Result<bool> {
         let mut hazards = Vec::with_capacity(prior.branches.len());
         for branch in &prior.branches {
@@ -4208,7 +4210,9 @@ impl Model {
                     } else {
                         dt * ((-exposure).exp_m1() / -exposure)
                     };
-                    sink(&prior.with_branches(vec![point.clone()]), occupation)?;
+                    if occupation != 0.0 {
+                        sink(&point, prior.time, occupation)?;
+                    }
                 }
                 point.mass = positive_product(mass, (-exposure).exp())?;
                 measure.insert(point)?;
@@ -7031,38 +7035,35 @@ impl JointKernel<'_> {
                 // absorbed with its mark below. Pooling mark cells adds a
                 // two-sided L1 error for both filled and unfilled successors.
                 let mut measure = JointBranchMeasure::new(self.law.maximum_branches).retain_bounded();
-                let sweep_escape = std::cell::Cell::new(0.0_f64);
-                let sweep_approximation = std::cell::Cell::new(0.0_f64);
+                let mut sweep_escape = 0.0_f64;
+                let mut sweep_approximation = 0.0_f64;
                 {
                     let mut emission_rows = std::collections::HashMap::new();
-                    let mut sink = |current: &JointPosterior, weight: f64| -> Result<()> {
-                        if weight == 0.0 { return Ok(()); }
-                        for branch in &current.branches {
-                            qvi::check_decision_cancellation()?;
-                            let mut unit = branch.clone();
-                            unit.mass = 1.0;
-                            let key = super::key_bytes::to_key(&unit).map_err(|e| e.to_string())?;
-                            let cache_room = emission_rows.len() < self.law.maximum_branches;
-                            let generated;
-                            let (marks, escape_rate, approximation_rate) = match emission_rows.entry(key) {
-                                std::collections::hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
-                                std::collections::hash_map::Entry::Vacant(entry) => {
-                                    generated = self.first_arrival_emissions(&unit, flow, current.time)?;
-                                    if cache_room { &*entry.insert(generated) } else { &generated }
-                                }
-                            };
-                            let scale = positive_product(branch.mass, weight)?;
-                            sweep_escape.set(super::numeric::nonnegative_add_upper(sweep_escape.get(),
-                                super::numeric::nonnegative_product_upper(*escape_rate, scale)?)?);
-                            sweep_approximation.set(super::numeric::nonnegative_add_upper(sweep_approximation.get(),
-                                super::numeric::nonnegative_product_upper(*approximation_rate, scale)?)?);
-                            for (label, rows) in marks {
-                                let entry = absorbed.entry(label.clone()).or_default();
-                                for row in rows {
-                                    let mut row = row.clone();
-                                    row.mass = positive_product(positive_product(row.mass, branch.mass)?, weight)?;
-                                    if row.mass > 0.0 { entry.push(row); }
-                                }
+                    let mut sink = |branch: &JointBranch, time: f64, weight: f64| -> Result<()> {
+                        qvi::check_decision_cancellation()?;
+                        let mut unit = branch.clone();
+                        unit.mass = 1.0;
+                        let key = super::key_bytes::to_key(&unit).map_err(|e| e.to_string())?;
+                        let cache_room = emission_rows.len() < self.law.maximum_branches;
+                        let generated;
+                        let (marks, escape_rate, approximation_rate) = match emission_rows.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                generated = self.first_arrival_emissions(&unit, flow, time)?;
+                                if cache_room { &*entry.insert(generated) } else { &generated }
+                            }
+                        };
+                        let scale = positive_product(branch.mass, weight)?;
+                        sweep_escape = super::numeric::nonnegative_add_upper(sweep_escape,
+                            super::numeric::nonnegative_product_upper(*escape_rate, scale)?)?;
+                        sweep_approximation = super::numeric::nonnegative_add_upper(sweep_approximation,
+                            super::numeric::nonnegative_product_upper(*approximation_rate, scale)?)?;
+                        for (label, rows) in marks {
+                            let entry = absorbed.entry(label.clone()).or_default();
+                            for row in rows {
+                                let mut row = row.clone();
+                                row.mass = positive_product(positive_product(row.mass, branch.mass)?, weight)?;
+                                if row.mass > 0.0 { entry.push(row); }
                             }
                         }
                         Ok(())
@@ -7079,8 +7080,8 @@ impl JointKernel<'_> {
                         Some(&mut sink),
                     )?;
                 }
-                let escaped = measure.escaped().add(qvi::cell_enclosure::Interval { lower: 0.0, upper: sweep_escape.get() })?;
-                let approximated = sweep_approximation.get();
+                let escaped = measure.escaped().add(qvi::cell_enclosure::Interval { lower: 0.0, upper: sweep_escape })?;
+                let approximated = sweep_approximation;
                 let mut silent = endpoint.with_branches(measure.into_belief());
                 silent.time = endpoint.time;
                 if !escaped.upper.is_finite() || escaped.lower < 0.0 {
