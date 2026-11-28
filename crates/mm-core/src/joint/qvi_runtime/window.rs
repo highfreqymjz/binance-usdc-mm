@@ -1551,8 +1551,8 @@ fn paired_decision(
         } else {
             &policy.artifact.baseline_action
         };
-        let base = policy.pre_command_review(rooted, remaining, held, &mut baseline_review)?;
         let mut evaluate = || -> Result<_> {
+            let base = policy.pre_command_review(rooted, remaining, held, &mut baseline_review)?;
             let (row, review_seconds) =
                 policy.paired_row(rooted, &id, flow, true, base)?;
             let result = expected_wealth::evaluate(policy, rooted, &id, row, &mut closed_outcomes)?;
