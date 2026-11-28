@@ -3530,11 +3530,18 @@ fn private_arrivals(law: &JointLaw, pending: &PendingNotification) -> Result<Vec
         if remaining == 0 {
             continue;
         }
-        let quantities: std::collections::BTreeSet<_> = private_sizes(&law.delivery, remaining)
-            .map(|(q, _)| q)
-            .collect();
-        for quantity_atoms in quantities {
-            let size_weight = notification_size_weight(&law.delivery, remaining, quantity_atoms)?;
+        let mut quantities = std::collections::BTreeMap::<i64, f64>::new();
+        let mut total = 0.0;
+        for (quantity, weight) in private_sizes(&law.delivery, remaining) {
+            total += weight;
+            *quantities.entry(quantity).or_default() += weight;
+        }
+        if quantities.is_empty() {
+            continue;
+        }
+        check_notification_size_mass(total)?;
+        for (quantity_atoms, weight) in quantities {
+            let size_weight = weight / total;
             for completion in [false, true] {
                 let rates =
                     private_fill_rates(law, pending, leg, quantity_atoms, completion, size_weight)?;
@@ -4826,12 +4833,9 @@ impl Model {
         for branch in &prior.branches {
             Self::visit_fill_owners(branch, leg, completion, |k, l, pending| {
                 let remaining = remaining_fill_atoms(&pending.fills[l])?;
-                if !private_sizes(&law.delivery, remaining)
-                    .any(|(q, w)| q == leg.quantity_atoms && w > 0.0)
-                {
+                let Some(size) = notification_size_weight(&law.delivery, remaining, leg.quantity_atoms)? else {
                     return Ok(());
-                }
-                let size = notification_size_weight(&law.delivery, remaining, leg.quantity_atoms)?;
+                };
                 let weights = private_fill_rates(
                     law,
                     pending,
@@ -5410,7 +5414,11 @@ impl Model {
     }
 }
 
-fn notification_size_weight(law: &NotificationLaw, remaining: i64, quantity: i64) -> Result<f64> {
+fn notification_size_weight(
+    law: &NotificationLaw,
+    remaining: i64,
+    quantity: i64,
+) -> Result<Option<f64>> {
     let mut total = 0.0;
     let mut weight = 0.0;
     for (q, w) in private_sizes(law, remaining) {
@@ -5419,10 +5427,18 @@ fn notification_size_weight(law: &NotificationLaw, remaining: i64, quantity: i64
             weight += w;
         }
     }
+    if weight == 0.0 {
+        return Ok(None);
+    }
+    check_notification_size_mass(total)?;
+    Ok(Some(weight / total))
+}
+
+fn check_notification_size_mass(total: f64) -> Result<()> {
     if !total.is_finite() || total <= 0.0 {
         return Err("private notification size has no remaining-quantity support".into());
     }
-    Ok(weight / total)
+    Ok(())
 }
 
 impl Model {

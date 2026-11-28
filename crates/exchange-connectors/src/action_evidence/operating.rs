@@ -68,6 +68,7 @@ struct Opening {
     authorized: bool,
     decimals: u8,
     cash_18: i128,
+    booked_trade_count: usize,
     consumed_loss_atoms: i128,
     exit: Option<(String, u64)>,
 }
@@ -174,6 +175,7 @@ pub fn run(
                     authorized,
                     decimals: snap.money_decimals,
                     cash_18,
+                    booked_trade_count: after.ledger.trade_count(),
                     consumed_loss_atoms: after.safety.consumed_loss,
                     exit: disposal_boundary(after, end),
                 });
@@ -249,6 +251,9 @@ pub fn run(
     let (closing_hash, close) = closing.ok_or("missing closing reconciliation")?;
     if live_binding.as_deref() != Some(open.adapter_binding.as_str()) {
         return Err("operating period lacks a WAL-bound live private account observation".into());
+    }
+    if final_state.ledger.trade_count().checked_sub(open.booked_trade_count) != Some(fills.len()) {
+        return Err("operating period fill evidence does not cover the ledger trade count".into());
     }
     let closing_reconciliation_sha256 = controller::fingerprint(&close)?;
     let verified_window = continuous_clock_coverage.then_some((open.start, open.end));
