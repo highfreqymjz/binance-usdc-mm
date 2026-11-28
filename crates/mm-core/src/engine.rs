@@ -6765,7 +6765,8 @@ impl Refilter {
                     Ok(())
                 }
                 Event::EvidenceApplied { frame, joint: Some(_), .. }
-                    if !frame.continuous_trade_time_qualified(before.last_public_trade.as_ref()) =>
+                    if !frame.continuous_trade_time_qualified(before.last_public_trade.as_ref())
+                        && !before.public_duplicate(frame)? =>
                 {
                     Err("refilter aggregate trade lacks a qualified continuous receive time".into())
                 }
@@ -8067,6 +8068,12 @@ impl Engine {
     }
     fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
         check_refilter_boundary(&event, self.journal.head().0)?;
+        if let Event::EvidenceApplied { frame, joint: Some(_), .. } = &event
+            && !frame.continuous_trade_time_qualified(self.state.last_public_trade.as_ref())
+            && !self.state.public_duplicate(frame)?
+        {
+            return Err("new aggregate trade joint evidence requires a qualified continuous receive time".into());
+        }
         if let Event::EvidenceApplied { joint: Some(input), .. }
             | Event::JointEvidence { observation: input, .. } = &event
             && matches!(
