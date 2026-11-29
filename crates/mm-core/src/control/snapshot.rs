@@ -8,7 +8,7 @@ use super::reward::{OperatingConstraints, ValueVector};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 27;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 29;
 
 /// Whole-path command value conditional on its unresolved review outcome.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -378,10 +378,12 @@ pub struct ControlSnapshot {
     pub expires_ns: u64,
     pub evidence_through: Watermark,
     pub review_seconds: f64,
-    pub continuation: LocalContinuation,
-    pub inventory_values: InventoryValues,
+    /// Shared immutable payloads keep publication and event clones bounded by
+    /// metadata size. Serde writes their contents into the publication.
+    pub continuation: std::sync::Arc<LocalContinuation>,
+    pub inventory_values: std::sync::Arc<InventoryValues>,
     /// Learner assessment for each coordinate, in the order of `inventory_values.lots`.
-    pub inventory_decisions: Vec<InventoryDecision>,
+    pub inventory_decisions: std::sync::Arc<[InventoryDecision]>,
     pub working_transition: Option<WorkingTransition>,
     pub constraints: OperatingConstraints,
     pub eligibility: OperatingEligibility,
@@ -415,6 +417,7 @@ impl ControlSnapshot {
         }
         let commands_until = model.execution.qualification.as_ref()?.valid_until_ns;
         let fills_until = model.execution.fill_cells.iter()
+            .filter(|cell| !cell.shared_service || !cell.joint_service_features.is_empty())
             .map(|cell| cell.valid_until_ns)
             .filter(|&until| until > now_ns)
             .max()?;

@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 const MAX_DIAGNOSTIC_EXPOSURES: usize = 4_096;
 const MAX_CALIBRATION_TRACKS_PER_LAW: usize = 4_096;
+const MAX_JOINT_SERVICE_FEATURES: usize = 4_096;
 
 // Integer counts remain exact even after they exceed the binary64 mantissa.
 fn count_interval(count: u64) -> Interval {
@@ -851,8 +852,7 @@ impl ServiceCheck {
         });
     }
 
-    fn consistent(&self, training_samples: u64) -> bool {
-        let checks = 6.0 * (2.0 * i64::BITS as f64 + 1.0) + i64::BITS as f64;
+    fn consistent(&self, training_samples: u64, checks: f64) -> bool {
         let radius = confidence_radius(self.samples, Some(training_samples), checks);
         let observed = count_probability(self.positive, self.positive + self.unknown, self.samples, radius);
         let predicted = self.predicted_sum.div_positive(count_interval(self.samples))
@@ -897,6 +897,7 @@ struct SufficientStatistics {
     structural_positive: u64,
     structural_unknown: u64,
     service_checks: BTreeMap<u16, ServiceCheck>,
+    joint_service_checks: BTreeMap<u64, ServiceCheck>,
     service_tail_checks: BTreeMap<i64, ServiceCheck>,
     structural_hazard_buckets: BTreeMap<u16, HazardBucket>,
 }
@@ -915,6 +916,7 @@ impl SufficientStatistics {
             structural_hazard_upper_sum: 0.0, structural_hazard_samples: 0, structural_positive: 0,
             structural_unknown: 0,
             service_checks: BTreeMap::new(),
+            joint_service_checks: BTreeMap::new(),
             service_tail_checks: BTreeMap::new(),
             structural_hazard_buckets: BTreeMap::new(),
         }
@@ -1034,6 +1036,13 @@ impl SufficientStatistics {
         let Some(forecast) = label.prediction() else { return; };
         let Some(&tail) = forecast.structural_fill_tails.first() else { return; };
         let Ok(predicted) = calibrate_hazard_tail(tail, rate) else { return; };
+        let signature = label.key.context.service_feature_signature();
+        if self.joint_service_checks.len() < MAX_JOINT_SERVICE_FEATURES
+            || self.joint_service_checks.contains_key(&signature)
+        {
+            self.joint_service_checks.entry(signature).or_insert_with(ServiceCheck::new)
+                .observe(predicted, outcome.map(|outcome| outcome.filled_lots > 0));
+        }
         for (index, cell) in label.key.context.service_feature_cells().into_iter().enumerate() {
             let key = index as u16 * 256 + cell;
             let check = self.service_checks.entry(key).or_insert_with(ServiceCheck::new);
@@ -1300,6 +1309,13 @@ impl SufficientStatistics {
         for (&key, source) in &other.service_checks {
             self.service_checks.entry(key).or_insert_with(ServiceCheck::new).merge(source);
         }
+        for (&key, source) in &other.joint_service_checks {
+            if self.joint_service_checks.len() < MAX_JOINT_SERVICE_FEATURES
+                || self.joint_service_checks.contains_key(&key)
+            {
+                self.joint_service_checks.entry(key).or_insert_with(ServiceCheck::new).merge(source);
+            }
+        }
         for (&key, source) in &other.service_tail_checks {
             self.service_tail_checks.entry(key).or_insert_with(ServiceCheck::new).merge(source);
         }
@@ -1450,7 +1466,7 @@ impl CalibrationTrack {
             // A failed challenger removes stale operating evidence. All of
             // its observations still update the next incremental challenger.
             self.published = if training_ready {
-                if self.shared_service { self.calibrated_service(age_ns) }
+                if self.shared_service { self.calibrated_service(age_ns, minimum_fills) }
                 else { self.calibrated(age_ns) }
             } else {
                 None
@@ -1533,6 +1549,7 @@ impl CalibrationTrack {
         Some(FillCell {
             key: self.key, shared_service: false,
             service_feature_cells: std::array::from_fn(|_| Vec::new()),
+            joint_service_features: Vec::new(),
             outcomes, price_match, fill_tails,
             fill_rate_log_multiplier,
             trained_through: training.through.clone()?,
@@ -1548,13 +1565,24 @@ impl CalibrationTrack {
         })
     }
 
-    fn calibrated_service(&self, age_ns: u64) -> Option<FillCell> {
+    fn calibrated_service(&self, age_ns: u64, minimum_fills: u64) -> Option<FillCell> {
         let (training, scored) = (&self.training, &self.scoring);
         let trained_rate = self.frozen_service_rate?;
+        let checks = (MAX_JOINT_SERVICE_FEATURES + 6 * 256 + i64::BITS as usize) as f64;
         if scored.service_checks.is_empty() || scored.service_tail_checks.is_empty()
             || scored.service_checks.values().chain(scored.service_tail_checks.values())
-                .any(|check| !check.consistent(training.samples))
+                .any(|check| !check.consistent(training.samples, checks))
         {
+            return None;
+        }
+        let joint_service_features = scored.joint_service_checks.iter()
+            .filter_map(|(&signature, check)| {
+                (training.joint_service_checks.contains_key(&signature)
+                    && check.samples.saturating_sub(check.unknown) >= minimum_fills.max(2)
+                    && check.consistent(training.samples, checks))
+                    .then_some(signature)
+            }).collect::<Vec<_>>();
+        if joint_service_features.is_empty() {
             return None;
         }
         let scored_rate = scored.fill_rate_log_multiplier(training.samples)?;
@@ -1566,6 +1594,7 @@ impl CalibrationTrack {
         Some(FillCell {
             key: self.key.service_key(),
             shared_service: true,
+            joint_service_features,
             service_feature_cells: std::array::from_fn(|index| {
                 scored.service_checks.keys().filter_map(|&key| {
                     (usize::from(key / 256) == index).then_some(key % 256)

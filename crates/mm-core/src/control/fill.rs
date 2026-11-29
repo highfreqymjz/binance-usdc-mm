@@ -65,6 +65,12 @@ impl FillContext {
                 u16::from(value < 0) * 128 + exponent
             })
     }
+
+    /// Identity of a jointly observed dyadic feature combination.
+    pub fn service_feature_signature(self) -> u64 {
+        self.service_feature_cells().into_iter()
+            .fold(0, |signature, cell| (signature << 8) | u64::from(cell))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -192,6 +198,7 @@ pub struct FillCell {
     pub shared_service: bool,
     /// Prospectively covered dyadic feature cells of the shared service law.
     pub service_feature_cells: [Vec<u16>; 6],
+    pub joint_service_features: Vec<u64>,
     /// Indexed by the cell's quantity bands. The zero band includes unmatched prices.
     pub outcomes: Vec<FillOutcome>,
     /// Probability that an aggregate notification is at the quote price.
@@ -215,8 +222,7 @@ pub struct FillCell {
 impl FillCell {
     pub(super) fn service_applies(&self, key: FillCellKey) -> bool {
         self.shared_service && self.key == key.service_key()
-            && key.context.service_feature_cells().iter().zip(&self.service_feature_cells)
-                .all(|(cell, supported)| supported.binary_search(cell).is_ok())
+            && self.joint_service_features.binary_search(&key.context.service_feature_signature()).is_ok()
     }
 
     /// Project the joint constraints on the shared FIFO tails onto each
@@ -370,6 +376,15 @@ impl FillCell {
                 || cells.iter().any(|&cell| !(cell <= 64 || (129..=192).contains(&cell)))))
         {
             return Err("invalid shared FIFO service calibration".into());
+        }
+        if (!self.shared_service && !self.joint_service_features.is_empty())
+            || self.joint_service_features.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.joint_service_features.iter().any(|&signature| {
+                signature >> 48 != 0 || self.service_feature_cells.iter().rev().enumerate()
+                    .any(|(index, cells)| cells.binary_search(&(((signature >> (8 * index)) & 255) as u16)).is_err())
+            })
+        {
+            return Err("invalid joint FIFO service feature coverage".into());
         }
         self.price_match.validate()?;
         if self.price_match.lower < 0.0 || self.price_match.upper > 1.0 {

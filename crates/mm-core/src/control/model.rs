@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 21;
+pub const MODEL_SCHEMA_VERSION: u32 = 23;
 
 /// Minimum resting age certified by the timed Post outcome.
 pub const TIMED_POST_MINIMUM_AGE_NS: u64 = 1_000_000;
@@ -430,6 +430,9 @@ pub struct ExecutionQualification {
 pub struct CommandEffectKey {
     pub operation: CommandOperation,
     pub geometry: CommandGeometry,
+    /// The sorted price and quantity geometry of the other confirmed orders.
+    /// An empty order set has its own digest.
+    pub concurrent_orders_sha256: [u8; 32],
     pub event: super::kernel::EventTag,
     pub start_ns: u64,
     pub end_ns: u64,
@@ -478,6 +481,8 @@ pub struct CommandFillShape {
     pub lots: i64,
     pub terminal: bool,
     pub amended_generation: bool,
+    /// Sign of the observed change in the tick-quantized official Mark.
+    pub mark_direction: i8,
     /// Portion of the total executed on the old generation of a confirmed amend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_generation_lots: Option<i64>,
@@ -485,7 +490,7 @@ pub struct CommandFillShape {
 
 impl CommandFillShape {
     fn covered_by(self, key: CommandEffectKey) -> bool {
-        if self.lots <= 0 {
+        if self.lots <= 0 || !matches!(self.mark_direction, -1..=1) {
             return false;
         }
         let prior_lots = self.prior_generation_lots.unwrap_or(0);
@@ -535,6 +540,19 @@ pub struct CommandQuote {
 }
 
 impl CommandQuote {
+    pub fn concurrent_order_geometry(mut quotes: Vec<Self>) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        quotes.sort_unstable();
+        let mut hash = Sha256::new();
+        for quote in quotes {
+            hash.update(quote.side.to_be_bytes());
+            hash.update(quote.passive_offset_ticks.to_be_bytes());
+            hash.update(quote.remaining_lots.to_be_bytes());
+        }
+        hash.finalize().into()
+    }
+
     pub fn at_touch(order: &super::kernel::KernelOrder, touch: &super::market::Touch) -> Result<Self> {
         Self::from_ticks(order.side, order.price_ticks, order.remaining_lots, touch)
     }
@@ -622,7 +640,8 @@ fn required_execution_qualification<'de, D: serde::Deserializer<'de>>(
 
 impl ExecutionLaw {
     pub fn has_live_fill_evidence(&self, now_ns: u64) -> bool {
-        self.fill_cells.iter().any(|cell| now_ns < cell.valid_until_ns)
+        self.fill_cells.iter().any(|cell| now_ns < cell.valid_until_ns
+            && (!cell.shared_service || !cell.joint_service_features.is_empty()))
     }
 
     /// Prefer qualified conditional price/Mark evidence. The shared FIFO

@@ -18,6 +18,14 @@ impl Interval {
             upper: value,
         }
     }
+    pub(crate) fn from_integer(value: i128) -> Self {
+        let rounded = value as f64;
+        if value.unsigned_abs() <= 1_u128 << 53 {
+            Self::point(rounded)
+        } else {
+            Self { lower: rounded.next_down(), upper: rounded.next_up() }
+        }
+    }
     pub fn validate(self) -> Result<()> {
         if !self.lower.is_finite() || !self.upper.is_finite() || self.lower > self.upper {
             return Err("invalid cell interval".into());

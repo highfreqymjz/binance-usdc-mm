@@ -332,7 +332,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v24", policy, binding))
+    fingerprint(&("control-learner-v25", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -1130,6 +1130,8 @@ struct AttemptPublicSample {
     delay_ns: u64,
     public_event: AttemptPublicEvent,
     event_delay_bounds_ns: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_mark_atoms: Option<i64>,
     matched_result: Option<AttemptPublicResult>,
     first_execution: Option<AttemptExecution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1146,6 +1148,7 @@ struct AttemptOrigin {
     through: Watermark,
     action: mm_core::joint::control::Action,
     previous_order: Option<AttemptOrder>,
+    concurrent_orders_sha256: [u8; 32],
     certificate: Option<mm_core::engine::DecisionCertificate>,
     #[serde(deserialize_with = "Option::deserialize")]
     command_fill_forecast: Option<mm_core::control::fill::FillMoments>,
@@ -1452,6 +1455,19 @@ struct AttemptEvidenceWindow<'a> {
 }
 
 impl AttemptPublicSample {
+    fn review_mark_change_ticks(&self, units: &mm_core::rules::Units) -> Option<i64> {
+        let origin_ticks = self.origin.external_touch.as_ref()?.mark_ticks;
+        let review_ticks = self.review_mark_atoms?.checked_div(units.tick)?;
+        review_ticks.checked_sub(origin_ticks)
+    }
+
+    fn observed_fill_mark(&self, lots: i64, units: &mm_core::rules::Units) -> Option<f64> {
+        if lots == 0 {
+            return Some(0.0);
+        }
+        Some(lots as f64 * self.review_mark_change_ticks(units)? as f64)
+    }
+
     fn enrich_executions(&mut self, state: &State) -> bool {
         let mut changed = false;
         for execution in self.first_execution.iter_mut().chain(&mut self.following_executions) {
@@ -1587,7 +1603,8 @@ impl AttemptPublicSample {
         if !terminal && key.operation == CommandOperation::Cancel && result.outcome == ReceiptOutcome::Accepted {
             return None;
         }
-        Some(CommandFillShape { lots, terminal, amended_generation, prior_generation_lots })
+        let mark_direction = self.review_mark_change_ticks(units)?.signum() as i8;
+        Some(CommandFillShape { lots, terminal, amended_generation, prior_generation_lots, mark_direction })
     }
 
     fn stratum(&self, units: &mm_core::rules::Units) -> Option<CommandEffectKey> {
@@ -1602,6 +1619,7 @@ impl AttemptPublicSample {
         let operation = [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend]
             .get(usize::from(self.operation)).copied()?;
         let geometry = self.origin.command_geometry(units)?;
+        let concurrent_orders_sha256 = self.origin.concurrent_orders_sha256;
         let event = match &self.public_event {
             AttemptPublicEvent::Trade(trade) => {
                 if trade.quantity <= 0 || trade.quantity % units.lot != 0 {
@@ -1625,7 +1643,10 @@ impl AttemptPublicSample {
                 edges.get(index).copied().unwrap_or(horizon).min(horizon))
         };
         (end_ns > 0 && (event == EventTag::Horizon || start_ns < end_ns))
-            .then_some(CommandEffectKey { operation, geometry, event, start_ns, end_ns })
+            .then_some(CommandEffectKey {
+                operation, geometry, concurrent_orders_sha256,
+                event, start_ns, end_ns,
+            })
     }
 
     /// First committed decision input after the attempt. A late result says
@@ -1672,7 +1693,7 @@ fn effect_bounds(
     let n = samples.len() as f64;
     // Include every possible training-selected subset absorbed by unresolved.
     let maximum = maximum_fill_lots as f64;
-    let fill_categories = if operation == CommandOperation::Amend {
+    let fill_categories = 3.0 * if operation == CommandOperation::Amend {
         maximum * (maximum + 1.0)
     } else {
         2.0 * maximum
@@ -2032,6 +2053,34 @@ impl AttemptPublicEvidence {
                 }
                 _ => return,
             };
+            let external_touch = before.external_touch().ok();
+            let concurrent_orders_sha256 = (|| {
+                let target = match &intent.command.action {
+                    Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key,
+                    _ => return None,
+                };
+                let touch = external_touch.as_ref()?;
+                let units = before.config.contract.units();
+                units.validate().ok()?;
+                let quotes = before.active_orders().filter(|(id, _)| **id != target.id)
+                    .map(|(_, order)| {
+                        let remaining = order.order.remaining_bound();
+                        if order.reduce_only || order.order.pending != mm_core::orders::Pending::None
+                            || order.price % units.tick != 0 || remaining % units.lot != 0
+                        {
+                            return None;
+                        }
+                        CommandQuote::from_ticks(
+                            i8::try_from(order.order.side).ok()?, order.price / units.tick,
+                            remaining / units.lot, touch,
+                        ).ok()
+                    }).collect::<Option<Vec<_>>>()?;
+                Some(CommandQuote::concurrent_order_geometry(quotes))
+            })();
+            let Some(concurrent_orders_sha256) = concurrent_orders_sha256 else {
+                self.censored = self.censored.saturating_add(1);
+                return;
+            };
             if self.pending.len() >= MAX_FILL_OUTCOMES {
                 self.censored = self.censored.saturating_add(1);
                 return;
@@ -2059,11 +2108,12 @@ impl AttemptPublicEvidence {
                     through: watermark(),
                     action: intent.command.action.clone(),
                     previous_order,
+                    concurrent_orders_sha256,
                     certificate: intent.decision_certificate.clone(),
                     command_fill_forecast,
                     market_parameters_sha256: before.model.as_ref().map(|model| model.market.parameters_sha256.clone()),
                     ticker: ticker.clone(),
-                    external_touch: before.external_touch().ok(),
+                    external_touch,
                 },
             });
             return;
@@ -2209,6 +2259,11 @@ impl AttemptPublicEvidence {
             }
             if clock >= deadline {
                 let delay_ns = deadline - attempted;
+                // The record that advances the clock past the deadline is
+                // outside the sample's timed review.
+                let review_mark_atoms = before.official_mark.as_ref()
+                    .filter(|mark| mark.receive_ns <= deadline)
+                    .map(|mark| mark.price_atoms);
                 retain_attempt_public_sample(samples, AttemptPublicSample {
                     command_id,
                     operation,
@@ -2218,6 +2273,7 @@ impl AttemptPublicEvidence {
                     delay_ns,
                     public_event: AttemptPublicEvent::ReviewDeadline,
                     event_delay_bounds_ns: Some((delay_ns, delay_ns)),
+                    review_mark_atoms,
                     matched_result: results_before_event.remove(&command_id),
                     first_execution: pending.first_execution.take(),
                     following_executions: std::mem::take(&mut pending.following_executions),
@@ -2255,6 +2311,9 @@ impl AttemptPublicEvidence {
                 event_delay_bounds_ns: physical_range.and_then(|(lower, upper)| {
                     Some((lower.checked_sub(attempted)?, upper.checked_sub(attempted)?))
                 }),
+                review_mark_atoms: after.official_mark.as_ref()
+                    .filter(|mark| mark.receive_ns <= clock)
+                    .map(|mark| mark.price_atoms),
                 matched_result: results_before_event.remove(&command_id),
                 first_execution: pending.first_execution.take(),
                 following_executions: std::mem::take(&mut pending.following_executions),
@@ -2521,12 +2580,7 @@ impl LearnerState {
 fn market_law(
     candidate: &super::public_learner::MarketCandidate,
     imbalance_levels: usize,
-    previous: Option<&MarketLaw>,
-    memory_initialization: Option<MarketMemoryInitialization>,
-    through: &Watermark,
-    residual_confidence: f64,
-    formed_ns: u64,
-) -> Result<MarketLaw> {
+) -> MarketLaw {
     let qualification = candidate.prospective.as_ref().map(|p| MarketQualification {
         records: p.records,
         events: p.events,
@@ -2542,7 +2596,7 @@ fn market_law(
             chain_sha256: p.scored_through.chain_hash.clone(),
         },
     });
-    let mut law = MarketLaw {
+    MarketLaw {
         time_origin_ns: candidate.time_origin_ns,
         instrument: candidate.instrument.clone(),
         parameters: candidate.parameters.clone(),
@@ -2556,19 +2610,9 @@ fn market_law(
             chain_sha256: candidate.trained_through.chain_hash.clone(),
         },
         qualification,
-        memory_initialization,
+        memory_initialization: None,
         memory_initialization_bound: None,
-    };
-    if previous.is_some_and(|previous| law.shares_memory_basis(previous)) {
-        law.memory_initialization_bound = previous.and_then(|previous| previous.memory_initialization_bound.clone());
     }
-    if law.memory_initialization_bound.is_none() {
-        law.memory_initialization_bound = Some(stationary_memory_bound(
-            &law, through, residual_confidence, formed_ns,
-        )?);
-    }
-    law.validate()?;
-    Ok(law)
 }
 
 fn stationary_memory_bound(
@@ -2653,9 +2697,9 @@ fn reconstruct_market_memory(
         Some(chain_hash),
         &mut position,
         None,
-        |event| matches!(event, Event::MarketRecovered { .. } | Event::EvidenceApplied { .. }),
+        |event| matches!(event, Event::MarketRecovered { .. } | Event::PublicHistoryOrigin { .. } | Event::EvidenceApplied { .. }),
         |_, _, _, before, event, after| {
-            if let Event::MarketRecovered { now_ns } = event {
+            if let Event::MarketRecovered { now_ns } | Event::PublicHistoryOrigin { now_ns } = event {
                 if *now_ns < law.time_origin_ns {
                     return Ok(());
                 }
@@ -2702,7 +2746,7 @@ fn reconstruct_market_memory(
             Ok(())
         },
     )?;
-    if state.model_unavailable.is_some() {
+    if state.model.is_some() && state.model_unavailable.is_some() {
         return Err("causal history unavailable: market observation has not recovered".into());
     }
     let formed_ns = state.clock_ns.max(law.time_origin_ns);
@@ -2821,76 +2865,12 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     };
     let mut last_publication = read_publication(&directory.join(PUBLICATION_FILE)).ok().flatten().map(Arc::new);
     let mut model: Option<(Model, String)> = None;
+    let mut execution_evaluated_cut = None;
     loop {
         let authorization = config.core.mandate.operating.as_ref();
         // The committed public law.
         let committed = super::public_learner::Committed::read(public).ok();
         let candidate = committed.as_ref().and_then(|c| c.incumbent());
-        if let Some(candidate) = candidate {
-            let needs_model = model.as_ref().is_none_or(|(m, _)| {
-                m.market.parameters_sha256 != candidate.parameters_sha256
-                    || current.position.as_ref().is_some_and(|(sequence, _, state)| {
-                        state.model.is_none()
-                            && (m.built_through.sequence != *sequence
-                                || m.market.memory_initialization.as_ref().is_some_and(|initialization| {
-                                    initialization.through.sequence != *sequence
-                                }))
-                    })
-            });
-            if needs_model {
-                let built = (|| -> Result<Model> {
-                    let previous_market = model.as_ref().map(|(m, _)| &m.market)
-                        .or_else(|| last_publication.as_ref().map(|publication| &publication.model.market));
-                    let (seq, hash, state) = current.position.as_ref()
-                        .ok_or("market candidate lacks a verified Core cut")?;
-                    let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                    let mut market = market_law(
-                        candidate, public.imbalance_levels, previous_market, None, &through,
-                        public.memory_residual_confidence, state.clock_ns.max(candidate.time_origin_ns),
-                    )?;
-                    let reusable_initialization = previous_market
-                        .filter(|previous| previous.shares_memory_basis(&market))
-                        .and_then(|previous| previous.memory_initialization.as_ref())
-                        .filter(|initialization| initialization.through == through)
-                        .cloned();
-                    let initialization = match reusable_initialization {
-                        Some(initialization) => Some(initialization),
-                        None => match reconstruct_market_memory(config, &market, &through) {
-                            Ok(initialization) => Some(initialization),
-                            Err(reason) if reason.starts_with("causal history unavailable:") => {
-                                current.last_refusal = Some(format!("memory history: {reason}"));
-                                None
-                            }
-                            Err(reason) => return Err(reason),
-                        },
-                    };
-                    market.memory_initialization = initialization;
-                    if market.memory_initialization.as_ref().is_none_or(|initialization| {
-                        initialization.last_recovery_ns.is_some()
-                    }) {
-                        market.memory_initialization_bound = stationary_memory_bound(
-                            &market,
-                            &through,
-                            public.memory_residual_confidence,
-                            state.clock_ns.max(candidate.time_origin_ns),
-                        ).ok();
-                    }
-                    market.validate()?;
-                    let execution = current.execution.law(&current.statistics, &market.parameters_sha256, through.clone(), None, Vec::new())?;
-                    let expires_ns = config.core.mandate.expires_ns.ok_or("mandate lacks the authorization end T")?;
-                    let m = Model::new(contract_sha256.clone(), market, execution, public.support.clone(), expires_ns, through);
-                    m.validate()?;
-                    Ok(m)
-                })();
-                match built {
-                    Ok(m) => {
-                        let sha = m.sha256()?;
-                        model = Some((m, sha));
-                    }
-                    Err(reason) => current.last_refusal = Some(format!("model: {reason}")),
-                }
-            }
-        }
         if let Some(cut) = CoreWatermark::read(config)? {
             if let Some((sequence, hash, _)) = &current.position
                 && (*sequence > cut.sequence
@@ -2905,9 +2885,96 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 current.advance(config, &cut, law_sha256, authorization, money_scale)?;
             }
         }
-        // Publish the model (with the current execution law) and the snapshot.
-        if let Some((m, _)) = &mut model
+        let mut revised_market = None;
+        let expires_ns = config.core.mandate.expires_ns;
+        if let Some(candidate) = candidate {
+            let needs_model = model.as_ref().is_none_or(|(m, _)| {
+                m.market.parameters_sha256 != candidate.parameters_sha256
+                    || m.market.time_origin_ns != candidate.time_origin_ns
+                    || m.market.trained_through.sequence != candidate.trained_through.sequence
+                    || m.market.trained_through.chain_sha256 != candidate.trained_through.chain_hash
+                    || m.market.qualification.as_ref().map(|proof| {
+                        (proof.scored_through.sequence, proof.scored_through.chain_sha256.as_str())
+                    }) != candidate.prospective.as_ref().map(|proof| {
+                        (proof.scored_through.sequence, proof.scored_through.chain_hash.as_str())
+                    })
+                    || current.position.as_ref().is_some_and(|(sequence, _, state)| {
+                        if let Some(installed) = &state.model {
+                            state.model_unavailable.is_none()
+                                && m.market.shares_memory_basis(&installed.market)
+                                && state.model_since_ns.is_some_and(|formed_ns| {
+                                    m.market.memory_initialization_bound.as_ref().is_none_or(|bound| {
+                                        !(bound.formed_from_ns..=bound.formed_through_ns).contains(&formed_ns)
+                                    })
+                                })
+                        } else {
+                            m.built_through.sequence != *sequence
+                                || m.market.memory_initialization.as_ref().is_some_and(|initialization| {
+                                    initialization.through.sequence != *sequence
+                                })
+                                || m.market.memory_initialization_bound.as_ref().is_some_and(|bound| {
+                                    m.market.memory_initialization.is_none() && bound.through.sequence != *sequence
+                                })
+                        }
+                    })
+            });
+            if needs_model {
+                let built = (|| -> Result<MarketLaw> {
+                    expires_ns.ok_or("mandate lacks the authorization end T")?;
+                    let (seq, hash, state) = current.position.as_ref()
+                        .ok_or("market candidate lacks a verified Core cut")?;
+                    let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
+                    let mut market = market_law(candidate, public.imbalance_levels);
+                    let residual_from_ns = if let Some(installed) = &state.model {
+                        if market.shares_memory_basis(&installed.market) {
+                            let formed_ns = state.model_since_ns
+                                .filter(|_| state.model_unavailable.is_none() && state.model_fault.is_none())
+                                .ok_or("compatible market memory has no covered formation cut")?;
+                            market.memory_initialization_bound = installed.market.memory_initialization_bound
+                                .as_ref().filter(|bound| {
+                                    (bound.formed_from_ns..=bound.formed_through_ns).contains(&formed_ns)
+                                }).cloned();
+                            market.memory_initialization_bound.is_none().then_some(formed_ns)
+                        } else {
+                            // This publication requests retirement. Its installation cut is still in the future.
+                            None
+                        }
+                    } else {
+                        market.memory_initialization = match reconstruct_market_memory(config, &market, &through) {
+                            Ok(initialization) => Some(initialization),
+                            Err(reason) if reason.starts_with("causal history unavailable:") => {
+                                current.last_refusal = Some(format!("memory history: {reason}"));
+                                None
+                            }
+                            Err(reason) => return Err(reason),
+                        };
+                        Some(market.memory_initialization.as_ref().map_or(
+                            state.clock_ns.max(candidate.time_origin_ns),
+                            |initialization| initialization.last_recovery_ns.unwrap_or(candidate.time_origin_ns),
+                        ))
+                    };
+                    if let Some(formed_ns) = residual_from_ns {
+                        market.memory_initialization_bound = Some(stationary_memory_bound(
+                            &market,
+                            &through,
+                            public.memory_residual_confidence,
+                            formed_ns,
+                        )?);
+                    }
+                    Ok(market)
+                })();
+                match built {
+                    Ok(market) => revised_market = Some(market),
+                    Err(reason) => current.last_refusal = Some(format!("model: {reason}")),
+                }
+            }
+        }
+        let previous_model = model.as_ref().map(|(model, _)| model);
+        let market = revised_market.as_ref().or_else(|| previous_model.map(|model| &model.market));
+        if let Some(market) = market
+            && let Some(expires_ns) = expires_ns
             && let Some((seq, hash, state)) = &current.position
+            && (revised_market.is_some() || execution_evaluated_cut != Some((*seq, *hash)))
         {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
             let window = config.core.mandate.identification.as_ref()
@@ -2921,7 +2988,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 });
             let qualification = window.and_then(|window| {
                 current.attempt_public_evidence.qualify(
-                    window, &m.market, &m.support, m.expires_ns, &state.config.contract,
+                    window, market, &public.support, expires_ns, &state.config.contract,
                 )
             });
             let minimum_fills = config.core.mandate.identification.as_ref()
@@ -2929,22 +2996,28 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 .or_else(|| authorization.map(|scope| scope.minimum_window_fills));
             let fill_cells = minimum_fills.map_or_else(Vec::new, |minimum_fills| {
                 current.fill_learning.qualify(
-                    state.clock_ns, minimum_fills, &m.support,
-                    &m.market.parameters_sha256, m.expires_ns,
+                    state.clock_ns, minimum_fills, &public.support,
+                    &market.parameters_sha256, expires_ns,
                 )
             });
-            match current.execution.law(&current.statistics, &m.market.parameters_sha256, through.clone(), qualification, fill_cells) {
+            match current.execution.law(&current.statistics, &market.parameters_sha256, through.clone(), qualification, fill_cells) {
                 Ok(mut execution) => {
                     // Changes to the publication cut alone carry no new
                     // execution evidence and must not churn model identity.
-                    execution.evidence.through = m.execution.evidence.through.clone();
-                    if execution != m.execution {
+                    let unchanged = revised_market.is_none() && previous_model.is_some_and(|previous| {
+                        execution.evidence.through = previous.execution.evidence.through.clone();
+                        execution == previous.execution
+                    });
+                    if unchanged {
+                        execution_evaluated_cut = Some((*seq, *hash));
+                    } else {
                         execution.evidence.through = through.clone();
-                        let rebuilt = Model::new(contract_sha256.clone(), m.market.clone(), execution, m.support.clone(), m.expires_ns, through);
+                        let rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, public.support.clone(), expires_ns, through);
                         match rebuilt.validate() {
                             Ok(()) => {
                                 let sha = rebuilt.sha256()?;
                                 model = Some((rebuilt, sha));
+                                execution_evaluated_cut = Some((*seq, *hash));
                             }
                             Err(reason) => current.last_refusal = Some(format!("model refresh: {reason}")),
                         }
@@ -3051,8 +3124,8 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                             evidence_through: evidence_through.clone(),
                             review_seconds: authorization.review_seconds,
                             continuation: continuation.clone(),
-                            inventory_values,
-                            inventory_decisions,
+                            inventory_values: inventory_values.into(),
+                            inventory_decisions: inventory_decisions.into(),
                             working_transition,
                             constraints,
                             eligibility,
@@ -3151,10 +3224,11 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 });
             let Some(lots) = exact_lots else { continue };
             let Some(joint) = forecast.lot_mark_ticks else { continue };
+            let Some(observed_joint) = sample.observed_fill_mark(lots, &units) else { continue };
             command_forecasts_with_exact_label += 1;
             for ((error, predicted), observed) in command_forecast_squared_error.iter_mut()
                 .zip([forecast.probability, forecast.lots, joint])
-                .zip([f64::from(u8::from(lots > 0)), lots as f64, 0.0])
+                .zip([f64::from(u8::from(lots > 0)), lots as f64, observed_joint])
             {
                 let midpoint = predicted.lower * 0.5 + predicted.upper * 0.5;
                 *error += (midpoint - observed).powi(2);

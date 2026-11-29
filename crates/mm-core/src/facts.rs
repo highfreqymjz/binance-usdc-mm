@@ -21,8 +21,11 @@ impl FundingForecast {
             .checked_add(self.receive_ns)
     }
 
-    pub(crate) fn rate(&self) -> f64 {
-        self.rate_atoms as f64 / 10_f64.powi(i32::from(self.rate_scale))
+    pub(crate) fn rate_interval(&self) -> Result<crate::control::interval::Interval> {
+        use crate::control::interval::Interval;
+        let denominator = 10_i128.checked_pow(u32::from(self.rate_scale))
+            .ok_or("Funding rate scale overflow")?;
+        Interval::from_integer(self.rate_atoms).div_positive(Interval::from_integer(denominator))
     }
 }
 /// Descriptive evidence from one bounded venue funding history read.

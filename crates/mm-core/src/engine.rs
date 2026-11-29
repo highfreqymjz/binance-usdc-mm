@@ -1796,7 +1796,7 @@ impl State {
         Vec<crate::control::snapshot::InventoryDecision>,
         Option<crate::control::snapshot::WorkingTransition>,
     )> {
-        use crate::control::inventory::{ResourceLimitedWork, SolverWork, reserve_solver_items};
+        use crate::control::inventory::{ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
         use crate::control::snapshot::InventoryDecision;
         check_solver_resources(0)?;
         self.check_model_contract(model)?;
@@ -1843,9 +1843,16 @@ impl State {
         let quote_checks = count.checked_mul(candidates.len()).ok_or("inventory quote work overflow")?;
         work.charge(quote_checks)?;
         reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, quote_checks)?;
+        reserve_solver_buffers(&mut work, &[
+            (count, std::mem::size_of::<(f64, f64)>()),
+            (count, std::mem::size_of::<(usize, usize, bool)>()),
+            (count, std::mem::size_of::<Vec<crate::control::inventory::InventoryState>>()),
+            (candidates.len(), std::mem::size_of::<&crate::control::select::Candidate>()),
+        ])?;
         let mut states = Vec::with_capacity(count);
         let mut alternatives = Vec::with_capacity(count);
         let mut assessments = Vec::with_capacity(count);
+        let mut capital_by_inventory = Vec::with_capacity(count);
         let mut reference_review = None;
         let mark = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("reference mark overflow")?;
         let worst_open_price = mark.max(base_worst_price);
@@ -1896,11 +1903,33 @@ impl State {
             let no_legal_quantity = (!buy_allowed || buy_room < minimum_possible_quote)
                 && (!sell_allowed || sell_room < minimum_possible_quote);
             assessments.push((legal_quotes.len(), choices.len(), no_legal_quantity));
+            capital_by_inventory.push((waiting_capital, command_capital));
             alternatives.push(choices);
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
         let (policy, values, possibly_positive) = policy.improve_reference(
             continuation.maximum_remaining_seconds, remaining, alternatives, constraints, &mut work,
+            |selected, work| {
+                let quote = selected.reference_action.as_ref()
+                    .ok_or("selected reference lacks quote geometry")?;
+                work.charge(candidates.len())?;
+                let candidate = candidates.iter().find(|candidate| {
+                    matches!(candidate.kind, crate::control::select::CandidateKind::Post { side, price_ticks, lots }
+                        if side == quote.side && price_ticks == quote.price_ticks && lots == quote.lots)
+                }).ok_or("selected reference is outside the enumerated quote domain")?;
+                let index = usize::try_from(i128::from(selected.lots) - i128::from(*lattice.start()))
+                    .map_err(|_| "selected reference inventory index overflow")?;
+                let &(waiting_capital, command_capital) = capital_by_inventory.get(index)
+                    .ok_or("selected reference lacks its source capital bounds")?;
+                let (_, mut complete) = crate::control::select::inventory_reference_rows(
+                    &inputs, model, continuation, &lattice, selected.lots, &[candidate], horizon,
+                    waiting_capital, command_capital, &selected.disposal, None, &mut reference_review, work,
+                )?;
+                if complete.len() != 1 {
+                    return Err("selected reference could not materialize on its source cut".into());
+                }
+                complete.pop().ok_or_else(|| "selected reference reward is missing".into())
+            },
         )?;
         let decisions = policy.reference_actions().into_iter()
             .zip(assessments).zip(possibly_positive)
@@ -2690,11 +2719,11 @@ impl State {
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
         let capital_money = self.occupied_margin(mark_price, account.reachable)? as f64 / money_scale;
-        let funding = self.funding_forecast.as_ref()
+        let funding_in_seconds = self.funding_forecast.as_ref()
             .filter(|forecast| forecast.receive_ns <= now_ns)
             .and_then(|forecast| {
                 let until_ns = forecast.settlement_ns()?.checked_sub(now_ns)?;
-                Some((until_ns as f64 / 1e9, forecast.rate()))
+                Some(until_ns as f64 / 1e9)
             });
         let expiry_ns = if identification_only {
             let scope = self.config.mandate.identification.as_ref()
@@ -2750,7 +2779,7 @@ impl State {
             maker_fee_rate,
             capital_money,
             request_headroom: self.pending_command_headroom()?.min(u32::MAX as usize) as u32,
-            funding,
+            funding_in_seconds,
             seconds_to_expiry,
             next_order_id,
             next_command_id,
@@ -2813,7 +2842,6 @@ impl State {
             let inventory_decision = control.inventory_decision(inputs.inventory_lots)?;
             let deadline = control.valid_until_ns.min(model.expires_ns);
             let working_transition = if let Some(transition) = &control.working_transition
-                && transition.cut_sha256 == self.working_transition_cut()?
                 && economic_eligible
                 && let Some(review_ns) = now_ns.checked_add(transition.review_duration_ns)
                 && review_ns <= deadline
@@ -2881,8 +2909,7 @@ impl State {
                 });
             }
         }
-        let working_transition_cut = (!decision.identification && !plan.commands.is_empty()
-            && inputs.orders.iter().any(|order| order.remaining_lots > 0))
+        let working_transition_cut = (!decision.identification && !plan.commands.is_empty())
             .then(|| self.working_transition_cut()).transpose()?;
         Ok(DecisionRecord {
             sequence: self.sequence,
@@ -2937,12 +2964,16 @@ impl State {
         now_ns: u64,
         inventory: impl IntoIterator<Item = i64>,
     ) -> Result<()> {
+        use crate::control::interval::Interval;
+
         let history = self.funding_history.as_ref()
             .ok_or("Unknown: Funding history evidence unavailable")?;
         if !history.complete {
             return Err("Unknown: Funding history evidence is incomplete".into());
         }
-        let forecast = self.funding_forecast.as_ref().ok_or("Unknown: Funding forecast unavailable")?;
+        let forecast = self.funding_forecast.as_ref()
+            .filter(|forecast| forecast.receive_ns <= now_ns)
+            .ok_or("Unknown: Funding forecast unavailable at the decision cut")?;
         let until = forecast.settlement_ns().ok_or("Funding settlement clock overflow")?;
         if until <= now_ns { return Err("Unknown: Funding forecast settlement has elapsed".into()); }
         let boundary = &continuation.inventory_boundary;
@@ -2955,19 +2986,22 @@ impl State {
         let cash = next.filter(|cash| cash.settlement_ns == until)
             .ok_or("Unknown: inventory continuation lacks the next Funding boundary")?;
         let units = self.config.contract.units();
-        let money = self.config.contract.notional(units.tick, units.lot)? as f64
-            / 10_f64.powi(i32::from(self.config.contract.money_decimals));
-        let rate = forecast.rate();
-        let mark = crate::control::interval::Interval::new(
-            model.support.minimum_mark_ticks as f64, model.support.maximum_mark_ticks as f64,
-        )?;
+        let money_scale = 10_i128.checked_pow(u32::from(self.config.contract.money_decimals))
+            .ok_or("Funding money scale overflow")?;
+        let money = Interval::from_integer(self.config.contract.notional(units.tick, units.lot)?)
+            .div_positive(Interval::from_integer(money_scale))?;
+        let mark = Interval::from_integer(i128::from(model.support.minimum_mark_ticks))
+            .hull(Interval::from_integer(i128::from(model.support.maximum_mark_ticks)));
+        let cash_per_long_lot = mark.mul(money)?.mul(forecast.rate_interval()?)?.scale(-1.0)?;
+        let mut inventory = inventory.into_iter().peekable();
+        let Some(&first) = inventory.peek() else { return Ok(()) };
+        let start = boundary.terminal.partition_point(|state| state.lots < first);
+        let mut published = boundary.terminal.iter().zip(&cash.cash_by_state).skip(start);
         for lots in inventory {
-            let index = boundary.terminal
-                .binary_search_by_key(&lots, |state| state.lots)
-                .map_err(|_| "Unknown: inventory outside the certified Funding domain")?;
-            let bound = cash.cash_by_state.get(index)
+            let (_, bound) = published.find(|(state, _)| state.lots >= lots)
+                .filter(|(state, _)| state.lots == lots)
                 .ok_or("Unknown: no Funding cash bound for the inventory coordinate")?;
-            let expected = mark.scale(-(lots as f64) * money * rate)?;
+            let expected = cash_per_long_lot.mul(Interval::from_integer(i128::from(lots)))?;
             if bound.lower > expected.lower || bound.upper < expected.upper {
                 return Err("Unknown: inventory Funding cash does not enclose current rate and mark support".into());
             }
@@ -3038,13 +3072,6 @@ impl State {
         if record.sequence != self.sequence
             || record.decision.now_ns != now_ns
             || record.decision.model_sha256 != model.sha256()?
-            || record.decision.basis_sha256 != self.decision_basis_sha256(record.decision.identification, now_ns)?
-            || record.decision.identification
-                && self.active_identification_scope(now_ns).is_none_or(|scope| {
-                    record.review_ns > now_ns.saturating_add(scope.review_ns).min(scope.expires_ns)
-                })
-            || !record.decision.identification
-                && record.review_ns > self.economic_control(now_ns)?.valid_until_ns
             || record.review_ns <= now_ns
             || record.review_ns != record.decision.review_ns.min(model.expires_ns)
             || record.execution_signature != self.execution_signature()?
@@ -3052,6 +3079,21 @@ impl State {
                 !self.economic_observation().is_ok_and(|current| &current == observation)
             })
         {
+            return Err("decision does not bind the current cut".into());
+        }
+        let (control, basis_sha256, latest_review_ns) = if record.decision.identification {
+            let scope = self.active_identification_scope(now_ns)
+                .ok_or("identification scope is inactive")?;
+            (
+                None,
+                crate::joint::controller::fingerprint(&self.config.mandate)?,
+                now_ns.saturating_add(scope.review_ns).min(scope.expires_ns),
+            )
+        } else {
+            let control = self.economic_control(now_ns)?;
+            (Some(control), control.sha256()?, control.valid_until_ns)
+        };
+        if record.decision.basis_sha256 != basis_sha256 || record.review_ns > latest_review_ns {
             return Err("decision does not bind the current cut".into());
         }
         if self
@@ -3081,7 +3123,7 @@ impl State {
                 {
                     return Err("decision certificate does not describe its plan".into());
                 }
-                if !certificate.identification {
+                if let Some(control) = control {
                     let inputs = self.control_inputs(now_ns, false)?;
                     if record.decision.selected_plan(&inputs)? != record.plan {
                         return Err("economic plan does not match the committed desired state".into());
@@ -3089,11 +3131,13 @@ impl State {
                     let [command] = record.plan.commands.as_slice() else {
                         return Err("economic plan needs one command".into());
                     };
-                    let control = self.economic_control(now_ns)?;
                     let has_working = inputs.orders.iter().any(|order| order.remaining_lots > 0);
                     match &command.action {
                         Action::Post { side, price, lots, .. } if !has_working => {
-                            if record.working_transition_cut.is_some()
+                            if record.working_transition_cut.as_ref().is_some_and(|cut| {
+                                chosen.score.lower <= 0.0
+                                    || !self.working_transition_cut().is_ok_and(|current| &current == cut)
+                            })
                                 || control.inventory_decision(inputs.inventory_lots)?.quote().is_none_or(|target| {
                                     target.side != *side || target.price_ticks != *price || target.lots != *lots
                                 })
@@ -3104,10 +3148,10 @@ impl State {
                         Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. } => {
                             let cut = self.working_transition_cut()?;
                             if record.working_transition_cut.as_ref() != Some(&cut)
+                                || chosen.score.lower <= 0.0
                                 || !control.eligibility.allows_economic_action()
                                 || control.working_transition.as_ref().is_none_or(|transition| {
-                                    transition.cut_sha256 != cut
-                                        || now_ns.checked_add(transition.review_duration_ns) != Some(record.review_ns)
+                                    now_ns.checked_add(transition.review_duration_ns) != Some(record.review_ns)
                                         || transition.candidate.plan.commands.first()
                                             .is_none_or(|published| published.action != command.action)
                                 })
@@ -3162,8 +3206,8 @@ impl State {
                         {
                             return Err("economic decision exceeds its execution qualification".into());
                         }
-                        if let Some(refusal) = self.economic_control(now_ns)?.eligibility.refusal()
-                        {
+                        let control = control.ok_or("economic decision lacks its local publication")?;
+                        if let Some(refusal) = control.eligibility.refusal() {
                             return Err(format!("economic action without eligibility: {refusal}"));
                         }
                     }
@@ -3629,10 +3673,9 @@ impl State {
             }
             Action::Post { .. } | Action::Amend { .. } => {}
         }
-        self.check_intent_model(intent, now_ns)?;
+        self.check_maker_commitment(intent, now_ns)?;
         let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
         model.market.memory_error_at(self.model_since_ns, now_ns)?;
-        self.check_live_operating_commitment(intent, now_ns)?;
         self.check_risk(now_ns)?;
         self.quote_gate(action, now_ns)?;
         let mut safety = self.safety.clone();
@@ -3679,13 +3722,13 @@ impl State {
     /// child has no prepared order mutation to undo; exchange eligibility
     /// is checked upon activation, not against an unconfirmed predecessor.
     fn unsent_maker_eligibility(&self, intent: &Intent, now_ns: u64) -> Result<()> {
-        self.check_intent_model(intent, now_ns)?;
+        self.check_maker_commitment(intent, now_ns)?;
         if intent.status == CommandStatus::Prepared {
             self.quote_gate(&intent.command.action, now_ns)?;
         }
-        self.check_live_operating_commitment(intent, now_ns)
+        Ok(())
     }
-    fn check_intent_model(&self, intent: &Intent, now_ns: u64) -> Result<()> {
+    fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<()> {
         self.check_prepared_working_cut(intent)?;
         if now_ns < intent.created_ns
             || now_ns >= self.feedback_review_deadline_ns(intent.command.id)?
@@ -3700,7 +3743,6 @@ impl State {
         self.check_model_contract(model)?;
         if !certificate.risk_increasing
             || certificate.model_sha256 != model.sha256()?
-            || certificate.basis_sha256 != self.decision_basis_sha256(certificate.identification, now_ns)?
             || certificate.checked_ns != intent.created_ns
             || certificate.expires_ns < intent.expires_ns
         {
@@ -3709,22 +3751,8 @@ impl State {
                     .into(),
             );
         }
-        Ok(())
-    }
-    fn check_live_operating_commitment(&self, intent: &Intent, now_ns: u64) -> Result<()> {
-        if !matches!(
-            intent.command.action,
-            Action::Post { .. } | Action::Amend { .. }
-        ) {
-            return Ok(());
-        }
-        let Some(certificate) = intent.decision_certificate.as_ref() else {
-            return Err("Maker intent lacks a decision certificate".into());
-        };
         if !certificate.identification {
-            if !self.model.as_ref().is_some_and(|model| {
-                model.execution.qualified_at(now_ns) && model.execution.has_live_fill_evidence(now_ns)
-            }) {
+            if !model.execution.qualified_at(now_ns) || !model.execution.has_live_fill_evidence(now_ns) {
                 return Err("operating execution qualification is absent or expired".into());
             }
             // Ordinary operating risk: the snapshot's eligibility must still
@@ -3744,7 +3772,8 @@ impl State {
         let scope = self.active_identification_scope(now_ns)
             .ok_or("identification order lacks independent authorization")?;
         let id = format!("identification:{}", intent.command.id);
-        if !matches!(intent.command.action, Action::Post { .. })
+        if certificate.basis_sha256 != crate::joint::controller::fingerprint(&self.config.mandate)?
+            || !matches!(intent.command.action, Action::Post { .. })
             || now_ns >= scope.expires_ns
             || !self
                 .safety
@@ -5915,7 +5944,7 @@ impl State {
                         self.check_reduce(*command_id, *side, quantity)?;
                     }
                     action => {
-                        self.check_intent_model(&intent, *now_ns)?;
+                        self.check_maker_commitment(&intent, *now_ns)?;
                         self.check_risk(*now_ns)?;
                         // Admission checked the fee and the price band at
                         // the book and mark of its time; the send needs
@@ -7524,14 +7553,6 @@ impl Engine {
         self.commit_from(event, None, CommitMode::Standard)
     }
     fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
-        if let Event::Attempt {
-            command_id, now_ns, ..
-        } = &event
-            && let Some(intent) = self.state.commands.get(command_id)
-        {
-            self.state
-                .check_live_operating_commitment(intent, *now_ns)?;
-        }
         let mut next = self.state.as_ref().clone();
         if let Some(snapshot) = assessed
             && !Arc::ptr_eq(snapshot, &self.state)

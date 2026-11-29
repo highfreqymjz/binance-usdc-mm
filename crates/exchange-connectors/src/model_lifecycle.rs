@@ -409,6 +409,19 @@ impl Lifecycle {
                 if engine.state().model_fault.is_some() {
                     return Ok(());
                 }
+                let Some(bound) = model.market.memory_initialization_bound.as_ref() else {
+                    self.status.refusal = Some("market installation awaits initialization evidence".into());
+                    return Ok(());
+                };
+                let through = model.market.memory_initialization.as_ref()
+                    .map_or(&bound.through, |initialization| &initialization.through);
+                let (next, chain_hash) = engine.chain_head();
+                if next.checked_sub(1) != Some(through.sequence)
+                    || mm_core::journal::parse_hex(&through.chain_sha256) != Some(chain_hash)
+                {
+                    self.status.refusal = Some("market installation awaits evidence at the current Core cut".into());
+                    return Ok(());
+                }
                 let path = self.directory.join(format!(
                     "model-{:06}-{model_sha256}.json",
                     engine.state().model_epoch + 1
