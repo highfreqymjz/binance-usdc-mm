@@ -229,6 +229,8 @@ def verify_demo_paths(config, instance):
     for directory in (trader, learner):
         if directory.resolve() != directory:
             raise ValueError("Demo state directories cannot resolve through an alias")
+    if trader == learner or trader in learner.parents or learner in trader.parents:
+        raise ValueError("Demo Trader and Learner directories must be disjoint")
     optional = (("storage_budget", "directory", trader), ("alerts", "file", trader / "alerts.jsonl"))
     expected = [
         (config, "core_wal", trader / "core.wal"),

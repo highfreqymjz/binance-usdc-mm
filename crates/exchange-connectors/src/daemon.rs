@@ -1200,6 +1200,10 @@ impl GroupCommitConfig {
 }
 #[derive(Serialize)]
 pub struct Report {
+    pub environment: crate::Environment,
+    pub deployment: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub demo_execution_mode: Option<&'static str>,
     /// Incomplete final Core records dropped on resume.
     pub repaired_tails: Vec<TornTail>,
     pub clean_shutdown: bool,
@@ -3406,6 +3410,10 @@ pub(crate) fn run_stoppable(
             crate::model_lifecycle::CoreWatermark::publish(&state_dir(&config), &engine)?;
         }
         Ok(Report {
+            environment: config.binding.environment,
+            deployment: config.binding.deployment.clone(),
+            demo_execution_mode: (config.binding.environment == crate::Environment::Demo && !decision_shadow)
+                .then(|| if config.core.mandate.operating.is_some() { "economic" } else { "diagnostic" }),
             repaired_tails,
             clean_shutdown,
             decision_shadow_no_send: decision_shadow,
