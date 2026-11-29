@@ -555,7 +555,9 @@ pub(crate) fn active_set(
                 &model.market.features, &inputs.features,
             )?;
             let shared_maximum = evidence.iter().filter(|context| {
-                context.shares_service_domain(query_context)
+                context.quote.side == query_context.quote.side
+                    && context.reference_imbalance_micros.is_some()
+                        == query_context.reference_imbalance_micros.is_some()
             }).map(|context| context.quote.remaining_lots)
                 .max().unwrap_or(0).min(model.support.maximum_order_lots);
             let post_maximum = if inputs.identification_only { minimum } else { shared_maximum };
@@ -835,7 +837,9 @@ fn supported_reference_post(
     Ok(model.execution.fill_cells.iter().any(|cell| {
         inputs.now_ns < cell.valid_until_ns
             && lots <= cell.key.context.quote.remaining_lots
-            && cell.key.context.shares_service_domain(query)
+            && cell.key.context.quote.side == query.quote.side
+            && cell.key.context.reference_imbalance_micros.is_some()
+                == query.reference_imbalance_micros.is_some()
     }))
 }
 

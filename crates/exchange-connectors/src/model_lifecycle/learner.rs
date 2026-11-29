@@ -27,7 +27,7 @@ use mm_core::{
     risk::OperatingAuthorization,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -448,6 +448,7 @@ struct OrderTrack {
 }
 
 const MAX_FILL_OUTCOMES: usize = 20_000;
+const MAX_COMMAND_EXECUTIONS: usize = 32;
 
 fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
     while samples.len() >= MAX_FILL_OUTCOMES {
@@ -1223,7 +1224,7 @@ impl AttemptExecution {
     fn observe(
         command_id: u64, pending: &PendingPublicAttempt, before: &State, after: &State, event: &Event,
         through: Watermark,
-    ) -> Option<Self> {
+    ) -> Option<Vec<Self>> {
         use mm_core::{engine::CommandStatus, input::Fact, joint::control::Action, orders::Pending};
         let Event::EvidenceApplied { frame, .. } = event else { return None };
         if !matches!(frame.source.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE")
@@ -1240,37 +1241,51 @@ impl AttemptExecution {
         if old.generation != key.generation || old.reduce_only || new.reduce_only {
             return None;
         }
-        let mut booked = frame.facts.iter().filter_map(|fact| {
+        let booked = frame.facts.iter().filter_map(|fact| {
             let Fact::Fill { order_id, generation, trade } = fact else { return None };
             (before.ledger.recorded_trade(trade.id).is_none())
                 .then(|| after.ledger.recorded_trade(trade.id).map(|trade| (*order_id, *generation, trade)))?
         });
-        let (order_id, generation, trade) = booked.next()?;
-        if order_id != key.id || generation != Some(key.generation)
-            || booked.any(|(id, other_generation, other)| {
-                id != order_id || other_generation != generation || other.id != trade.id
-            })
-        {
+        if new.generation != old.generation {
             return None;
         }
-        // A same-frame amendment can change the displayed generation. Attribute
-        // the fill only while its generation is the same on both sides of the cut.
-        if new.generation != old.generation
-            || !new.order.trades_in(trade.id, trade.id).any(|(_, quantity)| quantity == trade.quantity)
-            || new.order.filled.checked_sub(old.order.filled)? != trade.quantity
-            || after.ledger.position.checked_sub(before.ledger.position)? != trade.side.checked_mul(trade.quantity)?
-            || trade.maker == Some(false)
+        let capacity = MAX_COMMAND_EXECUTIONS.checked_sub(
+            pending.following_executions.len() + usize::from(pending.first_execution.is_some()),
+        )?;
+        let mut trades = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut filled = 0i64;
+        let mut position = before.ledger.position;
+        for (order_id, generation, trade) in booked {
+            if order_id != key.id || generation != Some(key.generation)
+                || trade.side != old.order.side || trade.quantity <= 0 || trade.maker == Some(false)
+                || !new.order.trades_in(trade.id, trade.id).any(|(_, quantity)| quantity == trade.quantity)
+            {
+                return None;
+            }
+            if seen.insert(trade.id) {
+                if trades.len() == capacity {
+                    return None;
+                }
+                filled = filled.checked_add(trade.quantity)?;
+                position = position.checked_add(trade.side.checked_mul(trade.quantity)?)?;
+                trades.push(trade);
+            }
+        }
+        if trades.is_empty()
+            || new.order.filled.checked_sub(old.order.filled)? != filled
+            || after.ledger.position != position
         {
             return None;
         }
         let maximum_age = before.model.as_ref()?.support.maximum_market_age_ns;
-        let execution_time_bounds_ns = trade.execution_ms.and_then(|exchange_ms| {
+        let execution_time_bounds_ns = |exchange_ms| {
             if before.authority_faults.contains_key("/fapi/v1/time") {
                 return None;
             }
             before.authority_sources.get("/fapi/v1/time")?
                 .exchange_transaction_time_range(exchange_ms, frame.receive_ns)
-        });
+        };
         let mark = |state: &State| {
             let mark = state.official_mark.as_ref()?;
             let age = frame.receive_ns.checked_sub(mark.receive_ns)?;
@@ -1304,26 +1319,34 @@ impl AttemptExecution {
                 }))
                 .then_some(receipt.outcome)
         });
-        let mut execution = Self {
-            order: key.clone(), trade: trade.clone(), received_ns: frame.receive_ns,
-            execution_time_bounds_ns, through,
-            inventory_before_atoms: before.ledger.position, inventory_after_atoms: after.ledger.position,
-            remaining_atoms: new.order.total.checked_sub(new.order.filled)?,
-            successor_price_atoms: new.price,
-            successor_terminal: new.order.terminal,
-            successor_pending: new.order.pending,
-            settled_result,
-            mark_before_atoms: mark(before), mark_after_atoms: mark(after),
-            net_edge_18: None,
-            isolated_cut: !market_inputs_except_trade_changed(before, after)
-                && before.last_public_trade == after.last_public_trade
-                && before.ledger.trade_count().checked_add(1) == Some(after.ledger.trade_count())
-                && before.ledger.cash_event_count() == after.ledger.cash_event_count()
-                && before.orders.iter().filter(|(id, _)| **id != key.id)
-                    .eq(after.orders.iter().filter(|(id, _)| **id != key.id)),
-        };
-        execution.net_edge_18 = execution.net_edge(after);
-        Some(execution)
+        let isolated_cut = !market_inputs_except_trade_changed(before, after)
+            && before.last_public_trade == after.last_public_trade
+            && before.ledger.trade_count().checked_add(trades.len()) == Some(after.ledger.trade_count())
+            && before.ledger.cash_event_count() == after.ledger.cash_event_count()
+            && before.orders.iter().filter(|(id, _)| **id != key.id)
+                .eq(after.orders.iter().filter(|(id, _)| **id != key.id));
+        let count = trades.len();
+        let mut position = before.ledger.position;
+        let mut remaining = new.order.total.checked_sub(old.order.filled)?;
+        trades.into_iter().enumerate().map(|(index, trade)| {
+            let inventory_before_atoms = position;
+            position = position.checked_add(trade.side.checked_mul(trade.quantity)?)?;
+            remaining = remaining.checked_sub(trade.quantity)?;
+            let mut execution = Self {
+                order: key.clone(), trade: trade.clone(), received_ns: frame.receive_ns,
+                execution_time_bounds_ns: trade.execution_ms.and_then(execution_time_bounds_ns),
+                through: through.clone(),
+                inventory_before_atoms, inventory_after_atoms: position, remaining_atoms: remaining,
+                successor_price_atoms: new.price,
+                successor_terminal: index + 1 == count && new.order.terminal,
+                successor_pending: new.order.pending,
+                settled_result,
+                mark_before_atoms: mark(before), mark_after_atoms: mark(after),
+                net_edge_18: None, isolated_cut,
+            };
+            execution.net_edge_18 = execution.net_edge(after);
+            Some(execution)
+        }).collect()
     }
 
     fn enrich(&mut self, state: &State) -> bool {
@@ -1431,16 +1454,10 @@ impl AttemptPublicSample {
             && result.outcome == ReceiptOutcome::Accepted
             && result.through.sequence < fill.through.sequence;
         let same_frame_result = !result.clean && fill.through == result.through;
-        if self.intervening_cut || !fill.isolated_cut
-            || fill.settled_result != Some(result.outcome) || fill.net_edge_18.is_none()
-            || !(earlier_post_result || same_frame_result)
-            || fill.through.sequence >= self.event_through.sequence
-            || fill.received_ns >= cutoff || result.commit_delay_ns >= cut_lower
-            || !fill.occurred_during(self.attempted_ns, cutoff)
-            || fill.mark_after_atoms != Some(mark)
+        if self.intervening_cut || !(earlier_post_result || same_frame_result)
+            || result.commit_delay_ns >= cut_lower
             || touch.mark_ticks.checked_mul(units.tick) != Some(mark)
             || !fees.usable_at(self.attempted_ns / 1_000_000)
-            || !fees.usable_at(fill.received_ns / 1_000_000)
         {
             return None;
         }
@@ -1454,11 +1471,6 @@ impl AttemptPublicSample {
                 self.origin.previous_order.as_ref()?.price_atoms,
             _ => return None,
         };
-        if !fill.successor_terminal && matches!(key.operation, CommandOperation::Cancel)
-            && result.outcome == ReceiptOutcome::Accepted
-        {
-            return None;
-        }
         let scale = 10_i128.checked_pow(u32::from(18_u8.checked_sub(contract.money_decimals)?))?;
         let denominator = mm_core::contracts::FEE_RATE_DENOMINATOR;
         let quantum = 10_i128.checked_pow(u32::from(18_u8.checked_sub(fees.rounding_scale)?))?;
@@ -1476,7 +1488,9 @@ impl AttemptPublicSample {
                 || trade.price != price || trade.side != i64::from(quote.side)
                 || trade.quantity <= 0 || trade.quantity % units.lot != 0
                 || previous.is_some_and(|prior| {
-                    prior.successor_terminal || prior.through.sequence >= execution.through.sequence
+                    prior.successor_terminal || prior.through.sequence > execution.through.sequence
+                        || (prior.through.sequence == execution.through.sequence
+                            && (prior.through != execution.through || prior.received_ns != execution.received_ns))
                         || prior.inventory_after_atoms != execution.inventory_before_atoms
                 })
             {
@@ -1498,7 +1512,11 @@ impl AttemptPublicSample {
             }
             previous = Some(execution);
         }
-        Some(CommandFillShape { lots, terminal: previous?.successor_terminal })
+        let terminal = previous?.successor_terminal;
+        if !terminal && key.operation == CommandOperation::Cancel && result.outcome == ReceiptOutcome::Accepted {
+            return None;
+        }
+        Some(CommandFillShape { lots, terminal })
     }
 
     fn stratum(&self, units: &mm_core::rules::Units) -> Option<CommandEffectKey> {
@@ -2055,17 +2073,16 @@ impl AttemptPublicEvidence {
                         Some(result) => matches!(&pending.origin.action, Action::Post { .. })
                             && result.outcome == mm_core::engine::ReceiptOutcome::Accepted,
                     };
-                    if eligible && pending.following_executions.len() < MAX_FILL_OUTCOMES
-                        && let Some(execution) = AttemptExecution::observe(
-                            command_id, pending, before, after, event, watermark(),
-                        )
+                    if eligible && let Some(executions) = AttemptExecution::observe(
+                        command_id, pending, before, after, event, watermark(),
+                    )
                     {
                         recorded_execution = true;
-                        if had_execution {
-                            pending.following_executions.push(execution);
-                        } else {
-                            pending.first_execution = Some(execution);
+                        let mut executions = executions.into_iter();
+                        if !had_execution {
+                            pending.first_execution = executions.next();
                         }
+                        pending.following_executions.extend(executions);
                     }
                 }
             }

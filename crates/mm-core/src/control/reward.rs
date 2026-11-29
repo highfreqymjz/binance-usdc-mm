@@ -24,12 +24,6 @@ pub struct ValueVector {
     pub resources: ResourceVector,
 }
 impl ValueVector {
-    /// Enclose a mixture whose branch probabilities sum to one. Probability
-    /// intervals are conditional on the same market cell for every branch.
-    pub fn conditional_mixture(branches: &[(Interval, Self)]) -> Result<Self> {
-        Self::conditional_mixture_iter(branches.iter().map(|(probability, value)| (*probability, value)))
-    }
-
     /// Mix borrowed branch values without constructing a temporary owned
     /// branch vector. The iterator must be cloneable because every component
     /// is enclosed with the same conditional probability set.

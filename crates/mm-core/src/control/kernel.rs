@@ -118,7 +118,6 @@ pub struct StepRow {
     pub fills: Vec<Fill>,
     execution: Option<(usize, Vec<ProjectedFill>)>,
     structural_execution: Option<(usize, Vec<Interval>)>,
-    exact_execution: bool,
     trade_channel_mass: Option<(usize, f64)>,
     service_lots_upper: Option<i64>,
     /// Mark change over the step, ticks.
@@ -207,33 +206,6 @@ impl StepRow {
             .map(|(_, tails)| tails.as_slice())
     }
 
-    pub fn realizations(&self, input: &KernelInput<'_>) -> Result<Vec<(Interval, Self)>> {
-        let Some((order, outcomes)) = &self.execution else {
-            return Ok(vec![(Interval::point(1.0), self.clone())]);
-        };
-        let mut branches = Vec::new();
-        for fill in outcomes.iter().filter(|fill| fill.outcome.probability.upper > 0.0) {
-            let outcome = fill.outcome;
-            let mut row = self.clone();
-            row.execution = None;
-            row.exact_execution = true;
-            row.fills = if fill.lots.upper == 0.0 { Vec::new() } else {
-                vec![Fill { order: *order, lots: fill.lots }]
-            };
-            let origin = input.touch.mark_ticks as f64;
-            let fill_mark = outcome.mark_move_ticks.clamp(
-                input.mark_support_ticks.lower - origin,
-                input.mark_support_ticks.upper - origin,
-            )?;
-            row.mark_change_ticks = fill_mark;
-            row.reward = RewardContext::from_input(input).row(
-                &input.orders, &row.fills, fill_mark, self.elapsed_seconds, None,
-            )?;
-            branches.push((outcome.probability, row));
-        }
-        Ok(branches)
-    }
-
     pub fn fill_moments(&self, order: usize, maximum_lots: i64) -> Result<FillMoments> {
         if let Some((target, outcomes)) = &self.execution
             && *target == order
@@ -262,83 +234,6 @@ impl StepRow {
             }
         }))
     }
-
-    /// Project the same-price FIFO allocations onto aggregate signed fill lots.
-    /// Order priority is unobserved. At one price, total own fill is bounded
-    /// by the shared service and member support, regardless of its allocation.
-    pub(super) fn signed_fill_bounds(&self, orders: &[KernelOrder]) -> Result<(i64, i64)> {
-        if self.fills.is_empty() {
-            return Ok((0, 0));
-        }
-        let mut bounds = (0i64, 0i64);
-        for at_price in self.fills.chunk_by(|a, b| {
-            orders[a.order].price_ticks == orders[b.order].price_ticks
-        }) {
-            let side = orders[at_price[0].order].side;
-            let (low, high) = fill_total_bounds(orders, at_price, self.service_lots_upper)?;
-            let signed = match side {
-                1 => (low, high),
-                -1 => (-high, -low),
-                _ => return Err("invalid fill side".into()),
-            };
-            if self.exact_execution {
-                // A calibrated realization conditions on one order's quantity band.
-                return Ok(signed);
-            }
-            // An aggregate notification can match one own price or miss all.
-            bounds = (bounds.0.min(signed.0), bounds.1.max(signed.1));
-        }
-        Ok(bounds)
-    }
-}
-
-impl StepRow {
-    pub(super) fn command_terminal(
-        &self, input: &KernelInput<'_>, inventory: i64, orders: &[KernelOrder], capital_seconds: Interval,
-    ) -> Result<Self> {
-        let mut terminal = self.clone();
-        terminal.execution = None;
-        terminal.exact_execution = false;
-        terminal.fills.clear();
-        if let EventTag::AggregateTrade { aggressor } = self.event {
-            // Command outcomes do not identify the conditional fill law at
-            // the terminal public event. Bound service without reusing it.
-            for (index, order) in orders.iter().enumerate().filter(|(_, order)| order.side == -aggressor) {
-                let maximum = order.remaining_lots.min(self.service_lots_upper.unwrap_or(i64::MAX));
-                if maximum > 0 {
-                    terminal.fills.push(Fill { order: index, lots: Interval::new(0.0, maximum as f64)? });
-                }
-            }
-            terminal.fills.sort_unstable_by_key(|fill| orders[fill.order].price_ticks);
-        }
-        let mut context = RewardContext::from_input(input);
-        context.inventory_lots = inventory;
-        terminal.reward = context.row(
-            orders, &[], self.mark_change_ticks, self.time_support_seconds,
-            self.command_funding(input, inventory),
-        )?;
-        for at_price in terminal.fills.chunk_by(|left, right| {
-            orders[left.order].price_ticks == orders[right.order].price_ticks
-        }) {
-            let (_, maximum) = fill_total_bounds(orders, at_price, self.service_lots_upper)?;
-            let aggregate = Fill { order: at_price[0].order, lots: Interval::new(0.0, maximum as f64)? };
-            terminal.reward = terminal.reward.hull(&context.row(
-                orders, &[aggregate], self.mark_change_ticks, self.time_support_seconds, None,
-            )?)?;
-        }
-        terminal.reward.resources[CAPITAL_SECONDS] = capital_seconds;
-        Ok(terminal)
-    }
-
-    fn command_funding(&self, input: &KernelInput<'_>, inventory: i64) -> Option<f64> {
-        if self.event != EventTag::Horizon {
-            return None;
-        }
-        input.funding_at_horizon.map(|term| {
-            -(inventory as f64) * input.touch.mark_ticks as f64 * input.money_per_lot_tick * term.rate
-        })
-    }
-
 }
 
 fn fill_total_bounds(
@@ -771,6 +666,7 @@ impl Evaluator {
                         let maximum = fills.iter().find(|fill| fill.order == *order)
                             .map_or(0, |fill| fill.lots.upper as i64);
                         if let Some(evidence) = input.execution.fill_cell(key, input.now_ns) {
+                            let service_rate = input.execution.fill_service_rate(key, input.now_ns);
                             let mark_support = input.mark_support_ticks
                                 .sub(Interval::point(input.touch.mark_ticks as f64))?;
                             let key = ServiceTailKey::new(channel, cell.quantity_support,
@@ -781,7 +677,7 @@ impl Evaluator {
                                 &mut self.service_tails, key, marks, bands,
                             )?;
                             evidence.outcomes_with_service_for_bands(
-                                &tails, cell.probability.lower, maximum, mark_support, bands,
+                                &tails, service_rate, cell.probability.lower, maximum, mark_support, bands,
                             )
                                 .map(|outcomes| (*order, outcomes))
                         } else {
@@ -835,7 +731,6 @@ impl Evaluator {
                         fills,
                         execution,
                         structural_execution,
-                        exact_execution: false,
                         trade_channel_mass: Some((channel, cell.probability.lower)),
                         service_lots_upper: cell.service_lots_upper,
                         mark_change_ticks: mark_change,
@@ -903,7 +798,6 @@ impl Evaluator {
                         fills: Vec::new(),
                         execution: None,
                         structural_execution: None,
-                        exact_execution: false,
                         trade_channel_mass: None,
                         service_lots_upper: None,
                         mark_change_ticks: mark_change,
@@ -939,7 +833,6 @@ impl Evaluator {
             fills: Vec::new(),
             execution: None,
             structural_execution: None,
-            exact_execution: false,
             trade_channel_mass: None,
             service_lots_upper: None,
             mark_change_ticks: Interval::point(0.0),
@@ -1387,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn successor_projection_preserves_same_price_total() -> Result<()> {
+    fn fill_bounds_preserve_same_price_total() -> Result<()> {
         let orders = [99, 99].map(|price_ticks| KernelOrder {
             key: OrderKey { id: 1, generation: 0 },
             side: 1,
@@ -1396,33 +1289,12 @@ mod tests {
             ahead_lots: Interval::point(0.0),
             resting_age: RestingAge::Entry,
         });
-        let row = StepRow {
-            event: EventTag::AggregateTrade { aggressor: -1 },
-            probability: Interval::point(1.0),
-            elapsed_seconds: Interval::point(0.1),
-            time_support_seconds: Interval::point(0.1),
-            reward: ValueVector::zero(),
-            execution: None,
-            structural_execution: None,
-            exact_execution: false,
-            trade_channel_mass: Some((0, 1.0)),
-            service_lots_upper: None,
-            fills: vec![
-                Fill {
-                    order: 0,
-                    lots: Interval::new(0.0, 2.0)?,
-                },
-                Fill {
-                    order: 1,
-                    lots: Interval::new(0.0, 2.0)?,
-                },
-            ],
-            mark_change_ticks: Interval::point(0.0),
-            trade_lot_support: Some((1, None)),
-            bid_after_ticks: 99,
-            ask_after_ticks: 101,
-        };
-        assert_eq!(row.signed_fill_bounds(&orders)?, (0, 4));
+        let fills = vec![
+            Fill { order: 0, lots: Interval::new(0.0, 2.0)? },
+            Fill { order: 1, lots: Interval::new(0.0, 2.0)? },
+        ];
+        assert_eq!(fill_total_bounds(&orders, &fills, None)?, (0, 4));
+        assert_eq!(fill_total_bounds(&orders, &fills, Some(3))?, (0, 3));
         Ok(())
     }
 }

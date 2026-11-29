@@ -55,9 +55,15 @@ impl FillContext {
         (((imbalance.clamp(-1.0, 1.0) * 1_000_000.0).round() as i32), reference_imbalance)
     }
 
-    pub(super) fn shares_service_domain(self, other: Self) -> bool {
-        self.quote.side == other.quote.side
-            && self.reference_imbalance_micros.is_some() == other.reference_imbalance_micros.is_some()
+    pub fn service_feature_cells(self) -> [u16; 6] {
+        [self.quote.passive_offset_ticks, self.spread_ticks, self.ahead_microlots,
+            i64::from(self.imbalance_micros),
+            i64::from(self.reference_imbalance_micros.unwrap_or(0)),
+            self.quote.remaining_lots]
+            .map(|value| {
+                let exponent = (u64::BITS - value.unsigned_abs().leading_zeros()) as u16;
+                u16::from(value < 0) * 128 + exponent
+            })
     }
 }
 
@@ -185,6 +191,9 @@ pub struct FillCell {
     /// estimates are consumed only from a separately qualified local cell.
     #[serde(default)]
     pub shared_service: bool,
+    /// Prospectively covered dyadic feature cells of the shared service law.
+    #[serde(default)]
+    pub service_feature_cells: [Vec<u16>; 6],
     /// Indexed by the cell's quantity bands. The zero band includes unmatched prices.
     pub outcomes: Vec<FillOutcome>,
     /// Probability that an aggregate notification is at the quote price.
@@ -206,11 +215,18 @@ pub struct FillCell {
 }
 
 impl FillCell {
+    pub(super) fn service_applies(&self, key: FillCellKey) -> bool {
+        self.shared_service && self.key == key.service_key()
+            && key.context.service_feature_cells().iter().zip(&self.service_feature_cells)
+                .all(|(cell, supported)| supported.binary_search(cell).is_ok())
+    }
+
     /// Project the joint constraints on the shared FIFO tails onto each
     /// quantity atom. The public row's mass is independent of this projection.
     pub(super) fn outcomes_with_service_for_bands(
         &self,
         structural_tails: &[Interval],
+        service_rate: Option<Interval>,
         quantity_cell_mass: f64,
         maximum_lots: i64,
         mark_support: Interval,
@@ -225,29 +241,31 @@ impl FillCell {
         {
             return None;
         }
-        // The trained price match is marginal over public quantities. Bound
-        // it on this quantity row before coupling it to the structural tail.
-        let price = if self.shared_service {
-            // This correction is scored against every mature arrival,
-            // including unmatched prices, so its tails already include
-            // the price-match event.
+        let mass = if quantity_cell_mass == 1.0 {
             Interval::point(1.0)
-        } else if quantity_cell_mass == 1.0 {
-            self.price_match
         } else if quantity_cell_mass.next_down() > 0.0 {
-            let mass = Interval::new(quantity_cell_mass.next_down(), quantity_cell_mass.next_up().min(1.0)).ok()?;
-            let joint = intersection_probability(self.price_match, mass).ok()?;
-            Interval::new(
-                (joint.lower / mass.upper).next_down().max(0.0),
-                (joint.upper / mass.lower).next_up().min(1.0),
-            ).ok()?
+            Interval::new(quantity_cell_mass.next_down(), quantity_cell_mass.next_up().min(1.0)).ok()?
         } else {
             Interval::new(0.0, 1.0).ok()?
         };
+        // Transfer a marginal constraint to the current public quantity row
+        // through Frechet bounds, preserving its unknown dependence.
+        let on_quantity_row = |probability: Interval| -> Option<Interval> {
+            if mass.lower <= 0.0 {
+                return Interval::new(0.0, 1.0).ok();
+            }
+            let joint = intersection_probability(probability, mass).ok()?;
+            Interval::new(
+                (joint.lower / mass.upper).next_down().max(0.0),
+                (joint.upper / mass.lower).next_up().min(1.0),
+            ).ok()
+        };
+        let price = if self.shared_service { Interval::point(1.0) }
+            else { on_quantity_row(self.price_match)? };
         let mut tails = Vec::with_capacity(count + 1);
         tails.push(Interval::point(1.0));
         for &tail in structural_tails {
-            let calibrated = match self.fill_rate_log_multiplier {
+            let calibrated = match service_rate.or(self.fill_rate_log_multiplier) {
                 Some(rate) => calibrate_hazard_tail(tail, rate).ok()?,
                 None => tail,
             };
@@ -269,19 +287,28 @@ impl FillCell {
         for (index, &(lower, upper)) in bands.iter().enumerate() {
             let trained_band = trained_bands.get(index).copied();
             let implied = tails[index].sub(tails[index + 1]).ok()?.clamp(0.0, 1.0).ok()?;
-            let outcome = FillOutcome {
-                probability: implied,
-                // Quantity support comes from shared FIFO structure. Local
-                // Mark evidence is used only when its complete trained band
-                // matches this projection.
-                mark_move_ticks: trained_band
-                    .filter(|_| !self.shared_service)
-                    .filter(|&(trained_lower, trained_upper)| {
-                        lower == trained_lower && upper == trained_upper
-                    })
-                    .and_then(|_| self.outcomes.get(index))
-                    .map_or(mark_support, |outcome| outcome.mark_move_ticks),
-            };
+            let trained = trained_band.filter(|&(trained_lower, trained_upper)| {
+                !self.shared_service && lower == trained_lower && upper == trained_upper
+            }).and_then(|_| self.outcomes.get(index));
+            let probability = if let Some(trained) = trained {
+                let empirical = on_quantity_row(trained.probability)?;
+                implied.clamp(empirical.lower, empirical.upper).ok()?
+            } else { implied };
+            let mark_move_ticks = if let Some(trained) = trained {
+                let selected_mass = probability.mul(mass).ok()?.probability().ok()?;
+                if selected_mass.lower > 0.0 {
+                    // The Mark mean was learned over all public quantities.
+                    // Remove the unselected mass using its full Mark support
+                    // before conditioning on this public quantity branch.
+                    let remainder = trained.probability.sub(selected_mass).ok()?
+                        .clamp(0.0, 1.0).ok()?;
+                    trained.probability.mul(trained.mark_move_ticks).ok()?
+                        .sub(remainder.mul(mark_support).ok()?).ok()?
+                        .div_positive(selected_mass).ok()?
+                        .clamp(mark_support.lower, mark_support.upper).ok()?
+                } else { mark_support }
+            } else { mark_support };
+            let outcome = FillOutcome { probability, mark_move_ticks };
             projected.push(ProjectedFill {
                 lots: Interval::new(lower as f64, upper as f64).ok()?,
                 outcome,
@@ -333,7 +360,10 @@ impl FillCell {
         }
         if self.shared_service && (self.key != self.key.service_key()
             || self.price_match != Interval::point(1.0)
-            || self.fill_rate_log_multiplier.is_none())
+            || self.fill_rate_log_multiplier.is_none()
+            || self.service_feature_cells.iter().any(|cells| cells.is_empty()
+                || cells.windows(2).any(|pair| pair[0] >= pair[1])
+                || cells.iter().any(|&cell| !(cell <= 64 || (129..=192).contains(&cell)))))
         {
             return Err("invalid shared FIFO service calibration".into());
         }
@@ -366,7 +396,7 @@ impl FillCell {
             support.hull(outcome.mark_move_ticks)
         });
         if self.outcomes_with_service_for_bands(
-            &self.fill_tails, 1.0, self.key.maximum_lots(), mark_support,
+            &self.fill_tails, self.fill_rate_log_multiplier, 1.0, self.key.maximum_lots(), mark_support,
             &quantity_bands,
         ).is_none() {
             return Err("conditional fill tails and quantity atoms are inconsistent".into());

@@ -902,34 +902,34 @@ impl SufficientStatistics {
         self.oldest_ns = self.oldest_ns.min(label.origin.started_ns);
         self.first_origin.get_or_insert_with(|| label.origin.through.clone());
         self.through = Some(through.clone());
-            if (shared_service || label.price_match) && let Some(tail) = label.prediction()
-                .and_then(|forecast| forecast.structural_fill_tails.first())
-            {
-                if tail.validate().is_ok() && tail.lower >= 0.0 && tail.upper <= 1.0 {
-                    // p = 1 has infinite cumulative hazard. Preserve that atom
-                    // instead of replacing it with an arbitrary finite cap.
-                    let upper_hazard = -(-tail.upper).ln_1p();
-                    let bucket_key = ((upper_hazard.to_bits() >> 52) & 0x7ff) as u16;
-                    let bucket = self.structural_hazard_buckets.entry(bucket_key)
-                        .or_insert(HazardBucket {
-                            samples: 0,
-                            lower_probability: tail.lower,
-                            upper_probability: tail.upper,
-                        });
-                    bucket.samples += 1;
-                    bucket.lower_probability = bucket.lower_probability.min(tail.lower);
-                    bucket.upper_probability = bucket.upper_probability.max(tail.upper);
-                    // The historical sums remain persisted for evidence
-                    // continuity. Inversion consumes the bounded histogram.
-                    let historical_hazard = |p: f64| -(-p.min(1.0 - f64::EPSILON)).ln_1p();
-                    self.structural_hazard_sum += historical_hazard(tail.midpoint());
-                    self.structural_hazard_lower_sum += historical_hazard(tail.lower);
-                    self.structural_hazard_upper_sum += historical_hazard(tail.upper);
-                    self.structural_hazard_samples += 1;
-                    self.structural_positive += u64::from(outcome.is_some_and(|outcome| outcome.filled_lots > 0));
-                    self.structural_unknown += u64::from(outcome.is_none());
-                }
+        if shared_service && let Some(tail) = label.prediction()
+            .and_then(|forecast| forecast.structural_fill_tails.first())
+        {
+            if tail.validate().is_ok() && tail.lower >= 0.0 && tail.upper <= 1.0 {
+                // p = 1 has infinite cumulative hazard. Preserve that atom
+                // instead of replacing it with an arbitrary finite cap.
+                let upper_hazard = -(-tail.upper).ln_1p();
+                let bucket_key = ((upper_hazard.to_bits() >> 52) & 0x7ff) as u16;
+                let bucket = self.structural_hazard_buckets.entry(bucket_key)
+                    .or_insert(HazardBucket {
+                        samples: 0,
+                        lower_probability: tail.lower,
+                        upper_probability: tail.upper,
+                    });
+                bucket.samples += 1;
+                bucket.lower_probability = bucket.lower_probability.min(tail.lower);
+                bucket.upper_probability = bucket.upper_probability.max(tail.upper);
+                // The historical sums remain persisted for evidence
+                // continuity. Inversion consumes the bounded histogram.
+                let historical_hazard = |p: f64| -(-p.min(1.0 - f64::EPSILON)).ln_1p();
+                self.structural_hazard_sum += historical_hazard(tail.midpoint());
+                self.structural_hazard_lower_sum += historical_hazard(tail.lower);
+                self.structural_hazard_upper_sum += historical_hazard(tail.upper);
+                self.structural_hazard_samples += 1;
+                self.structural_positive += u64::from(outcome.is_some_and(|outcome| outcome.filled_lots > 0));
+                self.structural_unknown += u64::from(outcome.is_none());
             }
+        }
         if let Some(outcome) = outcome {
             self.positive += u64::from(outcome.filled_lots > 0);
 
@@ -966,17 +966,8 @@ impl SufficientStatistics {
         let Some(forecast) = label.prediction() else { return; };
         let Some(&tail) = forecast.structural_fill_tails.first() else { return; };
         let Ok(predicted) = calibrate_hazard_tail(tail, rate) else { return; };
-        let context = label.key.context;
-        let features = [
-            context.quote.passive_offset_ticks, context.spread_ticks, context.ahead_microlots,
-            i64::from(context.imbalance_micros),
-            i64::from(context.reference_imbalance_micros.unwrap_or(0)),
-            context.quote.remaining_lots,
-        ];
-        for (index, value) in features.into_iter().enumerate() {
-            let magnitude = value.unsigned_abs();
-            let exponent = u16::try_from(u64::BITS - magnitude.leading_zeros()).unwrap_or(64);
-            let key = index as u16 * 256 + u16::from(value < 0) * 128 + exponent;
+        for (index, cell) in label.key.context.service_feature_cells().into_iter().enumerate() {
+            let key = index as u16 * 256 + cell;
             let check = self.service_checks.entry(key).or_insert_with(ServiceCheck::new);
             if check.observe(predicted, outcome.map(|outcome| outcome.filled_lots > 0)).is_err() {
                 // A broad sum preserves uncertainty if floating-point
@@ -1448,7 +1439,7 @@ impl CalibrationTrack {
             return None;
         }
         let price_match = trained_price.hull(scored_price);
-        let fill_rate_log_multiplier = scored.fill_rate_log_multiplier(training.samples);
+        let fill_rate_log_multiplier = None;
         let trained_fill_given_price = training.fill_given_price_bounds(None)?;
         let scored_fill_given_price = scored.fill_given_price_bounds(frozen_training_samples)?;
         if trained_fill_given_price.upper < scored_fill_given_price.lower
@@ -1480,7 +1471,9 @@ impl CalibrationTrack {
             });
         }
         Some(FillCell {
-            key: self.key, shared_service: false, outcomes, price_match, fill_tails,
+            key: self.key, shared_service: false,
+            service_feature_cells: std::array::from_fn(|_| Vec::new()),
+            outcomes, price_match, fill_tails,
             fill_rate_log_multiplier,
             trained_through: training.through.clone()?,
             first_scored_at: scored.first_origin.clone()?,
@@ -1513,6 +1506,11 @@ impl CalibrationTrack {
         Some(FillCell {
             key: self.key.service_key(),
             shared_service: true,
+            service_feature_cells: std::array::from_fn(|index| {
+                scored.service_checks.keys().filter_map(|&key| {
+                    (usize::from(key / 256) == index).then_some(key % 256)
+                }).collect()
+            }),
             outcomes: vec![outcome; 2],
             price_match: Interval::point(1.0),
             fill_tails: vec![support],

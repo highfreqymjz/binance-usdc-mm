@@ -1096,24 +1096,15 @@ impl Recovery {
                     }
                     index += 1;
                 }
-                if let Some(pager) = self.funding_pager.as_mut() {
-                    if !pager.complete && pager.pages >= pager.maximum_pages {
-                        self.incomplete.insert("funding");
-                    } else if pager.complete {
-                        self.hashes.extend(pager.evidence_hashes.iter().cloned());
-                    } else if refused.is_none() {
-                        match io.funding_page(engine, binding, pager) {
-                            Ok(()) => {
-                                if pager.complete {
-                                    self.hashes.extend(pager.evidence_hashes.iter().cloned());
-                                } else {
-                                    waiting = true;
-                                }
-                            }
-                            Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
-                            Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
-                            Err(reason) => return Err(reason),
-                        }
+                if let Some(pager) = self.funding_pager.as_mut()
+                    && !pager.complete && pager.pages < pager.maximum_pages
+                    && refused.is_none()
+                {
+                    match io.funding_page(engine, binding, pager) {
+                        Ok(()) => waiting |= !pager.complete,
+                        Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+                        Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
+                        Err(reason) => return Err(reason),
                     }
                 }
                 if let Some(reason) = refused
@@ -1131,6 +1122,12 @@ impl Recovery {
                 }
                 for hashes in std::mem::take(&mut self.history_hashes).into_values() {
                     self.hashes.extend(hashes);
+                }
+                if let Some(pager) = &mut self.funding_pager {
+                    if !pager.complete {
+                        self.incomplete.insert("funding");
+                    }
+                    self.hashes.append(&mut pager.evidence_hashes);
                 }
                 self.stage = Stage::Lookups;
             }

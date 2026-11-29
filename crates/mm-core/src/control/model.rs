@@ -603,7 +603,17 @@ impl ExecutionLaw {
             ).ok()?;
             self.fill_cells.get(index).filter(|cell| now_ns < cell.valid_until_ns)
         };
-        find(false, key).or_else(|| find(true, key.service_key()))
+        find(false, key).or_else(|| find(true, key.service_key())
+            .filter(|cell| cell.service_applies(key)))
+    }
+
+    pub(super) fn fill_service_rate(&self, key: FillCellKey, now_ns: u64) -> Option<Interval> {
+        let index = self.fill_cells.binary_search_by_key(
+            &(true, key.service_key()), |cell| (cell.shared_service, cell.key),
+        ).ok()?;
+        let cell = self.fill_cells.get(index)?;
+        (now_ns < cell.valid_until_ns && cell.service_applies(key))
+            .then_some(cell.fill_rate_log_multiplier).flatten()
     }
 
     pub fn qualified_at(&self, now_ns: u64) -> bool {
