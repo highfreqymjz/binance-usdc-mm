@@ -213,6 +213,9 @@ def verify_authorization(path, config_path, binary, venue, symbol, environment,
         raise ValueError("execution config does not match the service environment")
     if environment == "demo":
         verify_demo_paths(config, Path(config_path).parent)
+        if not allow_expired_protection and (
+                (mandate.get("operating") is None) == (mandate.get("identification") is None)):
+            raise ValueError("Demo execution requires a single diagnostic or economic mandate")
     expected = {"venue": venue, "environment": environment, "symbol": symbol,
                 "account": identity["account"], "exit_policy": mandate["exit_policy"]}
     if not all(isinstance(v, str) and v.strip() for v in expected.values()) or auth["scope"] != expected:

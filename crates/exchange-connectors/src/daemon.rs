@@ -1362,6 +1362,11 @@ impl ConfigFile {
         {
             return Err("execution requires a primary sender, private evidence, a control socket, a runlog and an operating or identification mandate".into());
         }
+        if self.binding.environment == crate::Environment::Demo
+            && self.core.mandate.operating.is_some() && self.core.mandate.identification.is_some()
+        {
+            return Err("Demo execution requires a single diagnostic or economic mandate".into());
+        }
         Ok(())
     }
 

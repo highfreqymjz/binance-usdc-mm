@@ -53,7 +53,7 @@ Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real
 
 为 Demo 选择独立实例名、部署标识和官方 Demo 账户。首装策略包含 `mode`、`deployment`、`account`、`account_inception_ms`、`account_policy`、`maintenance`、`money_decimals`、`quantity_decimals`、`exit_reserve_numerator`、`exit_reserve_denominator`、`capabilities` 和 `mandate`。如已有经核对的账户费率，可提供 `fee_schedule`。策略中的金额、手数和保证金档位采用明确审定的原子精度。生成器拒绝精度与 Demo 规则不符的策略。
 
-`mode=diagnostic` 要求独立识别授权，使用其预算和复核范围收集真实执行证据。`mode=economic` 要求经营授权，继续通过现有统计、资金、风险和退出资格门。两者均需独立运行授权。
+`mode=diagnostic` 使用识别授权的预算和复核范围收集真实执行证据。`mode=economic` 使用经营授权并通过现有统计、资金、风险和退出资格门。每个 Demo 实例的一次启动只接受其中一类授权，完整模板也采用这一规则。两种模式均需独立运行授权、未来的经营终点和明确的处置截止。
 
 ```sh
 /opt/mm/current/bin/mm-mkconfig.py --venue binance --symbol "$SYMBOL" \

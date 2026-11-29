@@ -586,6 +586,20 @@ def publish_config(directory, config, replace, binary, venue, environment, symbo
         os.close(fd)
 
 
+def demo_execution_mode(mandate):
+    if not isinstance(mandate, dict):
+        raise Refused("Demo mandate must be a reviewed risk scope")
+    operating = mandate.get("operating") is not None
+    identification = mandate.get("identification") is not None
+    if operating == identification:
+        raise Refused("Demo requires exactly one operating or identification mandate")
+    end = mandate.get("expires_ns")
+    cutoff = mandate.get("disposal_cutoff_ns")
+    if type(end) is not int or type(cutoff) is not int or not time.time_ns() < end <= cutoff <= U64:
+        raise Refused("Demo requires a future operating end and an explicit disposal cutoff at or after that end")
+    return "economic" if operating else "diagnostic"
+
+
 def demo_initial_config(policy, args, rules, multiplier, band, market_rules, directory):
     required = {"deployment", "account", "account_policy", "maintenance", "money_decimals",
                 "quantity_decimals", "exit_reserve_numerator", "exit_reserve_denominator",
@@ -596,17 +610,8 @@ def demo_initial_config(policy, args, rules, multiplier, band, market_rules, dir
         if not isinstance(policy[field], str) or not policy[field].strip():
             raise Refused(f"Demo {field} must be explicitly identified")
     mandate = policy["mandate"]
-    mode = policy["mode"]
-    if not isinstance(mandate, dict):
-        raise Refused("Demo mandate must be a reviewed risk scope")
-    if mode == "diagnostic":
-        if mandate.get("operating") is not None or mandate.get("identification") is None:
-            raise Refused("Demo diagnostic mode requires identification authorization and no operating mandate")
-    elif mode == "economic":
-        if mandate.get("operating") is None:
-            raise Refused("Demo economic mode requires an operating mandate")
-    else:
-        raise Refused("Demo mode must be diagnostic or economic")
+    if policy["mode"] != demo_execution_mode(mandate):
+        raise Refused("Demo mode must match its mandate: diagnostic for identification or economic for operating")
     units = rules["units"]
     money = policy["money_decimals"]
     if (type(money) is not int
@@ -704,6 +709,7 @@ def prepare_demo(args, directory):
                 or contract.get("price_band") != band
                 or (contract["multiplier_numerator"], contract["multiplier_denominator"]) != (num, den)):
             raise Refused("reviewed Demo contract differs from Demo exchangeInfo")
+    mode = demo_execution_mode(config["core"]["mandate"])
     rebuild_request_limits(config["core"]["requests"], limits)
     if args.demo_policy:
         config["execution"].update(public_request_policy(
@@ -729,7 +735,7 @@ def prepare_demo(args, directory):
     publish_config(directory, config, False, args.bin, args.venue, "demo", args.symbol, execution=True)
     return {"config": os.path.join(directory, "config.json"), "venue": args.venue,
             "environment": "demo", "symbol": args.symbol, "instruments_sha256": digest,
-            "mode": "economic" if config["core"]["mandate"].get("operating") is not None else "diagnostic"}
+            "mode": mode}
 
 
 def main(argv=None):
