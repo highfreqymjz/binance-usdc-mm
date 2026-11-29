@@ -3296,9 +3296,9 @@ pub(crate) fn run_stoppable(
                 engine.apply(Event::Trip {
                     reason: "driver_failure".into(),
                 })?;
-                report_input_fault(&runlog, &alerts, engine.state(), true, reason);
+                report_input_fault(&runlog, &alerts, engine.state(), true, reason.clone());
                 failures += 1;
-                return Err("scheduler driver lost authority or failed; service stopped".into());
+                return Err(format!("scheduler driver failed: {reason}; service stopped").into());
             }
             if let Some(driver) = &mut driver {
                 driver.release_cancel(&mut engine, &session)?;
@@ -3581,6 +3581,13 @@ fn report_input_fault(
             .stream(private)
             .state_sequence(state.sequence)
             .detail(&reason),
+    );
+    // The bounded Runlog may recycle this record (the watchdog shares its
+    // byte budget after a takeover); the journal keeps the cause.
+    eprintln!(
+        "input fault ({}) at state {}: {reason}",
+        if private { "private" } else { "public" },
+        state.sequence
     );
     alerts.fault(&reason);
 }
