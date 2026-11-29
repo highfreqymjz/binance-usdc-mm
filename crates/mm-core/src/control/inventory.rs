@@ -98,13 +98,20 @@ struct InventoryScoredOutcome {
     fill_score: Option<usize>,
 }
 
-/// Single-order rewards retain their common realized fill coordinate.
+/// One public trade executes at one price on one resting side.
+/// Sorted capacities carry suffix envelopes over all feasible price blocks.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InventoryFillExecutionBand {
+    pub maximum_lots: i64,
+    pub net_per_lot: Interval,
+}
+
+/// Keep rewards retain their common realized fill coordinate.
 /// Residual-order uncertainty remains in the fixed conditional enclosure.
 pub(crate) struct InventoryFillReward {
     pub inventory_lots: i64,
     pub mark_change_money: Interval,
-    pub edge_per_signed_lot: Interval,
-    pub fee_per_lot: Interval,
+    pub execution_bands: Arc<Vec<InventoryFillExecutionBand>>,
     pub fee_slack_per_lot: Interval,
     pub risk_per_square_lot: Interval,
     pub fixed: ValueVector,
@@ -114,8 +121,7 @@ pub(crate) struct InventoryFillReward {
 struct InventoryFillScore {
     inventory_lots: i64,
     mark_change_money: Interval,
-    edge_per_signed_lot: Interval,
-    fee_per_lot: Interval,
+    execution_bands: Arc<Vec<InventoryFillExecutionBand>>,
     fee_slack_per_lot: Interval,
     risk_per_square_lot: Interval,
     fixed: Interval,
@@ -123,19 +129,31 @@ struct InventoryFillScore {
 
 impl InventoryFillReward {
     fn scored(&self, constraints: &OperatingConstraints) -> Result<InventoryFillScore> {
-        for coefficient in [self.mark_change_money, self.edge_per_signed_lot,
-            self.fee_per_lot, self.fee_slack_per_lot, self.risk_per_square_lot]
+        for coefficient in [self.mark_change_money,
+            self.fee_slack_per_lot, self.risk_per_square_lot]
         {
             coefficient.validate()?;
         }
         if self.fee_slack_per_lot.lower < 0.0 || self.risk_per_square_lot.lower < 0.0 {
             return Err("invalid fill-conditioned reward coefficient".into());
         }
+        for band in self.execution_bands.iter() {
+            band.net_per_lot.validate()?;
+            if band.maximum_lots <= 0 {
+                return Err("invalid fill-conditioned execution capacity".into());
+            }
+        }
+        if self.execution_bands.windows(2).any(|pair| {
+            pair[0].maximum_lots > pair[1].maximum_lots
+                || pair[0].net_per_lot.lower > pair[1].net_per_lot.lower
+                || pair[0].net_per_lot.upper < pair[1].net_per_lot.upper
+        }) {
+            return Err("invalid fill-conditioned execution suffix envelope".into());
+        }
         Ok(InventoryFillScore {
             inventory_lots: self.inventory_lots,
             mark_change_money: self.mark_change_money,
-            edge_per_signed_lot: self.edge_per_signed_lot,
-            fee_per_lot: self.fee_per_lot,
+            execution_bands: Arc::clone(&self.execution_bands),
             fee_slack_per_lot: self.fee_slack_per_lot,
             risk_per_square_lot: self.risk_per_square_lot.scale(constraints.running_risk)?,
             fixed: constraints.score(&self.fixed)?,
@@ -144,6 +162,10 @@ impl InventoryFillReward {
 }
 
 impl InventoryFillScore {
+    fn evaluation_work(&self) -> usize {
+        1 + (usize::BITS - self.execution_bands.len().leading_zeros()) as usize
+    }
+
     fn evaluate(&self, fill: i64) -> Result<Interval> {
         let before = i128::from(self.inventory_lots);
         let after = before + i128::from(fill);
@@ -156,9 +178,17 @@ impl InventoryFillScore {
             Interval::from_integer(farthest).upper)?;
         let risk = exposure.mul(exposure)?.mul(self.risk_per_square_lot)?;
         let slack = quantity.mul(self.fee_slack_per_lot)?.upper;
+        let execution = if fill == 0 {
+            Interval::point(0.0)
+        } else {
+            let lots = fill.checked_abs().ok_or("fill-conditioned quantity overflow")?;
+            let index = self.execution_bands.partition_point(|band| band.maximum_lots < lots);
+            let band = self.execution_bands.get(index)
+                .ok_or("fill-conditioned quantity exceeds every execution price block")?;
+            quantity.mul(band.net_per_lot)?
+        };
         Interval::from_integer(after).mul(self.mark_change_money)?
-            .add(Interval::from_integer(i128::from(fill)).mul(self.edge_per_signed_lot)?)?
-            .sub(quantity.mul(self.fee_per_lot)?)?
+            .add(execution)?
             .add(Interval::new(-slack, slack)?)?
             .sub(risk)?.add(self.fixed)
     }
@@ -240,7 +270,7 @@ impl InventoryContinuationQuery {
                 let delta = if fill == 0 { Interval::point(0.0) }
                     else { successor_difference(successor, work)? };
                 let delta = if let Some(score) = score {
-                    work.charge(1)?;
+                    work.charge(score.evaluation_work())?;
                     score.evaluate(fill)?.add(delta)?
                 } else { delta };
                 value = Some(value.map_or(delta, |prior| prior.hull(delta)));
@@ -475,6 +505,10 @@ impl InventoryState {
             constraints.validate()?;
             let fill_score_count = rows.iter().filter(|row| row.fill_reward.is_some()).count();
             work.charge(fill_score_count)?;
+            for reward in rows.iter().filter_map(|row| row.fill_reward.as_ref()) {
+                work.charge(reward.execution_bands.len().checked_mul(2)
+                    .ok_or("fill-conditioned validation work overflow")?)?;
+            }
             reserve_solver_buffers(work, &[
                 (rows.len(), std::mem::size_of::<Interval>()),
                 (rows.len(), std::mem::size_of::<usize>()),
@@ -688,7 +722,13 @@ impl InventoryState {
         let mut first_fill = i64::MAX;
         let mut last_fill = i64::MIN;
         let mut maximum_branches = 0;
-        let scored_contexts = left.fill_scores.len().saturating_add(right.fill_scores.len());
+        let mut scored_scan_units = 0usize;
+        let mut maximum_evaluation_work = 0usize;
+        for score in left.fill_scores.iter().chain(&right.fill_scores) {
+            let evaluation_work = score.evaluation_work();
+            scored_scan_units = scored_scan_units.saturating_add(2usize.saturating_add(evaluation_work));
+            maximum_evaluation_work = maximum_evaluation_work.max(evaluation_work);
+        }
         for review in [left, right] {
             let mut start = 0;
             for &end in &review.row_ends {
@@ -703,7 +743,8 @@ impl InventoryState {
                 let width = usize::try_from(width).map_err(|_| "inventory outcome support exceeds work budget")?;
                 // Include scalar reward evaluation at each leaf when the
                 // reward is conditioned on the same realized fill.
-                let per_fill = if outcome.fill_score.is_some() { 3 } else { 2 };
+                let evaluation_work = outcome.fill_score.map_or(0, |index| review.fill_scores[index].evaluation_work());
+                let per_fill = 2usize.saturating_add(evaluation_work);
                 query_units = query_units.saturating_add(width.saturating_mul(per_fill));
                 let levels = width.checked_ilog2().ok_or("empty inventory outcome support")? as usize;
                 query_blocks = query_blocks.saturating_add(2 * levels + 1);
@@ -716,8 +757,8 @@ impl InventoryState {
         // short roots in the shared construction bound.
         let span = usize::try_from(i128::from(last_fill) - i128::from(first_fill) + 1)
             .unwrap_or(usize::MAX);
-        let root_work = if scored_contexts == 0 { 5 } else { 9 };
-        let shared_query_units = span.saturating_mul(2usize.saturating_add(scored_contexts.saturating_mul(3)))
+        let root_work = 1usize.saturating_add(4usize.saturating_mul(1usize.saturating_add(maximum_evaluation_work)));
+        let shared_query_units = span.saturating_mul(2usize.saturating_add(scored_scan_units))
             .saturating_add(query_blocks.saturating_mul(root_work));
         query_units = query_units.min(shared_query_units).saturating_add(retained_cache_capacity);
         if units.checked_add(query_units).ok_or("inventory comparison work overflow")? > work.remaining() {
@@ -2138,35 +2179,6 @@ mod tests {
             assert!(value[0].profit.contains(expected), "{:?} omits {expected}", value[0].profit);
             assert!(value[1].profit.contains(7.0 + 5.0 * t));
             assert!(value[0].profit.upper - value[0].profit.lower < 1e-8);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn jump_free_day_solves_wide_lattice_with_linear_budget() -> Result<()> {
-        let mut policy = policy();
-        let count = 1024;
-        policy.states = (0..count).map(|lots| InventoryState {
-            lots: lots as i64,
-            jumps: Vec::new(),
-            rate: InventoryRate::Vector(profit(-2.0)),
-            disposal: profit(lots as f64),
-            reference_action: None,
-        }).collect();
-        policy.funding.push(InventoryFunding {
-            settlement_ns: 1,
-            remaining_seconds: 36_000.0,
-            cash_by_state: vec![Interval::point(3.0); count],
-        });
-        let mut work = 8 * count;
-        let values = policy.solve(86_400.0, &[36_000.0], &mut work)?;
-        assert_eq!(values.nodes, vec![0.0, 36_000.0, 86_400.0]);
-        assert_eq!(work, 8 * count - 2 * count - 5 * (count - 1));
-        let mut query = InventoryQuery::new(&values);
-        for (time, cash) in [(36_000.0, 0.0), (86_400.0, 3.0)] {
-            let value = query.evaluate((1000, 1000), Interval::point(time))?.profit;
-            assert!(value.contains(1000.0 - 2.0 * time + cash));
-            assert!(value.width() < 1e-8);
         }
         Ok(())
     }

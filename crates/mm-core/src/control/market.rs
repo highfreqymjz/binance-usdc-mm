@@ -86,7 +86,19 @@ impl MarketState {
         own_displayed: &BTreeMap<(i64, i64), i128>,
         reference_imbalance: Option<f64>,
     ) -> Result<()> {
+        self.observe_book_frontier(law, book, own_displayed, reference_imbalance).map(|_| ())
+    }
+
+    /// Return the deepest bid and ask used by the successful projection.
+    pub(crate) fn observe_book_frontier(
+        &mut self,
+        law: &MarketLaw,
+        book: &Book,
+        own_displayed: &BTreeMap<(i64, i64), i128>,
+        reference_imbalance: Option<f64>,
+    ) -> Result<Option<(i64, i64)>> {
         let mut features = Vec::with_capacity(law.features.len());
+        let mut frontier: Option<(i64, i64)> = None;
         for feature in &law.features {
             match feature {
                 MarketFeature::Intercept => features.push(1.0),
@@ -94,15 +106,20 @@ impl MarketState {
                     Some(value) => features.push(value),
                     None => {
                         self.degraded = Some("BTCUSDT reference ticker unavailable".into());
-                        return Ok(());
+                        return Ok(None);
                     }
                 },
                 MarketFeature::DepthImbalance { levels } => {
-                    match depth_imbalance(book, *levels, own_displayed)? {
-                        Some(value) => features.push(value),
+                    match depth_imbalance_at_frontier(book, *levels, own_displayed)? {
+                        Some((value, bid, ask)) => {
+                            features.push(value);
+                            frontier = Some(frontier.map_or((bid, ask), |(lowest_bid, highest_ask)| {
+                                (lowest_bid.min(bid), highest_ask.max(ask))
+                            }));
+                        }
                         None => {
                             self.degraded = Some("depth imbalance unavailable".into());
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                 }
@@ -110,7 +127,7 @@ impl MarketState {
         }
         self.features = features;
         self.degraded = None;
-        Ok(())
+        Ok(frontier)
     }
     pub fn degrade(&mut self, reason: impl Into<String>) {
         self.degraded = Some(reason.into());
@@ -132,6 +149,14 @@ pub fn depth_imbalance(
     levels: usize,
     own_displayed: &BTreeMap<(i64, i64), i128>,
 ) -> Result<Option<f64>> {
+    depth_imbalance_at_frontier(book, levels, own_displayed).map(|result| result.map(|(value, _, _)| value))
+}
+
+fn depth_imbalance_at_frontier(
+    book: &Book,
+    levels: usize,
+    own_displayed: &BTreeMap<(i64, i64), i128>,
+) -> Result<Option<(f64, i64, i64)>> {
     if levels == 0 {
         return Err("depth imbalance needs at least one level".into());
     }
@@ -145,12 +170,14 @@ pub fn depth_imbalance(
         own_displayed.get(&(side, price)).copied().unwrap_or(0)
     };
     let mut bid = 0i128;
+    let mut lowest_bid = 0;
     let mut counted = 0;
     for (&price, &quantity) in book.bids.iter().rev() {
         if price < coverage.bid_floor {
             break;
         }
         bid += (i128::from(quantity) - own(1, price)).max(0);
+        lowest_bid = price;
         counted += 1;
         if counted == levels {
             break;
@@ -160,12 +187,14 @@ pub fn depth_imbalance(
         return Ok(None);
     }
     let mut ask = 0i128;
+    let mut highest_ask = 0;
     counted = 0;
     for (&price, &quantity) in book.asks.iter() {
         if price > coverage.ask_ceiling {
             break;
         }
         ask += (i128::from(quantity) - own(-1, price)).max(0);
+        highest_ask = price;
         counted += 1;
         if counted == levels {
             break;
@@ -174,7 +203,7 @@ pub fn depth_imbalance(
     if counted < levels || bid + ask <= 0 {
         return Ok(None);
     }
-    Ok(Some((bid - ask) as f64 / (bid + ask) as f64))
+    Ok(Some(((bid - ask) as f64 / (bid + ask) as f64, lowest_bid, highest_ask)))
 }
 
 /// What the one-step kernel reads of the public market at a decision: the

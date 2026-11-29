@@ -635,7 +635,6 @@ impl Recovery {
                     let cash = crate::private::PrivateEvidence {
                         fills: vec![],
                         orders: vec![],
-                        removed: vec![],
                         raw: Value::Null,
                         evidence_hash: crate::hash(&cash_rows),
                     };

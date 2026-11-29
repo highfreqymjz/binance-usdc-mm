@@ -11,3 +11,9 @@ incremental = true
 panic = "abort"
 debug = "line-tables-only"
 overflow-checks = true
+
+[profile.production]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+incremental = false

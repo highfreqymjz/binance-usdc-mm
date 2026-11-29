@@ -1,11 +1,4 @@
-//! Own-order learning evidence (final design §5, §10): for every decision
-//! and every submitted order, the records the Learner's execution
-//! calibration needs — the decision record with the execution belief it
-//! was taken on, each command's lifecycle, each order's lifecycle, every
-//! fill with its fee, every cash event, and the official mark at fixed
-//! horizons after each fill (markouts). Derived from committed events only,
-//! consumed directly by the control Learner and atomically checkpointed
-//! with its execution statistics and pending markouts.
+//! Execution statistics and pending markouts derived from committed Core events.
 use crate::{
     engine::{Event, State},
     input::Fact,
@@ -67,27 +60,8 @@ pub fn fill_instant_lower(
     (lower <= receive_ns).then_some(lower)
 }
 
-/// The records of one committed event. Decision records carry the WAL
-/// sequence because the Core state sequence can advance within one event.
-pub fn records_remembering(
-    before: &State,
-    event: &Event,
-    after: &State,
-    pending: &mut Vec<PendingMarkout>,
-    wal_sequence: u64,
-) -> Vec<Value> {
-    let mut out = records_with(before, event, after, pending);
-    for record in &mut out {
-        if record["kind"] == "decision"
-            && let Some(object) = record.as_object_mut()
-        {
-            object.insert("wal_seq".into(), json!(wal_sequence));
-        }
-    }
-    out
-}
-
-fn records_with(
+/// Emit the increments consumed by the control Learner at this Core cut.
+pub fn execution_increments(
     before: &State,
     event: &Event,
     after: &State,
@@ -113,71 +87,15 @@ fn records_with(
                 }
             }
         }
-        // Frozen before any outcome: the whole decision (model and snapshot
-        // identity, evaluated active set, choice, plan, certificate) with
-        // the execution belief and market coordinates it was taken on.
-        Event::Decision { record, now_ns } => out.push(json!({
-            "kind": "decision",
-            "schema": 2,
-            "seq": seq,
-            "clock_ns": clock,
-            "now_ns": now_ns,
-            "record": record,
-            "execution": after.execution,
-            "market": after.market.as_ref().map(|market| json!({
-                "model_sha256": market.model_sha256,
-                "memory": market.memory,
-                "features": market.features,
-                "degraded": market.degraded,
-                "trades": market.trades,
-            })),
-            "position": after.ledger.position,
-            "mark": after.official_mark,
-            "book_sequence": after.book.sequence,
-        })),
-        Event::InstallModel { model, now_ns } => out.push(json!({
-            "kind": "model_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
-            "model_sha256": model.sha256().ok(), "model": model,
-        })),
-        Event::InstallControl { now_ns, .. } | Event::SwitchModel { now_ns, .. } => {
-            if let Event::SwitchModel { model, .. } = event {
-                out.push(json!({
-                    "kind": "model_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
-                    "model_sha256": model.sha256().ok(), "model": model,
-                }));
-            }
-            if let Some(snapshot) = &after.control {
-                out.push(json!({
-                    "kind": "control_installed", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
-                    "snapshot_sha256": snapshot.sha256().ok(), "model_sha256": snapshot.model_sha256,
-                    "evidence_through": snapshot.evidence_through, "constraints": snapshot.constraints,
-                    "eligibility": snapshot.eligibility,
-                    "continuation_evidence_sha256": snapshot.continuation.evidence_sha256,
-                }));
-            }
-        }
-        Event::RetireModel { reason, now_ns } => out.push(json!({
-            "kind": "model_retired", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
-            "reason": reason,
-        })),
-        Event::ModelUnavailable { reason, now_ns } => out.push(json!({
-            "kind": "market_degraded", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
-            "reason": reason,
-        })),
-        Event::MarketRecovered { now_ns } => out.push(json!({
-            "kind": "market_recovered", "seq": seq, "clock_ns": clock, "now_ns": now_ns,
-        })),
         Event::Fill { order_id, trade, .. } => {
             fill_records(before, after, *order_id, trade.id, None, false, pending, &mut out)
         }
-        Event::Cash { id, .. } => cash_record(before, after, id, None, None, &mut out),
         Event::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
         Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
             if before.source_sequences.get(&frame.source)
                 != after.source_sequences.get(&frame.source) =>
         {
             let mut seen_trades = std::collections::BTreeSet::new();
-            let mut seen_cash = std::collections::BTreeSet::new();
             for fact in &frame.facts {
                 match fact {
                     Fact::Fill { order_id, trade, .. } if seen_trades.insert(trade.id) => {
@@ -189,16 +107,6 @@ fn records_with(
                             Some(frame.receive_ns),
                             matches!(frame.source.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE"),
                             pending,
-                            &mut out,
-                        );
-                    }
-                    Fact::Cash { id, reported_income_ms, .. } if seen_cash.insert(id) => {
-                        cash_record(
-                            before,
-                            after,
-                            id,
-                            Some(frame.receive_ns),
-                            *reported_income_ms,
                             &mut out,
                         );
                     }
@@ -262,8 +170,10 @@ fn records_with(
             "seq": seq,
             "clock_ns": clock,
             "order_id": id,
-            "order": order,
-            "belief": after.execution.orders.get(&crate::joint::control::OrderKey { id: *id, generation: order.generation }),
+            "reduce_only": order.reduce_only,
+            "total": order.order.total,
+            "filled": order.order.filled,
+            "terminal": order.order.terminal,
         }));
     }
     out
@@ -316,8 +226,7 @@ fn fill_records(
     let Some(confirmed) = after.ledger.recorded_trade(trade_id) else {
         return;
     };
-    let previous = before.ledger.recorded_trade(trade_id);
-    if previous == Some(confirmed) {
+    if before.ledger.recorded_trade(trade_id).is_some() {
         return;
     }
     // The fill's physical instant is an interval on the receive clock: it
@@ -328,36 +237,12 @@ fn fill_records(
     let exchange_time_ns = confirmed.execution_ms.and_then(|ms| ms.checked_mul(1_000_000));
     let filled_lower_ns = receive_ns.filter(|_| notification)
         .and_then(|received| fill_instant_lower(after, exchange_time_ns, received));
-    let kind = match previous {
-        None => "fill",
-        Some(prior) if prior.fee != confirmed.fee => "fill_fee",
-        Some(_) => "fill_metadata",
-    };
     out.push(json!({
-        "kind": kind,
-        "seq": after.sequence,
-        "receive_ns": receive_ns.unwrap_or(after.clock_ns),
-        "receive_time_basis": if receive_ns.is_some() { "canonical_frame_receive_ns" }
-            else { "unknown_event_time_core_clock_for_audit_only" },
-        "exchange_time_ns": exchange_time_ns,
-        "fill_time_lower_ns": filled_lower_ns,
-        "fill_time_basis": if filled_lower_ns.is_some() {
-            "exchange_transaction_time_within_verified_clock_offset"
-        } else {
-            "notification_receive_time_upper_bound_only"
-        },
+        "kind": "fill",
         "order_id": order_id,
-        "trade": confirmed,
-        "order": after.orders.get(&order_id).or_else(|| before.orders.get(&order_id)),
-        "order_before": before.orders.get(&order_id),
-        "mark_before": before.official_mark,
-        // The queue-ahead enclosure the belief held just before the fill:
-        // the Learner's evidence for the FIFO service model.
-        "belief_before": before.orders.get(&order_id).and_then(|order| before.execution.orders.get(&crate::joint::control::OrderKey { id: order_id, generation: order.generation })),
+        "quantity": confirmed.quantity,
+        "reduce_only": after.orders.get(&order_id).or_else(|| before.orders.get(&order_id)).map(|order| order.reduce_only),
     }));
-    if previous.is_some() {
-        return;
-    }
     let Some(filled_ns) = receive_ns else {
         for horizon in MARKOUT_HORIZONS_S {
             out.push(json!({
@@ -385,30 +270,6 @@ fn fill_records(
         filled_lower_ns,
         remaining: MARKOUT_HORIZONS_S.to_vec(),
     });
-}
-
-fn cash_record(
-    before: &State,
-    after: &State,
-    id: &str,
-    receive_ns: Option<u64>,
-    reported_income_ms: Option<u64>,
-    out: &mut Vec<Value>,
-) {
-    let Some((delta, residual, capital)) = after.ledger.recorded_cash(id) else {
-        return;
-    };
-    if before.ledger.recorded_cash(id).is_some() {
-        return;
-    }
-    out.push(json!({
-        "kind": "cash", "seq": after.sequence, "id": id,
-        "receive_ns": receive_ns.unwrap_or(after.clock_ns),
-        "receive_time_basis": if receive_ns.is_some() { "canonical_frame_receive_ns" }
-            else { "unknown_event_time_core_clock_for_audit_only" },
-        "delta": delta, "residual": residual, "capital": capital,
-        "reported_income_ms": reported_income_ms,
-    }));
 }
 
 fn markout_records(

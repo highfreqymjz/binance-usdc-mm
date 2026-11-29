@@ -58,7 +58,7 @@ fn resolved_state_path(path: &Path) -> Result<PathBuf> {
 /// Decision notes of this turn into the run log: every record and every
 /// refusal, with the chosen candidate's score and the review it is held to.
 fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, decision_shadow: bool) {
-    use crate::runlog::{Category, Event as Log, Reason, diagnostic_fits};
+    use crate::runlog::{Category, Event as Log, Reason};
     use serde_json::json;
     for note in session.take_decision_notes() {
         let log = |reason| Log::new(Category::Model, reason).wal_seq(note.sequence);
@@ -66,7 +66,7 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
             Some(record) => {
                 let chosen = record.decision.chosen();
                 let baseline = &record.decision.evaluated[record.decision.baseline];
-                let mut diagnostic = json!({
+                let diagnostic = json!({
                     "engine_sequence": note.sequence,
                     "now_ns": note.now_ns,
                     "trigger": note.trigger,
@@ -91,32 +91,12 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
                     "would_send": !record.send_authorized && chosen.is_some_and(|c| c.candidate.risk_increasing),
                     "decision_shadow": decision_shadow,
                 });
-                if !diagnostic_fits(&diagnostic) {
-                    diagnostic = json!({"engine_sequence": note.sequence, "diagnostic_oversize": true});
-                }
                 runlog.emit(
                     log(Reason::DecisionTaken)
                         .hash(&record.decision.basis_sha256)
                         .detail(&format!("{:?}", record.decision.choice))
                         .diagnostic(diagnostic),
                 );
-                for evaluated in &record.decision.evaluated {
-                    let row = json!({
-                        "engine_sequence": note.sequence,
-                        "label": evaluated.candidate.label,
-                        "kind": evaluated.candidate.kind,
-                        "score": evaluated.score,
-                        "value": evaluated.value,
-                        "elapsed_seconds": evaluated.elapsed_seconds,
-                        "rows": evaluated.rows,
-                    });
-                    if diagnostic_fits(&row) {
-                        runlog.emit(log(Reason::DecisionCandidate).diagnostic(row));
-                    }
-                }
-                for (label, reason) in &record.decision.omissions {
-                    runlog.emit(log(Reason::DecisionCandidate).detail(&format!("omitted {label}: {reason}")));
-                }
             }
             None => {
                 runlog.emit(

@@ -283,6 +283,9 @@ pub struct DecisionRecord {
     /// Fingerprint of the market and account facts relevant to quote valuation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub economic_observation: Option<String>,
+    /// At the source cut the complete legal ordinary action set was {Keep}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_wait_admissible: Option<bool>,
     /// Published transition cut when this record authorizes a working change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_transition_cut: Option<String>,
@@ -1764,7 +1767,7 @@ impl State {
         lattice: &std::ops::RangeInclusive<i64>,
         continuation: &crate::control::snapshot::LocalContinuation,
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<Vec<crate::control::select::Candidate>> {
+    ) -> Result<(Vec<crate::control::select::Candidate>, bool)> {
         // The actual-cut caps do not apply at another inventory coordinate.
         // Each quote is gated below using its own price and reachable domain.
         let max = model.support.maximum_order_lots
@@ -1773,12 +1776,13 @@ impl State {
             .min(i64::from(continuation.maximum_gross_lots));
         inputs.bid_lots = self.config.mandate.allows_side(1).then_some(max);
         inputs.ask_lots = self.config.mandate.allows_side(-1).then_some(max);
-        let candidates = crate::control::select::quote_candidates_with_work(&inputs, model, work)?;
-        Ok(candidates.into_iter().filter(|candidate| {
+        let (mut candidates, complete) = crate::control::select::quote_candidates_with_work(&inputs, model, work)?;
+        candidates.retain(|candidate| {
             candidate.requests <= inputs.request_headroom
                 && matches!(candidate.plan.commands.as_slice(), [command]
                     if matches!(command.action, Action::Post { .. }))
-        }).collect())
+        });
+        Ok((candidates, complete))
     }
 
     /// Build and value a frozen reference strategy on the Learner's account cut.
@@ -1815,7 +1819,7 @@ impl State {
             self.reference_imbalance(now_ns, model.support.maximum_market_age_ns),
         )?;
         let account = self.control_account_cut(now_ns)?;
-        let inputs = self.control_inputs_for_model(model, &market, now_ns, false, &account)?;
+        let inputs = self.control_inputs_for_model(model, &market, now_ns, false, &account, false)?;
         let lattice = self.inventory_lattice_from(
             now_ns, model.support.maximum_inventory_lots, continuation.maximum_gross_lots, account.reachable, account.margin,
         )?;
@@ -1847,7 +1851,8 @@ impl State {
         work.charge(count)?;
         reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, count.checked_mul(4)
             .ok_or("inventory allocation size overflow")?)?;
-        let candidates = self.inventory_reference_candidates(inputs.clone(), model, &lattice, continuation, &mut work)?;
+        let (candidates, surface_complete) =
+            self.inventory_reference_candidates(inputs.clone(), model, &lattice, continuation, &mut work)?;
         let (base_margin, base_worst_price) = account.margin
             .ok_or("Unknown: reference quote requires reconciled account margin")?;
         let quote_checks = count.checked_mul(candidates.len()).ok_or("inventory quote work overflow")?;
@@ -1934,23 +1939,26 @@ impl State {
             .zip(assessments).zip(possibly_positive)
             .map(|((quote, (legal, evaluated, no_legal_quantity)), possibly_positive)| {
                 match quote {
-                    Some(quote) => InventoryDecision::Post(quote),
-                    None if legal == 0 && (no_legal_quantity || !candidates.is_empty()) =>
+                    Some(mut quote) => {
+                        if !surface_complete || evaluated != legal {
+                            quote.ranking_margin_per_second = None;
+                        }
+                        InventoryDecision::Post(quote)
+                    }
+                    None if legal == 0 && (no_legal_quantity || surface_complete) =>
                         InventoryDecision::NoAdmissibleQuote,
-                    None if evaluated > 0 && evaluated == legal && !possibly_positive =>
+                    None if surface_complete && evaluated > 0 && evaluated == legal && !possibly_positive =>
                         InventoryDecision::NoPositiveAdvantage,
                     None => InventoryDecision::Unknown,
                 }
             }).collect::<Vec<_>>();
-        let inventory_index = values.lots().binary_search(&inputs.inventory_lots)
-            .map_err(|_| "working inventory is outside the reference lattice")?;
         let index = settlement.terminal.binary_search_by_key(&inputs.inventory_lots, |state| state.lots)
             .map_err(|_| "working inventory lacks terminal disposal evidence")?;
         let review = reference_review.as_mut().ok_or("reference review unavailable")?;
         let deadline = review_end_ns;
         let working_transition = crate::control::select::working_transition(
             &inputs, model, continuation, constraints, &lattice, &values,
-            decisions[inventory_index].quote(), horizon, remaining, &settlement.terminal[index].disposal,
+            &candidates, surface_complete, horizon, remaining, &settlement.terminal[index].disposal,
             review, &mut work,
             |plan| {
                 let [command] = plan.commands.as_slice() else { return Err("working transition needs one command".into()); };
@@ -1969,9 +1977,9 @@ impl State {
             },
         );
         let working_transition = match working_transition {
-            Ok(Some((candidate, advantage_per_second))) => Some(crate::control::snapshot::WorkingTransition {
+            Ok(Some((candidate, advantage_per_second, ranking_margin_per_second))) => Some(crate::control::snapshot::WorkingTransition {
                 cut_sha256: self.working_transition_cut()?,
-                review_duration_ns, candidate, advantage_per_second,
+                review_duration_ns, candidate, advantage_per_second, ranking_margin_per_second,
             }),
             Ok(None) => None,
             Err(reason) if reason.starts_with("Unknown:") || reason == "inventory solver budget exhausted" => None,
@@ -2397,6 +2405,10 @@ impl State {
     /// The installed model binds the current contract and authorization end.
     pub(crate) fn check_model_contract(&self, model: &Model) -> Result<()> {
         model.validate()?;
+        self.check_model_contract_identity(model)
+    }
+
+    fn check_model_contract_identity(&self, model: &Model) -> Result<()> {
         if model.contract_sha256 != crate::joint::controller::fingerprint(&self.config.contract)? {
             return Err("model money-contract identity does not match current contract".into());
         }
@@ -2596,7 +2608,7 @@ impl State {
         let model = self.model.as_deref().ok_or("no installed model")?;
         let market = self.market.as_ref().ok_or("no market state")?;
         let account = self.control_account_cut(now_ns)?;
-        self.control_inputs_for_model(model, market, now_ns, identification_only, &account)
+        self.control_inputs_for_model(model, market, now_ns, identification_only, &account, false)
     }
 
     fn control_inputs_for_model(
@@ -2606,6 +2618,7 @@ impl State {
         now_ns: u64,
         identification_only: bool,
         account: &ControlAccountCut,
+        allow_unfunded: bool,
     ) -> Result<ControlInputs<'_>> {
         if let Some(reason) = market.degraded.as_ref().or(self.model_unavailable.as_ref()) {
             return Err(format!("market coordinates unavailable: {reason}"));
@@ -2686,7 +2699,7 @@ impl State {
                 let room = (i128::from(limit) - gross).max(0) / i128::from(units.lot);
                 max_lots = max_lots.min(room as i64);
             }
-            if let Some(margin) = margin_lots {
+            if !allow_unfunded && let Some(margin) = margin_lots {
                 max_lots = max_lots.min(margin);
             }
             Ok(Some(max_lots.max(0)))
@@ -2723,11 +2736,13 @@ impl State {
             now_ns,
             inventory_lots,
             touch,
+            venue_passive_touch_atoms: self.passive_touch_atoms(now_ns).ok(),
+            venue_quote_bounds_atoms: self.venue_quote_bounds_atoms(now_ns).ok(),
             book: &self.book,
             contract,
             tick_atoms: units.tick,
             lot_atoms: units.lot,
-            memory_h: memory.h.clone(),
+            memory_h: memory.h,
             memory_error_by_decay,
             features: market.features.clone(),
             orders: self.execution.orders.values().cloned().collect(),
@@ -2792,7 +2807,16 @@ impl State {
         self.check_model_contract(model)?;
         self.check_model_available()?;
         let scope = self.active_identification_scope(now_ns);
-        let inputs = self.control_inputs(now_ns, scope.is_some())?;
+        let market = self.market.as_ref().ok_or("no market state")?;
+        let account = self.control_account_cut(now_ns)?;
+        let inputs = self.control_inputs_for_model(
+            model,
+            market,
+            now_ns,
+            scope.is_some(),
+            &account,
+            !send_authorized,
+        )?;
         let (decision, economic_eligible) = if let Some(scope) = scope {
             let review = now_ns.saturating_add(scope.review_ns).min(scope.expires_ns).min(model.expires_ns);
             let decision = crate::control::select::identify(
@@ -2842,8 +2866,11 @@ impl State {
                     if preview.commands.get(&command.id).is_none_or(|intent| intent.status != CommandStatus::Prepared) {
                         return Err("candidate could not activate under current order obligations".into());
                     }
-                    preview.check_risk(now_ns)?;
-                    if matches!(command.action, Action::Post { .. } | Action::Amend { .. })
+                    if send_authorized {
+                        preview.check_risk(now_ns)?;
+                    }
+                    if send_authorized
+                        && matches!(command.action, Action::Post { .. } | Action::Amend { .. })
                         && let Some(reason) = preview.operating_risk_status(now_ns).refusal()
                     {
                         return Err(reason.into());
@@ -2856,9 +2883,7 @@ impl State {
         let review_ns = decision.review_ns.min(model.expires_ns);
         let mut plan = Plan::default();
         let mut certificate = None;
-        if let Choice::Candidate(index) = decision.choice
-            && send_authorized
-        {
+        if let Choice::Candidate(index) = decision.choice && send_authorized {
             let chosen = &decision.evaluated[index];
             let selected_plan = &chosen.candidate.plan;
             let eligible = if decision.identification {
@@ -2882,6 +2907,8 @@ impl State {
         }
         let working_transition_cut = (!decision.identification && !plan.commands.is_empty())
             .then(|| self.working_transition_cut()).transpose()?;
+        let only_wait_admissible = (scope.is_none() && matches!(decision.choice, Choice::Baseline)
+            && inputs.only_wait_is_admissible()?).then_some(true);
         Ok(DecisionRecord {
             sequence: self.sequence,
             decision,
@@ -2893,6 +2920,7 @@ impl State {
             economic_observation: scope.is_none()
                 .then(|| self.economic_observation()).transpose()?,
             working_transition_cut,
+            only_wait_admissible,
         })
     }
     pub fn active_identification_scope(&self, now_ns: u64) -> Option<&crate::risk::IdentificationScope> {
@@ -3027,9 +3055,13 @@ impl State {
         let [command] = plan.commands.as_slice() else {
             return Ok(None);
         };
-        let Action::Post { price, lots, .. } = &command.action else {
+        let Action::Post { side, price, lots, .. } = &command.action else {
             return Ok(None);
         };
+        let obligations = self.execution_obligations()?;
+        if obligations.len() >= 2 || obligations.values().any(|order| order.side == i64::from(*side)) {
+            return Ok(None);
+        }
         let contract = &self.config.contract;
         let (price_atoms, quantity) = self.units(*price, *lots)?;
         if *lots != contract.minimum_post_lots(price_atoms)? {
@@ -3390,11 +3422,26 @@ impl State {
     /// The venue price band (`PriceBandGate`) for a post or amend at its
     /// price, against the official mark as of `now_ns`.
     pub fn price_band_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
-        let Some(band) = &self.config.contract.price_band else {
+        if self.config.contract.price_band.is_none() {
             return Ok(());
-        };
+        }
         let Some((side, price)) = self.quote_side_price(action)? else {
             return Ok(());
+        };
+        let [minimum_ask, maximum_bid] = self.venue_quote_bounds_atoms(now_ns)?;
+        let price = i128::from(price.checked_mul(self.config.contract.units().tick).ok_or("price overflow")?);
+        if side == 0 || price <= 0 {
+            return Err("invalid price band check".into());
+        }
+        if (side > 0 && price > maximum_bid) || (side < 0 && price < minimum_ask) {
+            return Err("quote outside the venue price band around the official mark".into());
+        }
+        Ok(())
+    }
+
+    fn venue_quote_bounds_atoms(&self, now_ns: u64) -> Result<[i128; 2]> {
+        let Some(band) = &self.config.contract.price_band else {
+            return Ok([1, i128::from(i64::MAX)]);
         };
         let gate = &self.config.price_band_gate;
         let mark = self
@@ -3405,16 +3452,10 @@ impl State {
             .maximum_mark_age_ms
             .checked_mul(1_000_000)
             .ok_or("price band mark age overflow")?;
-        if now_ns.saturating_sub(mark.receive_ns) > maximum_age_ns {
+        if now_ns.checked_sub(mark.receive_ns).is_none_or(|age| age > maximum_age_ns) {
             return Err("official mark too old for the price band: new quotes withheld".into());
         }
-        let price = price
-            .checked_mul(self.config.contract.units().tick)
-            .ok_or("price overflow")?;
-        if !band.admits(side, price, mark.price_atoms, gate.safety_margin_bp)? {
-            return Err("quote outside the venue price band around the official mark".into());
-        }
-        Ok(())
+        band.quote_bounds(mark.price_atoms, gate.safety_margin_bp)
     }
     /// Fees are authoritative eligibility facts and QVI wealth inputs. This
     /// boundary checks lawful passive execution without a second economic policy.
@@ -3440,6 +3481,17 @@ impl State {
         if self.execution_obligations()?.values().any(|order| order.side != side
             && order.prices.iter().any(|&own| if side > 0 { price >= own } else { price <= own }))
         { return Err("quote crosses a reachable opposite own order".into()); }
+        let (bid, ask) = self.passive_touch_atoms(now_ns)?;
+        if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
+            return Err("post-only quote at or through opposite touch".into());
+        }
+        Ok(())
+    }
+
+    fn passive_touch_atoms(&self, now_ns: u64) -> Result<(i64, i64)> {
+        if self.book.invalid.is_some() {
+            return Err("passive quote requires valid canonical book".into());
+        }
         let depth_bid = *self
             .book
             .bids
@@ -3472,10 +3524,10 @@ impl State {
                     })
             })
             .map_or((depth_bid, depth_ask), |ticker| (ticker.bid, ticker.ask));
-        if bid >= ask || (side > 0 && price >= ask) || (side < 0 && price <= bid) {
+        if bid <= 0 || bid >= ask {
             return Err("post-only quote at or through opposite touch".into());
         }
-        Ok(())
+        Ok((bid, ask))
     }
     fn activate(&mut self, intent: &Intent, now: u64) -> Result<()> {
         if now >= intent.expires_ns {
@@ -3837,6 +3889,24 @@ impl State {
         ))
     }
 
+    fn only_wait_still_admissible(&self, record: &DecisionRecord, now_ns: u64) -> Result<bool> {
+        let model = self.model.as_deref().ok_or("missing model for admissibility review")?;
+        self.check_model_available()?;
+        if record.decision.model_sha256 != model.sha256()? {
+            return Ok(false);
+        }
+        self.check_model_contract_identity(model)?;
+        let market = self.market.as_ref().ok_or("missing market for admissibility review")?;
+        let control = self.economic_control(now_ns)?;
+        let account = self.control_account_cut(now_ns)?;
+        let inputs = self.control_inputs_for_model(model, market, now_ns, false, &account, !record.send_authorized)?;
+        let lattice = control.inventory_values.lots();
+        Ok(now_ns < record.review_ns && record.review_ns < inputs.funding_settlement_ns
+            && record.decision.basis_sha256 == control.sha256()?
+            && inputs.reachable_inventory_lots.iter().all(|lots| lattice.binary_search(lots).is_ok())
+            && inputs.only_wait_is_admissible()?)
+    }
+
     pub fn decision_review_at(&self, now_ns: u64) -> Result<u64> {
         let Some(last) = &self.last_decision else {
             return Ok(now_ns);
@@ -3850,13 +3920,18 @@ impl State {
             return Ok(now_ns);
         }
         let identification = self.active_identification_scope(now_ns).is_some();
-        if identification != last.decision.identification
-            || !self.decision_basis_sha256(identification, now_ns)
-                .is_ok_and(|basis| basis == last.decision.basis_sha256)
-        {
+        if identification != last.decision.identification {
             return Ok(now_ns);
         }
-        if !identification && last.economic_observation.as_ref() != Some(&self.economic_observation()?) {
+        if !identification && last.only_wait_admissible == Some(true) {
+            let holds = matches!(last.decision.choice, Choice::Baseline) && last.plan.commands.is_empty()
+                && last.certificate.is_none() && self.only_wait_still_admissible(last, now_ns).unwrap_or(false);
+            return Ok(if holds { last.review_ns } else { now_ns });
+        }
+        if !self.decision_basis_sha256(identification, now_ns)
+            .is_ok_and(|basis| basis == last.decision.basis_sha256)
+            || !identification && last.economic_observation.as_ref() != Some(&self.economic_observation()?)
+        {
             return Ok(now_ns);
         }
         Ok(last.review_ns)

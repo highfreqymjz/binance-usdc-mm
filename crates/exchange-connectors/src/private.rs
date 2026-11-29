@@ -44,23 +44,10 @@ pub struct Order {
     pub terminal: bool,
     pub evidence_hash: String,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Removal {
-    pub exchange_order_id: String,
-    pub reason: Option<String>,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrivateEvidence {
     pub fills: Vec<Fill>,
     pub orders: Vec<Order>,
-    /// `open_orders` removal messages: an order left the book (`order`
-    /// absent, `is_cancel`), with the venue's `reason` (`cancelled_by_user`,
-    /// `dead_man_switch`, `liquidation`, ...). They name the venue order id
-    /// only, with neither instrument nor quantities, so they say nothing
-    /// about cumulative executions: the session latches an account refresh
-    /// and recovery reads the order's final record.
-    #[serde(default)]
-    pub removed: Vec<Removal>,
     pub raw: Value,
     pub evidence_hash: String,
 }
@@ -119,7 +106,6 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     let root: Value = serde_json::from_slice(raw).map_err(|_| "invalid private JSON")?;
     let mut fills = Vec::new();
     let mut orders = Vec::new();
-    let removed = Vec::new();
     let h = hash(raw);
     let u = binding.contract.units();
     let v = root.get("data").unwrap_or(&root);
@@ -127,7 +113,6 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
         return Ok(PrivateEvidence {
             fills,
             orders,
-            removed,
             raw: root,
             evidence_hash: h,
         });
@@ -229,7 +214,6 @@ pub fn decode(binding: &Binding, raw: &[u8]) -> Result<PrivateEvidence> {
     Ok(PrivateEvidence {
         fills,
         orders,
-        removed,
         raw: root,
         evidence_hash: h,
     })
@@ -316,7 +300,7 @@ impl FillRegistry {
             }
             facts.push(Fact::Fill {
                 order_id: id,
-                generation: fill_generation(state, id, f.event_ms),
+                generation: order_generation(state, id, f.event_ms, Some((f.side, f.price))),
                 trade: Trade {
                     symbol: f.symbol.clone(),
                     id: trade_id,
@@ -345,7 +329,11 @@ impl FillRegistry {
     }
 }
 
-pub(crate) fn fill_generation(state: &State, order_id: u64, event_ms: u64) -> Option<u64> {
+/// At an exchange millisecond boundary, all generations in the amendment
+/// chain are possible. A fill can exclude a generation by its limit price.
+pub(crate) fn order_generation(
+    state: &State, order_id: u64, event_ms: u64, execution: Option<(i64, i64)>,
+) -> Option<u64> {
     let mut first_generation = None;
     let mut amendments = Vec::new();
     for intent in state.commands.values() {
@@ -353,7 +341,7 @@ pub(crate) fn fill_generation(state: &State, order_id: u64, event_ms: u64) -> Op
             Action::Post { key, .. } if key.id == order_id => {
                 first_generation = Some(first_generation.map_or(key.generation, |old: u64| old.min(key.generation)));
             }
-            Action::Amend { key, new_generation, .. } if key.id == order_id => {
+            Action::Amend { key, new_generation, price, .. } if key.id == order_id => {
                 first_generation = Some(first_generation.map_or(key.generation, |old: u64| old.min(key.generation)));
                 match intent.status {
                     CommandStatus::Confirmed => {
@@ -361,7 +349,7 @@ pub(crate) fn fill_generation(state: &State, order_id: u64, event_ms: u64) -> Op
                         if receipt.outcome != ReceiptOutcome::Accepted {
                             continue;
                         }
-                        amendments.push((receipt.effective_ms?, key.generation, *new_generation));
+                        amendments.push((receipt.effective_ms?, key.generation, *new_generation, intent.previous_price, *price));
                     }
                     CommandStatus::Attempted | CommandStatus::Unknown => {
                         let Some(receipt) = intent.receipt.as_ref().filter(|receipt| {
@@ -369,7 +357,7 @@ pub(crate) fn fill_generation(state: &State, order_id: u64, event_ms: u64) -> Op
                         }) else {
                             return None;
                         };
-                        amendments.push((receipt.effective_ms?, key.generation, *new_generation));
+                        amendments.push((receipt.effective_ms?, key.generation, *new_generation, intent.previous_price, *price));
                     }
                     CommandStatus::Rejected | CommandStatus::Abandoned | CommandStatus::Waiting | CommandStatus::Prepared => {}
                 }
@@ -378,8 +366,9 @@ pub(crate) fn fill_generation(state: &State, order_id: u64, event_ms: u64) -> Op
         }
     }
     let mut generation = first_generation?;
-    amendments.sort_unstable_by_key(|(effective_ms, _, _)| *effective_ms);
-    for (effective_ms, from_generation, new_generation) in amendments {
+    amendments.sort_unstable_by_key(|&(effective_ms, from, ..)| (effective_ms, from));
+    let mut amendments = amendments.into_iter().peekable();
+    while let Some((effective_ms, from_generation, new_generation, old_limit, new_ticks)) = amendments.next() {
         if from_generation != generation || new_generation <= from_generation {
             return None;
         }
@@ -387,7 +376,33 @@ pub(crate) fn fill_generation(state: &State, order_id: u64, event_ms: u64) -> Op
             return Some(generation);
         }
         if event_ms == effective_ms {
-            return None;
+            let (side, price) = execution?;
+            if side != state.orders.get(&order_id)?.order.side || price <= 0 {
+                return None;
+            }
+            let admits = |limit: i64| match side {
+                1 => price <= limit,
+                -1 => price >= limit,
+                _ => false,
+            };
+            let tick = state.config.contract.units().tick;
+            let mut candidate = admits(old_limit?).then_some(generation);
+            let mut limit = new_ticks.checked_mul(tick)?;
+            generation = new_generation;
+            loop {
+                if admits(limit) && candidate.replace(generation).is_some() {
+                    return None;
+                }
+                if !amendments.peek().is_some_and(|next| next.0 == event_ms) {
+                    return candidate;
+                }
+                let (_, from, to, prior_limit, ticks) = amendments.next()?;
+                if from != generation || to <= from || prior_limit != Some(limit) {
+                    return None;
+                }
+                limit = ticks.checked_mul(tick)?;
+                generation = to;
+            }
         }
         generation = new_generation;
     }

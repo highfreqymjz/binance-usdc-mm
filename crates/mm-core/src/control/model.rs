@@ -773,6 +773,11 @@ pub struct MarketSupport {
     pub maximum_inventory_lots: i64,
 }
 impl MarketSupport {
+    pub(super) fn mark_ticks_interval(&self) -> Result<Interval> {
+        Interval::new(Interval::from_integer(i128::from(self.minimum_mark_ticks)).lower,
+            Interval::from_integer(i128::from(self.maximum_mark_ticks)).upper)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.minimum_spread_ticks <= 0
             || self.maximum_spread_ticks < self.minimum_spread_ticks

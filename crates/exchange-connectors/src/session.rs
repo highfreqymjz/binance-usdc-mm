@@ -1067,7 +1067,7 @@ impl Session {
                     let generation = if cancelled_amendment.is_some() {
                         Some(managed.generation)
                     } else {
-                        private::fill_generation(state, id, event_ms)
+                        private::order_generation(state, id, event_ms, None)
                     };
                     let Some(generation) = generation else {
                         batch.requires_account_refresh = true;
@@ -1177,10 +1177,6 @@ impl Session {
         });
         let requires_account_refresh = terminal_generation_unknown
             || foreign_contract_event || external > 0 || unknown_order
-            // Fully identified managed-order updates are applied through the
-            // same frame and do not require a full account read. A removal
-            // carries no quantities or executions, so recovery must verify it.
-            || !evidence.removed.is_empty()
             || matches!(
                 event,
                 Some("MARGIN_CALL" | "ACCOUNT_CONFIG_UPDATE")
@@ -1223,13 +1219,6 @@ impl Session {
                     .filter_map(|o| o.client_id.as_deref()),
             )
             .filter_map(forced_close_halt)
-            .chain(
-                evidence
-                    .removed
-                    .iter()
-                    .filter(|r| r.reason.as_deref() == Some("liquidation"))
-                    .map(|_| LIQUIDATION_EXECUTION_HALT),
-            )
             .collect();
         forced.sort_unstable();
         forced.dedup();

@@ -216,8 +216,6 @@ pub enum Reason {
     CheckpointRejected,
     /// A decision record committed at a cut (chosen, baseline or Unknown).
     DecisionTaken,
-    /// One evaluated or omitted candidate of a decision.
-    DecisionCandidate,
     /// A decision evaluation refused before a record was committed.
     DecisionRefused,
     // Added with the emergency exit before a fatal stop.
@@ -466,7 +464,6 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ResumeCheckpoint, "resume_checkpoint"),
     (Reason::CheckpointRejected, "checkpoint_rejected"),
     (Reason::DecisionTaken, "decision_taken"),
-    (Reason::DecisionCandidate, "decision_candidate"),
     (Reason::DecisionRefused, "decision_refused"),
     (Reason::StopExitSettled, "stop_exit_settled"),
     (Reason::StopExitTimedOut, "stop_exit_timed_out"),
@@ -701,19 +698,17 @@ impl Event {
         if self.category == Category::Model
             && matches!(
                 self.reason,
-                Reason::DecisionTaken | Reason::DecisionCandidate | Reason::DecisionRefused
+                Reason::DecisionTaken | Reason::DecisionRefused
             )
         {
-            if diagnostic_fits(&value) {
-                self.diagnostic = Some(value);
-            }
+            self.diagnostic = Some(if serde_json::to_vec(&value).is_ok_and(|v| v.len() <= 16 * 1024) {
+                value
+            } else {
+                serde_json::json!({"engine_sequence": self.wal_seq, "diagnostic_oversize": true})
+            });
         }
         self
     }
-}
-
-pub(crate) fn diagnostic_fits(value: &serde_json::Value) -> bool {
-    serde_json::to_vec(value).is_ok_and(|encoded| encoded.len() <= 16 * 1024)
 }
 
 enum Message {

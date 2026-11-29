@@ -112,29 +112,33 @@ impl PriceBand {
     /// `mark × up × (1 − margin)`, a sell at or above
     /// `mark × down × (1 + margin)`. Exact integers; an overflow is an error.
     pub fn admits(&self, side: i64, price: i64, mark: i64, margin_bp: u32) -> super::Result<bool> {
-        self.validate()?;
-        let margin = i128::from(margin_bp);
-        if side == 0 || price <= 0 || mark <= 0 || margin >= BP {
+        if side == 0 || price <= 0 {
             return Err("invalid price band check".into());
         }
-        let one = 10i128.pow(u32::from(self.multiplier_decimals));
-        let quoted = i128::from(price)
-            .checked_mul(one)
-            .and_then(|x| x.checked_mul(BP))
-            .ok_or("price band overflow")?;
-        let (multiplier, factor) = if side > 0 {
-            (self.multiplier_up, BP - margin)
-        } else {
-            (self.multiplier_down, BP + margin)
-        };
-        let bound = i128::from(mark)
-            .checked_mul(i128::from(multiplier))
-            .and_then(|x| x.checked_mul(factor))
-            .ok_or("price band overflow")?;
+        let [minimum_ask, maximum_bid] = self.quote_bounds(mark, margin_bp)?;
         Ok(if side > 0 {
-            quoted <= bound
+            i128::from(price) <= maximum_bid
         } else {
-            quoted >= bound
+            i128::from(price) >= minimum_ask
         })
+    }
+
+    /// Inclusive price-atom bounds, rounded towards the permitted side.
+    pub(crate) fn quote_bounds(&self, mark: i64, margin_bp: u32) -> super::Result<[i128; 2]> {
+        self.validate()?;
+        let margin = i128::from(margin_bp);
+        if mark <= 0 || margin >= BP {
+            return Err("invalid price band check".into());
+        }
+        let scale = 10i128.pow(u32::from(self.multiplier_decimals)) * BP;
+        let numerator = |multiplier: i64, factor: i128| {
+            i128::from(mark)
+                .checked_mul(i128::from(multiplier))
+                .and_then(|value| value.checked_mul(factor))
+                .ok_or("price band overflow")
+        };
+        let ask = numerator(self.multiplier_down, BP + margin)?;
+        let bid = numerator(self.multiplier_up, BP - margin)?;
+        Ok([ask / scale + i128::from(ask % scale != 0), bid / scale])
     }
 }

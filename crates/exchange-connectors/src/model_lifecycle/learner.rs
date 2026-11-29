@@ -655,12 +655,10 @@ impl ExecutionStatistics {
             }
             "order" => {
                 let id = record["order_id"].as_u64().unwrap_or(0);
-                let order = &record["order"];
-                let managed = &order["order"];
-                let terminal = managed["terminal"].as_bool().unwrap_or(false);
-                let total = managed["total"].as_i64().unwrap_or(0);
-                let filled = managed["filled"].as_i64().unwrap_or(0);
-                if order["reduce_only"].as_bool() != Some(false) {
+                let terminal = record["terminal"].as_bool().unwrap_or(false);
+                let total = record["total"].as_i64().unwrap_or(0);
+                let filled = record["filled"].as_i64().unwrap_or(0);
+                if record["reduce_only"].as_bool() != Some(false) {
                     return;
                 }
                 if !terminal {
@@ -680,9 +678,9 @@ impl ExecutionStatistics {
                     }
                 }
             }
-            "fill" if record["order"]["reduce_only"].as_bool() == Some(false) => {
+            "fill" if record["reduce_only"].as_bool() == Some(false) => {
                 let id = record["order_id"].as_u64().unwrap_or(0);
-                let quantity = record["trade"]["quantity"].as_i64().unwrap_or(0);
+                let quantity = record["quantity"].as_i64().unwrap_or(0);
                 self.fills = self.fills.saturating_add(1);
                 if let Some(track) = self.tracks.get(&id)
                     && quantity < track.total_atoms
@@ -2045,13 +2043,20 @@ impl AttemptPublicEvidence {
             return;
         }
         let samples = &mut self.samples;
-        let revised_receipts = match event {
-            Event::EvidenceApplied { frame, .. } => frame.facts.as_slice(),
+        let observed = match event {
+            Event::ReceiptObserved { receipt, .. } => Some(receipt.command_id),
+            _ => None,
+        };
+        let facts = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => frame.facts.as_slice(),
             _ => &[],
         };
-        for fact in revised_receipts {
-            let Fact::Receipt(evidence) = fact else { continue };
-            let id = evidence.command_id;
+        let framed = facts.iter().filter_map(|fact| match fact {
+            Fact::Receipt(receipt) | Fact::OrderTerminal { receipt: Some(receipt), .. } =>
+                Some(receipt.command_id),
+            _ => None,
+        });
+        for id in observed.into_iter().chain(framed) {
             let Some(old) = before.commands.get(&id) else { continue };
             let Some(current) = after.commands.get(&id) else { continue };
             if old.status != CommandStatus::Confirmed || current.status != CommandStatus::Confirmed
@@ -2607,8 +2612,8 @@ impl LearnerState {
         let constraints = &mut self.constraints;
         let mut failure = None;
         let mut visit = |sequence: u64, hash: [u8; 32], _pos, before: &State, event: &Event, after: &State| -> Result<()> {
-            let records = mm_core::learning::records_remembering(
-                before, event, after, pending_markouts, sequence,
+            let records = mm_core::learning::execution_increments(
+                before, event, after, pending_markouts,
             );
             if records.iter().any(|record| record["kind"] == "learning_gap") {
                 return Err(format!("execution learning gap at Core record {sequence}"));

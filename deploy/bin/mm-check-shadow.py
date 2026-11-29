@@ -88,6 +88,84 @@ def window_metrics(first, last, elapsed_ns, lags):
     }
 
 
+def process_sample(pid, group):
+    proc = Path("/proc") / str(pid)
+    member = "0::" + group
+    if member not in (proc / "cgroup").read_text().splitlines():
+        raise ValueError("process left selected cgroup")
+    # comm is parenthesized and may contain spaces or a closing parenthesis.
+    stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
+    result = {
+        "pid": pid, "start_ticks": int(stat[19]), "name": status["Name"].strip(),
+        "cpu_ticks": int(stat[11]) + int(stat[12]),
+        "rss_kib": int(status["VmRSS"].split()[0]),
+        "peak_rss_kib": int(status["VmHWM"].split()[0]),
+        "threads": int(status["Threads"]),
+        "main_thread_allowed_cpus": status["Cpus_allowed_list"].strip(),
+    }
+    if (proc / "stat").read_text().rsplit(")", 1)[1].split()[19] != stat[19]:
+        raise ValueError("PID reused during resource observation")
+    return result
+
+
+def resource_sample(unit):
+    """One observation of a systemd unit and its main process on cgroup v2."""
+    try:
+        properties = subprocess.check_output(
+            ["systemctl", "show", unit, "-p", "MainPID", "-p", "ControlGroup"],
+            text=True, timeout=5,
+        )
+        props = dict(line.split("=", 1) for line in properties.splitlines())
+        pid = int(props["MainPID"])
+        group = props["ControlGroup"]
+        if pid <= 0 or not group.startswith("/") or group == "/":
+            raise ValueError("unit has no live main process")
+        cgroup = Path("/sys/fs/cgroup") / group.lstrip("/")
+        members = [int(line) for line in (cgroup / "cgroup.procs").read_text().splitlines()]
+        processes = []
+        for member in sorted(set(members)):
+            try:
+                processes.append(process_sample(member, group))
+            except (OSError, KeyError, IndexError, ValueError) as error:
+                processes.append({"pid": member, "unavailable": str(error)})
+        main = next((process for process in processes if process["pid"] == pid), None)
+        if main is None or "start_ticks" not in main:
+            raise ValueError("main process changed or could not be read")
+        cpu = dict(line.split() for line in (cgroup / "cpu.stat").read_text().splitlines())
+        sample = {
+            "pid": pid, "start_ticks": main["start_ticks"], "cgroup": group,
+            "processes": processes,
+            "cgroup_memory_bytes": int((cgroup / "memory.current").read_text()),
+            "cpu_max": (cgroup / "cpu.max").read_text().strip(),
+            "cpu_counters": {k: int(cpu[k]) for k in ("usage_usec", "nr_throttled", "throttled_usec") if k in cpu},
+        }
+        peak = cgroup / "memory.peak"
+        if peak.exists():
+            sample["cgroup_peak_memory_bytes"] = int(peak.read_text())
+        return sample
+    except (OSError, KeyError, ValueError, IndexError, subprocess.SubprocessError) as error:
+        return {"unavailable": str(error)}
+
+
+def resource_window(first, last, elapsed):
+    result = {"first": first, "last": last}
+    identity = ("pid", "start_ticks", "cgroup")
+    if ("unavailable" in first or "unavailable" in last or elapsed <= 0
+            or any(first[name] != last[name] for name in identity)):
+        return result
+    first_cpu, last_cpu = first["cpu_counters"], last["cpu_counters"]
+    if first_cpu.keys() != last_cpu.keys():
+        return result
+    delta = {key: last_cpu[key] - value for key, value in first_cpu.items()}
+    if all(value >= 0 for value in delta.values()):
+        result["cgroup_cpu_delta"] = delta
+        result["elapsed_seconds"] = elapsed
+        if "usage_usec" in delta:
+            result["mean_cpu_cores"] = delta["usage_usec"] / (elapsed * 1_000_000)
+    return result
+
+
 def compare_windows(previous, report):
     if previous["unit"] != report["unit"] or previous["window_seconds"] != report["window_seconds"]:
         raise ValueError("comparison requires the same unit and requested window length")
@@ -211,6 +289,8 @@ def main():
         if not group.startswith("/") or group == "/":
             raise ValueError("Shadow unit has no running cgroup")
         path = Path("/var/lib/mm") / args.instance / "status.sock"
+        units = (unit, "mm-learner@" + args.instance + ".service")
+        resource_start = {name: (resource_sample(name), time.monotonic()) for name in units}
         deadline = time.monotonic() + seconds
         first = None
         lags = []
@@ -253,6 +333,10 @@ def main():
             if remaining <= 0:
                 break
             time.sleep(min(1, remaining))
+        report["unit_resources"] = {}
+        for name, (start_sample, started) in resource_start.items():
+            end_sample = resource_sample(name)
+            report["unit_resources"][name] = resource_window(start_sample, end_sample, time.monotonic() - started)
         if last_status is not None:
             report["last_decision"] = decision_evidence(last_status)
         if release_path.resolve(strict=True) != release:

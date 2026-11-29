@@ -341,6 +341,9 @@ pub struct WorkingTransition {
     pub review_duration_ns: u64,
     pub candidate: super::select::Candidate,
     pub advantage_per_second: Interval,
+    /// Minimum certified gap to Keep and every admissible working transition at the source cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranking_margin_per_second: Option<Interval>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,6 +460,9 @@ impl ControlSnapshot {
                 || transition.review_duration_ns == 0
                 || transition.review_duration_ns > self.valid_until_ns - self.published_at_ns
                 || transition.advantage_per_second.lower <= 0.0
+                || transition.ranking_margin_per_second.is_some_and(|margin| margin.validate().is_err()
+                    || margin.lower <= 0.0 || margin.lower > transition.advantage_per_second.lower
+                    || margin.upper > transition.advantage_per_second.upper)
                 || transition.candidate.requests != 1
                 || !matches_candidate
                 || transition.candidate.risk_increasing != matches!(command.action, Action::Post { .. } | Action::Amend { .. })
