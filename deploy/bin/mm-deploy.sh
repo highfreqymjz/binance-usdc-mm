@@ -46,9 +46,12 @@ if os.path.lexists(current):
     if {'abi.json', 'build-provenance.json'} <= data['files'].keys():
         abi = verified('abi.json')
         build = verified('build-provenance.json')
+        if build.get('schema') != 'mm-build-provenance-v2' or build.get('cargo_profile') != 'production':
+            raise SystemExit(0)
         values = [data['rustc'], data['target_triple'], abi['glibc_ceiling'],
                   build['host_triple'], '1' if build['cross_zig'] else '0',
-                  build['zig_version'] or '', build['cargo_zigbuild_version'] or '']
+                  build['zig_version'] or '', build['cargo_zigbuild_version'] or '',
+                  build['cargo_profile']]
         print(release.name, commit, hashlib.sha256('\n'.join(values).encode()).hexdigest())
 PY
 )

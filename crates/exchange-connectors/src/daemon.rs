@@ -62,6 +62,17 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
     use serde_json::json;
     for note in session.take_decision_notes() {
         let log = |reason| Log::new(Category::Model, reason).wal_seq(note.sequence);
+        if let Some(diagnostic) = &note.request_diagnostic {
+            runlog.emit(log(Reason::ShadowRequestEncoded).diagnostic(json!({
+                "engine_sequence": note.sequence,
+                "now_ns": note.now_ns,
+                "elapsed_ns": note.elapsed_ns,
+                "diagnostic_only": true,
+                "request_diagnostic": diagnostic,
+                "trading_sends": crate::rest::TradingSendCounts::default(),
+            })));
+            continue;
+        }
         match &note.record {
             Some(record) => {
                 let chosen = record.decision.chosen();
@@ -1197,6 +1208,9 @@ pub struct Report {
     pub decisions_chosen: u64,
     pub decisions_unknown: u64,
     pub decision_refusals: u64,
+    pub request_diagnostics: crate::session::RequestDiagnosticCounts,
+    pub trading_sends: crate::rest::TradingSendCounts,
+    pub economic_candidates: u64,
     /// Maximum receive-to-apply lag sampled on admitted ingress.
     pub maximum_ingress_lag_ns: u64,
     pub peak_rss_bytes: Option<u64>,
@@ -2539,6 +2553,12 @@ pub(crate) fn run_stoppable(
                     decisions_chosen: session.decision_counts().1,
                     decisions_unknown: session.decision_counts().2,
                     decision_refusals: session.decision_counts().3,
+                    request_diagnostics: session.request_diagnostic_counts(),
+                    economic_candidates: session.economic_candidates(),
+                    trading_sends: driver.as_ref().map_or_else(
+                        crate::rest::TradingSendCounts::default,
+                        crate::driver::Driver::trading_send_counts,
+                    ),
                 };
                 crate::status_server::publish(&status_shared, now, runtime, || {
                     mm_core::status::snapshot(&engine.state(), now)
@@ -3330,6 +3350,12 @@ pub(crate) fn run_stoppable(
             decisions_chosen: session.decision_counts().1,
             decisions_unknown: session.decision_counts().2,
             decision_refusals: session.decision_counts().3,
+            request_diagnostics: session.request_diagnostic_counts(),
+            economic_candidates: session.economic_candidates(),
+            trading_sends: driver.as_ref().map_or_else(
+                crate::rest::TradingSendCounts::default,
+                crate::driver::Driver::trading_send_counts,
+            ),
             maximum_ingress_lag_ns,
             peak_rss_bytes: crate::runlog::peak_rss_bytes(),
             records,

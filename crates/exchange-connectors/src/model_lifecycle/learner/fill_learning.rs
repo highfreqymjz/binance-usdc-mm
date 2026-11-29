@@ -191,9 +191,11 @@ pub(super) struct ForecastErrors {
     joint_samples: u64,
     fill_brier: f64,
     lots_squared_error: f64,
+    lots_squared_moment_squared_error: f64,
     joint_squared_error: f64,
     fill_interval_misses: u64,
     lots_interval_misses: u64,
+    lots_squared_moment_interval_misses: u64,
     joint_interval_misses: u64,
 }
 
@@ -208,8 +210,10 @@ impl ForecastErrors {
         self.samples += 1;
         self.fill_brier += (filled - predicted.probability.midpoint()).powi(2);
         self.lots_squared_error += (lots - predicted.lots.midpoint()).powi(2);
+        self.lots_squared_moment_squared_error += (lots * lots - predicted.lots_squared.midpoint()).powi(2);
         self.fill_interval_misses += u64::from(!predicted.probability.contains(filled));
         self.lots_interval_misses += u64::from(!predicted.lots.contains(lots));
+        self.lots_squared_moment_interval_misses += u64::from(!predicted.lots_squared.contains(lots * lots));
         if let Some(mark) = outcome.mark_move_ticks.or((lots == 0.0).then_some(0.0))
             && let Some(joint) = predicted.lot_mark_ticks
         {

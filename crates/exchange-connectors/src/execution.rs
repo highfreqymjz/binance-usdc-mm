@@ -116,6 +116,27 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
     if fingerprint(&intent.command)? != fingerprint(command)? {
         return Err("changed durable command".into());
     }
+    encode(binding, state, command)
+}
+
+/// Encode a diagnostic proposal with the production wire encoder.
+/// The returned value contains no persistence receipt or dispatch authority.
+pub fn preview(binding: &Binding, state: &State, command: &Command) -> Result<WireRequest> {
+    binding.check_state(state)?;
+    encode(binding, state, command)
+}
+
+fn encode(binding: &Binding, state: &State, command: &Command) -> Result<WireRequest> {
+    if let Action::Post { side, price, lots, .. } = &command.action {
+        if !matches!(side, -1 | 1) {
+            return Err("invalid wire side".into());
+        }
+        let units = binding.contract.units();
+        binding.contract.limits.check(
+            price.checked_mul(units.tick).ok_or("wire price overflow")?,
+            lots.checked_mul(units.lot).ok_or("wire quantity overflow")?, false,
+        )?;
+    }
     let u = binding.contract.units();
     let caps = &binding.contract.capabilities;
     let mut p = BTreeMap::new();

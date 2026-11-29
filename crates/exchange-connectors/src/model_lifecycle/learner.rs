@@ -371,7 +371,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v29", policy, binding))
+    fingerprint(&("control-learner-v31", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -1229,8 +1229,8 @@ struct AttemptPublicSample {
     delay_ns: u64,
     public_event: AttemptPublicEvent,
     event_delay_bounds_ns: Option<(u64, u64)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    review_mark_atoms: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    review_mark: Option<mm_core::facts::OfficialMark>,
     matched_result: Option<AttemptPublicResult>,
     first_execution: Option<AttemptExecution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1556,16 +1556,22 @@ struct AttemptEvidenceWindow<'a> {
 }
 
 impl AttemptPublicSample {
-    fn review_mark_change_atoms(&self) -> Option<i64> {
-        self.review_mark_atoms?.checked_sub(self.origin.mark_atoms?)
+    fn review_mark_change_atoms(&self, maximum_age_ns: u64) -> Option<i64> {
+        let mark = self.review_mark.as_ref()?;
+        let endpoint_ns = self.attempted_ns.checked_add(self.delay_ns)?;
+        let age_ns = endpoint_ns.checked_sub(mark.receive_ns)?;
+        if endpoint_ns > self.review_deadline_ns || age_ns > maximum_age_ns {
+            return None;
+        }
+        mark.price_atoms.checked_sub(self.origin.mark_atoms?)
     }
 
-    fn observed_fill_mark(&self, lots: i64, units: &mm_core::rules::Units) -> Option<f64> {
+    fn observed_fill_mark(&self, lots: i64, units: &mm_core::rules::Units, maximum_age_ns: u64) -> Option<f64> {
         if lots == 0 {
             return Some(0.0);
         }
         if units.tick <= 0 { return None; }
-        Some(lots as f64 * self.review_mark_change_atoms()? as f64 / units.tick as f64)
+        Some(lots as f64 * self.review_mark_change_atoms(maximum_age_ns)? as f64 / units.tick as f64)
     }
 
     fn enrich_executions(&mut self, state: &State) -> bool {
@@ -1579,9 +1585,11 @@ impl AttemptPublicSample {
     fn settled_fill(
         &self, key: CommandEffectKey, units: &mm_core::rules::Units,
         contract: &mm_core::contracts::Contract, fees: &mm_core::contracts::FeeSchedule,
+        maximum_mark_age_ns: u64,
     ) -> Option<CommandFillShape> {
         use mm_core::engine::ReceiptOutcome;
         use mm_core::joint::control::Action;
+        units.validate().ok()?;
         let fill = self.first_execution.as_ref()?;
         let result = self.matched_result.as_ref()?;
         let touch = self.origin.external_touch.as_ref()?;
@@ -1590,7 +1598,7 @@ impl AttemptPublicSample {
             return None;
         }
         let cutoff = self.attempted_ns.checked_add(cut_lower.min(self.delay_ns))?;
-        let mark = fill.mark_before_atoms?;
+        let origin_mark = self.origin.mark_atoms?;
         let last = self.following_executions.last().unwrap_or(fill);
         let amended_generation = matches!(&self.origin.action, Action::Amend { key, new_generation, .. }
             if last.order.id == key.id && last.order.generation == *new_generation && *new_generation > key.generation);
@@ -1611,7 +1619,7 @@ impl AttemptPublicSample {
             && last.settled_result == Some(result.outcome);
         if self.intervening_cut || !(earlier_quote_result || (same_frame_result && !amended_generation))
             || result.commit_delay_ns >= cut_lower
-            || touch.mark_ticks.checked_mul(units.tick) != Some(mark)
+            || touch.mark_ticks != origin_mark.checked_div(units.tick)?
             || !fees.usable_at(self.attempted_ns / 1_000_000)
         {
             return None;
@@ -1665,7 +1673,8 @@ impl AttemptPublicSample {
             if !execution.isolated_cut || execution.net_edge_18.is_none()
                 || execution.through.sequence >= self.event_through.sequence
                 || execution.received_ns >= cutoff || !execution.occurred_during(start, end)
-                || execution.mark_before_atoms != Some(mark) || execution.mark_after_atoms != Some(mark)
+                || execution.mark_before_atoms.is_none()
+                || execution.mark_before_atoms != execution.mark_after_atoms
                 || !fees.usable_at(execution.received_ns / 1_000_000)
                 || trade.price != execution_price || trade.side != i64::from(execution_quote.side)
                 || trade.quantity <= 0 || trade.quantity % units.lot != 0
@@ -1703,7 +1712,10 @@ impl AttemptPublicSample {
         if !terminal && key.operation == CommandOperation::Cancel && result.outcome == ReceiptOutcome::Accepted {
             return None;
         }
-        let mark_direction = self.review_mark_change_atoms()?.signum() as i8;
+        // Self-financing wealth at the review cut depends on final inventory,
+        // execution prices and fees. Intermediate Mark updates telescope into
+        // that endpoint repricing, so each isolated fill may have its own Mark.
+        let mark_direction = self.review_mark_change_atoms(maximum_mark_age_ns)?.signum() as i8;
         Some(CommandFillShape { lots, terminal, amended_generation, prior_generation_lots, mark_direction })
     }
 
@@ -1884,7 +1896,7 @@ impl AttemptPublicEvidence {
         let cells = groups.len();
         for (stratum, samples) in groups {
             let fees = contract.fee_schedule.as_ref();
-            let label = |sample: &AttemptPublicSample| sample.settled_fill(stratum, window.units, contract, fees?);
+            let label = |sample: &AttemptPublicSample| sample.settled_fill(stratum, window.units, contract, fees?, support.maximum_market_age_ns);
             let mut train = Vec::new();
             let mut score = Vec::new();
             for sample in samples {
@@ -2369,9 +2381,9 @@ impl AttemptPublicEvidence {
                 let delay_ns = deadline - attempted;
                 // The record that advances the clock past the deadline is
                 // outside the sample's timed review.
-                let review_mark_atoms = before.official_mark.as_ref()
+                let review_mark = before.official_mark.as_ref()
                     .filter(|mark| mark.receive_ns <= deadline)
-                    .map(|mark| mark.price_atoms);
+                    .cloned();
                 retain_attempt_public_sample(samples, AttemptPublicSample {
                     command_id,
                     operation,
@@ -2381,7 +2393,7 @@ impl AttemptPublicEvidence {
                     delay_ns,
                     public_event: AttemptPublicEvent::ReviewDeadline,
                     event_delay_bounds_ns: Some((delay_ns, delay_ns)),
-                    review_mark_atoms,
+                    review_mark,
                     matched_result: results_before_event.remove(&command_id),
                     first_execution: pending.first_execution.take(),
                     following_executions: std::mem::take(&mut pending.following_executions),
@@ -2419,9 +2431,9 @@ impl AttemptPublicEvidence {
                 event_delay_bounds_ns: physical_range.and_then(|(lower, upper)| {
                     Some((lower.checked_sub(attempted)?, upper.checked_sub(attempted)?))
                 }),
-                review_mark_atoms: after.official_mark.as_ref()
+                review_mark: after.official_mark.as_ref()
                     .filter(|mark| mark.receive_ns <= clock)
-                    .map(|mark| mark.price_atoms),
+                    .cloned(),
                 matched_result: results_before_event.remove(&command_id),
                 first_execution: pending.first_execution.take(),
                 following_executions: std::mem::take(&mut pending.following_executions),
@@ -2905,8 +2917,8 @@ struct Status<'a> {
     attempt_command_forecasts: usize,
     attempt_command_forecasts_with_exact_label: usize,
     /// Mean squared error at forecast midpoints on the exactly labelled subset.
-    /// Components: any fill, lots, and lots times Mark move.
-    attempt_command_forecast_exact_label_mse: Option<[f64; 3]>,
+    /// Components: any fill, lots, squared lots, and lots times Mark move.
+    attempt_command_forecast_exact_label_mse: Option<[f64; 4]>,
     attempt_public_censored: u64,
     attempt_public_locally_not_sent: u64,
     // Post, Cancel, Amend. Columns: applied before event, rejected,
@@ -3136,18 +3148,18 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         }
         if let Some((m, sha)) = &model {
             let previous = last_publication.as_deref();
-            let same_model = previous.filter(|publication| publication.model_sha256 == *sha);
-            let last_snapshot = same_model.and_then(|publication| publication.snapshot.as_ref());
-            let prior_flat = same_model.and_then(|publication| publication.flat_terminal.as_ref());
+            let last_snapshot = previous.and_then(|publication| publication.snapshot.as_ref());
+            let prior_flat = previous.and_then(|publication| publication.flat_terminal.as_ref());
             let flat_terminal = authorization.zip(current.position.as_ref()).and_then(|(_, (seq, hash, state))| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 if state.clock_ns >= m.expires_ns || !state.confirmed_flat_disposal(state.clock_ns)
                     || !m.evidence_covered_by(&through) {
                     return None;
                 }
-                // Keep the original witness while this model and mandate still cover it.
+                // A reused witness must cover the current model evidence as
+                // required by the publication reader, even after model refresh.
                 if let Some(flat) = prior_flat.filter(|flat| flat.authorization_sha256 == authorization_sha256
-                    && through.covers(&flat.through)) {
+                    && through.covers(&flat.through) && m.evidence_covered_by(&flat.through)) {
                     return Some(flat.clone());
                 }
                 Some(FlatTerminalEvidence {
@@ -3158,13 +3170,39 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 })
             });
             let mut snapshot = last_snapshot.cloned();
-            let operating = authorization.zip(current.position.as_ref()).and_then(|(authorization, cut)| {
-                let continuation = last_snapshot
-                    .filter(|snapshot| snapshot.authorization_sha256 == authorization_sha256)
-                    .map(|snapshot| &snapshot.continuation)
-                    .filter(|value| value.applies(&m.market.parameters_sha256, m.expires_ns, cut.2.clock_ns))?;
-                Some((authorization, cut, continuation))
-            });
+            // Boundary construction precedes policy publication and uses the
+            // current authoritative account and market cut independently.
+            let continuation = current.position.as_ref().map(|(_, _, state)| {
+                state.local_continuation_from_facts(m, state.clock_ns).map(Arc::new)
+            }).transpose();
+            let continuation = match continuation {
+                Ok(Some(fresh)) => {
+                    // Fresh construction proves the natural funded lattice is
+                    // still exactly flat. Reuse the prior component only while
+                    // its own parameters, mandate, horizon and time apply.
+                    let reusable = last_snapshot.filter(|previous| {
+                        let prior = &previous.continuation;
+                        previous.authorization_sha256 == authorization_sha256
+                            && matches!(&prior.approximation, mm_core::control::snapshot::ContinuationApproximation::ExactSettledFlat)
+                            && prior.market_parameters_sha256 == fresh.market_parameters_sha256
+                            && prior.operating_end_ns == fresh.operating_end_ns
+                            && prior.valid_from_ns <= fresh.valid_from_ns
+                            && prior.valid_until_ns > fresh.valid_from_ns
+                            && prior.valid_until_ns <= fresh.valid_until_ns
+                            && prior.inventory_boundary.funding == fresh.inventory_boundary.funding
+                            && prior.validate().is_ok()
+                    });
+                    Some(reusable.map_or(fresh, |previous| Arc::clone(&previous.continuation)))
+                }
+                Ok(None) => None,
+                Err(reason) => {
+                    current.last_refusal = Some(reason);
+                    None
+                }
+            };
+            let operating = authorization.zip(current.position.as_ref())
+                .zip(continuation.as_ref())
+                .map(|((authorization, cut), continuation)| (authorization, cut, continuation));
             if let Some((authorization, (seq, hash, state), continuation)) = operating
             {
                 let now_ns = state.clock_ns;
@@ -3191,6 +3229,10 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     let refresh = last_snapshot.is_none_or(|previous| {
                         previous.model_sha256 != *sha
                             || previous.authorization_sha256 != authorization_sha256
+                            || state.last_decision.as_ref().is_some_and(|record| {
+                                record.decision.requests_learner_refresh()
+                                    && record.sequence > previous.evidence_through.sequence
+                            })
                             || (now_ns > previous.published_at_ns
                                 && (previous.eligibility != eligibility
                                     || previous.constraints != constraints
@@ -3216,13 +3258,12 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         None
                     };
                     let inventory_values = if let Some(_slot) = solve_slot {
-                        let mut generated = Arc::clone(continuation);
                         match state.solve_inventory_reference(
-                            now_ns, m, &mut generated, &constraints, authorization.review_seconds,
+                            now_ns, m, continuation, &constraints, authorization.review_seconds,
                             valid_until_ns, super::resource_pressure::check_solver_memory,
-                        ).and_then(|(values, actions, working_transition)| {
-                            generated.validate_inventory_reference(&values)?;
-                            Ok((values, actions, working_transition, generated))
+                        ).and_then(|(values, actions, working_assessment)| {
+                            continuation.validate_inventory_reference(&values)?;
+                            Ok((values, actions, working_assessment))
                         }) {
                             Ok(values) => Some(values),
                             Err(reason) => {
@@ -3235,21 +3276,22 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         None
                     };
                     let solved_at_cut = inventory_values.is_some();
-                    if let Some((inventory_values, inventory_decisions, working_transition, generated)) = inventory_values {
+                    if let Some((inventory_values, inventory_decisions, working_assessment)) = inventory_values {
                         snapshot = Some(ControlSnapshot {
                             sha256_cache: Default::default(),
                             schema_version: SNAPSHOT_SCHEMA_VERSION,
                             model_sha256: sha.clone(),
                             authorization_sha256: authorization_sha256.clone(),
+                            valuation_cut_sha256: state.working_transition_cut()?,
                             published_at_ns: now_ns,
                             valid_until_ns,
                             expires_ns: m.expires_ns,
                             evidence_through: evidence_through.clone(),
                             review_seconds: authorization.review_seconds,
-                            continuation: generated,
+                            continuation: Arc::clone(continuation),
                             inventory_values: inventory_values.into(),
                             inventory_decisions: inventory_decisions.into(),
-                            working_transition,
+                            working_assessment,
                             constraints,
                             eligibility,
                         });
@@ -3281,12 +3323,15 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     let reason = if current.position.is_none() {
                         "Unknown: no committed account cut for inventory continuation"
                     } else {
-                        "Unknown: no certified inventory continuation for the current market, authorization, and account cut"
+                        "Unknown: no qualified inventory continuation at the committed account cut"
                     };
-                    current.last_refusal = Some(reason.into());
+                    if current.position.is_none() || current.last_refusal.is_none() {
+                        current.last_refusal = Some(reason.into());
+                    }
                 }
             }
-            if same_model.is_none() || snapshot.as_ref() != last_snapshot || flat_terminal.as_ref() != prior_flat {
+            if previous.is_none_or(|publication| publication.model_sha256 != *sha)
+                || snapshot.as_ref() != last_snapshot || flat_terminal.as_ref() != prior_flat {
                 if let Some(snapshot) = &snapshot {
                     snapshot.validate()?;
                     if let Some(flat) = &flat_terminal {
@@ -3340,14 +3385,16 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         let recent_effects = recent.map(|[trade, ..]| trade);
         let mut command_forecasts = 0;
         let mut command_forecasts_with_exact_label = 0;
-        let mut command_forecast_squared_error = [0.0; 3];
+        let mut command_forecast_squared_error = [0.0; 4];
+        let maximum_mark_age_ns = model.as_ref().map(|(model, _)| model.support.maximum_market_age_ns);
         for sample in &current.attempt_public_evidence.samples {
             let Some(forecast) = sample.origin.command_fill_forecast else { continue };
             command_forecasts += 1;
             let Some(key) = sample.stratum(&units) else { continue };
             let contract = &config.core.contract;
+            let Some(maximum_mark_age_ns) = maximum_mark_age_ns else { continue };
             let exact_lots = contract.fee_schedule.as_ref()
-                .and_then(|fees| sample.settled_fill(key, &units, contract, fees))
+                .and_then(|fees| sample.settled_fill(key, &units, contract, fees, maximum_mark_age_ns))
                 .map(|shape| shape.lots)
                 .or_else(|| {
                     (sample.first_execution.is_none()
@@ -3356,11 +3403,11 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 });
             let Some(lots) = exact_lots else { continue };
             let Some(joint) = forecast.lot_mark_ticks else { continue };
-            let Some(observed_joint) = sample.observed_fill_mark(lots, &units) else { continue };
+            let Some(observed_joint) = sample.observed_fill_mark(lots, &units, maximum_mark_age_ns) else { continue };
             command_forecasts_with_exact_label += 1;
             for ((error, predicted), observed) in command_forecast_squared_error.iter_mut()
-                .zip([forecast.probability, forecast.lots, joint])
-                .zip([f64::from(u8::from(lots > 0)), lots as f64, observed_joint])
+                .zip([forecast.probability, forecast.lots, forecast.lots_squared, joint])
+                .zip([f64::from(u8::from(lots > 0)), lots as f64, (lots as f64).powi(2), observed_joint])
             {
                 let midpoint = predicted.lower * 0.5 + predicted.upper * 0.5;
                 *error += (midpoint - observed).powi(2);

@@ -50,6 +50,9 @@ pub(crate) struct RuntimeStatus {
     pub decisions_chosen: u64,
     pub decisions_unknown: u64,
     pub decision_refusals: u64,
+    pub request_diagnostics: crate::session::RequestDiagnosticCounts,
+    pub trading_sends: crate::rest::TradingSendCounts,
+    pub economic_candidates: u64,
 }
 
 /// A read-only status server. `snapshot` is the shared publish unit owned by

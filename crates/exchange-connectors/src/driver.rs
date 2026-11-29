@@ -191,6 +191,10 @@ pub(crate) struct Link {
     pub probe: ClockProbe,
 }
 impl Driver {
+    pub(crate) fn trading_send_counts(&self) -> crate::rest::TradingSendCounts {
+        self.client.trading_send_counts()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_claim(
         config: Config,

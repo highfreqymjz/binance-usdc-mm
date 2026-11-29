@@ -105,6 +105,7 @@ pub enum Category {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
+    ShadowRequestEncoded,
     ProcessStart,
     ProcessExitClean,
     ProcessExitUnclean,
@@ -427,6 +428,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
         "gate_blocked_model_unavailable",
     ),
     (Reason::ModelLifecycle, "model_lifecycle"),
+    (Reason::ShadowRequestEncoded, "shadow_request_encoded"),
     (Reason::WsComplianceRefused, "ws_compliance_refused"),
     (Reason::WsThrottled, "ws_throttled"),
     (Reason::EgressRefused, "egress_refused"),

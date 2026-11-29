@@ -9,7 +9,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 30;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 31;
 
 /// Whole-path command value conditional on its unresolved review outcome.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -62,12 +62,23 @@ pub struct RestingOrderBounds {
     pub disposal: ValueVector,
 }
 
-/// Conditional evidence for one policy: Keep outstanding orders without new
-/// ordinary requests through T, then hand off to the mandate's disposal policy.
-/// The vector bounds cover joint execution, Funding, running risk, capital and
-/// disposal under that policy, including the error and uncovered-path bounds.
-/// The reference generator starts with inventory only. Order bounds enclose
-/// the residual value of actual orders relative to that inventory baseline.
+/// Qualification of the reference process over its finite operating horizon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ContinuationApproximation {
+    ExactSettledFlat,
+    /// The error in InventoryBoundary covers renewal waiting-time and state
+    /// transition discrepancies over this entire conditional horizon.
+    FrozenRenewal {
+        evidence_sha256: String,
+        maximum_horizon_seconds: f64,
+    },
+}
+
+/// Conditional evidence for keeping outstanding orders through the operating
+/// end, followed by the authorized disposal policy. Bounds cover joint fills,
+/// Funding, risk, capital, disposal, approximation error and uncovered paths.
+/// Order bounds enclose residual value relative to inventory continuation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalContinuation {
@@ -78,6 +89,7 @@ pub struct LocalContinuation {
     pub valid_until_ns: u64,
     pub maximum_remaining_seconds: f64,
     pub maximum_gross_lots: u32,
+    pub approximation: ContinuationApproximation,
     pub mark_variance_ticks2_per_second: Interval,
     pub inventory_boundary: InventoryBoundary,
     pub resting_orders: Vec<RestingOrderBounds>,
@@ -109,12 +121,44 @@ impl LocalContinuation {
             || self.valid_until_ns > self.operating_end_ns
             || !self.maximum_remaining_seconds.is_finite()
             || self.maximum_remaining_seconds <= 0.0
-            || self.maximum_gross_lots == 0
             || self.mark_variance_ticks2_per_second.lower < 0.0
         {
             return Err("invalid local continuation evidence".into());
         }
         self.inventory_boundary.validate()?;
+        match &self.approximation {
+            ContinuationApproximation::ExactSettledFlat if self.maximum_gross_lots != 0 => {
+                return Err("exact flat continuation has nonzero gross support".into());
+            }
+            ContinuationApproximation::FrozenRenewal { evidence_sha256, maximum_horizon_seconds }
+                if !is_sha256(evidence_sha256) || !maximum_horizon_seconds.is_finite()
+                    || *maximum_horizon_seconds < self.maximum_remaining_seconds => {
+                return Err("Unknown: renewal finite-horizon approximation lacks applicable error evidence".into());
+            }
+            _ => {}
+        }
+        if self.inventory_boundary.terminal.iter().any(|terminal| {
+            terminal.lots.unsigned_abs() > u64::from(self.maximum_gross_lots)
+        }) {
+            return Err("inventory terminal exceeds the continuation gross domain".into());
+        }
+        if self.maximum_gross_lots == 0
+            && (self.inventory_boundary.terminal.len() != 1
+                || self.inventory_boundary.terminal[0].lots != 0
+                || self.inventory_boundary.terminal[0].disposal != ValueVector::zero()
+                || self.mark_variance_ticks2_per_second != Interval::point(0.0)
+                || self.inventory_boundary.model_error != ValueVector::zero()
+                || !self.resting_orders.is_empty()
+                || self.resting_inventory_reference.is_some()
+                || self.pending_command.is_some()
+                || self.joint_resting_residual.is_some()
+                || self.uncovered_command.is_some()
+                || self.inventory_boundary.funding.iter().any(|cash| {
+                    cash.cash_by_state.as_slice() != [Interval::point(0.0)]
+                }))
+        {
+            return Err("zero-gross continuation must describe the exact settled flat policy".into());
+        }
         if let Some(reference) = &self.resting_inventory_reference {
             reference.validate()?;
         } else if !self.resting_orders.is_empty() || self.joint_resting_residual.is_some() {
@@ -338,8 +382,26 @@ pub struct WorkingTransition {
     pub candidate: super::select::Candidate,
     pub advantage_per_second: Interval,
     /// Minimum certified gap to Keep and every admissible working transition at the source cut.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub ranking_margin_per_second: Option<Interval>,
+}
+
+/// Exhaustive working-order assessment at a particular committed cut.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkingAssessment {
+    Keep { cut_sha256: String, review_duration_ns: u64 },
+    Transition(WorkingTransition),
+    Unknown { reason: String },
+}
+
+impl WorkingAssessment {
+    pub fn transition(&self) -> Option<&WorkingTransition> {
+        match self {
+            Self::Transition(transition) => Some(transition),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +430,9 @@ pub struct ControlSnapshot {
     pub schema_version: u32,
     pub model_sha256: String,
     pub authorization_sha256: String,
+    /// Exact source valuation facts. Ranking transport is certified only for
+    /// this cut, the source clock and the original review duration.
+    pub valuation_cut_sha256: String,
     pub published_at_ns: u64,
     pub valid_until_ns: u64,
     pub expires_ns: u64,
@@ -379,7 +444,7 @@ pub struct ControlSnapshot {
     pub inventory_values: std::sync::Arc<InventoryValues>,
     /// Learner assessment for each coordinate, in the order of `inventory_values.lots`.
     pub inventory_decisions: std::sync::Arc<[InventoryDecision]>,
-    pub working_transition: Option<WorkingTransition>,
+    pub working_assessment: WorkingAssessment,
     pub constraints: OperatingConstraints,
     pub eligibility: OperatingEligibility,
 }
@@ -424,6 +489,7 @@ impl ControlSnapshot {
         self.require_current_schema()?;
         if !is_sha256(&self.model_sha256)
             || !is_sha256(&self.authorization_sha256)
+            || !is_sha256(&self.valuation_cut_sha256)
             || self.valid_until_ns <= self.published_at_ns
             || self.valid_until_ns > self.expires_ns
             || !self.review_seconds.is_finite()
@@ -435,7 +501,7 @@ impl ControlSnapshot {
             return Err("control snapshot risk eligibility disagrees with its evidence".into());
         }
         self.continuation.validate()?;
-        if let Some(transition) = &self.working_transition {
+        if let Some(transition) = self.working_assessment.transition() {
             use super::select::CandidateKind;
             use crate::joint::control::Action;
             transition.advantage_per_second.validate()?;
@@ -453,6 +519,7 @@ impl ControlSnapshot {
                 _ => false,
             };
             if !is_sha256(&transition.cut_sha256)
+                || transition.cut_sha256 != self.valuation_cut_sha256
                 || transition.review_duration_ns == 0
                 || transition.review_duration_ns > self.valid_until_ns - self.published_at_ns
                 || transition.advantage_per_second.lower <= 0.0
@@ -466,6 +533,18 @@ impl ControlSnapshot {
                 return Err("invalid published working transition".into());
             }
             transition.candidate.plan.validate()?;
+        }
+        match &self.working_assessment {
+            WorkingAssessment::Keep { cut_sha256, review_duration_ns } => {
+                if !is_sha256(cut_sha256) || *cut_sha256 != self.valuation_cut_sha256 || *review_duration_ns == 0
+                    || *review_duration_ns > self.valid_until_ns - self.published_at_ns {
+                    return Err("invalid working Keep certificate".into());
+                }
+            }
+            WorkingAssessment::Unknown { reason } if reason.trim().is_empty() => {
+                return Err("working Unknown requires a missing-evidence reason".into());
+            }
+            _ => {}
         }
         self.inventory_values.validate(&self.continuation.inventory_boundary, self.continuation.maximum_remaining_seconds)?;
         self.continuation.validate_inventory_reference(&self.inventory_values)?;

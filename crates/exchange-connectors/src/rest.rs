@@ -205,6 +205,16 @@ pub struct Client {
     reads_only: bool,
     agent: ureq::Agent,
     egress: Arc<crate::network::Egress>,
+    trading_sends: Arc<std::sync::Mutex<TradingSendCounts>>,
+}
+
+/// Process-local trading HTTP observations, shared by cloned transport workers.
+/// A transport error leaves venue receipt unknown, even if bytes were written.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct TradingSendCounts {
+    pub transport_attempts: u64,
+    pub confirmed_responses: u64,
+    pub transport_failures: u64,
 }
 /// How a `Client` reaches its venue: the HTTP agent (name resolution and
 /// TLS trust roots) and the sticky egress state it reports statuses to.
@@ -264,6 +274,7 @@ impl Client {
             reads_only: false,
             agent: transport.agent,
             egress: transport.egress,
+            trading_sends: Arc::new(std::sync::Mutex::new(TradingSendCounts::default())),
         })
     }
     pub(crate) fn into_reads_only(mut self) -> Self {
@@ -352,6 +363,9 @@ impl Client {
     }
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+    pub fn trading_send_counts(&self) -> TradingSendCounts {
+        *self.trading_sends.lock().unwrap_or_else(|error| error.into_inner())
     }
     pub fn query(
         &self,
@@ -552,6 +566,14 @@ impl Client {
             if encoded.is_empty() { "" } else { "?" },
             encoded
         );
+        if !matches!(method, "GET" | "DELETE" | "POST" | "PUT") {
+            return Err("unsupported HTTP method".into());
+        }
+        let trading_write = method != "GET" && matches!(path,
+            "/fapi/v1/order" | "/fapi/v1/allOpenOrders" | "/fapi/v1/algoOpenOrders" | "/fapi/v1/countdownCancelAll");
+        if trading_write {
+            self.trading_sends.lock().unwrap_or_else(|error| error.into_inner()).transport_attempts += 1;
+        }
         // Do not propagate HTTP library errors: they may contain signed URLs.
         let response = match method {
             "GET" => {
@@ -584,6 +606,14 @@ impl Client {
             }
             _ => return Err("unsupported HTTP method".into()),
         };
+        if trading_write {
+            let mut counts = self.trading_sends.lock().unwrap_or_else(|error| error.into_inner());
+            if response.is_ok() {
+                counts.confirmed_responses += 1;
+            } else {
+                counts.transport_failures += 1;
+            }
+        }
         let mut response =
             response.map_err(|_| "REST transport failed; mutation outcome unknown")?;
         let status = response.status().as_u16();

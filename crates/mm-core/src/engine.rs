@@ -28,7 +28,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 123;
+pub const STATE_VERSION: u32 = 125;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -1759,6 +1759,75 @@ impl State {
         Ok(minimum..=maximum)
     }
 
+    /// Construct the inventory boundary directly from authoritative facts.
+    /// A settled, unfunded flat lattice has exactly zero future trading wealth,
+    /// quadratic variation and Funding under its only admissible policy.
+    pub fn local_continuation_from_facts(
+        &self, model: &Model, now_ns: u64,
+    ) -> Result<crate::control::snapshot::LocalContinuation> {
+        use crate::control::{
+            interval::Interval,
+            inventory::{InventoryBoundary, InventoryFunding, InventoryTerminal},
+            reward::{ValueVector, RESOURCE_COUNT},
+            snapshot::{ContinuationApproximation, LocalContinuation},
+        };
+        self.check_model_contract(model)?;
+        let maximum_gross_lots = u32::try_from(model.support.maximum_inventory_lots)
+            .map_err(|_| "Unknown: inventory support exceeds continuation gross representation")?;
+        let lattice = self.inventory_lattice(now_ns, model.support.maximum_inventory_lots, maximum_gross_lots)?;
+        if lattice != (0..=0) || !self.confirmed_flat_disposal(now_ns) {
+            return Err(format!(
+                "Unknown: continuation components missing for inventory {}..={}: conditional official-Mark quadratic variation, terminal exit depth/fees/settlement-time bounds, renewal finite-horizon model-error qualification, resting residual and pending-command joint path envelopes",
+                lattice.start(), lattice.end(),
+            ));
+        }
+        let end = model.expires_ns;
+        let remaining = end.checked_sub(now_ns).filter(|&duration| duration > 0)
+            .ok_or("Unknown: continuation operating horizon has elapsed")? as f64 / 1e9;
+        let (forecast, settlement_ns) = self.current_inventory_funding(model, now_ns)?;
+        let account_valid_until_ns = self.reconciled(now_ns)?.private_valid_until_ns;
+        let valid_until_ns = forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns)
+            .min(account_valid_until_ns).min(end).min(settlement_ns);
+        if valid_until_ns <= now_ns {
+            return Err("Unknown: no continuation validity remains at the committed account cut".into());
+        }
+        let funding = if settlement_ns <= end {
+            vec![InventoryFunding {
+                settlement_ns, remaining_seconds: (end - settlement_ns) as f64 / 1e9,
+                cash_by_state: vec![Interval::point(0.0)],
+            }]
+        } else { Vec::new() };
+        // These tolerances control only numerical enclosure. The exact flat
+        // policy has no event transitions and no approximation error.
+        let tolerance = Interval::new(0.0, f64::EPSILON)?;
+        let boundary = InventoryBoundary {
+            terminal: vec![InventoryTerminal { lots: 0, disposal: ValueVector::zero() }],
+            maximum_step_seconds: remaining, poisson_tail_tolerance: f64::EPSILON,
+            maximum_solver_work: usize::MAX,
+            time_value_tolerance: ValueVector {
+                maker_notional: tolerance, profit: tolerance, running_risk: tolerance,
+                resources: [tolerance; RESOURCE_COUNT],
+            },
+            funding, model_error: ValueVector::zero(),
+        };
+        let continuation = LocalContinuation {
+            evidence_sha256: crate::joint::controller::fingerprint(&(
+                self.working_transition_cut()?, &model.market.parameters_sha256,
+                &boundary, now_ns, valid_until_ns, end,
+            ))?,
+            market_parameters_sha256: model.market.parameters_sha256.clone(),
+            operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
+            maximum_remaining_seconds: remaining, maximum_gross_lots: 0,
+            approximation: ContinuationApproximation::ExactSettledFlat,
+            mark_variance_ticks2_per_second: Interval::point(0.0), inventory_boundary: boundary,
+            resting_orders: Vec::new(), resting_inventory_reference: None,
+            pending_command: None, joint_resting_residual: None, uncovered_command: None,
+        };
+        continuation.validate()?;
+        self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
+        Ok(continuation)
+    }
+
     /// Enumerate the common quote geometry before applying lot-specific gates.
     fn inventory_reference_candidates(
         &self,
@@ -1767,7 +1836,7 @@ impl State {
         lattice: &std::ops::RangeInclusive<i64>,
         continuation: &crate::control::snapshot::LocalContinuation,
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(Vec<crate::control::select::Candidate>, bool)> {
+    ) -> Result<(Vec<crate::control::select::Candidate>, [bool; 2])> {
         // The actual-cut caps do not apply at another inventory coordinate.
         // Each quote is gated below using its own price and reachable domain.
         let max = model.support.maximum_order_lots
@@ -1790,7 +1859,7 @@ impl State {
         &self,
         now_ns: u64,
         model: &Model,
-        continuation: &mut std::sync::Arc<crate::control::snapshot::LocalContinuation>,
+        continuation: &crate::control::snapshot::LocalContinuation,
         constraints: &crate::control::reward::OperatingConstraints,
         review_seconds: f64,
         certified_until_ns: u64,
@@ -1798,7 +1867,7 @@ impl State {
     ) -> Result<(
         crate::control::inventory::InventoryValues,
         Vec<crate::control::snapshot::InventoryDecision>,
-        Option<crate::control::snapshot::WorkingTransition>,
+        crate::control::snapshot::WorkingAssessment,
     )> {
         use crate::control::inventory::{ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
         use crate::control::snapshot::InventoryDecision;
@@ -1819,7 +1888,7 @@ impl State {
             self.reference_imbalance(now_ns, model.support.maximum_market_age_ns),
         )?;
         let account = self.control_account_cut(now_ns)?;
-        let inputs = self.control_inputs_for_model(model, &market, now_ns, false, &account, false)?;
+        let inputs = self.control_inputs_for_model(model, &market, now_ns, false, &account)?;
         let lattice = self.inventory_lattice_from(
             now_ns, model.support.maximum_inventory_lots, continuation.maximum_gross_lots, account.reachable, account.margin,
         )?;
@@ -1836,11 +1905,6 @@ impl State {
         let review_duration_ns = review_end_ns.checked_sub(now_ns).filter(|&duration| duration > 0)
             .ok_or("Unknown: no reference review time remains before Funding or publication expiry")?;
         let horizon = review_duration_ns as f64 / 1e9;
-        if continuation.operating_end_ns < inputs.funding_settlement_ns
-            && !continuation.inventory_boundary.funding.is_empty()
-        {
-            std::sync::Arc::make_mut(continuation).inventory_boundary.funding.clear();
-        }
         self.check_inventory_funding_at(model, continuation, now_ns, lattice.clone())?;
         let contract = &self.config.contract;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
@@ -1851,20 +1915,18 @@ impl State {
         work.charge(count)?;
         reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, count.checked_mul(4)
             .ok_or("inventory allocation size overflow")?)?;
-        let (candidates, surface_complete) =
+        let (candidates, surface_complete_by_side) =
             self.inventory_reference_candidates(inputs.clone(), model, &lattice, continuation, &mut work)?;
+        let surface_complete = surface_complete_by_side.into_iter().all(|covered| covered);
         let (base_margin, base_worst_price) = account.margin
             .ok_or("Unknown: reference quote requires reconciled account margin")?;
         // These gates depend on the frozen market, model and authorization cut.
-        // Working amendments still need the original surface and their own gates.
+        // Empty working sides reuse this Post surface with their own gates.
         work.charge(candidates.len())?;
         reserve_solver_items::<&crate::control::select::Candidate>(&mut work, candidates.len())?;
         let mut reference_posts = Vec::with_capacity(candidates.len());
         reference_posts.extend(candidates.iter().filter(|candidate| {
             matches!(candidate.kind, crate::control::select::CandidateKind::Post { .. })
-                && candidate.plan.commands.first().is_some_and(|command| {
-                    self.quote_gate_for_model(&command.action, now_ns, Some(model)).is_ok()
-                })
         }));
         // The surface emits buys before sells, then ascending prices and sizes.
         // Filtering keeps that order. Check it once before using binary searches.
@@ -1880,15 +1942,13 @@ impl State {
         reserve_solver_buffers(&mut work, &[
             (count, std::mem::size_of::<f64>()),
             (count, std::mem::size_of::<(usize, usize, bool)>()),
-            (count, std::mem::size_of::<Vec<crate::control::inventory::InventoryState>>()),
-            (reference_posts.len(), std::mem::size_of::<&crate::control::select::Candidate>()),
+            (64, std::mem::size_of::<&crate::control::select::Candidate>()),
         ])?;
         let mut states = Vec::with_capacity(count);
-        let mut alternatives = Vec::with_capacity(count);
-        let mut assessments = Vec::with_capacity(count);
+        let mut assessments = vec![(0, 0, false); count];
         let mut capital_by_inventory = Vec::with_capacity(count);
         let mut reference_review = None;
-        let mut legal_quotes = Vec::with_capacity(reference_posts.len());
+        let mut legal_quotes = Vec::with_capacity(64);
         let mark = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("reference mark overflow")?;
         let minimum_possible_quote = if contract.limits.max_price > 0 {
             contract.minimum_post_lots(contract.limits.max_price)?
@@ -1905,78 +1965,85 @@ impl State {
             work.reserve(0)?;
             let index = settlement.terminal.binary_search_by_key(&lots, |state| state.lots)
                 .map_err(|_| "Unknown: terminal disposal does not cover the reference lattice")?;
-            legal_quotes.clear();
-            // A new Post widens the reachable interval by exactly its size.
-            // The authoritative quote gate applies gross-capital and account
-            // obligations per candidate, so this prefilter only uses lattice
-            // reachability and cannot discard a legal quote.
-            let buy_room = i128::from(*lattice.end()) - i128::from(lots) - buy_obligations;
-            let sell_room = i128::from(lots) - i128::from(*lattice.start()) - sell_obligations;
-            let mut pending = reference_posts.as_slice();
-            while let Some((&candidate, rest)) = pending.split_first() {
-                pending = rest;
-                work.charge(1)?;
-                let Some((std::cmp::Reverse(side), price, quantity)) = post_key(candidate) else {
-                    return Err("reference post lost its geometry".into());
-                };
-                let room = if side > 0 { buy_room } else { sell_room };
-                if i128::from(quantity) > room {
-                    // All remaining sizes at this price exceed the same inventory room.
-                    let same_price = |next: &&crate::control::select::Candidate| {
-                        post_key(next).is_some_and(|(d, p, _)| d.0 == side && p == price)
-                    };
-                    if pending.first().is_some_and(same_price) {
-                        work.charge((usize::BITS - pending.len().leading_zeros()) as usize + 1)?;
-                        pending = &pending[pending.partition_point(same_price)..];
-                    }
-                    continue;
-                }
-                if self.check_inventory_reference_quote(
-                    now_ns, &lattice, lots, continuation.maximum_gross_lots,
-                    &account.obligations, account.reachable, base_margin, base_worst_price,
-                    &candidate.plan.commands[0].action,
-                ).is_ok() {
-                    legal_quotes.push(candidate);
-                }
-            }
             let waiting_quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
                 .map_err(|_| "reference waiting exposure overflow")?;
             let waiting_capital = contract.required_margin(contract.notional(mark, waiting_quantity)?)?
                 as f64 / money_scale;
-            let (waiting, choices) = crate::control::select::inventory_reference_rows(
-                &inputs, model, continuation, &lattice, lots, &legal_quotes, horizon, waiting_capital,
-                &settlement.terminal[index].disposal, Some(constraints), &mut reference_review, &mut work, None,
+            let (waiting, _) = crate::control::select::inventory_reference_rows(
+                &inputs, model, continuation, &lattice, lots, &[], horizon, waiting_capital,
+                &settlement.terminal[index].disposal, Some(constraints), true, &mut reference_review, &mut work, None,
             )?;
-            states.push(waiting);
-            let no_legal_quantity = (!buy_allowed || buy_room < minimum_possible_quote)
-                && (!sell_allowed || sell_room < minimum_possible_quote);
-            assessments.push((legal_quotes.len(), choices.len(), no_legal_quantity));
+            states.push(waiting.ok_or("reference inventory lacks a waiting baseline")?);
             capital_by_inventory.push(waiting_capital);
-            alternatives.push(choices);
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
         let (policy, values, possibly_positive) = policy.improve_reference(
-            continuation.maximum_remaining_seconds, remaining, alternatives, constraints, &mut work,
-            |selected, work| {
-                let quote = selected.reference_action.as_ref()
-                    .ok_or("selected reference lacks quote geometry")?;
-                work.charge((usize::BITS - reference_posts.len().leading_zeros()) as usize + 1)?;
-                let key = Some((std::cmp::Reverse(quote.side), quote.price_ticks, quote.lots));
-                let position = reference_posts.binary_search_by_key(&key, |candidate| post_key(candidate))
-                    .map_err(|_| "selected reference is outside the enumerated quote domain")?;
-                let candidate = reference_posts[position];
-                let index = usize::try_from(i128::from(selected.lots) - i128::from(*lattice.start()))
-                    .map_err(|_| "selected reference inventory index overflow")?;
-                let &waiting_capital = capital_by_inventory.get(index)
-                    .ok_or("selected reference lacks its source capital bounds")?;
-                let (_, mut complete) = crate::control::select::inventory_reference_rows(
-                    &inputs, model, continuation, &lattice, selected.lots, &[candidate], horizon,
-                    waiting_capital, &selected.disposal, None, &mut reference_review, work, None,
-                )?;
-                if complete.len() != 1 {
-                    return Err("selected reference could not materialize on its source cut".into());
+            continuation.maximum_remaining_seconds, remaining, constraints, &mut work,
+            |waiting, selected, offset, work| {
+                let lots = waiting.lots;
+                let index = usize::try_from(i128::from(lots) - i128::from(*lattice.start()))
+                    .map_err(|_| "reference inventory index overflow")?;
+                let waiting_capital = capital_by_inventory[index];
+                if let Some(selected) = selected {
+                    let quote = selected.reference_action.as_ref()
+                        .ok_or("selected reference lacks quote geometry")?;
+                    work.charge((usize::BITS - reference_posts.len().leading_zeros()) as usize + 1)?;
+                    let key = Some((std::cmp::Reverse(quote.side), quote.price_ticks, quote.lots));
+                    let position = reference_posts.binary_search_by_key(&key, |candidate| post_key(candidate))
+                        .map_err(|_| "selected reference is outside the enumerated quote domain")?;
+                    return crate::control::select::inventory_reference_rows(
+                        &inputs, model, continuation, &lattice, lots, &[reference_posts[position]], horizon,
+                        waiting_capital, &waiting.disposal, None, false, &mut reference_review, work, None,
+                    ).map(|(_, rows)| (rows, None));
                 }
-                complete.pop().ok_or_else(|| "selected reference reward is missing".into())
+                legal_quotes.clear();
+                // A new Post widens the reachable interval by exactly its size.
+                // The authoritative quote gate applies gross-capital and account
+                // obligations per candidate, so this prefilter only uses lattice
+                // reachability and cannot discard a legal quote.
+                let buy_room = i128::from(*lattice.end()) - i128::from(lots) - buy_obligations;
+                let sell_room = i128::from(lots) - i128::from(*lattice.start()) - sell_obligations;
+                if offset == 0 {
+                    assessments[index] = (0, 0, false);
+                }
+                let end = offset.saturating_add(64).min(reference_posts.len());
+                let mut pending = &reference_posts[offset..end];
+                while let Some((&candidate, rest)) = pending.split_first() {
+                    pending = rest;
+                    work.charge(1)?;
+                    let Some((std::cmp::Reverse(side), price, quantity)) = post_key(candidate) else {
+                        return Err("reference post lost its geometry".into());
+                    };
+                    let room = if side > 0 { buy_room } else { sell_room };
+                    if i128::from(quantity) > room {
+                        // All remaining sizes at this price exceed the same inventory room.
+                        let same_price = |next: &&crate::control::select::Candidate| {
+                            post_key(next).is_some_and(|(d, p, _)| d.0 == side && p == price)
+                        };
+                        if pending.first().is_some_and(same_price) {
+                            work.charge((usize::BITS - pending.len().leading_zeros()) as usize + 1)?;
+                            pending = &pending[pending.partition_point(same_price)..];
+                        }
+                        continue;
+                    }
+                    if self.check_inventory_reference_quote(
+                        now_ns, &lattice, lots, continuation.maximum_gross_lots,
+                        &account.obligations, account.reachable, base_margin, base_worst_price,
+                        &candidate.plan.commands[0].action,
+                    )? {
+                        legal_quotes.push(candidate);
+                    }
+                }
+                let (_, choices) = crate::control::select::inventory_reference_rows(
+                    &inputs, model, continuation, &lattice, lots, &legal_quotes, horizon, waiting_capital,
+                    &waiting.disposal, Some(constraints), false, &mut reference_review, work, None,
+                )?;
+                let no_legal_quantity = (!buy_allowed || buy_room < minimum_possible_quote)
+                    && (!sell_allowed || sell_room < minimum_possible_quote);
+                assessments[index].0 += legal_quotes.len();
+                assessments[index].1 += choices.len();
+                assessments[index].2 = no_legal_quantity;
+                Ok((choices, (end < reference_posts.len()).then_some(end)))
             },
         )?;
         let decisions = policy.reference_actions().into_iter()
@@ -2002,7 +2069,7 @@ impl State {
         let deadline = review_end_ns;
         let working_transition = crate::control::select::working_transition(
             &inputs, model, continuation, constraints, &lattice, &values,
-            &candidates, surface_complete, horizon, remaining, &settlement.terminal[index].disposal,
+            &candidates, surface_complete_by_side, horizon, remaining, &settlement.terminal[index].disposal,
             review, &mut work,
             |plan| {
                 let [command] = plan.commands.as_slice() else { return Err("working transition needs one command".into()); };
@@ -2019,17 +2086,17 @@ impl State {
                 }
                 Ok(())
             },
+            self.working_transition_cut()?, review_duration_ns,
         );
-        let working_transition = match working_transition {
-            Ok(Some((candidate, advantage_per_second, ranking_margin_per_second))) => Some(crate::control::snapshot::WorkingTransition {
-                cut_sha256: self.working_transition_cut()?,
-                review_duration_ns, candidate, advantage_per_second, ranking_margin_per_second,
-            }),
-            Ok(None) => None,
-            Err(reason) if reason.starts_with("Unknown:") || reason == "inventory solver budget exhausted" => None,
+        let working_assessment = match working_transition {
+            Ok(assessment) => assessment,
+            Err(reason) if reason.starts_with("Unknown:")
+                || crate::control::inventory::solver_resource_exhausted(&reason) => {
+                crate::control::snapshot::WorkingAssessment::Unknown { reason }
+            }
             Err(reason) => return Err(reason),
         };
-        Ok((values, decisions, working_transition))
+        Ok((values, decisions, working_assessment))
     }
 
     /// Check one passive reference quote at a counterfactual lot coordinate
@@ -2045,7 +2112,7 @@ impl State {
         base_margin: AccountMargin,
         base_worst_price: i64,
         action: &Action,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !lattice.contains(&inventory_lots) {
             return Err("reference quote origin outside inventory lattice".into());
         }
@@ -2070,7 +2137,7 @@ impl State {
         if obligations.len().max(self.active_orders().len()).saturating_add(1)
             > self.config.maximum_orders
         {
-            return Err("reference quote exceeds active order capacity".into());
+            return Ok(false);
         }
         let (actual_low, actual_high) = reachable;
         let shift = i128::from(position) - i128::from(self.ledger.position);
@@ -2078,21 +2145,23 @@ impl State {
             .map_err(|_| "reference low exposure overflow")?;
         let high = i64::try_from(i128::from(actual_high) + shift + if side > 0 { i128::from(additional) } else { 0 })
             .map_err(|_| "reference high exposure overflow")?;
-        mandate.exposure(low, high)?;
+        if mandate.exposure(low, high).is_err() {
+            return Ok(false);
+        }
         if low % lot != 0 || high % lot != 0 || !lattice.contains(&(low / lot)) || !lattice.contains(&(high / lot)) {
-            return Err("reference quote successor outside inventory lattice".into());
+            return Ok(false);
         }
         let gross = i128::from(high) - i128::from(low) + i128::from(position).abs();
         if gross > i128::from(maximum_gross_lots) * i128::from(lot)
             || mandate.max_gross_quantity_atoms.fixed().is_some_and(|limit| gross > i128::from(limit))
             || matches!(mandate.max_gross_quantity_atoms, crate::risk::GrossQuantityLimit::Unauthorized)
         {
-            return Err("reference quote exceeds authorized gross exposure".into());
+            return Ok(false);
         }
         let quantity = mandate.max_gross_quantity_atoms.funding_quantity(position, low, high)?;
         let mut margin = base_margin;
         margin.reserve_fee(contract.execution_fee_reserve(price, additional, false, now_ns)?)?;
-        margin.check(contract, price.max(base_worst_price), quantity)
+        Ok(margin.check(contract, price.max(base_worst_price), quantity).is_ok())
     }
 
     fn funded_margin_from(
@@ -2648,7 +2717,7 @@ impl State {
         let model = self.model.as_deref().ok_or("no installed model")?;
         let market = self.market.as_ref().ok_or("no market state")?;
         let account = self.control_account_cut(now_ns)?;
-        self.control_inputs_for_model(model, market, now_ns, identification_only, &account, false)
+        self.control_inputs_for_model(model, market, now_ns, identification_only, &account)
     }
 
     fn control_inputs_for_model(
@@ -2658,7 +2727,6 @@ impl State {
         now_ns: u64,
         identification_only: bool,
         account: &ControlAccountCut,
-        allow_unfunded: bool,
     ) -> Result<ControlInputs<'_>> {
         if let Some(reason) = market.degraded.as_ref().or(self.model_unavailable.as_ref()) {
             return Err(format!("market coordinates unavailable: {reason}"));
@@ -2740,7 +2808,7 @@ impl State {
                 let room = (i128::from(limit) - gross).max(0) / i128::from(units.lot);
                 max_lots = max_lots.min(room as i64);
             }
-            if !allow_unfunded && let Some(margin) = margin_lots {
+            if let Some(margin) = margin_lots {
                 max_lots = max_lots.min(margin);
             }
             Ok(Some(max_lots.max(0)))
@@ -2813,8 +2881,8 @@ impl State {
         })
     }
     /// Lots one more order may add before the reconciled free margin is
-    /// used up, at `price`: None without an account snapshot (a public
-    /// Shadow values hypothetically against the mandate alone).
+    /// used up at `price`. Missing account evidence yields None and cannot
+    /// qualify a funded economic action.
     fn margin_headroom_lots(&self, account_margin: Option<(AccountMargin, i64)>, price: i64) -> Result<Option<i64>> {
         let Some((margin, _)) = account_margin else {
             return Ok(None);
@@ -2842,6 +2910,69 @@ impl State {
             .ok_or("exposure overflow")?;
         contract.required_margin(contract.notional(price, quantity)?)
     }
+    /// Smallest legal passive proposals for read-only request diagnostics.
+    /// Uses current venue facts and retains the actual admission refusal.
+    pub fn diagnostic_posts(&self, now_ns: u64) -> Result<Vec<(Command, Option<String>, Result<bool>)>> {
+        let contract = &self.config.contract;
+        let units = contract.units();
+        let (bid, ask) = self.passive_touch_atoms(now_ns)?;
+        let first_id = self.orders.keys().next_back().copied().unwrap_or(0)
+            .checked_add(1).ok_or("diagnostic order id overflow")?;
+        let first_command_id = self.commands.keys().next_back().copied().unwrap_or(0)
+            .checked_add(1).ok_or("diagnostic command id overflow")?;
+        let bounds = self.venue_quote_bounds_atoms(now_ns)?;
+        let mut proposals = Vec::with_capacity(2);
+        let tick = i128::from(units.tick);
+        let minimum_tick = ((i128::from(contract.limits.min_price).max(1) - 1) / tick) + 1;
+        let maximum_tick = i128::from(if contract.limits.max_price > 0 {
+            contract.limits.max_price
+        } else { i64::MAX }) / tick;
+        for (offset, (side, touch)) in [(1, bid), (-1, ask)].into_iter().enumerate() {
+            let price_ticks = if side > 0 {
+                (i128::from(touch) / tick).min(bounds[1] / tick).min(maximum_tick)
+            } else {
+                (i128::from(touch) / tick).max((bounds[0] - 1) / tick + 1).max(minimum_tick)
+            };
+            if price_ticks < minimum_tick || price_ticks > maximum_tick {
+                continue;
+            }
+            let price = i64::try_from(price_ticks * tick).map_err(|_| "diagnostic price overflow")?;
+            let lots = contract.minimum_post_lots(price)?;
+            let quantity = lots.checked_mul(units.lot).ok_or("diagnostic quantity overflow")?;
+            if contract.limits.check(price, quantity, false).is_err() {
+                continue;
+            }
+            let id = first_id.checked_add(offset as u64).ok_or("diagnostic order id overflow")?;
+            let command_id = first_command_id.checked_add(offset as u64)
+                .ok_or("diagnostic command id overflow")?;
+            let action = Action::Post {
+                key: crate::joint::control::OrderKey { id, generation: 0 },
+                side, price: price / units.tick, lots,
+            };
+            if self.passive_quote_eligibility(&action, now_ns).is_err() {
+                continue;
+            }
+            let admission_refusal = self.quote_gate(&action, now_ns).err();
+            let funding_refused = self.control_account_cut(now_ns).and_then(|account| {
+                account.margin.ok_or_else(|| "diagnostic funding lacks reconciled account margin".to_string())
+                    .and_then(|(mut margin, worst_price)| {
+                    let (low, high) = account.reachable;
+                    let low = if side < 0 { low.checked_sub(quantity).ok_or("diagnostic exposure overflow")? } else { low };
+                    let high = if side > 0 { high.checked_add(quantity).ok_or("diagnostic exposure overflow")? } else { high };
+                    let reachable = self.config.mandate.max_gross_quantity_atoms
+                        .funding_quantity(self.ledger.position, low, high)?;
+                    margin.reserve_fee(contract.execution_fee_reserve(price, quantity, false, now_ns)?)?;
+                    Ok(margin.check(contract, worst_price.max(price), reachable).is_err())
+                    })
+            });
+            proposals.push((Command { id: command_id, after_ack: Vec::new(), action }, admission_refusal, funding_refused));
+        }
+        if proposals.is_empty() {
+            return Err("diagnostic has no legal minimum passive quantity".into());
+        }
+        Ok(proposals)
+    }
+
     /// Resolve the current published action or identification probe at this cut.
     pub fn decide(&self, now_ns: u64, send_authorized: bool) -> Result<DecisionRecord> {
         let model = self.model.as_ref().ok_or("no installed model")?;
@@ -2856,7 +2987,6 @@ impl State {
             now_ns,
             scope.is_some(),
             &account,
-            !send_authorized,
         )?;
         let (decision, economic_eligible) = if let Some(scope) = scope {
             let review = now_ns.saturating_add(scope.review_ns).min(scope.expires_ns).min(model.expires_ns);
@@ -2877,7 +3007,7 @@ impl State {
             let inventory_decision = control.inventory_decision(inputs.inventory_lots)?;
             let deadline = control.valid_until_ns.min(model.expires_ns)
                 .min(inputs.funding_settlement_ns.saturating_sub(1));
-            let working_transition = if let Some(transition) = &control.working_transition
+            let working_transition = if let Some(transition) = control.working_assessment.transition()
                 && economic_eligible
                 && let Some(review_ns) = now_ns.checked_add(transition.review_duration_ns)
                 && review_ns <= deadline
@@ -2886,10 +3016,17 @@ impl State {
             } else {
                 None
             };
+            let published_review_duration_ns = match &control.working_assessment {
+                crate::control::snapshot::WorkingAssessment::Keep { review_duration_ns, .. }
+                    if !inputs.orders.is_empty() => *review_duration_ns,
+                crate::control::snapshot::WorkingAssessment::Transition(transition)
+                    if !inputs.orders.is_empty() => transition.review_duration_ns,
+                _ => (control.review_seconds * 1e9).ceil() as u64,
+            };
             let review_ns = if let Some((_, review_ns)) = working_transition {
                 review_ns
             } else {
-                now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64).min(deadline)
+                now_ns.saturating_add(published_review_duration_ns).min(deadline)
             };
             let decision = crate::control::select::follow_reference(
                 &inputs,
@@ -2898,6 +3035,14 @@ impl State {
                 review_ns,
                 inventory_decision,
                 working_transition.map(|(transition, _)| transition),
+                matches!(&control.working_assessment,
+                    crate::control::snapshot::WorkingAssessment::Keep { cut_sha256, review_duration_ns }
+                    if *cut_sha256 == self.working_transition_cut()?
+                        && now_ns == control.published_at_ns
+                        && review_ns.checked_sub(now_ns) == Some(*review_duration_ns)),
+                now_ns == control.published_at_ns
+                    && control.valuation_cut_sha256 == self.working_transition_cut()?
+                    && review_ns.checked_sub(now_ns) == Some(published_review_duration_ns),
                 |plan| {
                     let [command] = plan.commands.as_slice() else {
                         return Err("published reference plan needs exactly one command".into());
@@ -3220,7 +3365,7 @@ impl State {
                             if record.working_transition_cut.as_ref() != Some(&cut)
                                 || chosen.score.lower <= 0.0
                                 || !control.eligibility.allows_economic_action()
-                                || control.working_transition.as_ref().is_none_or(|transition| {
+                                || control.working_assessment.transition().is_none_or(|transition| {
                                     now_ns.checked_add(transition.review_duration_ns) != Some(record.review_ns)
                                         || transition.candidate.plan.commands.first()
                                             .is_none_or(|published| published.action != command.action)
@@ -3926,7 +4071,7 @@ impl State {
         Ok(())
     }
 
-    fn working_transition_cut(&self) -> Result<String> {
+    pub fn working_transition_cut(&self) -> Result<String> {
         crate::joint::controller::fingerprint(&(
             self.execution_signature()?, self.economic_observation()?, &self.execution.orders.values().collect::<Vec<_>>(),
         ))
@@ -3942,7 +4087,7 @@ impl State {
         let market = self.market.as_ref().ok_or("missing market for admissibility review")?;
         let control = self.economic_control(now_ns)?;
         let account = self.control_account_cut(now_ns)?;
-        let inputs = self.control_inputs_for_model(model, market, now_ns, false, &account, !record.send_authorized)?;
+        let inputs = self.control_inputs_for_model(model, market, now_ns, false, &account)?;
         let lattice = control.inventory_values.lots();
         Ok(now_ns < record.review_ns && record.review_ns < inputs.funding_settlement_ns
             && record.decision.basis_sha256 == control.sha256()?

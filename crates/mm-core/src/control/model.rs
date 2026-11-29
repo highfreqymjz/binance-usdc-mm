@@ -481,7 +481,7 @@ pub struct CommandFillShape {
     pub lots: i64,
     pub terminal: bool,
     pub amended_generation: bool,
-    /// Sign of the observed change in the tick-quantized official Mark.
+    /// Sign of the exact official-Mark change from attempt to review.
     pub mark_direction: i8,
     /// Portion of the total executed on the old generation of a confirmed amend.
     #[serde(default, skip_serializing_if = "Option::is_none")]

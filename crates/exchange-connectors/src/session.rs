@@ -39,9 +39,12 @@ pub struct Session {
     account_observation: bool,
     /// Decision notes drained by the daemon into the run log.
     decision_notes: RefCell<Vec<DecisionNote>>,
+    diagnostic_cut: std::cell::Cell<Option<(u64, u64)>>,
+    request_diagnostic_counts: std::cell::Cell<RequestDiagnosticCounts>,
     /// Decisions evaluated, those that chose a candidate, those that ended
     /// Unknown, and evaluations refused before a record was committed.
     decisions: std::cell::Cell<u64>,
+    economic_candidates: std::cell::Cell<u64>,
     decisions_chosen: std::cell::Cell<u64>,
     decisions_unknown: std::cell::Cell<u64>,
     decision_refusals: std::cell::Cell<u64>,
@@ -67,6 +70,32 @@ pub struct DecisionNote {
     pub elapsed_ns: u64,
     pub record: Option<DecisionRecord>,
     pub refusal: Option<String>,
+    pub request_diagnostic: Option<RequestDiagnostic>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RequestDiagnostic {
+    pub proposals: Vec<RequestDiagnosticProposal>,
+    pub proposal_refusal: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RequestDiagnosticProposal {
+    pub command_id: u64,
+    pub request: Option<crate::execution::WireRequest>,
+    pub admission_refusal: Option<String>,
+    pub encoding_refusal: Option<String>,
+    /// None means the committed private account cannot establish funding.
+    pub funding_refused: Option<bool>,
+    pub funding_unknown_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct RequestDiagnosticCounts {
+    pub encoded_requests: u64,
+    pub funding_refusals: u64,
+    pub proposal_refusals: u64,
+    pub encoding_refusals: u64,
 }
 
 pub(crate) struct LearningReceipt<'a> {
@@ -268,7 +297,10 @@ impl Session {
             pending_review_source: None,
             account_observation: false,
             decision_notes: RefCell::new(Vec::new()),
+            diagnostic_cut: std::cell::Cell::new(None),
+            request_diagnostic_counts: std::cell::Cell::new(RequestDiagnosticCounts::default()),
             decisions: std::cell::Cell::new(0),
+            economic_candidates: std::cell::Cell::new(0),
             decisions_chosen: std::cell::Cell::new(0),
             decisions_unknown: std::cell::Cell::new(0),
             decision_refusals: std::cell::Cell::new(0),
@@ -299,6 +331,15 @@ impl Session {
             self.decisions_unknown.get(),
             self.decision_refusals.get(),
         )
+    }
+
+    pub fn request_diagnostic_counts(&self) -> RequestDiagnosticCounts {
+        self.request_diagnostic_counts.get()
+    }
+
+    /// Live nonbaseline economic candidates evaluated by Trader this session.
+    pub fn economic_candidates(&self) -> u64 {
+        self.economic_candidates.get()
     }
 
     pub(crate) fn clear_model(&mut self) {
@@ -373,6 +414,19 @@ impl Session {
 
 
 
+    fn record_statistical_unknown(&self, engine: &Engine, trigger: Option<&str>, now_ns: u64, reason: String) {
+        self.decisions_unknown.set(self.decisions_unknown.get().saturating_add(1));
+        self.decision_notes.borrow_mut().push(DecisionNote {
+            sequence: engine.state().sequence,
+            now_ns,
+            trigger: trigger.map(str::to_owned),
+            elapsed_ns: 0,
+            record: None,
+            refusal: Some(reason),
+            request_diagnostic: None,
+        });
+    }
+
     /// The decision at this cut (final design §9, §14.2, §14.3): protection
     /// first, then the controller when a review is due. The decision is a
     /// journaled record; a refusal is a note, never a fabricated action.
@@ -383,10 +437,61 @@ impl Session {
         now_ns: u64,
         evaluate_economics: bool,
     ) -> Result<()> {
+        if self.decision_shadow && evaluate_economics {
+            let state = engine.state();
+            let cut = (state.book.epoch, state.book.sequence);
+            if self.diagnostic_cut.get() != Some(cut) {
+                self.diagnostic_cut.set(Some(cut));
+                let started = std::time::Instant::now();
+                let diagnostic = match state.diagnostic_posts(now_ns) {
+                    Ok(proposals) => {
+                        let mut diagnostic = RequestDiagnostic {
+                            proposals: Vec::with_capacity(proposals.len()),
+                            proposal_refusal: None,
+                        };
+                        for (command, refusal, funding_refused) in proposals {
+                            let (funding_refused, funding_unknown_reason) = match funding_refused {
+                                Ok(refused) => (Some(refused), None),
+                                Err(reason) => (None, Some(reason)),
+                            };
+                            let (request, encoding_refusal) = match crate::execution::preview(&self.binding, state, &command) {
+                                Ok(request) => (Some(request), None),
+                                Err(reason) => (None, Some(reason)),
+                            };
+                            diagnostic.proposals.push(RequestDiagnosticProposal {
+                                command_id: command.id, request, encoding_refusal,
+                                admission_refusal: refusal, funding_refused, funding_unknown_reason,
+                            });
+                        }
+                        diagnostic
+                    }
+                    Err(reason) => RequestDiagnostic {
+                        proposals: Vec::new(), proposal_refusal: Some(reason),
+                    },
+                };
+                let mut counts = self.request_diagnostic_counts.get();
+                counts.encoded_requests += diagnostic.proposals.iter().filter(|proposal| proposal.request.is_some()).count() as u64;
+                counts.funding_refusals += diagnostic.proposals.iter().filter(|proposal| proposal.funding_refused == Some(true)).count() as u64;
+                counts.proposal_refusals += u64::from(diagnostic.proposal_refusal.is_some());
+                counts.encoding_refusals += diagnostic.proposals.iter().filter(|proposal| proposal.encoding_refusal.is_some()).count() as u64;
+                self.request_diagnostic_counts.set(counts);
+                self.decision_notes.borrow_mut().push(DecisionNote {
+                    sequence: state.sequence, now_ns, trigger: trigger.map(str::to_owned),
+                    elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    record: None, refusal: None, request_diagnostic: Some(diagnostic),
+                });
+            }
+        }
         let Some(config) = &self.model else {
+            if evaluate_economics {
+                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: model lifecycle is unavailable".into());
+            }
             return Ok(());
         };
         if engine.state().model.is_none() {
+            if evaluate_economics {
+                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no installed market and execution model".into());
+            }
             return Ok(());
         }
         let cancel_ttl_ns = Self::cancel_ttl_ns(engine, config)?;
@@ -396,12 +501,21 @@ impl Session {
             || state.model_unavailable.is_some()
             || self.fee_schedule_expired.is_some()
         {
+            if evaluate_economics {
+                let reason = state.model_fault.as_ref().or(state.model_unavailable.as_ref())
+                    .or(self.fee_schedule_expired.as_ref()).cloned()
+                    .unwrap_or_else(|| "model or fee evidence unavailable".into());
+                self.record_statistical_unknown(engine, trigger, now_ns, format!("Unknown: {reason}"));
+            }
             if !self.decision_shadow {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
             }
             return Ok(());
         }
         if state.control.is_none() && state.active_identification_scope(now_ns).is_none() {
+            if evaluate_economics {
+                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no applicable economic control snapshot".into());
+            }
             // No valid snapshot: resting orders stay while the independent
             // risk check admits their reachable exposure (§14.3).
             if !self.decision_shadow
@@ -413,6 +527,10 @@ impl Session {
             return Ok(());
         }
         if !state.authority_faults.is_empty() {
+            if evaluate_economics {
+                self.record_statistical_unknown(engine, trigger, now_ns,
+                    format!("Unknown: authority facts unavailable: {:?}", state.authority_faults));
+            }
             if !self.decision_shadow {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
             }
@@ -458,11 +576,17 @@ impl Session {
             elapsed_ns,
             record: None,
             refusal: None,
+            request_diagnostic: None,
         };
         match result {
             Ok(record) => {
                 crate::stage_marks::stamp(crate::stage_marks::Mark::Decide);
                 self.decisions.set(self.decisions.get() + 1);
+                if !record.decision.identification {
+                    self.economic_candidates.set(self.economic_candidates.get().saturating_add(
+                        record.decision.evaluated.len().saturating_sub(1) as u64,
+                    ));
+                }
                 match record.decision.choice {
                     mm_core::control::select::Choice::Candidate(_) => {
                         self.decisions_chosen.set(self.decisions_chosen.get() + 1);
@@ -480,6 +604,9 @@ impl Session {
             }
             Err(reason) => {
                 self.decision_refusals.set(self.decision_refusals.get() + 1);
+                if reason.starts_with("Unknown:") {
+                    self.decisions_unknown.set(self.decisions_unknown.get().saturating_add(1));
+                }
                 // A record that cannot bind the cut is a kernel fault; every
                 // other refusal (coverage, support, warm-up, account facts)
                 // leaves the state as it is and is reported.

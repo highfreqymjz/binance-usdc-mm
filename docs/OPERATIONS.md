@@ -54,8 +54,8 @@ Learner 两个工作器在 `learner` 进程内按 `--poll-seconds` 读取 `core-
 ### 1. 公开市场事实（无需账户密钥）
 
 ```sh
-cargo build --locked --release -p exchange-connectors
-BIN=target/release/exchange-connectors
+cargo build --locked --profile production -p exchange-connectors
+BIN=target/production/exchange-connectors
 $BIN --venue binance --environment live --symbol BTCUSDC query server-time --state-dir /tmp/mm-check
 $BIN --venue binance --environment live --symbol BTCUSDC query instruments --state-dir /tmp/mm-check
 $BIN --venue binance --environment live --symbol BTCUSDC query book --state-dir /tmp/mm-check

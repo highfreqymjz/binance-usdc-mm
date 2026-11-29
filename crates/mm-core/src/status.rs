@@ -181,6 +181,8 @@ pub struct DecisionSummary {
     pub send_authorized: bool,
     pub prepared_commands: usize,
     pub identification: bool,
+    pub economic_qualification: crate::control::select::EconomicQualification,
+    pub learner_refresh_requested: bool,
     pub current: bool,
 }
 
@@ -274,6 +276,8 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 omissions: record.decision.omissions.len(),
                 send_authorized: record.send_authorized,
                 prepared_commands: record.plan.commands.len(),
+                economic_qualification: record.decision.economic_qualification,
+                learner_refresh_requested: record.decision.requests_learner_refresh(),
                 identification: record
                     .certificate
                     .as_ref()
