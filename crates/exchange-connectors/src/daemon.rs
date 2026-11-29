@@ -3412,7 +3412,8 @@ pub(crate) fn run_stoppable(
         Ok(Report {
             environment: config.binding.environment,
             deployment: config.binding.deployment.clone(),
-            demo_execution_mode: (config.binding.environment == crate::Environment::Demo && !decision_shadow)
+            demo_execution_mode: (config.binding.environment == crate::Environment::Demo
+                && !decision_shadow && !config.execution.as_ref().is_some_and(|execution| execution.emergency_only))
                 .then(|| if config.core.mandate.operating.is_some() { "economic" } else { "diagnostic" }),
             repaired_tails,
             clean_shutdown,
