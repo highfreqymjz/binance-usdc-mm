@@ -136,7 +136,7 @@ impl AuthorityObservation {
     }
 
 
-    fn exchange_clock_bounds_ns(&self, exchange_ms: u64) -> Option<(u64, u64)> {
+    pub(crate) fn exchange_clock_bounds_ns(&self, exchange_ms: u64) -> Option<(u64, u64)> {
         const NS_PER_MS: i128 = 1_000_000;
         if self.endpoint != "/fapi/v1/time" {
             return None;

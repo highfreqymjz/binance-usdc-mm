@@ -2032,11 +2032,8 @@ impl State {
         let end = model.expires_ns;
         let remaining = end.checked_sub(now_ns).filter(|&duration| duration > 0)
             .ok_or("Unknown: continuation operating horizon has elapsed")? as f64 / 1e9;
-        let (forecast, settlement_ns) = self.current_inventory_funding(model, now_ns)?;
         let account = self.reconciled(now_ns)?;
-        let account_valid_until_ns = account.valid_until_ns.min(account.private_valid_until_ns);
-        let valid_until_ns = forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns)
-            .min(account_valid_until_ns).min(end).min(settlement_ns);
+        let valid_until_ns = account.valid_until_ns.min(account.private_valid_until_ns).min(end);
         if valid_until_ns <= now_ns {
             return Err("Unknown: no continuation validity remains at the committed account cut".into());
         }
@@ -2046,6 +2043,7 @@ impl State {
                 (inputs.terminal.is_none(), "authorized conditional terminal exit law"),
                 (inputs.orders.is_none(), "joint resting and command path law"),
                 (inputs.funding.is_none(), "complete horizon Funding schedule"),
+                (inputs.solver.is_none(), "numerical solve budget"),
             ];
             let missing_evidence = || {
                 let components = missing.iter().filter_map(|&(absent, name)| absent.then_some(name))
@@ -2058,6 +2056,10 @@ impl State {
                 return Err(missing_evidence());
             };
             let solver = inputs.solver.ok_or("Unknown: nonflat continuation lacks a numerical solve budget")?;
+            let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(model, now_ns)?;
+            let valid_until_ns = valid_until_ns
+                .min(forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns))
+                .min(earliest_ns).min(clock.valid_until_ns.unwrap_or(now_ns));
             let model_sha = model.sha256()?;
             let cut_sha = self.working_transition_cut()?;
             let authorization_sha = crate::joint::controller::fingerprint(&self.config.mandate)?;
@@ -2089,14 +2091,17 @@ impl State {
                 return Err("Unknown: continuation order or Funding evidence has expired".into());
             }
             let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources);
-            let (funding, funding_evidence_sha) = if settlement_ns > end {
-                let expected = Self::no_settlement_schedule_sha(through, forecast, settlement_ns, end)?;
+            let (funding, funding_evidence_sha) = if end < earliest_ns && clock.valid_until_ns.is_some_and(|until| end < until) {
+                let expected = Self::no_settlement_schedule_sha(through, forecast, clock, earliest_ns, end)?;
                 if !funding_scope.settlements.is_empty() || funding_scope.schedule_sha256 != expected {
                     return Err("Unknown: empty Funding horizon does not match the committed next settlement".into());
                 }
                 (Vec::new(), crate::joint::controller::fingerprint(&funding_scope)?)
             } else {
-                let next = funding_scope.settlements.last().filter(|next| next.settlement_ns == settlement_ns)
+                if earliest_ns != latest_ns || clock.valid_until_ns.is_none_or(|until| end >= until) {
+                    return Err("Unknown: inventory propagation lacks a certified Funding clock over the operating horizon".into());
+                }
+                let next = funding_scope.settlements.last().filter(|next| next.settlement_ns == earliest_ns)
                     .ok_or("Unknown: horizon Funding evidence lacks the next official settlement")?;
                 let forecast_rate = forecast.rate_interval()?;
                 if next.rate.lower > forecast_rate.lower || next.rate.upper < forecast_rate.upper {
@@ -2116,7 +2121,7 @@ impl State {
                 let mut previous = None;
                 let mut funding = Vec::with_capacity(count);
                 for settlement in funding_scope.settlements {
-                    if settlement.settlement_ns < settlement_ns || settlement.settlement_ns > end
+                    if settlement.settlement_ns < earliest_ns || settlement.settlement_ns > end
                         || previous.is_some_and(|time| settlement.settlement_ns >= time)
                     {
                         return Err("Unknown: horizon Funding settlements must be distinct, ordered and within the operating horizon".into());
@@ -2161,12 +2166,6 @@ impl State {
             self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
             return Ok(continuation);
         }
-        let funding = if settlement_ns <= end {
-            vec![InventoryFunding {
-                settlement_ns, remaining_seconds: (end - settlement_ns) as f64 / 1e9,
-                cash_by_state: vec![Interval::point(0.0)],
-            }]
-        } else { Vec::new() };
         // These tolerances control only numerical enclosure. The exact flat
         // policy has no event transitions and no approximation error.
         let tolerance = Interval::new(0.0, f64::EPSILON)?;
@@ -2178,7 +2177,7 @@ impl State {
                 maker_notional: tolerance, profit: tolerance, running_risk: tolerance,
                 resources: [tolerance; RESOURCE_COUNT],
             },
-            funding, model_error: ValueVector::zero(),
+            funding: Vec::new(), model_error: ValueVector::zero(),
         };
         let continuation = LocalContinuation {
             evidence_sha256: crate::joint::controller::fingerprint(&(
@@ -2308,7 +2307,7 @@ impl State {
             (continuation.operating_end_ns - now_ns) as f64 / 1e9,
         )?;
         let review_duration_ns = (review_seconds * 1e9).ceil() as u64;
-        let latest_review_ns = certified_until_ns.min(inputs.funding_settlement_ns.saturating_sub(1));
+        let latest_review_ns = certified_until_ns.min(inputs.funding_review_limit_ns.saturating_sub(1));
         let review_end_ns = now_ns.saturating_add(review_duration_ns).min(latest_review_ns);
         let review_duration_ns = review_end_ns.checked_sub(now_ns).filter(|&duration| duration > 0)
             .ok_or("Unknown: no reference review time remains before Funding or publication expiry")?;
@@ -3319,7 +3318,8 @@ impl State {
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
         let capital_money = self.occupied_margin(mark_price, account.reachable)? as f64 / money_scale;
-        let (_, funding_settlement_ns) = self.current_inventory_funding(model, now_ns)?;
+        let (_, funding_clock, (earliest_funding_ns, _)) = self.current_inventory_funding(model, now_ns)?;
+        let funding_review_limit_ns = earliest_funding_ns.min(funding_clock.valid_until_ns.unwrap_or(now_ns));
         let expiry_ns = if identification_only {
             let scope = self.config.mandate.identification.as_ref()
                 .ok_or("missing identification authorization")?;
@@ -3376,7 +3376,7 @@ impl State {
             maker_fee_rate,
             capital_money,
             request_headroom: self.pending_command_headroom()?.min(u32::MAX as usize) as u32,
-            funding_settlement_ns,
+            funding_review_limit_ns,
             seconds_to_expiry,
             next_order_id,
             next_command_id,
@@ -3517,7 +3517,7 @@ impl State {
             let economic_eligible = control.eligibility.allows_economic_action();
             let inventory_decision = control.inventory_decision(inputs.inventory_lots)?;
             let deadline = control.valid_until_ns.min(model.expires_ns)
-                .min(inputs.funding_settlement_ns.saturating_sub(1));
+                .min(inputs.funding_review_limit_ns.saturating_sub(1));
             let working_transition = if let Some(transition) = control.working_assessment.transition()
                 && economic_eligible
                 && let Some(review_ns) = now_ns.checked_add(transition.review_duration_ns)
@@ -3658,7 +3658,7 @@ impl State {
     }
 
     fn current_inventory_funding(&self, model: &Model, now_ns: u64)
-        -> Result<(&crate::facts::FundingForecast, u64)>
+        -> Result<(&crate::facts::FundingForecast, &crate::input::AuthorityObservation, (u64, u64))>
     {
         let forecast = self.funding_forecast.as_ref()
             .ok_or("Unknown: Funding forecast unavailable at the decision cut")?;
@@ -3667,19 +3667,26 @@ impl State {
         if age > model.support.maximum_market_age_ns {
             return Err("Unknown: Funding forecast outside model freshness".into());
         }
-        let settlement = forecast.settlement_ns().ok_or("Funding settlement clock overflow")?;
-        if settlement <= now_ns {
-            return Err("Unknown: Funding forecast settlement has elapsed".into());
+        let endpoint = "/fapi/v1/time";
+        let clock = self.authority_sources.get(endpoint)
+            .filter(|proof| !self.authority_faults.contains_key(endpoint)
+                && proof.receive_ns <= now_ns
+                && proof.valid_until_ns.is_some_and(|until| now_ns < until))
+            .ok_or("Unknown: Funding requires a current official clock proof")?;
+        let bounds = clock.exchange_clock_bounds_ns(forecast.next_funding_ms)
+            .ok_or("Unknown: Funding settlement clock is unbounded")?;
+        if bounds.0 <= now_ns {
+            return Err("Unknown: the next Funding settlement may already have occurred".into());
         }
-        Ok((forecast, settlement))
+        Ok((forecast, clock, bounds))
     }
 
     fn no_settlement_schedule_sha(
         through: &crate::control::model::Watermark, forecast: &crate::facts::FundingForecast,
-        settlement_ns: u64, operating_end_ns: u64,
+        clock: &crate::input::AuthorityObservation, earliest_ns: u64, operating_end_ns: u64,
     ) -> Result<String> {
         crate::joint::controller::fingerprint(&(
-            "funding-before-next-official-settlement-v1", through, forecast, settlement_ns, operating_end_ns,
+            "funding-before-next-official-settlement-v2", through, forecast, clock, earliest_ns, operating_end_ns,
         ))
     }
 
@@ -3695,11 +3702,11 @@ impl State {
         {
             return Ok(None);
         }
-        let (forecast, settlement_ns) = match self.current_inventory_funding(model, now_ns) {
+        let (forecast, clock, (earliest_ns, _)) = match self.current_inventory_funding(model, now_ns) {
             Ok(facts) => facts,
             Err(_) => return Ok(None),
         };
-        if settlement_ns <= operating_end_ns {
+        if earliest_ns <= operating_end_ns || clock.valid_until_ns.is_none_or(|until| operating_end_ns >= until) {
             return Ok(None);
         }
         let valid_until_ns = forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns)
@@ -3711,7 +3718,7 @@ impl State {
             through: through.clone(),
             model_sha256: model.sha256()?,
             authorization_sha256: crate::joint::controller::fingerprint(&self.config.mandate)?,
-            schedule_sha256: Self::no_settlement_schedule_sha(through, forecast, settlement_ns, operating_end_ns)?,
+            schedule_sha256: Self::no_settlement_schedule_sha(through, forecast, clock, earliest_ns, operating_end_ns)?,
             valuation_cut_sha256: self.working_transition_cut()?,
             operating_end_ns,
             valid_until_ns,
@@ -3748,20 +3755,32 @@ impl State {
     ) -> Result<()> {
         use crate::control::interval::Interval;
 
+        let boundary = &continuation.inventory_boundary;
+        if matches!(&continuation.approximation, crate::control::snapshot::ContinuationApproximation::ExactSettledFlat) {
+            if !boundary.funding.is_empty() {
+                return Err("exact settled flat policy must have no Funding nodes".into());
+            }
+            return Ok(());
+        }
         let history = self.funding_history.as_ref()
             .ok_or("Unknown: Funding history evidence unavailable")?;
         if !history.complete {
             return Err("Unknown: Funding history evidence is incomplete".into());
         }
-        let (forecast, until) = self.current_inventory_funding(model, now_ns)?;
-        let boundary = &continuation.inventory_boundary;
+        let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(model, now_ns)?;
+        if clock.valid_until_ns.is_none_or(|until| continuation.operating_end_ns >= until) {
+            return Err("Unknown: Funding clock proof does not cover the operating horizon".into());
+        }
         let next = boundary.funding.iter()
             .filter(|cash| cash.settlement_ns > now_ns).min_by_key(|cash| cash.settlement_ns);
-        if until > continuation.operating_end_ns {
+        if earliest_ns > continuation.operating_end_ns {
             if next.is_some() { return Err("Unknown: published Funding precedes the official next settlement".into()); }
             return Ok(());
         }
-        let cash = next.filter(|cash| cash.settlement_ns == until)
+        if earliest_ns != latest_ns {
+            return Err("Unknown: inventory Funding requires a certified settlement node".into());
+        }
+        let cash = next.filter(|cash| cash.settlement_ns == earliest_ns)
             .ok_or("Unknown: inventory continuation lacks the next Funding boundary")?;
         let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, forecast.rate_interval()?)?;
         let mut inventory = inventory.into_iter().peekable();
@@ -4665,7 +4684,7 @@ impl State {
         let account = self.control_account_cut(now_ns)?;
         let inputs = self.control_inputs_for_model(model, market, now_ns, false, &account)?;
         let lattice = control.inventory_values.lots();
-        Ok(now_ns < record.review_ns && record.review_ns < inputs.funding_settlement_ns
+        Ok(now_ns < record.review_ns && record.review_ns < inputs.funding_review_limit_ns
             && record.decision.basis_sha256 == control.sha256()?
             && inputs.reachable_inventory_lots.iter().all(|lots| lattice.binary_search(lots).is_ok())
             && inputs.only_wait_is_admissible()?)

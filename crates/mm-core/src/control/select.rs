@@ -49,7 +49,7 @@ pub struct ControlInputs<'a> {
     /// Venue requests still admissible for economic commands at the cut.
     pub request_headroom: u32,
     /// Next official Funding settlement on the decision clock.
-    pub funding_settlement_ns: u64,
+    pub funding_review_limit_ns: u64,
     pub seconds_to_expiry: f64,
     pub next_order_id: u64,
     pub next_command_id: u64,
@@ -1376,8 +1376,8 @@ pub(crate) fn follow_reference(
         {
             return Err("outstanding execution requires reconciliation".into());
         }
-        if review_ns >= inputs.funding_settlement_ns {
-            return Err("reference review crosses a Funding settlement".into());
+        if review_ns >= inputs.funding_review_limit_ns {
+            return Err("reference review reaches the Funding or clock validity limit".into());
         }
         let lattice = control.inventory_values.lots();
         let check_reachable = |state: &DesiredState| -> Result<()> {

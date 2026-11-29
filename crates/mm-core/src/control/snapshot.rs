@@ -531,9 +531,7 @@ impl LocalContinuation {
                 || self.pending_command.is_some()
                 || self.joint_resting_residual.is_some()
                 || self.uncovered_command.is_some()
-                || self.inventory_boundary.funding.iter().any(|cash| {
-                    cash.cash_by_state.as_slice() != [Interval::point(0.0)]
-                }))
+                || !self.inventory_boundary.funding.is_empty())
         {
             return Err("zero-gross continuation must describe the exact settled flat policy".into());
         }

@@ -15,12 +15,6 @@ pub struct FundingForecast {
 }
 
 impl FundingForecast {
-    pub fn settlement_ns(&self) -> Option<u64> {
-        self.next_funding_ms.checked_sub(self.event_ms)?
-            .checked_mul(1_000_000)?
-            .checked_add(self.receive_ns)
-    }
-
     pub fn rate_interval(&self) -> Result<crate::control::interval::Interval> {
         use crate::control::interval::Interval;
         let denominator = 10_i128.checked_pow(u32::from(self.rate_scale))
