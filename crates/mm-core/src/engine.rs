@@ -8076,6 +8076,18 @@ impl Engine {
         if self.appended.back().is_some_and(|(last, _, _)| last.checked_add(1) != Some(sequence)) {
             self.appended.clear();
         }
+        // A publication older than the retained trade history cannot install.
+        // Release its journal-to-state mappings at the same consumption floor.
+        let installation_floor = if next.model.is_some() {
+            next.sequence
+        } else {
+            next.public_trade_bridge.from_sequence
+        };
+        while self.appended.front().is_some_and(|(_, state_sequence, _)| {
+            *state_sequence < installation_floor
+        }) {
+            self.appended.pop_front();
+        }
         if self.appended.len() >= Self::APPENDED_CUTS {
             self.appended.pop_front();
         }
@@ -8166,6 +8178,10 @@ impl Engine {
         let first = self.appended.front()?.0;
         let (at, state_sequence, hash) = self.appended.get(usize::try_from(sequence.checked_sub(first)?).ok()?)?;
         (*at == sequence && hash == chain_hash).then_some(*state_sequence)
+    }
+    /// Retained journal-to-state mappings used by first-model installation.
+    pub fn installation_cut_coverage(&self) -> (usize, Option<u64>) {
+        (self.appended.len(), self.appended.front().map(|(sequence, _, _)| *sequence))
     }
     pub fn retire_model(&mut self, reason: &str, now_ns: u64) -> Result<u64> {
         self.apply(Event::RetireModel {

@@ -40,6 +40,7 @@ pub struct Session {
     /// Decision notes drained by the daemon into the run log.
     decision_notes: RefCell<Vec<DecisionNote>>,
     diagnostic_cut: std::cell::Cell<Option<(u64, u64)>>,
+    economic_blocker: RefCell<Option<String>>,
     request_diagnostic_counts: std::cell::Cell<RequestDiagnosticCounts>,
     /// Decisions evaluated, those that chose a candidate, those that ended
     /// Unknown, and evaluations refused before a record was committed.
@@ -298,6 +299,7 @@ impl Session {
             account_observation: false,
             decision_notes: RefCell::new(Vec::new()),
             diagnostic_cut: std::cell::Cell::new(None),
+            economic_blocker: RefCell::new(None),
             request_diagnostic_counts: std::cell::Cell::new(RequestDiagnosticCounts::default()),
             decisions: std::cell::Cell::new(0),
             economic_candidates: std::cell::Cell::new(0),
@@ -414,15 +416,22 @@ impl Session {
 
 
 
-    fn record_statistical_unknown(&self, engine: &Engine, trigger: Option<&str>, now_ns: u64, reason: String) {
+    fn record_statistical_unknown(&self, engine: &Engine, trigger: Option<&str>, now_ns: u64, reason: &str) {
         self.decisions_unknown.set(self.decisions_unknown.get().saturating_add(1));
+        // Count every blocked review, but emit a note only on a dependency
+        // transition. Diagnostics and independent protection still run.
+        let mut blocker = self.economic_blocker.borrow_mut();
+        if blocker.as_deref() == Some(reason) {
+            return;
+        }
+        *blocker = Some(reason.to_owned());
         self.decision_notes.borrow_mut().push(DecisionNote {
             sequence: engine.state().sequence,
             now_ns,
             trigger: trigger.map(str::to_owned),
             elapsed_ns: 0,
             record: None,
-            refusal: Some(reason),
+            refusal: Some(reason.to_owned()),
             request_diagnostic: None,
         });
     }
@@ -484,13 +493,13 @@ impl Session {
         }
         let Some(config) = &self.model else {
             if evaluate_economics {
-                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: model lifecycle is unavailable".into());
+                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: model lifecycle is unavailable");
             }
             return Ok(());
         };
         if engine.state().model.is_none() {
             if evaluate_economics {
-                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no installed market and execution model".into());
+                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no installed market and execution model");
             }
             return Ok(());
         }
@@ -505,7 +514,7 @@ impl Session {
                 let reason = state.model_fault.as_ref().or(state.model_unavailable.as_ref())
                     .or(self.fee_schedule_expired.as_ref()).cloned()
                     .unwrap_or_else(|| "model or fee evidence unavailable".into());
-                self.record_statistical_unknown(engine, trigger, now_ns, format!("Unknown: {reason}"));
+                self.record_statistical_unknown(engine, trigger, now_ns, &format!("Unknown: {reason}"));
             }
             if !self.decision_shadow {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
@@ -514,7 +523,7 @@ impl Session {
         }
         if state.control.is_none() && state.active_identification_scope(now_ns).is_none() {
             if evaluate_economics {
-                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no applicable economic control snapshot".into());
+                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no applicable economic control snapshot");
             }
             // No valid snapshot: resting orders stay while the independent
             // risk check admits their reachable exposure (§14.3).
@@ -529,7 +538,7 @@ impl Session {
         if !state.authority_faults.is_empty() {
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns,
-                    format!("Unknown: authority facts unavailable: {:?}", state.authority_faults));
+                    &format!("Unknown: authority facts unavailable: {:?}", state.authority_faults));
             }
             if !self.decision_shadow {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
@@ -545,6 +554,7 @@ impl Session {
             }
             return Ok(());
         }
+        self.economic_blocker.borrow_mut().take();
         let due = if self.decision_shadow {
             if self.public_shadow() && !state.public_shadow_halts_clear() {
                 return Ok(());

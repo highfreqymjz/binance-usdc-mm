@@ -432,18 +432,17 @@ impl PublicCursor {
     /// them is still history evidence of that id. No posterior may span this
     /// call; the kernel retires the model epoch in the same transaction.
     pub fn rebase_origin(&mut self) -> bool {
-        match self.gap {
-            Some(
-                PublicGap::ConnectionChanged
-                | PublicGap::AggregateTradeGap
-                | PublicGap::LateHistorical,
-            ) => {
-                self.gap = Some(PublicGap::InitialHistory);
-                self.history_incomplete = true;
-                true
-            }
-            _ => false,
+        if !self.can_rebase_origin() {
+            return false;
         }
+        self.gap = Some(PublicGap::InitialHistory);
+        self.history_incomplete = true;
+        true
+    }
+    pub fn can_rebase_origin(&self) -> bool {
+        matches!(self.gap, Some(
+            PublicGap::ConnectionChanged | PublicGap::AggregateTradeGap | PublicGap::LateHistorical
+        ))
     }
     pub fn observe(&mut self, observation: &PublicObservation, receive_ns: u64) -> Result<()> {
         let duplicate = self.duplicate(observation)?;
@@ -724,5 +723,31 @@ impl Frame {
             return Err("market fact receive timestamp differs from frame".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_resumed_public_gaps_can_start_a_new_history_origin() {
+    for gap in [PublicGap::ConnectionChanged, PublicGap::AggregateTradeGap, PublicGap::LateHistorical] {
+        let mut cursor = PublicCursor { gap: Some(gap), ..PublicCursor::default() };
+        cursor.missing_native_sequences.insert(17);
+        assert!(cursor.can_rebase_origin());
+        assert!(cursor.rebase_origin());
+        assert!(!cursor.identified_gap());
+        assert!(cursor.history_incomplete);
+        assert!(cursor.missing_native_sequences.contains(&17));
+        assert!(!cursor.rebase_origin());
+    }
+    for gap in [
+        PublicGap::ProcessRestart, PublicGap::InitialHistory,
+        PublicGap::SnapshotAwaitingBridge, PublicGap::SnapshotBridgeMissing,
+        PublicGap::DepthParentGap, PublicGap::DepthReconstructing, PublicGap::DepthSnapshotRequired,
+    ] {
+        let mut cursor = PublicCursor { gap: Some(gap), ..PublicCursor::default() };
+        let original = cursor.clone();
+        assert!(!cursor.can_rebase_origin());
+        assert!(!cursor.rebase_origin());
+        assert_eq!(cursor, original);
     }
 }

@@ -3081,6 +3081,15 @@ pub(crate) fn run_stoppable(
                                 u64::try_from((begin + finishing.elapsed()).as_micros())
                                     .unwrap_or(u64::MAX),
                             );
+                        if let Some(lifecycle) = &lifecycle {
+                            match lifecycle.reclaim_copies(engine.state()) {
+                                Ok(removed) => checkpoint = checkpoint.value("model_control_copies_removed", removed),
+                                Err(reason) => runlog.emit(
+                                    Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                                        .detail(&format!("model/control copy retention: {reason}")),
+                                ),
+                            }
+                        }
                         if let Some(limit) = report.reclaim_through {
                             checkpoint = checkpoint.value("reclaim_through", limit);
                         }

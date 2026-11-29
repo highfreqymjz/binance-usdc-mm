@@ -114,6 +114,13 @@ pub struct Status {
     pub market_recoveries: u64,
     pub refusal: Option<String>,
     pub send_authorized: bool,
+    pub bridge_trades: usize,
+    pub bridge_oldest_age_ns: Option<u64>,
+    pub appended_cuts: usize,
+    pub oldest_appended_cut: Option<u64>,
+    pub publication_lag_records: Option<u64>,
+    pub installation_cut_refusals: u64,
+    pub installation_history_refusals: u64,
 }
 
 /// One lifecycle transition, for the run log.
@@ -131,6 +138,7 @@ pub struct Lifecycle {
     writer: StatusWriter,
     contract_sha256: String,
     publications: learner::PublicationReader,
+    observed_ns: u64,
 }
 
 /// `model_lifecycle.json` next to `status.json`, rewritten on change.
@@ -244,10 +252,18 @@ impl Lifecycle {
                 market_recoveries: 0,
                 refusal: None,
                 send_authorized: !shadow,
+                bridge_trades: 0,
+                bridge_oldest_age_ns: None,
+                appended_cuts: 0,
+                oldest_appended_cut: None,
+                publication_lag_records: None,
+                installation_cut_refusals: 0,
+                installation_history_refusals: 0,
             },
             writer: StatusWriter::open(state_dir)?,
             contract_sha256: mm_core::joint::controller::fingerprint(&binding.contract)?,
             publications: learner::PublicationReader::default(),
+            observed_ns: 0,
         })
     }
     pub fn status(&self) -> &Status {
@@ -296,10 +312,25 @@ impl Lifecycle {
         model.market.memory_error_at(state.model_since_ns, state.clock_ns)?;
         Ok(())
     }
-    /// Whether the installed epoch cannot continue: a latched model fault.
+    /// Whether the installed epoch needs retirement before learning can resume.
     fn unrecoverable(state: &State) -> Option<String> {
         state.model.as_ref()?;
-        state.model_fault.as_ref().map(|reason| format!("model fault: {reason}"))
+        if let Some(reason) = &state.model_fault {
+            return Some(format!("model fault: {reason}"));
+        }
+        // A resumed transport can establish a new history origin only after
+        // retiring the posterior that spans its hole. Reconstruction states
+        // remain gaps until the snapshot and its native bridge complete.
+        let reason = state.model_unavailable.as_ref()?;
+        let mut resumed = false;
+        for source in state.public_sources.values() {
+            let rebasable = source.can_rebase_origin();
+            resumed |= rebasable;
+            if source.identified_gap() && !rebasable {
+                return None;
+            }
+        }
+        resumed.then(|| format!("market history resumed after an outage: {reason}"))
     }
     /// Coverage is back after an outage: the book is healthy, the mark is
     /// fresh, no public source has an identified gap.
@@ -379,6 +410,14 @@ impl Lifecycle {
             Err(reason) => self.status.refusal = Some(format!("learner publication unreadable: {reason}")),
         }
         self.finish(engine.state(), &mut notes);
+        if now_ns.saturating_sub(self.observed_ns) >= 1_000_000_000 {
+            self.observed_ns = now_ns;
+            let bridge = &engine.state().public_trade_bridge;
+            self.status.bridge_trades = bridge.trades.len();
+            self.status.bridge_oldest_age_ns = bridge.trades.front()
+                .map(|(_, trade)| now_ns.saturating_sub(trade.receive_ns));
+            (self.status.appended_cuts, self.status.oldest_appended_cut) = engine.installation_cut_coverage();
+        }
         Ok(notes)
     }
     fn consume(
@@ -404,6 +443,8 @@ impl Lifecycle {
             self.status.refusal = Some("published model binds another authorization end".into());
             return Ok(());
         }
+        self.status.publication_lag_records = engine.committed_watermark().0
+            .checked_sub(model.market.trained_through.sequence);
         let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());
         match installed {
             None => {
@@ -416,16 +457,19 @@ impl Lifecycle {
                 };
                 let through = model.market.memory_initialization.as_ref()
                     .map_or(&bound.through, |initialization| &initialization.through);
+                self.status.publication_lag_records = engine.committed_watermark().0.checked_sub(through.sequence);
                 // The live Core head has moved on since the Learner read its
                 // cut. The publication is bound to this chain at that cut, and
                 // the kernel replays the public trades applied since.
                 let Some(memory_cut) = mm_core::journal::parse_hex(&through.chain_sha256)
                     .and_then(|hash| engine.state_sequence_at(through.sequence, &hash))
                 else {
+                    self.status.installation_cut_refusals = self.status.installation_cut_refusals.saturating_add(1);
                     self.status.refusal = Some("market installation awaits evidence at a Core cut of this run".into());
                     return Ok(());
                 };
                 if !engine.state().public_trade_bridge.covers(memory_cut) {
+                    self.status.installation_history_refusals = self.status.installation_history_refusals.saturating_add(1);
                     self.status.refusal = Some("market installation awaits evidence after the public history origin".into());
                     return Ok(());
                 }
@@ -587,7 +631,90 @@ impl Lifecycle {
     pub fn publish_status(&mut self) {
         self.writer.publish(&self.status);
     }
+    /// Recovery checkpoints and WAL install events contain the complete model
+    /// and control payloads. Learners consume those events, never these JSON
+    /// copies. Once a checkpoint is verified, only current copies are needed
+    /// here. Retained WAL/checkpoints keep their own historical audit payloads.
+    pub(crate) fn reclaim_copies(&self, state: &State) -> Result<u64> {
+        let model = state.model.as_ref().map(|model| model.sha256()).transpose()?;
+        let control = state.control.as_ref().map(|control| control.sha256()).transpose()?;
+        reclaim_copies(&self.directory, model.as_deref(), control.as_deref())
+    }
     pub fn shadow(&self) -> bool {
         self.shadow
     }
+}
+
+fn reclaim_copies(directory: &Path, model: Option<&str>, control: Option<&str>) -> Result<u64> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry.file_type().map_err(|error| error.to_string())?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".json")) else { continue };
+        let identity = if let Some(rest) = stem.strip_prefix("model-") {
+            rest.split_once('-').filter(|(epoch, _)| {
+                !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit())
+            }).map(|(_, hash)| (hash, model))
+        } else {
+            stem.strip_prefix("control-").map(|hash| (hash, control))
+        };
+        let Some((hash, current)) = identity else { continue };
+        if mm_core::journal::parse_hex(hash).is_some() && current != Some(hash) {
+            std::fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        sync_directory(directory)?;
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+#[test]
+fn copy_retention_keeps_current_and_ignores_unrecognized_entries() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("mm-model-copies-{}", std::process::id()));
+    std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
+    let result = (|| {
+        let current = "11".repeat(32);
+        let previous = "22".repeat(32);
+        let current_model = format!("model-000002-{current}.json");
+        let current_control = format!("control-{current}.json");
+        let ignored = [
+            "model-1-invalid.json".to_owned(),
+            format!("model-1-{previous}.json.tmp"),
+            format!("model--{previous}.json"),
+            format!("model-x-{previous}.json"),
+            "publication.json".to_owned(),
+        ];
+        for name in ignored.iter().chain([&current_model, &current_control]) {
+            std::fs::write(directory.join(name), b"audit copy").map_err(|error| error.to_string())?;
+        }
+        for name in [format!("model-000001-{previous}.json"), format!("control-{previous}.json")] {
+            std::fs::write(directory.join(name), b"old copy").map_err(|error| error.to_string())?;
+        }
+        let subdirectory = directory.join(format!("model-3-{previous}.json"));
+        std::fs::create_dir(&subdirectory).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        let link = {
+            let path = directory.join(format!("model-4-{previous}.json"));
+            std::os::unix::fs::symlink(&current_model, &path).map_err(|error| error.to_string())?;
+            path
+        };
+        assert_eq!(reclaim_copies(&directory, Some(&current), Some(&current))?, 2);
+        assert_eq!(reclaim_copies(&directory, Some(&current), Some(&current))?, 0);
+        for name in &ignored {
+            assert!(directory.join(name).exists());
+        }
+        assert!(subdirectory.is_dir());
+        #[cfg(unix)]
+        assert!(link.is_symlink());
+        assert_eq!(reclaim_copies(&directory, None, None)?, 2);
+        Ok(())
+    })();
+    let removed = std::fs::remove_dir_all(&directory).map_err(|error| error.to_string());
+    result.and(removed)
 }
