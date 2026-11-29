@@ -112,6 +112,79 @@ pub(super) struct InventoryComparisonScratch {
     left_scores: Vec<Interval>,
     right_scores: Vec<Interval>,
     branches: Vec<(Interval, Interval)>,
+    continuation: InventoryContinuationQuery,
+}
+
+/// Scalar extrema of paired successor differences within one comparison.
+/// Both actions query the same dyadic tiles, including overlapping supports.
+#[derive(Default)]
+struct InventoryContinuationQuery {
+    first_fill: i64,
+    tiles: HashMap<(usize, usize), Interval>,
+}
+
+impl InventoryContinuationQuery {
+    fn reset(&mut self, first_fill: i64, work: &mut dyn SolverWork) -> Result<()> {
+        work.charge(self.tiles.capacity())?;
+        self.first_fill = first_fill;
+        self.tiles.clear();
+        Ok(())
+    }
+
+    fn evaluate(
+        &mut self, origin: i64, support: (i64, i64), work: &mut dyn SolverWork,
+        successor_difference: &mut impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
+    ) -> Result<Interval> {
+        let start = usize::try_from(i128::from(support.0) - i128::from(self.first_fill))
+            .map_err(|_| "inventory continuation support index overflow")?;
+        let end = usize::try_from(i128::from(support.1) - i128::from(self.first_fill) + 1)
+            .map_err(|_| "inventory continuation support index overflow")?;
+        let mut value: Option<Interval> = None;
+        for block in dyadic_blocks(start..end) {
+            let delta = self.tile(origin, block, work, successor_difference)?;
+            value = Some(value.map_or(delta, |prior| prior.hull(delta)));
+        }
+        value.ok_or_else(|| "empty inventory outcome support".into())
+    }
+
+    fn tile(
+        &mut self, origin: i64, range: Range<usize>, work: &mut dyn SolverWork,
+        successor_difference: &mut impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
+    ) -> Result<Interval> {
+        work.charge(1)?;
+        let key = (range.start, range.end);
+        if let Some(&value) = self.tiles.get(&key) {
+            return Ok(value);
+        }
+        let value = if range.len() <= 4 {
+            work.charge(range.len())?;
+            let mut value: Option<Interval> = None;
+            for index in range.clone() {
+                let fill = i64::try_from(i128::from(self.first_fill) + index as i128)
+                    .map_err(|_| "inventory continuation fill overflow")?;
+                let successor = origin.checked_add(fill).ok_or("reference inventory overflow")?;
+                let delta = if fill == 0 { Interval::point(0.0) }
+                    else { successor_difference(successor, work)? };
+                value = Some(value.map_or(delta, |prior| prior.hull(delta)));
+            }
+            value.ok_or("empty inventory continuation tile")?
+        } else {
+            let middle = range.start + range.len() / 2;
+            let left = self.tile(origin, range.start..middle, work, successor_difference)?;
+            left.hull(self.tile(origin, middle..range.end, work, successor_difference)?)
+        };
+        if range.len() > 4 {
+            if self.tiles.len() == self.tiles.capacity() {
+                let capacity = self.tiles.len().checked_add(1)
+                    .and_then(|count| count.checked_mul(4)).ok_or("inventory cache size overflow")?;
+                reserve_solver_items::<((usize, usize), Interval)>(work, capacity)?;
+                self.tiles.try_reserve(1)
+                    .map_err(|error| format!("inventory continuation cache allocation failed: {error}"))?;
+            }
+            self.tiles.insert(key, value);
+        }
+        Ok(value)
+    }
 }
 
 impl InventoryReviewScores {
@@ -148,7 +221,9 @@ impl InventoryReviewScores {
         scratch: &mut MixtureScratch,
         scores: &mut Vec<Interval>,
         branches: &mut Vec<(Interval, Interval)>,
-        continuation_difference: &mut impl FnMut(i64) -> Result<Interval>,
+        continuation: &mut InventoryContinuationQuery,
+        work: &mut dyn SolverWork,
+        continuation_difference: &mut impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<()> {
         scores.clear();
         scores.reserve_exact(self.row_ends.len());
@@ -166,14 +241,9 @@ impl InventoryReviewScores {
                 if outcome.probability.upper == 0.0 {
                     continue;
                 }
-                let mut delta: Option<Interval> = None;
-                for fill in outcome.signed_fill_lots.0..=outcome.signed_fill_lots.1 {
-                    let successor = origin.checked_add(fill).ok_or("reference inventory overflow")?;
-                    let value = if fill == 0 { Interval::point(0.0) }
-                        else { continuation_difference(successor)? };
-                    delta = Some(delta.map_or(value, |prior| prior.hull(value)));
-                }
-                let value = outcome.score.add(delta.ok_or("empty inventory outcome support")?)?;
+                let delta = continuation.evaluate(origin, outcome.signed_fill_lots,
+                    work, continuation_difference)?;
+                let value = outcome.score.add(delta)?;
                 branches.push((outcome.probability, value));
             }
             scores.push(scratch.interval(branches.iter().copied())?);
@@ -511,7 +581,8 @@ impl InventoryState {
     }
 
     fn prepare_joint_comparison(
-        &self, incumbent: &Self, constraints: &OperatingConstraints, work: &mut dyn SolverWork,
+        &self, incumbent: &Self, constraints: &OperatingConstraints,
+        retained_cache_capacity: usize, work: &mut dyn SolverWork,
     ) -> Result<bool> {
         let Some((left, right)) = self.common_review(incumbent, constraints) else { return Ok(false) };
         let sorting_work = |count: usize| -> Result<usize> {
@@ -519,6 +590,10 @@ impl InventoryState {
             count.checked_mul(2 * levels as usize + 6).ok_or_else(|| "inventory comparison work overflow".into())
         };
         let mut units = sorting_work(left.row_scores.len())?;
+        let mut query_units = 0usize;
+        let mut query_blocks = 0usize;
+        let mut first_fill = i64::MAX;
+        let mut last_fill = i64::MIN;
         let mut maximum_branches = 0;
         for review in [left, right] {
             let mut start = 0;
@@ -532,10 +607,26 @@ impl InventoryState {
                 if outcome.probability.upper == 0.0 { continue }
                 let width = i128::from(outcome.signed_fill_lots.1) - i128::from(outcome.signed_fill_lots.0) + 1;
                 let width = usize::try_from(width).map_err(|_| "inventory outcome support exceeds work budget")?;
-                units = units.checked_add(width).ok_or("inventory comparison work overflow")?;
+                // Cache probes and short-block scans cost at most twice the
+                // support width. Charge their actual work during the query.
+                query_units = query_units.saturating_add(width.saturating_mul(2));
+                let levels = width.checked_ilog2().ok_or("empty inventory outcome support")? as usize;
+                query_blocks = query_blocks.saturating_add(2 * levels + 1);
+                first_fill = first_fill.min(outcome.signed_fill_lots.0);
+                last_fill = last_fill.max(outcome.signed_fill_lots.1);
             }
         }
-        if units > work.remaining() {
+        // Every cached internal tile spans at least eight points, so the
+        // distinct internal tiles total at most one quarter of the support
+        // span. Six units cover creating its children and short leaf scans.
+        // Each requested dyadic root adds at most five units. This second
+        // bound admits overlapping supports without charging every width.
+        let span = usize::try_from(i128::from(last_fill) - i128::from(first_fill) + 1)
+            .unwrap_or(usize::MAX);
+        let shared_query_units = span.saturating_mul(2)
+            .saturating_add(query_blocks.saturating_mul(5));
+        query_units = query_units.min(shared_query_units).saturating_add(retained_cache_capacity);
+        if units.checked_add(query_units).ok_or("inventory comparison work overflow")? > work.remaining() {
             return Ok(false);
         }
         work.charge(units)?;
@@ -561,17 +652,25 @@ impl InventoryState {
 
     fn joint_advantage_rate(
         &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch,
-        mut continuation_difference: impl FnMut(i64) -> Result<Interval>,
+        work: &mut dyn SolverWork,
+        mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
         if self.lots != incumbent.lots {
             return Err("inventory comparison requires a common origin".into());
         }
         let (left, right) = self.common_review(incumbent, constraints)
             .ok_or("joint inventory comparison lacks a common public law")?;
+        let first_fill = left.outcomes.iter().chain(&right.outcomes)
+            .filter(|outcome| outcome.probability.upper > 0.0)
+            .map(|outcome| outcome.signed_fill_lots.0).min()
+            .ok_or("empty inventory outcome support")?;
+        // Origin, continuation values and shadow prices may change between
+        // comparisons. Retain capacity while discarding prior tile values.
+        scratch.continuation.reset(first_fill, work)?;
         left.scores_with_continuation(self.lots, &mut scratch.mixture, &mut scratch.left_scores,
-            &mut scratch.branches, &mut continuation_difference)?;
+            &mut scratch.branches, &mut scratch.continuation, work, &mut continuation_difference)?;
         right.scores_with_continuation(self.lots, &mut scratch.mixture, &mut scratch.right_scores,
-            &mut scratch.branches, &mut continuation_difference)?;
+            &mut scratch.branches, &mut scratch.continuation, work, &mut continuation_difference)?;
         scratch.mixture.difference(left.law.probabilities.iter().copied()
             .zip(scratch.left_scores.iter().copied().zip(scratch.right_scores.iter().copied()))
             .map(|(p, (a, b))| (p, a, b)))?.mul(left.law.reviews_per_second)
@@ -594,12 +693,13 @@ impl InventoryState {
         mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
         if !coarse.contains(0.0) || (self.jumps.is_empty() && incumbent.jumps.is_empty())
-            || !self.prepare_joint_comparison(incumbent, constraints, work)?
+            || !self.prepare_joint_comparison(incumbent, constraints,
+                scratch.continuation.tiles.capacity(), work)?
         {
             return Ok(coarse);
         }
         let joint = self.joint_advantage_rate(incumbent, constraints, scratch,
-            |target| continuation_difference(target, work))?;
+            work, &mut continuation_difference)?;
         coarse.clamp(joint.lower, joint.upper)
     }
 

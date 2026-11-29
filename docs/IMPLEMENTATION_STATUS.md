@@ -72,7 +72,7 @@ Learner 逐条更新训练及前瞻评分充分统计并保存检查点，用后
 | Core 状态 | `STATE_VERSION` 123 |
 | 模型 | Model schema 23。SHA-256 绑定合同指纹、市场律、执行律、支持域、T 和构建水位。命令和成交校准均保留训练截止与独立前瞻评分水位。市场记忆证据绑定解析重放水位、残差方法、假设参数身份、联合置信水平与逐衰减上界。 |
 | 控制快照 | `ControlSnapshot` schema 30，绑定有限期局部向量证据、来源库存格、逐库存格评估结果与参考报价优势区间、证据水位、资格和乘子 |
-| 控制 Learner 检查点 | `control-learner-v3.json.gz`，合同指纹 `("control-learner-v26", policy, binding)`，尝试切面保留原始 Mark atoms |
+| 控制 Learner 检查点 | `control-learner-v3.json.gz`，合同指纹 `("control-learner-v27", policy, binding)`，尝试切面保留原始 Mark atoms |
 | 公共 Learner | 检查点 public-market-checkpoint-v17、状态 public-state-v7.json.gz、候选版本 16、窗口 public-runs-v4 |
 | 运行日志 | `decision_taken`、`decision_candidate`、`decision_refused`、`operational_rates`（events/decisions/chosen/unknown/refusals/sends/fills） |
 | WAL 留存记录 | `core_checkpoint`：`public_learner_through`、`control_learner_through`、`reclaim_through`、`first_retained_sequence`、`retained_sealed_segments`、`wal_budget_used_bytes` |
@@ -156,6 +156,8 @@ Learner 用时钟证明把交易所事务时间换算为相对于持久化尝试
 公共事件行的条件标量差已接入库存策略候选比较、工作订单命令相对 Keep 的比较及 Trader 实时复核。复核核发布共享的公共概率身份，Keep 在完整有序公共分区相同时复用该身份。等待状态保留可传播的完整流率，并附同一公共律下的条件标量。共同概率混合前逐行求差，结果与原有分别估值差取交集。候选行缓存及两次端点排序纳入资源预算，排序缓冲区跨候选复用。粗比较与共同时间切片精化已复用同一次公共奖励差排序。
 
 优势外包跨零时，联合精化将每个私有结果的奖励标量与其库存后继差相加，再混合私有条件概率。候选与基准在共同公共行内求差，随后混合公共概率并与原生成元比较外包取交集。条件行、分支和混合缓冲区跨候选复用，Trader 固定目标复核缓存重复后继查询。新增结果载荷、数量支持遍历、排序和查询均计入资源预算。当前推进依据源码审阅，专项数值和实机证据保持 NotVerified。跨状态排序误差证书，以及结果内部奖励、成交数量和 Mark 的更细联合依赖仍待完成。
+
+联合精化的数量支持查询已接入共享二进制分块极值缓存。候选和基准在同一次比较内复用重叠支持块，短块直接扫描，缓存按实际请求范围构造。块内仍使用共同时间切片的配对后继差。每次比较清除旧块值并复用容量，缓存探测、叶节点扫描和底层查询逐项计费，扩容前执行资源准入。首次覆盖仍需读取相应后继，跨候选的底层后继缓存继续由既有调用方管理。该变更仅经源码审阅，数值与实机结果为 NotVerified。
 
 共享服务校准使用异质危险量桶的单调混合反演，整数样本数转换、条件概率和 Mark 累积保留向外舍入。生产数量投影接入公共成交量物理尾界，经验尾部与数量原子改为直接后缀质量可行性验证。共享轨迹停止增长精确数量和右删失数量统计，保留本地条件证据。历史标量 Mark 累积缺少区间时按全支持传播。
 

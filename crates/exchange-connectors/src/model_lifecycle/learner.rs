@@ -332,7 +332,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v26", policy, binding))
+    fingerprint(&("control-learner-v27", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -783,16 +783,16 @@ struct TerminalDisposalObservation {
     opening_active_orders: usize,
     opening_pending_commands: usize,
     opening_mark_receive_ns: Option<u64>,
-    opening_wealth_atoms: Option<i128>,
+    opening_wealth_18: Option<i128>,
     interrupted: bool,
     execution_settled_ns: Option<u64>,
     fees_reconciled_ns: Option<u64>,
-    closing_trading_cash_atoms: Option<i128>,
+    closing_trading_cash_18: Option<i128>,
 }
 
 impl TerminalDisposalObservation {
     /// Reconciled, capital-neutral cash change from the pre-end marked cut
-    /// through flat settlement, in ledger money atoms. The cut and the Mark
+    /// through flat settlement, in 10^-18 settlement currency. The cut and the Mark
     /// must both be recent enough to describe the terminal opening state.
     fn realized_change(&self, state: &State, maximum_age_ns: u64) -> Option<i128> {
         if self.interrupted || self.opening_cut_ns >= self.operating_end_ns
@@ -806,10 +806,10 @@ impl TerminalDisposalObservation {
             return None;
         }
         let closing_cash = self.committed_closing_cash(state, reconciled)?;
-        if self.closing_trading_cash_atoms != Some(closing_cash) {
+        if self.closing_trading_cash_18 != Some(closing_cash) {
             return None;
         }
-        closing_cash.checked_sub(self.opening_wealth_atoms?)
+        closing_cash.checked_sub(self.opening_wealth_18?)
     }
 
     fn committed_closing_cash(&self, state: &State, completed_ns: u64) -> Option<i128> {
@@ -821,8 +821,7 @@ impl TerminalDisposalObservation {
         {
             return None;
         }
-        let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(state.config.contract.money_decimals)?;
-        Some(closing.trading_cash_18.div_euclid(10_i128.pow(u32::from(scale))))
+        Some(closing.trading_cash_18)
     }
 
     fn observe(observation: &mut Option<Self>, before: &State, after: &State, event: &Event) {
@@ -856,13 +855,18 @@ impl TerminalDisposalObservation {
                 opening_active_orders: cut.active_orders().len(),
                 opening_pending_commands: cut.pending_commands().count(),
                 opening_mark_receive_ns: mark.map(|mark| mark.receive_ns),
-                opening_wealth_atoms: mark
+                opening_wealth_18: mark
                     .filter(|_| cut.position_confirmed && cut.ledger.missing_fees() == 0)
-                    .and_then(|mark| cut.ledger.trading_wealth(mark.price_atoms, decimals).ok()),
+                    .and_then(|mark| {
+                        let (cash, scale) = cut.ledger.exact_trading_cash_ratio(decimals).ok()?;
+                        let marked_position = cut.ledger.wealth(mark.price_atoms).ok()?
+                            .checked_sub(cut.ledger.cash_product_atoms)?;
+                        cash.checked_add(marked_position.checked_mul(scale)?)
+                    }),
                 interrupted: opening.is_none(),
                 execution_settled_ns: None,
                 fees_reconciled_ns: None,
-                closing_trading_cash_atoms: None,
+                closing_trading_cash_18: None,
             });
         }
         let Some(record) = observation.as_mut() else {
@@ -879,7 +883,7 @@ impl TerminalDisposalObservation {
         if let Event::Reconciliation(snapshot) = event
             && let Some(cash) = record.committed_closing_cash(after, snapshot.completed_ns)
         {
-            record.closing_trading_cash_atoms = Some(cash);
+            record.closing_trading_cash_18 = Some(cash);
             record.fees_reconciled_ns = Some(snapshot.completed_ns);
         }
     }
@@ -2830,7 +2834,7 @@ struct Status<'a> {
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
     inventory_exits: &'a InventoryExitStatistics,
     terminal_disposal: Option<&'a TerminalDisposalObservation>,
-    terminal_disposal_realized_change_atoms: Option<i128>,
+    terminal_disposal_realized_change_18: Option<i128>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
     last_refusal: Option<&'a str>,
@@ -3314,7 +3318,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
                 inventory_exits: &current.inventory_exits,
                 terminal_disposal: current.terminal_disposal.as_ref(),
-                terminal_disposal_realized_change_atoms: current.terminal_disposal.as_ref()
+                terminal_disposal_realized_change_18: current.terminal_disposal.as_ref()
                     .and_then(|observation| {
                         let (_, _, state) = current.position.as_ref()?;
                         let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms
