@@ -28,7 +28,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 125;
+pub const STATE_VERSION: u32 = 126;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -295,6 +295,61 @@ impl DecisionRecord {
         crate::joint::controller::fingerprint(&self.decision)
     }
 }
+/// Accepted aggregate trades kept while no model is installed, in
+/// application order. A first installation replays the ones applied after
+/// the Learner's publication cut, so the analytic memory the Learner formed
+/// at that cut is carried exactly to the installation cut (final design
+/// §11): the live Core head moves on while a model is fitted and published.
+///
+/// Positions are `State::sequence` values (the kernel's applied-event
+/// count), not journal record sequences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicTradeBridge {
+    /// Every accepted trade applied at a state sequence at or after this one
+    /// is in `trades`, and no public history origin was taken since.
+    pub from_sequence: u64,
+    /// Receipt clock of the last trade accepted before `from_sequence`.
+    #[serde(deserialize_with = "required_option")]
+    pub prior_receive_ns: Option<u64>,
+    /// (state sequence when applied, trade), oldest first.
+    pub trades: imbl::Vector<(u64, crate::facts::PublicTrade)>,
+}
+impl PublicTradeBridge {
+    /// Trades kept at most; older ones leave and move `from_sequence` up.
+    pub const CAPACITY: usize = 8192;
+    fn restart(&mut self, from_sequence: u64, prior_receive_ns: Option<u64>) {
+        self.from_sequence = from_sequence;
+        self.prior_receive_ns = prior_receive_ns;
+        self.trades.clear();
+    }
+    fn record(&mut self, sequence: u64, trade: &crate::facts::PublicTrade) {
+        if self.trades.len() >= Self::CAPACITY
+            && let Some((dropped, old)) = self.trades.pop_front()
+        {
+            self.from_sequence = dropped.saturating_add(1);
+            self.prior_receive_ns = Some(old.receive_ns);
+        }
+        self.trades.push_back((sequence, trade.clone()));
+    }
+    /// Whether every trade applied at or after state sequence `cut` is kept.
+    pub fn covers(&self, cut: u64) -> bool {
+        self.from_sequence <= cut
+    }
+    /// Receipt clock of the last trade accepted before `cut`, and the trades
+    /// applied at or after it. None when `cut` is no longer covered.
+    fn since(&self, cut: u64) -> Option<(Option<u64>, impl Iterator<Item = &crate::facts::PublicTrade>)> {
+        if !self.covers(cut) {
+            return None;
+        }
+        let split = self.trades.iter().take_while(|(sequence, _)| *sequence < cut).count();
+        let prior = match split {
+            0 => self.prior_receive_ns,
+            n => self.trades.get(n - 1).map(|(_, trade)| trade.receive_ns),
+        };
+        Some((prior, self.trades.iter().skip(split).map(|(_, trade)| trade)))
+    }
+}
 /// A retired epoch's public memory and the basis it is bound to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -549,10 +604,15 @@ pub enum Event {
         reason: String,
     },
     /// Install a released model (market law, execution law, support): a new
-    /// model epoch with a market state formed from rest at `now_ns`.
+    /// model epoch. `memory_cut` is the state sequence of the Core cut the
+    /// model's memory initialization is bound to; the accepted trades
+    /// applied since are replayed into that memory. Without it the market
+    /// state is formed from rest at `now_ns`.
     InstallModel {
         model: Box<Model>,
         now_ns: u64,
+        #[serde(deserialize_with = "required_option")]
+        memory_cut: Option<u64>,
     },
     /// Ends the installed model's epoch: the model, its market state, its
     /// control snapshot and its last decision leave the state; the public
@@ -957,6 +1017,9 @@ pub struct State {
     /// mark law changed, so the memory is reused and no warm-up is repeated.
     #[serde(deserialize_with = "required_option")]
     pub carried_memory: Option<CarriedMemory>,
+    /// Accepted public trades since the last history origin while no model
+    /// is installed; empty under an installed model.
+    pub public_trade_bridge: PublicTradeBridge,
     /// Configured protective cancel lifetime, committed before evaluating actions.
     pub feedback_cancel_ttl_ns: u64,
     /// Durable cancel obligation retained across receipts and process restart.
@@ -1292,6 +1355,11 @@ impl State {
             model_outages: 0,
             model_since_ns: None,
             carried_memory: None,
+            public_trade_bridge: PublicTradeBridge {
+                from_sequence: 0,
+                prior_receive_ns: None,
+                trades: imbl::Vector::new(),
+            },
             last_service_id: 0,
             services: BTreeMap::new(),
             adapter_binding: None,
@@ -5754,6 +5822,9 @@ impl State {
                     return Err("invalid public trade amount".into());
                 }
                 // Trade feed evidence only: account health is unaffected.
+                if self.model.is_none() {
+                    self.public_trade_bridge.record(self.sequence, trade);
+                }
                 self.last_public_trade = Some(trade.clone());
                 // The aggregate trade is an observed public event of the
                 // installed market law. The same trade may already be
@@ -5829,7 +5900,7 @@ impl State {
                     h.book = crate::health::FeedHealth::invalid(reason);
                 }
             }
-            Event::InstallModel { model, now_ns } => {
+            Event::InstallModel { model, now_ns, memory_cut } => {
                 self.clock(*now_ns)?;
                 self.check_model_contract(model)?;
                 if self.model.is_some() {
@@ -5838,9 +5909,13 @@ impl State {
                 if self.model_fault.is_some() {
                     return Err("model installation while a model fault is latched".into());
                 }
+                if memory_cut.is_some_and(|cut| cut > self.sequence) {
+                    return Err("model installation cut is ahead of the Core state".into());
+                }
                 let model: Arc<Model> = Arc::from(model.clone());
                 let mut market = MarketState::new(&model, model.sha256()?, *now_ns)?;
                 let mut formed_ns = *now_ns;
+                let lot = self.config.contract.units().lot;
                 if let Some(carried) = self.carried_memory.take()
                     && carried.matches(&model.market)
                     && carried.at_ns == *now_ns
@@ -5857,40 +5932,56 @@ impl State {
                     market.trades = carried.trades;
                     market.last_trade_receive_ns = carried.last_trade_receive_ns;
                     formed_ns = carried.formed_ns.min(*now_ns);
-                } else {
-                    if let Some(initial) = model.market.memory_initialization.as_ref() {
-                        let memory_trade_origin_ns = initial
-                            .last_recovery_ns
-                            .unwrap_or(model.market.time_origin_ns)
-                            .max(model.market.time_origin_ns);
-                        if initial.through.sequence != self.sequence
-                            || initial.last_trade_receive_ns
-                                != self.last_public_trade.as_ref()
-                                    .filter(|trade| trade.receive_ns >= memory_trade_origin_ns)
-                                    .map(|trade| trade.receive_ns)
-                            || initial.formed_ns > *now_ns
-                        {
-                            return Err("market memory reconstruction does not match the installation cut".into());
-                        }
-                        let mut memory = crate::joint::hawkes::Memory::from_state(
-                            &model.market.parameters,
-                            model.model_time(initial.formed_ns)?,
-                            initial.memory_h.clone(),
-                        )?;
-                        memory.advance(&model.market.parameters, model.model_time(*now_ns)?)?;
-                        market.memory = memory;
-                        market.trades = initial.trades;
-                        market.last_trade_receive_ns = initial.last_trade_receive_ns;
-                        formed_ns = model.market.memory_initialization_bound.as_ref()
-                            .filter(|bound| bound.formed_from_ns <= initial.formed_ns)
-                            .map_or(initial.formed_ns, |bound| bound.formed_from_ns);
-                    } else if let Some(bound) = model.market.memory_initialization_bound.as_ref()
-                        && bound.through.sequence == self.sequence
-                        && bound.formed_from_ns <= *now_ns
+                } else if let Some(initial) = model.market.memory_initialization.as_ref() {
+                    // The Learner formed this memory at an earlier committed
+                    // cut. The accepted trades applied since are replayed in
+                    // application order, as an epoch installed at that cut
+                    // would have observed them.
+                    let memory_trade_origin_ns = initial
+                        .last_recovery_ns
+                        .unwrap_or(model.market.time_origin_ns)
+                        .max(model.market.time_origin_ns);
+                    let mismatch = "market memory reconstruction does not match the installation cut";
+                    let (prior, later) = memory_cut
+                        .and_then(|cut| self.public_trade_bridge.since(cut))
+                        .ok_or(mismatch)?;
+                    if initial.last_trade_receive_ns != prior.filter(|at| *at >= memory_trade_origin_ns)
+                        || initial.formed_ns > *now_ns
                     {
-                        formed_ns = bound.formed_from_ns;
+                        return Err(mismatch.into());
                     }
+                    market.memory = crate::joint::hawkes::Memory::from_state(
+                        &model.market.parameters,
+                        model.model_time(initial.formed_ns)?,
+                        initial.memory_h.clone(),
+                    )?;
+                    market.trades = initial.trades;
+                    market.last_trade_receive_ns = initial.last_trade_receive_ns;
+                    for trade in later {
+                        market.observe_trade(&model.market, trade, lot)?;
+                    }
+                    market.advance(&model.market, *now_ns)?;
+                    formed_ns = model.market.memory_initialization_bound.as_ref()
+                        .filter(|bound| bound.formed_from_ns <= initial.formed_ns)
+                        .map_or(initial.formed_ns, |bound| bound.formed_from_ns);
+                } else if let Some(bound) = model.market.memory_initialization_bound.as_ref()
+                    && bound.formed_from_ns <= *now_ns
+                    && let Some((_, later)) = memory_cut.and_then(|cut| self.public_trade_bridge.since(cut))
+                {
+                    // No recoverable history before the cut: the memory starts
+                    // from rest there under the bound's residual, and the
+                    // trades applied since excite it.
+                    market.memory = crate::joint::hawkes::Memory::empty(
+                        &model.market.parameters,
+                        model.model_time(bound.formed_from_ns)?,
+                    )?;
+                    for trade in later {
+                        market.observe_trade(&model.market, trade, lot)?;
+                    }
+                    market.advance(&model.market, *now_ns)?;
+                    formed_ns = bound.formed_from_ns;
                 }
+                self.public_trade_bridge.restart(self.sequence.saturating_add(1), None);
                 self.model_epoch = self
                     .model_epoch
                     .checked_add(1)
@@ -5974,6 +6065,11 @@ impl State {
                 for source in self.public_sources.values_mut() {
                     source.rebase_origin();
                 }
+                // A reconstruction through an earlier cut predates this origin.
+                self.public_trade_bridge.restart(
+                    self.sequence.saturating_add(1),
+                    self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
+                );
             }
             Event::RetireModel { reason, now_ns } => {
                 self.clock(*now_ns)?;
@@ -6005,6 +6101,10 @@ impl State {
                 self.model_since_ns = None;
                 self.last_decision = None;
                 self.model_fault = None;
+                self.public_trade_bridge.restart(
+                    self.sequence.saturating_add(1),
+                    self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
+                );
                 self.model_unavailable = Some(format!("model epoch retired: {reason}"));
                 for source in self.public_sources.values_mut() {
                     source.rebase_origin();
@@ -6926,6 +7026,9 @@ pub struct Engine {
     /// Commands handed to the venue since this process started (each a real
     /// send attempt; observability only, never journaled).
     taken_commands: u64,
+    /// Journal sequence, state sequence after it and chain hash of the
+    /// records this process appended last, oldest first (never journaled).
+    appended: std::collections::VecDeque<(u64, u64, [u8; 32])>,
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -7530,9 +7633,13 @@ impl Engine {
             verified: Vec::new(),
             since,
             taken_commands: 0,
+            appended: std::collections::VecDeque::new(),
         }
     }
     /// Latest durable Core boundary, including only fsync-completed records.
+    /// Recently appended records whose cut the Learner may still name: its
+    /// publication trails the committed watermark by its own cycle.
+    const APPENDED_CUTS: usize = 1 << 17;
     pub fn committed_watermark(&self) -> (u64, String) {
         let (next, hash) = self.journal.durable_head();
         (next.saturating_sub(1), crate::journal::hex(&hash))
@@ -7966,6 +8073,13 @@ impl Engine {
         if self.state.operating_opening.is_some() && self.state.operating_ledger.closing.is_none() {
             next.record_operating_bookings(sequence, &self.state, &event);
         }
+        if self.appended.back().is_some_and(|(last, _, _)| last.checked_add(1) != Some(sequence)) {
+            self.appended.clear();
+        }
+        if self.appended.len() >= Self::APPENDED_CUTS {
+            self.appended.pop_front();
+        }
+        self.appended.push_back((sequence, next.sequence, self.journal.head().1));
         self.state = Arc::new(next);
         Ok(sequence)
     }
@@ -8035,11 +8149,23 @@ impl Engine {
     pub fn journal_flush_in_progress(&mut self) -> Result<bool> {
         self.journal.flush_in_progress()
     }
-    pub fn install_model(&mut self, model: Model, now_ns: u64) -> Result<u64> {
+    /// `memory_cut`: the state sequence of the Core cut the model's memory
+    /// initialization is bound to (`state_sequence_at`).
+    pub fn install_model(&mut self, model: Model, now_ns: u64, memory_cut: Option<u64>) -> Result<u64> {
         self.apply(Event::InstallModel {
             model: Box::new(model),
             now_ns,
+            memory_cut,
         })
+    }
+    /// The state sequence after journal record `sequence`, when this process
+    /// appended that record recently and its chain hash is `chain_hash`.
+    /// The Learner names cuts by journal record; the kernel orders its
+    /// public trade bridge by state sequence.
+    pub fn state_sequence_at(&self, sequence: u64, chain_hash: &[u8; 32]) -> Option<u64> {
+        let first = self.appended.front()?.0;
+        let (at, state_sequence, hash) = self.appended.get(usize::try_from(sequence.checked_sub(first)?).ok()?)?;
+        (*at == sequence && hash == chain_hash).then_some(*state_sequence)
     }
     pub fn retire_model(&mut self, reason: &str, now_ns: u64) -> Result<u64> {
         self.apply(Event::RetireModel {

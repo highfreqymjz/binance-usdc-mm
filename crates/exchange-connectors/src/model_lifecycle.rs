@@ -416,11 +416,17 @@ impl Lifecycle {
                 };
                 let through = model.market.memory_initialization.as_ref()
                     .map_or(&bound.through, |initialization| &initialization.through);
-                let (next, chain_hash) = engine.chain_head();
-                if next.checked_sub(1) != Some(through.sequence)
-                    || mm_core::journal::parse_hex(&through.chain_sha256) != Some(chain_hash)
-                {
-                    self.status.refusal = Some("market installation awaits evidence at the current Core cut".into());
+                // The live Core head has moved on since the Learner read its
+                // cut. The publication is bound to this chain at that cut, and
+                // the kernel replays the public trades applied since.
+                let Some(memory_cut) = mm_core::journal::parse_hex(&through.chain_sha256)
+                    .and_then(|hash| engine.state_sequence_at(through.sequence, &hash))
+                else {
+                    self.status.refusal = Some("market installation awaits evidence at a Core cut of this run".into());
+                    return Ok(());
+                };
+                if !engine.state().public_trade_bridge.covers(memory_cut) {
+                    self.status.refusal = Some("market installation awaits evidence after the public history origin".into());
                     return Ok(());
                 }
                 let path = self.directory.join(format!(
@@ -428,7 +434,7 @@ impl Lifecycle {
                     engine.state().model_epoch + 1
                 ));
                 learner::publish_control(&path, model, learner::MAX_PUBLICATION_BYTES)?;
-                match engine.install_model(model.clone(), now_ns) {
+                match engine.install_model(model.clone(), now_ns, Some(memory_cut)) {
                     Ok(_) => {
                         session.configure_model(&self.policy);
                         self.status.installs += 1;
