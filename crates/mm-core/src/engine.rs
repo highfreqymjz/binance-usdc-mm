@@ -2239,7 +2239,6 @@ impl State {
         certify: impl FnOnce(
             &crate::control::inventory::InventoryPolicy,
             &crate::control::inventory::InventoryValues,
-            &str, &str, &str,
             &mut dyn crate::control::inventory::SolverWork,
         ) -> Result<crate::control::snapshot::RenewalReviewInputs>,
     ) -> Result<(
@@ -2249,7 +2248,10 @@ impl State {
         crate::control::snapshot::WorkingAssessment,
     )> {
         use crate::control::inventory::{ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
-        use crate::control::snapshot::{ContinuationApproximation, InventoryDecision, RenewalErrorCertificate};
+        use crate::control::snapshot::{
+            ContinuationApproximation, InventoryDecision, RenewalErrorCertificate,
+            RenewalReviewCoverage, RenewalReviewInputs,
+        };
         use crate::joint::controller::fingerprint;
         check_solver_resources(0)?;
         let provisional_renewal = match &continuation.approximation {
@@ -2400,22 +2402,32 @@ impl State {
                 let values_sha = fingerprint(provisional)?;
                 let certification = (|| {
                     work.charge(continuation.resting_orders.len())?;
-                    let inputs_sha = continuation.renewal_inputs_sha256()?;
-                    let review_inputs = certify(policy, provisional, &policy_sha, &values_sha, &inputs_sha, work)?;
-                    let coverage = &review_inputs.coverage;
-                    if coverage.original_policy_sha256 != policy_sha
-                        || coverage.provisional_inventory_values_sha256 != values_sha
-                        || coverage.continuation_inputs_sha256 != inputs_sha
-                        || coverage.inventory_lots.as_slice() != provisional.lots()
-                        || coverage.market_parameters_sha256 != continuation.market_parameters_sha256
-                        || coverage.authorization_sha256 != fingerprint(&self.config.mandate)?
-                        || coverage.valuation_cut_sha256 != valuation_cut_sha256
-                        || coverage.operating_end_ns != continuation.operating_end_ns
-                        || coverage.maximum_horizon_seconds != continuation.maximum_remaining_seconds
-                    {
-                        return Err("Unknown: original review residual evidence differs from the provisional solve".into());
-                    }
-                    let evidence = review_inputs.evaluate(policy, provisional, settlement, work)?;
+                    let review_inputs = certify(policy, provisional, work)?;
+                    work.charge(provisional.lots().len())?;
+                    reserve_solver_items::<i64>(work, provisional.lots().len())?;
+                    let coverage = RenewalReviewCoverage {
+                        original_policy_sha256: policy_sha.clone(),
+                        provisional_inventory_values_sha256: values_sha.clone(),
+                        continuation_inputs_sha256: continuation.renewal_inputs_sha256()?,
+                        market_parameters_sha256: continuation.market_parameters_sha256.clone(),
+                        authorization_sha256: fingerprint(&self.config.mandate)?,
+                        valuation_cut_sha256: valuation_cut_sha256.clone(),
+                        state_domain_evidence_sha256: review_inputs.state_domain_evidence_sha256,
+                        terminal_and_funding_sha256: fingerprint(&(
+                            "renewal-terminal-and-funding-v1", &settlement.terminal, &settlement.funding,
+                        ))?,
+                        operating_end_ns: continuation.operating_end_ns,
+                        maximum_horizon_seconds: continuation.maximum_remaining_seconds,
+                        inventory_lots: provisional.lots().to_vec(),
+                        terminal_region_seconds: review_inputs.terminal_region_seconds,
+                        terminal: review_inputs.terminal,
+                        zero_time: review_inputs.zero_time,
+                        funding: review_inputs.funding,
+                        regions: Vec::new(),
+                    };
+                    let evidence = RenewalReviewInputs::evaluate(
+                        coverage, review_inputs.region_rows, policy, provisional, settlement, work,
+                    )?;
                     let error = evidence.cumulative_error(settlement)?;
                     Ok::<_, String>((evidence, error))
                 })();

@@ -152,7 +152,11 @@ pub struct RenewalDomainRows {
 
 /// Solver-only input. The serialized region list is derived from these rows.
 pub struct RenewalReviewInputs {
-    pub coverage: RenewalReviewCoverage,
+    pub state_domain_evidence_sha256: String,
+    pub terminal_region_seconds: f64,
+    pub terminal: RenewalBoundaryError,
+    pub zero_time: RenewalBoundaryError,
+    pub funding: Vec<RenewalFundingError>,
     pub region_rows: Vec<RenewalRegionRows>,
 }
 
@@ -276,18 +280,17 @@ impl RenewalReviewCoverage {
 
 impl RenewalReviewInputs {
     pub(crate) fn evaluate(
-        mut self, policy: &InventoryPolicy, values: &InventoryValues, boundary: &InventoryBoundary,
+        mut coverage: RenewalReviewCoverage, region_rows: Vec<RenewalRegionRows>,
+        policy: &InventoryPolicy, values: &InventoryValues, boundary: &InventoryBoundary,
         work: &mut dyn SolverWork,
     ) -> Result<RenewalResidualEvidence> {
-        if !self.coverage.regions.is_empty() {
-            return Err("Unknown: original review regions must be derived from the supplied rows".into());
-        }
-        let count = self.region_rows.len();
+        let count = region_rows.len();
         work.charge(count)?;
         reserve_solver_items::<RenewalReviewRegion>(work, count)?;
         reserve_solver_items::<ValueVector>(work, count)?;
+        coverage.regions.reserve(count);
         let mut residual_per_second = Vec::with_capacity(count);
-        for region in self.region_rows {
+        for region in region_rows {
             if region.domains.is_empty() {
                 return Err("Unknown: time region lacks original review rows for reachable market states".into());
             }
@@ -301,7 +304,7 @@ impl RenewalReviewInputs {
                     return Err("Unknown: original review rows lack a regional domain witness".into());
                 }
                 let rows_sha = policy.renewal_region_rows_sha256(
-                    &domain.states, self.coverage.operating_end_ns, work,
+                    &domain.states, coverage.operating_end_ns, work,
                 )?;
                 let domain_rate = policy.renewal_residual_rate_for_region(
                     &domain.states, values, region.remaining_seconds, work,
@@ -313,16 +316,16 @@ impl RenewalReviewInputs {
                 domain_rows.push((domain.domain_evidence_sha256.as_str(), rows_sha));
             }
             let original_kernel_evidence_sha256 = crate::joint::controller::fingerprint(&(
-                "renewal-review-region-v2", &self.coverage.state_domain_evidence_sha256,
+                "renewal-review-region-v2", &coverage.state_domain_evidence_sha256,
                 region.remaining_seconds, domain_rows,
             ))?;
-            self.coverage.regions.push(RenewalReviewRegion {
+            coverage.regions.push(RenewalReviewRegion {
                 remaining_seconds: region.remaining_seconds, original_kernel_evidence_sha256,
             });
             residual_per_second.push(rate.ok_or("missing original review residual rate")?);
         }
-        self.coverage.validate(boundary)?;
-        Ok(RenewalResidualEvidence { coverage: self.coverage, residual_per_second })
+        coverage.validate(boundary)?;
+        Ok(RenewalResidualEvidence { coverage, residual_per_second })
     }
 }
 

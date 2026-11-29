@@ -5178,7 +5178,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         let result = state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
                             valid_until_ns, super::resource_pressure::check_solver_memory, &mut residual,
-                            |_, _, _, _, _, _| Err("Unknown: original review law lacks full future state, time, terminal, Funding and zero-time coverage".into()),
+                            |_, _, _| Err("Unknown: original review law lacks full future state, time, terminal, Funding and zero-time coverage".into()),
                         );
                         if let Some(result) = residual {
                             let residual = result.as_ref().ok();
