@@ -3034,7 +3034,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             let last_snapshot = same_model.and_then(|publication| publication.snapshot.as_ref());
             let mut snapshot = last_snapshot.cloned();
             let operating = authorization.zip(current.position.as_ref()).and_then(|(authorization, cut)| {
-                let continuation = previous.and_then(|publication| publication.snapshot.as_ref())
+                let continuation = last_snapshot
                     .filter(|snapshot| snapshot.authorization_sha256 == authorization_sha256)
                     .map(|snapshot| &snapshot.continuation)
                     .filter(|value| value.applies(&m.market.parameters_sha256, m.expires_ns, cut.2.clock_ns))?;
