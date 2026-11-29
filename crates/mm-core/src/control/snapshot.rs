@@ -178,10 +178,8 @@ impl LocalContinuation {
             && self.uncovered_command.is_some()
     }
 
-    /// Reward and joint order residual for an unresolved command review.
-    /// The path starts at the action cut, so subtract inventory continuation
-    /// at the review successor before assigning the path to the review reward.
-    pub(super) fn unresolved_command_review_reward(
+    /// Total path value from the action cut through disposal, excluding the initial request.
+    pub(super) fn unresolved_command_path(
         &self, outstanding: bool, seconds_to_end: Interval, concurrent_lots: u64,
     ) -> Result<ValueVector> {
         if seconds_to_end.lower <= 0.0 || seconds_to_end.upper > self.maximum_remaining_seconds {
@@ -192,10 +190,8 @@ impl LocalContinuation {
         if concurrent_lots > u64::from(bounds.maximum_concurrent_lots.unwrap_or(0)) {
             return Err("Unknown: unresolved command path evidence does not cover concurrent orders".into());
         }
-        let reference = self.resting_inventory_reference.as_ref()
-            .ok_or("Unknown: unresolved command lacks a certified successor inventory value range")?;
         bounds.per_second.scale(seconds_to_end)?
-            .add(&bounds.before_end_jumps)?.add(&bounds.disposal)?.sub(reference)
+            .add(&bounds.before_end_jumps)?.add(&bounds.disposal)
     }
 
     pub(super) fn existing_order_review_value(

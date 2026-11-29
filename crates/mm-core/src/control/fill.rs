@@ -122,22 +122,21 @@ impl FillCellKey {
     }
 
     pub(super) fn quantity_bands_through(maximum: i64) -> Vec<(i64, i64)> {
-        if maximum < 0 {
-            return Vec::new();
-        }
-        let exact_through = maximum.min(1);
-        let mut bands = (0..=exact_through).map(|lots| (lots, lots)).collect::<Vec<_>>();
-        let mut lower = 2_i64;
-        while lower <= maximum {
-            let width = lower;
-            let upper = lower.checked_add(width - 1).unwrap_or(i64::MAX).min(maximum);
-            bands.push((lower, upper));
-            if upper == maximum {
-                break;
+        Self::quantity_band_iter(maximum).collect()
+    }
+
+    fn quantity_band_iter(maximum: i64) -> impl Iterator<Item = (i64, i64)> {
+        std::iter::successors((maximum >= 0).then_some(0_i64), move |&lower| {
+            if lower == 0 {
+                (maximum >= 1).then_some(1)
+            } else {
+                match lower.checked_mul(2) {
+                    Some(next) if next <= maximum => Some(next),
+                    Some(_) => None,
+                    None => None,
+                }
             }
-            lower = upper + 1;
-        }
-        bands
+        }).map(move |lower| (lower, lower.saturating_add((lower - 1).max(0)).min(maximum)))
     }
 }
 
@@ -155,38 +154,6 @@ pub struct FillOutcome {
 pub(super) struct ProjectedFill {
     pub lots: Interval,
     pub outcome: FillOutcome,
-}
-
-/// Tail probability and joint endpoint Mark moment for a FIFO quantity cutoff.
-pub(super) fn projected_fill_tail(
-    outcomes: &[ProjectedFill], minimum_lots: i64, mark_support: Interval,
-) -> Result<(Interval, Interval)> {
-    use super::reward::conditional_interval_mixture;
-
-    if minimum_lots <= 0 {
-        return Err("FIFO tail cutoff must be positive".into());
-    }
-    let threshold = minimum_lots as f64;
-    let zero = Interval::point(0.0);
-    let mut probabilities = Vec::with_capacity(outcomes.len());
-    let mut mark_moments = Vec::with_capacity(outcomes.len());
-    for atom in outcomes {
-        let (indicator, mark) = if atom.lots.upper < threshold {
-            (zero, zero)
-        } else if atom.lots.lower >= threshold {
-            (Interval::point(1.0), atom.outcome.mark_move_ticks)
-        } else {
-            // A partial band only identifies its unconditional Mark mean.
-            // The retained subset may have any Mark in the full support.
-            (Interval::new(0.0, 1.0)?, zero.hull(mark_support))
-        };
-        probabilities.push((atom.outcome.probability, indicator));
-        mark_moments.push((atom.outcome.probability, mark));
-    }
-    Ok((
-        conditional_interval_mixture(&probabilities)?.probability()?,
-        conditional_interval_mixture(&mark_moments)?,
-    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -295,11 +262,12 @@ impl FillCell {
         let trained_bands = self.key.quantity_bands();
         let mut projected = Vec::with_capacity(count);
         for (index, &(lower, upper)) in bands.iter().enumerate() {
-            let trained_band = trained_bands.get(index).copied();
             let implied = tails[index].sub(tails[index + 1]).ok()?.clamp(0.0, 1.0).ok()?;
-            let trained = trained_band.filter(|&(trained_lower, trained_upper)| {
-                !self.shared_service && lower == trained_lower && upper == trained_upper
-            }).and_then(|_| self.outcomes.get(index));
+            let trained = trained_bands.get(index).copied()
+                .filter(|&(trained_lower, trained_upper)| {
+                    !self.shared_service && lower == trained_lower && upper == trained_upper
+                })
+                .and_then(|_| self.outcomes.get(index));
             let probability = if let Some(trained) = trained {
                 let empirical = on_quantity_row(trained.probability)?;
                 implied.clamp(empirical.lower, empirical.upper).ok()?

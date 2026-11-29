@@ -10,7 +10,7 @@
 //! mark change it implies, and the one reward vector of §8.2. Nothing here
 //! enumerates hidden public paths: every quantity is a function of the
 //! observed memory, the displayed external depth and the released laws.
-use super::fill::{FillCellKey, FillContext, FillMoments, ProjectedFill, projected_fill_tail};
+use super::fill::{FillCellKey, FillContext, FillMoments, ProjectedFill};
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items, InventoryFillExecutionBand, InventoryFillReward, InventoryReviewLaw, InventoryReviewOutcome, InventoryReviewRow, InventoryState};
 use super::market::Touch;
@@ -196,25 +196,24 @@ impl StepRow {
             .map(|(_, tails)| tails.as_slice())
     }
 
-    pub fn fill_moments(&self, order: usize, maximum_lots: i64) -> Result<FillMoments> {
+    pub fn fill_moments(&self, order: usize, maximum_lots: i64, scratch: &mut MixtureScratch) -> Result<FillMoments> {
         if let Some((target, outcomes)) = &self.execution
             && *target == order
         {
-            use super::reward::conditional_interval_mixture;
-            let quantities: Vec<_> = outcomes.iter().map(|fill| {
-                (fill.outcome.probability, fill.lots)
-            }).collect();
+            let positive = outcomes.iter().map(|fill| {
+                let indicator = Interval {
+                    lower: if fill.lots.lower >= 1.0 { 1.0 } else { 0.0 },
+                    upper: if fill.lots.upper >= 1.0 { 1.0 } else { 0.0 },
+                };
+                (fill.outcome.probability, indicator)
+            });
+            let probability = scratch.interval(positive)?.probability()?;
+            let lots = scratch.interval(outcomes.iter().map(|fill| (fill.outcome.probability, fill.lots)))?
+                .clamp(0.0, Interval::from_integer(i128::from(maximum_lots)).upper)?;
             let markout = outcomes.iter().map(|fill| {
                 Ok((fill.outcome.probability, fill.outcome.mark_move_ticks.mul(fill.lots)?))
             }).collect::<Result<Vec<_>>>()?;
-            let mark_support = outcomes.iter().map(|fill| fill.outcome.mark_move_ticks)
-                .reduce(Interval::hull).ok_or("empty conditional fill projection")?;
-            let (probability, _) = projected_fill_tail(outcomes, 1, mark_support)?;
-            return Ok(FillMoments {
-                probability,
-                lots: conditional_interval_mixture(&quantities)?.clamp(0.0, maximum_lots as f64)?,
-                lot_mark_ticks: Some(conditional_interval_mixture(&markout)?),
-            });
+            return Ok(FillMoments { probability, lots, lot_mark_ticks: Some(scratch.interval(markout.iter().copied())?) });
         }
         Ok(self.fills.iter().find(|fill| fill.order == order).map_or(FillMoments::zero(), |fill| {
             FillMoments {
@@ -468,6 +467,7 @@ impl InventoryReview {
                     probability: Interval::point(1.0),
                     signed_fill_lots,
                     reward: reward.add(&residual)?,
+                    path_score: None,
                 }],
                 fill_reward,
             })
@@ -693,11 +693,15 @@ pub(crate) fn command_inventory_state(
                     // The old and requested generations share cumulative
                     // fills. Other executable orders may fill on either side.
                     let maximum = order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots));
-                    let mut reward = continuation.unresolved_command_review_reward(
+                    let mut path = continuation.unresolved_command_path(
                         matches!(effect, CommandEffect::Outstanding), Interval::point(operating_remaining),
                         other_fee_lots.unsigned_abs(),
                     )?;
-                    reward.resources[REQUESTS] = reward.resources[REQUESTS].add(Interval::point(input.requests))?;
+                    path.resources[REQUESTS] = path.resources[REQUESTS].add(Interval::point(input.requests))?;
+                    let reference = continuation.resting_inventory_reference.as_ref()
+                        .ok_or("Unknown: unresolved command lacks a certified successor inventory value range")?;
+                    let reward = path.sub(reference)?;
+                    let path_score = constraints.map(|weights| weights.score(&path)).transpose()?;
                     let target = if order.side > 0 { (0, maximum) } else { (-maximum, 0) };
                     let signed_fill_lots = (
                         target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
@@ -709,7 +713,7 @@ pub(crate) fn command_inventory_state(
                         let mark = row.mark_change_ticks.add(Interval::new(-1.0, 1.0)?)?;
                         outcome_forecasts.push((probability, command_fill_moments(0, maximum, mark)?));
                     }
-                    return Ok(InventoryReviewOutcome { probability, signed_fill_lots, reward });
+                    return Ok(InventoryReviewOutcome { probability, signed_fill_lots, reward, path_score });
                 }
                 CommandEffect::SettledFill(fill) => {
                     let fill_order = if fill.shape.amended_generation {
@@ -853,7 +857,7 @@ pub(crate) fn command_inventory_state(
                 maker_notional, profit, running_risk,
                 resources: [Interval::point(input.requests), capital_seconds],
             }.add(&residual)?;
-            Ok(InventoryReviewOutcome { probability, signed_fill_lots: bounds, reward })
+            Ok(InventoryReviewOutcome { probability, signed_fill_lots: bounds, reward, path_score: None })
         }).collect::<Result<Vec<_>>>()?;
         if let Some(rows) = &mut row_forecasts {
             rows.push((row.probability, mix_command_forecast(&outcome_forecasts, &mut forecast_scratch)?));
@@ -881,7 +885,7 @@ pub(super) struct InventoryReviewKernel {
     boundaries: std::collections::HashMap<u64, HazardBoundary>,
     mark_laws: Vec<crate::joint::hawkes::MarkLaw>,
     service_tails: std::collections::HashMap<ServiceTailKey, std::collections::HashMap<i64, Interval>>,
-    quantity_bands: std::collections::BTreeMap<(FillCellKey, i64), Vec<(i64, i64)>>,
+    quantity_bands: std::collections::BTreeMap<i64, Vec<(i64, i64)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1051,7 +1055,7 @@ impl InventoryReviewKernel {
                             let service_rate = input.execution.fill_service_rate(key, input.now_ns);
                             let key = ServiceTailKey::new(channel, cell.quantity_support,
                                 cell.probability.lower, *ahead, input.execution.service_fraction);
-                            let bands = self.quantity_bands.entry((evidence.key, maximum))
+                            let bands = self.quantity_bands.entry(maximum)
                                 .or_insert_with(|| FillCellKey::quantity_bands_through(maximum));
                             let tails = shared_service_tails(
                                 &mut self.service_tails, key, marks, bands,
@@ -1081,8 +1085,9 @@ impl InventoryReviewKernel {
                         let key = ServiceTailKey::new(channel, cell.quantity_support, cell.probability.lower,
                             *ahead, input.execution.service_fraction);
                         let maximum = input.orders[*order].remaining_lots;
-                        let bands = FillCellKey::quantity_bands_through(maximum);
-                        Some((*order, shared_service_tails(&mut self.service_tails, key, marks, &bands)?))
+                        let bands = self.quantity_bands.entry(maximum)
+                            .or_insert_with(|| FillCellKey::quantity_bands_through(maximum));
+                        Some((*order, shared_service_tails(&mut self.service_tails, key, marks, bands)?))
                     } else {
                         None
                     };

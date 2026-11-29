@@ -647,23 +647,22 @@ impl ExecutionLaw {
     /// Prefer qualified conditional price/Mark evidence. The shared FIFO
     /// correction remains usable for other quantities and queue geometries.
     pub fn fill_cell(&self, key: FillCellKey, now_ns: u64) -> Option<&FillCell> {
-        let find = |shared_service, key| {
-            let index = self.fill_cells.binary_search_by_key(
-                &(shared_service, key), |cell| (cell.shared_service, cell.key),
-            ).ok()?;
-            self.fill_cells.get(index).filter(|cell| now_ns < cell.valid_until_ns)
-        };
-        find(false, key).or_else(|| find(true, key.service_key())
-            .filter(|cell| cell.service_applies(key)))
+        self.current_fill_cell(false, key, now_ns).or_else(|| self.shared_fill_cell(key, now_ns))
+    }
+
+    fn current_fill_cell(&self, shared: bool, key: FillCellKey, now_ns: u64) -> Option<&FillCell> {
+        let index = self.fill_cells.binary_search_by_key(
+            &(shared, key), |cell| (cell.shared_service, cell.key),
+        ).ok()?;
+        self.fill_cells.get(index).filter(|cell| now_ns < cell.valid_until_ns)
+    }
+
+    pub(super) fn shared_fill_cell(&self, key: FillCellKey, now_ns: u64) -> Option<&FillCell> {
+        self.current_fill_cell(true, key.service_key(), now_ns).filter(|cell| cell.service_applies(key))
     }
 
     pub(super) fn fill_service_rate(&self, key: FillCellKey, now_ns: u64) -> Option<Interval> {
-        let index = self.fill_cells.binary_search_by_key(
-            &(true, key.service_key()), |cell| (cell.shared_service, cell.key),
-        ).ok()?;
-        let cell = self.fill_cells.get(index)?;
-        (now_ns < cell.valid_until_ns && cell.service_applies(key))
-            .then_some(cell.fill_rate_log_multiplier).flatten()
+        self.shared_fill_cell(key, now_ns)?.fill_rate_log_multiplier
     }
 
     pub fn qualified_at(&self, now_ns: u64) -> bool {

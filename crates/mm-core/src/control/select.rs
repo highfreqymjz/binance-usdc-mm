@@ -8,7 +8,7 @@ use super::inventory::{SolverWork, reserve_solver_items, reserve_solver_buffers,
 use super::kernel::{self, CommandTransition, KernelInput, KernelOrder, RestingAge};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
-use super::reward::{ValueVector, conditional_interval_mixture};
+use super::reward::{MixtureScratch, ValueVector};
 use super::snapshot::LocalContinuation;
 use crate::Result;
 use crate::joint::control::{Action, Command, OrderKey, Plan};
@@ -57,16 +57,32 @@ pub struct ControlInputs<'a> {
 }
 
 impl ControlInputs<'_> {
-    /// Every ordinary empty-book transition consumes one request and posts at
-    /// least the venue minimum. At the largest legal price minimum notional
-    /// gives the weakest quantity bound over the whole supported surface.
+    /// Prove from the current order and venue constraints that Keep is the
+    /// only ordinary action. Pending or ambiguous obligations need reconciliation.
     pub(crate) fn only_wait_is_admissible(&self) -> Result<bool> {
         if self.identification_only || self.unallocated_execution || !self.unresolved_order_ids.is_empty()
-            || self.orders.iter().any(|order| order.remaining_lots > 0) || !self.own_price_bounds.is_empty()
         {
             return Ok(false);
         }
-        if self.request_headroom == 0 || !self.contract.capabilities.post_only {
+        let mut occupied = [false; 2];
+        for order in self.orders.iter().filter(|order| order.remaining_lots > 0) {
+            if !order.resting || order.command_pending || order.reduce_only || !matches!(order.side, -1 | 1) {
+                return Ok(false);
+            }
+            if std::mem::replace(&mut occupied[usize::from(order.side < 0)], true) {
+                return Ok(false);
+            }
+        }
+        if occupied == [false; 2] && !self.own_price_bounds.is_empty() {
+            return Ok(false);
+        }
+        if self.request_headroom == 0 {
+            return Ok(true);
+        }
+        if occupied.contains(&true) && (self.cancel_allowed || self.amend_allowed) {
+            return Ok(false);
+        }
+        if occupied == [true; 2] || !self.contract.capabilities.post_only {
             return Ok(true);
         }
         let limits = &self.contract.limits;
@@ -75,7 +91,8 @@ impl ControlInputs<'_> {
         } else {
             1 + (limits.min_quantity.max(1) - 1) / self.lot_atoms
         };
-        Ok([self.bid_lots, self.ask_lots].into_iter().flatten().all(|room| room < minimum))
+        Ok(occupied.into_iter().zip([self.bid_lots, self.ask_lots])
+            .all(|(present, room)| present || room.is_none_or(|capacity| capacity < minimum)))
     }
 }
 
@@ -210,7 +227,7 @@ impl DesiredState {
         target.reachable_inventory_lots[side] = target.reachable_inventory_lots[side]
             .checked_add(i64::from(quote.side) * extra).ok_or("desired exposure overflow")?;
         if target.orders.iter().any(|other| other.side == quote.side)
-            || target.orders.len() > 1
+            || target.orders.len() >= 2
         {
             return Err("ordinary target exceeds one quote per side".into());
         }
@@ -319,15 +336,14 @@ impl Decision {
 
 fn order_forecast(input: &KernelInput<'_>, rows: &[kernel::StepRow], index: usize) -> Result<(OrderForecast, u64)> {
     let order = &input.orders[index];
-    let mut probability = Vec::with_capacity(rows.len());
-    let mut lots = Vec::with_capacity(rows.len());
-    let mut markout = Vec::with_capacity(rows.len());
+    let mut rows_with_moments = Vec::with_capacity(rows.len());
+    let mut scratch = MixtureScratch::default();
     let mut calibrated_rows = 0;
     let mut conditional = Vec::new();
     let mut evidence_until_ns = u64::MAX;
     let mark_support = input.mark_support_ticks.sub(Interval::from_integer(i128::from(input.touch.mark_ticks)))?;
     for row in rows.iter().filter(|row| row.probability.upper > 0.0) {
-        let moments = row.fill_moments(index, order.remaining_lots)?;
+        let moments = row.fill_moments(index, order.remaining_lots, &mut scratch)?;
         if let Some(key) = row.fill_key(input, index)? {
             if row.has_calibrated_execution_for(index) {
                 let evidence = input.execution.fill_cell(key, input.now_ns)
@@ -343,17 +359,16 @@ fn order_forecast(input: &KernelInput<'_>, rows: &[kernel::StepRow], index: usiz
         } else if row.has_calibrated_execution_for(index) {
             return Err("calibrated row has no fill key".into());
         }
-        probability.push((row.probability, moments.probability));
-        lots.push((row.probability, moments.lots));
         calibrated_rows += usize::from(row.has_calibrated_execution_for(index));
         let joint = match moments.lot_mark_ticks {
             Some(joint) => joint,
             None => moments.lots.mul(mark_support)?,
         };
-        markout.push((row.probability, joint));
+        rows_with_moments.push((row.probability, [moments.probability, moments.lots, joint]));
     }
-    let expected_lots = conditional_interval_mixture(&lots)?.clamp(0.0, order.remaining_lots as f64)?;
-    let lot_mark_ticks = (calibrated_rows > 0).then(|| conditional_interval_mixture(&markout)).transpose()?;
+    let mut moment = |index: usize| scratch.interval(rows_with_moments.iter().map(|(p, values)| (*p, values[index])));
+    let expected_lots = moment(1)?.clamp(0.0, Interval::from_integer(i128::from(order.remaining_lots)).upper)?;
+    let lot_mark_ticks = (calibrated_rows > 0).then(|| moment(2)).transpose()?;
     let mark_ticks_given_fill = lot_mark_ticks.filter(|_| expected_lots.lower > 0.0)
         .map(|joint| joint.div_positive(expected_lots)?.clamp(mark_support.lower, mark_support.upper)).transpose()?;
     Ok((OrderForecast {
@@ -361,7 +376,7 @@ fn order_forecast(input: &KernelInput<'_>, rows: &[kernel::StepRow], index: usiz
         context: FillContext::new(&input.touch, order, &input.law.features, input.features)?,
         price_ticks: order.price_ticks,
         moments: FillMoments {
-            probability: conditional_interval_mixture(&probability)?.probability()?,
+            probability: moment(0)?.probability()?,
             lots: expected_lots,
             lot_mark_ticks,
         },
@@ -506,7 +521,14 @@ pub(crate) fn quote_candidates_with_work(
         let max_lots = max_lots.min(model.support.maximum_order_lots)
             .min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
         let passive = passive_price_ticks(inputs, side);
-        if passive.is_empty() || max_lots < inputs.contract.minimum_post_lots(*passive.end() * inputs.tick_atoms)? {
+        if passive.is_empty() {
+            continue;
+        }
+        let highest_passive_atoms = passive
+            .end()
+            .checked_mul(inputs.tick_atoms)
+            .ok_or("quote price overflow")?;
+        if max_lots < inputs.contract.minimum_post_lots(highest_passive_atoms)? {
             continue;
         }
         let Some(covered) = covered_price_ticks(inputs, side, &passive) else {
@@ -518,7 +540,10 @@ pub(crate) fn quote_candidates_with_work(
         if covered.is_empty() || *covered.end() < *passive.end() {
             complete = false;
         } else if *covered.start() > *passive.start() {
-            let highest_uncovered = (*covered.start() - 1) * inputs.tick_atoms;
+            let highest_uncovered_tick = covered.start().checked_sub(1).ok_or("uncovered quote tick underflow")?;
+            let highest_uncovered = highest_uncovered_tick
+                .checked_mul(inputs.tick_atoms)
+                .ok_or("quote price overflow")?;
             complete &= max_lots < inputs.contract.minimum_post_lots(highest_uncovered)?;
         }
         complete &= !inputs.identification_only;
@@ -533,28 +558,85 @@ pub(crate) fn quote_candidates_with_work(
             let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
             let minimum = inputs.contract.minimum_post_lots(price_atoms)?;
             let post_upper = if inputs.identification_only { minimum.min(max_lots) } else { max_lots };
-            let post_count = usize::try_from((i128::from(post_upper) - i128::from(minimum) + 1).max(0))
-                .map_err(|_| "candidate enumeration size overflow")?;
-            work.charge(post_count)?;
-            let price_context = if inputs.identification_only || post_count == 0 {
-                None
-            } else {
-                reference_fill_context(inputs, model, side, price, minimum)?
+            if post_upper < minimum { continue; }
+            let legal = |lots: i64| -> Result<bool> {
+                let atoms = lots.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
+                Ok(inputs.contract.limits.check(price_atoms, atoms, false).is_ok())
             };
-            for q in minimum..=post_upper {
-                let atoms = q.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
-                if inputs.contract.limits.check(price_atoms, atoms, false).is_err() {
-                    continue;
+            if inputs.identification_only {
+                work.charge(1)?;
+                if legal(minimum)? {
+                    admit_candidate_batch(work, out.len(), 1)?;
+                    out.push(post_candidate(side, price, minimum, inputs.next_order_id, inputs.next_command_id));
                 }
-                if !inputs.identification_only && !price_context.is_some_and(|mut context| {
-                    context.quote.remaining_lots = q;
-                    reference_fill_supported(model, context, inputs.now_ns)
-                }) {
-                    complete = false;
-                    continue;
+                continue;
+            }
+            let Some(mut context) = reference_fill_context(inputs, model, side, price, minimum)? else {
+                complete &= !legal(post_upper)?;
+                continue;
+            };
+            let mut first = minimum;
+            loop {
+                context.quote.remaining_lots = first;
+                let last = if first == 1 {
+                    1
+                } else {
+                    (i64::MAX >> (first.leading_zeros() - 1)).min(post_upper)
+                };
+                let cells = &model.execution.fill_cells;
+                let search_cost = (usize::BITS - cells.len().leading_zeros()) as usize + 1;
+                let shared = reference_fill_keys(context)
+                    .any(|key| model.execution.shared_fill_cell(key, inputs.now_ns).is_some());
+                work.charge(search_cost.saturating_mul(kernel::ARRIVAL_BOUNDARIES_NS.len() + 1))?;
+                if shared {
+                    // At fixed price, quantity and minimum notional are interval
+                    // constraints on exchange lots. Both endpoints certify the band.
+                    if legal(first)? && legal(last)? && inputs.lot_atoms == inputs.contract.limits.units.lot {
+                        let count = usize::try_from(i128::from(last) - i128::from(first) + 1)
+                            .map_err(|_| "candidate quantity band exceeds addressable memory")?;
+                        work.charge(count)?;
+                        admit_candidate_batch(work, out.len(), count)?;
+                        out.try_reserve(count).map_err(|_| "candidate quantity band allocation failed")?;
+                        out.extend((first..=last).map(|lots| post_candidate(
+                            side, price, lots, inputs.next_order_id, inputs.next_command_id,
+                        )));
+                    } else {
+                        for lots in first..=last {
+                            work.charge(1)?;
+                            if legal(lots)? {
+                                admit_candidate_batch(work, out.len(), 1)?;
+                                out.push(post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id));
+                            }
+                        }
+                    }
+                } else {
+                    work.charge(search_cost)?;
+                    let start = cells.partition_point(|cell| !cell.shared_service && cell.key.context.quote < context.quote);
+                    let mut upper_quote = context.quote;
+                    upper_quote.remaining_lots = last;
+                    let mut previous = first - 1;
+                    for cell in &cells[start..] {
+                        work.charge(1)?;
+                        let quote = cell.key.context.quote;
+                        if cell.shared_service || quote > upper_quote { break; }
+                        let lots = quote.remaining_lots;
+                        if lots == previous || inputs.now_ns >= cell.valid_until_ns { continue; }
+                        let mut sized = context;
+                        sized.quote.remaining_lots = lots;
+                        if cell.key.context != sized || !reference_fill_keys(sized).any(|key| key == cell.key) { continue; }
+                        // At a fixed valid price, lot-aligned quantities up to post_upper
+                        // satisfy the minimum filters monotonically. Check the end of each hole.
+                        if previous < lots - 1 { complete &= !legal(lots - 1)?; }
+                        if legal(lots)? {
+                            admit_candidate_batch(work, out.len(), 1)?;
+                            out.push(post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id));
+                        }
+                        previous = lots;
+                    }
+                    if previous < last { complete &= !legal(last)?; }
                 }
-                admit_candidate_batch(work, out.len(), 1)?;
-                out.push(post_candidate(side, price, q, inputs.next_order_id, inputs.next_command_id));
+                if last == post_upper { break; }
+                first = last + 1;
             }
         }
     }
@@ -595,13 +677,28 @@ fn resting_orders(inputs: &ControlInputs<'_>) -> Result<Vec<KernelOrder>> {
 }
 
 fn command_transition(inputs: &ControlInputs<'_>, candidate: &Candidate) -> Result<CommandTransition> {
-    let requested = |key: OrderKey, side: i8, price: i64, lots: i64| -> Result<KernelOrder> {
-        let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("candidate price overflow")?;
-        let ahead = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms)
-            .ok_or("candidate price has no queue coverage")?;
+    command_transition_with_depth(inputs, candidate, &mut None)
+}
+
+// Only reuse entry depth within a single immutable order-book cut.
+fn command_transition_with_depth(
+    inputs: &ControlInputs<'_>, candidate: &Candidate, last_depth: &mut Option<((i8, i64), Interval)>,
+) -> Result<CommandTransition> {
+    let mut requested = |key: OrderKey, side: i8, price: i64, lots: i64| -> Result<KernelOrder> {
+        let ahead_lots = match *last_depth {
+            Some((geometry, ahead)) if geometry == (side, price) => ahead,
+            _ => {
+                let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("candidate price overflow")?;
+                let ahead = super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms)
+                    .ok_or("candidate price has no queue coverage")?;
+                let bounds = Interval::new(0.0, Interval::from_integer(i128::from(ahead)).upper)?;
+                *last_depth = Some(((side, price), bounds));
+                bounds
+            }
+        };
         Ok(KernelOrder {
             key, side, price_ticks: price, remaining_lots: lots,
-            ahead_lots: Interval::new(0.0, Interval::from_integer(i128::from(ahead)).upper)?,
+            ahead_lots,
             resting_age: RestingAge::Entry,
         })
     };
@@ -684,14 +781,15 @@ pub(crate) fn inventory_reference_rows(
     let waiting = review.waiting_state(lots, waiting_capital, disposal.clone(), constraints, work)?;
     let command_probe = KernelInput { requests: 1.0, ..probe };
     reserve_solver_items::<InventoryState>(work, candidates.len())?;
-    let mut alternatives = Vec::new();
+    let mut alternatives = Vec::with_capacity(candidates.len());
+    let mut last_depth = None;
     // This reference cycle starts without existing orders. The Learner's
     // lattice and quote gates already reserve the real execution obligations.
     for &candidate in candidates {
         let CandidateKind::Post { side, price_ticks, lots: quote_lots } = candidate.kind else {
             return Err("inventory-only reference cycle requires a new quote".into());
         };
-        let command = command_transition(inputs, candidate)?;
+        let command = command_transition_with_depth(inputs, candidate, &mut last_depth)?;
         match kernel::command_inventory_state(
             &command_probe, review, &command, continuation, fee_rounding_scale,
             lattice, disposal.clone(), constraints, work, inputs.contract, forecast.as_deref_mut(),
@@ -751,7 +849,10 @@ pub(crate) fn working_transition(
     let mut selected: Option<(Candidate, Interval)> = None;
     let mut rival_upper = 0.0_f64; // Keep has zero advantage against itself.
     let mut coverage_complete = surface_complete || duplicate;
+    work.charge(slices)?;
+    let origin_score = values.score_at_slices(origin_index, points.clone(), bands.clone(), constraints)?;
     let mut comparison_scratch = InventoryComparisonScratch::default();
+    let mut last_depth = None;
     let mut consider = |kind: CandidateKind, action: Action, work: &mut dyn SolverWork| -> Result<()> {
         let risk_increasing = matches!(action, Action::Post { .. } | Action::Amend { .. });
         let candidate = Candidate {
@@ -766,7 +867,7 @@ pub(crate) fn working_transition(
         if legal(&candidate.plan).is_err() {
             return Ok(());
         }
-        let transition = command_transition(inputs, &candidate)?;
+        let transition = command_transition_with_depth(inputs, &candidate, &mut last_depth)?;
         let changed = match kernel::command_inventory_state(
             &command_probe, review, &transition, continuation, fee_rounding_scale, lattice, disposal.clone(), Some(constraints), work, inputs.contract, None,
         ) {
@@ -777,7 +878,11 @@ pub(crate) fn working_transition(
             }
             Err(reason) => return Err(reason),
         };
-        let advantage = changed.compare_review(&keep, constraints, &mut comparison_scratch, work, |lots, work| {
+        // A tighter interval cannot change the winner or the strongest rival
+        // if its entire upper bound already sits below both cutoffs.
+        let cutoff = selected.as_ref().map_or(0.0, |(_, best)| best.lower.min(rival_upper));
+        let advantage = changed.compare_review_until(&keep, constraints, &mut comparison_scratch, origin_score, work,
+            Some(&|bound| bound.upper <= cutoff), |lots, work| {
             if let Some(&delta) = paired_deltas.get(&lots) {
                 return Ok(delta);
             }
@@ -940,13 +1045,12 @@ fn reference_fill_context(
 }
 
 fn reference_fill_supported(model: &Model, query: FillContext, now_ns: u64) -> bool {
-    let boundaries = kernel::ARRIVAL_BOUNDARIES_NS;
-    (0..=boundaries.len()).any(|arrival_band| {
-        let end_ns = boundaries.get(arrival_band).copied().unwrap_or(u64::MAX);
-        model.execution.fill_cell(super::fill::FillCellKey {
-            context: query, arrival_band, end_ns,
-        }, now_ns).is_some()
-    })
+    reference_fill_keys(query).any(|key| model.execution.fill_cell(key, now_ns).is_some())
+}
+
+fn reference_fill_keys(context: FillContext) -> impl Iterator<Item = super::fill::FillCellKey> {
+    kernel::ARRIVAL_BOUNDARIES_NS.into_iter().chain(std::iter::once(u64::MAX)).enumerate()
+        .map(move |(arrival_band, end_ns)| super::fill::FillCellKey { context, arrival_band, end_ns })
 }
 
 fn live_action_advantage(
@@ -1003,7 +1107,9 @@ fn live_action_advantage(
         .ok_or("live action difference allocation overflow")?)?;
     let mut paired_deltas = std::collections::HashMap::<i64, Interval>::new();
     let mut comparison_scratch = InventoryComparisonScratch::default();
-    let score = action.compare_review(&baseline, constraints, &mut comparison_scratch, &mut work, |successor, work| {
+    work.charge(points.len().saturating_add(bands.len()))?;
+    let origin_score = values.score_at_slices(origin, points.clone(), bands.clone(), constraints)?;
+    let score = action.compare_review(&baseline, constraints, &mut comparison_scratch, origin_score, &mut work, |successor, work| {
         if let Some(&delta) = paired_deltas.get(&successor) {
             return Ok(delta);
         }
@@ -1028,7 +1134,6 @@ pub(crate) fn follow_reference(
     quote_legal: impl Fn(&Plan) -> Result<()>,
 ) -> Result<Decision> {
     use super::snapshot::InventoryDecision;
-    let target = inventory_decision.quote();
     let working = DesiredState::at_cut(inputs);
     let horizon = review_ns.checked_sub(inputs.now_ns).filter(|elapsed| *elapsed > 0)
         .ok_or("published reference review deadline has elapsed")? as f64 / 1e9;
@@ -1094,13 +1199,8 @@ pub(crate) fn follow_reference(
                 post_candidate(target.side, target.price_ticks, target.lots,
                     inputs.next_order_id, inputs.next_command_id)
             }
-            [order, ..] => {
+            [_, ..] => {
                 let Some(transition) = transition else {
-                    if working.orders.len() == 1 && target.is_some_and(|quote| quote.side == order.side
-                        && quote.price_ticks == order.price_ticks && quote.lots == order.remaining_lots)
-                    {
-                        return Ok(());
-                    }
                     return Err("working order requires an applicable published execution transition".into());
                 };
                 let mut candidate = transition.candidate.clone();

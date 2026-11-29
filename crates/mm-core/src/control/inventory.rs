@@ -96,6 +96,7 @@ struct InventoryScoredOutcome {
     signed_fill_lots: (i64, i64),
     score: Interval,
     fill_score: Option<usize>,
+    path_score: Option<Interval>,
 }
 
 /// One public trade executes at one price on one resting side.
@@ -201,6 +202,7 @@ pub(crate) struct InventoryReviewScores {
     row_scores: Vec<Interval>,
     row_ends: Vec<usize>,
     outcomes: Vec<InventoryScoredOutcome>,
+    has_path_score: bool,
     fill_scores: Vec<InventoryFillScore>,
 }
 
@@ -309,6 +311,7 @@ impl InventoryReviewScores {
         for outcome in &self.outcomes {
             outcome.probability.validate()?;
             outcome.score.validate()?;
+            if let Some(path) = outcome.path_score { path.validate()?; }
             if outcome.probability.lower < 0.0 || outcome.probability.upper > 1.0
                 || outcome.signed_fill_lots.0 > outcome.signed_fill_lots.1
                 || outcome.fill_score.is_some_and(|index| index >= self.fill_scores.len())
@@ -327,6 +330,7 @@ impl InventoryReviewScores {
     fn scores_with_continuation(
         &self,
         origin: i64,
+        origin_score: Interval,
         scratch: &mut MixtureScratch,
         scores: &mut Vec<Interval>,
         branches: &mut Vec<(Interval, Interval)>,
@@ -353,7 +357,13 @@ impl InventoryReviewScores {
                 let fill_score = outcome.fill_score.map(|index| &self.fill_scores[index]);
                 let delta = continuation.evaluate(origin, outcome.signed_fill_lots, fill_score,
                     work, continuation_difference)?;
-                let value = if fill_score.is_some() { delta } else { outcome.score.add(delta)? };
+                let paired = if fill_score.is_some() { delta } else { outcome.score.add(delta)? };
+                let value = if let Some(path_score) = outcome.path_score {
+                    // Both bounds describe this outcome relative to the same origin.
+                    let path = path_score.sub(origin_score)?;
+                    paired.clamp(path.lower, path.upper)
+                        .map_err(|_| "Unknown: command path and paired inventory value disagree")?
+                } else { paired };
                 branches.push((outcome.probability, value));
             }
             scores.push(scratch.interval(branches.iter().copied())?);
@@ -440,6 +450,7 @@ pub(crate) struct InventoryReviewOutcome {
     pub probability: Interval,
     pub signed_fill_lots: (i64, i64),
     pub reward: ValueVector,
+    pub path_score: Option<Interval>,
 }
 
 pub(crate) struct InventoryReviewRow {
@@ -465,11 +476,11 @@ impl InventoryState {
         work.charge(row_scores.len())?;
         let row_ends = (1..=row_scores.len()).collect();
         let outcomes = row_scores.iter().map(|&score| InventoryScoredOutcome {
-            probability: Interval::point(1.0), signed_fill_lots: (0, 0), score, fill_score: None,
+            probability: Interval::point(1.0), signed_fill_lots: (0, 0), score, fill_score: None, path_score: None,
         }).collect();
         let review = InventoryReviewScores {
             weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
-            law: Arc::clone(law), row_scores, row_ends, outcomes, fill_scores: Vec::new(),
+            law: Arc::clone(law), row_scores, row_ends, outcomes, has_path_score: false, fill_scores: Vec::new(),
         };
         review.validate()?;
         self.rate = InventoryRate::ReviewedVector { value: self.rate.vector()?.clone(), review };
@@ -519,6 +530,7 @@ impl InventoryState {
             let mut row_ends = Vec::with_capacity(rows.len());
             let mut outcomes = Vec::with_capacity(outcome_count);
             let mut fill_scores = Vec::with_capacity(fill_score_count);
+            let mut has_path_score = false;
             let mut branches = Vec::new();
             for row in rows {
                 branches.clear();
@@ -532,9 +544,10 @@ impl InventoryState {
                 } else { None };
                 for outcome in &row.outcomes {
                     let score = constraints.score(&outcome.reward)?;
+                    has_path_score |= outcome.probability.upper > 0.0 && outcome.path_score.is_some();
                     branches.push((outcome.probability, score));
                     outcomes.push(InventoryScoredOutcome {
-                        probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score,
+                        probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score, path_score: outcome.path_score,
                     });
                 }
                 scores.push(scratch.interval(branches.iter().copied())?);
@@ -544,7 +557,7 @@ impl InventoryState {
                 value: scratch.interval(law.probabilities.iter().copied().zip(scores.iter().copied()))?.mul(reviews_per_second)?,
                 review: InventoryReviewScores {
                     weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
-                    law: Arc::clone(law), row_scores: scores, row_ends, outcomes, fill_scores,
+                    law: Arc::clone(law), row_scores: scores, row_ends, outcomes, has_path_score, fill_scores,
                 },
             }
         } else {
@@ -739,6 +752,9 @@ impl InventoryState {
             }
             for outcome in &review.outcomes {
                 if outcome.probability.upper == 0.0 { continue }
+                if outcome.path_score.is_some() {
+                    units = units.checked_add(3).ok_or("inventory comparison work overflow")?;
+                }
                 let width = i128::from(outcome.signed_fill_lots.1) - i128::from(outcome.signed_fill_lots.0) + 1;
                 let width = usize::try_from(width).map_err(|_| "inventory outcome support exceeds work budget")?;
                 // Include scalar reward evaluation at each leaf when the
@@ -786,7 +802,7 @@ impl InventoryState {
     }
 
     fn joint_advantage_rate(
-        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch,
+        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch, origin_score: Interval,
         work: &mut dyn SolverWork,
         mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
@@ -802,9 +818,9 @@ impl InventoryState {
         // Origin, continuation values and shadow prices may change between
         // comparisons. Retain capacity while discarding prior tile values.
         scratch.continuation.reset(first_fill, work)?;
-        left.scores_with_continuation(self.lots, &mut scratch.mixture, &mut scratch.left_scores,
+        left.scores_with_continuation(self.lots, origin_score, &mut scratch.mixture, &mut scratch.left_scores,
             &mut scratch.branches, &mut scratch.continuation, work, &mut continuation_difference)?;
-        right.scores_with_continuation(self.lots, &mut scratch.mixture, &mut scratch.right_scores,
+        right.scores_with_continuation(self.lots, origin_score, &mut scratch.mixture, &mut scratch.right_scores,
             &mut scratch.branches, &mut scratch.continuation, work, &mut continuation_difference)?;
         scratch.mixture.difference(left.law.probabilities.iter().copied()
             .zip(scratch.left_scores.iter().copied().zip(scratch.right_scores.iter().copied()))
@@ -812,30 +828,61 @@ impl InventoryState {
     }
 
     pub(super) fn compare_review(
-        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch,
+        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch, origin_score: Interval,
         work: &mut dyn SolverWork,
+        continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
+    ) -> Result<Interval> {
+        self.compare_review_until(incumbent, constraints, scratch, origin_score, work, None, continuation_difference)
+    }
+
+    pub(super) fn compare_review_until(
+        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch, origin_score: Interval,
+        work: &mut dyn SolverWork, sufficient: Option<&dyn Fn(Interval) -> bool>,
         mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
+        if self.lots != incumbent.lots {
+            return Err("inventory comparison requires a common origin".into());
+        }
+        if let Some(sufficient) = sufficient
+            && self.common_review(incumbent, constraints).is_some()
+        {
+            let units = self.jumps.len().checked_add(incumbent.jumps.len())
+                .and_then(|n| n.checked_add(1)).ok_or("inventory comparison work overflow")?;
+            work.charge(units)?;
+            let flow = self.rate.score(constraints)?.sub(incumbent.rate.score(constraints)?)?;
+            let bound = self.advantage_with_flow(incumbent, flow, |target| continuation_difference(target, work))?;
+            if sufficient(bound) {
+                return Ok(bound);
+            }
+        }
         self.prepare_comparison(incumbent, work)?;
         let coarse = self.advantage_rate_paired(incumbent, constraints, &mut scratch.mixture,
             |target| continuation_difference(target, work))?;
-        self.refine_joint_comparison(incumbent, constraints, scratch, coarse, work, continuation_difference)
+        if sufficient.is_some_and(|enough| enough(coarse)) {
+            return Ok(coarse);
+        }
+        self.refine_joint_comparison(incumbent, constraints, scratch, origin_score, coarse, work, continuation_difference)
     }
 
     fn refine_joint_comparison(
-        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch,
+        &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch, origin_score: Interval,
         coarse: Interval, work: &mut dyn SolverWork,
         mut continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
-        if !coarse.contains(0.0) || (self.jumps.is_empty() && incumbent.jumps.is_empty())
+        if !coarse.contains(0.0) || !self.has_continuation_uncertainty(incumbent)
             || !self.prepare_joint_comparison(incumbent, constraints,
                 scratch.continuation.tiles.capacity(), work)?
         {
             return Ok(coarse);
         }
-        let joint = self.joint_advantage_rate(incumbent, constraints, scratch,
+        let joint = self.joint_advantage_rate(incumbent, constraints, scratch, origin_score,
             work, &mut continuation_difference)?;
         coarse.clamp(joint.lower, joint.upper)
+    }
+
+    fn has_continuation_uncertainty(&self, other: &Self) -> bool {
+        [self, other].iter().any(|state| !state.jumps.is_empty()
+            || state.rate.review().is_some_and(|review| review.has_path_score))
     }
 
     pub(super) fn advantage_rate_paired(
@@ -1478,15 +1525,26 @@ impl InventoryPolicy {
                 (choices.len(), std::mem::size_of::<Interval>()),
             ])?;
             let mut paired_deltas = HashMap::<i64, Interval>::new();
-            let mut compare = |left: &InventoryState, right: &InventoryState, work: &mut dyn SolverWork| {
+            let mut compare = |left: &InventoryState, right: &InventoryState, best_lower: Option<f64>, work: &mut dyn SolverWork| {
                 let work_units = left.jumps.len().checked_add(right.jumps.len())
                     .and_then(|count| count.checked_add(1)).ok_or("inventory work overflow")?;
+                if let Some(cutoff) = best_lower
+                    && left.common_review(right, constraints).is_some()
+                {
+                    charge(work, work_units)?;
+                    let flow = left.rate.score(constraints)?.sub(right.rate.score(constraints)?)?;
+                    let bound = left.advantage_with_flow(right, flow,
+                        |lots| value_at(lots, work)?.sub(origin))?;
+                    if bound.upper <= cutoff {
+                        return Ok(bound);
+                    }
+                }
                 left.prepare_comparison(right, work)?;
                 let flow = left.paired_flow_difference(right, constraints, &mut comparison_scratch.mixture)?;
                 let coarse = left.advantage_with_flow(right, flow,
                     |lots| value_at(lots, work)?.sub(origin))?;
                 let refine_cost = work_units.saturating_mul(slices.saturating_add(1));
-                if !coarse.contains(0.0) || (left.jumps.is_empty() && right.jumps.is_empty())
+                if !coarse.contains(0.0) || !left.has_continuation_uncertainty(right)
                     || refine_cost > work.remaining()
                 {
                     return Ok(coarse);
@@ -1507,7 +1565,7 @@ impl InventoryPolicy {
                 let paired = left.advantage_with_flow(right, flow,
                     |target| continuation_difference(target, work))?;
                 let refined = coarse.clamp(paired.lower, paired.upper)?;
-                left.refine_joint_comparison(right, constraints, &mut comparison_scratch,
+                left.refine_joint_comparison(right, constraints, &mut comparison_scratch, origin,
                     refined, work, continuation_difference)
             };
             let mut best = None;
@@ -1518,7 +1576,7 @@ impl InventoryPolicy {
                     return Err("reference action changes inventory or terminal disposal contract".into());
                 }
                 choice.validate_in(&self.states)?;
-                let candidate = compare(choice, incumbent, work)?;
+                let candidate = compare(choice, incumbent, Some(best_lower), work)?;
                 possibly_positive[index] |= candidate.upper > 0.0;
                 if candidate.lower > best_lower {
                     best_lower = candidate.lower;
@@ -1535,7 +1593,7 @@ impl InventoryPolicy {
                     if separated.lower > 0.0 || separated.upper < 0.0 {
                         return Ok(separated);
                     }
-                    compare(&choices[winner], &choices[rival], work)
+                    compare(&choices[winner], &choices[rival], None, work)
                 };
                 for rival in 0..choices.len() {
                     if rival != winner && advantages[rival].lower > 0.0
@@ -1586,11 +1644,13 @@ impl InventoryPolicy {
             if choices.is_empty() {
                 continue;
             }
+            work.charge(slices)?;
+            let origin_score = values.score_at_slices(index, points.clone(), bands.clone(), constraints)?;
             let waiting = replaced[index].as_ref().map_or(&self.states[index], |(_, waiting)| waiting);
             reserve_solver_items::<[(i64, Interval); 4]>(work, self.states.len())?;
             let mut paired_deltas = HashMap::<i64, Interval>::new();
-            let mut compare = |left: &InventoryState, right: &InventoryState, work: &mut dyn SolverWork| {
-                left.compare_review(right, constraints, &mut comparison_scratch, work, |target, work| {
+            let mut compare = |left: &InventoryState, right: &InventoryState, sufficient: Option<&dyn Fn(Interval) -> bool>, work: &mut dyn SolverWork| {
+                left.compare_review_until(right, constraints, &mut comparison_scratch, origin_score, work, sufficient, |target, work| {
                     if let Some(&delta) = paired_deltas.get(&target) {
                         return Ok(delta);
                     }
@@ -1603,31 +1663,38 @@ impl InventoryPolicy {
                     Ok(delta)
                 })
             };
-            for choice in choices {
-                possibly_positive[index] |= compare(choice, waiting, work)?.upper > 0.0;
-            }
-            let Some((winner, _)) = &replaced[index] else { continue };
+            let Some((winner, _)) = &replaced[index] else {
+                for choice in choices {
+                    if compare(choice, waiting, Some(&|bound| bound.upper <= 0.0), work)?.upper > 0.0 {
+                        possibly_positive[index] = true;
+                        break;
+                    }
+                }
+                continue;
+            };
             let selected = &choices[*winner];
-            let improvement = compare(selected, waiting, work)?;
+            let improvement = compare(selected, waiting, None, work)?;
             if improvement.lower <= 0.0 {
                 return Err("Unknown: selected reference lacks positive advantage under final inventory values".into());
             }
-            let mut margin = Some(improvement);
+            possibly_positive[index] = true;
+            let mut margin = improvement;
             for (rival, choice) in choices.iter().enumerate() {
                 if rival == *winner {
                     continue;
                 }
-                let gap = compare(selected, choice, work)?;
+                let sufficient = |bound: Interval| bound.lower >= margin.upper || bound.upper <= 0.0;
+                let gap = compare(selected, choice, Some(&sufficient), work)?;
                 if gap.lower <= 0.0 {
-                    margin = None;
+                    margin = gap;
                     break;
                 }
-                margin = margin.map(|prior| prior.min(gap));
+                margin = margin.min(gap);
             }
             if let Some(quote) = &mut self.states[index].reference_action {
                 quote.inventory_lots = selected.lots;
                 quote.improvement_per_second = improvement;
-                quote.ranking_margin_per_second = margin;
+                quote.ranking_margin_per_second = (margin.lower > 0.0).then_some(margin);
             }
         }
         Ok((self, values, possibly_positive))
@@ -1897,6 +1964,16 @@ impl InventoryValues {
         Ok((first..last, first_band..last_band))
     }
 
+    pub(super) fn score_at_slices(&self, index: usize, points: Range<usize>, bands: Range<usize>,
+        constraints: &OperatingConstraints) -> Result<Interval> {
+        let mut score: Option<Interval> = None;
+        for slice in self.points[points].iter().chain(&self.bands[bands]) {
+            let value = constraints.score(&slice[index])?;
+            score = Some(score.map_or(value, |previous| previous.hull(value)));
+        }
+        score.ok_or_else(|| "Unknown: inventory query has no time coverage".into())
+    }
+
     /// Form differences within each shared time slice before taking its hull.
     /// Adjacent and longer jumps use the published values directly.
     pub(super) fn paired_score_difference(
@@ -1956,6 +2033,7 @@ mod tests {
                     signed_fill_lots,
                     probability: Interval::new(lower, upper)?,
                     reward: ValueVector::zero(),
+                    path_score: None,
                 })
             }).collect::<Result<Vec<_>>>()?;
         for change in -1..=3 {
