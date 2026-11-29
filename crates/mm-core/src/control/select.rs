@@ -730,10 +730,10 @@ pub(crate) fn inventory_reference_rows(
         features: &inputs.features,
         inventory_lots: lots,
         touch: inputs.touch.clone(),
-        // Confirmed resting orders remain executable at every hypothetical
-        // inventory coordinate and therefore belong in both the waiting and
-        // candidate reference transition rows.
-        orders: resting_orders(inputs)?,
+        // Inventory continuation is the no-resting-order reference baseline.
+        // Actual orders are valued separately by LocalContinuation so their
+        // residual value is not counted again in H(q).
+        orders: Vec::new(),
         horizon_seconds,
         funding_at_horizon: None,
         money_per_lot_tick: inputs.money_per_lot_tick,

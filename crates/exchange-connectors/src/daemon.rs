@@ -1947,6 +1947,7 @@ pub(crate) fn run_stoppable(
         std::sync::mpsc::Receiver<Result<mm_core::engine::CheckpointFile>>,
         Instant,
         std::time::Duration,
+        Option<std::fs::File>,
     )> = None;
     if decision_shadow && lifecycle.is_some() && engine.state().model.is_none() {
         runlog.emit(
@@ -2602,6 +2603,8 @@ pub(crate) fn run_stoppable(
             // A due checkpoint ends the batch early, so checkpoints follow
             // the record count however the ingress is batched.
             let mut checkpoint_cut = false;
+            let mut checkpoint_slot = None;
+            let mut checkpoint_contended = false;
             // A batch is also bounded in time: the turn's clock sample, the
             // driver tick and the deadlines must not wait for a full batch of
             // slow records, and a long drain would read as a stalled process.
@@ -2611,8 +2614,26 @@ pub(crate) fn run_stoppable(
                 // Not while one is still being written: the next begins when
                 // that one has finished, and ingress is not held for it.
                 if checkpoint_job.is_none() && engine.checkpoint_due() {
-                    checkpoint_cut = true;
-                    break;
+                    if engine.checkpoint_requires_priority() {
+                        checkpoint_cut = true;
+                        break;
+                    }
+                    if !checkpoint_contended {
+                        match crate::model_lifecycle::try_background_work(&config.core_wal) {
+                            Ok(Some(slot)) => {
+                                checkpoint_slot = Some(slot);
+                                checkpoint_cut = true;
+                                break;
+                            }
+                            Ok(None) => checkpoint_contended = true,
+                            Err(reason) => {
+                                runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                                    .wal_seq(engine.state().sequence).detail(&reason));
+                                checkpoint_cut = true;
+                                break;
+                            }
+                        }
+                    }
                 }
                 if drained > 0 && draining.elapsed() >= MAXIMUM_DRAIN {
                     drain_cut = true;
@@ -2968,7 +2989,7 @@ pub(crate) fn run_stoppable(
             latency.record_since(Stage::WalCommit, committing);
             // An order write not yet at its socket is checked once against
             // what this batch committed; a record alone never revokes it.
-            if !admission_flushing && checkpoint_job.is_none() && engine.checkpoint_due() {
+            if !admission_flushing && checkpoint_cut {
                 let started = Instant::now();
                 // Retiring a WAL segment must not erase unexported evidence.
                 // The writer makes the journal durable and takes the state;
@@ -2980,13 +3001,14 @@ pub(crate) fn run_stoppable(
                     std::thread::Builder::new()
                         .name("core-checkpoint".into())
                         .spawn(move || {
+                            crate::model_lifecycle::lower_priority();
                             let _ = sender.send(work.write());
                         })
                         .map(|_| receiver)
                         .map_err(|e| format!("checkpoint thread: {e}"))
                 });
                 match spawned {
-                    Ok(receiver) => checkpoint_job = Some((receiver, started, started.elapsed())),
+                    Ok(receiver) => checkpoint_job = Some((receiver, started, started.elapsed(), checkpoint_slot)),
                     // A missing checkpoint only leaves the WAL to grow toward
                     // its budget; a failed commit has poisoned the journal
                     // and the next durable record stops the service.
@@ -3003,7 +3025,7 @@ pub(crate) fn run_stoppable(
             let written = if admission_flushing {
                 None
             } else {
-                checkpoint_job.as_ref().and_then(|(receiver, _, _)| {
+                checkpoint_job.as_ref().and_then(|(receiver, _, _, _)| {
                     match receiver.try_recv() {
                         Ok(result) => Some(result),
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -3018,7 +3040,7 @@ pub(crate) fn run_stoppable(
             // the written checkpoint would never be completed (nothing
             // pruned, nothing archived).
             if let Some(result) = written
-                && let Some((_, started, begin)) = checkpoint_job.take()
+                && let Some((_, started, begin, _slot)) = checkpoint_job.take()
             {
                 let finishing = Instant::now();
                 let mut watermarks = None;

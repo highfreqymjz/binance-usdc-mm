@@ -176,14 +176,18 @@ pub(crate) fn lower_priority() {
     }
 }
 
-// Routine checkpoint encoding shares the slot with expensive numerical work.
-// WAL consumption and required durable checkpoints never wait for the slot.
-static LEARNER_NUMERICAL_WORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-fn try_learner_work() -> Result<Option<std::sync::MutexGuard<'static, ()>>> {
-    match LEARNER_NUMERICAL_WORK.try_lock() {
-        Ok(slot) => Ok(Some(slot)),
-        Err(std::sync::TryLockError::WouldBlock) => Ok(None),
-        Err(std::sync::TryLockError::Poisoned(_)) => Err("Learner numerical work lock poisoned".into()),
+/// One routine background job per WAL directory, across Trader and Learner.
+/// Opening the stable directory for each attempt gives independent flock
+/// handles and works with the Learner's read-only mount.
+pub(crate) fn try_background_work(wal: &Path) -> Result<Option<std::fs::File>> {
+    let directory = wal.parent().filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let slot = std::fs::File::open(directory)
+        .map_err(|error| format!("background work directory {}: {error}", directory.display()))?;
+    match slot.try_lock() {
+        Ok(()) => Ok(Some(slot)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(format!("background work lock: {error}")),
     }
 }
 static LEARNER_DECODED_EVENTS: std::sync::LazyLock<mm_core::engine::DecodedWalEvents> =

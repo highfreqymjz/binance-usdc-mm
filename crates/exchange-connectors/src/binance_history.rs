@@ -32,7 +32,7 @@ pub struct FundingPager {
     /// Identities at `next_start_ms`, the only rows that can overlap the
     /// following inclusive page. Retaining the whole interval would make a
     /// bounded page cursor consume memory in proportion to history length.
-    boundary: BTreeMap<String, String>,
+    boundary: BTreeMap<(u64, String), String>,
 }
 
 impl FundingPager {
@@ -118,7 +118,7 @@ impl FundingPager {
             if row["markPrice"].as_str().is_none() {
                 return Err("missing funding markPrice".into());
             }
-            let identity = format!("{}:{}:{}", self.symbol, funding_time, rate_type);
+            let identity = (funding_time, rate_type.to_owned());
             let digest = hash(
                 serde_json::to_string(row)
                     .map_err(|error| error.to_string())?
@@ -155,8 +155,7 @@ impl FundingPager {
             next.next_start_ms = last_time;
             next.boundary = page_identities
                 .into_iter()
-                .filter(|(identity, _)| identity.split(':').nth(1)
-                    .and_then(|time| time.parse::<u64>().ok()) == Some(last_time))
+                .filter(|((funding_time, _), _)| *funding_time == last_time)
                 .collect();
         }
         *self = next;

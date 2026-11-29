@@ -6980,12 +6980,18 @@ impl Engine {
     pub fn checkpoint_due(&self) -> bool {
         self.checkpoints.is_some_and(|policy| {
             let (next, _) = self.journal.head();
-            let operating_close_reached = self.state.operating_ledger.closing.as_ref()
-                .and_then(|close| close.wal_anchor.as_ref())
-                .is_some_and(|anchor| anchor.sequence >= self.since.0);
-            operating_close_reached || next.saturating_sub(self.since.0) >= policy.every_records
+            self.operating_close_checkpoint_due() || next.saturating_sub(self.since.0) >= policy.every_records
                 || self.journal.appended_bytes().saturating_sub(self.since.1) >= policy.every_bytes
         })
+    }
+    fn operating_close_checkpoint_due(&self) -> bool {
+        self.state.operating_ledger.closing.as_ref()
+            .and_then(|close| close.wal_anchor.as_ref())
+            .is_some_and(|anchor| anchor.sequence >= self.since.0)
+    }
+    /// These checkpoints must proceed even while routine maintenance holds its slot.
+    pub fn checkpoint_requires_priority(&self) -> bool {
+        self.operating_close_checkpoint_due() || self.journal.risk_headroom_exhausted()
     }
     /// The single writer's part of starting a checkpoint: every accepted
     /// record is made durable and the state at the chain head is shared.

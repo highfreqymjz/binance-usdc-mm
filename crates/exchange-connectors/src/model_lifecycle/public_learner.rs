@@ -1874,6 +1874,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             && sells >= 2
             && buys + sells >= 8
             && let Some((sequence, hash)) = current.position.as_ref().map(|p| (p.0, p.1))
+            && let Some(slot) = super::try_background_work(&config.core_wal)?
         {
             let training_position = current
                 .wal_position
@@ -1898,8 +1899,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     .name("public-market-fit".into())
                     .spawn(move || {
                         lower_priority();
-                        let _slot = super::LEARNER_NUMERICAL_WORK.lock()
-                            .map_err(|_| "Learner numerical work lock poisoned")?;
+                        let _slot = slot;
                         fit(
                             &policy,
                             &contract,
@@ -2003,7 +2003,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 position.checkpoint_due_after(saved, checkpoint_bytes)
             })));
         if required_save || (checkpoint_pending && saved_at.elapsed() >= poll) {
-            let slot = super::try_learner_work()?;
+            let slot = if required_save { None } else { super::try_background_work(&config.core_wal)? };
             if required_save || slot.is_some() {
                 current.save(directory, &checkpoint, &contract)?;
                 checkpoint_pending = false;

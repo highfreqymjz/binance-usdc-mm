@@ -2692,9 +2692,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                                     || now_ns >= previous.valid_until_ns))
                     });
                     let solve_slot = if refresh && m.evidence_covered_by(&evidence_through) {
-                        match super::LEARNER_NUMERICAL_WORK.try_lock() {
-                            Ok(slot) => Some(slot),
-                            Err(std::sync::TryLockError::WouldBlock) => {
+                        match super::try_background_work(&config.core_wal)? {
+                            Some(slot) => Some(slot),
+                            None => {
                                 if last_snapshot.is_some_and(|previous| {
                                     previous.eligibility != eligibility
                                         || previous.constraints != constraints
@@ -2706,9 +2706,6 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                                     snapshot = None;
                                 }
                                 None
-                            }
-                            Err(std::sync::TryLockError::Poisoned(_)) => {
-                                return Err("Learner numerical work lock poisoned".into());
                             }
                         }
                     } else {
@@ -2803,7 +2800,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         let settled = current_progress == previous_progress;
         let required_save = saved_sequence == 0 || wal_budget_reached;
         if current_progress != saved_progress && (required_save || settled) {
-            let slot = super::try_learner_work()?;
+            let slot = if required_save { None } else { super::try_background_work(&config.core_wal)? };
             if required_save || slot.is_some() {
                 current.save(directory, &contract)?;
                 saved_progress = current_progress;
