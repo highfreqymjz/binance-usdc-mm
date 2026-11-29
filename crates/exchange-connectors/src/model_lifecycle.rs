@@ -455,10 +455,6 @@ impl Lifecycle {
                 if engine.state().model.as_ref().is_some_and(|installed| {
                     model.market.shares_memory_basis(&installed.market)
                 }) {
-                    if engine.state().awaits_local_operating_publication(model, current_snapshot, now_ns) {
-                        self.status.refusal = Some("qualified replacement awaits local operating evidence".into());
-                        return Ok(());
-                    }
                     let path = self.directory.join(format!(
                         "model-{:06}-{model_sha256}.json",
                         engine.state().model_epoch + 1

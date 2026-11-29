@@ -332,7 +332,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v25", policy, binding))
+    fingerprint(&("control-learner-v26", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -1155,6 +1155,8 @@ struct AttemptOrigin {
     market_parameters_sha256: Option<String>,
     ticker: mm_core::facts::Ticker,
     #[serde(deserialize_with = "Option::deserialize")]
+    mark_atoms: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     external_touch: Option<Touch>,
 }
 
@@ -1455,17 +1457,16 @@ struct AttemptEvidenceWindow<'a> {
 }
 
 impl AttemptPublicSample {
-    fn review_mark_change_ticks(&self, units: &mm_core::rules::Units) -> Option<i64> {
-        let origin_ticks = self.origin.external_touch.as_ref()?.mark_ticks;
-        let review_ticks = self.review_mark_atoms?.checked_div(units.tick)?;
-        review_ticks.checked_sub(origin_ticks)
+    fn review_mark_change_atoms(&self) -> Option<i64> {
+        self.review_mark_atoms?.checked_sub(self.origin.mark_atoms?)
     }
 
     fn observed_fill_mark(&self, lots: i64, units: &mm_core::rules::Units) -> Option<f64> {
         if lots == 0 {
             return Some(0.0);
         }
-        Some(lots as f64 * self.review_mark_change_ticks(units)? as f64)
+        if units.tick <= 0 { return None; }
+        Some(lots as f64 * self.review_mark_change_atoms()? as f64 / units.tick as f64)
     }
 
     fn enrich_executions(&mut self, state: &State) -> bool {
@@ -1603,7 +1604,7 @@ impl AttemptPublicSample {
         if !terminal && key.operation == CommandOperation::Cancel && result.outcome == ReceiptOutcome::Accepted {
             return None;
         }
-        let mark_direction = self.review_mark_change_ticks(units)?.signum() as i8;
+        let mark_direction = self.review_mark_change_atoms()?.signum() as i8;
         Some(CommandFillShape { lots, terminal, amended_generation, prior_generation_lots, mark_direction })
     }
 
@@ -2113,6 +2114,7 @@ impl AttemptPublicEvidence {
                     command_fill_forecast,
                     market_parameters_sha256: before.model.as_ref().map(|model| model.market.parameters_sha256.clone()),
                     ticker: ticker.clone(),
+                    mark_atoms: before.official_mark.as_ref().map(|mark| mark.price_atoms),
                     external_touch,
                 },
             });
@@ -2863,7 +2865,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
         0 => config.core_wal_reserves().0.max(config.maximum_record_bytes as u64),
         bytes => bytes,
     };
-    let mut last_publication = read_publication(&directory.join(PUBLICATION_FILE)).ok().flatten().map(Arc::new);
+    let mut last_publication = read_publication(&directory.join(PUBLICATION_FILE))?.map(Arc::new);
     let mut model: Option<(Model, String)> = None;
     let mut execution_evaluated_cut = None;
     loop {
@@ -3031,15 +3033,14 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             let same_model = previous.filter(|publication| publication.model_sha256 == *sha);
             let last_snapshot = same_model.and_then(|publication| publication.snapshot.as_ref());
             let mut snapshot = last_snapshot.cloned();
-            if let Some((authorization, (seq, hash, state), continuation)) = authorization
-                .zip(current.position.as_ref())
-                .and_then(|(authorization, cut)| {
-                    let continuation = previous.and_then(|publication| publication.snapshot.as_ref())
-                        .filter(|snapshot| snapshot.authorization_sha256 == authorization_sha256)
-                        .map(|snapshot| &snapshot.continuation)
-                        .filter(|value| value.applies(&m.market.parameters_sha256, m.expires_ns, cut.2.clock_ns))?;
-                    Some((authorization, cut, continuation))
-                })
+            let operating = authorization.zip(current.position.as_ref()).and_then(|(authorization, cut)| {
+                let continuation = previous.and_then(|publication| publication.snapshot.as_ref())
+                    .filter(|snapshot| snapshot.authorization_sha256 == authorization_sha256)
+                    .map(|snapshot| &snapshot.continuation)
+                    .filter(|value| value.applies(&m.market.parameters_sha256, m.expires_ns, cut.2.clock_ns))?;
+                Some((authorization, cut, continuation))
+            });
+            if let Some((authorization, (seq, hash, state), continuation)) = operating
             {
                 let now_ns = state.clock_ns;
                 let evidence_through = Watermark {
@@ -3099,11 +3100,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         }) {
                             Ok(values) => Some(values),
                             Err(reason) => {
-                                // A deferred rebuild may retain an applicable publication.
-                                // Funding and live lattice coverage are rechecked below.
-                                if !reason.starts_with("inventory refinement deferred:") {
-                                    snapshot = None;
-                                }
+                                snapshot = None;
                                 current.last_refusal = Some(format!("inventory continuation: {reason}"));
                                 None
                             }
@@ -3155,7 +3152,12 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             } else {
                 snapshot = None;
                 if authorization.is_some() {
-                    current.last_refusal = Some("Unknown: no local continuation publication covers the current model and operating cut".into());
+                    let reason = if current.position.is_none() {
+                        "Unknown: no committed account cut for inventory continuation"
+                    } else {
+                        "Unknown: no certified inventory continuation for the current market, authorization, and account cut"
+                    };
+                    current.last_refusal = Some(reason.into());
                 }
             }
             if same_model.is_none() || snapshot.as_ref() != last_snapshot {

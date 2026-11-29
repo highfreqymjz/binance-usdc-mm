@@ -196,6 +196,37 @@ impl OrderedMixture {
 }
 
 impl MixtureScratch {
+    /// Subtract conditional values before optimizing their common public law.
+    pub(super) fn difference<I>(&mut self, branches: I) -> Result<Interval>
+    where
+        I: Iterator<Item = (Interval, Interval, Interval)> + Clone,
+    {
+        validate_mixture_mass_iter(branches.clone().map(|(p, left, _)| (p, left)))?;
+        let count = branches.clone().count();
+        let mut support: Option<Interval> = None;
+        self.endpoints.clear();
+        self.endpoints.reserve_exact(count);
+        self.suffix_mass.reserve_exact(count.saturating_sub(self.suffix_mass.len()));
+        for (probability, left, right) in branches.clone() {
+            let difference = left.sub(right)?;
+            if probability.upper > 0.0 {
+                support = Some(support.map_or(difference, |prior| prior.hull(difference)));
+                self.endpoints.push((probability, difference.lower));
+            }
+        }
+        let support = support.ok_or("conditional mixture has no supported outcome")?;
+        self.suffix_mass.resize(self.endpoints.len(), 0.0);
+        let lower = minimum_mixture(&mut self.endpoints, &mut self.suffix_mass)?;
+        self.endpoints.clear();
+        for (probability, left, right) in branches {
+            if probability.upper > 0.0 {
+                self.endpoints.push((probability, -left.sub(right)?.upper));
+            }
+        }
+        let upper = -minimum_mixture(&mut self.endpoints, &mut self.suffix_mass)?;
+        Interval::new(lower.max(support.lower), upper.min(support.upper))
+    }
+
     pub(super) fn interval<I>(&mut self, branches: I) -> Result<Interval>
     where
         I: Iterator<Item = (Interval, Interval)> + Clone,

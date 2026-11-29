@@ -4,7 +4,7 @@
 use super::execution::OrderBelief;
 use super::fill::{ConditionalFillForecast, FillContext, FillMoments, OrderForecast};
 use super::interval::Interval;
-use super::inventory::{SolverWork, reserve_solver_items, reserve_solver_buffers, InventoryState, InventoryValues, ReferenceQuote};
+use super::inventory::{SolverWork, reserve_solver_items, reserve_solver_buffers, InventoryComparisonScratch, InventoryState, InventoryValues, ReferenceQuote};
 use super::kernel::{self, CommandTransition, KernelInput, KernelOrder, RestingAge};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
@@ -46,7 +46,7 @@ pub struct ControlInputs<'a> {
     /// Venue requests still admissible for economic commands at the cut.
     pub request_headroom: u32,
     /// Seconds until the next Funding settlement, if known.
-    pub funding_in_seconds: Option<f64>,
+    pub funding_in_seconds: f64,
     pub seconds_to_expiry: f64,
     pub next_order_id: u64,
     pub next_command_id: u64,
@@ -683,7 +683,7 @@ pub(crate) fn inventory_reference_rows(
         *review = Some(kernel::InventoryReviewKernel::new(&probe, work)?);
     }
     let review = review.as_mut().ok_or("reference market review unavailable")?;
-    let waiting = review.waiting_state(lots, waiting_capital, disposal.clone(), work)?;
+    let waiting = review.waiting_state(lots, waiting_capital, disposal.clone(), constraints, work)?;
     let command_probe = KernelInput { capital_money: command_capital_upper, requests: 1.0, ..probe };
     reserve_solver_items::<InventoryState>(work, candidates.len())?;
     let mut alternatives = Vec::new();
@@ -733,7 +733,7 @@ pub(crate) fn working_transition(
     legal: impl Fn(&Plan) -> Result<()>,
 ) -> Result<Option<(Candidate, Interval)>> {
     if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty() || inputs.request_headroom == 0
-        || inputs.funding_in_seconds.is_some_and(|seconds| seconds <= horizon)
+        || inputs.funding_in_seconds <= horizon
     {
         return Ok(None);
     }
@@ -797,6 +797,7 @@ pub(crate) fn working_transition(
         .ok_or("working transition difference allocation overflow")?)?;
     let mut paired_deltas = std::collections::HashMap::<i64, Interval>::new();
     let mut selected: Option<(Candidate, Interval)> = None;
+    let mut comparison_scratch = InventoryComparisonScratch::default();
     for (kind, action, risk_increasing) in candidates {
         let candidate = Candidate {
             label: match action {
@@ -818,10 +819,7 @@ pub(crate) fn working_transition(
             Err(reason) if reason.starts_with("Unknown:") => continue,
             Err(reason) => return Err(reason),
         };
-        // Each generator has at most one jump to another lattice coordinate.
-        work.charge(values.lots().len().checked_mul(2)
-            .ok_or("working transition comparison work overflow")?)?;
-        let advantage = changed.advantage_rate_paired(&keep, constraints, |lots| {
+        let advantage = changed.compare_review(&keep, constraints, &mut comparison_scratch, work, |lots, work| {
             if let Some(&delta) = paired_deltas.get(&lots) {
                 return Ok(delta);
             }
@@ -992,11 +990,20 @@ fn live_action_advantage(
             .ok_or("Unknown: live Post lacks covered execution outcomes")?;
         (waiting, action)
     };
-    action.advantage_rate_paired(&baseline, constraints, |successor| {
+    reserve_solver_items::<(i64, Interval)>(&mut work, values.lots().len().checked_mul(4)
+        .ok_or("live action difference allocation overflow")?)?;
+    let mut paired_deltas = std::collections::HashMap::<i64, Interval>::new();
+    let mut comparison_scratch = InventoryComparisonScratch::default();
+    action.compare_review(&baseline, constraints, &mut comparison_scratch, &mut work, |successor, work| {
+        if let Some(&delta) = paired_deltas.get(&successor) {
+            return Ok(delta);
+        }
         work.charge(points.len().saturating_add(bands.len()).max(1))?;
-        let successor = values.lots().binary_search(&successor)
+        let successor_index = values.lots().binary_search(&successor)
             .map_err(|_| "Unknown: live action successor outside the inventory lattice")?;
-        values.paired_score_difference(origin, successor, points.clone(), bands.clone(), constraints)
+        let delta = values.paired_score_difference(origin, successor_index, points.clone(), bands.clone(), constraints)?;
+        paired_deltas.insert(successor, delta);
+        Ok(delta)
     })
 }
 
@@ -1033,16 +1040,13 @@ pub(crate) fn follow_reference(
         review_ns, omissions: Vec::new(), horizon_seconds: horizon, identification: false,
     };
     let execute = (|| -> Result<()> {
-        if matches!(inventory_decision, InventoryDecision::Unknown) {
-            return Err("published inventory assessment lacks conclusive quote evidence".into());
-        }
         if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty()
             || inputs.orders.iter().any(|order| order.remaining_lots > 0
                 && (!order.resting || order.command_pending || order.reduce_only))
         {
             return Err("outstanding execution requires reconciliation".into());
         }
-        if inputs.funding_in_seconds.is_some_and(|seconds| seconds <= horizon) {
+        if inputs.funding_in_seconds <= horizon {
             return Err("reference review crosses a Funding settlement".into());
         }
         let lattice = control.inventory_values.lots();
@@ -1087,6 +1091,11 @@ pub(crate) fn follow_reference(
                     return Err("working order requires an applicable published execution transition".into());
                 };
                 let mut candidate = transition.candidate.clone();
+                if matches!(inventory_decision, InventoryDecision::Unknown)
+                    && !matches!(candidate.plan.commands[0].action, Action::Cancel { .. })
+                {
+                    return Err("published inventory assessment lacks conclusive quote evidence".into());
+                }
                 if let Action::Post { key, side, price, lots } = &candidate.plan.commands[0].action {
                     if key.id != inputs.next_order_id || !supported_reference_post(inputs, model, *side, *price, *lots)? {
                         return Err("published working Post outside current quote support".into());

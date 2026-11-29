@@ -12,7 +12,7 @@
 //! observed memory, the displayed external depth and the released laws.
 use super::fill::{FillCellKey, FillContext, FillMoments, ProjectedFill, projected_fill_tail};
 use super::interval::Interval;
-use super::inventory::{SolverWork, reserve_solver_items, InventoryReviewOutcome, InventoryReviewRow, InventoryState};
+use super::inventory::{SolverWork, reserve_solver_items, InventoryReviewLaw, InventoryReviewOutcome, InventoryReviewRow, InventoryState};
 use super::market::Touch;
 use super::model::{CommandOperation, ExecutionLaw, MarketLaw};
 use crate::joint::control::OrderKey;
@@ -252,6 +252,7 @@ fn fill_total_bounds(
 /// With no own orders, it is independent of inventory and occupied margin.
 pub(crate) struct InventoryReviewKernel {
     rows: Vec<StepRow>,
+    law: std::sync::Arc<InventoryReviewLaw>,
     command_cells: std::collections::BTreeMap<super::model::CommandEffectKey, Option<usize>>,
     reviews_per_second: Interval,
     mark_ticks_per_second: Interval,
@@ -274,10 +275,16 @@ impl InventoryReviewKernel {
             return Err("Unknown: reference review has no positive expected duration bound".into());
         }
         let mark_move = scratch.interval(rows.iter().map(|row| (row.probability, row.mark_change_ticks)))?;
+        let reviews_per_second = Interval::point(1.0).div_positive(duration)?;
+        let law = InventoryReviewLaw::new(
+            rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| row.probability),
+            reviews_per_second, work,
+        )?;
         Ok(Self {
             rows,
+            law,
             command_cells: std::collections::BTreeMap::new(),
-            reviews_per_second: Interval::point(1.0).div_positive(duration)?,
+            reviews_per_second,
             mark_ticks_per_second: mark_move.div_positive(duration)?,
             money_per_lot_tick: input.money_per_lot_tick,
             mark_variance_ticks2_per_second: input.mark_variance_ticks2_per_second,
@@ -285,7 +292,8 @@ impl InventoryReviewKernel {
     }
 
     pub(crate) fn waiting_state(
-        &self, lots: i64, capital_money: f64, disposal: ValueVector, work: &mut dyn SolverWork,
+        &self, lots: i64, capital_money: f64, disposal: ValueVector,
+        constraints: Option<&super::reward::OperatingConstraints>, work: &mut dyn SolverWork,
     ) -> Result<InventoryState> {
         work.charge(1)?;
         let exposure = Interval::point(lots as f64).scale(self.money_per_lot_tick)?;
@@ -296,7 +304,21 @@ impl InventoryReviewKernel {
         rate.running_risk = exposure.mul(exposure)?.mul(self.mark_variance_ticks2_per_second)?;
         rate.resources[CAPITAL_SECONDS] = Interval::point(capital_money);
         rate.validate()?;
-        Ok(InventoryState::waiting(lots, rate, disposal))
+        let mut waiting = InventoryState::waiting(lots, rate.clone(), disposal);
+        if let Some(constraints) = constraints {
+            work.charge(self.rows.len())?;
+            reserve_solver_items::<Interval>(work, self.rows.len())?;
+            let mut row_scores = Vec::with_capacity(self.rows.len());
+            for row in self.rows.iter().filter(|row| row.probability.upper > 0.0) {
+                let mut reward = ValueVector::zero();
+                reward.profit = exposure.mul(row.mark_change_ticks)?;
+                reward.running_risk = rate.running_risk.mul(row.elapsed_seconds)?;
+                reward.resources[CAPITAL_SECONDS] = rate.resources[CAPITAL_SECONDS].mul(row.elapsed_seconds)?;
+                row_scores.push(constraints.score(&reward)?);
+            }
+            waiting.bind_waiting_review(&self.law, row_scores, constraints, work)?;
+        }
+        Ok(waiting)
     }
 
     /// Keep all confirmed orders through the same public review used
@@ -323,6 +345,23 @@ impl InventoryReviewKernel {
         let row_work = rows.len().checked_mul(input.orders.len().max(1))
             .ok_or("Keep review work overflow")?;
         work.charge(row_work)?;
+        // Share probability dependencies only after matching the entire ordered
+        // public partition. Own fills and rewards belong to the conditional law.
+        let public_row = |row: &StepRow| (
+            row.event, row.probability, row.elapsed_seconds, row.time_support_seconds,
+            row.mark_change_ticks, row.trade_lot_support, row.bid_after_ticks, row.ask_after_ticks,
+        );
+        work.charge(self.rows.len().checked_add(rows.len()).ok_or("Keep public partition work overflow")?)?;
+        let same_public_law = self.rows.iter().filter(|row| row.probability.upper > 0.0).map(public_row)
+            .eq(rows.iter().filter(|row| row.probability.upper > 0.0).map(public_row));
+        let law = if same_public_law {
+            std::sync::Arc::clone(&self.law)
+        } else {
+            InventoryReviewLaw::new(
+                rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| row.probability),
+                self.reviews_per_second, work,
+            )?
+        };
         let rows = rows.into_iter().filter(|row| row.probability.upper > 0.0).map(|row| {
             // A public aggregate describes one price on one resting side.
             // Its price is hidden, so take the union of the price blocks.
@@ -348,18 +387,17 @@ impl InventoryReviewKernel {
                 .clamp(0.0, seconds_to_end)?;
             let elapsed_ns = row.time_support_seconds.scale(1e9)?;
             let ages = elapsed_ns.lower.floor() as u64..=elapsed_ns.upper.ceil() as u64;
-            let mut maximum_by_order = vec![0; input.orders.len()];
-            for fill in &row.fills {
-                maximum_by_order[fill.order] = (fill.lots.upper.floor() as i64)
-                    .min(input.orders[fill.order].remaining_lots).min(maximum_filled);
-            }
-            let mut residual = ValueVector::zero();
-            for (order, maximum) in input.orders.iter().zip(maximum_by_order) {
-                residual = residual.add(&continuation.resting_residual_after_review(
-                    order, order.remaining_lots - maximum, order.remaining_lots,
-                    remaining, ages.clone(),
-                )?)?;
-            }
+            let residual = match input.orders.as_slice() {
+                [] => ValueVector::zero(),
+                [order] => {
+                    let maximum = maximum_filled.min(order.remaining_lots);
+                    continuation.resting_residual_after_review(
+                        order, order.remaining_lots - maximum, order.remaining_lots, remaining, ages,
+                    )?
+                }
+                _ => continuation.joint_resting_residual.clone()
+                    .ok_or("Unknown: Keep lacks a joint residual for concurrent orders")?,
+            };
             let mut reward = row.reward;
             reward.resources[CAPITAL_SECONDS] = Interval::new(0.0, input.capital_money)?
                 .mul(row.time_support_seconds)?.max(Interval::point(0.0));
@@ -383,7 +421,7 @@ impl InventoryReviewKernel {
             })
         }).collect::<Result<Vec<_>>>()?;
         InventoryState::from_review_scored(
-            input.inventory_lots, lattice, &rows, self.reviews_per_second, disposal, Some(constraints), work,
+            input.inventory_lots, lattice, &rows, &law, disposal, Some(constraints), work,
         )
     }
 }
@@ -491,15 +529,14 @@ pub(crate) fn command_inventory_state(
         let remaining = Interval::point(operating_remaining).sub(row.time_support_seconds)?
             .clamp(0.0, operating_remaining)?;
         let capital_seconds = capital.mul(elapsed)?.max(Interval::point(0.0));
-        let mut other_residual = None;
         reserve_solver_items::<InventoryReviewOutcome>(work, cell.outcomes().count())?;
         let outcomes = cell.outcomes().map(|(probability, effect)| {
             let mark_change = if let CommandEffect::SettledFill(fill) = &effect {
                 let support = row.mark_change_ticks;
                 match fill.shape.mark_direction {
-                    -1 => support.clamp(support.lower, -1.0),
+                    -1 => Interval::new(support.lower, support.upper.min(0.0)),
                     0 => support.clamp(0.0, 0.0),
-                    1 => support.clamp(1.0, support.upper),
+                    1 => Interval::new(support.lower.max(0.0), support.upper),
                     _ => return Err("invalid command fill Mark direction".into()),
                 }.map_err(|_| "Unknown: command fill Mark direction outside the market row support")?
             } else {
@@ -520,10 +557,11 @@ pub(crate) fn command_inventory_state(
                     } else {
                         0
                     };
-                    let (value, _) = continuation.resting_order_value_at_ages(
+                    let value = if other_orders.is_empty() { continuation.resting_order_value_at_ages(
                         successor, successor.remaining_lots, successor.remaining_lots, remaining,
                         minimum_age..=key.end_ns,
-                    )?;
+                    )?.0 } else { continuation.joint_resting_residual.clone()
+                        .ok_or("Unknown: concurrent successor orders lack joint continuation")? };
                     (0, 0, all_prices, value)
                 }
                 CommandEffect::Rejected if command.operation == super::model::CommandOperation::Post => {
@@ -531,9 +569,10 @@ pub(crate) fn command_inventory_state(
                 }
                 CommandEffect::Rejected => {
                     let successor = previous.ok_or("Unknown: rejected command lacks prior order")?;
-                    let value = continuation.existing_order_review_value(
+                    let value = if other_orders.is_empty() { continuation.existing_order_review_value(
                         successor, remaining, key.start_ns..=key.end_ns,
-                    )?;
+                    )? } else { continuation.joint_resting_residual.clone()
+                        .ok_or("Unknown: concurrent successor orders lack joint continuation")? };
                     (0, 0, all_prices, value)
                 }
                 CommandEffect::OldGenerationTerminated => (0, 0, all_prices, ValueVector::zero()),
@@ -571,6 +610,9 @@ pub(crate) fn command_inventory_state(
                     }
                     let continuation_value = if fill.shape.terminal {
                         ValueVector::zero()
+                    } else if !other_orders.is_empty() {
+                        continuation.joint_resting_residual.clone()
+                            .ok_or("Unknown: concurrent successor orders lack joint continuation")?
                     } else {
                         let mut residual = fill_order.clone();
                         residual.remaining_lots = residual.remaining_lots
@@ -636,26 +678,31 @@ pub(crate) fn command_inventory_state(
             let farthest = exposure.lower.abs().max(exposure.upper.abs());
             let running_risk = Interval::new(nearest, farthest)?.mul(Interval::new(nearest, farthest)?)?
                 .mul(input.mark_variance_ticks2_per_second)?.mul(elapsed)?.max(Interval::point(0.0));
-            // The certificates bound contributions to the joint order
-            // residual across every quantity still reachable on this cut.
-            if other_residual.is_none() {
-                other_residual = Some(other_orders.iter().try_fold(ValueVector::zero(), |total, quote| {
-                    total.add(&continuation.resting_residual_after_review(
-                        quote, 0, quote.remaining_lots, remaining, key.start_ns..=key.end_ns,
-                    )?)
-                })?);
-            }
-            let other_residual = other_residual.as_ref().ok_or("missing joint order residual")?;
+            let target_removed = match &effect {
+                CommandEffect::Applied => command.operation == super::model::CommandOperation::Cancel,
+                CommandEffect::Rejected => command.operation == super::model::CommandOperation::Post,
+                CommandEffect::OldGenerationTerminated => true,
+                CommandEffect::SettledFill(fill) => fill.shape.terminal,
+                _ => false,
+            };
+            let residual = match (target_removed, other_orders.as_slice()) {
+                (true, [order]) => continuation.resting_residual_after_review(
+                    order, 0, order.remaining_lots, remaining, key.start_ns..=key.end_ns,
+                )?,
+                (true, [_, _, ..]) => continuation.joint_resting_residual.clone()
+                    .ok_or("Unknown: concurrent successor orders lack joint continuation")?,
+                _ => continuation_value,
+            };
             let reward = ValueVector {
                 maker_notional, profit, running_risk,
                 resources: [Interval::point(input.requests), capital_seconds],
-            }.add(&continuation_value)?.add(other_residual)?;
+            }.add(&residual)?;
             Ok(InventoryReviewOutcome { probability, signed_fill_lots: bounds, reward })
         }).collect::<Result<Vec<_>>>()?;
         Ok(InventoryReviewRow { probability: row.probability, outcomes })
     }).collect::<Result<Vec<_>>>()?;
     InventoryState::from_review_scored(
-        input.inventory_lots, lattice, &reviews, review.reviews_per_second, disposal, constraints, work,
+        input.inventory_lots, lattice, &reviews, &review.law, disposal, constraints, work,
     )
 }
 

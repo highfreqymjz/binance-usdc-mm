@@ -14,7 +14,7 @@ pub(super) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
     #[cfg(target_os = "linux")]
     {
         if routine_work_should_wait() {
-            return Err("inventory refinement deferred: host resource pressure".into());
+            return Err("Unknown: solver unavailable under host resource pressure".into());
         }
         let requested = u64::try_from(additional_bytes)
             .map_err(|_| "inventory allocation size exceeds host address space")?;
@@ -39,7 +39,7 @@ pub(super) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
             }
         }
         if headroom.is_some_and(|available| requested >= available) {
-            return Err("inventory refinement deferred: solver buffer exceeds current memory headroom".into());
+            return Err("Unknown: solver buffer exceeds current memory headroom".into());
         }
     }
     #[cfg(not(target_os = "linux"))]

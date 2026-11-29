@@ -1945,9 +1945,6 @@ impl State {
             }).collect::<Vec<_>>();
         let inventory_index = values.lots().binary_search(&inputs.inventory_lots)
             .map_err(|_| "working inventory is outside the reference lattice")?;
-        if matches!(decisions[inventory_index], InventoryDecision::Unknown) {
-            return Ok((values, decisions, None));
-        }
         let index = settlement.terminal.binary_search_by_key(&inputs.inventory_lots, |state| state.lots)
             .map_err(|_| "working inventory lacks terminal disposal evidence")?;
         let review = reference_review.as_mut().ok_or("reference review unavailable")?;
@@ -2455,24 +2452,6 @@ impl State {
         }
         Ok(())
     }
-    /// Keep the incumbent while a qualified replacement lacks a usable
-    /// operating publication. Loss of execution qualification can still
-    /// switch the installed model and invalidate the old decision basis.
-    pub fn awaits_local_operating_publication(
-        &self,
-        replacement: &Model,
-        publication: Option<&ControlSnapshot>,
-        now_ns: u64,
-    ) -> bool {
-        self.model.as_ref().is_some_and(|model| model.execution.qualified_at(now_ns))
-            && replacement.execution.qualified_at(now_ns)
-            && self.economic_control(now_ns).is_ok_and(|control| {
-                control.eligibility.statistical_scope_valid
-            })
-            && !publication.is_some_and(|control| {
-                control.covers(now_ns) && control.eligibility.statistical_scope_valid
-            })
-    }
 
     /// Official eligibility and execution safety for a quote, rechecked at
     /// activation and send. Economic action selection belongs to the controller.
@@ -2719,12 +2698,8 @@ impl State {
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
         let capital_money = self.occupied_margin(mark_price, account.reachable)? as f64 / money_scale;
-        let funding_in_seconds = self.funding_forecast.as_ref()
-            .filter(|forecast| forecast.receive_ns <= now_ns)
-            .and_then(|forecast| {
-                let until_ns = forecast.settlement_ns()?.checked_sub(now_ns)?;
-                Some(until_ns as f64 / 1e9)
-            });
+        let (_, settlement_ns) = self.current_inventory_funding(model, now_ns)?;
+        let funding_in_seconds = (settlement_ns - now_ns) as f64 / 1e9;
         let expiry_ns = if identification_only {
             let scope = self.config.mandate.identification.as_ref()
                 .ok_or("missing identification authorization")?;
@@ -2957,6 +2932,23 @@ impl State {
         )
     }
 
+    fn current_inventory_funding(&self, model: &Model, now_ns: u64)
+        -> Result<(&crate::facts::FundingForecast, u64)>
+    {
+        let forecast = self.funding_forecast.as_ref()
+            .ok_or("Unknown: Funding forecast unavailable at the decision cut")?;
+        let age = now_ns.checked_sub(forecast.receive_ns)
+            .ok_or("Unknown: Funding forecast received after the decision cut")?;
+        if age > model.support.maximum_market_age_ns {
+            return Err("Unknown: Funding forecast outside model freshness".into());
+        }
+        let settlement = forecast.settlement_ns().ok_or("Funding settlement clock overflow")?;
+        if settlement <= now_ns {
+            return Err("Unknown: Funding forecast settlement has elapsed".into());
+        }
+        Ok((forecast, settlement))
+    }
+
     fn check_inventory_funding_at(
         &self,
         model: &Model,
@@ -2971,11 +2963,7 @@ impl State {
         if !history.complete {
             return Err("Unknown: Funding history evidence is incomplete".into());
         }
-        let forecast = self.funding_forecast.as_ref()
-            .filter(|forecast| forecast.receive_ns <= now_ns)
-            .ok_or("Unknown: Funding forecast unavailable at the decision cut")?;
-        let until = forecast.settlement_ns().ok_or("Funding settlement clock overflow")?;
-        if until <= now_ns { return Err("Unknown: Funding forecast settlement has elapsed".into()); }
+        let (forecast, until) = self.current_inventory_funding(model, now_ns)?;
         let boundary = &continuation.inventory_boundary;
         let next = boundary.funding.iter()
             .filter(|cash| cash.settlement_ns > now_ns).min_by_key(|cash| cash.settlement_ns);
@@ -4088,11 +4076,16 @@ impl State {
         let position = self.ledger.position;
         let side = -position.signum();
         let mut available = position.checked_abs().ok_or("position_overflow")?;
-        for (_, managed) in self.active_orders() {
-            if managed.order.side != side {
+        if self.has_unsettled_terminal_reports() {
+            return Err("terminal_execution_unreconciled");
+        }
+        let obligations = self.execution_obligations().map_err(|_| "execution_obligations_unknown")?;
+        for order in obligations.values() {
+            if order.side != side {
                 return Err("own_order_on_opposite_side");
             }
-            available = available.saturating_sub(managed.order.remaining_bound());
+            let reserved = i64::try_from(order.size).map_err(|_| "execution_quantity_overflow")?;
+            available = available.saturating_sub(reserved);
         }
         let contract = &self.config.contract;
         let caps = &contract.capabilities;
@@ -5535,9 +5528,6 @@ impl State {
                     return Err("model switch requires a healthy epoch".into());
                 }
                 let previous = self.model.as_ref().ok_or("model switch lacks an installed model")?;
-                if self.awaits_local_operating_publication(model, snapshot.as_deref(), *now_ns) {
-                    return Err("qualified replacement awaits local operating evidence".into());
-                }
                 if let Some(snapshot) = snapshot {
                     self.check_control_binding(model, snapshot)?;
                     if !snapshot.covers(*now_ns)

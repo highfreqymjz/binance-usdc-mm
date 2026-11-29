@@ -8,7 +8,8 @@ use super::reward::{OperatingConstraints, ValueVector};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 29;
+/// Quote advantage and ranking margins use the final published continuation.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 30;
 
 /// Whole-path command value conditional on its unresolved review outcome.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -88,20 +89,11 @@ pub struct LocalContinuation {
     /// Covers all effects, fills, Funding, and exit while a command is owed.
     #[serde(deserialize_with = "Option::deserialize")]
     pub pending_command: Option<ContinuationLotBounds>,
-    /// Signed whole-path difference between the full joint outstanding-order
-    /// system and the reduced kernel that omits unresolved order identities.
-    /// Certified simultaneously for Keep and every admitted single command,
-    /// all remaining times, quantities and old/new prices in this domain.
-    /// Includes all coupling, Funding and disposal effects. No independence
-    /// assumption or per-order addition is permitted.
+    /// Joint residual relative to the inventory-only reference at review.
+    /// Covers every reachable subset, including the empty set, every generation,
+    /// price and queue in the qualified model and the entire gross/time domain.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub pending_execution_effect: Option<ValueVector>,
-    /// Signed correction to the active quote advantage (target versus its
-    /// absent-quote reference) when all outstanding obligations are restored
-    /// to the reduced model. Jointly certified for every admitted quote in
-    /// this domain, including changes in queue service and exit value.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub pending_quote_effect: Option<ValueVector>,
+    pub joint_resting_residual: Option<ValueVector>,
     /// Total policy value from the action cut, excluding the initial request,
     /// when its first cut cannot be allocated to a clean result or public event.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -125,11 +117,14 @@ impl LocalContinuation {
         self.inventory_boundary.validate()?;
         if let Some(reference) = &self.resting_inventory_reference {
             reference.validate()?;
-        } else if !self.resting_orders.is_empty() {
+        } else if !self.resting_orders.is_empty() || self.joint_resting_residual.is_some() {
             return Err("resting-order evidence lacks an inventory reference domain".into());
         }
-        if let Some(effect) = &self.pending_execution_effect { effect.validate()?; }
-        if let Some(effect) = &self.pending_quote_effect { effect.validate()?; }
+        if let Some(effect) = &self.joint_resting_residual {
+            effect.validate()?;
+            effect.intersect(&ValueVector::zero())
+                .map_err(|_| "joint residual excludes the empty successor portfolio")?;
+        }
         if self.inventory_boundary.funding.iter().any(|cash| cash.remaining_seconds > self.maximum_remaining_seconds
             || cash.settlement_ns > self.operating_end_ns
             || cash.remaining_seconds != self.operating_end_ns.saturating_sub(cash.settlement_ns) as f64 / 1e9)
@@ -167,7 +162,8 @@ impl LocalContinuation {
     }
 
     pub fn validate_inventory_reference(&self, values: &InventoryValues) -> Result<()> {
-        if self.resting_orders.is_empty() && self.pending_command.is_none() && self.uncovered_command.is_none() {
+        if self.resting_orders.is_empty() && self.joint_resting_residual.is_none()
+            && self.pending_command.is_none() && self.uncovered_command.is_none() {
             return Ok(());
         }
         let reference = self.resting_inventory_reference.as_ref()
@@ -441,17 +437,28 @@ impl ControlSnapshot {
         }
         self.continuation.validate()?;
         if let Some(transition) = &self.working_transition {
+            use super::select::CandidateKind;
             use crate::joint::control::Action;
             transition.advantage_per_second.validate()?;
             let [command] = transition.candidate.plan.commands.as_slice() else {
                 return Err("working transition must contain one command".into());
+            };
+            let matches_candidate = match (&transition.candidate.kind, &command.action) {
+                (CandidateKind::Post { side, price_ticks, lots }, Action::Post {
+                    side: command_side, price, lots: command_lots, ..
+                }) => side == command_side && price_ticks == price && lots == command_lots,
+                (CandidateKind::Cancel { order_id }, Action::Cancel { key }) => *order_id == key.id,
+                (CandidateKind::Amend { order_id, price_ticks, total_lots }, Action::Amend {
+                    key, price, total_lots: command_lots, ..
+                }) => *order_id == key.id && price_ticks == price && total_lots == command_lots,
+                _ => false,
             };
             if !is_sha256(&transition.cut_sha256)
                 || transition.review_duration_ns == 0
                 || transition.review_duration_ns > self.valid_until_ns - self.published_at_ns
                 || transition.advantage_per_second.lower <= 0.0
                 || transition.candidate.requests != 1
-                || !matches!(command.action, Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. })
+                || !matches_candidate
                 || transition.candidate.risk_increasing != matches!(command.action, Action::Post { .. } | Action::Amend { .. })
             {
                 return Err("invalid published working transition".into());
