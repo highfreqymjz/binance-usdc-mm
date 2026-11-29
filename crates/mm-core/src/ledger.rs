@@ -1,4 +1,6 @@
 //! Exact self-financing economic ledger, NOT the exchange wallet or margin balance.
+mod cold;
+use cold::Index;
 use crate::Result;
 use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,13 @@ pub struct Trade {
     /// stays exact. Always present in the current serialized trade.
     pub fee_residual: i128,
 }
+impl Trade {
+    fn complete(&self) -> bool {
+        self.native_trade_id.is_some() && self.managed_order_id.is_some() && self.maker.is_some()
+            && self.execution_ms.is_some() && self.fee.is_some()
+    }
+}
+
 fn required_fee<'de, D>(deserializer: D) -> std::result::Result<Option<i128>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -48,6 +57,14 @@ pub struct Ledger {
     pub cash_product_atoms: i128,
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
+    #[serde(default, skip_serializing_if = "Index::is_empty")]
+    archived_trades: Index<u64, Trade>,
+    #[serde(skip)]
+    complete_trades: imbl::OrdSet<u64>,
+    #[serde(default, skip_serializing_if = "Index::is_empty")]
+    archived_cash: Index<String, (i128, i128, bool)>,
+    #[serde(skip)]
+    archived_capital_count: usize,
     cash_events: OrdMap<String, i128>,
     /// For each cash event reported finer than the money unit: the reported
     /// amount minus the booked `cash_events` atoms, exactly, in `10^-18`
@@ -86,39 +103,39 @@ struct LedgerWire {
     cash_product_atoms: i128,
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
+    #[serde(default)]
+    archived_trades: Index<u64, Trade>,
+    #[serde(default)]
+    archived_cash: Index<String, (i128, i128, bool)>,
     cash_events: OrdMap<String, i128>,
     cash_residuals: OrdMap<String, i128>,
     capital_events: imbl::OrdSet<String>,
 }
-/// Sum unordered checkpoint entries without making their key ordering an
-/// economic constraint. Consume an opposite-sign item when possible; only
-/// when one sign is exhausted can checked_add overflow, in which case the
-/// exact total itself lies outside i128. A sorted prefix may overflow even
-/// though the original chronological bookings and final sum were valid.
-fn checked_unordered_sum(
-    values: impl Iterator<Item = i128> + Clone,
-    overflow: &str,
-) -> Result<i128> {
-    let mut positive = values.clone().filter(|v| *v > 0);
-    let mut negative = values.filter(|v| *v < 0);
-    let mut total = 0i128;
-    loop {
-        let value = if total >= 0 {
-            negative.next().or_else(|| positive.next())
-        } else {
-            positive.next().or_else(|| negative.next())
-        };
-        let Some(value) = value else { return Ok(total) };
-        total = total.checked_add(value).ok_or(overflow)?;
+/// A sum of at most usize::MAX signed i128 records fits in two limbs.
+/// Check its application range once all hot and archived records are included.
+#[derive(Default)]
+struct WideTotal { high: i128, low: u128 }
+
+impl WideTotal {
+    fn add(&mut self, value: i128) {
+        let (low, carry) = self.low.overflowing_add(value as u128);
+        self.low = low;
+        self.high += i128::from(carry) - i128::from(value < 0);
+    }
+
+    fn finish(self, reason: &str) -> Result<i128> {
+        let value = self.low as i128;
+        if self.high == (value >> 127) { Ok(value) } else { Err(reason.into()) }
     }
 }
+
 impl TryFrom<LedgerWire> for Ledger {
     type Error = String;
     fn try_from(w: LedgerWire) -> Result<Self> {
         if w.notional_multiplier <= 0 {
             return Err("invalid ledger notional multiplier".into());
         }
-        for (id, trade) in &w.trades {
+        let validate_trade = |id: &u64, trade: &Trade| -> Result<()> {
             if *id != trade.id
                 || trade.symbol != w.symbol
                 || ![-1, 1].contains(&trade.side)
@@ -128,7 +145,23 @@ impl TryFrom<LedgerWire> for Ledger {
             {
                 return Err("invalid recovered ledger trade identity or amount".into());
             }
+            Ok(())
+        };
+        let mut fees = WideTotal::default();
+        let mut complete_trades = imbl::OrdSet::new();
+        for (id, trade) in &w.trades {
+            validate_trade(id, trade)?;
+            fees.add(trade.fee_residual);
+            if trade.complete() { complete_trades.insert(*id); }
         }
+        w.archived_trades.visit(|id, trade| {
+            validate_trade(id, trade)?;
+            if !trade.complete() || w.trades.contains_key(id) {
+                return Err("incomplete or duplicate archived trade".into());
+            }
+            fees.add(trade.fee_residual);
+            Ok(())
+        })?;
         if w.cash_events.keys().any(String::is_empty)
             || w.cash_residuals
                 .keys()
@@ -140,27 +173,31 @@ impl TryFrom<LedgerWire> for Ledger {
             return Err("recovered ledger cash metadata lacks its event".into());
         }
         let missing_fee_count = w.trades.values().filter(|t| t.fee.is_none()).count();
-        let fee_residual_total = checked_unordered_sum(
-            w.trades
-                .iter()
-                .filter(|(_, t)| t.fee.is_some())
-                .map(|(_, t)| t.fee_residual),
-            "recovered ledger fee residual overflow",
-        )?;
-        let cash_residual_total = checked_unordered_sum(
-            w.cash_residuals.iter().map(|(_, value)| *value),
-            "recovered ledger cash residual overflow",
-        )?;
-        let capital_total = checked_unordered_sum(
-            w.capital_events.iter().map(|id| w.cash_events[id]),
-            "recovered ledger capital flow overflow",
-        )?;
-        let capital_residual_total = checked_unordered_sum(
-            w.capital_events
-                .iter()
-                .filter_map(|id| w.cash_residuals.get(id).copied()),
-            "recovered ledger capital residual overflow",
-        )?;
+        let fee_residual_total = fees.finish("recovered ledger fee residual overflow")?;
+        let mut cash_residual = WideTotal::default();
+        let mut capital_cash = WideTotal::default();
+        let mut capital_residual = WideTotal::default();
+        let mut archived_capital_count = 0usize;
+        w.archived_cash.visit(|id, &(delta, residual, capital)| {
+            if id.is_empty() || w.cash_events.contains_key(id) {
+                return Err("empty or duplicated archived cash identity".into());
+            }
+            cash_residual.add(residual);
+            if capital {
+                archived_capital_count += 1;
+                capital_cash.add(delta);
+                capital_residual.add(residual);
+            }
+            Ok(())
+        })?;
+        for residual in w.cash_residuals.values() { cash_residual.add(*residual); }
+        for id in &w.capital_events {
+            capital_cash.add(w.cash_events[id]);
+            capital_residual.add(w.cash_residuals.get(id).copied().unwrap_or(0));
+        }
+        let cash_residual_total = cash_residual.finish("recovered ledger cash residual overflow")?;
+        let capital_total = capital_cash.finish("recovered ledger capital flow overflow")?;
+        let capital_residual_total = capital_residual.finish("recovered ledger capital residual overflow")?;
         fee_residual_total
             .checked_sub(cash_residual_total)
             .ok_or("recovered ledger net residual overflow")?;
@@ -170,6 +207,10 @@ impl TryFrom<LedgerWire> for Ledger {
             cash_product_atoms: w.cash_product_atoms,
             notional_multiplier: w.notional_multiplier,
             trades: w.trades,
+            archived_trades: w.archived_trades,
+            complete_trades,
+            archived_cash: w.archived_cash,
+            archived_capital_count,
             cash_events: w.cash_events,
             cash_residuals: w.cash_residuals,
             capital_events: w.capital_events,
@@ -184,13 +225,13 @@ impl TryFrom<LedgerWire> for Ledger {
 impl Ledger {
     /// Number of own trades the ledger has booked (each own fill is one).
     pub fn trade_count(&self) -> usize {
-        self.trades.len()
+        self.trades.len() + self.archived_trades.len()
     }
     pub fn cash_event_count(&self) -> usize {
-        self.cash_events.len()
+        self.cash_events.len() + self.archived_cash.len()
     }
     pub fn capital_event_count(&self) -> usize {
-        self.capital_events.len()
+        self.capital_events.len() + self.archived_capital_count
     }
     pub fn new(symbol: String, cash: i128) -> Self {
         Self {
@@ -199,6 +240,10 @@ impl Ledger {
             cash_product_atoms: cash,
             notional_multiplier: 1,
             trades: OrdMap::new(),
+            archived_trades: Index::default(),
+            complete_trades: imbl::OrdSet::new(),
+            archived_cash: Index::default(),
+            archived_capital_count: 0,
             cash_events: OrdMap::new(),
             cash_residuals: OrdMap::new(),
             capital_events: imbl::OrdSet::new(),
@@ -225,7 +270,7 @@ impl Ledger {
         if t.fee.is_none() && t.fee_residual != 0 {
             return Err("fee residual without a fee".into());
         }
-        if let Some(old) = self.trades.get(&t.id) {
+        if let Some(old) = self.lookup_trade(t.id)? {
             if old.side != t.side || old.quantity != t.quantity || old.price != t.price {
                 return Err("conflicting trade ID".into());
             }
@@ -246,7 +291,8 @@ impl Ledger {
             {
                 return Err("conflicting fee".into());
             }
-            let mut merged = old.clone();
+            if old.complete() { return Ok(0); }
+            let mut merged = old.as_ref().clone();
             merged.maker = old.maker.or(t.maker);
             merged.execution_ms = old.execution_ms.or(t.execution_ms);
             merged.native_trade_id = old.native_trade_id.or(t.native_trade_id);
@@ -277,9 +323,9 @@ impl Ledger {
                 self.fee_residual_total = residual;
                 merged.fee = Some(fee);
                 merged.fee_residual = t.fee_residual;
-                self.trades.insert(t.id, merged);
+                self.store_trade(merged);
             } else if changed {
-                self.trades.insert(t.id, merged);
+                self.store_trade(merged);
             }
             return Ok(0);
         }
@@ -312,7 +358,7 @@ impl Ledger {
         self.cash_product_atoms = cash;
         self.missing_fee_count = missing;
         self.fee_residual_total = residual;
-        self.trades.insert(t.id, t);
+        self.store_trade(t);
         Ok(signed)
     }
     /// Books one physical trading cash settlement once per `id` as trading
@@ -339,16 +385,9 @@ impl Ledger {
         if id.is_empty() {
             return Err("empty cash event ID".into());
         }
-        if let Some(old) = self.cash_events.get(&id) {
-            let old_residual = self.cash_residuals.get(&id).copied().unwrap_or(0);
-            return if *old == delta
-                && old_residual == residual
-                && self.capital_events.contains(&id) == capital
-            {
-                Ok(())
-            } else {
-                Err("cash event ID conflict".into())
-            };
+        if let Some(old) = self.lookup_cash(&id)? {
+            return if old == (delta, residual, capital) { Ok(()) }
+                else { Err("cash event ID conflict".into()) };
         }
         let cash = self
             .cash_product_atoms
@@ -484,8 +523,34 @@ impl Ledger {
     }
     /// Authoritative identity used by downstream evidence; repeated private
     /// and REST reports must not create another fill or restart its clock.
-    pub fn recorded_trade(&self, id: u64) -> Option<&Trade> {
-        self.trades.get(&id)
+    pub fn recorded_trade(&self, id: u64) -> Option<std::borrow::Cow<'_, Trade>> {
+        self.lookup_trade(id).ok().flatten()
+    }
+
+    pub fn lookup_trade(&self, id: u64) -> Result<Option<std::borrow::Cow<'_, Trade>>> {
+        if let Some(trade) = self.trades.get(&id) {
+            return Ok(Some(std::borrow::Cow::Borrowed(trade)));
+        }
+        Ok(self.archived_trades.get(&id)?.map(std::borrow::Cow::Owned))
+    }
+
+    fn store_trade(&mut self, trade: Trade) {
+        if trade.complete() { self.complete_trades.insert(trade.id); }
+        self.trades.insert(trade.id, trade);
+    }
+
+    pub(crate) fn prepare_trade_frame(&mut self, incoming: usize) -> Result<()> {
+        const HOT_TRADES: usize = 256;
+        let moving = self.complete_trades.len().saturating_add(incoming).saturating_sub(HOT_TRADES)
+            .min(incoming.saturating_add(1)).min(self.complete_trades.len());
+        for _ in 0..moving {
+            let id = *self.complete_trades.iter().next().ok_or("missing completed trade identity")?;
+            let trade = self.trades.get(&id).ok_or("missing completed trade")?;
+            self.archived_trades.insert(&id, trade)?;
+            self.complete_trades.remove(&id);
+            self.trades.remove(&id);
+        }
+        Ok(())
     }
     /// Booked trades and metadata changes between two successive ledger cuts.
     pub fn trade_changes<'a>(
@@ -508,16 +573,38 @@ impl Ledger {
             _ => None,
         })
     }
-    /// Exact booked cash identity, including zero-value events. In the
-    /// current sparse maps, absent event metadata means zero/non-capital.
+    fn hot_cash(&self, id: &str) -> Option<(i128, i128, bool)> {
+        self.cash_events.get(id).map(|delta| (*delta, self.cash_residuals.get(id).copied().unwrap_or(0),
+            self.capital_events.contains(id)))
+    }
+
+    fn lookup_cash(&self, id: &str) -> Result<Option<(i128, i128, bool)>> {
+        if let Some(row) = self.hot_cash(id) { return Ok(Some(row)); }
+        if self.archived_cash.is_empty() { return Ok(None); }
+        self.archived_cash.get(&id.to_owned())
+    }
+
+    /// Compare and archive only identities present before the outer WAL event.
+    /// All new identities in a multi-fact frame remain visible to per-cut diffs.
+    pub(crate) fn prepare_cash_frame(&mut self, incoming: usize) -> Result<()> {
+        const HOT_CASH: usize = 256;
+        let moving = self.cash_events.len().saturating_add(incoming).saturating_sub(HOT_CASH)
+            .min(incoming.saturating_add(1)).min(self.cash_events.len());
+        for _ in 0..moving {
+            let id = self.cash_events.get_min().ok_or("missing hot cash identity")?.0.clone();
+            let row = self.hot_cash(&id).ok_or("missing hot cash booking")?;
+            self.archived_cash.insert(&id, &row)?;
+            self.cash_events.remove(&id);
+            self.cash_residuals.remove(&id);
+            if row.2 { self.capital_events.remove(&id); self.archived_capital_count += 1; }
+        }
+        Ok(())
+    }
+
+    /// Query an identity across both tiers. Booking itself propagates a read
+    /// failure before it can change cash, even after a diagnostic lookup fails.
     pub fn recorded_cash(&self, id: &str) -> Option<(i128, i128, bool)> {
-        self.cash_events.get(id).map(|delta| {
-            (
-                *delta,
-                self.cash_residuals.get(id).copied().unwrap_or(0),
-                self.capital_events.contains(id),
-            )
-        })
+        self.lookup_cash(id).ok().flatten()
     }
     /// Accumulated rounding residual, in `10^-18` money units: the exact
     /// cash is `cash_product_atoms` (in money atoms) minus this. It is the
@@ -564,7 +651,7 @@ mod tests {
         completed.trade(trade.clone())?;
         assert_eq!(
             booked.trade_changes(&completed).collect::<Vec<_>>(),
-            vec![(booked.recorded_trade(trade.id), &trade)],
+            vec![(booked.trades.get(&trade.id), &trade)],
         );
         assert_eq!(booked.new_cash_ids(&completed).count(), 0);
         Ok(())

@@ -62,6 +62,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ReadOnlyPaths=/var/lib/mm/%i
 ProtectHome=yes
+Environment=MM_HISTORY_SPOOL_DIR=/var/lib/mm-learner/%i
 PrivateTmp=yes
 PrivateDevices=yes
 PrivateNetwork=yes

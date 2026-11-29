@@ -13,7 +13,8 @@ static PRESSURE_COUNTERS: LazyLock<Mutex<BTreeMap<PathBuf, u64>>> =
 pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        if routine_work_should_wait() {
+        let (pressured, cgroup_headroom) = cgroup_pressure();
+        if pressured {
             return Err("Unknown: solver unavailable under host resource pressure".into());
         }
         let requested = u64::try_from(additional_bytes)
@@ -25,18 +26,8 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
                 tail.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
             });
         }
-        for directory in cgroup_directories() {
-            let current = std::fs::read_to_string(directory.join("memory.current"))
-                .ok().and_then(|text| text.trim().parse::<u64>().ok());
-            let Some(current) = current else { continue; };
-            for boundary in ["memory.high", "memory.max"] {
-                let limit = std::fs::read_to_string(directory.join(boundary))
-                    .ok().and_then(|text| text.trim().parse::<u64>().ok());
-                if let Some(limit) = limit {
-                    let available = limit.saturating_sub(current);
-                    headroom = Some(headroom.map_or(available, |previous| previous.min(available)));
-                }
-            }
+        if let Some(available) = cgroup_headroom {
+            headroom = Some(headroom.map_or(available, |previous| previous.min(available)));
         }
         if headroom.is_some_and(|available| requested >= available) {
             return Err("Unknown: solver buffer exceeds current memory headroom".into());
@@ -52,41 +43,51 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
 pub(super) fn routine_work_should_wait() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let mut pressured = memory_stalled(Path::new("/proc/pressure/memory"));
-        let Ok(mut counters) = PRESSURE_COUNTERS.lock() else { return true; };
-        let directories = cgroup_directories();
-        for directory in &directories {
-            let current = std::fs::read_to_string(directory.join("memory.current"))
-                .ok().and_then(|text| text.trim().parse::<u64>().ok());
-            for boundary in ["memory.high", "memory.max"] {
-                let limit = std::fs::read_to_string(directory.join(boundary))
-                    .ok().and_then(|text| text.trim().parse::<u64>().ok());
-                pressured |= matches!((current, limit), (Some(used), Some(limit)) if used >= limit);
-            }
-            pressured |= memory_stalled(&directory.join("memory.pressure"));
-            let path = directory.join("cpu.stat");
-            if let Some(throttled) = std::fs::read_to_string(&path).ok().and_then(|text| {
-                text.lines().find_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    if fields.next()? != "nr_throttled" {
-                        return None;
-                    }
-                    fields.next()?.parse::<u64>().ok()
-                })
-            }) {
-                let previous = counters.insert(path, throttled);
-                pressured |= previous.is_some_and(|previous| throttled > previous);
-            }
-        }
-        // A cgroup move ends the old counters' scope and bounds this cache by
-        // the current hierarchy, independent of the number of migrations.
-        counters.retain(|path, _| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent)));
-        pressured
+        cgroup_pressure().0
     }
     #[cfg(not(target_os = "linux"))]
     {
         false
     }
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_pressure() -> (bool, Option<u64>) {
+    let mut headroom: Option<u64> = None;
+    let mut pressured = memory_stalled(Path::new("/proc/pressure/memory"));
+    let Ok(mut counters) = PRESSURE_COUNTERS.lock() else { return (true, None); };
+    let directories = cgroup_directories();
+    for directory in &directories {
+        let current = std::fs::read_to_string(directory.join("memory.current"))
+            .ok().and_then(|text| text.trim().parse::<u64>().ok());
+        for boundary in ["memory.high", "memory.max"] {
+            let limit = std::fs::read_to_string(directory.join(boundary))
+                .ok().and_then(|text| text.trim().parse::<u64>().ok());
+            if let (Some(used), Some(limit)) = (current, limit) {
+                let available = limit.saturating_sub(used);
+                headroom = Some(headroom.map_or(available, |previous| previous.min(available)));
+                pressured |= used >= limit;
+            }
+        }
+        pressured |= memory_stalled(&directory.join("memory.pressure"));
+        let path = directory.join("cpu.stat");
+        if let Some(throttled) = std::fs::read_to_string(&path).ok().and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                if fields.next()? != "nr_throttled" {
+                    return None;
+                }
+                fields.next()?.parse::<u64>().ok()
+            })
+        }) {
+            let previous = counters.insert(path, throttled);
+            pressured |= previous.is_some_and(|previous| throttled > previous);
+        }
+    }
+    // A cgroup move ends the old counters' scope and bounds this cache by
+    // the current hierarchy, independent of the number of migrations.
+    counters.retain(|path, _| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent)));
+    (pressured, headroom)
 }
 
 #[cfg(target_os = "linux")]

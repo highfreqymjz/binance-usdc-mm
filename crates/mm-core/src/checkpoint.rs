@@ -75,9 +75,19 @@ pub enum Refusal {
         found: u32,
         expected: u32,
     },
+    /// Temporary storage or a checkpoint file could not be accessed.
+    Unavailable(String),
     /// Damaged, foreign or inconsistent.
     Invalid(String),
 }
+fn state_refusal(reason: String) -> Refusal {
+    if reason.starts_with(crate::history_file::STORAGE_ERROR) {
+        Refusal::Unavailable(reason)
+    } else {
+        Refusal::Invalid(reason)
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -91,7 +101,7 @@ impl std::fmt::Display for Refusal {
                  state version {expected} only (a full replay, or a checkpoint written by a \
                  version {expected} binary, is required)"
             ),
-            Self::Invalid(reason) => f.write_str(reason),
+            Self::Unavailable(reason) | Self::Invalid(reason) => f.write_str(reason),
         }
     }
 }
@@ -288,7 +298,7 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
             expected: crate::engine::STATE_VERSION,
         });
     }
-    let decoded = serde_json::from_reader(BufReader::with_capacity(1 << 16, reader())).map_err(|e| invalid(&err(e)))?;
+    let decoded = serde_json::from_reader(BufReader::with_capacity(1 << 16, reader())).map_err(|e| state_refusal(err(e)))?;
     let state = parse_state(&header, decoded, BufReader::with_capacity(1 << 16, reader()))?;
     Ok((header, state))
 }
@@ -337,7 +347,7 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
     };
     projection.visit_bookings(|sequence, _| {
         if in_operating_range(sequence) { Ok(()) } else { Err("financial booking outside operating range".into()) }
-    }).map_err(Refusal::Invalid)?;
+    }).map_err(state_refusal)?;
     if projection.first_unprojected_sequence.is_some_and(|sequence| !in_operating_range(sequence))
     {
         return Err(invalid("checkpoint financial projection lies outside its operating WAL range"));
@@ -358,7 +368,7 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
     }
     let mut comparable = Compare(body);
     let mut buffered = BufWriter::with_capacity(1 << 16, &mut comparable);
-    serde_json::to_writer(&mut buffered, &state).map_err(|e| invalid(&err(e)))?;
+    serde_json::to_writer(&mut buffered, &state).map_err(|e| state_refusal(err(e)))?;
     buffered.flush().map_err(|e| invalid(&err(e)))?;
     drop(buffered);
     if !comparable.0.fill_buf().map_err(|e| invalid(&err(e)))?.is_empty()
@@ -380,11 +390,11 @@ pub fn load(path: &Path) -> Result<Checkpoint> {
 /// As `load`, telling an incompatible checkpoint apart from a damaged one.
 pub fn load_checked(path: &Path) -> std::result::Result<Checkpoint, Refusal> {
     let invalid = |reason: String| Refusal::Invalid(reason);
-    let length = std::fs::metadata(path).map_err(|e| invalid(err(e)))?.len();
+    let length = std::fs::metadata(path).map_err(|e| Refusal::Unavailable(err(e)))?.len();
     if length > MAXIMUM_BYTES {
         return Err(invalid("checkpoint exceeds its size bound".into()));
     }
-    let bytes = std::fs::read(path).map_err(|e| invalid(err(e)))?;
+    let bytes = std::fs::read(path).map_err(|e| Refusal::Unavailable(err(e)))?;
     let (header, state) = decode_checked(&bytes)?;
     let named = path
         .file_name()

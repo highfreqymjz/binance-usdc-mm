@@ -5528,6 +5528,19 @@ impl State {
     /// holding clock, the directional exposure-time consumed, and the
     /// latched margin first crossing (final design §4.3, §6.5).
     fn apply_inner(&mut self, event: &Event) -> Result<()> {
+        let (cash_rows, trade_rows) = match event {
+            Event::Cash { .. } => (1, 0),
+            Event::Fill { .. } => (0, 1),
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) =>
+                frame.facts.iter().fold((0, 0), |(cash, trades), fact| match fact {
+                    crate::input::Fact::Cash { .. } => (cash + 1, trades),
+                    crate::input::Fact::Fill { .. } => (cash, trades + 1),
+                    _ => (cash, trades),
+                }),
+            _ => (0, 0),
+        };
+        if cash_rows != 0 { self.ledger.prepare_cash_frame(cash_rows)?; }
+        if trade_rows != 0 { self.ledger.prepare_trade_frame(trade_rows)?; }
         // A checkpoint written before the receipt field existed may still
         // carry a verified active model. Preserve its public cuts before a
         // state transition can drop that model.
@@ -7513,7 +7526,7 @@ impl State {
                     return Err("fill evidence identifies a different managed order".into());
                 }
                 let mut booked = trade.clone();
-                if let Some(old) = self.ledger.recorded_trade(trade.id)
+                if let Some(old) = self.ledger.lookup_trade(trade.id)?
                     && old.managed_order_id.is_none()
                     && !order.order.has_trade(trade.id)
                 {
@@ -9547,6 +9560,7 @@ impl Engine {
         for (_, candidate) in crate::checkpoint::list(path)? {
             let checkpoint = match crate::checkpoint::load_checked(&candidate) {
                 Ok(checkpoint) => checkpoint,
+                Err(crate::checkpoint::Refusal::Unavailable(reason)) => return Err(reason),
                 Err(refusal @ crate::checkpoint::Refusal::Incompatible { .. }) => {
                     rejected.push(format!("{}: {refusal}", candidate.display()));
                     incompatible.push(refusal.to_string());

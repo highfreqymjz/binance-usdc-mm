@@ -39,6 +39,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/mm/%i
 ProtectHome=yes
+Environment=MM_HISTORY_SPOOL_DIR=/var/lib/mm/%i
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

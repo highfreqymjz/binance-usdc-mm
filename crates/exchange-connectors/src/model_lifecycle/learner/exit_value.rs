@@ -17,6 +17,7 @@ struct ExitEpisode {
     started_ns: u64,
     ended_ns: u64,
     position: i64,
+    confirmed_opening: Option<bool>,
     market: Option<String>,
     exit_policy: Option<String>,
     rule_version: Option<u64>,
@@ -56,6 +57,7 @@ impl ExitLearning {
                 started_ns: after.clock_ns,
                 ended_ns: after.clock_ns,
                 position: before.ledger.position,
+                confirmed_opening: Some(before.position_confirmed),
                 market: before
                     .model
                     .as_ref()
@@ -83,8 +85,14 @@ impl ExitLearning {
             || sample.exit_policy != after.config.mandate.exit_policy
             || sample.rule_version != Some(after.config.contract.identity.rules_version)
             || before.ledger.new_cash_ids(&after.ledger).any(mm_core::input::is_funding_cash_identity)
-            || before.funding_forecast.as_ref().zip(after.funding_forecast.as_ref())
-                .is_some_and(|(a,b)| a.next_funding_ms != b.next_funding_ms)
+            || !before.model.as_ref().and_then(|model| {
+                let (prior, _, (first_possible, _)) =
+                    before.current_inventory_funding(model, before.clock_ns).ok()?;
+                let (next, _, _) = after.current_inventory_funding(model, after.clock_ns).ok()?;
+                Some(prior.next_funding_ms == next.next_funding_ms && after.clock_ns < first_possible)
+            }).unwrap_or(false)
+            || before.model.as_ref().map(|m| &m.market.parameters_sha256)
+                != after.model.as_ref().map(|m| &m.market.parameters_sha256)
             || after.clock_ns < before.clock_ns
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || attempt.is_some_and(|a| !matches!(a, Action::Reduce { .. }))
@@ -214,6 +222,10 @@ impl ExitLearning {
                 && sample.rule_version == Some(state.config.contract.identity.rules_version)
                 && sample.market.as_ref() == Some(&model.market.parameters_sha256)
         };
+        if self.open.iter().chain(&self.recent).filter(|p| comparable(p))
+            .any(|p| p.confirmed_opening != Some(true)) {
+            return Err("exit trajectory has unclassified initial inventory".into());
+        }
         let mut by_position = BTreeMap::<i64, Vec<&ExitEpisode>>::new();
         for sample in self.recent.iter().filter(|sample| comparable(sample)) {
             by_position.entry(sample.position).or_default().push(sample);

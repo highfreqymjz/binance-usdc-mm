@@ -711,7 +711,7 @@ impl ExecutionStatistics {
         let Some(trade) = record["trade_id"].as_u64().and_then(|id| state.ledger.recorded_trade(id)) else {
             return;
         };
-        if let Some(fee_bps) = markout_fee_bps(&state.config.contract, trade) {
+        if let Some(fee_bps) = markout_fee_bps(&state.config.contract, &trade) {
             if let Some(stats) = self.markout_series(series) {
                 stats.book_fee(gross_bps, fee_bps);
             }
@@ -2809,7 +2809,7 @@ impl AttemptExecution {
             remaining = remaining.checked_sub(trade.quantity)?;
             let mut execution = Self {
                 order: mm_core::joint::control::OrderKey { id: key.id, generation: old.generation },
-                trade: trade.clone(), received_ns: frame.receive_ns,
+                trade: trade.as_ref().clone(), received_ns: frame.receive_ns,
                 execution_time_bounds_ns: trade.execution_ms.and_then(execution_time_bounds_ns),
                 through: through.clone(),
                 inventory_before_atoms, inventory_after_atoms: position, remaining_atoms: remaining,
@@ -2829,7 +2829,7 @@ impl AttemptExecution {
         if let Some(trade) = state.ledger.recorded_trade(self.trade.id)
             && self.trade != *trade
         {
-            self.trade = trade.clone();
+            self.trade = trade.into_owned();
             self.net_edge_18 = self.net_edge(state);
             return true;
         }
@@ -4516,7 +4516,13 @@ impl LearnerState {
             fill_learning.observe(sequence, hash, before, event, after, config.binding.environment);
             inventory_exits.observe(before, after, event);
             exit_value.observe(before, after, event);
-            order_value.observe(before, after, event);
+            let origin = match event {
+                Event::Attempt { command_id, .. } => attempt_public_evidence.pending.get(command_id)
+                    .filter(|attempt| attempt.origin.through.sequence == sequence)
+                    .map(|attempt| &attempt.origin),
+                _ => None,
+            };
+            order_value.observe(before, after, event, origin);
             funding_forecast_calibration.observe(sequence, &hash, before, after)?;
             TerminalDisposalObservation::observe(terminal_disposal, sequence, hash, previous, before, after, event);
             if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {

@@ -64,6 +64,9 @@ pub struct RestingOrderBounds {
     pub side: i8,
     pub price_ticks: i64,
     pub ahead_lots: Interval,
+    /// A statistical row conditioned on this observed queue enclosure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_queue: bool,
     pub minimum_observed_age_ns: u64,
     pub maximum_observed_age_ns: u64,
     pub minimum_remaining_lots: i64,
@@ -868,6 +871,7 @@ impl LocalContinuation {
         let mut bands = Vec::new();
         for bound in self.resting_orders.iter().filter(|bound| {
             bound.side == order.side && bound.price_ticks == order.price_ticks
+                && (!bound.exact_queue || bound.ahead_lots == order.ahead_lots)
                 && bound.ahead_lots.lower <= order.ahead_lots.lower
                 && bound.ahead_lots.upper >= order.ahead_lots.upper
                 && bound.minimum_remaining_lots <= maximum

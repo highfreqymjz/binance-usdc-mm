@@ -1,4 +1,6 @@
 //! Financial changes derived from one applied Core WAL frame.
+mod archive;
+use archive::BookingArchive;
 use crate::{
     Result,
     engine::{Event, State},
@@ -63,8 +65,8 @@ pub struct ObservedDrawdown {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingLedger {
-    #[serde(default, skip_serializing_if = "imbl::OrdMap::is_empty")]
-    sealed_bookings: imbl::OrdMap<u64, std::sync::Arc<BookingBlock>>,
+    #[serde(default, skip_serializing_if = "BookingArchive::is_empty")]
+    sealed_bookings: BookingArchive,
     pub bookings: imbl::OrdMap<u64, BookingBatch>,
     pub first_unprojected_sequence: Option<u64>,
     pub closing: Option<crate::engine::OperatingOpening>,
@@ -82,7 +84,7 @@ impl OperatingLedger {
     // They retain their original WAL sequence and do not change the deduplication ledger.
     fn seal_prefix(&mut self) -> Result<()> {
         if self.bookings.len() < 2 * BLOCK_BATCHES { return Ok(()); }
-        let previous = self.sealed_bookings.get_max().map(|(_, block)| block.last);
+        let previous = self.sealed_bookings.last;
         let mut rows = Vec::new();
         let mut total = 0usize;
         for (&sequence, batch) in self.bookings.range((previous.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
@@ -105,9 +107,9 @@ impl OperatingLedger {
         let first = rows[0].0;
         let last = rows[rows.len() - 1].0;
         let keys: Vec<_> = rows.into_iter().map(|(key, _)| key).collect();
-        self.sealed_bookings.insert(first, std::sync::Arc::new(BookingBlock {
+        self.sealed_bookings.push(first, &BookingBlock {
             last, bytes: raw.len() as u64, sha256: crate::journal::hex(&sha2::Sha256::digest(&raw)), data,
-        }));
+        })?;
         for key in keys { self.bookings.remove(&key); }
         Ok(())
     }
@@ -115,7 +117,7 @@ impl OperatingLedger {
     pub fn visit_bookings(&self, mut visit: impl FnMut(u64, &BookingBatch) -> Result<()>) -> Result<()> {
         let mut hot = self.bookings.iter().peekable();
         let mut prior = None;
-        for (&first, block) in &self.sealed_bookings {
+        self.sealed_bookings.visit(|first, block| {
             while hot.peek().is_some_and(|(key, _)| **key < first) {
                 let (&key, batch) = hot.next().expect("peeked");
                 visit(key, batch)?;
@@ -140,7 +142,8 @@ impl OperatingLedger {
             }
             for (key, batch) in rows { visit(key, &batch)?; }
             prior = Some(block.last);
-        }
+            Ok(())
+        })?;
         for (&key, batch) in hot { visit(key, batch)?; }
         Ok(())
     }

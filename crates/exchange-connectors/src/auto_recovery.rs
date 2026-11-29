@@ -1954,7 +1954,7 @@ fn attribute_known_trades(
     let mut legacy_fills = Vec::new();
     for fill in fills.iter_mut().filter(|fill| fill.client_id.is_none()) {
         let (trade, _) = crate::private::trade_identity(binding, &fill.symbol, &fill.external_id)?;
-        let Some(booked) = state.ledger.recorded_trade(trade) else { continue };
+        let Some(booked) = state.ledger.lookup_trade(trade)? else { continue };
         let native_id = crate::private::native_trade_id(&fill.external_id)?;
         if booked.native_trade_id.is_some_and(|id| id != native_id) {
             return Err("conflicting native trade identity in history".into());
