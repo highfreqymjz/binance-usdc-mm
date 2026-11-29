@@ -400,7 +400,9 @@ impl FillCell {
         // the empirical atoms directly, without calibrating them a second time.
         let mut suffix = Interval::point(0.0);
         for (index, outcome) in self.outcomes.iter().enumerate().rev() {
-            let required = index.checked_sub(1).map_or(Interval::point(1.0), |tail| self.fill_tails[tail]);
+            let required = index.checked_sub(1).map_or(Ok(Interval::point(1.0)), |tail| {
+                self.fill_tails[tail].clamp(0.0, self.price_match.upper)
+            })?;
             suffix = suffix.add(outcome.probability)?
                 .clamp(required.lower, required.upper)
                 .map_err(|_| "conditional fill tails and quantity atoms are inconsistent".to_string())?;
@@ -450,6 +452,31 @@ fn intersection_probability(left: Interval, right: Interval) -> Result<Interval>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_forecast_requires_current_quantity_identity() -> serde_json::Result<()> {
+        let forecast = ConditionalFillForecast {
+            key: FillCellKey {
+                context: FillContext {
+                    quote: CommandQuote { side: 1, passive_offset_ticks: 0, remaining_lots: 1 },
+                    spread_ticks: 1,
+                    ahead_microlots: 0,
+                    imbalance_micros: 0,
+                    reference_imbalance_micros: None,
+                },
+                arrival_band: 0,
+                end_ns: 1,
+            },
+            trade_lot_support: None,
+            moments: FillMoments::zero(),
+            structural_fill_tails: Vec::new(),
+        };
+        let mut encoded = serde_json::to_value(&forecast)?;
+        assert_eq!(serde_json::from_value::<ConditionalFillForecast>(encoded.clone())?, forecast);
+        encoded.as_object_mut().unwrap().remove("trade_lot_support");
+        assert!(serde_json::from_value::<ConditionalFillForecast>(encoded).is_err());
+        Ok(())
+    }
 
     #[test]
     fn price_match_and_service_keep_dependence_uncertainty() -> Result<()> {

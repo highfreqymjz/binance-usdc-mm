@@ -104,6 +104,7 @@ mod calibration_tracks {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Origin {
     forecast: OrderForecast,
     started_ns: u64,
@@ -121,6 +122,7 @@ struct Origin {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PendingLabel {
     origin: Origin,
     key: FillCellKey,
@@ -140,6 +142,7 @@ impl PendingLabel {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Outcome {
     filled_lots: i64,
     mark_move_ticks: Option<f64>,
@@ -167,6 +170,7 @@ enum ExposureEnd {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Exposure {
     origin: Origin,
     ended_ns: u64,
@@ -224,7 +228,7 @@ pub(super) struct FillLearning {
     coverage_gap: bool,
     #[serde(with = "calibration_tracks")]
     tracks: BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>,
-    #[serde(default, with = "calibration_tracks")]
+    #[serde(with = "calibration_tracks")]
     service_tracks: BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>,
     exposures: VecDeque<Exposure>,
     pub(super) forecast_errors: ForecastErrors,
@@ -762,6 +766,16 @@ fn merged_mark_bounds(
     left.add(right).ok()
 }
 
+// Outcome Marks originate as integer tick differences. Their diagnostic
+// binary64 conversion may round integers beyond the exact mantissa range.
+fn observed_mark_bounds(mark: f64) -> Interval {
+    if mark.abs() < (1u64 << f64::MANTISSA_DIGITS) as f64 {
+        Interval::point(mark)
+    } else {
+        Interval { lower: mark.next_down(), upper: mark.next_up() }
+    }
+}
+
 fn supported_mark_sum(bounds: Option<Interval>, marks: u64, support: Interval) -> mm_core::Result<Interval> {
     let supported = support.mul(count_interval(marks))?;
     match bounds {
@@ -771,6 +785,7 @@ fn supported_mark_sum(bounds: Option<Interval>, marks: u64, support: Interval) -
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OutcomeStatistics {
     exact: u64,
     possible: u64,
@@ -781,6 +796,7 @@ struct OutcomeStatistics {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RightCensoredQuantity {
     samples: u64,
     marks: u64,
@@ -792,6 +808,7 @@ struct RightCensoredQuantity {
 // IEEE exponent buckets bound storage independently of label history. Each
 // bucket keeps the actual hazard range, including zero and infinite hazards.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HazardBucket {
     samples: u64,
     lower_probability: f64,
@@ -812,6 +829,7 @@ impl HazardBucket {
 // feature projections have at most 129 dyadic signed-integer cells each.
 // Quantity-tail checks add at most 64 cells, without a Cartesian product.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ServiceCheck {
     samples: u64,
     positive: u64,
@@ -855,6 +873,7 @@ impl ServiceCheck {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SufficientStatistics {
     samples: u64,
     positive: u64,
@@ -986,7 +1005,7 @@ impl SufficientStatistics {
                 statistics.possible += 1;
                 if let Some(mark) = outcome.mark_move_ticks {
                     statistics.mark_sum_bounds = merged_mark_bounds(statistics.mark_sum_bounds, statistics.marks,
-                        Some(Interval::point(mark)), 1);
+                        Some(observed_mark_bounds(mark)), 1);
                     statistics.marks += 1;
                     statistics.mark_sum += mark;
                 }
@@ -997,7 +1016,7 @@ impl SufficientStatistics {
                 censored.samples += 1;
                 if let Some(mark) = outcome.mark_move_ticks {
                     censored.mark_sum_bounds = merged_mark_bounds(censored.mark_sum_bounds, censored.marks,
-                        Some(Interval::point(mark)), 1);
+                        Some(observed_mark_bounds(mark)), 1);
                     censored.marks += 1;
                     censored.mark_sum += mark;
                 }
@@ -1319,6 +1338,7 @@ impl SufficientStatistics {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CalibrationTrack {
     key: FillCellKey,
     shared_service: bool,
@@ -1576,5 +1596,30 @@ impl CalibrationTrack {
         let cell = self.published.as_ref()?;
         (self.mark_support == (Interval { lower: -width, upper: width })
             && cell.training_samples >= minimum_fills.max(2)).then(|| cell.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_checkpoint_requires_complete_current_statistics() -> serde_json::Result<()> {
+        let encoded = serde_json::to_value(FillLearning::default())?;
+        let restored: FillLearning = serde_json::from_value(encoded.clone())?;
+        assert_eq!(restored.pending(), 0);
+        for field in ["service_tracks", "diagnostic_exposures_evicted", "labels_untracked_at_capacity"] {
+            let mut incomplete = encoded.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<FillLearning>(incomplete).is_err(), "{field}");
+        }
+        let mut statistics = serde_json::to_value(OutcomeStatistics::default())?;
+        serde_json::from_value::<OutcomeStatistics>(statistics.clone())?;
+        statistics.as_object_mut().unwrap().remove("mark_sum_bounds");
+        assert!(serde_json::from_value::<OutcomeStatistics>(statistics).is_err());
+        let mut obsolete = serde_json::to_value(OutcomeStatistics::default())?;
+        obsolete.as_object_mut().unwrap().insert("obsolete_field".into(), serde_json::Value::Null);
+        assert!(serde_json::from_value::<OutcomeStatistics>(obsolete).is_err());
+        Ok(())
     }
 }

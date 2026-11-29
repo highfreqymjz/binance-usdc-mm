@@ -474,9 +474,39 @@ impl CommandEffectCell {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandFillShape {
+    /// Total settled fill across the command's referenced order identity.
     pub lots: i64,
     pub terminal: bool,
     pub amended_generation: bool,
+    /// Portion of the total executed on the old generation of a confirmed amend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_generation_lots: Option<i64>,
+}
+
+impl CommandFillShape {
+    fn covered_by(self, key: CommandEffectKey) -> bool {
+        if self.lots <= 0 {
+            return false;
+        }
+        let prior_lots = self.prior_generation_lots.unwrap_or(0);
+        if self.prior_generation_lots.is_some_and(|lots| lots <= 0 || lots >= self.lots)
+            || (prior_lots > 0 && !self.amended_generation)
+        {
+            return false;
+        }
+        let quote = if self.amended_generation {
+            if key.operation != CommandOperation::Amend
+                || !key.geometry.previous.is_some_and(|old| prior_lots < old.remaining_lots)
+            {
+                return false;
+            }
+            key.geometry.requested
+        } else {
+            key.geometry.previous.or(key.geometry.requested)
+        };
+        quote.is_some_and(|quote| self.lots <= quote.remaining_lots
+            && (self.terminal || self.lots < quote.remaining_lots))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -695,19 +725,7 @@ impl ExecutionLaw {
                 }
                 if cell.settled_fills.windows(2).any(|pair| pair[0].shape >= pair[1].shape)
                     || cell.settled_fills.iter().any(|fill| {
-                        let shape = fill.shape;
-                        let quote = if shape.amended_generation && key.operation == CommandOperation::Amend {
-                            key.geometry.requested
-                        } else if !shape.amended_generation {
-                            key.geometry.previous.or(key.geometry.requested)
-                        } else {
-                            None
-                        };
-                        shape.lots <= 0 || quote.is_none_or(|quote| {
-                            shape.lots > quote.remaining_lots
-                                || (!shape.terminal && shape.lots == quote.remaining_lots)
-                        })
-                            || fill.fee_rounding_scale > 18
+                        !fill.shape.covered_by(key) || fill.fee_rounding_scale > 18
                     })
                 {
                     return Err("invalid settled command fill support".into());

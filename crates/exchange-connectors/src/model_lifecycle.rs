@@ -6,6 +6,7 @@
 pub mod learner;
 pub mod public_learner;
 mod evidence_checkpoint;
+mod resource_pressure;
 
 use crate::{
     Result,
@@ -180,6 +181,9 @@ pub(crate) fn lower_priority() {
 /// Opening the stable directory for each attempt gives independent flock
 /// handles and works with the Learner's read-only mount.
 pub(crate) fn try_background_work(wal: &Path) -> Result<Option<std::fs::File>> {
+    if resource_pressure::routine_work_should_wait() {
+        return Ok(None);
+    }
     let directory = wal.parent().filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let slot = std::fs::File::open(directory)

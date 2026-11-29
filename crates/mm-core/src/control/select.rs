@@ -4,7 +4,7 @@
 use super::execution::OrderBelief;
 use super::fill::{ConditionalFillForecast, FillContext, FillMoments, OrderForecast};
 use super::interval::Interval;
-use super::inventory::{InventoryQuery, InventoryState, InventoryValues, ReferenceQuote};
+use super::inventory::{SolverWork, reserve_solver_items, InventoryQuery, InventoryState, InventoryValues, ReferenceQuote};
 use super::kernel::{self, CommandTransition, KernelInput, KernelOrder, RestingAge};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
@@ -697,8 +697,9 @@ pub(crate) fn inventory_reference_rows(
     waiting_capital: f64,
     command_capital_upper: f64,
     disposal: &ValueVector,
+    constraints: Option<&super::reward::OperatingConstraints>,
     review: &mut Option<kernel::InventoryReviewKernel>,
-    work: &mut usize,
+    work: &mut dyn SolverWork,
 ) -> Result<(InventoryState, Vec<InventoryState>)> {
     let fee_rounding_scale = inputs.contract.fee_schedule.as_ref()
         .filter(|fees| fees.usable_at(inputs.now_ns / 1_000_000))
@@ -734,6 +735,7 @@ pub(crate) fn inventory_reference_rows(
     let review = review.as_mut().ok_or("reference market review unavailable")?;
     let waiting = review.waiting_state(lots, waiting_capital, disposal.clone(), work)?;
     let command_probe = KernelInput { capital_money: command_capital_upper, requests: 1.0, ..probe };
+    reserve_solver_items::<InventoryState>(work, candidates.len())?;
     let mut alternatives = Vec::new();
     // A pending order command or execution report that cannot be assigned to
     // an order changes executable quantity and the command/event joint law.
@@ -749,7 +751,7 @@ pub(crate) fn inventory_reference_rows(
         let command = command_transition(inputs, candidate)?;
         match kernel::command_inventory_state(
             &command_probe, review, &command, continuation, fee_rounding_scale,
-            lattice, disposal.clone(), work,
+            lattice, disposal.clone(), constraints, work,
         ) {
             Ok(mut state) => {
                 if let CandidateKind::Post { side, price_ticks, lots: quote_lots } = &candidate.kind {
@@ -771,13 +773,13 @@ pub(crate) fn inventory_reference_rows(
     Ok((waiting, alternatives))
 }
 
-/// Evaluate the command needed to move one confirmed working order toward
-/// the inventory target. The comparison stays on the Learner's cut.
+/// Compare one-command steps toward the inventory target against keeping
+/// all current orders. The Learner publishes at most one step per cut.
 pub(crate) fn working_transition(
     inputs: &ControlInputs<'_>, model: &Model, continuation: &LocalContinuation,
     constraints: &super::reward::OperatingConstraints, lattice: &std::ops::RangeInclusive<i64>,
     values: &InventoryValues, target: Option<&ReferenceQuote>, horizon: f64, remaining: Interval,
-    disposal: &ValueVector, review: &mut kernel::InventoryReviewKernel, work: &mut usize,
+    disposal: &ValueVector, review: &mut kernel::InventoryReviewKernel, work: &mut dyn SolverWork,
     legal: impl Fn(&Plan) -> Result<()>,
 ) -> Result<Option<(Candidate, Interval)>> {
     if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty() || inputs.request_headroom == 0
@@ -785,37 +787,43 @@ pub(crate) fn working_transition(
     {
         return Ok(None);
     }
-    let mut live = inputs.orders.iter().filter(|order| order.remaining_lots > 0);
-    let Some(order) = live.next() else { return Ok(None); };
-    if live.next().is_some() || !order.resting || order.command_pending {
+    let live: Vec<_> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
+    if live.iter().any(|order| !order.resting || order.command_pending || order.reduce_only) {
         return Ok(None);
     }
-    let key = OrderKey { id: order.order_id, generation: order.generation };
-    let (kind, action, risk_increasing) = match target {
-        Some(quote) if quote.side == order.side => {
-            if !inputs.amend_allowed || (quote.price_ticks == order.price_ticks && quote.lots == order.remaining_lots) {
-                return Ok(None);
-            }
+    let retained = live.iter().find(|order| target.is_some_and(|quote| {
+        quote.side == order.side && quote.price_ticks == order.price_ticks && quote.lots == order.remaining_lots
+    })).map(|order| order.order_id);
+    let candidate_work = live.len().checked_mul(2).ok_or("working transition work overflow")?;
+    work.charge(candidate_work)?;
+    let mut candidates = Vec::with_capacity(candidate_work);
+    for order in live {
+        if retained == Some(order.order_id) {
+            continue;
+        }
+        let key = OrderKey { id: order.order_id, generation: order.generation };
+        if inputs.cancel_allowed {
+            candidates.push((
+                CandidateKind::Cancel { order_id: key.id },
+                Action::Cancel { key: key.clone() },
+                false,
+            ));
+        }
+        if inputs.amend_allowed && retained.is_none()
+            && let Some(quote) = target.filter(|quote| quote.side == order.side)
+        {
             let total_lots = order.filled_lots.checked_add(quote.lots).ok_or("amend total overflow")?;
             let new_generation = order.generation.checked_add(1).ok_or("amend generation overflow")?;
-            (
+            candidates.push((
                 CandidateKind::Amend { order_id: key.id, price_ticks: quote.price_ticks, total_lots },
                 Action::Amend { key, new_generation, price: quote.price_ticks, total_lots },
                 true,
-            )
+            ));
         }
-        _ if inputs.cancel_allowed => (CandidateKind::Cancel { order_id: key.id }, Action::Cancel { key }, false),
-        _ => return Ok(None),
-    };
-    let candidate = Candidate {
-        label: if risk_increasing { "published-amend".into() } else { "published-cancel".into() },
-        kind, risk_increasing, requests: 1,
-        plan: Plan { commands: vec![Command { id: inputs.next_command_id, after_ack: Vec::new(), action }] },
-    };
-    if legal(&candidate.plan).is_err() {
+    }
+    if candidates.is_empty() {
         return Ok(None);
     }
-    let transition = command_transition(inputs, &candidate)?;
     let fee_rounding_scale = inputs.contract.fee_schedule.as_ref()
         .filter(|fees| fees.usable_at(inputs.now_ns / 1_000_000))
         .ok_or("Unknown: working transition lacks a current fee schedule")?.rounding_scale;
@@ -830,27 +838,50 @@ pub(crate) fn working_transition(
         mark_variance_ticks2_per_second: continuation.mark_variance_ticks2_per_second,
         capital_money: inputs.capital_money, requests: 0.0,
     };
-    let keep = review.keeping_state(&probe, continuation, fee_rounding_scale, lattice, disposal.clone(), work)?;
-    let worst_price = probe.orders.iter().chain(transition.requested.iter())
+    let worst_price = probe.orders.iter()
         .fold(model.support.maximum_mark_ticks, |worst, order| worst.max(order.price_ticks))
+        .max(target.map_or(0, |quote| quote.price_ticks))
         .checked_mul(inputs.tick_atoms).ok_or("working transition capital price overflow")?;
     let gross = i64::from(continuation.maximum_gross_lots).checked_mul(inputs.lot_atoms)
         .ok_or("working transition capital quantity overflow")?;
     let capital = inputs.contract.required_margin(inputs.contract.notional(worst_price, gross)?)? as f64
         / 10_f64.powi(i32::from(inputs.contract.money_decimals));
-    let command_probe = KernelInput { capital_money: capital.next_up(), requests: 1.0, ..probe };
-    let changed = kernel::command_inventory_state(
-        &command_probe, review, &transition, continuation, fee_rounding_scale, lattice, disposal.clone(), work,
-    )?;
+    let probe = KernelInput { capital_money: capital.next_up(), ..probe };
+    let keep = review.keeping_state(&probe, continuation, fee_rounding_scale, lattice, disposal.clone(), work)?;
+    let command_probe = KernelInput { requests: 1.0, ..probe };
     let mut query = InventoryQuery::new(values);
     let origin_lots = inputs.inventory_lots;
-    let mut score_at = |lots| {
-        *work = work.checked_sub(1).ok_or("inventory solver budget exhausted")?;
-        constraints.score(&query.evaluate((lots, lots), remaining)?)
-    };
-    let origin = score_at(origin_lots)?;
-    let advantage = changed.advantage_rate(&keep, origin, constraints, score_at)?;
-    Ok((advantage.lower > 0.0).then_some((candidate, advantage)))
+    let (points, bands) = values.time_slices(remaining)?;
+    let slices = points.len().checked_add(bands.len()).ok_or("working transition value lookup work overflow")?;
+    work.charge(slices.max(1))?;
+    let origin = constraints.score(&query.evaluate((origin_lots, origin_lots), remaining)?)?;
+    let mut selected: Option<(Candidate, Interval)> = None;
+    for (kind, action, risk_increasing) in candidates {
+        let candidate = Candidate {
+            label: if risk_increasing { "published-amend".into() } else { "published-cancel".into() },
+            kind, risk_increasing, requests: 1,
+            plan: Plan { commands: vec![Command { id: inputs.next_command_id, after_ack: Vec::new(), action }] },
+        };
+        if legal(&candidate.plan).is_err() {
+            continue;
+        }
+        let transition = command_transition(inputs, &candidate)?;
+        let changed = match kernel::command_inventory_state(
+            &command_probe, review, &transition, continuation, fee_rounding_scale, lattice, disposal.clone(), Some(constraints), work,
+        ) {
+            Ok(state) => state,
+            Err(reason) if reason.starts_with("Unknown:") => continue,
+            Err(reason) => return Err(reason),
+        };
+        let advantage = changed.advantage_rate(&keep, origin, constraints, |lots| {
+            work.charge(slices.max(1))?;
+            constraints.score(&query.evaluate((lots, lots), remaining)?)
+        })?;
+        if advantage.lower > 0.0 && selected.as_ref().is_none_or(|(_, best)| advantage.lower > best.lower) {
+            selected = Some((candidate, advantage));
+        }
+    }
+    Ok(selected)
 }
 
 fn post_candidate(side: i8, price: i64, lots: i64, order_id: u64, command_id: u64) -> Candidate {
@@ -931,9 +962,12 @@ pub(crate) fn follow_reference(
     model: &Model,
     control: &super::snapshot::ControlSnapshot,
     review_ns: u64,
-    target: Option<&super::inventory::ReferenceQuote>,
+    inventory_decision: &super::snapshot::InventoryDecision,
+    transition: Option<&super::snapshot::WorkingTransition>,
     quote_legal: impl Fn(&Plan) -> Result<()>,
 ) -> Result<Decision> {
+    use super::snapshot::InventoryDecision;
+    let target = inventory_decision.quote();
     let working = DesiredState::at_cut(inputs);
     let horizon = review_ns.checked_sub(inputs.now_ns).filter(|elapsed| *elapsed > 0)
         .ok_or("published reference review deadline has elapsed")? as f64 / 1e9;
@@ -955,6 +989,9 @@ pub(crate) fn follow_reference(
         review_ns, omissions: Vec::new(), horizon_seconds: horizon, identification: false,
     };
     let execute = (|| -> Result<()> {
+        if matches!(inventory_decision, InventoryDecision::Unknown) {
+            return Err("published inventory assessment lacks conclusive quote evidence".into());
+        }
         if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty()
             || inputs.orders.iter().any(|order| order.remaining_lots > 0 && (!order.resting || order.command_pending))
         {
@@ -973,34 +1010,56 @@ pub(crate) fn follow_reference(
             Ok(())
         };
         check_reachable(&working)?;
-        match working.orders.as_slice() {
-            [] => {}
-            [order] if target.is_some_and(|quote| quote.side == order.side
-                && quote.price_ticks == order.price_ticks && quote.lots == order.remaining_lots) => {
-                return Ok(());
+        let (candidate, score) = match working.orders.as_slice() {
+            [] => {
+                let target = match inventory_decision {
+                    InventoryDecision::Post(target) => target,
+                    InventoryDecision::NoAdmissibleQuote => {
+                        decision.omissions.push(("post".into(), "no admissible quote in the supported domain".into()));
+                        return Ok(());
+                    }
+                    InventoryDecision::NoPositiveAdvantage => {
+                        decision.omissions.push(("post".into(), "no evaluated quote has positive advantage".into()));
+                        return Ok(());
+                    }
+                    InventoryDecision::Unknown => {
+                        return Err("published inventory assessment lacks conclusive quote evidence".into());
+                    }
+                };
+                if !supported_reference_post(inputs, model, target.side, target.price_ticks, target.lots)? {
+                    return Err("reference post outside current quote support".into());
+                }
+                (post_candidate(target.side, target.price_ticks, target.lots,
+                    inputs.next_order_id, inputs.next_command_id), target.improvement_per_second)
             }
-            _ => return Err("working orders require a published execution transition".into()),
-        }
-        let Some(target) = target else { return Ok(()); };
+            [order, ..] => {
+                let Some(transition) = transition else {
+                    if working.orders.len() == 1 && target.is_some_and(|quote| quote.side == order.side
+                        && quote.price_ticks == order.price_ticks && quote.lots == order.remaining_lots)
+                    {
+                        return Ok(());
+                    }
+                    return Err("working order requires an applicable published execution transition".into());
+                };
+                let mut candidate = transition.candidate.clone();
+                candidate.plan.commands[0].id = inputs.next_command_id;
+                (candidate, transition.advantage_per_second)
+            }
+        };
         if inputs.request_headroom == 0 {
             return Err("no economic request headroom".into());
         }
-        if !supported_reference_post(inputs, model, target.side, target.price_ticks, target.lots)? {
-            return Err("reference post outside current quote support".into());
-        }
-        let candidate = post_candidate(target.side, target.price_ticks, target.lots,
-            inputs.next_order_id, inputs.next_command_id);
         let desired = working.propose(inputs, &candidate)?;
         check_reachable(&desired)?;
         let plan = desired.plan_from(&working, inputs, inputs.next_command_id)?;
         if plan != candidate.plan {
-            return Err("published post differs from its desired transition".into());
+            return Err("published command differs from its desired transition".into());
         }
         quote_legal(&plan)?;
         decision.choice = Choice::Candidate(decision.evaluated.len());
         decision.desired_state = Some(desired);
         decision.evaluated.push(Evaluated {
-            candidate, value: None, score: target.improvement_per_second,
+            candidate, value: None, score,
             elapsed_seconds, rows: 0, resting_forecasts: Vec::new(),
             command_fill_forecast: None, reference_fifo_value: None,
         });

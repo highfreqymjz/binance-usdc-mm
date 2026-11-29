@@ -1,8 +1,8 @@
 # Learning Core of one instance: the `learner` entry of the same
 # config. Two workers in one process read the Trader's committed Core WAL:
 # the public market Learner keeps the QR-Hawkes law (public-committed.json)
-# and the control Learner calibrates the execution law and qualifies finite
-# local continuation evidence under core.mandate.operating. It publishes
+# and the control Learner calibrates the execution law and checks coverage
+# of the current operating cut. It publishes
 # control-publication.json in its state directory, which the Trader installs
 # through the shared mm group. Both write only their own state directory.
 # The worker has no account, credentials or IP network. Killing it, or its
@@ -36,8 +36,8 @@ Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/li
 ExecStart=/bin/sh -c 'exec "$MM_BIN" --venue "$VENUE" --environment "${ENVIRONMENT:-live}" --symbol "$SYMBOL" learner --config "$MM_STATE_ROOT/%i/config.json" --poll-seconds "$MM_LEARNER_POLL_S"'
 KillMode=control-group
 TimeoutStopSec=30
-# Its checkpoint is durable before the Trader archives what it covers: a
-# restart continues from it. 78: config refused.
+# The Trader reclaims sealed WAL segments only after both workers durably
+# acknowledge them. A restart resumes each worker's checkpoint. 78: config refused.
 Restart=on-failure
 RestartSec=30
 RestartSteps=5

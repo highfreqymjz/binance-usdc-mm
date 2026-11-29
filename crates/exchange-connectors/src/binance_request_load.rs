@@ -416,7 +416,7 @@ const FILLS: Read = binance("GET /fapi/v1/userTrades", 5);
 const INCOME: Read = binance("GET /fapi/v1/income", 30);
 const API_TRADING_STATUS: Read = binance("GET /fapi/v1/apiTradingStatus", 10);
 const ORDER_RATE_LIMIT: Read = binance("GET /fapi/v1/rateLimit/order", 1);
-const FUNDING_HISTORY: Read = binance("GET /fapi/v1/fundingRate", 0);
+const FUNDING_HISTORY: Read = binance("GET /fapi/v1/fundingRate", 10);
 const MARK: Read = binance("GET /fapi/v1/premiumIndex", 1);
 const COMMISSION: Read = binance("GET /fapi/v1/commissionRate", 20);
 const ORDER: Read = binance("GET /fapi/v1/order", 1);
@@ -450,8 +450,6 @@ const BINANCE_FULL: &[Read] = &[
     API_TRADING_STATUS,
     ORDER_RATE_LIMIT,
     FUNDING_HISTORY,
-    ACCOUNT,
-    POSITIONS,
     MARK,
 ];
 const BINANCE_COMMISSION: &[Read] = &[COMMISSION];
@@ -482,7 +480,19 @@ pub fn request_weight(wire: &crate::execution::WireRequest) -> Result<u64> {
         }
         "/fapi/v1/apiTradingStatus" => API_TRADING_STATUS,
         "/fapi/v1/rateLimit/order" => ORDER_RATE_LIMIT,
-        "/fapi/v1/fundingRate" => FUNDING_HISTORY,
+        "/fapi/v1/fundingRate" => {
+            let limit = wire.parameters.get("limit")
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or("funding history query requires a numeric limit")?;
+            let cost = match limit {
+                0 => return Err("funding history limit must be positive".into()),
+                1..=99 => 1,
+                100..=499 => 5,
+                500..=1000 => 10,
+                _ => 20,
+            };
+            binance("GET /fapi/v1/fundingRate", cost)
+        }
         "/fapi/v1/premiumIndex" => MARK,
         "/fapi/v1/commissionRate" => COMMISSION,
         "/fapi/v1/order" => ORDER,

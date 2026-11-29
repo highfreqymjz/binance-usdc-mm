@@ -2,8 +2,8 @@
 # Pre-launch checks of a server for the shadow service, one PASS/FAIL
 # line each; exit 1 if any check fails.
 #
-# usage: mm-preflight.sh [--bin BIN] [--repo DIR] [--state-root /var/lib/mm]
-#          [--instances 1] [--gb-per-instance 70] [--census-gb 0]
+# usage: mm-preflight.sh --required-free-gb N
+#          [--bin BIN] [--repo DIR] [--state-root /var/lib/mm]
 #          [--user mm] [--prefix /opt/mm]
 #
 # Run through sudo to test state-directory writes as the service user.
@@ -11,8 +11,8 @@
 #
 #   time       chronyc tracking (leap status normal, |offset| <= 0.1 s) or, without
 #              chrony, timedatectl NTPSynchronized=yes
-#   disk       free space under --state-root >= instances x gb-per-instance + census-gb;
-#              choose these values from the instance's configured retention and archive limits
+#   disk       free space under --state-root >= required-free-gb;
+#              size the reserve for checkpoint writes and consumer lag
 #   fds        hard open-file limit >= 4096 and fs.file-max >= 65536 (the unit sets
 #              LimitNOFILE=65536)
 #   python3    >= 3.9 (mm-mkconfig, mm-report, the wrappers)
@@ -23,19 +23,19 @@ set -uo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 bin=
 state_root=/var/lib/mm
-instances=1
-gb_per_instance=70
-census_gb=0
+required_free_gb=
 user=mm
 prefix=/opt/mm
 while (($#)); do
+  if [[ $1 != -h && $1 != --help && $# -lt 2 ]]; then
+    echo "mm-preflight: missing value for $1" >&2
+    exit 64
+  fi
   case $1 in
     --bin) bin=$2; shift ;;
     --repo) repo=$2; shift ;;
     --state-root) state_root=$2; shift ;;
-    --instances) instances=$2; shift ;;
-    --gb-per-instance) gb_per_instance=$2; shift ;;
-    --census-gb) census_gb=$2; shift ;;
+    --required-free-gb) required_free_gb=${2:-}; shift ;;
     --user) user=$2; shift ;;
     --prefix) prefix=$2; shift ;;
     -h | --help) sed -n '2,/^set /{ /^set /!p; }' "$0"; exit 0 ;;
@@ -43,6 +43,10 @@ while (($#)); do
   esac
   shift
 done
+if [[ ! $required_free_gb =~ ^[1-9][0-9]*$ ]]; then
+  echo "mm-preflight: --required-free-gb requires a positive integer in GiB" >&2
+  exit 64
+fi
 if [[ -z $bin ]]; then
   bin=$prefix/current/bin/exchange-connectors
   [[ -x $bin ]] || bin=${CARGO_TARGET_DIR:-$repo/target}/release/exchange-connectors
@@ -84,16 +88,16 @@ else
 fi
 
 # disk
-need_gb=$((instances * gb_per_instance + census_gb))
+need_gb=$required_free_gb
 probe=$state_root
 while [[ ! -d $probe && $probe != / ]]; do probe=$(dirname "$probe"); done
 free_kb=$(df -Pk "$probe" 2>/dev/null | awk 'NR == 2 { print $4 }')
 if [[ -n $free_kb ]]; then
   free_gb=$((free_kb / 1024 / 1024))
-  if ((free_gb >= need_gb)); then
-    pass disk "$free_gb GiB free under $probe, need $need_gb GiB ($instances x $gb_per_instance + $census_gb)"
+  if python3 -I -c 'import sys; sys.exit(int(sys.argv[1]) < int(sys.argv[2]))' "$free_gb" "$need_gb"; then
+    pass disk "$free_gb GiB free under $probe, need $need_gb GiB"
   else
-    fail disk "$free_gb GiB free under $probe, need $need_gb GiB ($instances x $gb_per_instance + $census_gb)"
+    fail disk "$free_gb GiB free under $probe, need $need_gb GiB"
   fi
 else
   fail disk "cannot read free space of $probe"

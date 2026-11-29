@@ -158,9 +158,6 @@ pub struct OperatingAuthorization {
     pub minimum_window_fills: u64,
     /// Review horizon of one decision step (s).
     pub review_seconds: f64,
-    /// Evidence for the finite local continuation authorized for this run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_continuation: Option<crate::control::snapshot::LocalContinuation>,
     /// How many completed windows in a row may miss the profit floor before
     /// the operating eligibility is withdrawn.
     pub maximum_missed_windows: u32,
@@ -201,9 +198,6 @@ impl OperatingAuthorization {
             || self.maximum_missed_windows == 0
         {
             return Err("invalid operating authorization".into());
-        }
-        if let Some(continuation) = &self.local_continuation {
-            continuation.validate()?;
         }
         Ok(())
     }

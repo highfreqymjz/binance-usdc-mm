@@ -163,8 +163,9 @@ pub(super) struct OrderedMixture {
 
 impl OrderedMixture {
     pub(super) fn new(values: impl Iterator<Item = Interval>) -> Result<Self> {
-        let mut lower = Vec::new();
-        let mut negative_upper = Vec::new();
+        let count = values.size_hint().0;
+        let mut lower = Vec::with_capacity(count);
+        let mut negative_upper = Vec::with_capacity(count);
         for (index, value) in values.enumerate() {
             value.validate()?;
             lower.push((index, value.lower));

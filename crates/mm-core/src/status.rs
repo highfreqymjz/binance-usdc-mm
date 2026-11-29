@@ -189,9 +189,8 @@ pub struct Status {
     pub model_sha256: Option<String>,
     pub model_epoch: u64,
     pub model_fault: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub model_unavailable: Option<String>,
-    #[serde(default)]
     pub model_outages: u64,
     pub market_degraded: Option<String>,
     pub market_trades: Option<u64>,

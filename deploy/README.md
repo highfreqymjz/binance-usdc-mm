@@ -33,7 +33,7 @@ ssh "$TARGET_HOST" 'python3 -I - binance-BTCUSDC --seconds 60' < deploy/bin/mm-c
 journalctl -u "mm-shadow@${INSTANCE}" -u "mm-learner@${INSTANCE}" --since "$START_TIME"
 ```
 
-公共 Shadow 首装使用 `mm-mkconfig.py --policy` 指定经营和资源策略，`--out` 指定空实例目录。策略的顶层字段为 `deployment`、`account`、`account_policy`、`exit_reserve_numerator`、`exit_reserve_denominator`、`money_decimals`、`core` 和 `runtime`。`core` 提供经营授权、请求预算和安全策略，`runtime` 提供进程与存储预算。WebSocket 使用经营方显式声明的本地限流窗。公共 Shadow 可在 `core.mandate.operating` 给出经营授权（最终设计 §7.2、§9、§14.1）：利润率底线 `minimum_profit_rate`、运行风险率上限、请求率上限、资本占用上限、损失触及概率上限 `maximum_loss_touch_probability`、各约束影子价格步长与初始约束影子价格、证据窗口长度与最少成交数、复核时长和允许连续未达底线的窗口数。约束影子价格更新为尺度归一化反馈（§9）：另给出各约束影子价格上限 `*_multiplier_cap`、单窗口最大步长 `maximum_multiplier_step` 和信号噪声下界 `signal_noise_floor`，初始约束影子价格不得超过上限。率的单位为结算币每秒（money units），不随 `money_decimals` 换算。缺少 `operating` 时 Learner 只发布模型，Trader 只能保护和识别。模型生命周期用 `--lifecycle` 指定策略文件，必需 `learner_directory`，可选 `directory` 和 `recovery.cancel_ttl_ns`；并用 `--evaluation-expires-ns` 给出 Core 授权终点 T。Learner 为该 T 构建模型与快照，终端处置边界锚定于此。刷新已安装生命周期的规则时保留原有 T，并校验结算与数量精度。账户环境的局部续值证据字段见[配置及证据](../docs/CONFIG_AND_EVIDENCE_TRUTH.md)。
+公共 Shadow 首装使用 `mm-mkconfig.py --policy` 指定经营和资源策略，`--out` 指定空实例目录。策略的顶层字段为 `deployment`、`account`、`account_policy`、`exit_reserve_numerator`、`exit_reserve_denominator`、`money_decimals`、`core` 和 `runtime`。`core` 提供经营授权、请求预算和安全策略，`runtime` 提供进程与存储预算。WebSocket 使用经营方显式声明的本地限流窗。公共 Shadow 可在 `core.mandate.operating` 给出经营授权（最终设计 §7.2、§9、§14.1）：利润率底线 `minimum_profit_rate`、运行风险率上限、请求率上限、资本占用上限、损失触及概率上限 `maximum_loss_touch_probability`、各约束影子价格步长与初始约束影子价格、证据窗口长度与最少成交数、复核时长和允许连续未达底线的窗口数。约束影子价格更新为尺度归一化反馈（§9）：另给出各约束影子价格上限 `*_multiplier_cap`、单窗口最大步长 `maximum_multiplier_step` 和信号噪声下界 `signal_noise_floor`，初始约束影子价格不得超过上限。率的单位为结算币每秒（money units），不随 `money_decimals` 换算。缺少 `operating` 时 Learner 只发布模型，Trader 只能保护和识别。模型生命周期用 `--lifecycle` 指定策略文件，必需 `learner_directory`，可选 `directory` 和 `recovery.cancel_ttl_ns`；并用 `--evaluation-expires-ns` 给出 Core 授权终点 T。Learner 为该 T 构建模型与快照，终端处置边界锚定于此。刷新已安装生命周期的规则时保留原有 T，并校验结算与数量精度。控制快照的续值证据与当前限制见[配置及证据](../docs/CONFIG_AND_EVIDENCE_TRUTH.md)。
 
 生成器通过同目录下的 `exchange-connectors query instruments` 获取实际交易规则和 REST 请求窗，记录响应 SHA-256，再用 `shadow --validate-only` 校验临时配置。校验通过后才原子发布。公共手续费为 null，保证金档位为空；涉及账户保证金的计算需要真实档位。已有实例在核对 WAL 绑定后使用 `--replace`。源码目录运行时可用 `--bin` 指定二进制。
 
@@ -43,7 +43,7 @@ journalctl -u "mm-shadow@${INSTANCE}" -u "mm-learner@${INSTANCE}" --since "$STAR
 
 复用同一个目标、工具链和 `--target-dir` 保存增量编译缓存。本地保留带调试信息的可执行文件；打包脚本使用 LLVM 工具精简 staging 副本，再核验 ABI、计算最终 SHA。构建秒数和发布二进制字节数记录在 `build-provenance.json`。此构建配置的热路径性能仍待实机测量。
 
-最终发布包含单写者 Trader、无发送权限的 Learner、独立 watchdog，以及真实查询与只读监控入口。安装器须核验构建 SHA、清单、目标 Linux ABI、配置权限、磁盘空间和服务账户。模型由持续运行的 Learner 实时预热、校准并发布；回放、诊断冻结及离线复算工具不在部署包中。`learner` 进程内运行两个工作器：公共市场 Learner 在检查点提交后写入 `public-committed.json`；控制 Learner 读取该现任候选和 从已提交 Core WAL 派生的自身订单学习事件，校准执行律、按证据窗口更新约束影子价格，核对 `core.mandate.operating` 授权的有限期局部续值与处置包络，并在 `learner_directory/control-publication.json` 原子发布模型及适用的 `ControlSnapshot`，状态写在 `control-learner.json`（WAL 水位、市场样本数、执行成交与延迟样本数、已完成证据窗口数、当前乘子、已发布身份和最近拒绝原因）。Trader 每个生命周期 tick 读取发布：模型须绑定当前合同指纹和授权终点 T，快照须绑定已安装模型和授权指纹，安装为 Core 事件 `InstallModel`/`InstallControl` 持久化，实例目录 `model_lifecycle.json` 记录阶段（bootstrapping / warming / active / degraded / recovering）、安装次数、重形成记忆次数和拒绝原因。快照过期或失效时 Trader 继续保护与核账，不用过期快照新增风险。Trader 和 Learner 使用同一版二进制切换，共用 `mm` 组读取发布文件和留存确认 `retention-v3.json`。上线和升级证据见[运行手册](../docs/OPERATIONS.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
+最终发布包含单写者 Trader、无发送权限的 Learner、独立 watchdog，以及真实查询与只读监控入口。安装器须核验构建 SHA、清单、目标 Linux ABI、配置权限、磁盘空间和服务账户。模型由持续运行的 Learner 实时预热、校准并发布；回放、诊断冻结及离线复算工具不在部署包中。`learner` 进程内运行两个工作器：公共市场 Learner 在检查点提交后写入 `public-committed.json`；控制 Learner 读取该现任候选和 从已提交 Core WAL 派生的自身订单学习事件，校准执行律、按证据窗口更新约束影子价格，核对局部续值与处置包络是否覆盖当前经营切面，并在 `learner_directory/control-publication.json` 原子发布模型及适用的 `ControlSnapshot`，状态写在 `control-learner.json`（WAL 水位、市场样本数、执行成交与延迟样本数、已完成证据窗口数、当前乘子、已发布身份和最近拒绝原因）。Trader 每个生命周期 tick 读取发布：模型须绑定当前合同指纹和授权终点 T，快照须绑定已安装模型和授权指纹，安装为 Core 事件 `InstallModel`/`InstallControl` 持久化，实例目录 `model_lifecycle.json` 记录阶段（bootstrapping / warming / active / degraded / recovering）、安装次数、重形成记忆次数和拒绝原因。快照过期或失效时 Trader 继续保护与核账，不用过期快照新增风险。Trader 和 Learner 使用同一版二进制切换，共用 `mm` 组读取发布文件和留存确认 `retention-v3.json`。上线和升级证据见[运行手册](../docs/OPERATIONS.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
 
 Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real 独立核对授权文件的配置/二进制 SHA、账户、标的、期限和处置范围。授权文件位于 /etc/mm/<instance>.authorization.json，禁止组或其他用户写入。切换发布前先撤险、核账、确认残仓交接并停止旧服务。Trader 和 Learner 分配独立资源与权限，确认 Learner OOM 后 Trader 继续处理事实与保护。启动先恢复有效参数、统计、水位和待成熟真实订单标签，再对缺失或失效部分进行实时预热；模型就绪由证据与动作资格判定，而非固定时长。
 
@@ -61,7 +61,7 @@ bash deploy/bin/mm-deploy.sh "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_V
 
 代码包不携带模型。模型就绪由实时 Learner 发布的版本及 Trader 对当前域的核验确定。
 
-目标机可运行发布包内的 `mm-preflight.sh` 核对时钟、磁盘余量、文件描述符、运行时启动及服务用户写入状态目录的能力。持续吞吐、提交延迟和积压在真实 Shadow 验收窗口测量。
+目标机可运行发布包内的 `mm-preflight.sh --required-free-gb N` 核对时钟、磁盘余量、文件描述符、运行时启动及服务用户写入状态目录的能力。`N` 为按检查点写入和消费者积压测量确定的可用空间预算，单位 GiB。持续吞吐、提交延迟和积压在真实 Shadow 验收窗口测量。
 
 ### 当前版本的不可变发布
 

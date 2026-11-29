@@ -4,6 +4,57 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, HashMap}, ops::Range};
 
+/// Operation limits and host-aware admission for rebuildable solver buffers.
+/// Plain work counters remain usable by independent numerical callers.
+pub trait SolverWork {
+    fn remaining(&self) -> usize;
+    fn constrain(&mut self, maximum: usize);
+    fn charge(&mut self, amount: usize) -> Result<()>;
+    fn reserve(&mut self, additional_bytes: usize) -> Result<()>;
+}
+
+impl SolverWork for usize {
+    fn remaining(&self) -> usize { *self }
+    fn constrain(&mut self, maximum: usize) { *self = (*self).min(maximum); }
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        *self = self.checked_sub(amount).ok_or("inventory solver budget exhausted")?;
+        Ok(())
+    }
+    fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
+}
+
+/// The caller supplies resource observations from the running deployment.
+/// Each buffer admission uses current headroom, including retained old snapshots.
+pub struct ResourceLimitedWork {
+    remaining: usize,
+    check: fn(usize) -> Result<()>,
+}
+
+impl ResourceLimitedWork {
+    pub fn new(maximum: usize, check: fn(usize) -> Result<()>) -> Self {
+        Self { remaining: maximum, check }
+    }
+}
+
+impl SolverWork for ResourceLimitedWork {
+    fn remaining(&self) -> usize { self.remaining }
+    fn constrain(&mut self, maximum: usize) { self.remaining = self.remaining.min(maximum); }
+    fn charge(&mut self, amount: usize) -> Result<()> { self.remaining.charge(amount) }
+    fn reserve(&mut self, additional_bytes: usize) -> Result<()> { (self.check)(additional_bytes) }
+}
+
+pub(crate) fn reserve_solver_items<T>(work: &mut dyn SolverWork, count: usize) -> Result<()> {
+    reserve_solver_buffers(work, &[(count, std::mem::size_of::<T>())])
+}
+
+fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usize, usize)]) -> Result<()> {
+    let bytes = buffers.iter().try_fold(0usize, |total, &(count, item_bytes)| {
+        count.checked_mul(item_bytes).and_then(|bytes| total.checked_add(bytes))
+            .ok_or("inventory allocation size overflow")
+    })?;
+    work.reserve(bytes)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct InventoryJump {
     pub target_lots: i64,
@@ -13,15 +64,31 @@ struct InventoryJump {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum InventoryRate {
     Vector(ValueVector),
+    /// Ephemeral candidate flow, bound to the shadow prices used to mix it.
+    Scalar { value: Interval, weights: [f64; 3] },
 }
 
 impl InventoryRate {
     pub(crate) fn vector(&self) -> Result<&ValueVector> {
         match self {
             Self::Vector(value) => Ok(value),
+            Self::Scalar { .. } => Err("scalar candidate must be materialized before propagation".into()),
         }
     }
 
+    fn score(&self, constraints: &OperatingConstraints) -> Result<Interval> {
+        constraints.validate()?;
+        match self {
+            Self::Vector(value) => constraints.score(value),
+            Self::Scalar { value, weights } => {
+                if *weights != [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]] {
+                    return Err("candidate scalar shadow prices changed".into());
+                }
+                value.validate()?;
+                Ok(*value)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,14 +144,42 @@ impl InventoryState {
         rows: &[InventoryReviewRow],
         reviews_per_second: Interval,
         disposal: ValueVector,
-        work: &mut usize,
+        work: &mut dyn SolverWork,
+    ) -> Result<Self> {
+        Self::from_review_scored(lots, lattice, rows, reviews_per_second, disposal, None, work)
+    }
+
+    pub(crate) fn from_review_scored(
+        lots: i64,
+        lattice: &std::ops::RangeInclusive<i64>,
+        rows: &[InventoryReviewRow],
+        reviews_per_second: Interval,
+        disposal: ValueVector,
+        constraints: Option<&OperatingConstraints>,
+        work: &mut dyn SolverWork,
     ) -> Result<Self> {
         let outcome_count = rows.iter().try_fold(0usize, |total, row| {
             total.checked_add(row.outcomes.len()).ok_or("inventory review work overflow")
         })?;
         charge(work, outcome_count.checked_add(rows.len()).ok_or("inventory review work overflow")?)?;
+        reserve_solver_items::<ValueVector>(work, outcome_count.checked_add(rows.len())
+            .and_then(|count| count.checked_mul(4)).ok_or("inventory allocation size overflow")?)?;
         let mut scratch = MixtureScratch::default();
-        let rate = {
+        let rate = if let Some(constraints) = constraints {
+            constraints.validate()?;
+            let mut branches = Vec::new();
+            let scores = rows.iter().map(|row| {
+                branches.clear();
+                for outcome in &row.outcomes {
+                    branches.push((outcome.probability, constraints.score(&outcome.reward)?));
+                }
+                Ok((row.probability, scratch.interval(branches.iter().copied())?))
+            }).collect::<Result<Vec<_>>>()?;
+            InventoryRate::Scalar {
+                value: scratch.interval(scores.iter().copied())?.mul(reviews_per_second)?,
+                weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
+            }
+        } else {
             let rewards = rows.iter().map(|row| {
                 let conditional = row.outcomes.iter().map(|outcome| (outcome.probability, &outcome.reward));
                 Ok((row.probability, ValueVector::conditional_mixture_with(conditional, &mut scratch)?))
@@ -133,6 +228,8 @@ impl InventoryState {
             let width = end - start - if start <= 0 && end > 0 { 1 } else { 0 };
             let width = usize::try_from(width).map_err(|_| "reference fill support exceeds work budget")?;
             charge(work, width)?;
+            reserve_solver_items::<InventoryJump>(work, jumps.len().checked_add(width)
+                .ok_or("inventory allocation size overflow")?)?;
             let rate_per_second = Interval::new(intensity.lower.max(0.0), intensity.upper)?;
             for offset in (start..end).filter(|&offset| offset != 0) {
                 let target_lots = i64::try_from(i128::from(lots) + offset)
@@ -173,7 +270,15 @@ impl InventoryState {
     }
 
     fn validate_in(&self, lattice: &[InventoryState]) -> Result<()> {
-        self.rate.vector()?.validate()?;
+        match &self.rate {
+            InventoryRate::Vector(value) => value.validate()?,
+            InventoryRate::Scalar { value, weights } => {
+                value.validate()?;
+                if weights.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
+                    return Err("invalid candidate scalar shadow prices".into());
+                }
+            }
+        }
         self.disposal.validate()?;
         if self.jumps.windows(2).any(|pair| pair[0].target_lots >= pair[1].target_lots) {
             return Err("inventory generator targets must be sorted and unique".into());
@@ -219,6 +324,7 @@ impl InventoryState {
     ) -> Result<Interval> {
         let mut advantage = match (&self.rate, &incumbent.rate) {
             (InventoryRate::Vector(left), InventoryRate::Vector(right)) => constraints.score(&left.sub(right)?)?,
+            _ => self.rate.score(constraints)?.sub(incumbent.rate.score(constraints)?)?,
         };
         let mut candidate = self.jumps.iter().peekable();
         let mut baseline = incumbent.jumps.iter().peekable();
@@ -418,9 +524,8 @@ enum SegmentPropagation<'a> {
     Sparse(&'a SparsePropagation, usize),
 }
 
-fn charge(work: &mut usize, amount: usize) -> Result<()> {
-    *work = work.checked_sub(amount).ok_or("inventory solver budget exhausted")?;
-    Ok(())
+fn charge(work: &mut dyn SolverWork, amount: usize) -> Result<()> {
+    work.charge(amount)
 }
 
 struct PoissonWeights {
@@ -429,7 +534,7 @@ struct PoissonWeights {
 }
 
 impl PoissonWeights {
-    fn new(duration: Interval, intensity: f64, tolerance: f64, work: &mut usize) -> Result<Self> {
+    fn new(duration: Interval, intensity: f64, tolerance: f64, work: &mut dyn SolverWork) -> Result<Self> {
         let mean = duration.mul(Interval::point(intensity))?;
         let one = Interval::point(1.0);
         let mut weight = Interval::point(0.0).sub(mean)?.exp()?.probability()?;
@@ -453,8 +558,16 @@ impl PoissonWeights {
 }
 
 impl Propagator {
-    fn apply(&self, values: &[ValueVector], work: &mut usize) -> Result<Vec<ValueVector>> {
+    fn apply(&self, values: &[ValueVector], work: &mut dyn SolverWork) -> Result<Vec<ValueVector>> {
         charge(work, values.len().checked_mul(values.len()).ok_or("inventory work overflow")?)?;
+        // Five component orders each retain two endpoint arrays. Mixture
+        // scratch may grow geometrically to less than twice the row length.
+        reserve_solver_buffers(work, &[
+            (values.len(), std::mem::size_of::<ValueVector>()),
+            (values.len(), std::mem::size_of::<[(usize, f64); 10]>()),
+            (values.len(), std::mem::size_of::<[(Interval, f64); 2]>()),
+            (values.len(), std::mem::size_of::<[f64; 2]>()),
+        ])?;
         if self.transition.len() != values.len() || self.flow.len() != values.len() {
             return Err("inventory propagation dimension mismatch".into());
         }
@@ -475,9 +588,17 @@ impl Propagator {
         }).collect()
     }
 
-    fn square(&self, work: &mut usize) -> Result<Self> {
+    fn square(&self, work: &mut dyn SolverWork) -> Result<Self> {
         let n = self.flow.len();
         charge(work, n.checked_pow(3).ok_or("inventory work overflow")?)?;
+        let entries = n.checked_mul(n).ok_or("inventory allocation size overflow")?;
+        reserve_solver_buffers(work, &[
+            (entries, std::mem::size_of::<Interval>()),
+            (n, std::mem::size_of::<Vec<Interval>>()),
+            (n, std::mem::size_of::<[(usize, f64); 2]>()),
+            (n, std::mem::size_of::<[(Interval, f64); 2]>()),
+            (n, std::mem::size_of::<[f64; 2]>()),
+        ])?;
         let mut scratch = MixtureScratch::default();
         for row in &self.transition {
             validate_mixture_mass_iter(row.iter().map(|&probability| (probability, ())))?;
@@ -501,7 +622,7 @@ impl InventoryBoundary {
         &self,
         lattice: &std::ops::RangeInclusive<i64>,
         states: Vec<InventoryState>,
-        work: &mut usize,
+        work: &mut dyn SolverWork,
     ) -> Result<InventoryPolicy> {
         self.validate()?;
         charge(work, states.len())?;
@@ -592,9 +713,24 @@ impl InventoryPolicy {
         }).collect()
     }
 
-    fn short_propagator(&self, duration: f64, intensity: f64, work: &mut usize) -> Result<Propagator> {
+    fn short_propagator(&self, duration: f64, intensity: f64, work: &mut dyn SolverWork) -> Result<Propagator> {
         let n = self.states.len();
         charge(work, n.checked_mul(n).ok_or("inventory matrix size overflow")?)?;
+        let matrix_entries = n.checked_mul(n).ok_or("inventory allocation size overflow")?;
+        let sparse_entries = self.states.iter().try_fold(n, |total, state| {
+            total.checked_add(state.jumps.len()).ok_or("inventory allocation size overflow")
+        })?;
+        // Retain total, current and replacement transition matrices, the
+        // sparse generator, three flow arrays and one replacement flow array.
+        reserve_solver_buffers(work, &[
+            (matrix_entries, std::mem::size_of::<[Interval; 3]>()),
+            (n, std::mem::size_of::<[Vec<Interval>; 3]>()),
+            (sparse_entries, std::mem::size_of::<(usize, Interval)>()),
+            (n, std::mem::size_of::<Vec<(usize, Interval)>>()),
+            (n, std::mem::size_of::<[ValueVector; 4]>()),
+            (n, std::mem::size_of::<[(Interval, f64); 2]>()),
+            (n, std::mem::size_of::<[f64; 2]>()),
+        ])?;
         let zero = Interval::point(0.0);
         let mut transition = vec![vec![zero; n]; n];
         for (index, row) in transition.iter_mut().enumerate() { row[index] = Interval::point(1.0); }
@@ -648,8 +784,13 @@ impl InventoryPolicy {
 
     fn sparse_action(
         &self, sparse: &SparsePropagation, duration: Interval, weights: &PoissonWeights,
-        values: &[ValueVector], work: &mut usize,
+        values: &[ValueVector], work: &mut dyn SolverWork,
     ) -> Result<Vec<ValueVector>> {
+        reserve_solver_buffers(work, &[
+            (values.len(), std::mem::size_of::<[ValueVector; 5]>()),
+            (values.len(), std::mem::size_of::<[(Interval, f64); 2]>()),
+            (values.len(), std::mem::size_of::<[f64; 2]>()),
+        ])?;
         let rates = self.states.iter().map(|state| state.rate.vector().cloned()).collect::<Result<Vec<_>>>()?;
         let hull = |items: &[ValueVector]| items.iter().try_fold(ValueVector::zero(), |bound, value| bound.hull(value));
         let tail_bound = hull(values)?.add(&hull(&rates)?.scale(duration)?)?;
@@ -690,28 +831,42 @@ impl InventoryPolicy {
     /// One synchronous local improvement over the publication's remaining-time domain.
     /// Each row of alternatives contains other qualified actions for the
     /// corresponding inventory, with the same terminal disposal contract.
+    #[cfg(test)]
     pub fn solve_reference(
+        self,
+        horizon: f64,
+        remaining: Interval,
+        alternatives: Vec<Vec<InventoryState>>,
+        constraints: &OperatingConstraints,
+        work: &mut dyn SolverWork,
+    ) -> Result<(Self, InventoryValues)> {
+        self.solve_reference_materializing(horizon, remaining, alternatives, constraints, work, |state, _| Ok(state))
+            .map(|(policy, values, _)| (policy, values))
+    }
+
+    pub(crate) fn solve_reference_materializing(
         mut self,
         horizon: f64,
         remaining: Interval,
         alternatives: Vec<Vec<InventoryState>>,
         constraints: &OperatingConstraints,
-        work: &mut usize,
-    ) -> Result<(Self, InventoryValues)> {
+        work: &mut dyn SolverWork,
+        mut materialize: impl FnMut(InventoryState, &mut dyn SolverWork) -> Result<InventoryState>,
+    ) -> Result<(Self, InventoryValues, Vec<bool>)> {
         remaining.validate()?;
         if alternatives.len() != self.states.len()
             || remaining.lower < 0.0 || remaining.upper <= 0.0 || remaining.upper > horizon
         {
             return Err("invalid inventory improvement domain".into());
         }
-        *work = (*work).min(self.maximum_solver_work);
+        work.constrain(self.maximum_solver_work);
         let values = self.solve(horizon, &[remaining.lower, remaining.upper], work)?;
         let mut query = InventoryQuery::new(&values);
         charge(work, self.states.len())?;
         let (points, bands) = values.time_slices(remaining)?;
         let slices = points.len().checked_add(bands.len()).ok_or("inventory query work overflow")?;
         let mut scored_values = vec![None; self.states.len()];
-        let mut value_at = |lots, work: &mut usize| {
+        let mut value_at = |lots, work: &mut dyn SolverWork| {
             let (index, _) = values.covered_indices((lots, lots))?;
             if let Some(score) = scored_values[index] {
                 return Ok(score);
@@ -722,20 +877,21 @@ impl InventoryPolicy {
             Ok::<_, String>(score)
         };
         let mut changes = Vec::new();
+        let mut possibly_positive = vec![false; self.states.len()];
         for (index, (incumbent, mut choices)) in self.states.iter().zip(alternatives).enumerate() {
             if choices.is_empty() {
                 continue;
             }
             let origin = value_at(incumbent.lots, work)?;
             let mut paired_deltas = HashMap::<i64, Interval>::new();
-            let mut compare = |left: &InventoryState, right: &InventoryState, work: &mut usize| {
+            let mut compare = |left: &InventoryState, right: &InventoryState, work: &mut dyn SolverWork| {
                 let work_units = left.jumps.len().checked_add(right.jumps.len())
                     .and_then(|count| count.checked_add(1)).ok_or("inventory work overflow")?;
                 charge(work, work_units)?;
                 let coarse = left.advantage_rate(right, origin, constraints, |lots| value_at(lots, work))?;
                 let refine_cost = work_units.saturating_mul(slices.saturating_add(1));
                 if !coarse.contains(0.0) || (left.jumps.is_empty() && right.jumps.is_empty())
-                    || refine_cost > *work
+                    || refine_cost > work.remaining()
                 {
                     return Ok(coarse);
                 }
@@ -763,6 +919,7 @@ impl InventoryPolicy {
                 }
                 choice.validate_in(&self.states)?;
                 let candidate = compare(choice, incumbent, work)?;
+                possibly_positive[index] |= candidate.upper > 0.0;
                 if candidate.lower > best_lower {
                     best_lower = candidate.lower;
                     best = Some(choice_index);
@@ -772,7 +929,7 @@ impl InventoryPolicy {
             if let Some(mut winner) = best {
                 // The difference of wait-relative scores is already sufficient
                 // for disjoint intervals. Use a paired generator only on overlap.
-                let mut paired = |winner: usize, rival: usize, work: &mut usize| {
+                let mut paired = |winner: usize, rival: usize, work: &mut dyn SolverWork| {
                     charge(work, 1)?;
                     let separated = advantages[winner].sub(advantages[rival])?;
                     if separated.lower > 0.0 || separated.upper < 0.0 {
@@ -810,13 +967,28 @@ impl InventoryPolicy {
             }
         }
         if changes.is_empty() {
-            return Ok((self, values));
+            return Ok((self, values, possibly_positive));
         }
         for (index, action) in changes {
-            self.states[index] = action;
+            let quote = action.reference_action.clone();
+            let lots = action.lots;
+            let disposal = action.disposal.clone();
+            let jumps = action.jumps.clone();
+            let scalar = action.rate.score(constraints)?;
+            let mut resolved = materialize(action, work)?;
+            resolved.rate.vector()?.validate()?;
+            if resolved.lots != lots || resolved.disposal != disposal || resolved.jumps != jumps {
+                return Err("candidate materialization changed its generator contract".into());
+            }
+            let full_score = resolved.rate.score(constraints)?;
+            if scalar.upper < full_score.lower || full_score.upper < scalar.lower {
+                return Err("candidate materialization disagrees with scalar flow".into());
+            }
+            resolved.reference_action = quote;
+            self.states[index] = resolved;
         }
         let values = self.solve(horizon, &[], work)?;
-        Ok((self, values))
+        Ok((self, values, possibly_positive))
     }
 
     pub(crate) fn reference_actions(&self) -> Vec<Option<ReferenceQuote>> {
@@ -825,11 +997,13 @@ impl InventoryPolicy {
 
     /// Dyadic scaling and squaring reuses each affine propagation operator.
     /// Only error-selected query bands and settlement boundaries are published.
-    fn solve(&self, horizon: f64, query_boundaries: &[f64], work: &mut usize) -> Result<InventoryValues> {
+    fn solve(&self, horizon: f64, query_boundaries: &[f64], work: &mut dyn SolverWork) -> Result<InventoryValues> {
         self.validate()?;
         if !horizon.is_finite() || horizon <= 0.0
             || self.funding.last().is_some_and(|cash| cash.remaining_seconds > horizon)
         { return Err("invalid inventory solver horizon".into()); }
+        reserve_solver_items::<ValueVector>(work, self.states.len().checked_mul(8)
+            .ok_or("inventory allocation size overflow")?)?;
         let intensity = self.uniformization_rate()?;
         let mut values = self.states.iter().map(|state| state.disposal.clone()).collect::<Vec<_>>();
         let mut result = InventoryValues { horizon, lots: self.states.iter().map(|state| state.lots).collect(),
@@ -845,6 +1019,8 @@ impl InventoryPolicy {
         let mut funding = self.funding.iter().peekable();
         let mut start = 0.0;
         for end in boundaries {
+            reserve_solver_items::<ValueVector>(work, self.states.len().checked_mul(8)
+                .ok_or("inventory allocation size overflow")?)?;
             if end > start && intensity == 0.0 {
                 charge(work, self.states.len())?;
                 let duration = Interval::point(end).sub(Interval::point(start))?;
@@ -885,7 +1061,7 @@ impl InventoryPolicy {
                     // Reserve another traversal for a first split of the time envelope.
                     let sparse_work = steps.saturating_mul(sparse_stride).saturating_mul(terms)
                         .saturating_mul(2).saturating_add(entries.saturating_mul(4));
-                    sparse_work < dense_work && sparse_work <= *work
+                    sparse_work < dense_work && sparse_work <= work.remaining()
                 }) {
                     charge(work, entries)?;
                     let sparse = SparsePropagation { rows: self.uniformized_rows(intensity)?, intensity, stride: sparse_stride };
@@ -917,14 +1093,18 @@ impl InventoryPolicy {
             .and_then(|slices| slices.checked_mul(result.lots.len().saturating_sub(1)))
             .ok_or("inventory marginal work overflow")?;
         charge(work, delta_work)?;
+        reserve_solver_items::<ValueVector>(work, delta_work.checked_mul(2)
+            .ok_or("inventory allocation size overflow")?)?;
         result.point_deltas = result.deltas(&result.points)?;
         result.band_deltas = result.deltas(&result.bands)?;
         Ok(result)
     }
 
     fn publish_segment(&self, start: f64, end: f64, values: &[ValueVector],
-        propagation: SegmentPropagation<'_>, work: &mut usize, output: &mut InventoryValues) -> Result<Vec<ValueVector>>
+        propagation: SegmentPropagation<'_>, work: &mut dyn SolverWork, output: &mut InventoryValues) -> Result<Vec<ValueVector>>
     {
+        reserve_solver_items::<ValueVector>(work, values.len().checked_mul(8)
+            .ok_or("inventory allocation size overflow")?)?;
         let duration = Interval::point(end).sub(Interval::point(start))?;
         let (mut next, correction_time) = match propagation {
             SegmentPropagation::Dense(powers, level) => (
@@ -1087,7 +1267,7 @@ impl InventoryValues {
         self.covered_indices((*lattice.start(), *lattice.end())).map(|_| ())
     }
 
-    fn time_slices(&self, remaining: Interval) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    pub(super) fn time_slices(&self, remaining: Interval) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>)> {
         remaining.validate()?;
         if remaining.lower < 0.0 || remaining.upper > self.horizon {
             return Err("Unknown: remaining time outside inventory value coverage".into());
@@ -1138,7 +1318,7 @@ mod tests {
             transition,
             flow: vec![profit(1.0), profit(-2.0), profit(3.0)],
         };
-        let mut work = 9;
+        let mut work = 9usize;
         let actual = propagator.apply(&values, &mut work)?;
         assert_eq!(work, 0);
         for ((row, flow), actual) in propagator.transition.iter().zip(&propagator.flow).zip(actual) {
@@ -1251,7 +1431,7 @@ mod tests {
         policy.funding.push(InventoryFunding {
             settlement_ns: 250_000_000, remaining_seconds: funding_time, cash_by_state,
         });
-        let mut work = 1_000_000;
+        let mut work = 1_000_000usize;
         assert!(work < policy.states.len().pow(3));
         let values = policy.solve(horizon, &[], &mut work)?;
         let mut query = InventoryQuery::new(&values);
@@ -1266,7 +1446,7 @@ mod tests {
         }
         let endpoint = query.evaluate((0, 0), Interval::point(horizon))?.profit;
         assert!(endpoint.width() < 1e-7);
-        let error = policy.solve(horizon, &[], &mut 32).unwrap_err();
+        let error = policy.solve(horizon, &[], &mut 32usize).unwrap_err();
         assert!(error.contains("solver budget exhausted"));
         Ok(())
     }

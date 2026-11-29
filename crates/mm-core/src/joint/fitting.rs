@@ -23,7 +23,6 @@ pub struct EventWindow {
     /// and never enter the likelihood; empty means the record starts from
     /// rest (h(start) = 0, which under-excites its first events by about
     /// n Lambda / beta).
-    #[serde(default)]
     pub warmup: Vec<(f64, usize, i64)>,
     /// Baseline covariates of a queue-reactive fit (`HawkesRequest::
     /// covariates` values each): time-ordered (time, values), each holding
@@ -81,7 +80,6 @@ pub struct HawkesRequest {
     /// Number of baseline covariates (queue-reactive baseline
     /// cap·sigmoid(w₀ + Σ w_k x_k), x from `EventWindow::covariates`); 0 is
     /// a constant baseline.
-    #[serde(default)]
     pub covariates: usize,
     /// Execution latency in seconds. The decay is constrained to
     /// beta <= 1 / max(time_resolution, execution_latency): a kernel faster

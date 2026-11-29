@@ -10,7 +10,7 @@
 
 | 来源 | 最终字段及责任 |
 |---|---|
-| 用户授权 | 合约和账户、资本范围（`capital_authorization`）、最大损失、亏损预算权益锚 `loss_reference_equity_product_atoms`、受保护权益、方向限制、净/总敞口限制、绝对 T（`expires_ns`）、处置政策 `exit_policy`、经营授权 `operating`（利润率底线、运行风险率/请求率/资本占用上限、ρ_max、约束影子价格步长、上限、单窗口最大步长、信号噪声下界与初始约束影子价格、证据窗口与最少成交数、复核时长、局部续值证据、允许连续未达底线的窗口数）、独立识别授权 `identification`（截止、最少成交数与延迟样本数）及实验损失预算 |
+| 用户授权 | 合约和账户、资本范围（`capital_authorization`）、最大损失、亏损预算权益锚 `loss_reference_equity_product_atoms`、受保护权益、方向限制、净/总敞口限制、绝对 T（`expires_ns`）、处置政策 `exit_policy`、经营授权 `operating`（利润率底线、运行风险率/请求率/资本占用上限、ρ_max、约束影子价格步长、上限、单窗口最大步长、信号噪声下界与初始约束影子价格、证据窗口与最少成交数、复核时长、允许连续未达底线的窗口数）、独立识别授权 `identification`（截止、最少成交数与延迟样本数）及实验损失预算 |
 | 实时交易所事实 | tick、lot、数量与价格过滤、余额、保证金档位、仓位模式、实际有符号费率、Mark、Funding、活动订单、请求窗和私有成交 |
 | 工程预算 | CPU、内存、WAL 分段与留存、诊断日志及磁盘预算、Learner 轮询间隔 |
 | 在线识别 | 公共标记强度与记忆、队列前方深度、触价迁移、自身服务比例、激活延迟、成交/终态与盯市 Markout |
@@ -21,14 +21,14 @@
 
 资本来源必须通过 `capital_authorization` 明确选择 `account_equity` 或 `dedicated_amount`。前者按每次核账的账户权益和可用保证金动态定域，后者继续执行单独授权的资本上限。两者都受保护权益、最大损失、费用、未决命令和交易规则约束。授权可省略 `max_absolute_quantity_atoms`；显式净仓上限进入候选数量上界与可达库存。省略 `max_gross_quantity_atoms` 时从账户资源推导总敞口，显式正整数保留额外总量上限，显式 null 关闭新增风险。公共 Shadow 没有账户事实和官方费率：Trader 因缺少可用费率记录决策拒绝；缺失依赖不自动补默认值，账户 Shadow 才能验证完整决策链。
 
-`core.mandate.operating.local_continuation` 引用经授权的联合包络证据。证据身份 `evidence_sha256` 和 `market_parameters_sha256` 使用 SHA-256 十六进制字符串。 `operating_end_ns` 与授权 T 一致，`valid_from_ns` 和 `valid_until_ns` 指定有效单调时钟域。`maximum_remaining_seconds`、`maximum_gross_lots` 及已安装市场模型的支持决定局部评价范围。`mark_variance_ticks2_per_second` 是条件方差率区间。
+局部续值是控制快照中的模型证据。证据身份与市场参数身份使用 SHA-256，经营终点与授权 T 一致。有效单调时钟、剩余时间、总敞口及市场模型支持共同限定局部评价范围。
 
-Learner 从共享执行模型构造库存生成元与经营流量。授权的 `inventory_boundary` 包含按有符号 `lots` 严格递增的 `terminal`，每项含 `lots` 和终端处置向量 `disposal`。授权同时绑定 `maximum_step_seconds`、`poisson_tail_tolerance`、`maximum_solver_work`、`time_value_tolerance`、Funding 结算表 `funding` 和冻结及降维误差向量 `model_error`。Learner 求值并在快照发布库存续值区间。Funding 结算表须由有效的现金流覆盖证据支持。 `time_value_tolerance` 每个分量必须是 `[0, 正有限数]`，单位与对应奖励分量一致。求解器使用短段均匀化与仿射算子平方传播，按经济容差发布节点和开区间包络。`funding` 每项给出 `settlement_ns`、`remaining_seconds` 和按 `terminal` 顺序排列的 `cash_by_state`。下一时点及现金包络须通过当前官方预测校验，确切结算节点采用结算后价值，首步结算奖励计一次。
+Learner 从共享执行模型构造库存生成元与经营流量。控制快照中的 `inventory_boundary` 包含按有符号 `lots` 严格递增的 `terminal`，每项含 `lots` 和终端处置向量 `disposal`。该证据同时绑定 `maximum_step_seconds`、`poisson_tail_tolerance`、`maximum_solver_work`、`time_value_tolerance`、Funding 结算表 `funding` 和冻结及降维误差向量 `model_error`。Learner 求值并在快照发布库存续值区间。Funding 结算表须由有效的现金流覆盖证据支持。 `time_value_tolerance` 每个分量必须是 `[0, 正有限数]`，单位与对应奖励分量一致。求解器使用短段均匀化与仿射算子平方传播，按经济容差发布节点和开区间包络。`funding` 每项给出 `settlement_ns`、`remaining_seconds` 和按 `terminal` 顺序排列的 `cash_by_state`。下一时点及现金包络须通过当前官方预测校验，确切结算节点采用结算后价值，首步结算奖励计一次。当前 Learner 尚不能从空发布状态自主建立该证据，缺少覆盖时普通经济评价返回 Unknown。
 
-`resting_orders` 提供扣除库存续值后的整笔订单残余包络。`resting_inventory_reference` 声明这些残余证据覆盖的库存续值向量区间，须包含发布表的所有库存节点和时间区间。没有在簿订单证据时该字段可为 `null`。每条证据以 `side`、`price_ticks`、切点评估的队前量 `ahead_lots` 区间，包含两端的 `minimum_remaining_lots`、`maximum_remaining_lots`，以及 `minimum_observed_age_ns`、`maximum_observed_age_ns` 匹配，向量字段为 `per_second`、`before_end_jumps` 和 `disposal`。向量必须按同一参考续策覆盖证据域内的后续队列演变及联合订单影响，且各订单贡献之和须包络联合残余。年龄以本地首次确认当前代际已挂单为起点，部分成交保留该时钟，新报价与改单的新代际以零开始。证据须包络切点之后的年龄演变以及实际生效时钟未被完全观测的误差。非零剩余量的整个可达范围都要有覆盖。`maker_notional`、`profit`、`running_risk` 及按 `venue_requests`、`capital_money_seconds` 排列的 `resources` 均使用 `{lower, upper}` 区间。`pending_command` 和 `uncovered_command` 给出整条命令路径的回报界，排除当前初始请求。 `pending_execution_effect` 使用相同奖励向量，认证完整联合未决执行系统相对降维核的整段有符号差，须共同覆盖 Keep 与所有获准单命令候选及其域内成交耦合、Funding 和退出。存在未决义务时，缺少此证据的候选记录 Unknown 原因，其他候选继续按各自覆盖与硬风险评价。缺少适用证据、库存格外后继或求解超预算时，普通经济评价为 Unknown。
+`resting_orders` 提供扣除库存续值后的整笔订单残余包络。`resting_inventory_reference` 声明这些残余证据覆盖的库存续值向量区间，须包含发布表的所有库存节点和时间区间。没有在簿订单证据时该字段可为 `null`。每条证据以 `side`、`price_ticks`、切点评估的队前量 `ahead_lots` 区间，包含两端的 `minimum_remaining_lots`、`maximum_remaining_lots`，以及 `minimum_observed_age_ns`、`maximum_observed_age_ns` 匹配，向量字段为 `per_second`、`before_end_jumps` 和 `disposal`。向量必须按同一参考续策覆盖证据域内的后续队列演变及联合订单影响，且各订单贡献之和须包络联合残余。年龄以本地首次确认当前代际已挂单为起点，部分成交保留该时钟，新报价与改单的新代际以零开始。证据须包络切点之后的年龄演变以及实际生效时钟未被完全观测的误差。非零剩余量的整个可达范围都要有覆盖。`maker_notional`、`profit`、`running_risk` 及按 `venue_requests`、`capital_money_seconds` 排列的 `resources` 均使用 `{lower, upper}` 区间。`pending_command` 和 `uncovered_command` 给出整条命令路径的回报界，排除当前初始请求。带有其他在簿订单时，整段证据须覆盖其成交、费用、风险、资源、Funding 及余量，并以 `maximum_concurrent_lots` 声明证据覆盖的其他订单可执行手数上限。将该上限设为 null 的证据只覆盖没有其他在簿订单的命令，字段不能省略。缺少适用证据、库存格外后继或求解超预算时，普通经济评价为 Unknown。
 
 
-报价尺寸和 FIFO 价值面直接从当前执行模型的有效成交校准单元推导。成交单元的条件几何必须覆盖当前队列与市场特征，单元的校准数量上限提供可截断的共享服务量支持。授权续值不再重复声明 `side`、`price_ticks`、`ahead_lots` 与 `maximum_lots` 组成的静态 `shared_quote_service` 域。报价面的 `reference_fifo_value` 合并已生效报价的预期净成交、库存边际前缀、队列条件残余及初始请求成本。有曲面证据的价量目标进入经济差分，报价面上界非正的新挂直接排除。发送新挂要求报价面及实际切换收益的下界均严格为正。改单报价面以移除旧代际为参考，实际经济差分以带旧队列的 Keep 为基准，并另算命令竞态和切换净收益。存在可分配的未决义务时，`pending_quote_effect` 须提供把全部在途义务还原后，目标已生效与其缺席参考之间相对收益的有符号修正。它与约束价格共用奖励向量。只有这项证据和 `pending_execution_effect` 均覆盖，报价才可进入比较。同一未决身份继续禁止普通撤改冲突。
+Learner 从共享执行模型的校准单元生成合法价格和手数，逐库存格检查保证金、名义金额、未决义务和完整库存后继。经有界策略改进发布的 Post 报价附带相对等待策略的单位时间优势区间，其下界须严格为正。存在确认挂单时，以保留全部挂单为基准评估向目标移动的单条撤改，优势下界严格为正才可发布。Trader 核对快照、实时切面和发送约束。
 
 普通增险的经营资格由快照资格四项共同确定：统计适用域（市场律已合格且执行律已识别）、经营预算（最近完成窗口未连续低于底线）、独立的有限期模型风险评估与快照有效性。当前缺少条件财富界，损失触及概率为 Unknown，模型风险资格关闭。独立硬风控继续处理敞口、压力风险和保护义务。默认授权不允许用累计盈余补贴完整条件经济价值为负的独立交易。单步奖励向量、续策价值、终端修正和乘子共同评价当前主动集，分值下界超过基准上界才选中。
 

@@ -13,6 +13,18 @@ pub struct FundingForecast {
     pub event_ms: u64,
     pub receive_ns: u64,
 }
+
+impl FundingForecast {
+    pub(crate) fn settlement_ns(&self) -> Option<u64> {
+        self.next_funding_ms.checked_sub(self.event_ms)?
+            .checked_mul(1_000_000)?
+            .checked_add(self.receive_ns)
+    }
+
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate_atoms as f64 / 10_f64.powi(i32::from(self.rate_scale))
+    }
+}
 /// Descriptive evidence from one bounded venue funding history read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -377,10 +377,10 @@ def check_operating_authorization(value):
     Rates are per second of real elapsed time in the settlement currency's
     money units (not atoms): they are not rescaled with money_decimals.
     """
-    optional = {"operating_stress", "local_continuation"}
+    optional = {"operating_stress"}
     if not isinstance(value, dict) or not OPERATING_FIELDS <= set(value) <= OPERATING_FIELDS | optional:
         raise Refused("core.mandate.operating must give " + ", ".join(sorted(OPERATING_FIELDS))
-                      + " (optionally operating_stress, local_continuation)")
+                      + " (optionally operating_stress)")
 
     def number(key):
         x = value[key]
@@ -413,8 +413,8 @@ LIFECYCLE_OPTIONAL = {"directory", "recovery"}
 def lifecycle_policy(policy, out):
     """The model_lifecycle policy of an instance (model_lifecycle::Policy).
 
-    The policy names the Learner's state directory. The authorization end,
-    local continuation evidence and operating limits live in core.mandate.
+    The policy names the Learner's state directory. The authorization end
+    and operating limits live in core.mandate.
     """
     if not isinstance(policy, dict) or not LIFECYCLE_FIELDS <= set(policy) <= LIFECYCLE_FIELDS | LIFECYCLE_OPTIONAL:
         raise Refused("lifecycle policy must give learner_directory"

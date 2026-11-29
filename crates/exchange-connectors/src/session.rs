@@ -14,16 +14,13 @@ use mm_core::{
     joint::control::{Action, OrderKey},
     orders::Pending,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{cell::RefCell, collections::BTreeMap};
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct Session {
     pub binding: Binding,
-    #[serde(default)]
     last_private_transport_ns: u64,
-    #[serde(default)]
     last_public_transport_ns: u64,
-    #[serde(default)]
     last_public_connection: Option<u32>,
     /// The public transport epoch the journal held when this session began.
     public_epoch: u64,
@@ -31,22 +28,16 @@ pub struct Session {
     last_private_connection: Option<u32>,
     market: MarketAdapter,
     fills: FillRegistry,
-    #[serde(skip)]
     last_managed_trade_ms: Option<u64>,
     /// The lifecycle's protection policy for the installed model.
-    #[serde(default)]
     model: Option<ModelConfig>,
     /// Set only by the dedicated daemon entry point, never by service JSON.
-    #[serde(skip)]
     decision_shadow: bool,
     /// The daemon reviews economics after its ordered ingress batch drains.
-    #[serde(skip)]
     defer_economic_review: bool,
-    #[serde(skip)]
     pending_review_source: Option<String>,
     account_observation: bool,
     /// Decision notes drained by the daemon into the run log.
-    #[serde(skip)]
     decision_notes: RefCell<Vec<DecisionNote>>,
     /// Decisions evaluated, those that chose a candidate, those that ended
     /// Unknown, and evaluations refused before a record was committed.
@@ -57,17 +48,14 @@ pub struct Session {
     /// The previous run stopped cleanly: a complete reconciliation also
     /// clears the `shutdown_requested` halt it left. Set at startup only,
     /// and dropped when this run's own shutdown begins.
-    #[serde(skip)]
     clear_shutdown_on_reconcile: bool,
     /// Whether a complete reconciliation also clears the server clock halt
     /// (`clock_check::SERVER_CLOCK_HALT`). Off by default; the driver turns
     /// it on only in a run that measured the clock in bounds at its start
     /// and has not latched the halt itself.
-    #[serde(skip)]
     clear_clock_halt_on_reconcile: bool,
     /// The bound fee schedule expired during this run
     /// (`expire_fee_schedule`): no quote is decided again until a restart.
-    #[serde(skip)]
     fee_schedule_expired: Option<String>,
 }
 /// One decision the session took or refused, for the run log.
@@ -192,7 +180,7 @@ pub const EXTERNAL_ALGO_HALT: &str = "external_algo_order";
 /// Private source of Binance ACCOUNT_CONFIG_UPDATE frames.
 pub const ACCOUNT_CONFIG_SOURCE: &str = "private/ACCOUNT_CONFIG_UPDATE";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 struct ModelConfig {
     cancel_ttl_ns: Option<u64>,
 }

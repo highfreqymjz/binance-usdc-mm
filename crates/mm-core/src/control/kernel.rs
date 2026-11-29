@@ -12,7 +12,7 @@
 //! observed memory, the displayed external depth and the released laws.
 use super::fill::{FillCellKey, FillContext, FillMoments, ProjectedFill, projected_fill_tail};
 use super::interval::Interval;
-use super::inventory::{InventoryReviewOutcome, InventoryReviewRow, InventoryState};
+use super::inventory::{SolverWork, reserve_solver_items, InventoryReviewOutcome, InventoryReviewRow, InventoryState};
 use super::market::Touch;
 use super::model::{CommandOperation, ExecutionLaw, MarketLaw};
 use crate::joint::control::OrderKey;
@@ -270,13 +270,14 @@ pub(crate) struct InventoryReviewKernel {
 }
 
 impl InventoryReviewKernel {
-    pub(crate) fn new(input: &KernelInput<'_>, work: &mut usize) -> Result<Self> {
+    pub(crate) fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<Self> {
         if !input.orders.is_empty() || input.funding_at_horizon.is_some() || input.requests != 0.0 {
             return Err("inventory-only review must exclude working orders, funding and requests".into());
         }
+        work.reserve(0)?;
         let rows = evaluate(input)?;
         let cost = rows.len().checked_mul(2).ok_or("inventory review work overflow")?;
-        *work = work.checked_sub(cost).ok_or("inventory solver budget exhausted")?;
+        work.charge(cost)?;
         let mut scratch = MixtureScratch::default();
         let duration = scratch.interval(rows.iter().map(|row| (row.probability, row.elapsed_seconds)))?;
         if duration.lower <= 0.0 {
@@ -294,9 +295,9 @@ impl InventoryReviewKernel {
     }
 
     pub(crate) fn waiting_state(
-        &self, lots: i64, capital_money: f64, disposal: ValueVector, work: &mut usize,
+        &self, lots: i64, capital_money: f64, disposal: ValueVector, work: &mut dyn SolverWork,
     ) -> Result<InventoryState> {
-        *work = work.checked_sub(1).ok_or("inventory solver budget exhausted")?;
+        work.charge(1)?;
         let exposure = Interval::point(lots as f64).scale(self.money_per_lot_tick)?;
         // Risk and capital accumulate at constant rates until this review
         // ends, so the same expected holding time cancels exactly.
@@ -308,26 +309,19 @@ impl InventoryReviewKernel {
         Ok(InventoryState::waiting(lots, rate, disposal))
     }
 
-    /// Keep a single confirmed order through the same public review used
-    /// to value its command alternatives.
+    /// Keep all confirmed orders through the same public review used
+    /// to value a command on one of them.
     pub(crate) fn keeping_state(
         &self, input: &KernelInput<'_>, continuation: &super::snapshot::LocalContinuation,
         fee_rounding_scale: u8, lattice: &std::ops::RangeInclusive<i64>,
-        disposal: ValueVector, work: &mut usize,
+        disposal: ValueVector, work: &mut dyn SolverWork,
     ) -> Result<InventoryState> {
-        let [order] = input.orders.as_slice() else {
-            return Err("Unknown: Keep review requires one confirmed resting order".into());
-        };
-        let RestingAge::Confirmed(age) = order.resting_age else {
-            return Err("Unknown: Keep review lacks a confirmed resting clock".into());
-        };
-        if !matches!(order.side, -1 | 1) || order.remaining_lots <= 0 || fee_rounding_scale > 18
-            || input.requests != 0.0 || input.funding_at_horizon.is_some()
-        {
+        if fee_rounding_scale > 18 || input.requests != 0.0 || input.funding_at_horizon.is_some() {
             return Err("invalid Keep review economics".into());
         }
-        let gross = input.inventory_lots.unsigned_abs().checked_add(order.remaining_lots.unsigned_abs())
-            .ok_or("Keep review gross exposure overflow")?;
+        let gross = input.orders.iter().try_fold(input.inventory_lots.unsigned_abs(), |gross, order| {
+            gross.checked_add(order.remaining_lots.unsigned_abs()).ok_or("Keep review gross exposure overflow")
+        })?;
         if gross > u64::from(continuation.maximum_gross_lots) {
             return Err("Unknown: Keep review outside the certified gross domain".into());
         }
@@ -335,25 +329,58 @@ impl InventoryReviewKernel {
             .ok_or("Unknown: Keep review is past the operating endpoint")? as f64 / 1e9;
         let fee_quantum = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
         let rows = evaluate(input)?;
-        *work = work.checked_sub(rows.len()).ok_or("inventory solver budget exhausted")?;
+        let row_work = rows.len().checked_mul(input.orders.len().max(1))
+            .ok_or("Keep review work overflow")?;
+        work.charge(row_work)?;
         let rows = rows.into_iter().filter(|row| row.probability.upper > 0.0).map(|row| {
-            let filled = fill_total_bounds(&input.orders, &row.fills, row.service_lots_upper)?;
-            let signed_fill_lots = if order.side > 0 { filled } else { (-filled.1, -filled.0) };
-            let remaining = Interval::point(seconds_to_end).sub(row.time_support_seconds)?;
-            if remaining.lower < 0.0 || remaining.upper > continuation.maximum_remaining_seconds {
+            // A public aggregate describes one price on one resting side.
+            // Its price is hidden, so take the union of the price blocks.
+            let mut price_blocks = row.fills.chunk_by(|a, b| {
+                input.orders[a.order].price_ticks == input.orders[b.order].price_ticks
+            });
+            let mut maximum_filled = 0;
+            for block in &mut price_blocks {
+                let (_, upper) = fill_total_bounds(&input.orders, block, row.service_lots_upper)?;
+                maximum_filled = maximum_filled.max(upper);
+            }
+            let signed_fill_lots = match row.fills.first() {
+                Some(fill) if input.orders[fill.order].side < 0 => (-maximum_filled, 0),
+                _ => (0, maximum_filled),
+            };
+            if seconds_to_end > continuation.maximum_remaining_seconds
+                || row.time_support_seconds.lower < 0.0
+                || row.time_support_seconds.upper > seconds_to_end
+            {
                 return Err("Unknown: Keep successor time outside continuation evidence".into());
             }
+            let remaining = Interval::point(seconds_to_end).sub(row.time_support_seconds)?
+                .clamp(0.0, seconds_to_end)?;
             let elapsed_ns = row.time_support_seconds.scale(1e9)?;
-            let youngest = age.checked_add(elapsed_ns.lower.floor() as u64)
-                .ok_or("Keep review resting age overflow")?;
-            let oldest = age.checked_add(elapsed_ns.upper.ceil() as u64)
-                .ok_or("Keep review resting age overflow")?;
-            let (residual, _) = continuation.resting_order_value_at_ages(
-                order, order.remaining_lots - filled.1, order.remaining_lots - filled.0,
-                remaining, youngest..=oldest,
-            )?;
+            let ages = elapsed_ns.lower.floor() as u64..=elapsed_ns.upper.ceil() as u64;
+            let mut maximum_by_order = vec![0; input.orders.len()];
+            for fill in &row.fills {
+                maximum_by_order[fill.order] = (fill.lots.upper.floor() as i64)
+                    .min(input.orders[fill.order].remaining_lots).min(maximum_filled);
+            }
+            let mut residual = ValueVector::zero();
+            for (order, maximum) in input.orders.iter().zip(maximum_by_order) {
+                residual = residual.add(&continuation.resting_residual_after_review(
+                    order, order.remaining_lots - maximum, order.remaining_lots,
+                    remaining, ages.clone(),
+                )?)?;
+            }
             let mut reward = row.reward;
-            let fee_slack = Interval::point(filled.1 as f64).scale(fee_quantum)?.upper;
+            reward.resources[CAPITAL_SECONDS] = Interval::new(0.0, input.capital_money)?
+                .mul(row.time_support_seconds)?.max(Interval::point(0.0));
+            let prefix = Interval::new(signed_fill_lots.0.min(0) as f64, signed_fill_lots.1.max(0) as f64)?;
+            let exposure = Interval::point(input.inventory_lots as f64).add(prefix)?
+                .scale(input.money_per_lot_tick)?;
+            let minimum = if exposure.contains(0.0) { 0.0 } else { exposure.lower.abs().min(exposure.upper.abs()) };
+            let absolute_exposure = Interval::new(minimum, exposure.lower.abs().max(exposure.upper.abs()))?;
+            reward.running_risk = absolute_exposure.mul(absolute_exposure)?
+                .mul(input.mark_variance_ticks2_per_second)?.mul(row.time_support_seconds)?
+                .max(Interval::point(0.0));
+            let fee_slack = Interval::point(maximum_filled as f64).scale(fee_quantum)?.upper;
             reward.profit = reward.profit.add(Interval::new(-fee_slack, fee_slack)?)?;
             Ok(InventoryReviewRow {
                 probability: row.probability,
@@ -383,14 +410,16 @@ pub(crate) fn command_inventory_state(
     fee_rounding_scale: u8,
     lattice: &std::ops::RangeInclusive<i64>,
     disposal: ValueVector,
-    work: &mut usize,
+    constraints: Option<&super::reward::OperatingConstraints>,
+    work: &mut dyn SolverWork,
 ) -> Result<InventoryState> {
     use super::model::{CommandEffect, CommandGeometry};
 
     if input.funding_at_horizon.is_some() || input.requests != 1.0 || fee_rounding_scale > 18 {
         return Err("invalid reference command review economics".into());
     }
-    *work = work.checked_sub(review.rows.len().max(1)).ok_or("inventory solver budget exhausted")?;
+    work.charge(review.rows.len().max(1))?;
+    reserve_solver_items::<InventoryReviewRow>(work, review.rows.len())?;
     let proof = input.execution.qualification.as_ref().filter(|proof| {
         (proof.qualified_at_ns..proof.valid_until_ns).contains(&input.now_ns)
     }).ok_or("Unknown: reference command lacks applicable private execution evidence")?;
@@ -412,9 +441,14 @@ pub(crate) fn command_inventory_state(
     let mut other_notional = Interval::point(0.0);
     let mut other_edge = Interval::point(0.0);
     let mut other_fee_lots = 0i64;
+    let other_orders: Vec<_> = input.orders.iter()
+        .filter(|quote| Some(&quote.key) != command.previous.as_ref()).collect();
+    let gross_lots = input.inventory_lots.unsigned_abs()
+        .checked_add(order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots)).unsigned_abs())
+        .ok_or("reference gross exposure overflow")?;
     // No private joint law identifies these fills conditional on a command
     // result. Enclose all executions without multiplying marginal laws.
-    for quote in input.orders.iter().filter(|quote| Some(&quote.key) != command.previous.as_ref()) {
+    for quote in &other_orders {
         if !matches!(quote.side, -1 | 1) || quote.remaining_lots <= 0 || quote.price_ticks <= 0 {
             return Err("invalid concurrent reference order".into());
         }
@@ -430,6 +464,13 @@ pub(crate) fn command_inventory_state(
         other_edge = other_edge.add(quantity.scale(f64::from(quote.side))?
             .mul(input.mark_support_ticks.sub(price)?)?)?;
     }
+    if gross_lots.checked_add(other_fee_lots.unsigned_abs()).ok_or("reference gross exposure overflow")?
+        > u64::from(continuation.maximum_gross_lots)
+    {
+        return Err("Unknown: command review outside the certified gross domain".into());
+    }
+    let other_work = review.rows.len().checked_mul(other_orders.len()).ok_or("command review work overflow")?;
+    work.charge(other_work)?;
     let reviews = review.rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
         let key = row.command_effect_key(command.operation, geometry);
         // The publication keeps one immutable execution law and receipt cut.
@@ -455,6 +496,14 @@ pub(crate) fn command_inventory_state(
         let remaining = Interval::point(operating_remaining).sub(row.time_support_seconds)?
             .clamp(0.0, operating_remaining)?;
         let capital_seconds = capital.mul(elapsed)?.max(Interval::point(0.0));
+        // Conditional dependence is unrestricted. The existing per-order
+        // certificates bound contributions to the joint order residual.
+        let other_residual = other_orders.iter().try_fold(ValueVector::zero(), |total, quote| {
+            total.add(&continuation.resting_residual_after_review(
+                quote, 0, quote.remaining_lots, remaining, key.start_ns..=key.end_ns,
+            )?)
+        })?;
+        reserve_solver_items::<InventoryReviewOutcome>(work, cell.outcomes().count())?;
         let outcomes = cell.outcomes().map(|(probability, effect)| {
             let (minimum, maximum, price, continuation_value) = match effect {
                 CommandEffect::Applied if command.operation == super::model::CommandOperation::Cancel => {
@@ -482,29 +531,26 @@ pub(crate) fn command_inventory_state(
                 }
                 CommandEffect::Rejected => {
                     let successor = previous.ok_or("Unknown: rejected command lacks prior order")?;
-                    let (value, _) = continuation.existing_order_review_value(
+                    let value = continuation.existing_order_review_value(
                         successor, remaining, key.start_ns..=key.end_ns,
                     )?;
                     (0, 0, all_prices, value)
                 }
                 CommandEffect::OldGenerationTerminated => (0, 0, all_prices, ValueVector::zero()),
                 CommandEffect::Outstanding | CommandEffect::Unresolved => {
-                    if input.orders.len() != usize::from(previous.is_some()) {
-                        return Err("Unknown: unresolved command lacks a multi-order joint review successor".into());
-                    }
-                    // The old and requested generations share one cumulative
-                    // fill count, so the obligations are alternatives.
+                    // The old and requested generations share cumulative
+                    // fills. Other executable orders may fill on either side.
                     let maximum = order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots));
-                    let absolute_exposure = input.inventory_lots.unsigned_abs()
-                        .checked_add(maximum.unsigned_abs()).ok_or("unresolved command exposure overflow")?;
-                    if maximum <= 0 || absolute_exposure > u64::from(continuation.maximum_gross_lots) {
-                        return Err("Unknown: unresolved command outside the certified gross domain".into());
-                    }
                     let mut reward = continuation.unresolved_command_review_reward(
                         matches!(effect, CommandEffect::Outstanding), Interval::point(operating_remaining),
+                        other_fee_lots.unsigned_abs(),
                     )?;
                     reward.resources[REQUESTS] = reward.resources[REQUESTS].add(Interval::point(input.requests))?;
-                    let signed_fill_lots = if order.side > 0 { (0, maximum) } else { (-maximum, 0) };
+                    let target = if order.side > 0 { (0, maximum) } else { (-maximum, 0) };
+                    let signed_fill_lots = (
+                        target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
+                        target.1.checked_add(other_bounds.1).ok_or("reference maximum fill overflow")?,
+                    );
                     return Ok(InventoryReviewOutcome { probability, signed_fill_lots, reward });
                 }
                 CommandEffect::SettledFill(fill) => {
@@ -530,21 +576,36 @@ pub(crate) fn command_inventory_state(
                         residual.remaining_lots = residual.remaining_lots
                             .checked_sub(fill.shape.lots)
                             .ok_or("settled reference fill exceeds order quantity")?;
-                        let (value, _) = if command.operation == super::model::CommandOperation::Post
+                        if command.operation == super::model::CommandOperation::Post
                             || fill.shape.amended_generation
                         {
                             continuation.resting_order_value_at_ages(
                                 &residual, residual.remaining_lots, residual.remaining_lots, remaining,
                                 0..=key.end_ns,
-                            )?
+                            )?.0
                         } else {
                             continuation.existing_order_review_value(
                                 &residual, remaining, key.start_ns..=key.end_ns,
                             )?
-                        };
-                        value
+                        }
                     };
-                    (fill.shape.lots, fill.shape.lots, Interval::point(fill_order.price_ticks as f64), continuation_value)
+                    let price = Interval::point(fill_order.price_ticks as f64);
+                    let price = if let Some(prior_lots) = fill.shape.prior_generation_lots {
+                        let prior = previous.ok_or("mixed amendment lacks its prior order")?;
+                        let amended_lots = fill.shape.lots.checked_sub(prior_lots)
+                            .ok_or("mixed amendment quantity overflow")?;
+                        if prior.side != fill_order.side || prior_lots <= 0 || amended_lots <= 0
+                            || prior_lots >= prior.remaining_lots
+                        {
+                            return Err("invalid mixed amendment fill support".into());
+                        }
+                        Interval::point(prior.price_ticks as f64).scale(prior_lots as f64)?
+                            .add(price.scale(amended_lots as f64)?)?
+                            .div_positive(Interval::point(fill.shape.lots as f64))?
+                    } else {
+                        price
+                    };
+                    (fill.shape.lots, fill.shape.lots, price, continuation_value)
                 }
             };
             if minimum < 0 || minimum > maximum {
@@ -578,13 +639,13 @@ pub(crate) fn command_inventory_state(
             let reward = ValueVector {
                 maker_notional, profit, running_risk,
                 resources: [Interval::point(input.requests), capital_seconds],
-            }.add(&continuation_value)?;
+            }.add(&continuation_value)?.add(&other_residual)?;
             Ok(InventoryReviewOutcome { probability, signed_fill_lots: bounds, reward })
         }).collect::<Result<Vec<_>>>()?;
         Ok(InventoryReviewRow { probability: row.probability, outcomes })
     }).collect::<Result<Vec<_>>>()?;
-    InventoryState::from_review(
-        input.inventory_lots, lattice, &reviews, review.reviews_per_second, disposal, work,
+    InventoryState::from_review_scored(
+        input.inventory_lots, lattice, &reviews, review.reviews_per_second, disposal, constraints, work,
     )
 }
 

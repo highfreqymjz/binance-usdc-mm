@@ -8,15 +8,18 @@ use super::reward::{OperatingConstraints, ValueVector};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 26;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 27;
 
-/// Bounds on all components attributable to one lot under the continuation
-/// policy, conditional on the full successor state anywhere in the certified
-/// domain. Rate bounds apply until T; disposal bounds cover the obligations
-/// from T through settlement under the independently authorized exit policy.
+/// Whole-path command value conditional on its unresolved review outcome.
+/// Rate bounds apply until T; disposal bounds cover obligations from T
+/// through settlement under the independently authorized exit policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContinuationLotBounds {
+    /// Total executable lots on other orders covered by this same joint path
+    /// bound. An omitted limit certifies a path with no other orders.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub maximum_concurrent_lots: Option<u32>,
     pub per_second: ValueVector,
     /// Discrete operating cash flows and resource use before T, including
     /// Funding when applicable. Excludes flows already booked at the cut.
@@ -149,6 +152,9 @@ impl LocalContinuation {
         }
         for bounds in [self.pending_command.as_ref(), self.uncovered_command.as_ref()].into_iter().flatten() {
             bounds.validate()?;
+            if bounds.maximum_concurrent_lots.is_some_and(|lots| lots > self.maximum_gross_lots) {
+                return Err("command path concurrency exceeds its certified gross domain".into());
+            }
         }
         Ok(())
     }
@@ -176,17 +182,20 @@ impl LocalContinuation {
             && self.uncovered_command.is_some()
     }
 
-    /// Reward and order residual for an unresolved single-order command review.
+    /// Reward and joint order residual for an unresolved command review.
     /// The path starts at the action cut, so subtract inventory continuation
     /// at the review successor before assigning the path to the review reward.
     pub(super) fn unresolved_command_review_reward(
-        &self, outstanding: bool, seconds_to_end: Interval,
+        &self, outstanding: bool, seconds_to_end: Interval, concurrent_lots: u64,
     ) -> Result<ValueVector> {
         if seconds_to_end.lower <= 0.0 || seconds_to_end.upper > self.maximum_remaining_seconds {
             return Err("Unknown: unresolved command outside the certified continuation horizon".into());
         }
         let bounds = if outstanding { &self.pending_command } else { &self.uncovered_command };
         let bounds = bounds.as_ref().ok_or("Unknown: unresolved command lacks conditional path evidence")?;
+        if concurrent_lots > u64::from(bounds.maximum_concurrent_lots.unwrap_or(0)) {
+            return Err("Unknown: unresolved command path evidence does not cover concurrent orders".into());
+        }
         let reference = self.resting_inventory_reference.as_ref()
             .ok_or("Unknown: unresolved command lacks a certified successor inventory value range")?;
         bounds.per_second.scale(seconds_to_end)?
@@ -196,7 +205,14 @@ impl LocalContinuation {
     pub(super) fn existing_order_review_value(
         &self, order: &KernelOrder, remaining: Interval,
         elapsed_ns: std::ops::RangeInclusive<u64>,
-    ) -> Result<(ValueVector, u64)> {
+    ) -> Result<ValueVector> {
+        self.resting_residual_after_review(order, order.remaining_lots, order.remaining_lots, remaining, elapsed_ns)
+    }
+
+    pub(super) fn resting_residual_after_review(
+        &self, order: &KernelOrder, minimum: i64, maximum: i64, remaining: Interval,
+        elapsed_ns: std::ops::RangeInclusive<u64>,
+    ) -> Result<ValueVector> {
         let age = match order.resting_age {
             RestingAge::Entry => 0,
             RestingAge::Confirmed(age) => age,
@@ -205,8 +221,8 @@ impl LocalContinuation {
         let youngest = age.checked_add(*elapsed_ns.start()).ok_or("review resting age overflow")?;
         let oldest = age.checked_add(*elapsed_ns.end()).ok_or("review resting age overflow")?;
         self.resting_order_value_at_ages(
-            order, order.remaining_lots, order.remaining_lots, remaining, youngest..=oldest,
-        )
+            order, minimum, maximum, remaining, youngest..=oldest,
+        ).map(|(value, _)| value)
     }
 
     pub(super) fn resting_order_value_at_ages(
@@ -330,6 +346,24 @@ pub struct WorkingTransition {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InventoryDecision {
+    Post(ReferenceQuote),
+    NoAdmissibleQuote,
+    NoPositiveAdvantage,
+    Unknown,
+}
+
+impl InventoryDecision {
+    pub(crate) fn quote(&self) -> Option<&ReferenceQuote> {
+        match self {
+            Self::Post(quote) => Some(quote),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlSnapshot {
     #[serde(skip)]
@@ -344,9 +378,8 @@ pub struct ControlSnapshot {
     pub review_seconds: f64,
     pub continuation: LocalContinuation,
     pub inventory_values: InventoryValues,
-    /// Learner-selected reference action for each inventory coordinate,
-    /// in the same order as `inventory_values.lots`. `None` means wait.
-    pub inventory_actions: Vec<Option<ReferenceQuote>>,
+    /// Learner assessment for each coordinate, in the order of `inventory_values.lots`.
+    pub inventory_decisions: Vec<InventoryDecision>,
     pub working_transition: Option<WorkingTransition>,
     pub constraints: OperatingConstraints,
     pub eligibility: OperatingEligibility,
@@ -358,13 +391,10 @@ impl PartialEq for ControlSnapshot {
     }
 }
 impl ControlSnapshot {
-    /// Return the Learner's selected passive quote for the live inventory
-    /// coordinate. `None` means the published policy chose to wait.
-    pub fn inventory_action(&self, inventory_lots: i64) -> Result<Option<&ReferenceQuote>> {
+    pub fn inventory_decision(&self, inventory_lots: i64) -> Result<&InventoryDecision> {
         let index = self.inventory_values.lots().binary_search(&inventory_lots)
             .map_err(|_| "Unknown: inventory is outside the published reference lattice")?;
-        self.inventory_actions.get(index)
-            .map(Option::as_ref)
+        self.inventory_decisions.get(index)
             .ok_or_else(|| "control reference action vector is incomplete".into())
     }
 
@@ -423,9 +453,9 @@ impl ControlSnapshot {
         }
         self.inventory_values.validate(&self.continuation.inventory_boundary, self.continuation.maximum_remaining_seconds)?;
         self.continuation.validate_inventory_reference(&self.inventory_values)?;
-        if self.inventory_actions.len() != self.inventory_values.lots().len()
-            || self.inventory_actions.iter().zip(self.inventory_values.lots()).any(|(action, lots)| {
-                action.as_ref().is_some_and(|action| {
+        if self.inventory_decisions.len() != self.inventory_values.lots().len()
+            || self.inventory_decisions.iter().zip(self.inventory_values.lots()).any(|(decision, lots)| {
+                decision.quote().is_some_and(|action| {
                     action.inventory_lots != *lots
                         || !matches!(action.side, -1 | 1)
                         || action.price_ticks <= 0
