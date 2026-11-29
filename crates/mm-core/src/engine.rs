@@ -6336,7 +6336,10 @@ impl State {
                 if !snapshot.covers(*now_ns)
                     || self.control_withdrawn_through_ns.is_some_and(|time| snapshot.published_at_ns <= time)
                     || self.control.as_ref().is_some_and(|installed| {
-                        snapshot.published_at_ns <= installed.published_at_ns
+                        let reverify = *cuts_verified && !self.control_cuts_verified
+                            && snapshot.as_ref() == installed.as_ref();
+                        snapshot.published_at_ns < installed.published_at_ns
+                            || (snapshot.published_at_ns == installed.published_at_ns && !reverify)
                             || !snapshot.evidence_through.covers(&installed.evidence_through)
                     })
                 {
@@ -8590,6 +8593,10 @@ impl Engine {
         self.commit_from(event, None, CommitMode::Standard)
     }
     fn commit_from(&mut self, mut event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
+        if let Event::Attempt { command_id, .. } = &event {
+            let intent = self.state.commands.get(command_id).ok_or("missing durable command")?;
+            self.state.check_current_command_evidence(intent)?;
+        }
         if let Some((through, memory_cut)) = installation_memory_watermark(&event) {
             let hash = crate::journal::parse_hex(&through.chain_sha256).ok_or("invalid installation chain hash")?;
             if memory_cut.is_none() || self.state_sequence_at(through.sequence, &hash) != memory_cut {
@@ -8668,13 +8675,6 @@ impl Engine {
     pub fn taken_commands(&self) -> u64 {
         self.taken_commands
     }
-    /// Apply the current classification rule at the live handoff boundary.
-    /// Journal replay validates attempts under their original model evidence.
-    fn check_current_command_evidence(&self, command_id: u64) -> Result<()> {
-        let intent = self.state.commands.get(&command_id).ok_or("missing durable command")?;
-        self.state.check_current_command_evidence(intent)
-    }
-
     pub fn withdraw_unsent(&mut self, command_id: u64, now_ns: u64) -> Result<u64> {
         self.apply(Event::WithdrawUnsent {
             command_id,
@@ -8691,7 +8691,6 @@ impl Engine {
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
     ) -> Result<Command> {
-        self.check_current_command_evidence(command_id)?;
         self.apply(Event::Attempt {
             command_id,
             now_ns,
@@ -8708,7 +8707,6 @@ impl Engine {
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
     ) -> Result<u64> {
-        self.check_current_command_evidence(command_id)?;
         self.check_wal_risk_headroom()?;
         let sequence = self.commit_from(Event::Attempt {
             command_id,
@@ -8727,7 +8725,6 @@ impl Engine {
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
     ) -> Result<()> {
-        self.check_current_command_evidence(command_id)?;
         let intent = self.state.commands.get(&command_id).ok_or("missing cancel intent")?;
         self.state.check_cancel_intent(intent, now_ns)?;
         self.commit_from(Event::Attempt {
@@ -9465,9 +9462,14 @@ impl Engine {
         if source == destination || maximum_records == 0 {
             return Err("invalid emergency journal bounds".into());
         }
-        if std::fs::symlink_metadata(destination).is_ok() {
-            return Err("emergency ledger already exists".into());
-        }
+        let require_unpublished = || -> Result<()> {
+            match std::fs::symlink_metadata(destination) {
+                Ok(_) => Err("emergency ledger already exists".into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!("inspect emergency ledger: {error}")),
+            }
+        };
+        require_unpublished()?;
         let open_source = |checkpoint: Option<&crate::checkpoint::Checkpoint>| {
             Self::recovery_reader(source, max_record, policy, checkpoint)
         };
@@ -9550,6 +9552,9 @@ impl Engine {
                 (Replay::scratch(), Journal::create(&temporary, max_record)?, reader)
             }
         };
+        // Another fork may have finished while this one verified the source.
+        // Recheck with the temporary WAL locked, before writing checkpoints.
+        require_unpublished()?;
         let mut sink = Some(journal);
         let (next, hash, torn) = pass(reader, &mut replay, &mut sink)?;
         let anchored_fork = replay.base.is_some();

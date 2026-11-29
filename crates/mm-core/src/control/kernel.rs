@@ -702,9 +702,9 @@ pub(crate) fn command_inventory_state(
     command: &CommandTransition,
     continuation: &super::snapshot::LocalContinuation,
     source_remaining: Interval,
-    // Evidence must cover each first-review branch for this command and
-    // market domain, over every deadline in the source-time region.
-    terminal_path: Option<&super::snapshot::ContinuationLotBounds>,
+    // One bound per positive-mass public row, in review order, for every
+    // deadline in the source-time region.
+    terminal_paths: Option<&[super::snapshot::ContinuationLotBounds]>,
     fee_rounding_scale: u8,
     lattice: &std::ops::RangeInclusive<i64>,
     disposal: ValueVector,
@@ -792,12 +792,13 @@ pub(crate) fn command_inventory_state(
         if forecast.is_some() {
             return Err("Unknown: terminal-truncated command path does not supply a point-cut fill forecast".into());
         }
-        let bounds = terminal_path
+        let bounds = terminal_paths
             .ok_or("Unknown: terminal-truncated command lacks branch-conditional whole-path evidence")?;
-        let path = continuation.terminal_truncated_command_path(
-            bounds, other_fee_lots.unsigned_abs(), input.requests,
-        )?;
-        let value = path.evaluate(source_remaining)?;
+        let public_rows = review.rows.iter().filter(|row| row.probability.upper > 0.0);
+        let count = public_rows.clone().count();
+        if bounds.len() != count {
+            return Err("Unknown: terminal-truncated command does not cover every positive-mass review row".into());
+        }
         let reference = continuation.resting_inventory_reference.as_ref()
             .ok_or("Unknown: terminal-truncated command lacks a certified inventory reference range")?;
         let maximum = order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots));
@@ -806,29 +807,31 @@ pub(crate) fn command_inventory_state(
             target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
             target.1.checked_add(other_bounds.1).ok_or("reference maximum fill overflow")?,
         );
-        let count = review.rows.len();
         reserve_solver_buffers(work, &[
             (count, std::mem::size_of::<InventoryReviewRow>()),
             (count, std::mem::size_of::<InventoryReviewOutcome>()),
+            (count, std::mem::size_of::<InventoryReviewPath>() + 2 * std::mem::size_of::<usize>()),
         ])?;
-        work.reserve(std::mem::size_of::<InventoryReviewPath>() + 2 * std::mem::size_of::<usize>())?;
-        let outcome = InventoryReviewOutcome {
-            probability: Interval::point(1.0),
-            signed_fill_lots,
-            signed_fill_prefix_lots: None,
-            reward: value.sub(reference)?,
-            path_score: constraints.map(|weights| weights.score(&value)).transpose()?,
-            path_value: Some(std::sync::Arc::new(path)),
-        };
-        // The envelope independently covers each conditioned branch. The
-        // public row still supplies its true event probability and duration.
-        let rows = review.rows.iter().filter(|row| row.probability.upper > 0.0)
-            .map(|row| InventoryReviewRow {
+        work.charge(count)?;
+        let rows = public_rows.zip(bounds).map(|(row, bounds)| {
+            let path = continuation.terminal_truncated_command_path(
+                bounds, other_fee_lots.unsigned_abs(), input.requests,
+            )?;
+            let value = path.evaluate(source_remaining)?;
+            Ok(InventoryReviewRow {
                 probability: row.probability,
-                outcomes: vec![outcome.clone()],
+                outcomes: vec![InventoryReviewOutcome {
+                    probability: Interval::point(1.0),
+                    signed_fill_lots,
+                    signed_fill_prefix_lots: None,
+                    reward: value.sub(reference)?,
+                    path_score: constraints.map(|weights| weights.score(&value)).transpose()?,
+                    path_value: Some(std::sync::Arc::new(path)),
+                }],
                 fill_reward: None,
                 fill_tails: None,
-            }).collect::<Vec<_>>();
+            })
+        }).collect::<Result<Vec<_>>>()?;
         return InventoryState::from_review_scored(
             input.inventory_lots, lattice, &rows, &review.law, source_remaining, disposal, constraints, work,
         );

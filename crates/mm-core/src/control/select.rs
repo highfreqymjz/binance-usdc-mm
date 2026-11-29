@@ -764,7 +764,7 @@ pub(crate) fn inventory_reference_rows(
     review_end_ns: u64,
     deadline_seconds: Interval,
     source_remaining: Interval,
-    terminal_path: Option<&super::snapshot::ContinuationLotBounds>,
+    terminal_paths: Option<&[super::snapshot::ContinuationLotBounds]>,
     waiting_capital: Interval,
     disposal: &ValueVector,
     constraints: Option<&super::reward::OperatingConstraints>,
@@ -776,7 +776,7 @@ pub(crate) fn inventory_reference_rows(
     if forecast.is_some() && candidates.len() != 1 {
         return Err("a command forecast requires one selected candidate".into());
     }
-    if terminal_path.is_some() && (candidates.len() != 1 || constraints.is_some()
+    if terminal_paths.is_some() && (candidates.len() != 1 || constraints.is_some()
         || deadline_seconds.lower == deadline_seconds.upper)
     {
         return Err("terminal-truncated path evidence requires one original command review over a deadline interval".into());
@@ -840,7 +840,7 @@ pub(crate) fn inventory_reference_rows(
         let state = (|| {
             let command = command_transition_with_depth(inputs, candidate, &mut last_depth)?;
             kernel::command_inventory_state(
-                &command_probe, review, &command, continuation, source_remaining, terminal_path, fee_rounding_scale,
+                &command_probe, review, &command, continuation, source_remaining, terminal_paths, fee_rounding_scale,
                 lattice, disposal.clone(), constraints, work, inputs.contract, forecast.as_deref_mut(),
             )
         })();
