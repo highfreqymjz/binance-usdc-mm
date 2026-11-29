@@ -1786,7 +1786,7 @@ impl State {
         &self,
         now_ns: u64,
         model: &Model,
-        continuation: &crate::control::snapshot::LocalContinuation,
+        continuation: &mut std::sync::Arc<crate::control::snapshot::LocalContinuation>,
         constraints: &crate::control::reward::OperatingConstraints,
         review_seconds: f64,
         certified_until_ns: u64,
@@ -1832,10 +1832,15 @@ impl State {
         let review_duration_ns = review_end_ns.checked_sub(now_ns).filter(|&duration| duration > 0)
             .ok_or("Unknown: no reference review time remains before Funding or publication expiry")?;
         let horizon = review_duration_ns as f64 / 1e9;
+        if continuation.operating_end_ns < inputs.funding_settlement_ns
+            && !continuation.inventory_boundary.funding.is_empty()
+        {
+            std::sync::Arc::make_mut(continuation).inventory_boundary.funding.clear();
+        }
+        self.check_inventory_funding_at(model, continuation, now_ns, lattice.clone())?;
         let contract = &self.config.contract;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
         let settlement = &continuation.inventory_boundary;
-        self.check_inventory_funding_at(model, continuation, now_ns, lattice.clone())?;
         let mut work = ResourceLimitedWork::new(settlement.maximum_solver_work, check_solver_resources);
         let count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
             .map_err(|_| "inventory lattice exceeds solver budget")?;
@@ -2940,6 +2945,25 @@ impl State {
         Ok((forecast, settlement))
     }
 
+    fn inventory_funding_cash_per_long_lot(
+        &self, model: &Model, forecast: &crate::facts::FundingForecast,
+    ) -> Result<crate::control::interval::Interval> {
+        use crate::control::interval::Interval;
+
+        let contract = &self.config.contract;
+        let units = contract.units();
+        let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
+            .ok_or("Funding money scale overflow")?;
+        let minimum_mark = i128::from(model.support.minimum_mark_ticks) * i128::from(units.tick);
+        // The market support is expressed in floored ticks, while the venue
+        // settles Funding using the official Mark in exchange price atoms.
+        let maximum_mark = (i128::from(model.support.maximum_mark_ticks) + 1) * i128::from(units.tick) - 1;
+        let mark = Interval::from_integer(minimum_mark).hull(Interval::from_integer(maximum_mark));
+        let money = Interval::from_integer(contract.notional(1, units.lot)?)
+            .div_positive(Interval::from_integer(money_scale))?;
+        mark.mul(money)?.mul(forecast.rate_interval()?)?.scale(-1.0)
+    }
+
     fn check_inventory_funding_at(
         &self,
         model: &Model,
@@ -2964,14 +2988,7 @@ impl State {
         }
         let cash = next.filter(|cash| cash.settlement_ns == until)
             .ok_or("Unknown: inventory continuation lacks the next Funding boundary")?;
-        let units = self.config.contract.units();
-        let money_scale = 10_i128.checked_pow(u32::from(self.config.contract.money_decimals))
-            .ok_or("Funding money scale overflow")?;
-        let money = Interval::from_integer(self.config.contract.notional(units.tick, units.lot)?)
-            .div_positive(Interval::from_integer(money_scale))?;
-        let mark = Interval::from_integer(i128::from(model.support.minimum_mark_ticks))
-            .hull(Interval::from_integer(i128::from(model.support.maximum_mark_ticks)));
-        let cash_per_long_lot = mark.mul(money)?.mul(forecast.rate_interval()?)?.scale(-1.0)?;
+        let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, forecast)?;
         let mut inventory = inventory.into_iter().peekable();
         let Some(&first) = inventory.peek() else { return Ok(()) };
         let start = boundary.terminal.partition_point(|state| state.lots < first);
@@ -3954,6 +3971,10 @@ impl State {
 
     pub(crate) fn has_unsettled_terminal_reports(&self) -> bool {
         !self.unsettled_terminal_ids().is_empty()
+    }
+
+    pub fn unsettled_terminal_reports(&self) -> impl Iterator<Item = (u64, &TerminalReport)> + '_ {
+        self.unsettled_terminal_ids().iter().map(|&id| (id, &self.terminal_reports[&id]))
     }
 
     /// Whether authoritative inventory, orders and command obligations are settled.

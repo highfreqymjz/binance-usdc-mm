@@ -12,7 +12,7 @@
 //! observed memory, the displayed external depth and the released laws.
 use super::fill::{FillCellKey, FillContext, FillMoments, ProjectedFill, projected_fill_tail};
 use super::interval::Interval;
-use super::inventory::{SolverWork, reserve_solver_items, InventoryReviewLaw, InventoryReviewOutcome, InventoryReviewRow, InventoryState};
+use super::inventory::{SolverWork, reserve_solver_items, InventoryFillReward, InventoryReviewLaw, InventoryReviewOutcome, InventoryReviewRow, InventoryState};
 use super::market::Touch;
 use super::model::{CommandOperation, ExecutionLaw, MarketLaw};
 use crate::joint::control::OrderKey;
@@ -362,6 +362,9 @@ impl InventoryReviewKernel {
                 self.reviews_per_second, work,
             )?
         };
+        reserve_solver_items::<InventoryReviewRow>(work, rows.len())?;
+        reserve_solver_items::<InventoryReviewOutcome>(work, rows.len())?;
+        work.charge(rows.len())?;
         let rows = rows.into_iter().filter(|row| row.probability.upper > 0.0).map(|row| {
             // A public aggregate describes one price on one resting side.
             // Its price is hidden, so take the union of the price blocks.
@@ -411,6 +414,27 @@ impl InventoryReviewKernel {
                 .max(Interval::point(0.0));
             let fee_slack = Interval::point(maximum_filled as f64).scale(fee_quantum)?.upper;
             reward.profit = reward.profit.add(Interval::new(-fee_slack, fee_slack)?)?;
+            let fill_reward = if let [order] = input.orders.as_slice() {
+                // Conditional on the realized signed fill, wealth and H use
+                // exactly the same successor. Mark is multiplied by the net
+                // final inventory before any quantity envelope is formed.
+                let mut fixed = residual.clone();
+                fixed.resources[CAPITAL_SECONDS] = fixed.resources[CAPITAL_SECONDS]
+                    .add(reward.resources[CAPITAL_SECONDS])?;
+                Some(InventoryFillReward {
+                    inventory_lots: input.inventory_lots,
+                    mark_change_money: row.mark_change_ticks.scale(input.money_per_lot_tick)?,
+                    edge_per_signed_lot: Interval::from_integer(i128::from(input.touch.mark_ticks)
+                        - i128::from(order.price_ticks)).scale(input.money_per_lot_tick)?,
+                    fee_per_lot: Interval::from_integer(i128::from(order.price_ticks))
+                        .scale(input.money_per_lot_tick)?.scale(input.maker_fee_rate)?,
+                    fee_slack_per_lot: Interval::new(0.0, fee_quantum)?,
+                    risk_per_square_lot: input.mark_variance_ticks2_per_second
+                        .mul(row.time_support_seconds)?.scale(input.money_per_lot_tick)?
+                        .scale(input.money_per_lot_tick)?.max(Interval::point(0.0)),
+                    fixed,
+                })
+            } else { None };
             Ok(InventoryReviewRow {
                 probability: row.probability,
                 outcomes: vec![InventoryReviewOutcome {
@@ -418,6 +442,7 @@ impl InventoryReviewKernel {
                     signed_fill_lots,
                     reward: reward.add(&residual)?,
                 }],
+                fill_reward,
             })
         }).collect::<Result<Vec<_>>>()?;
         InventoryState::from_review_scored(
@@ -771,7 +796,7 @@ pub(crate) fn command_inventory_state(
         if let Some(rows) = &mut row_forecasts {
             rows.push((row.probability, mix_command_forecast(&outcome_forecasts, &mut forecast_scratch)?));
         }
-        Ok(InventoryReviewRow { probability: row.probability, outcomes })
+        Ok(InventoryReviewRow { probability: row.probability, outcomes, fill_reward: None })
     }).collect::<Result<Vec<_>>>()?;
     if let Some((output, rows)) = forecast.zip(row_forecasts) {
         let [probability, lots, lot_mark_ticks] = mix_command_forecast(&rows, &mut forecast_scratch)?;

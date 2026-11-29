@@ -371,7 +371,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v28", policy, binding))
+    fingerprint(&("control-learner-v29", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -819,8 +819,10 @@ struct TerminalDisposalObservation {
     operating_end_ns: u64,
     opening_cut_ns: u64,
     opening_position_atoms: i64,
-    opening_active_orders: usize,
-    opening_pending_commands: usize,
+    /// Absent on left-censored recovery. Preserve cumulative fills and the
+    /// pending action together so an amendment is one order across generations.
+    #[serde(deserialize_with = "Option::deserialize")]
+    opening_portfolio: Option<TerminalPortfolio>,
     opening_mark_receive_ns: Option<u64>,
     opening_wealth_18: Option<i128>,
     /// Durable attempts from the operating end through closing reconciliation.
@@ -832,7 +834,46 @@ struct TerminalDisposalObservation {
     closing_trading_cash_18: Option<i128>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalPortfolio {
+    active_orders: BTreeMap<u64, mm_core::engine::ManagedOrder>,
+    pending_commands: Vec<mm_core::engine::Intent>,
+    unsettled_reports: BTreeMap<u64, mm_core::engine::TerminalReport>,
+}
+
+/// Keep the bounded status file independent of the size of the checkpointed portfolio.
+#[derive(Serialize)]
+struct TerminalDisposalStatus {
+    operating_end_ns: u64,
+    opening_cut_ns: u64,
+    opening_position_atoms: i64,
+    opening_active_orders: Option<usize>,
+    opening_pending_commands: Option<usize>,
+    opening_unsettled_reports: Option<usize>,
+    interrupted: bool,
+    disposal_request_attempts: Option<u64>,
+    execution_settled_ns: Option<u64>,
+    fees_reconciled_ns: Option<u64>,
+}
+
 impl TerminalDisposalObservation {
+    fn status(&self) -> TerminalDisposalStatus {
+        let portfolio = self.opening_portfolio.as_ref();
+        TerminalDisposalStatus {
+            operating_end_ns: self.operating_end_ns,
+            opening_cut_ns: self.opening_cut_ns,
+            opening_position_atoms: self.opening_position_atoms,
+            opening_active_orders: portfolio.map(|p| p.active_orders.len()),
+            opening_pending_commands: portfolio.map(|p| p.pending_commands.len()),
+            opening_unsettled_reports: portfolio.map(|p| p.unsettled_reports.len()),
+            interrupted: self.interrupted,
+            disposal_request_attempts: self.disposal_request_attempts,
+            execution_settled_ns: self.execution_settled_ns,
+            fees_reconciled_ns: self.fees_reconciled_ns,
+        }
+    }
+
     /// Reconciled, capital-neutral cash change from the pre-end marked cut
     /// through flat settlement, in 10^-18 settlement currency. The cut and the Mark
     /// must both be recent enough to describe the terminal opening state.
@@ -894,8 +935,12 @@ impl TerminalDisposalObservation {
                 operating_end_ns: end,
                 opening_cut_ns: cut.clock_ns,
                 opening_position_atoms: cut.ledger.position,
-                opening_active_orders: cut.active_orders().len(),
-                opening_pending_commands: cut.pending_commands().count(),
+                opening_portfolio: opening.map(|state| TerminalPortfolio {
+                    active_orders: state.active_orders().map(|(&id, order)| (id, order.clone())).collect(),
+                    pending_commands: state.pending_commands().map(|(_, intent)| intent.clone()).collect(),
+                    unsettled_reports: state.unsettled_terminal_reports()
+                        .map(|(id, report)| (id, report.clone())).collect(),
+                }),
                 opening_mark_receive_ns: mark.map(|mark| mark.receive_ns),
                 opening_wealth_18: mark
                     .filter(|_| cut.position_confirmed && cut.ledger.missing_fees() == 0)
@@ -2885,7 +2930,7 @@ struct Status<'a> {
     published_fill_cells: usize,
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
     inventory_exits: &'a InventoryExitStatistics,
-    terminal_disposal: Option<&'a TerminalDisposalObservation>,
+    terminal_disposal: Option<TerminalDisposalStatus>,
     terminal_disposal_realized_change_18: Option<i128>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
@@ -3166,12 +3211,13 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         None
                     };
                     let inventory_values = if let Some(_slot) = solve_slot {
+                        let mut generated = Arc::clone(continuation);
                         match state.solve_inventory_reference(
-                            now_ns, m, continuation, &constraints, authorization.review_seconds,
+                            now_ns, m, &mut generated, &constraints, authorization.review_seconds,
                             valid_until_ns, super::resource_pressure::check_solver_memory,
                         ).and_then(|(values, actions, working_transition)| {
-                            continuation.validate_inventory_reference(&values)?;
-                            Ok((values, actions, working_transition))
+                            generated.validate_inventory_reference(&values)?;
+                            Ok((values, actions, working_transition, generated))
                         }) {
                             Ok(values) => Some(values),
                             Err(reason) => {
@@ -3184,7 +3230,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         None
                     };
                     let solved_at_cut = inventory_values.is_some();
-                    if let Some((inventory_values, inventory_decisions, working_transition)) = inventory_values {
+                    if let Some((inventory_values, inventory_decisions, working_transition, generated)) = inventory_values {
                         snapshot = Some(ControlSnapshot {
                             sha256_cache: Default::default(),
                             schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -3195,7 +3241,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                             expires_ns: m.expires_ns,
                             evidence_through: evidence_through.clone(),
                             review_seconds: authorization.review_seconds,
-                            continuation: continuation.clone(),
+                            continuation: generated,
                             inventory_values: inventory_values.into(),
                             inventory_decisions: inventory_decisions.into(),
                             working_transition,
@@ -3392,7 +3438,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 published_fill_cells: model.as_ref().map_or(0, |(model, _)| model.execution.fill_cells.len()),
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
                 inventory_exits: &current.inventory_exits,
-                terminal_disposal: current.terminal_disposal.as_ref(),
+                terminal_disposal: current.terminal_disposal.as_ref().map(TerminalDisposalObservation::status),
                 terminal_disposal_realized_change_18: current.terminal_disposal.as_ref()
                     .and_then(|observation| {
                         let (_, _, state) = current.position.as_ref()?;

@@ -95,6 +95,73 @@ struct InventoryScoredOutcome {
     probability: Interval,
     signed_fill_lots: (i64, i64),
     score: Interval,
+    fill_score: Option<usize>,
+}
+
+/// Single-order rewards retain their common realized fill coordinate.
+/// Residual-order uncertainty remains in the fixed conditional enclosure.
+pub(crate) struct InventoryFillReward {
+    pub inventory_lots: i64,
+    pub mark_change_money: Interval,
+    pub edge_per_signed_lot: Interval,
+    pub fee_per_lot: Interval,
+    pub fee_slack_per_lot: Interval,
+    pub risk_per_square_lot: Interval,
+    pub fixed: ValueVector,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct InventoryFillScore {
+    inventory_lots: i64,
+    mark_change_money: Interval,
+    edge_per_signed_lot: Interval,
+    fee_per_lot: Interval,
+    fee_slack_per_lot: Interval,
+    risk_per_square_lot: Interval,
+    fixed: Interval,
+}
+
+impl InventoryFillReward {
+    fn scored(&self, constraints: &OperatingConstraints) -> Result<InventoryFillScore> {
+        for coefficient in [self.mark_change_money, self.edge_per_signed_lot,
+            self.fee_per_lot, self.fee_slack_per_lot, self.risk_per_square_lot]
+        {
+            coefficient.validate()?;
+        }
+        if self.fee_slack_per_lot.lower < 0.0 || self.risk_per_square_lot.lower < 0.0 {
+            return Err("invalid fill-conditioned reward coefficient".into());
+        }
+        Ok(InventoryFillScore {
+            inventory_lots: self.inventory_lots,
+            mark_change_money: self.mark_change_money,
+            edge_per_signed_lot: self.edge_per_signed_lot,
+            fee_per_lot: self.fee_per_lot,
+            fee_slack_per_lot: self.fee_slack_per_lot,
+            risk_per_square_lot: self.risk_per_square_lot.scale(constraints.running_risk)?,
+            fixed: constraints.score(&self.fixed)?,
+        })
+    }
+}
+
+impl InventoryFillScore {
+    fn evaluate(&self, fill: i64) -> Result<Interval> {
+        let before = i128::from(self.inventory_lots);
+        let after = before + i128::from(fill);
+        let quantity = Interval::from_integer(i128::from(fill).abs());
+        let low = before.min(after);
+        let high = before.max(after);
+        let nearest = if low <= 0 && high >= 0 { 0 } else { low.abs().min(high.abs()) };
+        let farthest = low.abs().max(high.abs());
+        let exposure = Interval::new(Interval::from_integer(nearest).lower,
+            Interval::from_integer(farthest).upper)?;
+        let risk = exposure.mul(exposure)?.mul(self.risk_per_square_lot)?;
+        let slack = quantity.mul(self.fee_slack_per_lot)?.upper;
+        Interval::from_integer(after).mul(self.mark_change_money)?
+            .add(Interval::from_integer(i128::from(fill)).mul(self.edge_per_signed_lot)?)?
+            .sub(quantity.mul(self.fee_per_lot)?)?
+            .add(Interval::new(-slack, slack)?)?
+            .sub(risk)?.add(self.fixed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +171,7 @@ pub(crate) struct InventoryReviewScores {
     row_scores: Vec<Interval>,
     row_ends: Vec<usize>,
     outcomes: Vec<InventoryScoredOutcome>,
+    fill_scores: Vec<InventoryFillScore>,
 }
 
 #[derive(Default)]
@@ -115,12 +183,13 @@ pub(super) struct InventoryComparisonScratch {
     continuation: InventoryContinuationQuery,
 }
 
-/// Scalar extrema of paired successor differences within one comparison.
-/// Both actions query the same dyadic tiles, including overlapping supports.
+/// Scalar extrema of paired successor differences and conditional rewards.
+/// Pure continuation tiles are shared across both actions. Reward tiles are
+/// additionally keyed by their immutable descriptor within this comparison.
 #[derive(Default)]
 struct InventoryContinuationQuery {
     first_fill: i64,
-    tiles: HashMap<(usize, usize), Interval>,
+    tiles: HashMap<(usize, usize, usize), Interval>,
 }
 
 impl InventoryContinuationQuery {
@@ -132,7 +201,8 @@ impl InventoryContinuationQuery {
     }
 
     fn evaluate(
-        &mut self, origin: i64, support: (i64, i64), work: &mut dyn SolverWork,
+        &mut self, origin: i64, support: (i64, i64), score: Option<&InventoryFillScore>,
+        work: &mut dyn SolverWork,
         successor_difference: &mut impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
         let start = usize::try_from(i128::from(support.0) - i128::from(self.first_fill))
@@ -141,18 +211,22 @@ impl InventoryContinuationQuery {
             .map_err(|_| "inventory continuation support index overflow")?;
         let mut value: Option<Interval> = None;
         for block in dyadic_blocks(start..end) {
-            let delta = self.tile(origin, block, work, successor_difference)?;
+            let delta = self.tile(origin, block, score, work, successor_difference)?;
             value = Some(value.map_or(delta, |prior| prior.hull(delta)));
         }
         value.ok_or_else(|| "empty inventory outcome support".into())
     }
 
     fn tile(
-        &mut self, origin: i64, range: Range<usize>, work: &mut dyn SolverWork,
+        &mut self, origin: i64, range: Range<usize>, score: Option<&InventoryFillScore>,
+        work: &mut dyn SolverWork,
         successor_difference: &mut impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
     ) -> Result<Interval> {
         work.charge(1)?;
-        let key = (range.start, range.end);
+        // Descriptors are immutable during a comparison. Reset discards these
+        // identity keys before either review or its allocations can change.
+        let score_identity = score.map_or(0, |score| score as *const InventoryFillScore as usize);
+        let key = (score_identity, range.start, range.end);
         if let Some(&value) = self.tiles.get(&key) {
             return Ok(value);
         }
@@ -165,19 +239,23 @@ impl InventoryContinuationQuery {
                 let successor = origin.checked_add(fill).ok_or("reference inventory overflow")?;
                 let delta = if fill == 0 { Interval::point(0.0) }
                     else { successor_difference(successor, work)? };
+                let delta = if let Some(score) = score {
+                    work.charge(1)?;
+                    score.evaluate(fill)?.add(delta)?
+                } else { delta };
                 value = Some(value.map_or(delta, |prior| prior.hull(delta)));
             }
             value.ok_or("empty inventory continuation tile")?
         } else {
             let middle = range.start + range.len() / 2;
-            let left = self.tile(origin, range.start..middle, work, successor_difference)?;
-            left.hull(self.tile(origin, middle..range.end, work, successor_difference)?)
+            let left = self.tile(origin, range.start..middle, score, work, successor_difference)?;
+            left.hull(self.tile(origin, middle..range.end, score, work, successor_difference)?)
         };
         if range.len() > 4 {
             if self.tiles.len() == self.tiles.capacity() {
                 let capacity = self.tiles.len().checked_add(1)
                     .and_then(|count| count.checked_mul(4)).ok_or("inventory cache size overflow")?;
-                reserve_solver_items::<((usize, usize), Interval)>(work, capacity)?;
+                reserve_solver_items::<((usize, usize, usize), Interval)>(work, capacity)?;
                 self.tiles.try_reserve(1)
                     .map_err(|error| format!("inventory continuation cache allocation failed: {error}"))?;
             }
@@ -203,6 +281,7 @@ impl InventoryReviewScores {
             outcome.score.validate()?;
             if outcome.probability.lower < 0.0 || outcome.probability.upper > 1.0
                 || outcome.signed_fill_lots.0 > outcome.signed_fill_lots.1
+                || outcome.fill_score.is_some_and(|index| index >= self.fill_scores.len())
             {
                 return Err("invalid inventory scored outcome".into());
             }
@@ -241,9 +320,10 @@ impl InventoryReviewScores {
                 if outcome.probability.upper == 0.0 {
                     continue;
                 }
-                let delta = continuation.evaluate(origin, outcome.signed_fill_lots,
+                let fill_score = outcome.fill_score.map(|index| &self.fill_scores[index]);
+                let delta = continuation.evaluate(origin, outcome.signed_fill_lots, fill_score,
                     work, continuation_difference)?;
-                let value = outcome.score.add(delta)?;
+                let value = if fill_score.is_some() { delta } else { outcome.score.add(delta)? };
                 branches.push((outcome.probability, value));
             }
             scores.push(scratch.interval(branches.iter().copied())?);
@@ -335,6 +415,7 @@ pub(crate) struct InventoryReviewOutcome {
 pub(crate) struct InventoryReviewRow {
     pub probability: Interval,
     pub outcomes: Vec<InventoryReviewOutcome>,
+    pub fill_reward: Option<InventoryFillReward>,
 }
 
 impl InventoryState {
@@ -354,11 +435,11 @@ impl InventoryState {
         work.charge(row_scores.len())?;
         let row_ends = (1..=row_scores.len()).collect();
         let outcomes = row_scores.iter().map(|&score| InventoryScoredOutcome {
-            probability: Interval::point(1.0), signed_fill_lots: (0, 0), score,
+            probability: Interval::point(1.0), signed_fill_lots: (0, 0), score, fill_score: None,
         }).collect();
         let review = InventoryReviewScores {
             weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
-            law: Arc::clone(law), row_scores, row_ends, outcomes,
+            law: Arc::clone(law), row_scores, row_ends, outcomes, fill_scores: Vec::new(),
         };
         review.validate()?;
         self.rate = InventoryRate::ReviewedVector { value: self.rate.vector()?.clone(), review };
@@ -392,22 +473,34 @@ impl InventoryState {
         let mut scratch = MixtureScratch::default();
         let rate = if let Some(constraints) = constraints {
             constraints.validate()?;
+            let fill_score_count = rows.iter().filter(|row| row.fill_reward.is_some()).count();
+            work.charge(fill_score_count)?;
             reserve_solver_buffers(work, &[
                 (rows.len(), std::mem::size_of::<Interval>()),
                 (rows.len(), std::mem::size_of::<usize>()),
                 (outcome_count, std::mem::size_of::<InventoryScoredOutcome>()),
+                (fill_score_count, std::mem::size_of::<InventoryFillScore>()),
             ])?;
             let mut scores = Vec::with_capacity(rows.len());
             let mut row_ends = Vec::with_capacity(rows.len());
             let mut outcomes = Vec::with_capacity(outcome_count);
+            let mut fill_scores = Vec::with_capacity(fill_score_count);
             let mut branches = Vec::new();
             for row in rows {
                 branches.clear();
+                let fill_score = if let Some(reward) = &row.fill_reward {
+                    if reward.inventory_lots != lots {
+                        return Err("fill-conditioned reward changes inventory origin".into());
+                    }
+                    let index = fill_scores.len();
+                    fill_scores.push(reward.scored(constraints)?);
+                    Some(index)
+                } else { None };
                 for outcome in &row.outcomes {
                     let score = constraints.score(&outcome.reward)?;
                     branches.push((outcome.probability, score));
                     outcomes.push(InventoryScoredOutcome {
-                        probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score,
+                        probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score,
                     });
                 }
                 scores.push(scratch.interval(branches.iter().copied())?);
@@ -417,7 +510,7 @@ impl InventoryState {
                 value: scratch.interval(law.probabilities.iter().copied().zip(scores.iter().copied()))?.mul(reviews_per_second)?,
                 review: InventoryReviewScores {
                     weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
-                    law: Arc::clone(law), row_scores: scores, row_ends, outcomes,
+                    law: Arc::clone(law), row_scores: scores, row_ends, outcomes, fill_scores,
                 },
             }
         } else {
@@ -595,6 +688,7 @@ impl InventoryState {
         let mut first_fill = i64::MAX;
         let mut last_fill = i64::MIN;
         let mut maximum_branches = 0;
+        let scored_contexts = left.fill_scores.len().saturating_add(right.fill_scores.len());
         for review in [left, right] {
             let mut start = 0;
             for &end in &review.row_ends {
@@ -607,24 +701,24 @@ impl InventoryState {
                 if outcome.probability.upper == 0.0 { continue }
                 let width = i128::from(outcome.signed_fill_lots.1) - i128::from(outcome.signed_fill_lots.0) + 1;
                 let width = usize::try_from(width).map_err(|_| "inventory outcome support exceeds work budget")?;
-                // Cache probes and short-block scans cost at most twice the
-                // support width. Charge their actual work during the query.
-                query_units = query_units.saturating_add(width.saturating_mul(2));
+                // Include scalar reward evaluation at each leaf when the
+                // reward is conditioned on the same realized fill.
+                let per_fill = if outcome.fill_score.is_some() { 3 } else { 2 };
+                query_units = query_units.saturating_add(width.saturating_mul(per_fill));
                 let levels = width.checked_ilog2().ok_or("empty inventory outcome support")? as usize;
                 query_blocks = query_blocks.saturating_add(2 * levels + 1);
                 first_fill = first_fill.min(outcome.signed_fill_lots.0);
                 last_fill = last_fill.max(outcome.signed_fill_lots.1);
             }
         }
-        // Every cached internal tile spans at least eight points, so the
-        // distinct internal tiles total at most one quarter of the support
-        // span. Six units cover creating its children and short leaf scans.
-        // Each requested dyadic root adds at most five units. This second
-        // bound admits overlapping supports without charging every width.
+        // Reward-conditioned tiles have distinct immutable descriptor keys.
+        // Include all contexts, one scalar evaluation per leaf and repeated
+        // short roots in the shared construction bound.
         let span = usize::try_from(i128::from(last_fill) - i128::from(first_fill) + 1)
             .unwrap_or(usize::MAX);
-        let shared_query_units = span.saturating_mul(2)
-            .saturating_add(query_blocks.saturating_mul(5));
+        let root_work = if scored_contexts == 0 { 5 } else { 9 };
+        let shared_query_units = span.saturating_mul(2usize.saturating_add(scored_contexts.saturating_mul(3)))
+            .saturating_add(query_blocks.saturating_mul(root_work));
         query_units = query_units.min(shared_query_units).saturating_add(retained_cache_capacity);
         if units.checked_add(query_units).ok_or("inventory comparison work overflow")? > work.remaining() {
             return Ok(false);
