@@ -741,6 +741,18 @@ pub struct InventoryRenewalResidual {
     pub expected_review_seconds: Interval,
     pub residual: ValueVector,
     pub residual_per_second: ValueVector,
+    /// Original-kernel selected Post versus waiting at the live inventory,
+    /// under the same provisional continuation and the same review clock.
+    pub live_post_advantage: Option<InventoryOriginalPostAdvantage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InventoryOriginalPostAdvantage {
+    pub inventory_lots: i64,
+    pub side: i8,
+    pub price_ticks: i64,
+    pub quote_lots: i64,
+    pub original_review_advantage_per_second: ValueVector,
 }
 
 struct InventoryResidualEvaluation {
@@ -749,6 +761,17 @@ struct InventoryResidualEvaluation {
     expected_review_seconds: Interval,
     residual: ValueVector,
     residual_per_second: ValueVector,
+    live_original_value: Option<ValueVector>,
+}
+
+fn review_value_per_second(value: &ValueVector, duration: Interval) -> Result<ValueVector> {
+    Ok(ValueVector {
+        maker_notional: value.maker_notional.div_positive(duration)?,
+        profit: value.profit.div_positive(duration)?,
+        running_risk: value.running_risk.div_positive(duration)?,
+        resources: [value.resources[REQUESTS].div_positive(duration)?,
+            value.resources[CAPITAL_SECONDS].div_positive(duration)?],
+    })
 }
 
 /// A passive quote selected for one inventory coordinate by the Learner.
@@ -2051,7 +2074,7 @@ impl InventoryPolicy {
             return Err("inventory reference alternatives do not match the state lattice".into());
         }
         let coordinates = self.states.iter().map(|state| state.lots).collect::<Vec<_>>();
-        self.improve_reference(horizon, remaining, constraints, work, |_, _, _| Ok((ValueVector::zero(), ())),
+        self.improve_reference(horizon, remaining, constraints, work, |_, _, _, _| Ok((ValueVector::zero(), ())),
             |state, selected, offset, _| {
                 if let Some(selected) = selected {
                     return Ok((vec![selected.clone()], None));
@@ -2071,7 +2094,7 @@ impl InventoryPolicy {
         remaining: Interval,
         constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
-        model_error_for_policy: impl FnOnce(&Self, &InventoryValues, &mut dyn SolverWork) -> Result<(ValueVector, T)>,
+        model_error_for_policy: impl FnOnce(&Self, &InventoryValues, &[Option<InventoryState>], &mut dyn SolverWork) -> Result<(ValueVector, T)>,
         mut scan: impl FnMut(
             &InventoryState, Option<&InventoryState>, usize, &mut dyn SolverWork,
         ) -> Result<(Vec<InventoryState>, Option<usize>)>,
@@ -2234,7 +2257,7 @@ impl InventoryPolicy {
         };
         // The selected policy's semigroup enclosure is the residual operand.
         // Apply model error before rechecking any action on that policy.
-        let (model_error, provisional) = model_error_for_policy(&self, &values, work)?;
+        let (model_error, provisional) = model_error_for_policy(&self, &values, &replaced, work)?;
         let model_error = model_error.hull(&ValueVector::zero())?;
         if unchanged && model_error == ValueVector::zero() {
             return Ok((self, values, possibly_positive, provisional));
@@ -2342,12 +2365,24 @@ impl InventoryPolicy {
     /// Funding and zero-time coverage from the original operator.
     pub(crate) fn renewal_residual(
         &self, values: &InventoryValues, source_ns: u64, operating_end_ns: u64,
+        live_inventory_lots: i64, waiting_rows: &[Option<InventoryState>],
         verified_identity: Option<(String, String)>, work: &mut dyn SolverWork,
     ) -> Result<InventoryRenewalResidual> {
         let duration_ns = operating_end_ns.checked_sub(source_ns)
             .ok_or("Unknown: original review source follows the operating end")?;
         let remaining = Interval::point(duration_ns as f64 / 1e9);
-        let evaluated = self.evaluate_renewal_residual(&self.states, values, remaining, Some((source_ns, operating_end_ns)), work)?;
+        let cut = Some((source_ns, operating_end_ns));
+        self.validate_residual_lattice(&self.states, values, work)?;
+        let live = values.lots.binary_search(&live_inventory_lots).ok();
+        let selected = live.and_then(|index| {
+            let state = self.states.get(index)?;
+            let waiting = waiting_rows.get(index)?.as_ref()?;
+            Arc::ptr_eq(&state.original_review.as_ref()?.law, &waiting.original_review.as_ref()?.law)
+                .then_some((state.reference_action.as_ref()?, waiting))
+        });
+        let evaluated = self.evaluate_renewal_residual(
+            &self.states, values, remaining, cut, selected.map(|(quote, _)| quote.inventory_lots), work,
+        )?;
         let (policy_sha256, provisional_inventory_values_sha256) = match verified_identity {
             Some(identity) => identity,
             None => {
@@ -2356,6 +2391,22 @@ impl InventoryPolicy {
                 (policy_sha256, crate::joint::controller::fingerprint(values)?)
             }
         };
+        let live_post_advantage = selected.and_then(|(quote, waiting)| {
+            let selected_value = evaluated.live_original_value.as_ref()?;
+            let alternative = self.evaluate_renewal_residual(
+                std::slice::from_ref(waiting), values, remaining, cut, Some(waiting.lots), work,
+            ).ok()?;
+            let waiting_value = alternative.live_original_value?;
+            Some(InventoryOriginalPostAdvantage {
+                inventory_lots: waiting.lots,
+                side: quote.side,
+                price_ticks: quote.price_ticks,
+                quote_lots: quote.lots,
+                original_review_advantage_per_second: review_value_per_second(
+                    &selected_value.sub(&waiting_value).ok()?, alternative.expected_review_seconds,
+                ).ok()?,
+            })
+        });
         Ok(InventoryRenewalResidual {
             policy_sha256, provisional_inventory_values_sha256, remaining_seconds: remaining,
             review_end_ns: evaluated.review_end_ns,
@@ -2365,6 +2416,7 @@ impl InventoryPolicy {
             expected_review_seconds: evaluated.expected_review_seconds,
             residual: evaluated.residual,
             residual_per_second: evaluated.residual_per_second,
+            live_post_advantage,
         })
     }
 
@@ -2376,25 +2428,36 @@ impl InventoryPolicy {
         &self, states: &[InventoryState], values: &InventoryValues, remaining_seconds: Interval,
         work: &mut dyn SolverWork,
     ) -> Result<ValueVector> {
-        Ok(self.evaluate_renewal_residual(states, values, remaining_seconds, None, work)?.residual_per_second)
+        self.validate_residual_lattice(states, values, work)?;
+        Ok(self.evaluate_renewal_residual(states, values, remaining_seconds, None, None, work)?.residual_per_second)
+    }
+
+    fn validate_residual_lattice(
+        &self, states: &[InventoryState], values: &InventoryValues, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        work.charge(states.len())?;
+        if states.iter().map(|state| state.lots).eq(values.lots.iter().copied()) {
+            Ok(())
+        } else {
+            Err("Unknown: original review residual lacks inventory coverage".into())
+        }
     }
 
     fn evaluate_renewal_residual(
         &self, states: &[InventoryState], values: &InventoryValues, remaining: Interval, at_cut: Option<(u64, u64)>,
+        live_inventory_lots: Option<i64>,
         work: &mut dyn SolverWork,
     ) -> Result<InventoryResidualEvaluation> {
         remaining.validate()?;
         work.charge(states.len())?;
-        if remaining.lower <= 0.0 || remaining.upper > values.horizon
-            || states.len() != values.lots.len()
-            || states.iter().zip(&values.lots).any(|(state, lots)| state.lots != *lots)
-        {
-            return Err("Unknown: original review residual lacks inventory/time coverage".into());
+        if remaining.lower <= 0.0 || remaining.upper > values.horizon {
+            return Err("Unknown: original review residual lacks time coverage".into());
         }
         let mut query = InventoryQuery::new(values);
         let mut scratch = MixtureScratch::default();
         let mut residual = None;
         let mut residual_per_second = None;
+        let mut live_original_value = None;
         let mut expected_review_seconds: Option<Interval> = None;
         let mut review_end_ns = None;
         let mut terminal_deadline_probability: Option<Interval> = None;
@@ -2533,16 +2596,14 @@ impl InventoryPolicy {
                 )?;
                 public_values.push((probability, value));
             }
-            let delta = ValueVector::conditional_mixture_with(
+            let value = ValueVector::conditional_mixture_with(
                 public_values.iter().map(|(probability, value)| (*probability, value)), &mut scratch,
-            )?.sub(&current)?;
-            let rate = ValueVector {
-                maker_notional: delta.maker_notional.div_positive(duration)?,
-                profit: delta.profit.div_positive(duration)?,
-                running_risk: delta.running_risk.div_positive(duration)?,
-                resources: [delta.resources[REQUESTS].div_positive(duration)?,
-                    delta.resources[CAPITAL_SECONDS].div_positive(duration)?],
-            };
+            )?;
+            let delta = value.sub(&current)?;
+            let rate = review_value_per_second(&delta, duration)?;
+            if live_inventory_lots == Some(state.lots) {
+                live_original_value = Some(value);
+            }
             include_hull(&mut residual, &delta)?;
             include_hull(&mut residual_per_second, &rate)?;
             expected_review_seconds = Some(expected_review_seconds.map_or(duration, |prior| prior.hull(duration)));
@@ -2555,6 +2616,7 @@ impl InventoryPolicy {
             expected_review_seconds: expected_review_seconds.ok_or("empty original review residual")?,
             residual: residual.ok_or("empty original review residual")?,
             residual_per_second: residual_per_second.ok_or("empty original review residual")?,
+            live_original_value,
         })
     }
 

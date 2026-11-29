@@ -22,6 +22,8 @@ pub struct TerminalExitOutcome {
     pub probability: Interval,
     pub net_fill_lots: (i64, i64),
     pub closing_mark_money_per_lot: Interval,
+    /// Conditional change from the opening Mark, in the same branch and units.
+    pub mark_change_money_per_lot: Interval,
     pub gross_trade_cash: Interval,
     pub fees: Interval,
     pub funding: Interval,
@@ -64,8 +66,20 @@ impl TerminalExitOutcome {
         let closing_inventory = Interval::from_integer(i128::from(closing_lots.0))
             .hull(Interval::from_integer(i128::from(closing_lots.1)));
         let opening_inventory = Interval::from_integer(i128::from(opening_lots));
-        let profit = closing_inventory.mul(self.closing_mark_money_per_lot)?
-            .sub(opening_inventory.mul(opening_mark)?)?
+        let fill_inventory = Interval::from_integer(i128::from(self.net_fill_lots.0))
+            .hull(Interval::from_integer(i128::from(self.net_fill_lots.1)));
+        self.mark_change_money_per_lot.validate()?;
+        let mark_change = self.closing_mark_money_per_lot.sub(opening_mark)?
+            .intersect(self.mark_change_money_per_lot)
+            .map_err(|_| "Unknown: terminal branch Mark change contradicts the opening and closing support")?;
+        let absolute_marked_change = closing_inventory.mul(self.closing_mark_money_per_lot)?
+            .sub(opening_inventory.mul(opening_mark)?)?;
+        let marked_change_from_opening = opening_inventory.mul(mark_change)?
+            .add(fill_inventory.mul(self.closing_mark_money_per_lot)?)?;
+        let marked_change_from_closing = closing_inventory.mul(mark_change)?
+            .add(fill_inventory.mul(opening_mark)?)?;
+        let profit = absolute_marked_change.intersect(marked_change_from_opening)?
+            .intersect(marked_change_from_closing)?
             .add(self.gross_trade_cash)?.sub(self.fees)?.add(self.funding)?
             .add(self.other_trading_cash)?.sub(self.operating_costs)?;
         let mut value = ValueVector::zero();
@@ -164,7 +178,7 @@ impl TerminalExitEvidence {
             values.push(InventoryTerminal { lots: row.inventory_lots, disposal });
         }
         let evidence = Self {
-            conditional_rows_sha256: fingerprint(&("terminal-exit-policy-rows-v1", &scope, rows))?,
+            conditional_rows_sha256: fingerprint(&("terminal-exit-policy-rows-v2", &scope, rows))?,
             terminal_values_sha256: fingerprint(&("terminal-exit-values-v1", &values))?,
             scope,
         };

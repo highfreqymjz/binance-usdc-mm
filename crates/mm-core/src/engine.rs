@@ -2388,10 +2388,10 @@ impl State {
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
         let (policy, values, possibly_positive, proof) = policy.improve_reference(
             continuation.maximum_remaining_seconds, remaining, constraints, &mut work,
-            |policy, provisional, work| {
+            |policy, provisional, waiting_rows, work| {
                 if !provisional_renewal {
                     *renewal_residual = Some(policy.renewal_residual(
-                        provisional, now_ns, continuation.operating_end_ns, None, work,
+                        provisional, now_ns, continuation.operating_end_ns, inputs.inventory_lots, waiting_rows, None, work,
                     ));
                     return Ok((crate::control::reward::ValueVector::zero(), None));
                 }
@@ -2420,7 +2420,9 @@ impl State {
                     Ok::<_, String>((evidence, error))
                 })();
                 *renewal_residual = Some(policy.renewal_residual(
-                    provisional, now_ns, continuation.operating_end_ns, Some((policy_sha, values_sha)), work,
+                    provisional, now_ns, continuation.operating_end_ns, inputs.inventory_lots,
+                    if certification.is_err() { waiting_rows } else { &[] },
+                    Some((policy_sha, values_sha)), work,
                 ));
                 let (proof, error) = certification?;
                 Ok((error.clone(), Some((proof, error))))

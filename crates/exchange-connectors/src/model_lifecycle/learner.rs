@@ -476,25 +476,27 @@ impl MarketStatistics {
         if frame.source.starts_with("private/") || frame.source.ends_with("/transport") {
             return;
         }
-        for fact in &frame.facts {
-            let mm_core::input::Fact::Ticker(ticker) = fact else {
-                continue;
-            };
-            if let Some(last) = &self.last_ticker
-                && ticker.receive_ns > last.receive_ns
-            {
-                self.touch_exposure_seconds += (ticker.receive_ns - last.receive_ns) as f64 / 1e9;
-                if ticker.bid != last.bid {
-                    self.touch_shifts[0] += 1;
-                    self.touch_shift_up[0] += u64::from(ticker.bid > last.bid);
-                }
-                if ticker.ask != last.ask {
-                    self.touch_shifts[1] += 1;
-                    self.touch_shift_up[1] += u64::from(ticker.ask < last.ask);
-                }
+        let Some(ticker) = after.last_ticker.as_ref().filter(|ticker| {
+            before.last_ticker.as_ref().is_none_or(|previous| previous.receive_ns < ticker.receive_ns)
+        }) else {
+            return;
+        };
+        // A duplicate frame can carry a ticker that Core did not apply.
+        // Seed and advance the interval only on committed ticker changes.
+        if let Some(last) = &self.last_ticker
+            && ticker.receive_ns > last.receive_ns
+        {
+            self.touch_exposure_seconds += (ticker.receive_ns - last.receive_ns) as f64 / 1e9;
+            if ticker.bid != last.bid {
+                self.touch_shifts[0] += 1;
+                self.touch_shift_up[0] += u64::from(ticker.bid > last.bid);
             }
-            self.last_ticker = Some(ticker.clone());
+            if ticker.ask != last.ask {
+                self.touch_shifts[1] += 1;
+                self.touch_shift_up[1] += u64::from(ticker.ask < last.ask);
+            }
         }
+        self.last_ticker = Some(ticker.clone());
     }
 }
 
@@ -4236,7 +4238,7 @@ impl LearnerState {
         &mut self,
         config: &ConfigFile,
         cut: &CoreWatermark,
-        law_sha256: Option<&str>,
+        public_candidate_law: Option<(&str, u64)>,
         authorization: Option<&OperatingAuthorization>,
         money_scale: f64,
     ) -> Result<()> {
@@ -4250,6 +4252,8 @@ impl LearnerState {
         let markout_schedule = &mut self.markout_schedule;
         let maximum_horizon_error_ns = config.public_learning.as_ref()
             .ok_or("execution learning requires a public policy")?.maximum_market_age_ns;
+        // Preserve the checkpointed regime during contention on a public release.
+        let previous_law_sha256 = self.statistics.law_sha256.clone();
         let statistics = &mut self.statistics;
         let windows = &mut self.windows;
         let attempt_public_evidence = &mut self.attempt_public_evidence;
@@ -4281,6 +4285,10 @@ impl LearnerState {
                 *latest_zero_time_observation = Some(observation);
             }
             previous = Some((sequence, hash));
+            let law_sha256 = public_candidate_law
+                .filter(|&(_, qualified_through)| sequence > qualified_through)
+                .map(|(law_sha256, _)| law_sha256)
+                .or(previous_law_sha256.as_deref());
             if let Some(law_sha256) = law_sha256 {
                 statistics.observe(law_sha256, before, after, event);
             }
@@ -4508,6 +4516,7 @@ struct RenewalResidualObservation {
     /// A frozen-cut diagnostic has no whole-horizon publication qualification.
     scope: &'static str,
     weighted_residual_per_second: Option<WeightedRenewalResidual>,
+    weighted_live_post_advantage_per_second: Option<WeightedRenewalResidual>,
     result: Result<mm_core::control::inventory::InventoryRenewalResidual>,
 }
 
@@ -4518,6 +4527,20 @@ struct WeightedRenewalResidual {
     requests: Interval,
     capital: Interval,
     total: Interval,
+}
+
+impl WeightedRenewalResidual {
+    fn from_value(
+        raw: &mm_core::control::reward::ValueVector, constraints: &OperatingConstraints,
+    ) -> Result<Self> {
+        Ok(Self {
+            profit: raw.profit,
+            running_risk: raw.running_risk.scale(-constraints.running_risk)?,
+            requests: raw.resources[REQUESTS].scale(-constraints.resources[REQUESTS])?,
+            capital: raw.resources[CAPITAL_SECONDS].scale(-constraints.resources[CAPITAL_SECONDS])?,
+            total: constraints.score(raw)?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -4886,11 +4909,13 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     let mut renewal_residual: Option<RenewalResidualObservation> = None;
     loop {
         let authorization = config.core.mandate.operating.as_ref();
-        // The committed public law.
+        let cut = CoreWatermark::read(config)?;
         let replay_state = current.position.as_ref().map(|(_, _, state)| state.as_ref());
-        let committed = super::public_learner::Committed::read(config, public, replay_state).ok();
-        let candidate = committed.as_ref().and_then(|c| c.incumbent());
-        if let Some(cut) = CoreWatermark::read(config)? {
+        let public_release = cut.as_ref().and_then(|cut| {
+            super::public_learner::Committed::read(config, public, replay_state, cut).ok()
+        });
+        let candidate = public_release.as_ref().and_then(|release| release.incumbent());
+        if let Some(cut) = &cut {
             if let Some((sequence, hash, _)) = &current.position
                 && (*sequence > cut.sequence
                     || (*sequence == cut.sequence && mm_core::journal::hex(hash) != cut.chain_hash))
@@ -4898,10 +4923,13 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 return Err("control Learner checkpoint disagrees with the committed Core cut".into());
             }
             if current.position.as_ref().is_none_or(|p| p.0 < cut.sequence) {
-                let law_sha256 = candidate.map(|candidate| candidate.parameters_sha256.as_str())
-                    .or_else(|| model.as_ref().map(|(m, _)| m.market.parameters_sha256.as_str()));
+                let candidate_law = candidate.map(|candidate| {
+                    let qualified_through = candidate.prospective.as_ref()
+                        .map_or(candidate.trained_through.sequence, |proof| proof.scored_through.sequence);
+                    (candidate.parameters_sha256.as_str(), qualified_through)
+                });
                 // A failed visit must never publish or checkpoint partial statistics.
-                current.advance(config, &cut, law_sha256, authorization, money_scale)?;
+                current.advance(config, cut, candidate_law, authorization, money_scale)?;
             }
         }
         let mut revised_market = None;
@@ -5153,21 +5181,15 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                             |_, _, _, _, _, _| Err("Unknown: original review law lacks full future state, time, terminal, Funding and zero-time coverage".into()),
                         );
                         if let Some(result) = residual {
-                            let weighted_residual_per_second = result.as_ref().ok().and_then(|residual| {
-                                let raw = &residual.residual_per_second;
-                                let risk = raw.running_risk.scale(-constraints.running_risk).ok()?;
-                                let requests = raw.resources[mm_core::control::reward::REQUESTS]
-                                    .scale(-constraints.resources[mm_core::control::reward::REQUESTS]).ok()?;
-                                let capital = raw.resources[mm_core::control::reward::CAPITAL_SECONDS]
-                                    .scale(-constraints.resources[mm_core::control::reward::CAPITAL_SECONDS]).ok()?;
-                                Some(WeightedRenewalResidual {
-                                    profit: raw.profit,
-                                    running_risk: risk,
-                                    requests,
-                                    capital,
-                                    total: constraints.score(raw).ok()?,
-                                })
+                            let residual = result.as_ref().ok();
+                            let weighted_residual_per_second = residual.and_then(|residual| {
+                                WeightedRenewalResidual::from_value(&residual.residual_per_second, &constraints).ok()
                             });
+                            let weighted_live_post_advantage_per_second = residual
+                                .and_then(|residual| residual.live_post_advantage.as_ref())
+                                .and_then(|comparison| WeightedRenewalResidual::from_value(
+                                    &comparison.original_review_advantage_per_second, &constraints,
+                                ).ok());
                             renewal_residual = Some(RenewalResidualObservation {
                                 computed_at_ns: now_ns,
                                 wal_sequence: evidence_through.sequence,
@@ -5175,6 +5197,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                                 valuation_cut_sha256: state.working_transition_cut()?,
                                 scope: "frozen_market_cut_full_review_steps_on_provisional_values",
                                 weighted_residual_per_second,
+                                weighted_live_post_advantage_per_second,
                                 result,
                             });
                         }

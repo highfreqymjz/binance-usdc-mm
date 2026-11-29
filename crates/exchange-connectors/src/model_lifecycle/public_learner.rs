@@ -533,7 +533,9 @@ impl PublicationAnchor {
 }
 
 impl Committed {
-    pub(super) fn read(config: &ConfigFile, policy: &PublicLearning, state: Option<&State>) -> Result<Self> {
+    pub(super) fn read(
+        config: &ConfigFile, policy: &PublicLearning, state: Option<&State>, committed: &CoreWatermark,
+    ) -> Result<Self> {
         // Pin the release and its acknowledged bookmarks together while
         // opening the frames. The writer and reclaimer take this lock
         // exclusively when replacing the release or unlinking its WAL.
@@ -547,6 +549,11 @@ impl Committed {
         }
         if let Some(candidate) = &publication.incumbent {
             let cut = publication.checkpoint_cut.as_ref().ok_or("public release cut missing")?;
+            if cut.sequence > committed.sequence
+                || (cut.sequence == committed.sequence && cut.chain_hash != committed.chain_hash)
+            {
+                return Err("public release is outside the Trader's committed WAL cut".into());
+            }
             let anchor = publication.anchor.as_ref().ok_or("public release anchor missing")?;
             if anchor.sha256 != PublicationAnchor::digest(&checkpoint, &contract, cut, anchor.position, candidate)?
                 || candidate.version != CANDIDATE_VERSION
@@ -556,7 +563,8 @@ impl Committed {
                 || candidate.trained_through.sequence >= cut.sequence
                     && candidate.trained_through != *cut
                 || candidate.prospective.as_ref().is_some_and(|proof| {
-                    proof.scored_through.sequence > cut.sequence
+                    proof.scored_through.sequence <= candidate.trained_through.sequence
+                        || proof.scored_through.sequence > cut.sequence
                         || (proof.scored_through.sequence == cut.sequence && proof.scored_through != *cut)
                 })
             {
