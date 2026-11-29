@@ -7,13 +7,29 @@ use serde_json::Value;
 pub(crate) const SNAPSHOT_CHANGED: &str =
     "account and position snapshots disagree; re-read required";
 
-/// Validate Binance's account quantitative-trading status response.
+/// Validate Binance's account quantitative-trading status response
+/// (`GET /fapi/v1/apiTradingStatus`): `{"indicators": {KEY: [{"isLocked":
+/// bool, ...}]}, "updateTime": ms}`, where KEY is a symbol or `ACCOUNT` and
+/// an unrestricted account has empty `indicators`. Locked when any listed
+/// indicator is locked; a malformed entry fails closed.
 pub(crate) fn api_trading_status(raw: &[u8]) -> Result<bool> {
     let value: Value = serde_json::from_slice(raw)
         .map_err(|_| "invalid Binance apiTradingStatus JSON")?;
-    value["isLocked"]
-        .as_bool()
-        .ok_or_else(|| "Binance apiTradingStatus omitted boolean isLocked".into())
+    let indicators = value["indicators"]
+        .as_object()
+        .ok_or("Binance apiTradingStatus omitted the indicators object")?;
+    let mut locked = false;
+    for entries in indicators.values() {
+        for entry in entries
+            .as_array()
+            .ok_or("Binance apiTradingStatus indicator list is not an array")?
+        {
+            locked |= entry["isLocked"]
+                .as_bool()
+                .ok_or("Binance apiTradingStatus indicator omitted boolean isLocked")?;
+        }
+    }
+    Ok(locked)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
@@ -177,11 +193,18 @@ mod trading_status_tests {
     use super::api_trading_status;
 
     #[test]
-    fn api_trading_status_requires_a_boolean_lock_flag() {
-        assert!(!api_trading_status(br#"{"isLocked":false,"indicators":[]}"#).unwrap());
-        assert!(api_trading_status(br#"{"isLocked":true}"#).unwrap());
-        assert!(api_trading_status(br#"{"indicators":[]}"#).is_err());
-        assert!(api_trading_status(br#"{"isLocked":"false"}"#).is_err());
+    fn api_trading_status_reads_every_indicator_lock() {
+        assert!(!api_trading_status(br#"{"indicators":{},"updateTime":1}"#).unwrap());
+        assert!(!api_trading_status(
+            br#"{"indicators":{"SOLUSDC":[{"isLocked":false,"indicator":"UFR"}]}}"#
+        )
+        .unwrap());
+        assert!(api_trading_status(
+            br#"{"indicators":{"ACCOUNT":[{"isLocked":true,"indicator":"TMV"}]}}"#
+        )
+        .unwrap());
+        assert!(api_trading_status(br#"{"isLocked":false}"#).is_err());
+        assert!(api_trading_status(br#"{"indicators":{"ACCOUNT":[{"isLocked":"false"}]}}"#).is_err());
     }
 }
 
