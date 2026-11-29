@@ -584,7 +584,6 @@ def main(argv=None):
                     help="affirm exclusive use of every configured IP/account/WS request scope")
     ap.add_argument("--public-learning", help="public market learning policy file (observation contract and resource bounds; no economic scope). The learner process then learns the market from this instance's committed Core WAL; its directory defaults to DIR/public-learner")
     ap.add_argument("--public-learning-origin-ns", type=int, help="fixed time origin of the public learner's model clock (ns); required with --public-learning")
-    ap.add_argument("--core-archive-max-bytes", type=int, help="limit archived Core WAL bytes (core_archive_retention). Core WAL for an authorized operating period is retained. Omit to keep every archived segment.")
     ap.add_argument("--lifecycle", help="model_lifecycle policy file (the control Learner's state directory and warm-up trade count); the service then installs the model and control snapshot that Learner publishes from this instance's committed WAL")
     ap.add_argument("--evaluation-expires-ns", type=int, help="absolute authorization end T (ns) of the public no-send evaluation; the Learner builds its model and snapshot for this T and the terminal correction is anchored on it")
     a = ap.parse_args(argv)
@@ -682,11 +681,6 @@ def main(argv=None):
             sys.stderr.write(
                 "mm-mkconfig: public no-send lifecycle: Core authorization end T set to %d ns; "
                 "no order/exposure/exit authorization has been granted.\n" % expires)
-        for field, limit in (("core_archive_retention", a.core_archive_max_bytes),):
-            if limit is not None:
-                if isinstance(limit, bool) or not 0 < limit <= U64:
-                    raise Refused(f"{field}: maximum bytes must be a positive u64 integer")
-                c[field] = {"maximum_bytes": limit, "maximum_segments": None}
         if a.public_learning is not None:
             with open(a.public_learning) as f:
                 public = json.load(f)

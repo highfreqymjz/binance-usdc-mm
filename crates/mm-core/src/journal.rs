@@ -12,7 +12,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -247,86 +247,6 @@ struct Sealed {
     bytes: u64,
     /// Sequence of its first record (or of the next one, when empty).
     first: u64,
-}
-/// Upper bounds on the archived segments of one journal in `archive/`.
-/// None: unbounded.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ArchiveLimit {
-    pub maximum_bytes: Option<u64>,
-    pub maximum_segments: Option<usize>,
-}
-/// An archived segment deleted by `prune_archive`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Pruned {
-    pub index: u64,
-    pub path: PathBuf,
-    pub bytes: u64,
-}
-
-/// Delete the oldest archived segments of the journal at `path` until both
-/// bounds of `limit` hold, then make the deletion durable. Archived segments
-/// are outside the chain a resume reads (a checkpoint covers them), so this
-/// removes history only, never state.
-pub fn prune_archive(path: &Path, limit: ArchiveLimit) -> Result<Vec<Pruned>> {
-    if limit.maximum_bytes.is_none() && limit.maximum_segments.is_none() {
-        return Ok(Vec::new());
-    }
-    let archive = directory(path).join("archive");
-    let name = path
-        .file_name()
-        .ok_or("journal path has no file name")?
-        .to_string_lossy()
-        .into_owned();
-    let prefix = format!("{name}.seg");
-    let entries = match std::fs::read_dir(&archive) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(err(error)),
-    };
-    // Every file of one segment counts together: the segment itself, its
-    // compressed form (`.seg000003.zst`, from the compression hook) and a
-    // copy kept beside another chain's (`.seg000003.conflict1`).
-    let mut found: BTreeMap<u64, Vec<(PathBuf, u64)>> = BTreeMap::new();
-    for entry in entries {
-        let entry = entry.map_err(err)?;
-        let file = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = file.strip_prefix(&prefix) else {
-            continue;
-        };
-        let digits = rest.split_once('.').map_or(rest, |(d, _)| d);
-        if digits.len() >= 6
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && !rest.ends_with(".tmp")
-            && entry.file_type().map_err(err)?.is_file()
-        {
-            let bytes = entry.metadata().map_err(err)?.len();
-            found
-                .entry(digits.parse().map_err(err)?)
-                .or_default()
-                .push((entry.path(), bytes));
-        }
-    }
-    let mut total: u64 = found.values().flatten().map(|f| f.1).sum();
-    let mut count = found.len();
-    let mut pruned = Vec::new();
-    for (index, files) in found {
-        let over = limit.maximum_bytes.is_some_and(|m| total > m)
-            || limit.maximum_segments.is_some_and(|m| count > m);
-        if !over {
-            break;
-        }
-        for (path, bytes) in files {
-            std::fs::remove_file(&path).map_err(err)?;
-            total -= bytes;
-            pruned.push(Pruned { index, path, bytes });
-        }
-        count -= 1;
-    }
-    if !pruned.is_empty() {
-        sync_directory(&archive)?;
-    }
-    Ok(pruned)
 }
 /// What starts one journal file read on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

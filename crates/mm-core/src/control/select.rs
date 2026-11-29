@@ -750,11 +750,10 @@ pub(crate) fn inventory_reference_rows(
     let waiting = kernel::waiting_inventory_state(&probe, &rows, lattice, disposal.clone(), work)?;
     let command_probe = KernelInput { capital_money: command_capital_upper, requests: 1.0, ..probe };
     let mut alternatives = Vec::new();
-    // The frozen reference kernel only contains confirmed resting orders. A
-    // pending order command or execution report that cannot be assigned to an
-    // order changes both executable quantity and the command/event joint law.
-    // Keep the modeled waiting continuation, but do not qualify a new quote
-    // from a cut whose executable obligations are incomplete.
+    // A pending order command or execution report that cannot be assigned to
+    // an order changes executable quantity and the command/event joint law.
+    // Keep the inventory-only waiting continuation, but do not qualify a new
+    // quote from a cut whose executable obligations are incomplete.
     if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty() {
         return Ok((waiting, alternatives));
     }

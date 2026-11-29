@@ -215,8 +215,6 @@ pub enum Reason {
     CoreCheckpointFailed,
     ResumeCheckpoint,
     CheckpointRejected,
-    ArchivePruned,
-    ArchivePruneFailed,
     /// A decision record committed at a cut (chosen, baseline or Unknown).
     DecisionTaken,
     /// One evaluated or omitted candidate of a decision.
@@ -238,7 +236,6 @@ pub enum Reason {
     // Added with clock jump detection.
     ClockJump,
     // Added with the archive retention guard and compression hook.
-    ArchivePruneWithheld,
     // Added with the consecutive-instability reconnect budget.
     ConnectionRotated,
     // Added with the bounded rate-limit cooldown and its operator release.
@@ -476,8 +473,6 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::CoreCheckpointFailed, "core_checkpoint_failed"),
     (Reason::ResumeCheckpoint, "resume_checkpoint"),
     (Reason::CheckpointRejected, "checkpoint_rejected"),
-    (Reason::ArchivePruned, "archive_pruned"),
-    (Reason::ArchivePruneFailed, "archive_prune_failed"),
     (Reason::DecisionTaken, "decision_taken"),
     (Reason::DecisionCandidate, "decision_candidate"),
     (Reason::DecisionRefused, "decision_refused"),
@@ -494,7 +489,6 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::ResumeAfterCleanStop, "resume_after_clean_stop"),
     (Reason::ResumeAfterUncleanStop, "resume_after_unclean_stop"),
     (Reason::ClockJump, "clock_jump"),
-    (Reason::ArchivePruneWithheld, "archive_prune_withheld"),
     (Reason::ConnectionRotated, "connection_rotated"),
     (Reason::RequestCooldownCleared, "request_cooldown_cleared"),
     (Reason::ServerClockOutOfBounds, "server_clock_out_of_bounds"),

@@ -8,7 +8,7 @@ use crate::{
 };
 use mm_core::{
     engine::{CheckpointPolicy, Config, Engine, Event},
-    journal::{ArchiveLimit, GroupCommit, TailPolicy, TornTail},
+    journal::{GroupCommit, TailPolicy, TornTail},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -174,9 +174,6 @@ pub struct ConfigFile {
     /// Kernel state checkpoints of the core WAL (default on).
     #[serde(default)]
     pub core_wal_checkpoint: CheckpointConfig,
-    /// Optional Core archive deletion limits. Operating audit WAL is retained.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub core_archive_retention: Option<ArchiveLimit>,
     /// Sample allocated bytes and filesystem headroom before admitting traffic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_budget: Option<crate::storage_budget::Config>,
@@ -1984,33 +1981,6 @@ pub(crate) fn run_stoppable(
         }
         runlog.emit(event);
     }
-    // The Engine checks Core recovery and operating audit dependencies
-    // before deleting archived segments.
-    let retire = |runlog: &crate::runlog::RunLog, engine: &Engine| {
-        let wal = config.core_wal.as_path();
-        let result = config.core_archive_retention.map(|limit| engine.prune_archive(limit));
-        let Some(result) = result else { return };
-        match result {
-        Ok(Err(withheld)) => runlog.emit(
-            Log::new(Category::Wal, Reason::ArchivePruneWithheld)
-                .detail(&format!("{}: {withheld}", file_name(wal))),
-        ),
-        Ok(Ok(pruned)) => {
-            for segment in pruned {
-                runlog.emit(
-                    Log::new(Category::Wal, Reason::ArchivePruned)
-                        .detail(&wal.file_name().unwrap_or_default().to_string_lossy())
-                        .value("segment", segment.index)
-                        .value("bytes", segment.bytes),
-                );
-            }
-        }
-        // History only: the chain and the budget do not depend on it.
-        Err(reason) => {
-            runlog.emit(Log::new(Category::Wal, Reason::ArchivePruneFailed).detail(&reason))
-        }
-        }
-    };
     let control = config
         .control_socket
         .as_ref()
@@ -3001,6 +2971,9 @@ pub(crate) fn run_stoppable(
                     std::thread::Builder::new()
                         .name("core-checkpoint".into())
                         .spawn(move || {
+                            // Linux nice is per-thread; other Unix targets may
+                            // lower the whole Trader process with setpriority.
+                            #[cfg(target_os = "linux")]
                             crate::model_lifecycle::lower_priority();
                             let _ = sender.send(work.write());
                         })
@@ -3109,9 +3082,6 @@ pub(crate) fn run_stoppable(
                         runlog.emit(checkpoint);
                         log_removed_temporaries(&runlog, &report.removed_temporaries);
                         log_archive_notes(&runlog, &report.archive_notes);
-                        if !report.archived.is_empty() {
-                            retire(&runlog, &engine);
-                        }
                     }
                     Err(reason) => runlog.emit(
                         Log::new(Category::Wal, Reason::CoreCheckpointFailed)

@@ -190,6 +190,24 @@ pub(crate) fn try_background_work(wal: &Path) -> Result<Option<std::fs::File>> {
         Err(std::fs::TryLockError::Error(error)) => Err(format!("background work lock: {error}")),
     }
 }
+
+#[cfg(test)]
+#[test]
+fn background_work_is_exclusive_for_independent_directory_handles() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("mm-background-work-{}", std::process::id()));
+    std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
+    let result = (|| {
+        let wal = directory.join("core.wal");
+        let held = try_background_work(&wal)?.ok_or("first background lock is busy")?;
+        assert!(try_background_work(&wal)?.is_none());
+        drop(held);
+        assert!(try_background_work(&wal)?.is_some());
+        Ok(())
+    })();
+    let removed = std::fs::remove_dir(&directory).map_err(|error| error.to_string());
+    result.and(removed)
+}
+
 static LEARNER_DECODED_EVENTS: std::sync::LazyLock<mm_core::engine::DecodedWalEvents> =
     std::sync::LazyLock::new(mm_core::engine::DecodedWalEvents::default);
 
