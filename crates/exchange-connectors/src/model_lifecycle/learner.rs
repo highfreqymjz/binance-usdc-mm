@@ -101,12 +101,39 @@ fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
     publish_control(path, data, MAX_CONTROL_BYTES)
 }
 
+/// A committed account cut witnessing the settled, zero-inventory terminal state.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlatTerminalEvidence {
+    authorization_sha256: String,
+    through: Watermark,
+    /// Conditional boundary for flat inventory with all orders and cash settled.
+    terminal: mm_core::control::inventory::InventoryTerminal,
+}
+
+impl FlatTerminalEvidence {
+    fn check_boundary(&self, snapshot: &ControlSnapshot) -> Result<()> {
+        if self.authorization_sha256 != snapshot.authorization_sha256 {
+            return Err("flat terminal evidence belongs to another authorization".into());
+        }
+        let states = &snapshot.continuation.inventory_boundary.terminal;
+        let index = states.binary_search_by_key(&0, |state| state.lots)
+            .map_err(|_| "inventory boundary omits the settled flat terminal state")?;
+        if states[index] != self.terminal {
+            return Err("inventory boundary contradicts the settled flat terminal value".into());
+        }
+        Ok(())
+    }
+}
+
 /// One atomic publication of the model and its operating evidence.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publication {
     pub model: Model,
     pub model_sha256: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub flat_terminal: Option<FlatTerminalEvidence>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub snapshot: Option<ControlSnapshot>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -173,8 +200,20 @@ fn read_publication(path: &Path) -> Result<Option<Publication>> {
     if published.model.sha256()? != published.model_sha256 {
         return Err("published model identity differs from its content".into());
     }
+    if let Some(flat) = &published.flat_terminal {
+        flat.through.validate()?;
+        if mm_core::journal::parse_hex(&flat.authorization_sha256).is_none()
+            || !published.model.evidence_covered_by(&flat.through)
+            || flat.terminal.lots != 0 || flat.terminal.disposal != mm_core::control::reward::ValueVector::zero()
+        {
+            return Err("invalid settled flat terminal evidence".into());
+        }
+    }
     if let Some(snapshot) = &published.snapshot {
         snapshot.validate()?;
+        if let Some(flat) = &published.flat_terminal {
+            flat.check_boundary(snapshot)?;
+        }
         if snapshot.model_sha256 != published.model_sha256 {
             return Err("published snapshot belongs to another model".into());
         }
@@ -3049,6 +3088,25 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             let previous = last_publication.as_deref();
             let same_model = previous.filter(|publication| publication.model_sha256 == *sha);
             let last_snapshot = same_model.and_then(|publication| publication.snapshot.as_ref());
+            let prior_flat = same_model.and_then(|publication| publication.flat_terminal.as_ref());
+            let flat_terminal = authorization.zip(current.position.as_ref()).and_then(|(_, (seq, hash, state))| {
+                let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
+                if state.clock_ns >= m.expires_ns || !state.confirmed_flat_disposal(state.clock_ns)
+                    || !m.evidence_covered_by(&through) {
+                    return None;
+                }
+                // Keep the original witness while this model and mandate still cover it.
+                if let Some(flat) = prior_flat.filter(|flat| flat.authorization_sha256 == authorization_sha256
+                    && through.covers(&flat.through)) {
+                    return Some(flat.clone());
+                }
+                Some(FlatTerminalEvidence {
+                    authorization_sha256: authorization_sha256.clone(), through,
+                    terminal: mm_core::control::inventory::InventoryTerminal {
+                        lots: 0, disposal: mm_core::control::reward::ValueVector::zero(),
+                    },
+                })
+            });
             let mut snapshot = last_snapshot.cloned();
             let operating = authorization.zip(current.position.as_ref()).and_then(|(authorization, cut)| {
                 let continuation = last_snapshot
@@ -3177,13 +3235,17 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     current.last_refusal = Some(reason.into());
                 }
             }
-            if same_model.is_none() || snapshot.as_ref() != last_snapshot {
+            if same_model.is_none() || snapshot.as_ref() != last_snapshot || flat_terminal.as_ref() != prior_flat {
                 if let Some(snapshot) = &snapshot {
                     snapshot.validate()?;
+                    if let Some(flat) = &flat_terminal {
+                        flat.check_boundary(snapshot)?;
+                    }
                 }
                 let publication = Publication {
                     model: m.clone(),
                     model_sha256: sha.clone(),
+                    flat_terminal,
                     snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
                     snapshot,
                 };

@@ -45,8 +45,8 @@ pub struct ControlInputs<'a> {
     pub capital_money: f64,
     /// Venue requests still admissible for economic commands at the cut.
     pub request_headroom: u32,
-    /// Seconds until the next Funding settlement, if known.
-    pub funding_in_seconds: f64,
+    /// Next official Funding settlement on the decision clock.
+    pub funding_settlement_ns: u64,
     pub seconds_to_expiry: f64,
     pub next_order_id: u64,
     pub next_command_id: u64,
@@ -690,13 +690,8 @@ pub(crate) fn inventory_reference_rows(
     let command_probe = KernelInput { requests: 1.0, ..probe };
     reserve_solver_items::<InventoryState>(work, candidates.len())?;
     let mut alternatives = Vec::new();
-    // A pending order command or execution report that cannot be assigned to
-    // an order changes executable quantity and the command/event joint law.
-    // Keep the inventory-only waiting continuation, but do not qualify a new
-    // quote from a cut whose executable obligations are incomplete.
-    if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty() {
-        return Ok((waiting, alternatives));
-    }
+    // This reference cycle starts without existing orders. The Learner's
+    // lattice and quote gates already reserve the real execution obligations.
     for &candidate in candidates {
         if !matches!(candidate.kind, CandidateKind::Post { .. }) {
             return Err("inventory-only reference cycle requires a new quote".into());
@@ -736,7 +731,6 @@ pub(crate) fn working_transition(
     legal: impl Fn(&Plan) -> Result<()>,
 ) -> Result<Option<(Candidate, Interval)>> {
     if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty() || inputs.request_headroom == 0
-        || inputs.funding_in_seconds <= horizon
     {
         return Ok(None);
     }
@@ -1049,7 +1043,7 @@ pub(crate) fn follow_reference(
         {
             return Err("outstanding execution requires reconciliation".into());
         }
-        if inputs.funding_in_seconds <= horizon {
+        if review_ns >= inputs.funding_settlement_ns {
             return Err("reference review crosses a Funding settlement".into());
         }
         let lattice = control.inventory_values.lots();

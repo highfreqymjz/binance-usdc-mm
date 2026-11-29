@@ -1826,7 +1826,12 @@ impl State {
             (continuation.operating_end_ns - certified_until_ns) as f64 / 1e9,
             (continuation.operating_end_ns - now_ns) as f64 / 1e9,
         )?;
-        let horizon = review_seconds.min(remaining.upper);
+        let review_duration_ns = (review_seconds * 1e9).ceil() as u64;
+        let latest_review_ns = certified_until_ns.min(inputs.funding_settlement_ns.saturating_sub(1));
+        let review_end_ns = now_ns.saturating_add(review_duration_ns).min(latest_review_ns);
+        let review_duration_ns = review_end_ns.checked_sub(now_ns).filter(|&duration| duration > 0)
+            .ok_or("Unknown: no reference review time remains before Funding or publication expiry")?;
+        let horizon = review_duration_ns as f64 / 1e9;
         let contract = &self.config.contract;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
         let settlement = &continuation.inventory_boundary;
@@ -1937,10 +1942,7 @@ impl State {
         let index = settlement.terminal.binary_search_by_key(&inputs.inventory_lots, |state| state.lots)
             .map_err(|_| "working inventory lacks terminal disposal evidence")?;
         let review = reference_review.as_mut().ok_or("reference review unavailable")?;
-        let review_duration_ns = (horizon * 1e9).ceil() as u64;
-        let Some(deadline) = now_ns.checked_add(review_duration_ns).filter(|&deadline| deadline <= certified_until_ns) else {
-            return Ok((values, decisions, None));
-        };
+        let deadline = review_end_ns;
         let working_transition = crate::control::select::working_transition(
             &inputs, model, continuation, constraints, &lattice, &values,
             decisions[inventory_index].quote(), horizon, remaining, &settlement.terminal[index].disposal,
@@ -2687,8 +2689,7 @@ impl State {
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
         let capital_money = self.occupied_margin(mark_price, account.reachable)? as f64 / money_scale;
-        let (_, settlement_ns) = self.current_inventory_funding(model, now_ns)?;
-        let funding_in_seconds = (settlement_ns - now_ns) as f64 / 1e9;
+        let (_, funding_settlement_ns) = self.current_inventory_funding(model, now_ns)?;
         let expiry_ns = if identification_only {
             let scope = self.config.mandate.identification.as_ref()
                 .ok_or("missing identification authorization")?;
@@ -2743,7 +2744,7 @@ impl State {
             maker_fee_rate,
             capital_money,
             request_headroom: self.pending_command_headroom()?.min(u32::MAX as usize) as u32,
-            funding_in_seconds,
+            funding_settlement_ns,
             seconds_to_expiry,
             next_order_id,
             next_command_id,
@@ -2804,7 +2805,8 @@ impl State {
             let control = self.economic_control(now_ns)?;
             let economic_eligible = control.eligibility.allows_economic_action();
             let inventory_decision = control.inventory_decision(inputs.inventory_lots)?;
-            let deadline = control.valid_until_ns.min(model.expires_ns);
+            let deadline = control.valid_until_ns.min(model.expires_ns)
+                .min(inputs.funding_settlement_ns.saturating_sub(1));
             let working_transition = if let Some(transition) = &control.working_transition
                 && economic_eligible
                 && let Some(review_ns) = now_ns.checked_add(transition.review_duration_ns)
@@ -3955,6 +3957,11 @@ impl State {
     }
 
     /// Whether authoritative inventory, orders and command obligations are settled.
+    pub fn confirmed_flat_disposal(&self, now: u64) -> bool {
+        self.position_confirmed && self.session_settled()
+            && self.reconciled(now).is_ok_and(|health| now < health.private_valid_until_ns)
+    }
+
     pub fn session_settled(&self) -> bool {
         self.ledger.position == 0
             && self.active_order_ids().is_empty()

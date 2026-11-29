@@ -394,6 +394,7 @@ impl Lifecycle {
             model_sha256,
             snapshot,
             snapshot_sha256,
+            ..
         } = publication;
         if model.contract_sha256 != self.contract_sha256 {
             self.status.refusal = Some("published model belongs to another contract".into());
