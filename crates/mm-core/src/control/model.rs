@@ -612,14 +612,6 @@ impl ExecutionLaw {
         })
     }
 
-    pub(super) fn command_effect(&self, key: CommandEffectKey, now_ns: u64) -> Option<&CommandEffectCell> {
-        let proof = self.qualification.as_ref().filter(|proof| {
-            (proof.qualified_at_ns..proof.valid_until_ns).contains(&now_ns)
-        })?;
-        let index = proof.command_effects.binary_search_by_key(&key, |cell| cell.key).ok()?;
-        proof.command_effects.get(index)
-    }
-
     pub fn validate(&self) -> Result<()> {
         self.service_fraction.validate()?;
         if self.service_fraction.lower < 0.0

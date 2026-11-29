@@ -2063,17 +2063,14 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
             self.clock,
             None,
         )?;
-        let mut next = pager.clone();
-        let rows = next.accept(&response)?;
-        *pager = next;
-        Ok(rows)
+        pager.accept(&response)
     }
     fn funding_page(
         &mut self,
         engine: &mut Engine,
         binding: &Binding,
         pager: &mut crate::binance_history::FundingPager,
-    ) -> Result<Vec<serde_json::Value>> {
+    ) -> Result<()> {
         let options = self.options()?;
         let wire = pager.request()?;
         if self
@@ -2107,10 +2104,7 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
             self.clock,
             None,
         )?;
-        let mut next = pager.clone();
-        let rows = next.accept(&response)?;
-        *pager = next;
-        Ok(rows)
+        pager.accept(&response).map(|_| ())
     }
 }
 

@@ -375,23 +375,34 @@ impl FillCell {
     }
 }
 
-pub(crate) fn calibrate_hazard_tail(tail: Interval, rate: Interval) -> Result<Interval> {
+/// Apply a log-rate correction without forming exp(rate), which may
+/// overflow even when the resulting probability is representable.
+pub fn calibrate_hazard_tail(tail: Interval, rate: Interval) -> Result<Interval> {
     tail.validate()?;
     rate.validate()?;
-    let multiplier = rate.exp()?;
-    let transform = |probability: f64, exponent: f64| {
-        if probability >= 1.0 {
-            1.0
-        } else if probability <= 0.0 {
-            0.0
-        } else {
-            -((exponent * (-probability).ln_1p()).exp_m1())
+    if tail.lower < 0.0 || tail.upper > 1.0 {
+        return Err("structural service tail outside unit interval".into());
+    }
+    let transform = |probability: f64, log_multiplier: f64, upper: bool| {
+        if probability == 0.0 || probability == 1.0 {
+            return probability;
         }
+        let hazard = -(-probability).ln_1p();
+        let hazard = if upper { hazard.next_up() } else { hazard.next_down().max(0.0) };
+        if hazard == 0.0 {
+            return 0.0;
+        }
+        let log_hazard = if upper { hazard.ln().next_up() } else { hazard.ln().next_down() };
+        let scaled = if upper {
+            (log_hazard + log_multiplier).next_up().exp().next_up()
+        } else {
+            (log_hazard + log_multiplier).next_down().exp().next_down().max(0.0)
+        };
+        let transformed = -(-scaled).exp_m1();
+        if upper { transformed.next_up().min(1.0) }
+        else { transformed.next_down().max(0.0) }
     };
-    Interval::new(
-        transform(tail.lower, multiplier.lower).next_down().max(0.0),
-        transform(tail.upper, multiplier.upper).next_up().min(1.0),
-    )
+    Interval::new(transform(tail.lower, rate.lower, false), transform(tail.upper, rate.upper, true))
 }
 
 fn intersection_probability(left: Interval, right: Interval) -> Result<Interval> {

@@ -398,12 +398,6 @@ fn rectangle_hull(
     Ok(result)
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct InventoryMarginals {
-    pub increase: Option<ValueVector>,
-    pub decrease: Option<ValueVector>,
-}
-
 /// Affine semigroup action v -> transition*v + flow.
 #[derive(Clone)]
 struct Propagator {
@@ -1117,60 +1111,6 @@ impl InventoryValues {
         delta.ok_or_else(|| "Unknown: inventory query has no time coverage".into())
     }
 
-    pub fn marginals(&self, lots: i64, remaining: Interval) -> Result<InventoryMarginals> {
-        let (index, _) = self.covered_indices((lots, lots))?;
-        let first_edge = index.saturating_sub(1);
-        let last_edge = index.min(self.lots.len().saturating_sub(2));
-        let edges = self.edge_values(first_edge, last_edge, remaining)?;
-        let decrease = match index.checked_sub(1) {
-            Some(_) => edges.get(index - 1 - first_edge).and_then(Option::as_ref)
-                .map(|delta| delta.scale(Interval::point(-1.0))).transpose()?,
-            None => None,
-        };
-        let increase = if index < self.lots.len() - 1 {
-            edges.get(index - first_edge).cloned().flatten()
-        } else { None };
-        Ok(InventoryMarginals { increase, decrease })
-    }
-
-    fn edge_values(
-        &self,
-        first_edge: usize,
-        last_edge: usize,
-        remaining: Interval,
-    ) -> Result<Vec<Option<ValueVector>>> {
-        if first_edge > last_edge || last_edge >= self.lots.len() - 1 {
-            return Ok(Vec::new());
-        }
-        let (points, bands) = self.time_slices(remaining)?;
-        let width = last_edge - first_edge + 1;
-        let mut result: Vec<Option<ValueVector>> = vec![None; width];
-        let mut available = vec![true; width];
-        let mut saw_slice = false;
-        for slice in points.map(|time| &self.point_deltas[time])
-            .chain(bands.map(|time| &self.band_deltas[time]))
-        {
-            saw_slice = true;
-            for (offset, edge) in (first_edge..=last_edge).enumerate() {
-                if !available[offset] {
-                    continue;
-                }
-                let Some(delta) = slice.get(edge).and_then(Option::as_ref) else {
-                    available[offset] = false;
-                    result[offset] = None;
-                    continue;
-                };
-                result[offset] = Some(match result[offset].take() {
-                    Some(prior) => prior.hull(delta)?,
-                    None => delta.clone(),
-                });
-            }
-        }
-        if !saw_slice {
-            return Err("Unknown: inventory query has no time coverage".into());
-        }
-        Ok(result)
-    }
 
 }
 

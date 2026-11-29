@@ -632,30 +632,6 @@ impl Frame {
         !self.facts.is_empty() && self.facts.iter().all(Fact::is_funding_cash)
     }
 
-    /// Return the exact cash of an income batch containing only Funding.
-    /// A batch is a single receipt with no implied physical ordering.
-    pub fn settled_funding_cash(&self, money_decimals: u8) -> Result<BTreeMap<String, i128>> {
-        if !self.is_funding_cash_batch() {
-            return Ok(BTreeMap::new());
-        }
-        let extra = crate::RESIDUAL_DECIMALS.checked_sub(money_decimals)
-            .ok_or("funding precision exceeds the ledger unit")?;
-        let units = 10_i128.pow(u32::from(extra));
-        let mut settlements = BTreeMap::new();
-        for fact in &self.facts {
-            let Fact::Cash { id, delta, residual, .. } = fact else {
-                unreachable!("funding batch consists of cash facts");
-            };
-            let cash = delta.checked_mul(units)
-                .and_then(|amount| amount.checked_add(*residual))
-                .ok_or("exact funding cash overflow")?;
-            if settlements.insert(id.clone(), cash).is_some_and(|prior| prior != cash) {
-                return Err("conflicting cash amounts for a funding identity".into());
-            }
-        }
-        Ok(settlements)
-    }
-
     /// Return the canonical live print, never a history response or book batch.
     pub fn joint_aggregate_trade(&self) -> Result<Option<&facts::PublicTrade>> {
         let mut trades = self.facts.iter().filter_map(|fact| match fact {

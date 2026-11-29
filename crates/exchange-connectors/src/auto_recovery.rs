@@ -199,7 +199,7 @@ pub trait Io {
         engine: &mut Engine,
         binding: &Binding,
         pager: &mut FundingPager,
-    ) -> Result<Vec<Value>>;
+    ) -> Result<()>;
     /// Expected deadman traffic of this scheduler. Account observers
     /// share recovery but do not renew the venue protection timer.
     fn observes_only(&self) -> bool {
@@ -1103,8 +1103,7 @@ impl Recovery {
                         self.hashes.extend(pager.evidence_hashes.iter().cloned());
                     } else if refused.is_none() {
                         match io.funding_page(engine, binding, pager) {
-                            Ok(rows) => {
-                                let _ = rows;
+                            Ok(()) => {
                                 if pager.complete {
                                     self.hashes.extend(pager.evidence_hashes.iter().cloned());
                                 } else {

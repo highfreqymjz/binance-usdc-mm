@@ -1110,6 +1110,8 @@ struct AttemptPublicSample {
     event_delay_bounds_ns: Option<(u64, u64)>,
     matched_result: Option<AttemptPublicResult>,
     first_execution: Option<AttemptExecution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    following_executions: Vec<AttemptExecution>,
     intervening_cut: bool,
     origin: AttemptOrigin,
     event_through: Watermark,
@@ -1184,6 +1186,8 @@ struct PendingPublicAttempt {
     origin: AttemptOrigin,
     intervening_cut: bool,
     first_execution: Option<AttemptExecution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    following_executions: Vec<AttemptExecution>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1284,8 +1288,7 @@ impl AttemptExecution {
                 && !receipt.terminal
                 && receipt.total == old.order.total
                 && old.order.total == new.order.total
-                && receipt.filled == 0
-                && old.order.filled == 0
+                && receipt.filled <= old.order.filled
                 && !old.order.terminal
                 && old.order.pending == Pending::None
                 && before.commands.get(&command_id).is_some_and(|prior| {
@@ -1401,6 +1404,14 @@ struct AttemptEvidenceWindow<'a> {
 }
 
 impl AttemptPublicSample {
+    fn enrich_executions(&mut self, state: &State) -> bool {
+        let mut changed = false;
+        for execution in self.first_execution.iter_mut().chain(&mut self.following_executions) {
+            changed |= execution.enrich(state);
+        }
+        changed
+    }
+
     fn settled_fill(
         &self, key: CommandEffectKey, units: &mm_core::rules::Units,
         contract: &mm_core::contracts::Contract, fees: &mm_core::contracts::FeeSchedule,
@@ -1448,27 +1459,46 @@ impl AttemptPublicSample {
         {
             return None;
         }
-        let lots = fill.trade.quantity / units.lot;
-        let residual = quote.remaining_lots.checked_sub(lots)?;
-        if fill.trade.price != price || fill.trade.side != i64::from(quote.side)
-            || fill.trade.quantity % units.lot != 0
-            || lots <= 0
-            || residual < 0 || fill.remaining_atoms != residual.checked_mul(units.lot)?
-            || (!fill.successor_terminal && (residual == 0 || fill.successor_price_atoms != price))
-        {
-            return None;
-        }
         let scale = 10_i128.checked_pow(u32::from(18_u8.checked_sub(contract.money_decimals)?))?;
-        let fee = fill.trade.fee?.checked_mul(scale)?.checked_add(fill.trade.fee_residual)?;
-        let notional = contract.notional(price, fill.trade.quantity).ok()?.checked_mul(scale)?;
         let denominator = mm_core::contracts::FEE_RATE_DENOMINATOR;
-        let residual = fee.checked_mul(denominator)?
-            .checked_sub(notional.checked_mul(i128::from(fees.maker_fee_millibp))?)?;
         let quantum = 10_i128.checked_pow(u32::from(18_u8.checked_sub(fees.rounding_scale)?))?;
-        if residual.unsigned_abs() > quantum.checked_mul(denominator)? as u128 {
-            return None;
+        let max_fee_error = quantum.checked_mul(denominator)? as u128;
+        let mut lots = 0i64;
+        let mut previous: Option<&AttemptExecution> = None;
+        for execution in std::iter::once(fill).chain(&self.following_executions) {
+            let trade = &execution.trade;
+            if execution.order != fill.order || !execution.isolated_cut
+                || execution.net_edge_18.is_none() || execution.settled_result != Some(result.outcome)
+                || execution.through.sequence >= self.event_through.sequence
+                || execution.received_ns >= cutoff || !execution.occurred_during(self.attempted_ns, cutoff)
+                || execution.mark_before_atoms != Some(mark) || execution.mark_after_atoms != Some(mark)
+                || !fees.usable_at(execution.received_ns / 1_000_000)
+                || trade.price != price || trade.side != i64::from(quote.side)
+                || trade.quantity <= 0 || trade.quantity % units.lot != 0
+                || previous.is_some_and(|prior| {
+                    prior.successor_terminal || prior.through.sequence >= execution.through.sequence
+                        || prior.inventory_after_atoms != execution.inventory_before_atoms
+                })
+            {
+                return None;
+            }
+            lots = lots.checked_add(trade.quantity / units.lot)?;
+            let residual = quote.remaining_lots.checked_sub(lots)?;
+            if residual < 0 || execution.remaining_atoms != residual.checked_mul(units.lot)?
+                || (!execution.successor_terminal && (residual == 0 || execution.successor_price_atoms != price))
+            {
+                return None;
+            }
+            let fee = trade.fee?.checked_mul(scale)?.checked_add(trade.fee_residual)?;
+            let notional = contract.notional(price, trade.quantity).ok()?.checked_mul(scale)?;
+            let fee_error = fee.checked_mul(denominator)?
+                .checked_sub(notional.checked_mul(i128::from(fees.maker_fee_millibp))?)?;
+            if fee_error.unsigned_abs() > max_fee_error {
+                return None;
+            }
+            previous = Some(execution);
         }
-        Some(CommandFillShape { lots, terminal: fill.successor_terminal })
+        Some(CommandFillShape { lots, terminal: previous?.successor_terminal })
     }
 
     fn stratum(&self, units: &mm_core::rules::Units) -> Option<CommandEffectKey> {
@@ -1836,7 +1866,7 @@ impl AttemptPublicEvidence {
             && before.ledger != after.ledger;
         if private_execution_update {
             for sample in samples.iter_mut() {
-                if sample.first_execution.as_mut().is_some_and(|execution| execution.enrich(after)) {
+                if sample.enrich_executions(after) {
                     sample.retained_through = watermark();
                 }
             }
@@ -1844,7 +1874,7 @@ impl AttemptPublicEvidence {
         self.awaiting_result.retain(|&command_id, entry| {
             let (attempted, deadline, sample) = entry;
             if private_execution_update
-                && sample.first_execution.as_mut().is_some_and(|execution| execution.enrich(after))
+                && sample.enrich_executions(after)
             {
                 sample.retained_through = watermark();
             }
@@ -1925,6 +1955,7 @@ impl AttemptPublicEvidence {
                 attempted_ns: *now_ns,
                 deadline_ns: intent.expires_ns,
                 first_execution: None,
+                following_executions: Vec::new(),
                 intervening_cut: before.last_public_trade.as_ref().is_none_or(|trade| trade.receive_ns > decision_ns)
                     || before.book.receive_ns > decision_ns
                     || before.official_mark.as_ref().is_some_and(|mark| mark.receive_ns > decision_ns)
@@ -2012,28 +2043,34 @@ impl AttemptPublicEvidence {
         self.pending.retain(|&command_id, pending| {
             let PendingPublicAttempt { operation, attempted_ns: attempted, deadline_ns: deadline, .. } = *pending;
             let had_execution = pending.first_execution.is_some();
+            let mut recorded_execution = false;
             if private_execution_update {
-                if let Some(execution) = pending.first_execution.as_mut() {
+                for execution in pending.first_execution.iter_mut().chain(&mut pending.following_executions) {
                     execution.enrich(after);
-                } else if clock < deadline && !pending.intervening_cut {
+                }
+                if clock < deadline && !pending.intervening_cut {
                     let eligible = match results_before_event.get(&command_id) {
-                        None => before.commands.get(&command_id)
+                        None => !had_execution && before.commands.get(&command_id)
                             .is_some_and(|intent| intent.status == CommandStatus::Attempted),
                         Some(result) => matches!(&pending.origin.action, Action::Post { .. })
-                            && result.clean
                             && result.outcome == mm_core::engine::ReceiptOutcome::Accepted,
                     };
-                    if eligible {
-                        pending.first_execution = AttemptExecution::observe(
+                    if eligible && pending.following_executions.len() < MAX_FILL_OUTCOMES
+                        && let Some(execution) = AttemptExecution::observe(
                             command_id, pending, before, after, event, watermark(),
-                        );
+                        )
+                    {
+                        recorded_execution = true;
+                        if had_execution {
+                            pending.following_executions.push(execution);
+                        } else {
+                            pending.first_execution = Some(execution);
+                        }
                     }
                 }
             }
             let mut recorded_result = false;
-            // One isolated execution can explain the change at this cut.
-            // Subsequent executions or order changes require a different label.
-            if (had_execution || (pending.first_execution.is_none()
+            if !recorded_execution && (had_execution || (pending.first_execution.is_none()
                 && results_before_event.contains_key(&command_id)))
                 && (before.orders != after.orders
                     || before.ledger.position != after.ledger.position
@@ -2085,6 +2122,7 @@ impl AttemptPublicEvidence {
                     event_delay_bounds_ns: Some((delay_ns, delay_ns)),
                     matched_result: results_before_event.remove(&command_id),
                     first_execution: pending.first_execution.take(),
+                    following_executions: std::mem::take(&mut pending.following_executions),
                     intervening_cut: pending.intervening_cut,
                     origin: pending.origin.clone(),
                     event_through: watermark(),
@@ -2121,6 +2159,7 @@ impl AttemptPublicEvidence {
                 }),
                 matched_result: results_before_event.remove(&command_id),
                 first_execution: pending.first_execution.take(),
+                following_executions: std::mem::take(&mut pending.following_executions),
                 intervening_cut: pending.intervening_cut,
                 origin: pending.origin.clone(),
                 event_through: watermark(),

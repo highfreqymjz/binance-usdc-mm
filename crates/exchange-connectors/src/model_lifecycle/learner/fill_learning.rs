@@ -2,7 +2,7 @@
 use super::{COVERAGE_MISSES, Event, State, Watermark};
 use mm_core::{
     control::{
-        fill::{ConditionalFillForecast, FillCell, FillCellKey, FillContext, FillOutcome, OrderForecast},
+        fill::{ConditionalFillForecast, FillCell, FillCellKey, FillContext, FillOutcome, OrderForecast, calibrate_hazard_tail},
         interval::Interval,
         kernel::ARRIVAL_BOUNDARIES_NS,
         model::MarketSupport,
@@ -749,33 +749,64 @@ struct HazardBucket {
 }
 
 impl HazardBucket {
-    fn probability(&self, log_multiplier: f64) -> Interval {
-        let endpoint = |baseline: f64, upper: bool| {
-            if baseline == 0.0 {
-                return 0.0;
-            }
-            if baseline == 1.0 {
-                return 1.0;
-            }
-            let hazard = -(-baseline).ln_1p();
-            let hazard = if upper { hazard.next_up() } else { hazard.next_down().max(0.0) };
-            if hazard == 0.0 {
-                return 0.0;
-            }
-            let log_hazard = if upper { hazard.ln().next_up() } else { hazard.ln().next_down() };
-            let scaled = if upper {
-                (log_hazard + log_multiplier).next_up().exp().next_up()
-            } else {
-                (log_hazard + log_multiplier).next_down().exp().next_down().max(0.0)
-            };
-            let probability = -(-scaled).exp_m1();
-            if upper { probability.next_up().min(1.0) }
-            else { probability.next_down().max(0.0) }
-        };
-        Interval {
-            lower: endpoint(self.lower_probability, false),
-            upper: endpoint(self.upper_probability, true),
-        }
+    fn probability(&self, log_multiplier: f64) -> mm_core::Result<Interval> {
+        calibrate_hazard_tail(
+            Interval::new(self.lower_probability, self.upper_probability)?,
+            Interval::point(log_multiplier),
+        )
+    }
+
+}
+
+// Prospective residual checks use a frozen training correction. The six
+// feature projections have at most 129 dyadic signed-integer cells each.
+// Quantity-tail checks add at most 64 cells, without a Cartesian product.
+#[derive(Clone, Serialize, Deserialize)]
+struct ServiceCheck {
+    samples: u64,
+    positive: u64,
+    unknown: u64,
+    predicted_sum: Interval,
+}
+
+impl ServiceCheck {
+    fn new() -> Self {
+        Self { samples: 0, positive: 0, unknown: 0, predicted_sum: Interval::point(0.0) }
+    }
+
+    fn observe(&mut self, predicted: Interval, filled: Option<bool>) -> mm_core::Result<()> {
+        self.predicted_sum = self.predicted_sum.add(predicted)?;
+        self.samples += 1;
+        self.positive += u64::from(filled == Some(true));
+        self.unknown += u64::from(filled.is_none());
+        Ok(())
+    }
+
+    fn consistent(&self, training_samples: u64) -> bool {
+        let n = self.samples as f64;
+        let prefix = training_samples as f64;
+        let checks = 6.0 * (2.0 * i64::BITS as f64 + 1.0) + i64::BITS as f64;
+        let log_weight = (4.0 * checks / COVERAGE_MISSES).ln()
+            + n.ln() + (n + 1.0).ln() + prefix.ln() + (prefix + 1.0).ln();
+        let radius = (log_weight / (2.0 * n)).sqrt();
+        let observed = Interval::new(self.positive as f64, (self.positive + self.unknown) as f64)
+            .and_then(|sum| sum.div_positive(Interval::point(n)))
+            .and_then(|mean| mean.add(Interval::new(-radius, radius)?))
+            .and_then(Interval::probability);
+        let predicted = self.predicted_sum.div_positive(Interval::point(n))
+            .and_then(Interval::probability);
+        matches!((observed, predicted), (Ok(observed), Ok(predicted))
+            if observed.lower <= predicted.upper && predicted.lower <= observed.upper)
+    }
+
+    fn merge(&mut self, other: &Self) {
+        // These sums summarize the sequence of frozen prospective forecasts.
+        // Each new scoring split starts fresh conditional checks.
+        self.predicted_sum = self.predicted_sum.add(other.predicted_sum)
+            .unwrap_or(Interval { lower: 0.0, upper: (self.samples + other.samples) as f64 });
+        self.samples += other.samples;
+        self.positive += other.positive;
+        self.unknown += other.unknown;
     }
 }
 
@@ -802,6 +833,12 @@ struct SufficientStatistics {
     structural_hazard_samples: u64,
     structural_positive: u64,
     #[serde(default)]
+    structural_unknown: u64,
+    #[serde(default)]
+    service_checks: BTreeMap<u16, ServiceCheck>,
+    #[serde(default)]
+    service_tail_checks: BTreeMap<i64, ServiceCheck>,
+    #[serde(default)]
     structural_hazard_buckets: BTreeMap<u16, HazardBucket>,
 }
 
@@ -817,6 +854,9 @@ impl SufficientStatistics {
             zero_joint_squared_error: 0.0,
             structural_hazard_sum: 0.0, structural_hazard_lower_sum: 0.0,
             structural_hazard_upper_sum: 0.0, structural_hazard_samples: 0, structural_positive: 0,
+            structural_unknown: 0,
+            service_checks: BTreeMap::new(),
+            service_tail_checks: BTreeMap::new(),
             structural_hazard_buckets: BTreeMap::new(),
         }
     }
@@ -862,8 +902,6 @@ impl SufficientStatistics {
         self.oldest_ns = self.oldest_ns.min(label.origin.started_ns);
         self.first_origin.get_or_insert_with(|| label.origin.through.clone());
         self.through = Some(through.clone());
-        if let Some(outcome) = outcome {
-            self.positive += u64::from(outcome.filled_lots > 0);
             if (shared_service || label.price_match) && let Some(tail) = label.prediction()
                 .and_then(|forecast| forecast.structural_fill_tails.first())
             {
@@ -888,9 +926,13 @@ impl SufficientStatistics {
                     self.structural_hazard_lower_sum += historical_hazard(tail.lower);
                     self.structural_hazard_upper_sum += historical_hazard(tail.upper);
                     self.structural_hazard_samples += 1;
-                    self.structural_positive += u64::from(outcome.filled_lots > 0);
+                    self.structural_positive += u64::from(outcome.is_some_and(|outcome| outcome.filled_lots > 0));
+                    self.structural_unknown += u64::from(outcome.is_none());
                 }
             }
+        if let Some(outcome) = outcome {
+            self.positive += u64::from(outcome.filled_lots > 0);
+
             let bands = support_key.quantity_bands();
             let band = bands.partition_point(|&(_, upper)| upper < outcome.filled_lots);
             if let Some(statistics) = self.outcomes.get_mut(band)
@@ -917,6 +959,39 @@ impl SufficientStatistics {
             }
         } else if let Some(zero) = self.outcomes.first_mut() {
             zero.possible += 1;
+        }
+    }
+
+    fn check_service_forecast(&mut self, label: &PendingLabel, outcome: Option<&Outcome>, rate: Interval) {
+        let Some(forecast) = label.prediction() else { return; };
+        let Some(&tail) = forecast.structural_fill_tails.first() else { return; };
+        let Ok(predicted) = calibrate_hazard_tail(tail, rate) else { return; };
+        let context = label.key.context;
+        let features = [
+            context.quote.passive_offset_ticks, context.spread_ticks, context.ahead_microlots,
+            i64::from(context.imbalance_micros),
+            i64::from(context.reference_imbalance_micros.unwrap_or(0)),
+            context.quote.remaining_lots,
+        ];
+        for (index, value) in features.into_iter().enumerate() {
+            let magnitude = value.unsigned_abs();
+            let exponent = u16::try_from(u64::BITS - magnitude.leading_zeros()).unwrap_or(64);
+            let key = index as u16 * 256 + u16::from(value < 0) * 128 + exponent;
+            let check = self.service_checks.entry(key).or_insert_with(ServiceCheck::new);
+            if check.observe(predicted, outcome.map(|outcome| outcome.filled_lots > 0)).is_err() {
+                // A broad sum preserves uncertainty if floating-point
+                // accumulation exceeds its representable range.
+                check.predicted_sum = Interval { lower: 0.0, upper: check.samples as f64 };
+            }
+        }
+        for ((minimum, _), &tail) in label.key.quantity_bands().into_iter().skip(1)
+            .zip(&forecast.structural_fill_tails)
+        {
+            let Ok(predicted) = calibrate_hazard_tail(tail, rate) else { continue; };
+            let check = self.service_tail_checks.entry(minimum).or_insert_with(ServiceCheck::new);
+            if check.observe(predicted, outcome.map(|outcome| outcome.filled_lots >= minimum)).is_err() {
+                check.predicted_sum = Interval { lower: 0.0, upper: check.samples as f64 };
+            }
         }
     }
 
@@ -1008,8 +1083,10 @@ impl SufficientStatistics {
         }
         let n = Interval::point(samples as f64);
         let radius = self.calibration_radius(samples, (frozen_training_samples > 0).then_some(frozen_training_samples));
-        let observed = Interval::point(self.structural_positive as f64)
-            .div_positive(n).ok()?;
+        let observed = Interval::new(
+            self.structural_positive as f64,
+            (self.structural_positive + self.structural_unknown) as f64,
+        ).ok()?.div_positive(n).ok()?;
         let target = observed.add(Interval::new(-radius, radius).ok()?).ok()?
             .probability().ok()?;
         // Either endpoint at the probability boundary leaves an unbounded
@@ -1020,7 +1097,7 @@ impl SufficientStatistics {
         let mean_probability = |log_multiplier: f64| -> Option<Interval> {
             let total = self.structural_hazard_buckets.values()
                 .try_fold(Interval::point(0.0), |sum, bucket| {
-                    sum.add(bucket.probability(log_multiplier).scale(bucket.samples as f64)?)
+                    sum.add(bucket.probability(log_multiplier)?.scale(bucket.samples as f64)?)
                 }).ok()?;
             total.div_positive(n).ok()?.probability().ok()
         };
@@ -1174,6 +1251,13 @@ impl SufficientStatistics {
         self.structural_hazard_upper_sum += other.structural_hazard_upper_sum;
         self.structural_hazard_samples += other.structural_hazard_samples;
         self.structural_positive += other.structural_positive;
+        self.structural_unknown += other.structural_unknown;
+        for (&key, source) in &other.service_checks {
+            self.service_checks.entry(key).or_insert_with(ServiceCheck::new).merge(source);
+        }
+        for (&key, source) in &other.service_tail_checks {
+            self.service_tail_checks.entry(key).or_insert_with(ServiceCheck::new).merge(source);
+        }
         for (&key, source) in &other.structural_hazard_buckets {
             let target = self.structural_hazard_buckets.entry(key)
                 .or_insert(HazardBucket {
@@ -1211,6 +1295,10 @@ struct CalibrationTrack {
     shared_service: bool,
     #[serde(default)]
     conditional_context: Option<FillContext>,
+    #[serde(default)]
+    frozen_service_rate: Option<Interval>,
+    #[serde(default)]
+    service_fit_samples: u64,
     regime: u64,
     mark_support: Interval,
     training: SufficientStatistics,
@@ -1226,6 +1314,8 @@ impl CalibrationTrack {
             key: label.key,
             shared_service,
             conditional_context: Some(context),
+            frozen_service_rate: None,
+            service_fit_samples: 0,
             regime: label.origin.regime,
             mark_support: label.origin.mark_support,
             training: SufficientStatistics::new(label.key),
@@ -1268,9 +1358,17 @@ impl CalibrationTrack {
             self.training.extend_support(previous, self.key);
             self.scoring.extend_support(previous, self.key);
         }
+        let hazard_samples = self.training.structural_hazard_samples;
+        if self.shared_service && self.frozen_service_rate.is_none()
+            && self.training.structural_positive >= minimum_fills
+            && hazard_samples >= 2
+            && (self.service_fit_samples == 0 || hazard_samples >= self.service_fit_samples.saturating_mul(2))
+        {
+            self.service_fit_samples = hazard_samples;
+            self.frozen_service_rate = self.training.fill_rate_log_multiplier(0);
+        }
         let training_ready = if self.shared_service {
-            self.training.structural_positive >= minimum_fills
-                && self.training.fill_rate_log_multiplier(0).is_some()
+            self.frozen_service_rate.is_some()
         } else {
             self.training.ready(minimum_fills, None)
         };
@@ -1278,13 +1376,24 @@ impl CalibrationTrack {
             self.training.observe(label, outcome, through, self.key, self.shared_service);
             return;
         }
-        let forecast = self.training.estimates(label.key);
+        let forecast = if self.shared_service {
+            label.prediction().map(|prediction| (
+                prediction.moments.probability.midpoint(), prediction.moments.lots.midpoint(),
+                prediction.moments.lot_mark_ticks.map_or(0.0, |joint| joint.midpoint()),
+            )).unwrap_or((0.0, 0.0, 0.0))
+        } else {
+            self.training.estimates(label.key)
+        };
         self.scoring.observe(label, outcome, through, self.key, self.shared_service);
         if let Some(outcome) = outcome {
             self.scoring.score(outcome, forecast);
         }
+        if let Some(rate) = self.frozen_service_rate {
+            self.scoring.check_service_forecast(label, outcome, rate);
+        }
         let scoring_ready = if self.shared_service {
-            self.scoring.fill_rate_log_multiplier(self.training.samples).is_some()
+            self.scoring.structural_hazard_samples.is_power_of_two()
+                && self.scoring.fill_rate_log_multiplier(self.training.samples).is_some()
         } else {
             self.scoring.ready(0, Some(self.training.samples)) && self.scoring.scored_joint > 0
         };
@@ -1299,6 +1408,8 @@ impl CalibrationTrack {
             };
             self.training.merge(&self.scoring);
             self.scoring = SufficientStatistics::new(self.key);
+            self.frozen_service_rate = None;
+            self.service_fit_samples = 0;
         }
     }
 
@@ -1386,7 +1497,13 @@ impl CalibrationTrack {
 
     fn calibrated_service(&self, age_ns: u64) -> Option<FillCell> {
         let (training, scored) = (&self.training, &self.scoring);
-        let trained_rate = training.fill_rate_log_multiplier(0)?;
+        let trained_rate = self.frozen_service_rate?;
+        if scored.service_checks.is_empty() || scored.service_tail_checks.is_empty()
+            || scored.service_checks.values().chain(scored.service_tail_checks.values())
+                .any(|check| !check.consistent(training.samples))
+        {
+            return None;
+        }
         let scored_rate = scored.fill_rate_log_multiplier(training.samples)?;
         if trained_rate.lower > scored_rate.upper || scored_rate.lower > trained_rate.upper {
             return None;
@@ -1414,6 +1531,9 @@ impl CalibrationTrack {
     }
 
     fn publish(&self, minimum_fills: u64, support: &MarketSupport) -> Option<FillCell> {
+        if !self.shared_service && self.conditional_context.is_none() {
+            return None;
+        }
         let width = (support.maximum_mark_ticks - support.minimum_mark_ticks) as f64;
         let cell = self.published.as_ref()?;
         (self.mark_support == (Interval { lower: -width, upper: width })

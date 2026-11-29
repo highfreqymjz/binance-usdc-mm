@@ -725,15 +725,11 @@ pub enum Event {
         wall_gap_ns: i64,
     },
 }
-/// The replacement model's joint posterior at the committed observation cut
-/// and the journal range and source evidence covered by the refilter.
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 /// The position's margin buffer crossed zero (own equity below its
 /// requirement): latched, cleared only by the operator after review.
 pub const MARGIN_CROSSING_HALT: &str = "margin_buffer_crossed";
-/// The mandate's directional exposure-time budget is used up.
-pub const EXPOSURE_BUDGET_HALT: &str = "exposure_budget_exhausted";
 /// Latched first crossing of the mandate's maximum loss by the marked loss
 /// plus the exit reserve of the open position (A1–D2 review, D1).
 pub const LIQUIDATION_LOSS_HALT: &str = "liquidation_loss_limit";
@@ -2691,7 +2687,7 @@ impl State {
             .ok_or("exposure overflow")?;
         contract.required_margin(contract.notional(price, quantity)?)
     }
-    /// `Controller::select` at this cut, and the record it commits.
+    /// Resolve the current published action or identification probe at this cut.
     pub fn decide(&self, now_ns: u64, send_authorized: bool) -> Result<DecisionRecord> {
         let model = self.model.as_ref().ok_or("no installed model")?;
         self.check_model_contract(model)?;
@@ -2747,7 +2743,6 @@ impl State {
             && send_authorized
         {
             let chosen = &decision.evaluated[index];
-            // The live comparison already compiled and previewed the plan at this cut.
             let selected_plan = &chosen.candidate.plan;
             let eligible = if decision.identification {
                 self.identification_admits(selected_plan, now_ns)?

@@ -1,7 +1,7 @@
 //! Immutable operating evidence, prices of constraints and local continuation
 //! bounds. The publication carries no policy table or candidate decision.
 use super::interval::Interval;
-use super::inventory::{InventoryBoundary, InventoryQuery, InventoryValues, ReferenceQuote};
+use super::inventory::{InventoryBoundary, InventoryValues, ReferenceQuote};
 use super::kernel::{KernelOrder, RestingAge};
 use super::model::{Watermark, is_sha256};
 use super::reward::{OperatingConstraints, ValueVector};
@@ -174,88 +174,6 @@ impl LocalContinuation {
             && now_ns < self.valid_until_ns
             && (self.operating_end_ns - now_ns) as f64 / 1e9 <= self.maximum_remaining_seconds
             && self.uncovered_command.is_some()
-    }
-
-    pub(super) fn evaluate_unsettled(
-        &self, inventory: i64, orders: &[KernelOrder],
-        command: &super::kernel::CommandTransition, remaining: f64,
-    ) -> Result<ValueVector> {
-        let mut gross = inventory.unsigned_abs();
-        for order in orders {
-            gross = gross.checked_add(order.remaining_lots.unsigned_abs())
-                .ok_or("unsettled command gross quantity overflow")?;
-        }
-        if let Some(requested) = &command.requested {
-            let previous = command.previous(orders)?.map_or(0, |order| order.remaining_lots);
-            let extra = requested.remaining_lots.saturating_sub(previous).max(0);
-            gross = gross.checked_add(extra as u64)
-                .ok_or("unsettled command gross quantity overflow")?;
-        }
-        if !remaining.is_finite() || remaining < 0.0 || remaining > self.maximum_remaining_seconds
-            || gross > u64::from(self.maximum_gross_lots)
-        {
-            return Err("Unknown: command obligation outside continuation evidence".into());
-        }
-        // These are whole-path bounds from the action cut. They include
-        // partial and still-unreported fills, later reconciliation and any
-        // obligation left at T. No first-step reward is added a second time.
-        let path_value = |bounds: &ContinuationLotBounds| -> Result<ValueVector> {
-            let mut value = bounds.per_second.scale(Interval::point(remaining))?.add(&bounds.disposal)?;
-            if remaining > 0.0 {
-                value = value.add(&bounds.before_end_jumps)?;
-            }
-            Ok(value)
-        };
-        let pending = self.pending_command.as_ref()
-            .ok_or("Unknown: outstanding command path lacks a qualified value bound")?;
-        let uncovered = self.uncovered_command.as_ref()
-            .ok_or("Unknown: unallocated command path lacks a qualified value bound")?;
-        Ok(path_value(pending)?.hull(&path_value(uncovered)?)?)
-    }
-
-    pub(super) fn evaluate_fill_range(
-        &self,
-        inventory_query: &mut InventoryQuery<'_>,
-        inventory: i64,
-        resting_lots: [u64; 2],
-        fills: (i64, i64),
-        residual_orders: &[(&KernelOrder, i64, i64)],
-        remaining: Interval,
-    ) -> Result<(ValueVector, u64)> {
-        if remaining.lower < 0.0 || remaining.upper > self.maximum_remaining_seconds {
-            return Err("Unknown: successor time outside local continuation evidence".into());
-        }
-        let (minimum, maximum) = fills;
-        if minimum > maximum {
-            return Err("invalid successor fill range".into());
-        }
-        let successor = |fill: i64| -> Result<(i64, [u64; 2])> {
-            let inventory = inventory.checked_add(fill).ok_or("successor inventory overflow")?;
-            let mut residual = resting_lots;
-            let side = usize::from(fill < 0);
-            residual[side] = residual[side].checked_sub(fill.unsigned_abs())
-                .ok_or("fill exceeds resting quantity")?;
-            let gross = residual.into_iter().try_fold(inventory.unsigned_abs(), u64::checked_add)
-                .ok_or("gross successor quantity overflow")?;
-            if gross > u64::from(self.maximum_gross_lots) {
-                return Err("Unknown: successor gross exposure outside local continuation evidence".into());
-            }
-            Ok((inventory, residual))
-        };
-        let (lower, _) = successor(minimum)?;
-        let (upper, _) = successor(maximum)?;
-        // Gross exposure is convex on each side of zero signed fill.
-        if minimum < 0 && maximum > 0 {
-            successor(0)?;
-        }
-        let mut value = inventory_query.evaluate((lower, upper), remaining)?;
-        let mut age_valid_for_ns = u64::MAX;
-        for &(order, minimum, maximum) in residual_orders {
-            let (order_value, valid_for_ns) = self.resting_order_value(order, minimum, maximum, remaining)?;
-            value = value.add(&order_value)?;
-            age_valid_for_ns = age_valid_for_ns.min(valid_for_ns);
-        }
-        Ok((value, age_valid_for_ns))
     }
 
     pub(super) fn resting_order_value(

@@ -25,7 +25,7 @@
 | 公共市场 | 已接通：单一接收时钟、解析 Hawkes 记忆、公共 Learner 的预热/在线递推/前瞻评分与晋升、`public-committed.json` 发布、Trader 侧 `MarketState` 的记忆推进、协变量刷新、覆盖降级与重形成。公共拟合、前瞻评分和检查点已保存批次证据。局部核复用空批次概率。多事件非空批次的联合后继待接通。 |
 | 自身执行 | 已接通：`ExecutionBelief` 低维条件信念、同价 FIFO 降维、执行律由真实尝试/确认/成交/终态识别。成交查询现可把已发布低阶尾部投影到更大目标数量，训练支持之外的尾部仅保留结构上界及完整 Mark 支持区间。校准轨道仍精确区分订单数量和离散上下文，未实现共享结构特征的正则化危险率修正；此项仍待迁移，不能视为相邻条件共享或更大数量的实证校准。已删除：BirthClock 多事件展开、完整物理队列模拟、延迟公共通知状态、逐 lot 预枚举。 |
 | 核与奖励 | 已接通：`control::kernel` 一步转移行（标记 Hawkes 首达、触价迁移、复核与 Funding 截断）与唯一奖励向量 `(ΔV^M, ΔΠ, ΔR^run, Δc)`。已删除：通用 CME/FSP、通用 Bellman 算子、固定期限续行图、精确扩散端点条件化及其误差账本。 |
-| 控制 | 已接通：Learner 按账户切面建立库存格、构造等待与合法参考报价、生成冻结续策生成元与统一奖励流量，调用 `InventoryPolicy::solve` 并做一次有界局部策略改进，逐格发布动作、来源库存格、相对等待策略的单位时间优势区间、库存价值及相邻差值。Trader 查询当前库存动作，经订单协议和硬风险复核执行。旧 Trader 主动集经济估值与排序实现已从 `select.rs` 删除。仍未完成：命令未决/部分成交后的余量订单续值、多在簿订单协调、完整联合执行误差绑定及端到端 Shadow/Real 验收。 |
+| 控制 | 已接通：Learner 按账户切面建立库存格、构造等待与合法参考报价、生成冻结续策生成元与统一奖励流量，调用 `InventoryPolicy::solve` 并做一次有界局部策略改进，逐格发布动作、来源库存格、相对等待策略的单位时间优势区间、库存价值及相邻差值。Trader 查询当前库存动作，在空订单切面经订单协议和硬风险复核执行 Post 或等待，并保留匹配目标的挂单。仍未完成：失配挂单的发布撤改转换、未决或无法归属执行的联合后继、多在簿订单协调、完整联合执行误差绑定及端到端 Shadow/Real 验收。 |
 | 学习与运行 | 已接通：`learner` 同进程双工作器、`control-learner-v3.json.gz` 检查点、`retention-v3.json` 留存确认、`core_checkpoint` 两处水位、Core 事件 `InstallModel`/`RetireModel`/`InstallControl`/`Decision`/`MarketRecovered`。已删除：`ModelRelease` 格式 46、提案恢复 v87、学习窗口交接、`learner-fit-public-input.json`、`own_orders` 与 `upgrade` 生命周期策略。 |
 | 验收 | 待取得账户 Shadow 的完整决策链证据、Real 识别和经营资格证据。 |
 

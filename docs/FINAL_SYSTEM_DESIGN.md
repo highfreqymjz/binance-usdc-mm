@@ -346,7 +346,7 @@ ControlSnapshot 至少绑定公共与执行模型身份、统计证据水位、�
 
 ## 13. 生产迁移及验收
 
-以本地提交 `d1f86306` 为历史迁移基线，实际源码与验收状态以当前工作树和真实证据核对。当前经济报价入口读取库存参考策略快照。`control/kernel.rs` 提供共享执行复核行，`control/inventory.rs` 构造和求解库存策略，`snapshot.rs` 发布策略动作与库存值；当前 `follow_reference` 仍在 Trader 侧计算 Keep、撤单、改单及目标 Post 的经济差值。将命令选择移出 Trader、补齐联合执行后继及多订单协调仍是迁移任务。实机验收待完成。保留 `joint/hawkes`、市场与执行状态、奖励语义、授权、订单代际、WAL、账本及 Connector。源码落点、未验证证据和迁移状态见[当前实现](IMPLEMENTATION_STATUS.md#当前实现)、[验收清单](MATHEMATICAL_ACCEPTANCE.md)及[Issue 跟踪](IMPLEMENTATION_STATUS.md#issue-跟踪)。
+以本地提交 `d1f86306` 为历史迁移基线，实际源码与验收状态以当前工作树和真实证据核对。当前经济报价入口读取库存参考策略快照。`control/kernel.rs` 提供共享执行复核行，`control/inventory.rs` 构造和求解库存策略，`snapshot.rs` 发布策略动作与库存值；Trader 对无活动订单的切面执行已发布的 Post 或等待目标，保留与目标一致的工作订单。失配或多个工作订单需要 Learner 发布适用的联合执行转换，当前报告 `Unknown`。补齐联合执行后继、撤改及多订单协调仍是迁移任务。实机验收待完成。保留 `joint/hawkes`、市场与执行状态、奖励语义、授权、订单代际、WAL、账本及 Connector。源码落点、未验证证据和迁移状态见[当前实现](IMPLEMENTATION_STATUS.md#当前实现)、[验收清单](MATHEMATICAL_ACCEPTANCE.md)及[Issue 跟踪](IMPLEMENTATION_STATUS.md#issue-跟踪)。
 
 - 交易所合同。以实际 `exchangeInfo`、账户与合约配置、保证金阶梯、费率、Funding、过滤器、请求权重/订单限额、量化交易状态和订单响应核实资格。核实 USDⓈ-M 适用端点与权限，包括 `GET /fapi/v1/apiTradingStatus`、`GET /fapi/v1/rateLimit/order`、`GET /fapi/v1/fundingInfo`、`GET /fapi/v1/fundingRate` 及账户/合约配置端点；核对响应字段、权重、签名权限和实际账户可用性。按官方量化规则解释 UFR、ICR、IFER、DR、BC，特别核对 10 分钟窗口及成交归属条件、ICR 少于 5 秒撤单语义和账户/符号相关阈值，禁止把状态接口误当作全部指标的明细流。REST 核账在后台执行，私有事件按身份增量更新。`GET /fapi/v1/userTrades` 仅支持最近 3 个月查询，必须验收本地成交/现金流长期留存；`/fapi/v1/income` 使用当前时间范围参数，不依赖已移除的 `page` 参数。其他合约的账户变化不得进入目标策略账簿，但若共享可用资金则必须反映其账户影响。
 - 行情与事实。验证 BTCUSDC BBO、深度快照桥接与增量序号、aggTrade 字段/聚合语义、Mark 精度、收据顺序、批次律、缺口降级和恢复。对可选参考特征按 §3.4 验证独立覆盖、证据和降级。
