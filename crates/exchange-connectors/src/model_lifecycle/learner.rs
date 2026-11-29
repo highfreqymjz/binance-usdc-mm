@@ -877,6 +877,9 @@ impl TerminalDisposalObservation {
         }
         record.interrupted |= discontinuity;
         if discontinuity || !after.session_settled() || !after.position_confirmed {
+            // A late execution can reopen the portfolio after an earlier flat cut.
+            // Only the settled interval reaching the closing reconciliation counts.
+            record.execution_settled_ns = None;
             return;
         }
         record.execution_settled_ns.get_or_insert(after.clock_ns);
