@@ -7103,8 +7103,13 @@ impl Engine {
         crate::checkpoint::remove(&removed)?;
         self.verified = next_verified;
         self.update_companion_bytes()?;
-        let reclaim_through = (self.verified.len() >= retained)
-            .then_some(oldest_sequence.saturating_sub(1).min(reclaim_through));
+        let mut limit = oldest_sequence.saturating_sub(1).min(reclaim_through);
+        // Keep the original facts from the first missing financial projection
+        // onward. A readable checkpoint can still contain an incomplete ledger.
+        if let Some(gap) = self.state.operating_ledger.first_unprojected_sequence {
+            limit = limit.min(gap.saturating_sub(1));
+        }
+        let reclaim_through = (self.verified.len() >= retained).then_some(limit);
         let reclaimed = if let Some(limit) = reclaim_through {
             self.journal.reclaim_through(limit)
         } else {
