@@ -371,7 +371,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v31", policy, binding))
+    fingerprint(&("control-learner-v32", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -853,10 +853,30 @@ struct TerminalDisposalStatus {
     disposal_request_attempts: Option<u64>,
     execution_settled_ns: Option<u64>,
     fees_reconciled_ns: Option<u64>,
+    observed_cut: Option<TerminalDisposalCut>,
+}
+
+/// The actual residual portfolio at a committed evaluation cut. Marked wealth
+/// remains conditional on the observed Mark and complete fee bookkeeping.
+#[derive(Serialize)]
+struct TerminalDisposalCut {
+    through: Watermark,
+    evaluated_ns: u64,
+    remaining_position_atoms: i64,
+    position_confirmed: bool,
+    active_orders: usize,
+    pending_commands: usize,
+    unsettled_reports: usize,
+    missing_fees: usize,
+    mark_receive_ns: Option<u64>,
+    marked_trading_wealth_18: Option<i128>,
+    marked_change_from_opening_18: Option<i128>,
+    next_reduce_depth: Result<Option<mm_core::engine::TerminalDisposalDepth>>,
+    session_settled: bool,
 }
 
 impl TerminalDisposalObservation {
-    fn status(&self) -> TerminalDisposalStatus {
+    fn status(&self, cut: Option<&(u64, [u8; 32], Arc<State>)>) -> TerminalDisposalStatus {
         let portfolio = self.opening_portfolio.as_ref();
         TerminalDisposalStatus {
             operating_end_ns: self.operating_end_ns,
@@ -869,6 +889,47 @@ impl TerminalDisposalObservation {
             disposal_request_attempts: self.disposal_request_attempts,
             execution_settled_ns: self.execution_settled_ns,
             fees_reconciled_ns: self.fees_reconciled_ns,
+            observed_cut: cut.and_then(|(sequence, hash, state)| {
+                if state.config.mandate.expires_ns != Some(self.operating_end_ns)
+                    || state.clock_ns < self.operating_end_ns
+                {
+                    return None;
+                }
+                let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms
+                    .checked_mul(1_000_000);
+                let mark = state.official_mark.as_ref().filter(|mark| {
+                    state.clock_ns.checked_sub(mark.receive_ns).zip(maximum_age_ns)
+                        .is_some_and(|(age, maximum)| age <= maximum)
+                });
+                let wealth = mark.filter(|_| state.position_confirmed && state.ledger.missing_fees() == 0)
+                    .and_then(|mark| state.ledger.exact_trading_wealth(
+                        mark.price_atoms, state.config.contract.money_decimals,
+                    ).ok());
+                let opening_qualified = !self.interrupted
+                    && self.opening_cut_ns < self.operating_end_ns
+                    && self.opening_mark_receive_ns.and_then(|received|
+                        self.operating_end_ns.checked_sub(received)).zip(maximum_age_ns)
+                        .is_some_and(|(age, maximum)| age <= maximum);
+                Some(TerminalDisposalCut {
+                    through: Watermark { sequence: *sequence, chain_sha256: mm_core::journal::hex(hash) },
+                    evaluated_ns: state.clock_ns,
+                    remaining_position_atoms: state.ledger.position,
+                    position_confirmed: state.position_confirmed,
+                    active_orders: state.active_orders().count(),
+                    pending_commands: state.pending_commands().count(),
+                    unsettled_reports: state.unsettled_terminal_reports().count(),
+                    missing_fees: state.ledger.missing_fees(),
+                    mark_receive_ns: mark.map(|mark| mark.receive_ns),
+                    marked_trading_wealth_18: wealth,
+                    marked_change_from_opening_18: opening_qualified.then(|| {
+                        wealth?.checked_sub(self.opening_wealth_18?)
+                    }).flatten(),
+                    next_reduce_depth: maximum_age_ns
+                        .ok_or_else(|| "terminal depth maximum market age overflow".to_owned())
+                        .and_then(|maximum| state.terminal_disposal_depth(maximum)),
+                    session_settled: state.session_settled() && state.position_confirmed,
+                })
+            }),
         }
     }
 
@@ -942,12 +1003,7 @@ impl TerminalDisposalObservation {
                 opening_mark_receive_ns: mark.map(|mark| mark.receive_ns),
                 opening_wealth_18: mark
                     .filter(|_| cut.position_confirmed && cut.ledger.missing_fees() == 0)
-                    .and_then(|mark| {
-                        let (cash, scale) = cut.ledger.exact_trading_cash_ratio(decimals).ok()?;
-                        let marked_position = cut.ledger.wealth(mark.price_atoms).ok()?
-                            .checked_sub(cut.ledger.cash_product_atoms)?;
-                        cash.checked_add(marked_position.checked_mul(scale)?)
-                    }),
+                    .and_then(|mark| cut.ledger.exact_trading_wealth(mark.price_atoms, decimals).ok()),
                 disposal_request_attempts: opening.map(|_| 0),
                 interrupted: opening.is_none(),
                 execution_settled_ns: None,
@@ -2894,6 +2950,17 @@ fn reconstruct_market_memory(
 }
 
 #[derive(Serialize)]
+struct RenewalResidualObservation {
+    computed_at_ns: u64,
+    wal_sequence: u64,
+    model_sha256: String,
+    valuation_cut_sha256: String,
+    /// A frozen-cut diagnostic has no whole-horizon publication qualification.
+    scope: &'static str,
+    result: Result<mm_core::control::inventory::InventoryRenewalResidual>,
+}
+
+#[derive(Serialize)]
 struct Status<'a> {
     contract: &'a str,
     wal_sequence: Option<u64>,
@@ -2947,6 +3014,7 @@ struct Status<'a> {
     published_fill_cells: usize,
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
     inventory_exits: &'a InventoryExitStatistics,
+    inventory_renewal_residual: Option<&'a RenewalResidualObservation>,
     terminal_disposal: Option<TerminalDisposalStatus>,
     terminal_disposal_realized_change_18: Option<i128>,
     published_model: Option<&'a str>,
@@ -2955,14 +3023,11 @@ struct Status<'a> {
 }
 
 /// The control Learner. Returns when a failure ends this worker.
-pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
+pub fn serve(config: &ConfigFile) -> Result<()> {
     config.validate()?;
     let policy = config.model_lifecycle.as_ref().ok_or("missing model lifecycle policy")?;
     let public = config.public_learning.as_ref().ok_or("control learner requires the public learner")?;
     let directory = &policy.learner_directory;
-    if poll.is_zero() {
-        return Err("invalid learner polling interval".into());
-    }
     fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
     let _lock = super::public_learner::lock_checkpoint(directory)?;
     lower_priority();
@@ -2986,6 +3051,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
     let mut last_publication = read_publication(&directory.join(PUBLICATION_FILE))?.map(Arc::new);
     let mut model: Option<(Model, String)> = None;
     let mut execution_evaluated_cut = None;
+    let mut renewal_residual: Option<RenewalResidualObservation> = None;
     loop {
         let authorization = config.core.mandate.operating.as_ref();
         // The committed public law.
@@ -3261,9 +3327,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         match state.solve_inventory_reference(
                             now_ns, m, continuation, &constraints, authorization.review_seconds,
                             valid_until_ns, super::resource_pressure::check_solver_memory,
-                        ).and_then(|(values, actions, working_assessment)| {
+                        ).and_then(|(values, actions, working_assessment, residual)| {
                             continuation.validate_inventory_reference(&values)?;
-                            Ok((values, actions, working_assessment))
+                            Ok((values, actions, working_assessment, residual))
                         }) {
                             Ok(values) => Some(values),
                             Err(reason) => {
@@ -3276,7 +3342,15 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         None
                     };
                     let solved_at_cut = inventory_values.is_some();
-                    if let Some((inventory_values, inventory_decisions, working_assessment)) = inventory_values {
+                    if let Some((inventory_values, inventory_decisions, working_assessment, residual)) = inventory_values {
+                        renewal_residual = Some(RenewalResidualObservation {
+                            computed_at_ns: now_ns,
+                            wal_sequence: evidence_through.sequence,
+                            model_sha256: sha.clone(),
+                            valuation_cut_sha256: state.working_transition_cut()?,
+                            scope: "frozen_market_cut_full_review_steps",
+                            result: residual,
+                        });
                         snapshot = Some(ControlSnapshot {
                             sha256_cache: Default::default(),
                             schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -3490,7 +3564,12 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 published_fill_cells: model.as_ref().map_or(0, |(model, _)| model.execution.fill_cells.len()),
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
                 inventory_exits: &current.inventory_exits,
-                terminal_disposal: current.terminal_disposal.as_ref().map(TerminalDisposalObservation::status),
+                inventory_renewal_residual: renewal_residual.as_ref().filter(|observation| {
+                    current.position.as_ref().is_some_and(|(sequence, _, _)| *sequence == observation.wal_sequence)
+                        && model.as_ref().is_some_and(|(_, sha)| sha == &observation.model_sha256)
+                }),
+                terminal_disposal: current.terminal_disposal.as_ref()
+                    .map(|observation| observation.status(current.position.as_ref())),
                 terminal_disposal_realized_change_18: current.terminal_disposal.as_ref()
                     .and_then(|observation| {
                         let (_, _, state) = current.position.as_ref()?;
@@ -3503,6 +3582,6 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 last_refusal: current.last_refusal.as_deref(),
             },
         )?;
-        std::thread::sleep(poll.min(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_secs(5));
     }
 }

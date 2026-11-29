@@ -37,7 +37,8 @@ pub struct ControlInputs<'a> {
     pub(crate) own_price_bounds: Vec<(i8, i64)>,
     /// Reports or commands whose quantity cannot yet be allocated to an order.
     pub(crate) unallocated_execution: bool,
-    /// Additional lot capacity before checking the price-specific rules.
+    /// Additional Post capacity before checking price-specific rules.
+    /// None excludes the direction by mandate. Some(0) still permits Amend.
     pub bid_lots: Option<i64>,
     pub ask_lots: Option<i64>,
     pub amend_allowed: bool,
@@ -79,7 +80,9 @@ impl ControlInputs<'_> {
         if self.request_headroom == 0 {
             return Ok(true);
         }
-        if occupied.contains(&true) && (self.cancel_allowed || self.amend_allowed) {
+        let can_amend = self.amend_allowed && occupied.into_iter().zip([self.bid_lots, self.ask_lots])
+            .any(|(present, capacity)| present && capacity.is_some());
+        if (occupied.contains(&true) && self.cancel_allowed) || can_amend {
             return Ok(false);
         }
         if occupied == [true; 2] || !self.contract.capabilities.post_only {
@@ -841,12 +844,14 @@ pub(crate) fn inventory_reference_rows(
 
 /// Compare one-command steps toward the inventory target against keeping
 /// all current orders. The Learner publishes at most one step per cut.
+/// The legality check returns false for a proved inadmissible command and
+/// an error when eligibility cannot be established at this cut.
 pub(crate) fn working_transition(
     inputs: &ControlInputs<'_>, model: &Model, continuation: &LocalContinuation,
     constraints: &super::reward::OperatingConstraints, lattice: &std::ops::RangeInclusive<i64>,
     values: &InventoryValues, surface: &[Candidate], surface_complete_by_side: [bool; 2], horizon: f64, remaining: Interval,
     disposal: &ValueVector, review: &mut kernel::InventoryReview, work: &mut dyn SolverWork,
-    legal: impl Fn(&Plan) -> Result<()>,
+    legal: impl Fn(&Plan) -> Result<bool>,
     cut_sha256: String, review_duration_ns: u64,
 ) -> Result<super::snapshot::WorkingAssessment> {
     use super::snapshot::{WorkingAssessment, WorkingTransition};
@@ -897,9 +902,13 @@ pub(crate) fn working_transition(
             kind, risk_increasing, requests: 1,
             plan: Plan { commands: vec![Command { id: inputs.next_command_id, after_ack: Vec::new(), action }] },
         };
-        if legal(&candidate.plan).is_err() {
-            coverage_complete = false;
-            return Ok(());
+        match legal(&candidate.plan) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(_) => {
+                coverage_complete = false;
+                return Ok(());
+            }
         }
         // A tighter interval cannot change the winner or the strongest rival
         // if its entire upper bound already sits below both cutoffs.
@@ -969,6 +978,13 @@ pub(crate) fn working_transition(
             if inputs.amend_allowed {
                 for order in live() {
                     work.charge(1)?;
+                    // None denotes a direction excluded by the mandate.
+                    // Zero additional Post capacity still allows replacing
+                    // the executable residual of an existing order.
+                    let capacity = if order.side > 0 { inputs.bid_lots } else { inputs.ask_lots };
+                    if capacity.is_none() {
+                        continue;
+                    }
                     // Venue filters apply to the amended total, while the
                     // command kernel values only its unfilled residual.
                     let minimum_residual_total = order.filled_lots.checked_add(1)

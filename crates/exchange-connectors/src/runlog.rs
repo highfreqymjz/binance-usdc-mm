@@ -700,14 +700,10 @@ impl Event {
         if self.category == Category::Model
             && matches!(
                 self.reason,
-                Reason::DecisionTaken | Reason::DecisionRefused
+                Reason::DecisionTaken | Reason::DecisionRefused | Reason::ShadowRequestEncoded
             )
         {
-            self.diagnostic = Some(if serde_json::to_vec(&value).is_ok_and(|v| v.len() <= 16 * 1024) {
-                value
-            } else {
-                serde_json::json!({"engine_sequence": self.wal_seq, "diagnostic_oversize": true})
-            });
+            self.diagnostic = Some(value);
         }
         self
     }
@@ -722,6 +718,7 @@ enum Message {
 struct Shared {
     seq: AtomicU64,
     dropped: AtomicU64,
+    truncated_diagnostics: AtomicU64,
     persistence_errors: AtomicU64,
     origin: Instant,
     base_ns: u64,
@@ -758,6 +755,11 @@ impl RunLog {
         self.inner
             .as_ref()
             .map_or(0, |(_, s)| s.dropped.load(Ordering::Relaxed))
+    }
+    pub fn truncated_diagnostics(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |(_, s)| s.truncated_diagnostics.load(Ordering::Relaxed))
     }
     /// Diagnostic persistence failures since startup.
     pub fn persistence_errors(&self) -> u64 {
@@ -915,6 +917,7 @@ pub fn start(
     let shared = Arc::new(Shared {
         seq: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
+        truncated_diagnostics: AtomicU64::new(0),
         persistence_errors: AtomicU64::new(0),
         origin,
         base_ns,
@@ -983,7 +986,18 @@ impl Writer {
                 .take(self.config.queue_capacity)
             {
                 match message {
-                    Message::Entry(entry) => self.write_entry(&entry),
+                    Message::Entry(mut entry) => {
+                        if entry.diagnostic.as_ref().is_some_and(|value| {
+                            serde_json::to_vec(value).map_or(true, |wire| wire.len() > 16 * 1024)
+                        }) {
+                            self.shared.truncated_diagnostics.fetch_add(1, Ordering::Relaxed);
+                            entry.diagnostic = Some(serde_json::json!({
+                                "engine_sequence": entry.wal_seq,
+                                "diagnostic_oversize": true,
+                            }));
+                        }
+                        self.write_entry(&entry);
+                    }
                     Message::Close => open = false,
                 }
                 if !open {

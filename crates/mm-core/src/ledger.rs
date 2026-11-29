@@ -182,6 +182,9 @@ impl Ledger {
     pub fn cash_event_count(&self) -> usize {
         self.cash_events.len()
     }
+    pub fn capital_event_count(&self) -> usize {
+        self.capital_events.len()
+    }
     pub fn new(symbol: String, cash: i128) -> Self {
         Self {
             symbol,
@@ -446,6 +449,17 @@ impl Ledger {
             .and_then(|c| c.checked_sub(self.capital_residual_total))
             .map(|exact| (exact, factor))
             .ok_or_else(|| "exact cash overflow".into())
+    }
+
+    /// Capital-neutral marked trading wealth in 10^-18 settlement units.
+    /// Includes booked Funding and the exact signed fee/cash residuals.
+    pub fn exact_trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
+        let (cash, factor) = self.exact_trading_cash_ratio(money_decimals)?;
+        let marked = self.wealth(price)?
+            .checked_sub(self.cash_product_atoms)
+            .ok_or("marked trading position overflow")?;
+        marked.checked_mul(factor).and_then(|position| cash.checked_add(position))
+            .ok_or_else(|| "exact trading wealth overflow".into())
     }
 
     pub fn missing_fees(&self) -> usize {

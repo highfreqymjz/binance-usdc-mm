@@ -87,6 +87,7 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
                     "choice": record.decision.choice,
                     "chosen": chosen.map(|c| json!({
                         "label": c.candidate.label,
+                        "action": c.candidate.kind,
                         "score": c.score,
                         "value": c.value,
                         "elapsed_seconds": c.elapsed_seconds,
@@ -2545,10 +2546,24 @@ pub(crate) fn run_stoppable(
             if last_status.is_none_or(|at: Instant| at.elapsed() >= STATUS_INTERVAL) {
                 let runtime = crate::status_server::RuntimeStatus {
                     ingress_records: records,
+                    retained_wal_bytes: engine.retained_wal_bytes(),
                     shed_records: dropped,
                     runlog_dropped_records: runlog.dropped(),
+                    runlog_truncated_diagnostics: runlog.truncated_diagnostics(),
+                    runlog_persistence_errors: runlog.persistence_errors(),
                     last_ingress_lag_ns,
                     maximum_ingress_lag_ns,
+                    public_requests_ready: public_requests
+                        .as_ref()
+                        .map(|_| gate.load(Ordering::Relaxed)),
+                    public_requests_not_before_ms: public_requests
+                        .as_ref()
+                        .filter(|public| !public.bootstrap_pending)
+                        .map(|public| {
+                            public.proof.not_before_ms.max(
+                                engine.state().requests.budget.blocked_until_ms,
+                            )
+                        }),
                     decisions: session.decision_counts().0,
                     decisions_chosen: session.decision_counts().1,
                     decisions_unknown: session.decision_counts().2,

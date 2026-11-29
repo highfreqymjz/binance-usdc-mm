@@ -1152,6 +1152,9 @@ impl Journal {
     pub(crate) fn used(&self) -> u64 {
         self.bytes_written.saturating_add(self.companion_bytes)
     }
+    pub(crate) fn retained_wal_bytes(&self) -> u64 {
+        self.durable.2
+    }
     /// Rotate to a new segment file before a record would grow the active one
     /// past `limit`. None (default) keeps one file. Each segment starts with a
     /// header naming its first sequence and previous hash, so the chain is

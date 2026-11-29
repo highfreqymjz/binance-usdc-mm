@@ -114,9 +114,9 @@ def verify(root, expected=None, machine=None, production=False):
         changed = sorted(k for k in actual.keys() & files.keys() if actual[k] != files[k])
         raise ValueError(f"release contents differ: missing={missing}, extra={extra}, changed={changed}")
     provenance = json.loads((root / "build-provenance.json").read_text(), object_pairs_hook=unique_object)
-    if (not isinstance(provenance, dict) or provenance.get("schema") != "mm-build-provenance-v2"
-            or provenance.get("cargo_profile") != "production"):
-        raise ValueError("release requires production Cargo profile provenance")
+    if (not isinstance(provenance, dict) or provenance.get("schema") != "mm-build-provenance-v3"
+            or provenance.get("cargo_profile") != "release"):
+        raise ValueError("release requires release Cargo profile provenance")
     triple = data.get("target_triple", "")
     if machine is not None:
         arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)

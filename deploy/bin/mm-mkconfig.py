@@ -3,8 +3,7 @@
 
 usage: mm-mkconfig.py --venue binance --symbol SYMBOL [--bin PATH]
                       --out DIR --replace
-                      --rules-refresh-ms N --rules-valid-for-ms N
-                      --transport-drain-ms N --server-uncertainty-ms N
+                      --server-uncertainty-ms N
                       --exclusive-request-scopes
 
 The runtime fetches public exchangeInfo using the instance network guard.
@@ -27,14 +26,11 @@ The public generator leaves account fee_schedule null. Account-specific rates re
 The public Shadow mandate can carry the operating authorization (profit-rate
 floor, resource rates, multiplier steps, review horizon, ρ_max) the control
 Learner solves under. Quote sides, gross exposure and exit authorization must be
-explicitly null. The authorization end T is set only together with a model
-lifecycle (--lifecycle --evaluation-expires-ns): the Learner's model and
-snapshot are built for that T and the Trader installs them without any send
-permission. Monetary values must be explicit in the template.
+explicitly null. First install creates the public learning and lifecycle
+contracts and a finite evaluation horizon with no send authority.
+Monetary values must be explicit in the template.
 The installed runtime performs the public API read.
-Rule freshness: the two required rule-age options are an operator policy, not
-a Binance validity promise. The accepted age must exceed refresh + 4 * HTTP
-timeout. Runtime official reads still fetch and validate the current rules.
+Rule freshness is local. Runtime official reads fetch and validate current rules.
 """
 import argparse
 import decimal
@@ -45,6 +41,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 D = decimal.Decimal
 I64 = 2 ** 63 - 1
@@ -406,32 +403,43 @@ def check_operating_authorization(value):
     return dict(value)
 
 
-LIFECYCLE_FIELDS = {"learner_directory"}
-LIFECYCLE_OPTIONAL = {"directory", "recovery"}
-
-
-def lifecycle_policy(policy, out):
-    """The model_lifecycle policy of an instance (model_lifecycle::Policy).
-
-    The policy names the Learner's state directory. The authorization end
-    and operating limits live in core.mandate.
-    """
-    if not isinstance(policy, dict) or not LIFECYCLE_FIELDS <= set(policy) <= LIFECYCLE_FIELDS | LIFECYCLE_OPTIONAL:
-        raise Refused("lifecycle policy must give learner_directory"
-                      " (optionally directory, recovery)")
-    directory = policy["learner_directory"]
-    if not isinstance(directory, str) or not os.path.isabs(directory):
-        raise Refused("lifecycle learner_directory must be an absolute path")
-    if os.path.abspath(directory) == os.path.abspath(out):
-        raise Refused("the Learner's state directory must not be the Trader's instance directory")
-    if "directory" in policy and (not isinstance(policy["directory"], str) or not os.path.isabs(policy["directory"])):
-        raise Refused("lifecycle directory must be an absolute path")
-    recovery = policy.get("recovery")
-    if recovery is not None:
-        ttl = recovery.get("cancel_ttl_ns") if isinstance(recovery, dict) else None
-        if set(recovery) != {"cancel_ttl_ns"} or isinstance(ttl, bool) or not isinstance(ttl, int) or not 0 < ttl <= U64:
-            raise Refused("lifecycle recovery requires a positive cancel_ttl_ns")
-    return json.loads(json.dumps(policy))
+def initialize_shadow_learning(config, rules, out):
+    """Persist the initial observation and evaluation contracts with config."""
+    learner = os.path.join("/var/lib/mm-learner", os.path.basename(out))
+    origin = time.time_ns()
+    tick = rules["units"]["tick"]
+    lot = rules["units"]["lot"]
+    first_tick = max(1, (rules["min_price"] + tick - 1) // tick)
+    last_tick = (rules["max_price"] or I64) // tick
+    maximum_lots = rules["max_quantity"] // lot
+    core = config["core"]
+    maximum_age = core.get("price_band_gate", {}).get("maximum_mark_age_ms", 3000) * 1_000_000
+    config["model_lifecycle"] = {"learner_directory": learner}
+    config["public_learning"] = {
+        "directory": os.path.join(learner, "public"),
+        "time_origin_ns": origin,
+        "schema": {"version": "public-aggressor-lot-powers-of-two-v1",
+                   "trade_lots": [2, 4, 8, 16, 32, 64, 128, 256]},
+        "imbalance_levels": min(5, core["maximum_book_levels"]),
+        "support": {
+            "minimum_spread_ticks": 1,
+            "maximum_spread_ticks": last_tick,
+            "minimum_mark_ticks": first_tick,
+            "maximum_mark_ticks": last_tick,
+            "maximum_market_age_ns": maximum_age,
+            "maximum_order_lots": maximum_lots,
+            "maximum_inventory_lots": maximum_lots,
+        },
+        "maximum_market_age_ns": maximum_age,
+        "window_receipts": 16384,
+        "minimum_records": 8192,
+        "scoring_records": 4096,
+        "holdout_fraction": 0.25,
+        "memory_residual_confidence": 0.99,
+    }
+    # A finite numerical evaluation window in this credential-free mode only.
+    core["mandate"]["expires_ns"] = origin + 86_400_000_000_000
+    core["mandate"]["provenance"] += "; automatic 24h public Shadow evaluation; no send authority"
 
 
 def public_only(c, where):
@@ -572,25 +580,11 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--policy", help="operating and resource policy for first installation")
     ap.add_argument("--replace", action="store_true", help="overwrite an existing DIR/config.json")
-    ap.add_argument("--rules-refresh-ms", required=True, type=int,
-                    help="operator-selected official rules refresh period, in milliseconds")
-    ap.add_argument("--rules-valid-for-ms", required=True, type=int,
-                    help="operator maximum accepted rule age; not a venue validity promise")
-    ap.add_argument("--transport-drain-ms", required=True, type=int,
-                    help="explicit upper bound on previously dispatched request drain time")
     ap.add_argument("--server-uncertainty-ms", required=True, type=int,
                     help="operator-declared server clock uncertainty bound, verified at runtime")
     ap.add_argument("--exclusive-request-scopes", required=True, action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
-    ap.add_argument("--public-learning", help="public market learning policy file (observation contract and resource bounds; no economic scope). The learner process then learns the market from this instance's committed Core WAL; its directory defaults to DIR/public-learner")
-    ap.add_argument("--public-learning-origin-ns", type=int, help="fixed time origin of the public learner's model clock (ns); required with --public-learning")
-    ap.add_argument("--lifecycle", help="model_lifecycle policy file (the control Learner's state directory and warm-up trade count); the service then installs the model and control snapshot that Learner publishes from this instance's committed WAL")
-    ap.add_argument("--evaluation-expires-ns", type=int, help="absolute authorization end T (ns) of the public no-send evaluation; the Learner builds its model and snapshot for this T and the terminal correction is anchored on it")
     a = ap.parse_args(argv)
-    if (a.public_learning is None) != (a.public_learning_origin_ns is None):
-        ap.error("--public-learning and --public-learning-origin-ns go together")
-    if (a.lifecycle is None) != (a.evaluation_expires_ns is None):
-        ap.error("--lifecycle and --evaluation-expires-ns go together")
     try:
         target = os.path.join(os.path.abspath(a.out), "config.json")
         out = os.path.abspath(a.out)
@@ -617,8 +611,9 @@ def main(argv=None):
         if a.policy:
             c = initial_config(policy, a.venue, a.symbol, rules, out)
             public_only(c, a.policy)
-        c["official_rules"] = official_rules_policy(
-            a.rules_refresh_ms, a.rules_valid_for_ms, c["timeout_ms"])
+        timeout = c["timeout_ms"]
+        refresh = max(60_000, timeout)
+        c["official_rules"] = official_rules_policy(refresh, refresh + 8 * timeout, timeout)
         # The service needs money_decimals >= price + quantity decimals, or it
         # cannot represent price x quantity exactly and refuses the contract.
         # Raise the instance's scale to fit exact price-times-quantity products.
@@ -628,7 +623,7 @@ def main(argv=None):
             raise Refused("the instance's binding and core money_decimals differ")
         money = max(base, product)
         installed_lifecycle = c.get("model_lifecycle")
-        if a.lifecycle is not None or installed_lifecycle is not None:
+        if installed_lifecycle is not None:
             bound = c["core"]["mandate"]
             if "PLACEHOLDER" in bound["provenance"].upper():
                 raise Refused("lifecycle requires an explicitly reviewed capital/loss/inventory scope; the packaged PLACEHOLDER mandate is never a live model input")
@@ -665,47 +660,15 @@ def main(argv=None):
         c["core"]["mandate"] = unapproved_shadow_mandate(mandate, evaluation_t)
         c["core"]["mandate"]["provenance"] = "public-shadow-observation-only; limits from %s %s sha256 %s" % (
             a.venue, "/fapi/v1/exchangeInfo", digest)
-        if a.lifecycle is not None:
-            if c.get("model_lifecycle") is not None:
-                raise Refused("the instance already names a model: a lifecycle is given with --lifecycle only")
-            with open(a.lifecycle) as f:
-                policy = json.load(f)
-            expires = a.evaluation_expires_ns
-            if isinstance(expires, bool) or not 0 < expires <= U64:
-                raise Refused("evaluation-expires-ns must be a positive u64 integer")
-            c["model_lifecycle"] = lifecycle_policy(policy, out)
-            # The authorization end is not trading authorization: this file
-            # remains private=false, without execution/credentials/capabilities,
-            # and all order/exposure/exit permission fields remain null.
-            c["core"]["mandate"]["expires_ns"] = expires
-            sys.stderr.write(
-                "mm-mkconfig: public no-send lifecycle: Core authorization end T set to %d ns; "
-                "no order/exposure/exit authorization has been granted.\n" % expires)
-        if a.public_learning is not None:
-            with open(a.public_learning) as f:
-                public = json.load(f)
-            if not isinstance(public, dict):
-                raise Refused("public learning policy must be an object")
-            if "time_origin_ns" in public:
-                raise Refused("public learning time_origin_ns is given by --public-learning-origin-ns")
-            if isinstance(a.public_learning_origin_ns, bool) or not 0 < a.public_learning_origin_ns <= U64:
-                raise Refused("public-learning-origin-ns must be a positive u64 integer")
-            public["time_origin_ns"] = a.public_learning_origin_ns
-            lifecycle = c.get("model_lifecycle")
-            learner_dir = lifecycle.get("learner_directory") if lifecycle else None
-            default_directory = (
-                os.path.join(learner_dir, "public") if learner_dir
-                else os.path.join(out, "public-learner")
-            )
-            public.setdefault("directory", default_directory)
-            if not os.path.isabs(public["directory"]):
-                raise Refused("public learning directory must be absolute")
-            c["public_learning"] = public
+        if a.policy:
+            initialize_shadow_learning(c, rules, out)
+        elif installed_lifecycle is None or c.get("public_learning") is None:
+            raise Refused("legacy learning contract requires a fresh instance directory")
         check_learning_contract(c.get("model_lifecycle"), c.get("public_learning"))
         rebuild_request_limits(c["core"]["requests"], limits)
         c["public_requests"] = public_request_policy(
             c["core"]["requests"]["budget"]["limits"],
-            a.transport_drain_ms, a.server_uncertainty_ms)
+            timeout, a.server_uncertainty_ms)
         c["core_wal"] = os.path.join(out, "core.wal")
         c["stop_file"] = os.path.join(out, "stop")
         if c.get("storage_budget") is not None:

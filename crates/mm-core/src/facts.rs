@@ -2,7 +2,7 @@
 //! venue-specific sequence/checksum evidence; it cannot silently change epochs.
 use crate::{Result, Units};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 /// Public market funding forecast, never a settled account cash flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -468,40 +468,48 @@ impl Book {
             };
         }
     }
-    pub fn sweep(&self, side: i8, quantity: i64) -> Result<Sweep> {
-        if self.invalid.is_some() || ![-1, 1].contains(&side) || quantity <= 0 {
+    /// Frozen displayed depth after removing the maximum possibly visible
+    /// own quantity at every old/new price. The result retains any unfilled
+    /// quantity and only describes this book cut.
+    pub fn sweep(
+        &self, side: i8, quantity: i64, limit: Option<i64>, own: &BTreeMap<(i64, i64), i128>,
+    ) -> Result<Sweep> {
+        if self.invalid.is_some() || ![-1, 1].contains(&side) || quantity <= 0
+            || limit.is_some_and(|price| price <= 0)
+        {
             return Err("invalid sweep request/book".into());
         }
         let c = self.coverage.as_ref().ok_or("missing sweep coverage")?;
+        if side > 0 {
+            let ceiling = limit.map_or(c.ask_ceiling, |price| price.min(c.ask_ceiling));
+            Self::sweep_levels(side, quantity,
+                self.asks.iter().take_while(|(price, _)| **price <= ceiling), own)
+        } else {
+            let floor = limit.map_or(c.bid_floor, |price| price.max(c.bid_floor));
+            Self::sweep_levels(side, quantity,
+                self.bids.iter().rev().take_while(|(price, _)| **price >= floor), own)
+        }
+    }
+
+    fn sweep_levels<'a>(
+        side: i8, quantity: i64, levels: impl Iterator<Item = (&'a i64, &'a i64)>,
+        own: &BTreeMap<(i64, i64), i128>,
+    ) -> Result<Sweep> {
         let mut remaining = quantity;
         let mut notional = 0i128;
-        if side > 0 {
-            for (&price, &volume) in &self.asks {
-                if price > c.ask_ceiling {
-                    break;
-                }
-                let take = remaining.min(volume);
-                notional = notional
-                    .checked_add(i128::from(price) * i128::from(take))
-                    .ok_or("sweep overflow")?;
-                remaining -= take;
-                if remaining == 0 {
-                    break;
-                }
+        for (&price, &volume) in levels {
+            let excluded = own.get(&(-i64::from(side), price)).copied().unwrap_or(0);
+            if excluded < 0 || volume < 0 || price <= 0 {
+                return Err("invalid displayed sweep quantity/price".into());
             }
-        } else {
-            for (&price, &volume) in self.bids.iter().rev() {
-                if price < c.bid_floor {
-                    break;
-                }
-                let take = remaining.min(volume);
-                notional = notional
-                    .checked_add(i128::from(price) * i128::from(take))
-                    .ok_or("sweep overflow")?;
-                remaining -= take;
-                if remaining == 0 {
-                    break;
-                }
+            let external = i128::from(volume).saturating_sub(excluded).max(0);
+            let take = i64::try_from(i128::from(remaining).min(external))
+                .map_err(|_| "sweep quantity overflow")?;
+            notional = notional.checked_add(i128::from(price) * i128::from(take))
+                .ok_or("sweep overflow")?;
+            remaining -= take;
+            if remaining == 0 {
+                break;
             }
         }
         Ok(Sweep {

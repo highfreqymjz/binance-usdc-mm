@@ -138,7 +138,6 @@ rc=$?
 set -e
 if [[ -s $report.new ]]; then
   cat "$report.new"
-  cat "$report.new" >>"$dir/reports.ndjson"
   mv -f -- "$report.new" "$report"
 else
   rm -f -- "$report.new"

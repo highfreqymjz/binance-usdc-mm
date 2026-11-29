@@ -47,6 +47,8 @@ if c.get("control_socket") is not None:
     problems.append("control_socket is set")
 if c.get("runlog") is None:
     problems.append("runlog is not set")
+if c.get("public_learning") is None or c.get("model_lifecycle") is None:
+    problems.append("public learning and lifecycle are required")
 for name in ("binding", "core"):
     contract = c[name]["contract"]
     caps = contract.get("capabilities") or {}
@@ -87,7 +89,6 @@ rc=$?
 set -e
 if [[ -s $report.new ]]; then
   cat "$report.new"
-  cat "$report.new" >>"$dir/reports.ndjson"
   mv -f -- "$report.new" "$report"
 else
   rm -f -- "$report.new"

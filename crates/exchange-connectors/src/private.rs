@@ -336,7 +336,7 @@ pub(crate) fn order_generation(
 ) -> Option<u64> {
     let mut first_generation = None;
     let mut amendments = Vec::new();
-    for intent in state.commands.values() {
+    for intent in state.order_generation_commands(order_id) {
         match &intent.command.action {
             Action::Post { key, .. } if key.id == order_id => {
                 first_generation = Some(first_generation.map_or(key.generation, |old: u64| old.min(key.generation)));

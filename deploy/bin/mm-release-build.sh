@@ -75,7 +75,7 @@ fi
 sysroot=$(rustc +"$toolchain" --print sysroot)
 if [[ -n $deployed_commit && -n $deployed_build_key ]]; then
   build_key=$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256("\n".join(sys.argv[1:]).encode()).hexdigest())' \
-    "$compiler" "$triple" "$glibc" "$host" "$cross" "$zig_version" "$zigbuild_version" production)
+    "$compiler" "$triple" "$glibc" "$host" "$cross" "$zig_version" "$zigbuild_version" release)
   if [[ $build_key == "$deployed_build_key" ]]; then
     if git -C "$repo" diff --quiet --no-ext-diff "$deployed_commit" HEAD -- . \
       ':(exclude,glob)docs/**/*.md' ':(exclude)README.md' ':(exclude)deploy/README.md'; then
@@ -89,22 +89,16 @@ if [[ -n $deployed_commit && -n $deployed_build_key ]]; then
 fi
 readobj="$sysroot/lib/rustlib/$host/bin/llvm-readobj"
 [[ -x $readobj ]] || { echo "mm-release-build: pinned toolchain needs llvm-tools for ELF/ABI verification" >&2; exit 1; }
-strip_tool="$sysroot/lib/rustlib/$host/bin/llvm-strip"
-if [[ ! -x $strip_tool ]]; then
-  strip_tool=$(command -v llvm-strip || command -v rust-objcopy || true)
-fi
-[[ -x $strip_tool ]] || { echo "mm-release-build: LLVM strip or rust-objcopy is required for Linux ELF packaging" >&2; exit 1; }
 build_started=$SECONDS
 build_target=$triple
 [[ $cross == 0 ]] || build_target="$triple.$glibc"
-env CARGO_TARGET_DIR="$target" cargo +"$toolchain" "$build_command" --target "$build_target" --locked --offline --profile production -p exchange-connectors \
+env CARGO_TARGET_DIR="$target" cargo +"$toolchain" "$build_command" --target "$build_target" --locked --offline --release -p exchange-connectors \
   --bin exchange-connectors --manifest-path "$repo/Cargo.toml"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/bin" "$stage/systemd"
-install -m 0755 "$target/$triple/production/exchange-connectors" "$stage/bin/exchange-connectors"
+install -m 0755 "$target/$triple/release/exchange-connectors" "$stage/bin/exchange-connectors"
 build_elapsed=$((SECONDS - build_started))
-"$strip_tool" --strip-debug "$stage/bin/exchange-connectors"
 for f in mm-shadow-run mm-shadow-stop mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh mm-release-manifest.py mm-release-install.sh; do
   install -m 0755 "$repo/deploy/bin/$f" "$stage/bin/$f"
 done
@@ -118,10 +112,10 @@ python3 -I - "$stage" "$host" "$cross" "$zig_version" "$zigbuild_version" "$buil
 import json, platform, sys
 from pathlib import Path
 stage, host, cross, zig, zigbuild, target, build_seconds = sys.argv[1:]
-data = {"schema": "mm-build-provenance-v2", "host_triple": host,
+data = {"schema": "mm-build-provenance-v3", "host_triple": host,
         "host_system": platform.system(), "cross_zig": cross == "1",
         "zig_version": zig or None, "cargo_zigbuild_version": zigbuild or None,
-        "build_target": target, "cargo_profile": "production", "cargo_locked": True, "cargo_offline": True,
+        "build_target": target, "cargo_profile": "release", "cargo_locked": True, "cargo_offline": True,
         "build_seconds": int(build_seconds),
         "runtime_binary_bytes": {"exchange-connectors": (Path(stage) / "bin/exchange-connectors").stat().st_size},
         "target_runtime_verified": False}

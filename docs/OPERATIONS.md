@@ -12,7 +12,7 @@
 
 **当前报价执行。** Learner 按账户切面构造库存格，基于共享执行模型建立等待与合法报价参考动作，使用统一经营流量和 `InventoryPolicy::solve` 计算有限期库存价值，进行有界参考策略改进，并把逐库存报价动作与库存值及相邻差值发布到 `ControlSnapshot`。Trader 在决策切面按实时库存查询已发布动作，在空订单切面复核账户、报价合法性、风险及发送授权，并用实时共享执行核校验目标 Post 对等待的正经济优势。存在确认挂单时，每次按 Learner 发布的复核时长重估至多一条新增 Post、撤单或改单，评价基准为保留所有确认挂单。实时优势下界须严格为正。准备后估值事实变化使发送资格失效。盘口更新可触发单一目标复验，库存续值计算和候选搜索由 Learner 执行。Shadow 禁止发送；Real 发送继续受独立授权、租约、watchdog 与交易所撤单保护约束。存在并发成交可能时，未决命令价值证据须覆盖全部并发手数。端到端运行状态为 NotVerified。
 
-Learner 两个工作器在 `learner` 进程内按 `--poll-seconds` 读取 `core-committed.json` 并消费同一份已提交 Core WAL。公共 Learner 维护 QR-Hawkes 候选并提交 `public-committed.json`。控制 Learner 读取现任候选与从 Core WAL 派生的自身订单学习事件，维护触价与执行增量，按 `core.mandate.operating` 更新乘子，并核对控制快照所需的局部续值覆盖，在 `control-publication.json` 中原子发布模型和适用的 `ControlSnapshot`，状态写入 `control-learner.json`。Trader 的生命周期 tick 读取发布：模型须绑定当前合同指纹、合约和授权终点 T；快照须绑定已安装模型和经营授权指纹；安装以 `InstallModel`/`InstallControl` 事件持久化，`model_lifecycle.json` 记录阶段、安装次数、记忆重形成次数和拒绝原因。模型故障锁存后，在库存平、无未结义务并完成账户核账时以 `RetireModel` 结束 epoch，等待新的发布。参考策略证据缺失、过期或无法覆盖在途订单分支时，不执行普通报价动作；独立授权识别、保护与核账按各自合同运行。
+Learner 两个工作器在 `learner` 进程内读取 `core-committed.json` 并消费同一份已提交 Core WAL。公共 Learner 每轮等待 500 ms，周期性检查点间隔 30 秒。控制 Learner 每轮等待 5 秒。公共 Learner 维护 QR-Hawkes 候选并提交 `public-committed.json`。控制 Learner 读取现任候选与从 Core WAL 派生的自身订单学习事件，维护触价与执行增量，按 `core.mandate.operating` 更新乘子，并核对控制快照所需的局部续值覆盖，在 `control-publication.json` 中原子发布模型和适用的 `ControlSnapshot`，状态写入 `control-learner.json`。Trader 的生命周期 tick 读取发布：模型须绑定当前合同指纹、合约和授权终点 T；快照须绑定已安装模型和经营授权指纹；安装以 `InstallModel`/`InstallControl` 事件持久化，`model_lifecycle.json` 记录阶段、安装次数、记忆重形成次数和拒绝原因。模型故障锁存后，在库存平、无未结义务并完成账户核账时以 `RetireModel` 结束 epoch，等待新的发布。参考策略证据缺失、过期或无法覆盖在途订单分支时，不执行普通报价动作；独立授权识别、保护与核账按各自合同运行。
 
 账户 Shadow 用交易所能力和真实账户事实评估与 Real 相同的决策。其运行配置须指定 `account_observation`，REST transport 在驱动内限制为 GET，执行配置、交易租约和控制 socket 均禁止。公共 Shadow 仍要求禁用下单、撤单和减仓能力；它没有官方费率，Trader 缺少官方费率时记录决策拒绝。
 
@@ -54,8 +54,8 @@ Learner 两个工作器在 `learner` 进程内按 `--poll-seconds` 读取 `core-
 ### 1. 公开市场事实（无需账户密钥）
 
 ```sh
-cargo build --locked --profile production -p exchange-connectors
-BIN=target/production/exchange-connectors
+cargo build --locked --release -p exchange-connectors
+BIN=target/release/exchange-connectors
 $BIN --venue binance --environment live --symbol BTCUSDC query server-time --state-dir /tmp/mm-check
 $BIN --venue binance --environment live --symbol BTCUSDC query instruments --state-dir /tmp/mm-check
 $BIN --venue binance --environment live --symbol BTCUSDC query book --state-dir /tmp/mm-check

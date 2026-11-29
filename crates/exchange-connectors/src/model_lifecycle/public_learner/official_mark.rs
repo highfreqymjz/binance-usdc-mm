@@ -1,0 +1,583 @@
+//! Official-Mark observations on their actual discrete update clock. The
+//! conditional coordinates come from the public QR-Hawkes filter. Fitted
+//! moments and their subsequent scores remain estimates until future state,
+//! clock and omitted-path coverage can qualify an economic risk enclosure.
+use super::*;
+use mm_core::control::interval::Interval;
+
+const COORDINATES: usize = 5;
+const RESPONSES: usize = 3;
+pub(super) const CHECKPOINT: &str = "official-mark-v2.json.gz";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    record_sequence: u64,
+    receive_ns: u64,
+    price_atoms: i64,
+    epoch: u64,
+    connection: Option<u32>,
+    parameters_sha256: String,
+    coordinates: [f64; COORDINATES],
+}
+
+/// QR sufficient statistics for E[(elapsed seconds, signed ticks, ticks²)|x].
+/// Every row uses coordinates known at the preceding Official-Mark receipt.
+/// The unregularized information starts empty and rank failure stays explicit.
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConditionalMoments {
+    rows: u64,
+    triangular: [[f64; COORDINATES]; COORDINATES],
+    transformed: [[f64; RESPONSES]; COORDINATES],
+    residual_cross: [[f64; RESPONSES]; RESPONSES],
+}
+
+impl ConditionalMoments {
+    fn observe(&mut self, mut x: [f64; COORDINATES], mut y: [f64; RESPONSES]) -> Result<()> {
+        for column in 0..COORDINATES {
+            let pivot = self.triangular[column][column].hypot(x[column]);
+            if pivot == 0.0 { continue }
+            let cosine = self.triangular[column][column] / pivot;
+            let sine = x[column] / pivot;
+            self.triangular[column][column] = pivot;
+            for entry in column + 1..COORDINATES {
+                let prior = self.triangular[column][entry];
+                self.triangular[column][entry] = cosine * prior + sine * x[entry];
+                x[entry] = cosine * x[entry] - sine * prior;
+            }
+            for response in 0..RESPONSES {
+                let prior = self.transformed[column][response];
+                self.transformed[column][response] = cosine * prior + sine * y[response];
+                y[response] = cosine * y[response] - sine * prior;
+            }
+        }
+        for row in 0..RESPONSES {
+            for column in 0..RESPONSES {
+                self.residual_cross[row][column] += y[row] * y[column];
+            }
+        }
+        if self.triangular.iter().flatten().chain(self.transformed.iter().flatten())
+            .chain(self.residual_cross.iter().flatten())
+            .any(|value| !value.is_finite())
+        {
+            return Err("Official-Mark conditional information overflow".into());
+        }
+        self.rows = self.rows.checked_add(1).ok_or("Official-Mark sample count overflow")?;
+        Ok(())
+    }
+
+    fn coefficients(&self) -> Option<[[f64; RESPONSES]; COORDINATES]> {
+        if self.rows < COORDINATES as u64 { return None }
+        let scale = self.triangular.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
+        let mut coefficients = self.transformed;
+        for column in (0..COORDINATES).rev() {
+            let diagonal = self.triangular[column][column];
+            if diagonal <= scale * f64::EPSILON * COORDINATES as f64 { return None }
+            for response in 0..RESPONSES {
+                let cross = (column + 1..COORDINATES).map(|entry| {
+                    self.triangular[column][entry] * coefficients[entry][response]
+                }).sum::<f64>();
+                coefficients[column][response] = (coefficients[column][response] - cross) / diagonal;
+            }
+        }
+        coefficients.iter().flatten().all(|x| x.is_finite()).then_some(coefficients)
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProspectiveMoments {
+    observations: u64,
+    unsupported_predictions: u64,
+    residual_sum: [f64; RESPONSES],
+    residual_square_sum: [f64; RESPONSES],
+    observed_sum: [f64; RESPONSES],
+    predicted_sum: [f64; RESPONSES],
+    last_sequence: Option<u64>,
+}
+
+impl ProspectiveMoments {
+    fn validate(&self) -> Result<()> {
+        if self.residual_sum.iter().chain(&self.residual_square_sum)
+            .chain(&self.observed_sum).chain(&self.predicted_sum).any(|value| !value.is_finite())
+            || self.residual_square_sum.iter().any(|value| *value < 0.0)
+            || self.observed_sum[0] < 0.0 || self.observed_sum[2] < 0.0
+            || self.predicted_sum[0] < 0.0 || self.predicted_sum[2] < 0.0
+            || (self.observations == 0 && self.unsupported_predictions == 0) != self.last_sequence.is_none()
+        {
+            return Err("invalid Official-Mark prospective statistics".into());
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, prediction: Option<[f64; RESPONSES]>, observed: [f64; RESPONSES], sequence: u64) -> Result<()> {
+        self.last_sequence = Some(sequence);
+        let Some(prediction) = prediction else {
+            self.unsupported_predictions = self.unsupported_predictions.checked_add(1)
+                .ok_or("Official-Mark unsupported prediction count overflow")?;
+            return Ok(());
+        };
+        self.observations = self.observations.checked_add(1).ok_or("Official-Mark score count overflow")?;
+        for index in 0..RESPONSES {
+            let error = observed[index] - prediction[index];
+            self.residual_sum[index] += error;
+            self.residual_square_sum[index] += error * error;
+            self.observed_sum[index] += observed[index];
+            self.predicted_sum[index] += prediction[index];
+        }
+        if self.residual_sum.iter().chain(&self.residual_square_sum)
+            .chain(&self.observed_sum).chain(&self.predicted_sum).any(|x| !x.is_finite())
+        {
+            return Err("Official-Mark prospective score overflow".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrozenMoments {
+    sha256: String,
+    conditioning_history_sha256: String,
+    training_information_sha256: String,
+    coordinate_support: [[f64; 2]; COORDINATES],
+    parameters_sha256: String,
+    trained_through_sequence: u64,
+    training_rows: u64,
+    coefficients: [[f64; RESPONSES]; COORDINATES],
+    prospective: ProspectiveMoments,
+}
+
+/// Prediction at an actual receipt, before the next response is observed.
+#[derive(Serialize)]
+struct ConditionalPrediction<'a> {
+    law_sha256: &'a str,
+    conditioned_at_sequence: u64,
+    conditioned_at_receive_ns: u64,
+    source_epoch: u64,
+    source_connection: Option<u32>,
+    expected_update_seconds: f64,
+    expected_change_ticks: f64,
+    expected_change_ticks_squared: f64,
+}
+
+impl FrozenMoments {
+    fn predict(&self, x: &[f64; COORDINATES]) -> Option<[f64; RESPONSES]> {
+        if x.iter().zip(&self.coordinate_support).any(|(value, [lower, upper])| value < lower || value > upper) {
+            return None;
+        }
+        let result: [f64; RESPONSES] = std::array::from_fn(|response| {
+            x.iter().zip(&self.coefficients).map(|(x, coefficient)| x * coefficient[response]).sum()
+        });
+        (result.iter().all(|x| x.is_finite()) && result[0] > 0.0
+            && result[2] >= result[1] * result[1]).then_some(result)
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Learning {
+    /// Committed cut enclosing all accumulated statistics. Saved before the
+    /// public learner checkpoint so recovery can skip already consumed rows.
+    through: Option<CoreWatermark>,
+    bookmark: Option<ReadPosition>,
+    last_observation_sequence: Option<u64>,
+    previous: Option<Observation>,
+    parameters_sha256: Option<String>,
+    moments: ConditionalMoments,
+    coordinate_support: Option<[[f64; 2]; COORDINATES]>,
+    frozen: Option<FrozenMoments>,
+    completed_scores: ProspectiveMoments,
+    completed_laws_sha256: Option<String>,
+    conditioning_history_sha256: Option<String>,
+    observed_updates: u64,
+    baseline_updates: u64,
+    covered_increments: u64,
+    uncovered_updates: u64,
+    coverage_breaks: u64,
+    observed_seconds: f64,
+    realized_ticks_squared: f64,
+    last_missing: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Status<'a> {
+    through: &'a Option<CoreWatermark>,
+    last_observation_sequence: Option<u64>,
+    observed_updates: u64,
+    baseline_updates: u64,
+    covered_increments: u64,
+    uncovered_updates: u64,
+    coverage_breaks: u64,
+    observed_seconds: f64,
+    realized_ticks_squared: f64,
+    training_rows: u64,
+    training_coordinate_support: &'a Option<[[f64; 2]; COORDINATES]>,
+    training_residual_cross: &'a [[f64; RESPONSES]; RESPONSES],
+    frozen: &'a Option<FrozenMoments>,
+    next_update: Option<ConditionalPrediction<'a>>,
+    completed_scores: &'a ProspectiveMoments,
+    completed_laws_sha256: &'a Option<String>,
+    conditioning_history_sha256: &'a Option<String>,
+    last_missing: &'a Option<String>,
+    future_uncovered_mass: Interval,
+    mark_variance_ticks2_per_second: Option<Interval>,
+    qualification: &'static str,
+}
+
+impl Learning {
+    pub(super) fn status(&self) -> Status<'_> {
+        let next_update = self.previous.as_ref().zip(self.frozen.as_ref())
+            .and_then(|(previous, law)| {
+                let predicted = law.predict(&previous.coordinates)?;
+                Some(ConditionalPrediction {
+                    law_sha256: &law.sha256,
+                    conditioned_at_sequence: previous.record_sequence,
+                    conditioned_at_receive_ns: previous.receive_ns,
+                    source_epoch: previous.epoch,
+                    source_connection: previous.connection,
+                    expected_update_seconds: predicted[0],
+                    expected_change_ticks: predicted[1],
+                    expected_change_ticks_squared: predicted[2],
+                })
+            });
+        Status {
+            through: &self.through, observed_updates: self.observed_updates,
+            last_observation_sequence: self.last_observation_sequence,
+            baseline_updates: self.baseline_updates,
+            covered_increments: self.covered_increments, uncovered_updates: self.uncovered_updates,
+            coverage_breaks: self.coverage_breaks, observed_seconds: self.observed_seconds,
+            realized_ticks_squared: self.realized_ticks_squared, training_rows: self.moments.rows,
+            training_coordinate_support: &self.coordinate_support,
+            training_residual_cross: &self.moments.residual_cross,
+            frozen: &self.frozen, next_update,
+            completed_scores: &self.completed_scores, last_missing: &self.last_missing,
+            completed_laws_sha256: &self.completed_laws_sha256,
+            conditioning_history_sha256: &self.conditioning_history_sha256,
+            future_uncovered_mass: Interval::new(0.0, 1.0).expect("probability interval"),
+            mark_variance_ticks2_per_second: None,
+            qualification: "Unknown: discrete conditional moment estimates require future clock/state coverage and omitted-path second moments",
+        }
+    }
+
+    pub(super) fn interrupt(&mut self, sequence: u64, reason: &str) {
+        if self.through.as_ref().is_some_and(|cut| sequence <= cut.sequence) {
+            return;
+        }
+        if self.previous.take().is_some() {
+            self.coverage_breaks = self.coverage_breaks.saturating_add(1);
+        }
+        self.last_missing = Some(reason.into());
+    }
+
+    pub(super) fn restore(directory: &Path, checkpoint: &str, public_cut: Option<CoreWatermark>) -> Result<Self> {
+        let current: Self = evidence_checkpoint::read_state(directory, CHECKPOINT, checkpoint)?.unwrap_or_default();
+        if current.through.as_ref().is_some_and(|cut| public_cut.as_ref().is_some_and(|public|
+            cut.sequence < public.sequence
+                || (cut.sequence == public.sequence && cut.chain_hash != public.chain_hash)))
+            || current.through.is_some() != current.bookmark.is_some()
+        {
+            return Err("Official-Mark checkpoint does not cover the public learner checkpoint".into());
+        }
+        current.validate()?;
+        current.validate_committed_cut()?;
+        Ok(current)
+    }
+
+    pub(super) fn authenticate(&self, config: &ConfigFile) -> Result<()> {
+        if let (Some(cut), Some(bookmark)) = (&self.through, self.bookmark) {
+            let hash = mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid Official-Mark chain hash")?;
+            mm_core::journal::Journal::reader_after_position(
+                &config.core_wal, config.maximum_record_bytes, bookmark, (cut.sequence, hash),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn save(&mut self, directory: &Path, checkpoint: &str,
+        cut: CoreWatermark, bookmark: ReadPosition) -> Result<()>
+    {
+        if self.through.as_ref().is_some_and(|prior| prior.sequence > cut.sequence) {
+            // The public checkpoint is still catching up after a partial commit.
+            return Ok(());
+        }
+        let mut committed = self.clone();
+        committed.through = Some(cut);
+        committed.bookmark = Some(bookmark);
+        committed.validate()?;
+        committed.validate_committed_cut()?;
+        evidence_checkpoint::publish_state(directory, CHECKPOINT, checkpoint, &committed)?;
+        *self = committed;
+        Ok(())
+    }
+
+    pub(super) fn consume(&mut self, batch: &LearningReceipt<'_>,
+        coordinates: Result<(String, [f64; COORDINATES])>, policy: &PublicLearning) -> Result<()>
+    {
+        if self.through.as_ref().is_some_and(|cut| batch.record_sequence <= cut.sequence) { return Ok(()) }
+        if !batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
+            return Ok(());
+        }
+        if self.last_observation_sequence.is_some_and(|sequence| batch.record_sequence <= sequence) {
+            return Err("Official-Mark observation sequence did not advance".into());
+        }
+        // The bounded sufficient state commits as one observation. Numerical
+        // failure leaves the last complete increment available for recovery.
+        let mut next = self.clone();
+        next.consume_increment(batch, coordinates, policy)?;
+        next.last_observation_sequence = Some(batch.record_sequence);
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    fn consume_increment(&mut self, batch: &LearningReceipt<'_>,
+        coordinates: Result<(String, [f64; COORDINATES])>, policy: &PublicLearning) -> Result<()>
+    {
+        let Some(mark) = batch.frame.facts.iter().find_map(|fact| match fact {
+            mm_core::input::Fact::OfficialMark(mark) => Some(mark), _ => None,
+        }) else { return Ok(()) };
+        self.observed_updates = self.observed_updates.checked_add(1).ok_or("Official-Mark update count overflow")?;
+        let observation = batch.frame.facts.iter().find_map(|fact| match fact {
+            mm_core::input::Fact::PublicObservation(value) if value.stream == mm_core::input::PublicStream::Mark => Some(value),
+            _ => None,
+        });
+        let qualified = (|| {
+            if let Some(reason) = batch.training_exclusion.as_ref().or(batch.causal_gap.as_ref()) {
+                return Err(reason.clone());
+            }
+            let observation = observation.ok_or("Official-Mark source clock missing")?;
+            if batch.frame.facts.iter().filter(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))).count() != 1
+                || batch.frame.facts.iter().filter(|fact| matches!(fact,
+                    mm_core::input::Fact::PublicObservation(value) if value.stream == mm_core::input::PublicStream::Mark)).count() != 1
+                || observation.sampled_receive_ns != Some(mark.receive_ns)
+                || mark.receive_ns != batch.frame.receive_ns
+                || mark.price_atoms <= 0
+            {
+                return Err("Official-Mark receipt clock unresolved".into());
+            }
+            let (parameters_sha256, coordinates) = coordinates?;
+            Ok(Observation { record_sequence: batch.record_sequence,
+                receive_ns: mark.receive_ns, price_atoms: mark.price_atoms,
+                epoch: observation.epoch, connection: observation.connection, parameters_sha256, coordinates })
+        })();
+        let current = match qualified {
+            Ok(current) => current,
+            Err(reason) => {
+                self.uncovered_updates = self.uncovered_updates.checked_add(1).ok_or("Official-Mark gap count overflow")?;
+                self.interrupt(batch.record_sequence, &reason);
+                return Ok(());
+            }
+        };
+        if self.parameters_sha256.as_ref() != Some(&current.parameters_sha256) {
+            self.interrupt(batch.record_sequence, "Official-Mark public conditioning law changed");
+            self.complete_score()?;
+            // Coordinates retain their physical meaning across parameter
+            // updates. Preserve all QR information and bind its conditioning
+            // history to the sequence where each new public law first applies.
+            self.conditioning_history_sha256 = Some(fingerprint(&(
+                "official-mark-conditioning-history-v2", &self.conditioning_history_sha256,
+                batch.record_sequence, &current.parameters_sha256,
+            ))?);
+            self.parameters_sha256 = Some(current.parameters_sha256.clone());
+        }
+        if let Some(previous) = &self.previous {
+            let duration = current.receive_ns.checked_sub(previous.receive_ns)
+                .filter(|&ns| ns > 0 && ns <= policy.maximum_market_age_ns);
+            if previous.epoch == current.epoch && previous.connection == current.connection
+                && let Some(duration) = duration
+            {
+                let tick = batch.applied_state.config.contract.units().tick;
+                if tick <= 0 { return Err("Official-Mark tick unit is invalid".into()) }
+                let change = (i128::from(current.price_atoms) - i128::from(previous.price_atoms)) as f64 / tick as f64;
+                let observed = [duration as f64 / 1e9, change, change * change];
+                if let Some(frozen) = &mut self.frozen {
+                    if batch.record_sequence <= frozen.trained_through_sequence {
+                        return Err("Official-Mark scoring precedes training cut".into());
+                    }
+                    let prediction = frozen.predict(&previous.coordinates);
+                    frozen.prospective.observe(prediction, observed, batch.record_sequence)?;
+                }
+                self.moments.observe(previous.coordinates, observed)?;
+                let support = self.coordinate_support.get_or_insert(previous.coordinates.map(|value| [value, value]));
+                for (range, value) in support.iter_mut().zip(previous.coordinates) {
+                    range[0] = range[0].min(value);
+                    range[1] = range[1].max(value);
+                }
+                self.covered_increments = self.covered_increments.checked_add(1).ok_or("Official-Mark increment count overflow")?;
+                self.observed_seconds += observed[0];
+                self.realized_ticks_squared += observed[2];
+                if !self.observed_seconds.is_finite() || !self.realized_ticks_squared.is_finite() {
+                    return Err("Official-Mark realized statistics overflow".into());
+                }
+                self.last_missing = None;
+            } else {
+                self.uncovered_updates = self.uncovered_updates.checked_add(1).ok_or("Official-Mark gap count overflow")?;
+                self.interrupt(batch.record_sequence, "Official-Mark source changed or update interval is uncovered");
+            }
+        } else {
+            self.baseline_updates = self.baseline_updates.checked_add(1)
+                .ok_or("Official-Mark baseline count overflow")?;
+        }
+        self.previous = Some(current);
+        let ready = self.moments.rows >= policy.minimum_records
+            && self.frozen.as_ref().is_none_or(|law| {
+                law.prospective.observations.saturating_add(law.prospective.unsupported_predictions) >= policy.scoring_records
+            });
+        if ready && let Some(coefficients) = self.moments.coefficients() {
+            self.complete_score()?;
+            let parameters_sha256 = self.parameters_sha256.clone().ok_or("Official-Mark conditioning identity missing")?;
+            let coordinate_support = self.coordinate_support.ok_or("Official-Mark training coordinates missing")?;
+            let training_information_sha256 = fingerprint(&(
+                &self.moments, coordinate_support, &self.conditioning_history_sha256, batch.record_sequence,
+            ))?;
+            let sha256 = fingerprint(&("official-mark-discrete-conditional-moments-v2",
+                &parameters_sha256, &self.conditioning_history_sha256, &training_information_sha256,
+                coordinate_support, batch.record_sequence, self.moments.rows, coefficients))?;
+            self.frozen = Some(FrozenMoments { sha256, parameters_sha256,
+                training_information_sha256, coordinate_support,
+                conditioning_history_sha256: self.conditioning_history_sha256.clone().ok_or("Official-Mark conditioning history missing")?,
+                trained_through_sequence: batch.record_sequence, training_rows: self.moments.rows,
+                coefficients, prospective: ProspectiveMoments::default() });
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        let valid_hash = |value: &str| mm_core::journal::parse_hex(value).is_some();
+        if self.through.is_some() != self.bookmark.is_some()
+            || self.through.as_ref().is_some_and(|cut| !valid_hash(&cut.chain_hash))
+            || self.parameters_sha256.iter().chain(self.conditioning_history_sha256.iter())
+                .chain(self.completed_laws_sha256.iter()).any(|value| !valid_hash(value))
+            || self.parameters_sha256.is_some() != self.conditioning_history_sha256.is_some()
+            || (self.observed_updates == 0) != self.last_observation_sequence.is_none()
+            || self.moments.rows != self.covered_increments
+            || self.covered_increments.checked_add(self.uncovered_updates)
+                .and_then(|count| count.checked_add(self.baseline_updates)) != Some(self.observed_updates)
+            || self.coordinate_support.is_some() != (self.moments.rows > 0)
+            || self.coordinate_support.is_some_and(|support| support.iter().any(|[lower, upper]|
+                !lower.is_finite() || !upper.is_finite() || lower > upper))
+            || !self.observed_seconds.is_finite() || self.observed_seconds < 0.0
+            || !self.realized_ticks_squared.is_finite() || self.realized_ticks_squared < 0.0
+            || self.moments.triangular.iter().flatten()
+                .chain(self.moments.transformed.iter().flatten())
+                .chain(self.moments.residual_cross.iter().flatten()).any(|value| !value.is_finite())
+        {
+            return Err("invalid Official-Mark sufficient statistics".into());
+        }
+        for row in 0..COORDINATES {
+            if self.moments.triangular[row][row] < 0.0
+                || self.moments.triangular[row][..row].iter().any(|value| *value != 0.0)
+            {
+                return Err("invalid Official-Mark triangular information".into());
+            }
+        }
+        for row in 0..RESPONSES {
+            if self.moments.residual_cross[row][row] < 0.0
+                || (0..RESPONSES).any(|column| self.moments.residual_cross[row][column]
+                    != self.moments.residual_cross[column][row])
+            {
+                return Err("invalid Official-Mark residual information".into());
+            }
+        }
+        if let Some(previous) = &self.previous {
+            if previous.price_atoms <= 0 || !valid_hash(&previous.parameters_sha256)
+                || self.last_observation_sequence != Some(previous.record_sequence)
+                || self.parameters_sha256.as_ref() != Some(&previous.parameters_sha256)
+                || previous.coordinates[0] != 1.0
+                || previous.coordinates.iter().any(|value| !value.is_finite())
+            {
+                return Err("invalid Official-Mark previous receipt".into());
+            }
+        }
+        self.completed_scores.validate()?;
+        let completed_count = self.completed_scores.observations.checked_add(self.completed_scores.unsupported_predictions)
+            .ok_or("Official-Mark completed score count overflow")?;
+        if self.completed_scores.last_sequence.is_some_and(|sequence|
+            self.last_observation_sequence.is_none_or(|last| sequence > last))
+            || completed_count > self.covered_increments
+            || (completed_count > 0 && self.completed_laws_sha256.is_none())
+        {
+            return Err("Official-Mark completed scores exceed their observation cut".into());
+        }
+        if let Some(law) = &self.frozen {
+            law.prospective.validate()?;
+            if self.parameters_sha256.as_ref() != Some(&law.parameters_sha256)
+                || self.conditioning_history_sha256.as_ref() != Some(&law.conditioning_history_sha256)
+                || !valid_hash(&law.training_information_sha256)
+                || law.coordinate_support.iter().any(|[lower, upper]|
+                    !lower.is_finite() || !upper.is_finite() || lower > upper)
+                || law.training_rows < COORDINATES as u64 || law.training_rows > self.moments.rows
+                || self.last_observation_sequence.is_none_or(|last| law.trained_through_sequence > last)
+                || law.coefficients.iter().flatten().any(|value| !value.is_finite())
+                || law.prospective.last_sequence.is_some_and(|sequence| sequence <= law.trained_through_sequence)
+                || law.prospective.last_sequence.is_some_and(|sequence|
+                    self.last_observation_sequence.is_none_or(|last| sequence > last))
+                || law.prospective.observations.checked_add(law.prospective.unsupported_predictions)
+                    .is_none_or(|count| count > self.moments.rows - law.training_rows
+                        || completed_count.checked_add(count).is_none_or(|total| total > self.covered_increments))
+                || self.completed_scores.last_sequence.is_some_and(|sequence| sequence > law.trained_through_sequence)
+                || law.sha256 != fingerprint(&("official-mark-discrete-conditional-moments-v2",
+                    &law.parameters_sha256, &Some(&law.conditioning_history_sha256),
+                    &law.training_information_sha256, law.coordinate_support,
+                    law.trained_through_sequence, law.training_rows, law.coefficients))?
+            {
+                return Err("invalid Official-Mark frozen moment law".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_committed_cut(&self) -> Result<()> {
+        if self.last_observation_sequence.is_some_and(|sequence|
+            self.through.as_ref().is_none_or(|cut| sequence > cut.sequence))
+        {
+            return Err("Official-Mark statistics exceed their committed WAL cut".into());
+        }
+        Ok(())
+    }
+
+    fn complete_score(&mut self) -> Result<()> {
+        let Some(law) = self.frozen.take() else { return Ok(()) };
+        self.completed_laws_sha256 = Some(fingerprint(&(
+            "official-mark-completed-scores-v2", &self.completed_laws_sha256, &law,
+        ))?);
+        let total = &mut self.completed_scores;
+        total.observations = total.observations.checked_add(law.prospective.observations).ok_or("Official-Mark total score overflow")?;
+        total.unsupported_predictions = total.unsupported_predictions.checked_add(law.prospective.unsupported_predictions)
+            .ok_or("Official-Mark total unsupported count overflow")?;
+        for response in 0..RESPONSES {
+            total.residual_sum[response] += law.prospective.residual_sum[response];
+            total.residual_square_sum[response] += law.prospective.residual_square_sum[response];
+            total.observed_sum[response] += law.prospective.observed_sum[response];
+            total.predicted_sum[response] += law.prospective.predicted_sum[response];
+        }
+        total.last_sequence = law.prospective.last_sequence.or(total.last_sequence);
+        total.validate()
+    }
+}
+
+pub(super) fn coordinates(
+    trainer: Option<&(Scored, Parameters)>, receive_ns: u64,
+) -> Result<(String, [f64; COORDINATES])> {
+    let (trainer, _) = trainer.ok_or("Official-Mark awaits the public QR-Hawkes conditioning law")?;
+    let stats = &trainer.score.filter.stats;
+    let parameters = &trainer.candidate.parameters;
+    let mut memory = stats.memory.as_ref().ok_or("Official-Mark public memory is uncovered")?.clone();
+    let time = mm_core::control::model::model_time(trainer.candidate.time_origin_ns, receive_ns)?;
+    // A Mark-only receipt may leave the public event filter at an earlier
+    // time. Decay its memory to this receipt without adding an event or
+    // changing the public likelihood and learning exposure.
+    memory.advance(parameters, time)?;
+    if stats.features.len() != 3 { return Err("Official-Mark public covariate dimension mismatch".into()) }
+    let rates = memory.rates(parameters, &stats.features)?;
+    let mut result = [stats.features[0], stats.features[1], stats.features[2], 0.0, 0.0];
+    for (kind, index) in [(EventKind::ConsumeBid, 3), (EventKind::ConsumeAsk, 4)] {
+        let channel = parameters.channels.iter().position(|channel| channel.kind == kind)
+            .ok_or("Official-Mark public conditioning channel missing")?;
+        result[index] = rates[channel].ln_1p();
+    }
+    if result.iter().any(|x| !x.is_finite()) { return Err("Official-Mark nonfinite public coordinates".into()) }
+    Ok((trainer.candidate.parameters_sha256.clone(), result))
+}

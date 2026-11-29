@@ -42,10 +42,15 @@ pub struct PublishedSnapshot {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct RuntimeStatus {
     pub ingress_records: u64,
+    pub retained_wal_bytes: u64,
     pub shed_records: u64,
     pub runlog_dropped_records: u64,
+    pub runlog_truncated_diagnostics: u64,
+    pub runlog_persistence_errors: u64,
     pub last_ingress_lag_ns: Option<u64>,
     pub maximum_ingress_lag_ns: u64,
+    pub public_requests_ready: Option<bool>,
+    pub public_requests_not_before_ms: Option<u64>,
     pub decisions: u64,
     pub decisions_chosen: u64,
     pub decisions_unknown: u64,
@@ -218,6 +223,7 @@ pub(crate) fn publish(
                 equivalent_cash: 0,
                 marked_wealth: None,
                 missing_fees: 0,
+                retained_facts: None,
                 active_orders: 0,
                 pending_commands: 0,
                 unknown_commands: 0,

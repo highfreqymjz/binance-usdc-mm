@@ -50,8 +50,6 @@ enum Mode {
     Learner {
         #[arg(long)]
         config: PathBuf,
-        #[arg(long, default_value_t = 30)]
-        poll_seconds: u64,
     },
     /// Independently fence and recover a failed owner into an emergency Core WAL.
     Watchdog {
@@ -418,10 +416,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::Learner {
-            config,
-            poll_seconds,
-        } => {
+        Mode::Learner { config } => {
             let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
             if cli.venue != config.binding.venue
                 || cli.environment != config.binding.environment
@@ -434,15 +429,11 @@ fn run_cli(cli: Cli) -> Result<()> {
                 let (finished, receiver) = std::sync::mpsc::channel();
                 let public_config = config.clone();
                 let public_finished = finished.clone();
-                let poll = Duration::from_secs(*poll_seconds);
                 std::thread::Builder::new()
                     .name("public-market-learner".into())
                     .spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            exchange_connectors::model_lifecycle::public_learner::serve(
-                                &public_config,
-                                poll,
-                            )
+                            exchange_connectors::model_lifecycle::public_learner::serve(&public_config)
                         }))
                         .unwrap_or_else(|_| Err("public market learner panicked".into()));
                         let _ = public_finished.send(result);
@@ -452,7 +443,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     .name("model-lifecycle-learner".into())
                     .spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            exchange_connectors::model_lifecycle::learner::serve(&config, poll)
+                            exchange_connectors::model_lifecycle::learner::serve(&config)
                         }))
                         .unwrap_or_else(|_| Err("model lifecycle learner panicked".into()));
                         let _ = finished.send(result);
@@ -460,10 +451,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     .map_err(|e| e.to_string())?;
                 receiver.recv().map_err(|e| e.to_string())?
             } else if config.public_learning.is_some() {
-                exchange_connectors::model_lifecycle::public_learner::serve(
-                    &config,
-                    Duration::from_secs(*poll_seconds),
-                )
+                exchange_connectors::model_lifecycle::public_learner::serve(&config)
             } else {
                 Err("learner requires a public learning policy".into())
             }

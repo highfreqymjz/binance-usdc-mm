@@ -98,7 +98,6 @@ trap - TERM INT
 set -e
 if [[ -s $dir/watchdog-report.new ]]; then
   cat "$dir/watchdog-report.new"
-  cat "$dir/watchdog-report.new" >>"$dir/reports.ndjson"
   mv -f -- "$dir/watchdog-report.new" "$dir/watchdog-report.json"
 else
   rm -f -- "$dir/watchdog-report.new"

@@ -28,6 +28,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod official_mark;
+
 const SNAPSHOT: &str = "public-state-v7.json.gz";
 const WINDOW_FORMAT: &str = "public-runs-v4";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-btcusdt-v2";
@@ -64,8 +66,10 @@ pub struct PublicLearning {
     /// Accepted records a challenger and the candidate are both scored on
     /// before one of them is kept.
     pub scoring_records: u64,
-    /// Declared deployment latency of the Hawkes plan (s).
-    pub execution_latency_seconds: f64,
+    /// Measured execution timescale, when available. Public-only fits use the
+    /// observed receipt clock resolution as the decay floor.
+    #[serde(default)]
+    pub execution_latency_seconds: Option<f64>,
     pub holdout_fraction: f64,
     /// Joint confidence for stationary-subcritical residual memory bounds.
     pub memory_residual_confidence: f64,
@@ -78,7 +82,7 @@ impl PublicLearning {
             || self.minimum_records == 0
             || self.scoring_records == 0
             || self.maximum_market_age_ns == 0
-            || !(self.execution_latency_seconds.is_finite() && self.execution_latency_seconds > 0.0)
+            || self.execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0)
             || !(self.holdout_fraction > 0.0 && self.holdout_fraction < 1.0)
             || !(self.memory_residual_confidence.is_finite()
                 && self.memory_residual_confidence > 0.0
@@ -176,39 +180,87 @@ pub struct ProspectiveEvidence {
     pub poisson_log_likelihood: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "method", deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "method")]
 pub enum CandidateEvidence {
-    Warmup {
-        window_sha256: String,
-        window_records: u64,
-        plan_sha256: String,
-        split_time: f64,
-        holdout_exposure_seconds: f64,
-        time_resolution: f64,
-        train_events: usize,
-        holdout_events: usize,
-        holdout_log_likelihood: f64,
-        holdout_poisson_log_likelihood: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        holdout_rescaled_mean: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        holdout_rescaled_standard_error: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        holdout_rescaled_samples: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        holdout_count_calibration: Option<CountCalibration>,
-        note: String,
-    },
-    Online {
-        seed_parameters_sha256: String,
-        /// Frozen law from which the incremental estimator started.
-        seed_parameters: Parameters,
-        seed_cut: CoreWatermark,
-        seed_position: ReadPosition,
-        updates: u64,
-        exposure_seconds: f64,
-    },
+    Warmup(WarmupEvidence),
+    Online(OnlineEvidence),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmupEvidence {
+    window_sha256: String,
+    window_records: u64,
+    plan_sha256: String,
+    split_time: f64,
+    holdout_exposure_seconds: f64,
+    time_resolution: f64,
+    train_events: usize,
+    holdout_events: usize,
+    holdout_log_likelihood: f64,
+    holdout_poisson_log_likelihood: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holdout_rescaled_mean: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holdout_rescaled_standard_error: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holdout_rescaled_samples: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holdout_count_calibration: Option<CountCalibration>,
+    note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnlineEvidence {
+    seed_parameters_sha256: String,
+    /// Frozen law from which the incremental estimator started.
+    seed_parameters: Parameters,
+    seed_cut: CoreWatermark,
+    seed_position: ReadPosition,
+    updates: u64,
+    exposure_seconds: f64,
+}
+
+impl<'de> Deserialize<'de> for CandidateEvidence {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        // Internally tagged deserialization buffers arbitrary-precision JSON
+        // numbers as maps. Dispatch the tag before decoding the typed fields.
+        let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let method = fields.remove("method").ok_or_else(|| D::Error::missing_field("method"))?;
+        let payload = serde_json::Value::Object(fields);
+        match method.as_str() {
+            Some("Warmup") => serde_json::from_value(payload).map(Self::Warmup),
+            Some("Online") => serde_json::from_value(payload).map(Self::Online),
+            _ => return Err(D::Error::custom("invalid public candidate evidence method")),
+        }.map_err(D::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::CandidateEvidence;
+
+    #[test]
+    fn reads_fractional_fields_from_tagged_checkpoint() -> serde_json::Result<()> {
+        let input = r#"{"method":"Warmup","window_sha256":"window","window_records":42,"plan_sha256":"plan","split_time":204.97412345678934,"holdout_exposure_seconds":11.125,"time_resolution":1e-9,"train_events":35,"holdout_events":7,"holdout_log_likelihood":-72.3,"holdout_poisson_log_likelihood":-80.125,"note":"fixture"}"#;
+        let evidence: CandidateEvidence = serde_json::from_reader(input.as_bytes())?;
+        let CandidateEvidence::Warmup(payload) = &evidence else {
+            panic!("expected warmup evidence");
+        };
+        assert_eq!(payload.split_time, 204.97412345678934);
+        assert_eq!(payload.time_resolution, 1e-9);
+        let encoded = serde_json::to_vec(&evidence)?;
+        let wire: serde_json::Value = serde_json::from_slice(&encoded)?;
+        assert_eq!(wire["method"], "Warmup");
+        let CandidateEvidence::Warmup(restored) = serde_json::from_slice(&encoded)? else {
+            panic!("expected round-tripped warmup evidence");
+        };
+        assert_eq!(restored.split_time.to_bits(), payload.split_time.to_bits());
+        Ok(())
+    }
 }
 
 /// A candidate and its prospective score: the online likelihood of every
@@ -388,6 +440,10 @@ struct Incumbent {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicState {
+    /// Incremental Mark information has its own atomic checkpoint. Its commit
+    /// precedes this state and the shared WAL retention acknowledgement.
+    #[serde(skip)]
+    official_mark: official_mark::Learning,
     position: Option<(u64, [u8; 32], Arc<State>)>,
     /// The request budget's readiness of the state at `position`. A state
     /// does not read it back from its own encoding (as a Core checkpoint
@@ -491,6 +547,7 @@ impl Committed {
 
 #[derive(Serialize)]
 struct Status<'a> {
+    official_mark: official_mark::Status<'a>,
     recovery: &'a Recovery,
     contract: &'a str,
     wal_sequence: Option<u64>,
@@ -615,6 +672,7 @@ impl PublicState {
         let coverage_open = gate.has_open_run();
         if let Some(piece) = piece {
             if !piece.continues || self.run_serial == 0 {
+                self.official_mark.interrupt(batch.record_sequence, "public conditioning run changed");
                 self.run_serial += 1;
                 if warming_up {
                     // A run that never held a record leaves nothing behind.
@@ -692,6 +750,15 @@ impl PublicState {
         }
         if !coverage_open {
             self.interrupt_scores()?;
+            self.official_mark.interrupt(batch.record_sequence, "public conditioning coverage closed");
+        }
+        if batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
+            let mark_coordinates = if coverage_open {
+                official_mark::coordinates(self.trainer.as_ref(), receive_ns)
+            } else {
+                Err("Official-Mark public conditioning coverage is closed".into())
+            };
+            self.official_mark.consume(batch, mark_coordinates, policy)?;
         }
         self.last_receive_ns = receive_ns;
         if !warming_up {
@@ -752,11 +819,13 @@ impl PublicState {
                              after: &State|
              -> Result<()> {
                 let coverage_break = match event {
+                    Event::Restart => Some("canonical_restart"),
                     Event::BookInvalid { .. } => Some("canonical_book_invalid"),
                     Event::ClockDiscontinuity { .. } => Some("canonical_clock_discontinuity"),
                     _ => None,
                 };
                 if let Some(reason) = coverage_break {
+                    self.official_mark.interrupt(sequence, reason);
                     if let Some(gate) = &mut self.gate {
                         gate.end(reason);
                     }
@@ -782,7 +851,7 @@ impl PublicState {
                 Ok(())
             };
             let observes = |event: &Event| match event {
-                Event::BookInvalid { .. } | Event::ClockDiscontinuity { .. } => true,
+                Event::Restart | Event::BookInvalid { .. } | Event::ClockDiscontinuity { .. } => true,
                 Event::EvidenceApplied { frame, .. } => LearningReceipt::observes_history_frame(frame),
                 _ => false,
             };
@@ -927,7 +996,7 @@ impl PublicState {
                 {
                     return Err("unsupported public candidate version".into());
                 }
-                if let CandidateEvidence::Warmup {
+                if let CandidateEvidence::Warmup(WarmupEvidence {
                     window_sha256,
                     window_records,
                     plan_sha256,
@@ -943,7 +1012,7 @@ impl PublicState {
                     holdout_rescaled_samples,
                     holdout_count_calibration,
                     ..
-                } = &candidate.evidence
+                }) = &candidate.evidence
                 {
                     let calibrated = match holdout_count_calibration {
                         Some(counts) => counts_match(counts, candidate.parameters.channels.len(), *holdout_events),
@@ -970,14 +1039,14 @@ impl PublicState {
                         return Err("invalid warmup public candidate evidence".into());
                     }
                 }
-                if let CandidateEvidence::Online {
+                if let CandidateEvidence::Online(OnlineEvidence {
                     seed_parameters_sha256,
                     seed_parameters,
                     seed_cut,
                     seed_position: _,
                     updates,
                     exposure_seconds,
-                } = &candidate.evidence
+                }) = &candidate.evidence
                 {
                     seed_parameters.validate(0.0, 10000)?;
                     if *seed_parameters_sha256
@@ -1023,7 +1092,7 @@ impl PublicState {
                             )?
                         || evidence.poisson_parameters_sha256
                             != mm_core::joint::controller::fingerprint(&expected_poisson)?
-                        || !matches!(&candidate.evidence, CandidateEvidence::Online { exposure_seconds, .. } if *exposure_seconds == evidence.poisson_training_exposure)
+                        || !matches!(&candidate.evidence, CandidateEvidence::Online(OnlineEvidence { exposure_seconds, .. }) if *exposure_seconds == evidence.poisson_training_exposure)
                         || evidence.scored_through.sequence > *sequence
                         || (evidence.scored_through.sequence == *sequence
                             && evidence.scored_through.chain_hash
@@ -1066,9 +1135,9 @@ impl PublicState {
                     .as_ref()
                     .ok_or("public challenger lacks an incumbent")?;
                 let candidate = &challenge.scored.candidate;
-                let CandidateEvidence::Online {
+                let CandidateEvidence::Online(OnlineEvidence {
                     exposure_seconds, ..
-                } = &candidate.evidence
+                }) = &candidate.evidence
                 else {
                     return Err("public challenger lacks online training evidence".into());
                 };
@@ -1151,6 +1220,13 @@ impl PublicState {
             .as_ref()
             .map(|(_, _, state)| learner::replay_request_readiness(state));
         self.candidate_lineage_sha256 = self.candidate_lineage_digest()?;
+        if let Some((sequence, hash, _)) = &self.position {
+            let bookmark = self.wal_position.ok_or("Official-Mark checkpoint lacks its WAL bookmark")?;
+            self.official_mark.save(directory, checkpoint, CoreWatermark {
+                sequence: *sequence,
+                chain_hash: mm_core::journal::hex(hash),
+            }, bookmark)?;
+        }
         evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
         self.publish_committed(directory, checkpoint, contract)?;
         // Keep the genesis prefix until the first candidate and its durable
@@ -1215,6 +1291,7 @@ impl PublicState {
         publish_json(
             &directory.join(STATUS),
             &Status {
+                official_mark: self.official_mark.status(),
                 recovery,
                 contract,
                 wal_sequence: self.position.as_ref().map(|p| p.0),
@@ -1263,15 +1340,15 @@ struct HawkesPlan {
     mark_edges: Vec<i64>,
     cap_multiple: f64,
     options: FitOptions,
-    execution_latency_seconds: f64,
+    execution_latency_seconds: Option<f64>,
 }
 
 /// The Hawkes plan of the public aggressor stream: both aggressor channels,
 /// the given trade-size bins and the deployment latency that bounds the
 /// decay. The public Learner produces the committed market law used by the
 /// release builder.
-fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: f64) -> Result<HawkesPlan> {
-    if !execution_latency_seconds.is_finite() || execution_latency_seconds <= 0.0 {
+fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: Option<f64>) -> Result<HawkesPlan> {
+    if execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0) {
         return Err("execution latency must be a positive measured duration (s)".into());
     }
     Ok(HawkesPlan {
@@ -1311,7 +1388,7 @@ fn fit_public_market(
     runs: &[crate::learning_window::PublicRun],
     last_run_open: bool,
     trade_lots: &[i64],
-    execution_latency_seconds: f64,
+    execution_latency_seconds: Option<f64>,
     holdout_fraction: f64,
 ) -> Result<PublicMarketFit> {
     let plan = aggressor_hawkes_plan(trade_lots, execution_latency_seconds)?;
@@ -1380,6 +1457,7 @@ fn fit_public_market(
 
     let split = crate::learning_window::split_of(receipt_times, holdout_fraction)?
         .ok_or("window too short for a covered batch train/held-out split")?;
+    let time_resolution = crate::learning_window::timestamp_resolution_ns(receive_times.into_iter())?;
     let request = fitting::HawkesRequest {
         kinds: plan.channels.iter().map(|channel| channel.kind).collect(),
         windows,
@@ -1387,11 +1465,9 @@ fn fit_public_market(
         cap_multiple: plan.cap_multiple,
         options: plan.options.clone(),
         split_time: split,
-        time_resolution: crate::learning_window::timestamp_resolution_ns(
-            receive_times.into_iter(),
-        )?,
+        time_resolution,
         covariates: 2,
-        execution_latency: plan.execution_latency_seconds,
+        execution_latency: plan.execution_latency_seconds.unwrap_or(time_resolution),
     };
     let holdout_exposure_seconds = request
         .windows
@@ -1518,7 +1594,7 @@ fn fit(
         trained_through: cut,
         training_position,
         prospective: None,
-        evidence: CandidateEvidence::Warmup {
+        evidence: CandidateEvidence::Warmup(WarmupEvidence {
             window_sha256,
             window_records,
             plan_sha256: fitted.plan_sha256,
@@ -1534,7 +1610,7 @@ fn fit(
             holdout_rescaled_samples: None,
             holdout_count_calibration: Some(calibration),
             note: fit.note,
-        },
+        }),
     };
     let mut filter = match fitted.seed {
         Some((memory, covariates)) => OnlineFilter::from_observed_state(
@@ -1587,7 +1663,7 @@ fn restore_checkpoint(
     checkpoint: &str,
     contract: &str,
 ) -> Result<(PublicState, Recovery)> {
-    let restored = PublicState::restore(
+    let mut restored = PublicState::restore(
         &policy.directory,
         checkpoint,
         contract,
@@ -1595,10 +1671,15 @@ fn restore_checkpoint(
         policy.time_origin_ns,
         config.binding.contract.units().lot,
     )?;
+    restored.0.official_mark = official_mark::Learning::restore(
+        &policy.directory, checkpoint, restored.0.position.as_ref().map(|(sequence, hash, _)| CoreWatermark {
+            sequence: *sequence, chain_hash: mm_core::journal::hex(hash),
+        }),
+    )?;
     if let Some(incumbent) = &restored.0.incumbent
         && matches!(
             incumbent.candidate.evidence,
-            CandidateEvidence::Online { .. }
+            CandidateEvidence::Online(_)
         )
         && incumbent.candidate.prospective.is_none()
     {
@@ -1608,6 +1689,7 @@ fn restore_checkpoint(
 }
 
 fn authenticate_checkpoint(config: &ConfigFile, current: &PublicState) -> Result<()> {
+    current.official_mark.authenticate(config)?;
     if current.candidate_lineage_sha256.is_none() {
         if current.checkpoint_candidates().next().is_some() {
             return Err("public checkpoint has no authenticated candidate lineage".into());
@@ -1634,10 +1716,8 @@ fn authenticate_checkpoint(config: &ConfigFile, current: &PublicState) -> Result
 }
 
 /// The public market learner. Returns when a failure ends this worker.
-pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
-    if poll.is_zero() {
-        return Err("learner poll interval must be positive".into());
-    }
+pub fn serve(config: &ConfigFile) -> Result<()> {
+    const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
     config.validate()?;
     let policy = config
         .public_learning
@@ -1814,9 +1894,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         .as_ref()
                         .ok_or("scored candidate has no WAL cut")?;
                     let mut scored = challenge.scored;
-                    let CandidateEvidence::Online {
+                    let CandidateEvidence::Online(OnlineEvidence {
                         exposure_seconds, ..
-                    } = &scored.candidate.evidence
+                    }) = &scored.candidate.evidence
                     else {
                         return Err("public challenger lacks online training evidence".into());
                     };
@@ -1944,14 +2024,14 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                     training_position: current
                         .wal_position
                         .ok_or("public challenger cut has no WAL bookmark")?,
-                    evidence: CandidateEvidence::Online {
+                    evidence: CandidateEvidence::Online(OnlineEvidence {
                         seed_parameters_sha256: seed.candidate.parameters_sha256.clone(),
                         seed_parameters: seed.candidate.parameters.clone(),
                         seed_cut: seed.candidate.trained_through.clone(),
                         seed_position: seed.candidate.training_position,
                         updates: estimator.updates,
                         exposure_seconds: poisson_training_exposure,
-                    },
+                    }),
                     prospective: None,
                 };
                 // Freeze the training-count Poisson baseline before any scoring record.
@@ -2002,7 +2082,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             || current.wal_position.zip(saved_position).is_some_and(|(position, saved)| {
                 position.checkpoint_due_after(saved, checkpoint_bytes)
             })));
-        if required_save || (checkpoint_pending && saved_at.elapsed() >= poll) {
+        if required_save || (checkpoint_pending && saved_at.elapsed() >= CHECKPOINT_INTERVAL) {
             let slot = if required_save { None } else { super::try_background_work(&config.core_wal)? };
             if required_save || slot.is_some() {
                 current.save(directory, &checkpoint, &contract)?;

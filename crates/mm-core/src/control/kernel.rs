@@ -308,7 +308,8 @@ impl InventoryReview {
         let mark_move = scratch.interval(rows.iter().map(|row| (row.probability, row.mark_change_ticks)))?;
         let reviews_per_second = Interval::point(1.0).div_positive(duration)?;
         let law = InventoryReviewLaw::new(
-            rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| row.probability),
+            rows.iter().filter(|row| row.probability.upper > 0.0)
+                .map(|row| (row.probability, row.elapsed_seconds, row.time_support_seconds)),
             reviews_per_second, work,
         )?;
         Ok(Self {
@@ -337,19 +338,23 @@ impl InventoryReview {
         rate.resources[CAPITAL_SECONDS] = Interval::point(capital_money);
         rate.validate()?;
         let mut waiting = InventoryState::waiting(lots, rate.clone(), disposal);
+        work.charge(self.rows.len())?;
+        reserve_solver_items::<ValueVector>(work, self.rows.len())?;
+        let mut rewards = Vec::with_capacity(self.rows.len());
+        for row in self.rows.iter().filter(|row| row.probability.upper > 0.0) {
+            let mut reward = ValueVector::zero();
+            reward.profit = exposure.mul(row.mark_change_ticks)?;
+            reward.running_risk = rate.running_risk.mul(row.elapsed_seconds)?;
+            reward.resources[CAPITAL_SECONDS] = rate.resources[CAPITAL_SECONDS].mul(row.elapsed_seconds)?;
+            rewards.push(reward);
+        }
         if let Some(constraints) = constraints {
-            work.charge(self.rows.len())?;
-            reserve_solver_items::<Interval>(work, self.rows.len())?;
-            let mut row_scores = Vec::with_capacity(self.rows.len());
-            for row in self.rows.iter().filter(|row| row.probability.upper > 0.0) {
-                let mut reward = ValueVector::zero();
-                reward.profit = exposure.mul(row.mark_change_ticks)?;
-                reward.running_risk = rate.running_risk.mul(row.elapsed_seconds)?;
-                reward.resources[CAPITAL_SECONDS] = rate.resources[CAPITAL_SECONDS].mul(row.elapsed_seconds)?;
-                row_scores.push(constraints.score(&reward)?);
-            }
+            reserve_solver_items::<Interval>(work, rewards.len())?;
+            work.charge(rewards.len())?;
+            let row_scores = rewards.iter().map(|reward| constraints.score(reward)).collect::<Result<Vec<_>>>()?;
             waiting.bind_waiting_review(&self.law, row_scores, constraints, work)?;
         }
+        waiting.bind_original_waiting_review(&self.law, rewards, work)?;
         Ok(waiting)
     }
 
@@ -390,7 +395,8 @@ impl InventoryReview {
             std::sync::Arc::clone(&self.law)
         } else {
             InventoryReviewLaw::new(
-                rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| row.probability),
+                rows.iter().filter(|row| row.probability.upper > 0.0)
+                .map(|row| (row.probability, row.elapsed_seconds, row.time_support_seconds)),
                 self.reviews_per_second, work,
             )?
         };
@@ -541,7 +547,7 @@ impl InventoryReview {
                     probability: Interval::point(1.0),
                     signed_fill_lots,
                     reward: reward.add(&residual)?,
-                    path_score: None,
+                    path_score: None, path_value: None,
                 }],
                 fill_reward,
                 fill_tails,
@@ -821,7 +827,7 @@ pub(crate) fn command_inventory_state(
                         let mark = row.mark_change_ticks.add(Interval::new(-1.0, 1.0)?)?;
                         outcome_forecasts.push((probability, command_fill_moments(0, maximum, mark)?));
                     }
-                    return Ok(InventoryReviewOutcome { probability, signed_fill_lots, reward, path_score });
+                    return Ok(InventoryReviewOutcome { probability, signed_fill_lots, reward, path_score, path_value: Some(path) });
                 }
                 CommandEffect::SettledFill(fill) => {
                     let fill_order = if fill.shape.amended_generation {
@@ -965,7 +971,7 @@ pub(crate) fn command_inventory_state(
                 maker_notional, profit, running_risk,
                 resources: [Interval::point(input.requests), capital_seconds],
             }.add(&residual)?;
-            Ok(InventoryReviewOutcome { probability, signed_fill_lots: bounds, reward, path_score: None })
+            Ok(InventoryReviewOutcome { probability, signed_fill_lots: bounds, reward, path_score: None, path_value: None })
         }).collect::<Result<Vec<_>>>()?;
         if let Some(rows) = &mut row_forecasts {
             rows.push((row.probability, mix_command_forecast(&outcome_forecasts, &mut forecast_scratch, work)?));

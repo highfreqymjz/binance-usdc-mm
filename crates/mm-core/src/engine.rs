@@ -408,6 +408,27 @@ pub struct SafeExit {
     /// Why the residual is not being reduced now; None when it is zero.
     pub residual_reason: Option<String>,
 }
+
+/// Instantaneous self-financing slice for the next reduction selected by the
+/// existing exit policy. All economics use settlement currency. The displayed
+/// book is frozen and maximum possibly visible own depth is removed.
+#[derive(Debug, Clone, Serialize)]
+pub struct TerminalDisposalDepth {
+    pub book_epoch: u64,
+    pub book_sequence: u64,
+    pub book_receive_ns: u64,
+    pub mark_receive_ns: u64,
+    pub mark_price_atoms: i64,
+    pub fee_schedule_sha256: String,
+    pub action: Action,
+    pub opening_position_atoms: i64,
+    pub displayed_fill_atoms: i64,
+    pub remaining_position_atoms: i64,
+    pub unfilled_request_atoms: i64,
+    pub fees: crate::control::interval::Interval,
+    pub cash_change: crate::control::interval::Interval,
+    pub marked_wealth_change: crate::control::interval::Interval,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     FundingForecast(crate::facts::FundingForecast),
@@ -786,13 +807,14 @@ pub struct VenueSweep {
 struct PendingCommandIndex {
     ids: imbl::OrdSet<u64>,
     by_order: imbl::OrdMap<u64, imbl::OrdSet<u64>>,
-    latest_for_order: imbl::OrdMap<u64, u64>,
+    generation_commands: imbl::OrdMap<u64, imbl::OrdSet<u64>>,
 }
 
 impl PendingCommandIndex {
-    fn note_command(&mut self, command_id: u64, order_id: u64) {
-        let latest = self.latest_for_order.entry(order_id).or_insert(command_id);
-        *latest = (*latest).max(command_id);
+    fn note_command(&mut self, command: &Command) {
+        if let Action::Post { key, .. } | Action::Amend { key, .. } = &command.action {
+            self.generation_commands.entry(key.id).or_default().insert(command.id);
+        }
     }
 
     fn insert(&mut self, command_id: u64, order_id: u64) {
@@ -1759,6 +1781,76 @@ impl State {
         Ok(minimum..=maximum)
     }
 
+    /// Price the currently selected protective reduction on the observed book.
+    /// The same exit policy supplies IOC limits, quantities, refusal/backoff and
+    /// outstanding-obligation gates. Receipt and future liquidity uncertainty
+    /// still belong to the conditional execution kernel.
+    pub fn terminal_disposal_depth(&self, maximum_age_ns: u64) -> Result<Option<TerminalDisposalDepth>> {
+        use crate::control::interval::Interval;
+        let Some((exit, plan)) = self.protective_exit_plan(self.clock_ns, 0)? else {
+            return Ok(None);
+        };
+        let Some(action) = plan.commands.iter().find_map(|command| {
+            matches!(command.action, Action::Reduce { .. }).then_some(&command.action)
+        }) else {
+            return if self.ledger.position == 0 { Ok(None) } else {
+                Err(format!("Unknown: terminal depth awaits {}",
+                    exit.residual_reason.as_deref().unwrap_or("an applicable reduction")))
+            };
+        };
+        let Action::Reduce { side, lots, limit } = action else {
+            return Err("terminal depth action is not a reduction".into());
+        };
+        let mark = self.official_mark.as_ref().ok_or("Unknown: terminal depth lacks Official Mark")?;
+        if [self.book.receive_ns, mark.receive_ns].into_iter().any(|received| {
+            self.clock_ns.checked_sub(received).is_none_or(|age| age > maximum_age_ns)
+        }) {
+            return Err("Unknown: terminal depth book/Mark cut is stale or in the future".into());
+        }
+        let contract = &self.config.contract;
+        let fees = contract.fee_schedule.as_ref()
+            .filter(|fees| fees.usable_at(self.clock_ns / 1_000_000))
+            .ok_or("Unknown: terminal depth lacks an eligible signed fee schedule")?;
+        fees.validate()?;
+        let quantity = lots.checked_mul(contract.units().lot).ok_or("terminal depth quantity overflow")?;
+        let limit_atoms = limit.map(|price| price.checked_mul(contract.units().tick)
+            .ok_or("terminal depth limit overflow")).transpose()?;
+        let sweep = self.book.sweep(*side, quantity, limit_atoms, self.own_displayed_bounds()?)?;
+        let notional = sweep.gross_product_atoms.checked_mul(contract.notional_multiplier()?)
+            .ok_or("terminal depth notional overflow")?;
+        let money_scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
+        let gross = Interval::from_integer(notional).div_positive(money_scale)?;
+        let fee = if fees.taker_fee_millibp == 0 || sweep.filled == 0 {
+            Interval::point(0.0)
+        } else {
+            let exact = gross.mul(Interval::from_integer(i128::from(fees.taker_fee_millibp)))?
+                .div_positive(Interval::from_integer(crate::contracts::FEE_RATE_DENOMINATOR))?;
+            // Each positive fill contains at least one quantity atom. Enclose
+            // venue rounding under arbitrary splitting at that precision.
+            let rounding = Interval::from_integer(i128::from(sweep.filled))
+                .div_positive(Interval::from_integer(10_i128.pow(u32::from(fees.rounding_scale))))?;
+            let lower = exact.sub(rounding)?.lower.max(0.0);
+            Interval::new(lower, exact.add(rounding)?.upper)?
+        };
+        let marked = contract.notional(mark.price_atoms, sweep.filled)?;
+        let edge = marked.checked_sub(notional)
+            .and_then(|value| value.checked_mul(i128::from(*side)))
+            .ok_or("terminal depth marked wealth overflow")?;
+        let remaining = self.ledger.position.checked_add(i64::from(*side).checked_mul(sweep.filled)
+            .ok_or("terminal depth fill overflow")?).ok_or("terminal depth residual position overflow")?;
+        Ok(Some(TerminalDisposalDepth {
+            book_epoch: self.book.epoch, book_sequence: self.book.sequence,
+            book_receive_ns: self.book.receive_ns, mark_receive_ns: mark.receive_ns,
+            mark_price_atoms: mark.price_atoms,
+            fee_schedule_sha256: crate::joint::controller::fingerprint(fees)?, action: action.clone(),
+            opening_position_atoms: self.ledger.position, displayed_fill_atoms: sweep.filled,
+            remaining_position_atoms: remaining, unfilled_request_atoms: quantity - sweep.filled,
+            fees: fee,
+            cash_change: gross.mul(Interval::point(-f64::from(*side)))?.sub(fee)?,
+            marked_wealth_change: Interval::from_integer(edge).div_positive(money_scale)?.sub(fee)?,
+        }))
+    }
+
     /// Construct the inventory boundary directly from authoritative facts.
     /// A settled, unfunded flat lattice has exactly zero future trading wealth,
     /// quadratic variation and Funding under its only admissible policy.
@@ -1868,6 +1960,7 @@ impl State {
         crate::control::inventory::InventoryValues,
         Vec<crate::control::snapshot::InventoryDecision>,
         crate::control::snapshot::WorkingAssessment,
+        Result<crate::control::inventory::InventoryRenewalResidual>,
     )> {
         use crate::control::inventory::{ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
         use crate::control::snapshot::InventoryDecision;
@@ -2079,12 +2172,16 @@ impl State {
                     return Err("working transition could not activate".into());
                 }
                 preview.check_risk(now_ns)?;
-                if matches!(command.action, Action::Post { .. } | Action::Amend { .. })
-                    && let Some(reason) = preview.operating_risk_status(now_ns).refusal()
-                {
-                    return Err(reason.into());
+                if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
+                    match preview.operating_risk_status(now_ns) {
+                        crate::risk::OperatingRiskStatus::StressPassed => {}
+                        crate::risk::OperatingRiskStatus::StressLimitExceeded => return Ok(false),
+                        crate::risk::OperatingRiskStatus::Unqualified => {
+                            return Err("operating risk evidence is unqualified".into());
+                        }
+                    }
                 }
-                Ok(())
+                Ok(true)
             },
             self.working_transition_cut()?, review_duration_ns,
         );
@@ -2096,7 +2193,18 @@ impl State {
             }
             Err(reason) => return Err(reason),
         };
-        Ok((values, decisions, working_assessment))
+        if matches!(&continuation.approximation,
+            crate::control::snapshot::ContinuationApproximation::FrozenRenewal { .. })
+        {
+            let original_policy_sha256 = policy.original_review_policy_sha256(
+                continuation.maximum_remaining_seconds, &mut work,
+            )?;
+            continuation.validate_solved_policy(&original_policy_sha256, &values, &decisions, &mut work)?;
+        }
+        let renewal_residual = policy.renewal_residual(
+            &values, crate::control::interval::Interval::point(remaining.upper), &mut work,
+        );
+        Ok((values, decisions, working_assessment, renewal_residual))
     }
 
     /// Check one passive reference quote at a counterfactual lot coordinate
@@ -2415,7 +2523,7 @@ impl State {
             }
             if let Some(index) = self.pending_command_index.get_mut() {
                 let order_id = Self::command_order_id(command);
-                index.note_command(command.id, order_id);
+                index.note_command(command);
                 index.insert(command.id, order_id);
             }
             self.commands.insert(
@@ -2949,7 +3057,7 @@ impl State {
                 key: crate::joint::control::OrderKey { id, generation: 0 },
                 side, price: price / units.tick, lots,
             };
-            if self.passive_quote_eligibility(&action, now_ns).is_err() {
+            if self.check_passive_geometry(i64::from(side), price / units.tick, now_ns).is_err() {
                 continue;
             }
             let admission_refusal = self.quote_gate(&action, now_ns).err();
@@ -4614,7 +4722,7 @@ impl State {
             let mut index = PendingCommandIndex::default();
             for (&id, intent) in &self.commands {
                 let order_id = Self::command_order_id(&intent.command);
-                index.note_command(id, order_id);
+                index.note_command(&intent.command);
                 if matches!(
                     intent.status,
                     CommandStatus::Waiting
@@ -4641,6 +4749,16 @@ impl State {
             .ids
             .iter()
             .map(|&id| (id, &self.commands[&id]))
+    }
+
+    /// Post and amendment intents for this order, including resolved attempts.
+    pub fn order_generation_commands(&self, order_id: u64) -> impl Iterator<Item = &Intent> + '_ {
+        self.pending_command_index()
+            .generation_commands
+            .get(&order_id)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.commands[id])
     }
 
     pub(crate) fn pending_commands_for_order(
@@ -7672,6 +7790,9 @@ impl Engine {
     }
     pub fn state(&self) -> &State {
         &self.state
+    }
+    pub fn retained_wal_bytes(&self) -> u64 {
+        self.journal.retained_wal_bytes()
     }
     /// Enable (Some) or disable (None) group commit. While enabled, the
     /// records `deferrable` admits are not fsynced one by one; they become

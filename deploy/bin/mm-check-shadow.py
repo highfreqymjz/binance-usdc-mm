@@ -47,6 +47,27 @@ def snapshot(path, binary, group):
         return pid, reply["published_ns"], reply["status"], reply["runtime"]
 
 
+def process_config(pid, mode, config_path):
+    process = Path("/proc") / str(pid)
+    command = (process / "cmdline").read_bytes().split(b"\0")
+    config_arg = str(config_path).encode()
+    subcommand = [mode.encode(), b"--config", config_arg]
+    if not any(command[i:i + len(subcommand)] == subcommand for i in range(len(command))):
+        raise ValueError(f"{mode} does not use {config_path}")
+
+
+def learner_identity(unit, binary, config_path):
+    pid = int(subprocess.check_output(
+        ["systemctl", "show", unit, "-p", "MainPID", "--value"], text=True, timeout=5,
+    ))
+    if pid <= 0:
+        raise ValueError("Learner unit has no running process")
+    if not (Path("/proc") / str(pid) / "exe").samefile(binary):
+        raise ValueError("running Learner executable differs from selected release")
+    process_config(pid, "learner", config_path)
+    return pid
+
+
 def counter_delta(first, last):
     keys = first.keys() | last.keys()
     changes = {key: last.get(key, 0) - first.get(key, 0) for key in sorted(keys)}
@@ -137,7 +158,8 @@ def resource_sample(unit):
             "pid": pid, "start_ticks": main["start_ticks"], "cgroup": group,
             "processes": processes,
             "cgroup_memory_bytes": int((cgroup / "memory.current").read_text()),
-            "cpu_max": (cgroup / "cpu.max").read_text().strip(),
+            "cpu_max": ((cgroup / "cpu.max").read_text().strip()
+                        if (cgroup / "cpu.max").exists() else None),
             "cpu_counters": {k: int(cpu[k]) for k in ("usage_usec", "nr_throttled", "throttled_usec") if k in cpu},
         }
         peak = cgroup / "memory.peak"
@@ -207,6 +229,30 @@ def control_evidence(status):
     }
 
 
+def readiness(status, runtime, model_configured):
+    pending = "official read not admitted: public request bootstrap or cooldown pending"
+    if (runtime.get("public_requests_ready") is False
+            or (runtime.get("public_requests_ready") is None
+                and pending in (status.get("authority_faults") or {}).values()
+                and not status["book_valid"])):
+        return "WAITING_REQUEST_WINDOW"
+    if not status["book_valid"] or status.get("missing_public_sources"):
+        return "WAITING_MARKET"
+    if not model_configured:
+        return "MARKET_CONNECTED"
+    if (status.get("model_fault") or status.get("model_unavailable")
+            or status.get("market_degraded") or status.get("model_sha256") is None):
+        return "MODEL_WARMING"
+    eligibility = status.get("control_eligibility") or {}
+    if (status.get("control_continuation_evidence_sha256")
+            and (status.get("control_valid_until_ns") or 0) > status["snapshot_ns"]
+            and all(eligibility.get(name) is True for name in (
+                "statistical_scope_valid", "operating_budget_valid", "model_risk_valid"))
+            and eligibility.get("constraint_infeasible") is False):
+        return "CONTROL_READY"
+    return "MODEL_READY"
+
+
 def decision_evidence(status):
     """The last decision summary the status carried, with its age."""
     decision = status.get("last_decision")
@@ -235,11 +281,16 @@ def main():
                         help="require at least one completed decision in the window")
     parser.add_argument("--require-control", action="store_true",
                         help="require an installed control publication with current local continuation evidence")
+    parser.add_argument("--market-only", action="store_true",
+                        help="require live public market progress, allowing the model to warm up")
+    parser.add_argument("--startup", action="store_true",
+                        help="verify the running release and status socket without requiring market or model readiness")
     parser.add_argument("--seconds", type=int, help="observation window in seconds (default: 20)")
     args = parser.parse_args()
     if args.compare_reports is not None:
         if (args.instance or args.expected_release or args.installed_release or args.compare
-                or args.require_decision or args.require_control or args.seconds is not None):
+                or args.require_decision or args.require_control or args.startup
+                or args.market_only or args.seconds is not None):
             parser.error("--compare-reports takes only the two report paths")
         try:
             previous, current = (json.loads(path.read_text()) for path in args.compare_reports)
@@ -251,6 +302,10 @@ def main():
     seconds = 20 if args.seconds is None else args.seconds
     if not args.instance or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", args.instance) or seconds < 1:
         parser.error("invalid instance or observation window")
+    if args.startup and (args.market_only or args.require_decision or args.require_control):
+        parser.error("--startup cannot be combined with market, decision or control acceptance")
+    if args.market_only and (args.require_decision or args.require_control):
+        parser.error("--market-only cannot be combined with decision or control acceptance")
     release_path = Path("/opt/mm/current")
     if args.installed_release:
         if not re.fullmatch(r"[a-f0-9]{64}", args.installed_release):
@@ -289,6 +344,12 @@ def main():
         if not group.startswith("/") or group == "/":
             raise ValueError("Shadow unit has no running cgroup")
         path = Path("/var/lib/mm") / args.instance / "status.sock"
+        config_path = path.with_name("config.json")
+        config_bytes = config_path.read_bytes()
+        config = json.loads(config_bytes)
+        report["config_file_sha256"] = hashlib.sha256(config_bytes).hexdigest()
+        model_configured = config.get("model_lifecycle") is not None
+        report["model_lifecycle_configured"] = model_configured
         units = (unit, "mm-learner@" + args.instance + ".service")
         resource_start = {name: (resource_sample(name), time.monotonic()) for name in units}
         deadline = time.monotonic() + seconds
@@ -314,18 +375,41 @@ def main():
                 if status.get("control_sha256") is not None:
                     control_hashes.add(status["control_sha256"])
                 if first is None:
+                    process_config(pid, "shadow", config_path)
                     first = (pid, seq, published_ns, runtime)
                     report["first_sequence"] = seq
                     report["first_book"] = [status["book_epoch"], status["book_sequence"]]
+                    report["first_retained_facts"] = status.get("retained_facts")
                 if pid != first[0] or seq < report.get("last_sequence", first[1]):
                     raise RuntimeError("Shadow restarted or sequence went backwards during observation")
                 report.update(pid=pid, last_sequence=seq, book_valid=status["book_valid"],
                               missing_public_sources=status.get("missing_public_sources"),
                               halt_reasons=status.get("halt_reasons"),
                               control=control_evidence(status))
+                report["phase"] = readiness(status, runtime, model_configured)
+                report["request_window"] = {
+                    "ready": runtime.get("public_requests_ready"),
+                    "not_before_ms": runtime.get("public_requests_not_before_ms"),
+                }
+                report["trading_sends"] = runtime.get("trading_sends")
+                report["last_retained_facts"] = status.get("retained_facts")
+                report["retained_wal_bytes"] = runtime.get("retained_wal_bytes")
+                report["log_health"] = {name: runtime.get(name) for name in (
+                    "runlog_dropped_records", "runlog_truncated_diagnostics",
+                    "runlog_persistence_errors")}
+                report["request_diagnostics"] = runtime.get("request_diagnostics")
+                sends = report["trading_sends"]
+                if (not isinstance(sends, dict)
+                        or set(sends) != {"confirmed_responses", "transport_attempts", "transport_failures"}
+                        or any(type(value) is not int or value != 0 for value in sends.values())):
+                    raise RuntimeError("Shadow trading transport counters are missing or nonzero")
                 report["last_book"] = [status["book_epoch"], status["book_sequence"]]
                 report.pop("sample_error", None)
                 last_status = status
+                if args.startup:
+                    if model_configured or config.get("public_learning") is not None:
+                        report["learner_pid"] = learner_identity(units[1], binary, config_path)
+                    break
             except (OSError, ValueError) as error:
                 report.setdefault("first_sample_error", str(error))
                 report["sample_error"] = str(error)
@@ -343,12 +427,32 @@ def main():
             raise ValueError("selected release changed during observation")
         if "sample_error" in report:
             raise ValueError(report["sample_error"])
+        if config_path.read_bytes() != config_bytes:
+            raise ValueError("instance config changed during observation")
+        if args.startup:
+            report["result"] = "process_started"
+            print(json.dumps(report, ensure_ascii=False))
+            return 0
         report["sampled_model_hashes"] = sorted(model_hashes)
         report["sampled_control_hashes"] = sorted(control_hashes)
         if last_publication <= first[2]:
             raise ValueError("no observed status publication advancement")
         report["metrics"] = window_metrics(first[3], runtime, last_publication - first[2], lags)
         metrics = report["metrics"]
+        if runtime.get("retained_wal_bytes") is not None and first[3].get("retained_wal_bytes") is not None:
+            metrics["retained_wal_net_bytes"] = runtime["retained_wal_bytes"] - first[3]["retained_wal_bytes"]
+        for name in ("request_diagnostics", "trading_sends"):
+            if name in runtime and name in first[3]:
+                metrics[name] = counter_delta(first[3][name], runtime[name])
+        if "request_diagnostics" in metrics:
+            metrics["diagnostic_requests_per_second"] = (
+                metrics["request_diagnostics"]["encoded_requests"] / metrics["elapsed_seconds"])
+        if "economic_candidates" in runtime and "economic_candidates" in first[3]:
+            metrics["economic_candidates"] = counter_delta(
+                {"count": first[3]["economic_candidates"]},
+                {"count": runtime["economic_candidates"]},
+            )["count"]
+            metrics["economic_candidates_per_second"] = metrics["economic_candidates"] / metrics["elapsed_seconds"]
         if report["last_sequence"] <= report["first_sequence"]:
             raise ValueError("no observed fact sequence advancement")
         if report["first_book"] == report["last_book"]:
@@ -358,7 +462,8 @@ def main():
         if not report["book_valid"] or report["missing_public_sources"]:
             raise ValueError("public book or source coverage incomplete")
         control = report["control"]
-        if control["model_fault"] or control["model_unavailable"] or control["model_sha256"] is None:
+        if not args.market_only and (
+                control["model_fault"] or control["model_unavailable"] or control["model_sha256"] is None):
             raise ValueError("model unavailable; inspect model fields and the Learner's control-learner.json")
         if args.require_control and not control["control_continuation_evidence_sha256"]:
             raise ValueError("no current local continuation installed; inspect control-learner.json and model_lifecycle.json")

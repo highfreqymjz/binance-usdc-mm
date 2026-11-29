@@ -67,17 +67,18 @@ def require_stopped():
 
 def enabled_instances(template):
     prefix = template + '@'
-    rows = subprocess.run([
-        'systemctl', 'list-unit-files', prefix + '*.service',
-        '--state=enabled', '--no-legend', '--plain', '--no-pager',
-    ], check=True, capture_output=True, text=True).stdout.splitlines()
+    # systemctl list-unit-files may omit enabled instances of a template.
+    # Both packaged templates install links under multi-user.target.wants.
+    wanted = units / 'multi-user.target.wants'
     instances = set()
-    for row in rows:
-        fields = row.split()
-        if fields and fields[0].startswith(prefix) and fields[0].endswith('.service'):
-            instance = fields[0][len(prefix):-len('.service')]
-            if instance:
-                instances.add(instance)
+    for link in wanted.glob(prefix + '*.service'):
+        if not link.is_symlink():
+            continue
+        instance = link.name[len(prefix):-len('.service')]
+        if instance and subprocess.run(
+            ['systemctl', 'is-enabled', '--quiet', link.name], check=False,
+        ).returncode == 0:
+            instances.add(instance)
     return instances
 
 def start_instances(template, instances):
@@ -155,10 +156,8 @@ try:
             sync_dir(prefix)
             subprocess.run(['systemctl', 'daemon-reload'], check=True)
             shadow = enabled_instances('mm-shadow')
-            learners = enabled_instances('mm-learner') & shadow
             start_instances('mm-shadow', shadow)
-            start_instances('mm-learner', learners)
-            print(f'current -> releases/{identity} shadow_active={len(shadow)} learner_active={len(learners)}')
+            print(f'current -> releases/{identity} shadow_active={len(shadow)}')
 except (OSError, ValueError, subprocess.SubprocessError) as error:
     sys.exit(f'mm-release-install: {error}')
 finally:

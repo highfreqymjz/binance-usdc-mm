@@ -11,7 +11,7 @@
 # See deploy/README.md.
 [Unit]
 Description=Shadow Run %i (public data, no account, no orders)
-Wants=network-online.target time-sync.target
+Wants=network-online.target time-sync.target mm-learner@%i.service
 After=network-online.target time-sync.target
 # At most 5 starts in 30 minutes, then the unit stays failed until
 # `systemctl reset-failed`.

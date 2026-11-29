@@ -46,7 +46,7 @@ if os.path.lexists(current):
     if {'abi.json', 'build-provenance.json'} <= data['files'].keys():
         abi = verified('abi.json')
         build = verified('build-provenance.json')
-        if build.get('schema') != 'mm-build-provenance-v2' or build.get('cargo_profile') != 'production':
+        if build.get('schema') != 'mm-build-provenance-v3' or build.get('cargo_profile') != 'release':
             raise SystemExit(0)
         values = [data['rustc'], data['target_triple'], abi['glibc_ceiling'],
                   build['host_triple'], '1' if build['cross_zig'] else '0',
@@ -69,7 +69,7 @@ check_shadow() {
   mkdir -p "$report_dir"
   report_file=$(mktemp "$report_dir/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
   echo "Shadow observation: $report_file" >&2
-  ssh -o BatchMode=yes "$host" "python3 -I - '$instance' --expected-release '$1'" < "$here/mm-check-shadow.py" | tee "$report_file"
+  ssh -o BatchMode=yes "$host" "sudo -n python3 -I - '$instance' --startup --expected-release '$1'" < "$here/mm-check-shadow.py" | tee "$report_file"
 }
 if [[ -z $release ]]; then
   echo "unchanged release=$previous_release source=$previous_commit" >&2

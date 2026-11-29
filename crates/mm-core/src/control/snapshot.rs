@@ -9,7 +9,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 31;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 32;
 
 /// Whole-path command value conditional on its unresolved review outcome.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -62,6 +62,139 @@ pub struct RestingOrderBounds {
     pub disposal: ValueVector,
 }
 
+/// Each rate encloses the original conditional review operator throughout one
+/// time region and the complete inventory and market domain of the evidence.
+/// Frozen-cut residual observations cannot supply this evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalResidualRegion {
+    pub remaining_seconds: Interval,
+    pub original_kernel_evidence_sha256: String,
+    pub residual_per_second: ValueVector,
+}
+
+/// Accumulated error at an exceptional boundary. The evidence covers every
+/// reachable inventory and execution obligation at that boundary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalBoundaryError {
+    pub evidence_sha256: String,
+    pub error: ValueVector,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalFundingError {
+    pub settlement_ns: u64,
+    pub contribution: RenewalBoundaryError,
+}
+
+/// Finite-horizon propagation of original-operator residuals. Numerical
+/// semigroup error remains in InventoryValues. This certificate binds the
+/// final policy and final values after the model error has been applied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalErrorCertificate {
+    pub original_policy_sha256: String,
+    pub inventory_decisions_sha256: String,
+    pub inventory_values_sha256: String,
+    pub market_parameters_sha256: String,
+    pub authorization_sha256: String,
+    pub valuation_cut_sha256: String,
+    pub state_domain_evidence_sha256: String,
+    pub terminal_and_funding_sha256: String,
+    pub operating_end_ns: u64,
+    pub maximum_horizon_seconds: f64,
+    pub inventory_lots: Vec<i64>,
+    /// The terminal region is visited once. Its complete path error includes
+    /// terminal truncation, disposal, residual obligations and terminal data.
+    pub terminal_region_seconds: f64,
+    pub terminal: RenewalBoundaryError,
+    /// Total error over all zero-time changes on the remaining path.
+    pub zero_time: RenewalBoundaryError,
+    pub funding: Vec<RenewalFundingError>,
+    pub regions: Vec<RenewalResidualRegion>,
+}
+
+impl RenewalBoundaryError {
+    fn validate(&self) -> Result<()> {
+        if !is_sha256(&self.evidence_sha256) {
+            return Err("Unknown: renewal boundary lacks original-operator evidence".into());
+        }
+        self.error.validate()
+    }
+}
+
+impl RenewalErrorCertificate {
+    /// Reviews may cross time-region edges, so the global rate enclosure is
+    /// multiplied by the full horizon. Summing region widths would require
+    /// an additional occupation-time argument for crossing reviews.
+    fn cumulative_error(&self, boundary: &InventoryBoundary) -> Result<ValueVector> {
+        if [
+            &self.original_policy_sha256, &self.inventory_decisions_sha256,
+            &self.inventory_values_sha256, &self.market_parameters_sha256,
+            &self.authorization_sha256, &self.valuation_cut_sha256,
+            &self.state_domain_evidence_sha256, &self.terminal_and_funding_sha256,
+        ].into_iter().any(|hash| !is_sha256(hash))
+            || !self.maximum_horizon_seconds.is_finite() || self.maximum_horizon_seconds <= 0.0
+            || !self.terminal_region_seconds.is_finite() || self.terminal_region_seconds < 0.0
+            || self.terminal_region_seconds > self.maximum_horizon_seconds
+            || self.inventory_lots.is_empty()
+            || self.inventory_lots.windows(2).any(|pair| pair[0].checked_add(1) != Some(pair[1]))
+            || self.inventory_lots.iter().any(|lots| boundary.terminal.binary_search_by_key(lots, |state| state.lots).is_err())
+            || self.terminal_and_funding_sha256 != crate::joint::controller::fingerprint(&(
+                "renewal-terminal-and-funding-v1", &boundary.terminal, &boundary.funding,
+            ))?
+        {
+            return Err("Unknown: renewal certificate has inconsistent dependency or inventory coverage".into());
+        }
+        self.terminal.validate()?;
+        self.zero_time.validate()?;
+        let mut rate = ValueVector::zero();
+        let mut remaining = self.terminal_region_seconds;
+        for region in &self.regions {
+            region.remaining_seconds.validate()?;
+            region.residual_per_second.validate()?;
+            if region.remaining_seconds.lower != remaining
+                || region.remaining_seconds.upper <= remaining
+                || region.remaining_seconds.upper > self.maximum_horizon_seconds
+                || !is_sha256(&region.original_kernel_evidence_sha256)
+            {
+                return Err("Unknown: renewal residual regions leave a gap or overlap".into());
+            }
+            remaining = region.remaining_seconds.upper;
+            rate = rate.hull(&region.residual_per_second)?;
+        }
+        if remaining != self.maximum_horizon_seconds || self.funding.len() != boundary.funding.len() {
+            return Err("Unknown: renewal certificate lacks complete time or Funding coverage".into());
+        }
+        let zero = ValueVector::zero();
+        let mut error = rate.scale(Interval::point(self.maximum_horizon_seconds))?
+            .add(&self.terminal.error.hull(&zero)?)?
+            .add(&self.zero_time.error.hull(&zero)?)?;
+        for (proof, cash) in self.funding.iter().zip(&boundary.funding) {
+            proof.contribution.validate()?;
+            if proof.settlement_ns != cash.settlement_ns {
+                return Err("Unknown: renewal certificate changes a Funding boundary".into());
+            }
+            error = error.add(&proof.contribution.error.hull(&zero)?)?;
+        }
+        error.hull(&zero)
+    }
+
+    fn validate_final_reference(&self, values: &InventoryValues, decisions: &[InventoryDecision]) -> Result<()> {
+        if self.inventory_lots.as_slice() != values.lots()
+            || self.inventory_values_sha256 != crate::joint::controller::fingerprint(values)?
+            || self.inventory_decisions_sha256 != crate::joint::controller::fingerprint(&(
+                "renewal-final-inventory-decisions-v1", decisions,
+            ))?
+        {
+            return Err("Unknown: renewal certificate differs from the final inventory values or policy".into());
+        }
+        Ok(())
+    }
+}
+
 /// Qualification of the reference process over its finite operating horizon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,8 +203,7 @@ pub enum ContinuationApproximation {
     /// The error in InventoryBoundary covers renewal waiting-time and state
     /// transition discrepancies over this entire conditional horizon.
     FrozenRenewal {
-        evidence_sha256: String,
-        maximum_horizon_seconds: f64,
+        certificate: Box<RenewalErrorCertificate>,
     },
 }
 
@@ -130,10 +262,14 @@ impl LocalContinuation {
             ContinuationApproximation::ExactSettledFlat if self.maximum_gross_lots != 0 => {
                 return Err("exact flat continuation has nonzero gross support".into());
             }
-            ContinuationApproximation::FrozenRenewal { evidence_sha256, maximum_horizon_seconds }
-                if !is_sha256(evidence_sha256) || !maximum_horizon_seconds.is_finite()
-                    || *maximum_horizon_seconds < self.maximum_remaining_seconds => {
-                return Err("Unknown: renewal finite-horizon approximation lacks applicable error evidence".into());
+            ContinuationApproximation::FrozenRenewal { certificate } => {
+                if certificate.maximum_horizon_seconds != self.maximum_remaining_seconds
+                    || certificate.market_parameters_sha256 != self.market_parameters_sha256
+                    || certificate.operating_end_ns != self.operating_end_ns
+                    || certificate.cumulative_error(&self.inventory_boundary)? != self.inventory_boundary.model_error
+                {
+                    return Err("Unknown: renewal cumulative error differs from the continuation boundary".into());
+                }
             }
             _ => {}
         }
@@ -213,6 +349,21 @@ impl LocalContinuation {
         let reference = self.resting_inventory_reference.as_ref()
             .ok_or("Unknown: order continuation evidence lacks an inventory reference domain")?;
         values.require_reference_envelope(reference)
+    }
+
+    pub(crate) fn validate_solved_policy(
+        &self, original_policy_sha256: &str, values: &InventoryValues, decisions: &[InventoryDecision],
+        work: &mut dyn super::inventory::SolverWork,
+    ) -> Result<()> {
+        if let ContinuationApproximation::FrozenRenewal { certificate } = &self.approximation {
+            if certificate.original_policy_sha256 != original_policy_sha256 {
+                return Err("Unknown: renewal certification requires the final original review policy".into());
+            }
+            values.admit_fingerprint(work)?;
+            work.charge(decisions.len())?;
+            certificate.validate_final_reference(values, decisions)?;
+        }
+        Ok(())
     }
 
     pub fn covers_command_paths(&self, now_ns: u64) -> bool {
@@ -548,6 +699,14 @@ impl ControlSnapshot {
         }
         self.inventory_values.validate(&self.continuation.inventory_boundary, self.continuation.maximum_remaining_seconds)?;
         self.continuation.validate_inventory_reference(&self.inventory_values)?;
+        if let ContinuationApproximation::FrozenRenewal { certificate } = &self.continuation.approximation {
+            if certificate.authorization_sha256 != self.authorization_sha256
+                || certificate.valuation_cut_sha256 != self.valuation_cut_sha256
+            {
+                return Err("Unknown: renewal certificate differs from the snapshot authorization or valuation cut".into());
+            }
+            certificate.validate_final_reference(&self.inventory_values, &self.inventory_decisions)?;
+        }
         if self.inventory_decisions.len() != self.inventory_values.lots().len()
             || self.inventory_decisions.iter().zip(self.inventory_values.lots()).any(|(decision, lots)| {
                 decision.quote().is_some_and(|action| {

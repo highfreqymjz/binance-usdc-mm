@@ -186,6 +186,16 @@ pub struct DecisionSummary {
     pub current: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RetainedFacts {
+    pub orders: usize,
+    pub commands: usize,
+    pub terminal_reports: usize,
+    pub trades: usize,
+    pub cash_events: usize,
+    pub capital_events: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub model_sha256: Option<String>,
@@ -217,6 +227,8 @@ pub struct Status {
     pub equivalent_cash: i128,
     pub marked_wealth: Option<i128>,
     pub missing_fees: usize,
+    #[serde(default)]
+    pub retained_facts: Option<RetainedFacts>,
     pub active_orders: usize,
     pub pending_commands: usize,
     pub unknown_commands: usize,
@@ -337,6 +349,14 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         equivalent_cash: state.ledger.cash_product_atoms,
         marked_wealth,
         missing_fees: state.ledger.missing_fees(),
+        retained_facts: Some(RetainedFacts {
+            orders: state.orders.len(),
+            commands: state.commands.len(),
+            terminal_reports: state.terminal_reports.len(),
+            trades: state.ledger.trade_count(),
+            cash_events: state.ledger.cash_event_count(),
+            capital_events: state.ledger.capital_event_count(),
+        }),
         active_orders: state.active_orders().len(),
         pending_commands: state.pending_commands().count(),
         unknown_commands: state

@@ -21,6 +21,7 @@
 #   sudo useradd --system --gid mm --home-dir /var/lib/mm-learner --shell /usr/sbin/nologin mm-learner
 [Unit]
 Description=Learning Core %i (reads the Trader's WAL; no account, no network, no orders)
+PartOf=mm-shadow@%i.service mm-real@%i.service
 # At most 5 starts in 30 minutes, then the unit stays failed until
 # `systemctl reset-failed`.
 StartLimitIntervalSec=1800
@@ -32,8 +33,8 @@ User=mm-learner
 Group=mm
 EnvironmentFile=/etc/mm/%i.env
 UnsetEnvironment=BINANCE_API_KEY BINANCE_API_SECRET
-Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_LEARNER_POLL_S=30
-ExecStart=/bin/sh -c 'exec "$MM_BIN" --venue "$VENUE" --environment "${ENVIRONMENT:-live}" --symbol "$SYMBOL" learner --config "$MM_STATE_ROOT/%i/config.json" --poll-seconds "$MM_LEARNER_POLL_S"'
+Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm
+ExecStart=/bin/sh -c 'exec "$MM_BIN" --venue "$VENUE" --environment "${ENVIRONMENT:-live}" --symbol "$SYMBOL" learner --config "$MM_STATE_ROOT/%i/config.json"'
 KillMode=control-group
 TimeoutStopSec=30
 # The Trader reclaims sealed WAL segments only after both workers durably
@@ -49,7 +50,6 @@ UMask=0027
 # Check memory.events and the durable learner watermark after pressure.
 Nice=19
 CPUWeight=20
-CPUQuota=80%
 MemoryHigh=512M
 MemoryMax=600M
 OOMPolicy=continue
@@ -81,6 +81,3 @@ SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX
-
-[Install]
-WantedBy=multi-user.target
