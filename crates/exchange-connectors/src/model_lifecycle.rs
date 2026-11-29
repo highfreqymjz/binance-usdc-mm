@@ -636,7 +636,9 @@ impl Lifecycle {
     /// copies. Once a checkpoint is verified, only current copies are needed
     /// here. Retained WAL/checkpoints keep their own historical audit payloads.
     pub(crate) fn reclaim_copies(&self, state: &State) -> Result<u64> {
-        let model = state.model.as_ref().map(|model| model.sha256()).transpose()?;
+        let model = state.model.as_ref().map(|model| {
+            model.sha256().map(|hash| format!("model-{:06}-{hash}.json", state.model_epoch))
+        }).transpose()?;
         let control = state.control.as_ref().map(|control| control.sha256()).transpose()?;
         reclaim_copies(&self.directory, model.as_deref(), control.as_deref())
     }
@@ -645,7 +647,7 @@ impl Lifecycle {
     }
 }
 
-fn reclaim_copies(directory: &Path, model: Option<&str>, control: Option<&str>) -> Result<u64> {
+fn reclaim_copies(directory: &Path, model_file: Option<&str>, control: Option<&str>) -> Result<u64> {
     let mut removed = 0;
     for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
@@ -657,12 +659,12 @@ fn reclaim_copies(directory: &Path, model: Option<&str>, control: Option<&str>) 
         let identity = if let Some(rest) = stem.strip_prefix("model-") {
             rest.split_once('-').filter(|(epoch, _)| {
                 !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit())
-            }).map(|(_, hash)| (hash, model))
+            }).map(|(_, hash)| (hash, name.to_str() == model_file))
         } else {
-            stem.strip_prefix("control-").map(|hash| (hash, control))
+            stem.strip_prefix("control-").map(|hash| (hash, control == Some(hash)))
         };
-        let Some((hash, current)) = identity else { continue };
-        if mm_core::journal::parse_hex(hash).is_some() && current != Some(hash) {
+        let Some((hash, keep)) = identity else { continue };
+        if mm_core::journal::parse_hex(hash).is_some() && !keep {
             std::fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
             removed += 1;
         }
@@ -693,7 +695,10 @@ fn copy_retention_keeps_current_and_ignores_unrecognized_entries() -> Result<()>
         for name in ignored.iter().chain([&current_model, &current_control]) {
             std::fs::write(directory.join(name), b"audit copy").map_err(|error| error.to_string())?;
         }
-        for name in [format!("model-000001-{previous}.json"), format!("control-{previous}.json")] {
+        for name in [
+            format!("model-000001-{previous}.json"), format!("control-{previous}.json"),
+            format!("model-000001-{current}.json"),
+        ] {
             std::fs::write(directory.join(name), b"old copy").map_err(|error| error.to_string())?;
         }
         let subdirectory = directory.join(format!("model-3-{previous}.json"));
@@ -704,8 +709,8 @@ fn copy_retention_keeps_current_and_ignores_unrecognized_entries() -> Result<()>
             std::os::unix::fs::symlink(&current_model, &path).map_err(|error| error.to_string())?;
             path
         };
-        assert_eq!(reclaim_copies(&directory, Some(&current), Some(&current))?, 2);
-        assert_eq!(reclaim_copies(&directory, Some(&current), Some(&current))?, 0);
+        assert_eq!(reclaim_copies(&directory, Some(&current_model), Some(&current))?, 3);
+        assert_eq!(reclaim_copies(&directory, Some(&current_model), Some(&current))?, 0);
         for name in &ignored {
             assert!(directory.join(name).exists());
         }
