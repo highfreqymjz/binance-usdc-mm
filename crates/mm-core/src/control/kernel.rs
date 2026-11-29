@@ -126,6 +126,19 @@ impl StepRow {
             at_deadline: self.event == EventTag::Horizon,
         }
     }
+
+    fn terminal_branch_sha256(&self, context_sha256: &str) -> Result<String> {
+        crate::joint::controller::fingerprint(&(
+            "terminal-command-public-row-v1", context_sha256, self.event, self.aggregate_channel,
+            self.probability, self.review_timing(), self.mark_change_ticks,
+            self.trade_lot_support, self.bid_after_ticks, self.ask_after_ticks,
+        ))
+    }
+}
+
+pub(crate) struct TerminalCommandBranchBounds {
+    pub(crate) public_row_sha256: String,
+    pub(crate) path: super::snapshot::ContinuationLotBounds,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -704,7 +717,7 @@ pub(crate) fn command_inventory_state(
     source_remaining: Interval,
     // One bound per positive-mass public row, in review order, for every
     // deadline in the source-time region.
-    terminal_paths: Option<&[super::snapshot::ContinuationLotBounds]>,
+    terminal_paths: Option<&[TerminalCommandBranchBounds]>,
     fee_rounding_scale: u8,
     lattice: &std::ops::RangeInclusive<i64>,
     disposal: ValueVector,
@@ -813,9 +826,16 @@ pub(crate) fn command_inventory_state(
             (count, std::mem::size_of::<InventoryReviewPath>() + 2 * std::mem::size_of::<usize>()),
         ])?;
         work.charge(count)?;
+        let context_sha256 = crate::joint::controller::fingerprint(&(
+            &continuation.evidence_sha256, input.now_ns, input.inventory_lots,
+            source_remaining, command.operation, &command.previous, requested, &input.orders,
+        ))?;
         let rows = public_rows.zip(bounds).map(|(row, bounds)| {
+            if row.terminal_branch_sha256(&context_sha256)? != bounds.public_row_sha256 {
+                return Err("Unknown: terminal command path differs from its public review row".into());
+            }
             let path = continuation.terminal_truncated_command_path(
-                bounds, other_fee_lots.unsigned_abs(), input.requests,
+                &bounds.path, other_fee_lots.unsigned_abs(), input.requests,
             )?;
             let value = path.evaluate(source_remaining)?;
             Ok(InventoryReviewRow {

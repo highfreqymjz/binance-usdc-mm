@@ -764,7 +764,7 @@ pub(crate) fn inventory_reference_rows(
     review_end_ns: u64,
     deadline_seconds: Interval,
     source_remaining: Interval,
-    terminal_paths: Option<&[super::snapshot::ContinuationLotBounds]>,
+    terminal_paths: Option<&[kernel::TerminalCommandBranchBounds]>,
     waiting_capital: Interval,
     disposal: &ValueVector,
     constraints: Option<&super::reward::OperatingConstraints>,

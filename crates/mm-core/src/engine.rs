@@ -6335,15 +6335,19 @@ impl State {
                 self.check_control_contract(snapshot)?;
                 if !snapshot.covers(*now_ns)
                     || self.control_withdrawn_through_ns.is_some_and(|time| snapshot.published_at_ns <= time)
-                    || self.control.as_ref().is_some_and(|installed| {
-                        let reverify = *cuts_verified && !self.control_cuts_verified
-                            && snapshot.as_ref() == installed.as_ref();
-                        snapshot.published_at_ns < installed.published_at_ns
-                            || (snapshot.published_at_ns == installed.published_at_ns && !reverify)
-                            || !snapshot.evidence_through.covers(&installed.evidence_through)
-                    })
                 {
                     return Err("control snapshot is stale or uncommitted".into());
+                }
+                if let Some(installed) = &self.control {
+                    let same_time = snapshot.published_at_ns == installed.published_at_ns;
+                    let reverify = same_time && *cuts_verified && !self.control_cuts_verified
+                        && snapshot.sha256()? == installed.sha256()?;
+                    if snapshot.published_at_ns < installed.published_at_ns
+                        || (same_time && !reverify)
+                        || !snapshot.evidence_through.covers(&installed.evidence_through)
+                    {
+                        return Err("control snapshot is stale or uncommitted".into());
+                    }
                 }
                 self.control = Some(Arc::from(snapshot.clone()));
                 self.control_cuts_verified = *cuts_verified;
