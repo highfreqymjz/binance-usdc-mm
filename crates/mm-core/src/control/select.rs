@@ -916,12 +916,12 @@ fn supported_reference_post(
         &model.market.features,
         &inputs.features,
     )?;
-    Ok(model.execution.fill_cells.iter().any(|cell| {
-        inputs.now_ns < cell.valid_until_ns
-            && lots <= cell.key.context.quote.remaining_lots
-            && cell.key.context.quote.side == query.quote.side
-            && cell.key.context.reference_imbalance_micros.is_some()
-                == query.reference_imbalance_micros.is_some()
+    let boundaries = kernel::ARRIVAL_BOUNDARIES_NS;
+    Ok((0..=boundaries.len()).any(|arrival_band| {
+        let end_ns = boundaries.get(arrival_band).copied().unwrap_or(u64::MAX);
+        model.execution.fill_cell(super::fill::FillCellKey {
+            context: query, arrival_band, end_ns,
+        }, inputs.now_ns).is_some()
     }))
 }
 
