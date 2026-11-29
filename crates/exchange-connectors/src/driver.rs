@@ -1413,8 +1413,8 @@ impl Driver {
                 }
                 Work::CancelAllVenue { algo }
                     if cfg!(feature = "live-orders")
-                        && !engine.state().commands.keys().any(|id| {
-                            engine.state().safety_sendable(*id, now)
+                        && !engine.state().pending_commands().any(|(id, _)| {
+                            engine.state().safety_sendable(id, now)
                         }) =>
                 {
                     Some(if algo { Kind::CancelAllAlgoOrders } else { Kind::CancelAllOrders })

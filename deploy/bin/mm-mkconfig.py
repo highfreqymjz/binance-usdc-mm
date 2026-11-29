@@ -6,9 +6,11 @@ usage: mm-mkconfig.py --venue binance --symbol SYMBOL [--bin PATH]
                       --server-uncertainty-ms N
                       --exclusive-request-scopes
 
-Demo first install uses --demo-execution-template CONFIG --out DIR with the
-same venue, symbol and runtime options. It reads rules from the Demo environment,
-binds fresh instance paths and writes a config for separate launch authorization.
+Demo first install uses --demo-policy POLICY --out DIR with the same venue,
+symbol and runtime options, an explicit server clock bound, and exclusive
+request scopes. The installer derives the contract's venue fields, request
+budget, runtime and learning configuration for separate launch authorization.
+An existing reviewed --demo-execution-template CONFIG can also be used.
 The runtime fetches public exchangeInfo using the instance network guard.
 
 Units (price_decimals, quantity_decimals, tick, lot) and limits are derived
@@ -408,10 +410,8 @@ def check_operating_authorization(value):
     return dict(value)
 
 
-def initialize_shadow_learning(config, rules, out):
-    """Persist the initial observation and evaluation contracts with config."""
-    learner = os.path.join("/var/lib/mm-learner", os.path.basename(out))
-    origin = time.time_ns()
+def initialize_public_learning(config, rules, learner, origin):
+    """Generate a fresh learning policy from the instance and official rules."""
     tick = rules["units"]["tick"]
     lot = rules["units"]["lot"]
     first_tick = max(1, (rules["min_price"] + tick - 1) // tick)
@@ -442,9 +442,16 @@ def initialize_shadow_learning(config, rules, out):
         "holdout_fraction": 0.25,
         "memory_residual_confidence": 0.99,
     }
+
+
+def initialize_shadow_learning(config, rules, out):
+    origin = time.time_ns()
+    learner = os.path.join("/var/lib/mm-learner", os.path.basename(out))
+    initialize_public_learning(config, rules, learner, origin)
     # A finite numerical evaluation window in this credential-free mode only.
-    core["mandate"]["expires_ns"] = origin + 86_400_000_000_000
-    core["mandate"]["provenance"] += "; automatic 24h public Shadow evaluation; no send authority"
+    mandate = config["core"]["mandate"]
+    mandate["expires_ns"] = origin + 86_400_000_000_000
+    mandate["provenance"] += "; automatic 24h public Shadow evaluation; no send authority"
 
 
 def public_only(c, where):
@@ -579,34 +586,93 @@ def publish_config(directory, config, replace, binary, venue, environment, symbo
         os.close(fd)
 
 
+def demo_initial_config(policy, args, rules, multiplier, band, market_rules, directory):
+    required = {"deployment", "account", "account_policy", "maintenance", "money_decimals",
+                "quantity_decimals", "exit_reserve_numerator", "exit_reserve_denominator",
+                "capabilities", "mandate", "account_inception_ms", "mode"}
+    if not isinstance(policy, dict) or not required <= policy.keys() or policy.keys() - required - {"fee_schedule"}:
+        raise Refused("Demo policy requires " + ", ".join(sorted(required)) + "; optional fee_schedule")
+    for field in ("deployment", "account"):
+        if not isinstance(policy[field], str) or not policy[field].strip():
+            raise Refused(f"Demo {field} must be explicitly identified")
+    mandate = policy["mandate"]
+    mode = policy["mode"]
+    if not isinstance(mandate, dict):
+        raise Refused("Demo mandate must be a reviewed risk scope")
+    if mode == "diagnostic":
+        if mandate.get("operating") is not None or mandate.get("identification") is None:
+            raise Refused("Demo diagnostic mode requires identification authorization and no operating mandate")
+    elif mode == "economic":
+        if mandate.get("operating") is None:
+            raise Refused("Demo economic mode requires an operating mandate")
+    else:
+        raise Refused("Demo mode must be diagnostic or economic")
+    units = rules["units"]
+    money = policy["money_decimals"]
+    if (type(money) is not int
+            or not units["price_decimals"] + units["quantity_decimals"] <= money <= 18
+            or type(policy["quantity_decimals"]) is not int
+            or policy["quantity_decimals"] != units["quantity_decimals"]):
+        raise Refused("Demo mandate and maintenance must use reviewed money and quantity atom scales")
+    inception = policy["account_inception_ms"]
+    if type(inception) is not int or not 0 < inception < time.time_ns() // 1_000_000:
+        raise Refused("Demo account inception must be an explicit earlier exchange time in milliseconds")
+
+    contract = {key: policy[key] for key in ("money_decimals", "account_policy", "maintenance",
+                                            "exit_reserve_numerator", "exit_reserve_denominator", "capabilities")}
+    contract.update(
+        identity={"venue": args.venue, "instrument": args.symbol, "account": policy["account"],
+                  "settlement_currency": "USDC", "rules_version": 1, "model_version": 1, "mandate_version": 1},
+        limits=dict(rules, version=1),
+        market_limits=dict(market_rules, version=1) if market_rules is not None else None,
+        multiplier_numerator=multiplier[0], multiplier_denominator=multiplier[1],
+        fee_schedule=policy.get("fee_schedule"),
+    )
+    if band is not None:
+        contract["price_band"] = band
+    # Local defaults for one BTCUSDC instance. The runtime checks request
+    # loads against the observed venue windows and refuses incompatible timing.
+    timeout = 300
+    configured_requests = {
+        "budget": {
+            "version": 1, "limits": {"ws-connect-local": {"window_ms": 60_000, "capacity": 30},
+                                     "ws-message-local": {"window_ms": 1_000, "capacity": 32}},
+            "token_buckets": {}, "token_states": {}, "last_serial": 0, "protected": {},
+            "usage": {}, "reservations": {}, "latest_server_lower_ms": 0, "blocked_until_ms": 0,
+            "throttle": {}, "throttle_streak": 0, "maximum_reservations": 128, "maximum_windows": 8,
+        },
+        "command_costs": {"ws_connect": {"ws-connect-local": 1}, "ws_message": {"ws-message-local": 1}},
+    }
+    return {
+        "private": True, "timeout_ms": timeout, "ping_interval_ms": 250, "silence_timeout_ms": 1_500,
+        "reconnects": 8, "maximum_record_bytes": 32 << 20, "core_wal_segment_bytes": 128 << 20,
+        "binding": {"venue": args.venue, "environment": "demo", "deployment": policy["deployment"],
+                    "contract": contract},
+        "core": {"contract": contract, "mandate": mandate, "maximum_orders": 8,
+                 "maximum_commands": 32, "maximum_book_levels": 4_096,
+                 "maximum_frame_facts": 8_192, "maximum_sources": 64, "requests": configured_requests,
+                 "safety_policy": {"provenance": "demo-first-install", "health_ttl_ms": 5_000,
+                                   "countdown_ms": 30_000, "delivery_budget_ms": 1_000}},
+        "execution": {"owner": "demo-" + os.path.basename(directory), "clock_epoch": policy["deployment"],
+                      "lease_ms": 2_000, "maximum_admission_ms": 350,
+                      "recovery": {"inception_ms": inception, "retained_since_ms": inception,
+                                   "maximum_pages": 32, "refresh_ms": 2_500, "health_ttl_ms": 5_000,
+                                   "maximum_cycle_ms": 650, "light": {"full_refresh_ms": 120_000,
+                                       "full_spacing_ms": 60_000, "full_valid_ms": 180_000,
+                                       "commission_refresh_ms": 300_000}}},
+    }
+
+
 def prepare_demo(args, directory):
-    if args.policy or args.replace or args.server_uncertainty_ms is not None or args.exclusive_request_scopes:
-        raise Refused("Demo uses the reviewed execution template's private timing and request policy")
+    if args.policy or args.replace:
+        raise Refused("Demo first installation cannot use the Live Shadow policy or replace an instance")
+    if args.demo_policy:
+        if not args.exclusive_request_scopes or args.server_uncertainty_ms is None:
+            raise Refused("Demo policy installation requires --server-uncertainty-ms and --exclusive-request-scopes")
+    elif args.server_uncertainty_ms is not None or args.exclusive_request_scopes:
+        raise Refused("Demo template installation uses the reviewed template's timing and request scopes")
     if os.listdir(directory):
         raise Refused("Demo installation requires an empty instance directory")
-    with open(args.demo_execution_template) as source:
-        config = json.load(source)
-    binding = config["binding"]
-    identity = binding["contract"]["identity"]
-    if (binding["venue"], binding["environment"], identity["instrument"]) != (args.venue, "demo", args.symbol):
-        raise Refused("Demo requires an explicitly scoped Demo execution template")
-    if binding["contract"] != config["core"]["contract"]:
-        raise Refused("template binding and Core contracts differ")
-
-    body, digest = read_instruments(args.bin, args.venue, "demo", args.symbol, directory)
-    rules, (num, den), limits, band, market_rules = binance(body, args.symbol)
-    check_rules(rules)
-    # Amounts in an execution mandate already refer to reviewed atoms. A
-    # difference in exchange units or limits requires a new reviewed template.
-    contract = config["core"]["contract"]
-    version = contract["limits"]["version"]
-    if (contract["limits"] != dict(rules, version=version)
-            or contract.get("market_limits") != (dict(market_rules, version=version) if market_rules is not None else None)
-            or contract.get("price_band") != band
-            or (contract["multiplier_numerator"], contract["multiplier_denominator"]) != (num, den)):
-        raise Refused("reviewed Demo contract differs from Demo exchangeInfo")
-    rebuild_request_limits(config["core"]["requests"], limits)
-
     instance = os.path.basename(directory)
     learner = os.path.join("/var/lib/mm-learner", instance)
     if any(os.path.realpath(path) != path for path in (directory, learner)):
@@ -615,14 +681,46 @@ def prepare_demo(args, directory):
         raise Refused("Demo Trader and Learner directories must be disjoint")
     if os.path.exists(learner) and os.listdir(learner):
         raise Refused("Demo installation requires a fresh Learner directory")
-    config["model_lifecycle"]["learner_directory"] = learner
-    config["model_lifecycle"].pop("directory", None)
-    config["public_learning"]["directory"] = os.path.join(learner, "public")
+    with open(args.demo_policy or args.demo_execution_template) as source:
+        supplied = json.load(source)
+    body, digest = read_instruments(args.bin, args.venue, "demo", args.symbol, directory)
+    rules, (num, den), limits, band, market_rules = binance(body, args.symbol)
+    check_rules(rules)
+    if args.demo_policy:
+        config = demo_initial_config(supplied, args, rules, (num, den), band, market_rules, directory)
+    else:
+        config = supplied
+        binding = config["binding"]
+        identity = binding["contract"]["identity"]
+        if (binding["venue"], binding["environment"], identity["instrument"]) != (args.venue, "demo", args.symbol):
+            raise Refused("Demo requires an explicitly scoped Demo execution template")
+        if binding["contract"] != config["core"]["contract"]:
+            raise Refused("template binding and Core contracts differ")
+        # Monetary and quantity atoms in an existing template are reviewed.
+        contract = config["core"]["contract"]
+        version = contract["limits"]["version"]
+        if (contract["limits"] != dict(rules, version=version)
+                or contract.get("market_limits") != (dict(market_rules, version=version) if market_rules is not None else None)
+                or contract.get("price_band") != band
+                or (contract["multiplier_numerator"], contract["multiplier_denominator"]) != (num, den)):
+            raise Refused("reviewed Demo contract differs from Demo exchangeInfo")
+    rebuild_request_limits(config["core"]["requests"], limits)
+    if args.demo_policy:
+        config["execution"].update(public_request_policy(
+            config["core"]["requests"]["budget"]["limits"],
+            config["timeout_ms"], args.server_uncertainty_ms))
+
+    initialize_public_learning(config, rules, learner, time.time_ns())
+    check_learning_contract(config["model_lifecycle"], config["public_learning"])
+    timeout = config["timeout_ms"]
+    refresh = max(60_000, timeout)
+    if config.get("official_rules") is None:
+        config["official_rules"] = official_rules_policy(refresh, refresh + 8 * timeout, timeout)
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
         config[field] = os.path.join(directory, filename)
     config["execution"]["authority"] = os.path.join(directory, "authority.json")
-    config["runlog"]["directory"] = os.path.join(directory, "runlog")
+    config["runlog"] = dict(config.get("runlog") or {}, directory=os.path.join(directory, "runlog"))
     if config.get("storage_budget") is not None:
         config["storage_budget"]["directory"] = directory
     if config.get("alerts") is not None:
@@ -630,7 +728,8 @@ def prepare_demo(args, directory):
 
     publish_config(directory, config, False, args.bin, args.venue, "demo", args.symbol, execution=True)
     return {"config": os.path.join(directory, "config.json"), "venue": args.venue,
-            "environment": "demo", "symbol": args.symbol, "instruments_sha256": digest}
+            "environment": "demo", "symbol": args.symbol, "instruments_sha256": digest,
+            "mode": "economic" if config["core"]["mandate"].get("operating") is not None else "diagnostic"}
 
 
 def main(argv=None):
@@ -639,7 +738,9 @@ def main(argv=None):
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--demo-execution-template", help="reviewed full Demo execution config for a new instance")
+    demo = ap.add_mutually_exclusive_group()
+    demo.add_argument("--demo-policy", help="reviewed Demo account, accounting and risk policy")
+    demo.add_argument("--demo-execution-template", help="reviewed Demo execution configuration; public learning and state paths are generated")
     ap.add_argument("--policy", help="operating and resource policy for first installation")
     ap.add_argument("--replace", action="store_true", help="overwrite an existing DIR/config.json")
     ap.add_argument("--server-uncertainty-ms", type=int,
@@ -650,7 +751,7 @@ def main(argv=None):
     try:
         target = os.path.join(os.path.abspath(a.out), "config.json")
         out = os.path.abspath(a.out)
-        if a.demo_execution_template:
+        if a.demo_policy or a.demo_execution_template:
             os.makedirs(out, mode=0o750, exist_ok=True)
             print(json.dumps(prepare_demo(a, out), indent=1))
             return 0

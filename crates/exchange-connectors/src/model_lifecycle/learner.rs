@@ -194,12 +194,36 @@ fn read_publication(path: &Path) -> Result<Option<Publication>> {
 type Bookmark = (u64, [u8; 32], mm_core::journal::ReadPosition);
 const RETENTION_LOCK: &str = "wal-retention.lock";
 
-pub(super) fn acknowledge(
-    directory: &Path,
-    contract: &str,
-    bookmark: Option<Bookmark>,
-    floor: Option<u64>,
+pub(super) fn authenticate_consumer_checkpoint(
+    config: &ConfigFile,
+    position: Option<&(u64, [u8; 32], Arc<State>)>,
+    bookmark: Option<mm_core::journal::ReadPosition>,
 ) -> Result<()> {
+    let Some((sequence, hash, state)) = position else {
+        return if bookmark.is_none() {
+            Ok(())
+        } else {
+            Err("learner checkpoint has a WAL bookmark without state".into())
+        };
+    };
+    let bookmark = bookmark.ok_or("learner checkpoint lacks its WAL bookmark")?;
+    let cut = CoreWatermark::read(config)?.ok_or("learner checkpoint has no committed Core watermark")?;
+    if *sequence > cut.sequence
+        || (*sequence == cut.sequence && mm_core::journal::hex(hash) != cut.chain_hash)
+    {
+        return Err("learner checkpoint disagrees with the committed Core cut".into());
+    }
+    config.binding.check_state(state)?;
+    mm_core::journal::Journal::reader_after_position(
+        &config.core_wal,
+        config.maximum_record_bytes,
+        bookmark,
+        (*sequence, *hash),
+    )?;
+    Ok(())
+}
+
+fn lock_retention(directory: &Path) -> Result<fs::File> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -210,7 +234,76 @@ pub(super) fn acknowledge(
         .map_err(|error| format!("learner retention lock: {error}"))?;
     lock.lock()
         .map_err(|error| format!("learner retention lock: {error}"))?;
+    Ok(lock)
+}
+
+fn open_retention_lock(directory: &Path) -> Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join(RETENTION_LOCK))
+        .map_err(|error| format!("learner retention lock: {error}"))
+}
+
+pub(super) fn try_read_retention(directory: &Path) -> Result<fs::File> {
+    let lock = open_retention_lock(directory)?;
+    lock.try_lock_shared()
+        .map_err(|error| format!("learner retention lock: {error}"))?;
+    Ok(lock)
+}
+
+fn acknowledge(
+    directory: &Path,
+    contract: &str,
+    bookmark: Option<Bookmark>,
+    floor: Option<u64>,
+) -> Result<()> {
+    acknowledge_after(directory, contract, bookmark, floor, || Ok(()))
+}
+
+pub(super) fn acknowledge_after(
+    directory: &Path,
+    contract: &str,
+    bookmark: Option<Bookmark>,
+    floor: Option<u64>,
+    publish_release: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let _lock = lock_retention(directory)?;
+    publish_release()?;
     publish(&directory.join(RETENTION), &(contract, bookmark, floor))
+}
+
+impl Publication {
+    fn retention_floor(&self, state: &State) -> Option<u64> {
+        let market = &self.model.market;
+        let scored = market.qualification.as_ref().map(|proof| &proof.scored_through);
+        let received = state.has_market_cut_receipt(
+            (market.trained_through.sequence, &market.trained_through.chain_sha256),
+            scored.map(|cut| (cut.sequence, cut.chain_sha256.as_str())),
+        );
+        mm_core::engine::model_publication_cuts(&self.model).into_iter()
+            .chain(self.snapshot.iter().flat_map(mm_core::engine::snapshot_publication_cuts))
+            .filter(|cut| !received || (*cut != &market.trained_through && Some(*cut) != scored))
+            .map(|cut| cut.sequence)
+            .min()
+    }
+
+    fn release(&self, directory: &Path, contract: &str, state: &State) -> Result<()> {
+        let _lock = lock_retention(directory)?;
+        let path = directory.join(RETENTION);
+        let saved = read::<(String, Option<Bookmark>, Option<u64>)>(&path)?;
+        if saved.as_ref().is_some_and(|(identity, _, _)| identity != contract) {
+            return Err("different control learner retention contract".into());
+        }
+        let (bookmark, floor) = saved.map_or((None, None), |(_, bookmark, floor)| (bookmark, floor));
+        let protected_floor = floor.into_iter().chain(self.retention_floor(state)).min();
+        if protected_floor != floor {
+            // Protect both releases before the published name changes.
+            // The next durable checkpoint advances the acknowledgement.
+            publish(&path, &(contract, bookmark, protected_floor))?;
+        }
+        publish_control(&directory.join(PUBLICATION_FILE), self, MAX_BUNDLE_BYTES)
+    }
 }
 
 #[cfg(test)]
@@ -282,11 +375,7 @@ pub(crate) fn try_lock_retention(config: &ConfigFile) -> Result<Vec<fs::File>> {
         .into_iter()
         .flatten()
         .map(|directory| {
-            let lock = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(directory.join(RETENTION_LOCK))
-                .map_err(|error| format!("learner retention lock: {error}"))?;
+            let lock = open_retention_lock(directory)?;
             lock.try_lock()
                 .map_err(|error| format!("learner retention lock: {error}"))?;
             Ok(lock)
@@ -294,7 +383,10 @@ pub(crate) fn try_lock_retention(config: &ConfigFile) -> Result<Vec<fs::File>> {
         .collect()
 }
 
-pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWatermarks> {
+pub(crate) fn retention_watermarks(
+    config: &ConfigFile,
+    durable_through: u64,
+) -> Result<RetentionWatermarks> {
     let mut watermarks = RetentionWatermarks::default();
     if let Some(public) = &config.public_learning {
         watermarks.public_learner = Some(0);
@@ -309,6 +401,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
                 config.maximum_record_bytes,
                 pos,
                 (sequence, hash),
+                durable_through,
             )?;
             watermarks.public_learner =
                 Some(sequence.min(floor.unwrap_or(sequence)).saturating_sub(1));
@@ -329,6 +422,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
             config.maximum_record_bytes,
             pos,
             (sequence, hash),
+            durable_through,
         )?;
         watermarks.control_learner = Some(sequence.min(floor.unwrap_or(sequence)).saturating_sub(1));
     }
@@ -406,25 +500,27 @@ impl MarketStatistics {
 
 // The existing command-effect family spends 2.5% across its cells,
 // outcomes and two tails. Use the same nominal budget per touch regime.
-const COVERAGE_MISSES: f64 = 0.025;
+const INVERSE_COVERAGE_MISSES: f64 = 40.0;
 
-fn touch_log_threshold(count: u64) -> f64 {
-    let n = count as f64;
+fn touch_log_threshold(count: u64) -> Result<Interval> {
+    let count = i128::from(count);
     // Four touch estimands, two tails each, and telescoping count weights
     // 1 / ((n + 1)(n + 2)). The weights sum to one over all looks.
-    (8.0 / COVERAGE_MISSES).ln() + (n + 1.0).ln() + (n + 2.0).ln()
+    Interval::point(8.0 * INVERSE_COVERAGE_MISSES).ln()?
+        .add(Interval::from_integer(count + 1).ln()?)?
+        .add(Interval::from_integer(count + 2).ln()?)
 }
 
 fn touch_rate(count: u64, exposure_seconds: f64) -> Result<Interval> {
-    let n = count as f64;
-    let limit = touch_log_threshold(count);
-    let deviation = (2.0 * n * limit).sqrt();
+    let n = Interval::from_integer(i128::from(count));
+    let limit = touch_log_threshold(count)?;
+    let deviation = n.scale(2.0)?.mul(limit)?.sqrt()?;
     // Invert the counting-process exponential bound. The Poisson
     // divergence is at least (n - a)^2 / (2 max(n, a)), for compensator a.
-    Interval::new(
-        ((n - deviation) / exposure_seconds).next_down().max(0.0),
-        ((n + deviation + 2.0 * limit) / exposure_seconds).next_up(),
-    )
+    let exposure = Interval::point(exposure_seconds);
+    let lower = n.sub(deviation)?.div_positive(exposure)?.lower.max(0.0);
+    let upper = n.add(deviation)?.add(limit.scale(2.0)?)?.div_positive(exposure)?.upper;
+    Interval::new(lower, upper)
 }
 
 fn touch_direction(up: u64, total: u64) -> Result<Interval> {
@@ -434,13 +530,10 @@ fn touch_direction(up: u64, total: u64) -> Result<Interval> {
     if total == 0 {
         return Interval::new(0.0, 1.0);
     }
-    let n = total as f64;
-    let point = up as f64 / n;
-    let margin = (touch_log_threshold(total) / (2.0 * n)).sqrt();
-    Interval::new(
-        (point - margin).next_down().max(0.0),
-        (point + margin).next_up().min(1.0),
-    )
+    let n = Interval::from_integer(i128::from(total));
+    let fraction = Interval::from_integer(i128::from(up)).div_positive(n)?;
+    let margin = touch_log_threshold(total)?.div_positive(n.scale(2.0)?)?.sqrt()?.upper;
+    fraction.add(Interval::new(-margin, margin)?)?.probability()
 }
 
 // ---------------------------------------------------------------- execution statistics
@@ -842,6 +935,9 @@ struct TerminalDisposalObservation {
     opening_wealth_18: Option<i128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cutoff: Option<TerminalCutoff>,
+    cutoff_cash_flows: Option<TerminalCashFlows>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cutoff_request_attempts: Option<u64>,
     /// Durable attempts from the operating end through closing reconciliation.
     #[serde(deserialize_with = "Option::deserialize")]
     disposal_request_attempts: Option<u64>,
@@ -850,6 +946,90 @@ struct TerminalDisposalObservation {
     execution_settled_ns: Option<u64>,
     fees_reconciled_ns: Option<u64>,
     closing_trading_cash_18: Option<i128>,
+}
+
+/// Exact booking attribution from the opening record through the disposal cutoff.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalCashFlows {
+    opening_trading_cash_18: i128,
+    net_fill_atoms: i128,
+    gross_trade_cash_18: i128,
+    booked_fees_18: i128,
+    funding_18: i128,
+    other_trading_cash_18: i128,
+}
+
+impl TerminalCashFlows {
+    fn start(state: &State) -> Option<Self> {
+        let (opening_trading_cash_18, _) = state.ledger
+            .exact_trading_cash_ratio(state.config.contract.money_decimals).ok()?;
+        Some(Self {
+            opening_trading_cash_18,
+            net_fill_atoms: 0,
+            gross_trade_cash_18: 0,
+            booked_fees_18: 0,
+            funding_18: 0,
+            other_trading_cash_18: 0,
+        })
+    }
+
+    fn advance(mut self, before: &State, after: &State) -> Option<Self> {
+        let contract = &after.config.contract;
+        if &before.config.contract != contract {
+            return None;
+        }
+        let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)?;
+        let factor = 10i128.pow(u32::from(scale));
+        let mut net_fill = 0i128;
+        for (prior, trade) in before.ledger.trade_changes(&after.ledger) {
+            if prior.is_none() {
+                let signed = i128::from(trade.quantity).checked_mul(i128::from(trade.side))?;
+                net_fill = net_fill.checked_add(signed)?;
+                let gross = contract.notional(trade.price, trade.quantity).ok()?
+                    .checked_mul(factor)?.checked_mul(i128::from(trade.side))?;
+                self.gross_trade_cash_18 = self.gross_trade_cash_18.checked_sub(gross)?;
+            }
+            if prior.is_none_or(|trade| trade.fee.is_none()) && let Some(fee) = trade.fee {
+                let fee = fee.checked_mul(factor)?.checked_add(trade.fee_residual)?;
+                self.booked_fees_18 = self.booked_fees_18.checked_add(fee)?;
+            }
+        }
+        if net_fill != i128::from(after.ledger.position) - i128::from(before.ledger.position) {
+            return None;
+        }
+        self.net_fill_atoms = self.net_fill_atoms.checked_add(net_fill)?;
+        for id in before.ledger.new_cash_ids(&after.ledger) {
+            let (atoms, residual, capital) = after.ledger.recorded_cash(id)?;
+            if capital {
+                continue;
+            }
+            let amount = atoms.checked_mul(factor)?.checked_add(residual)?;
+            let total = if mm_core::input::is_funding_cash_identity(id) {
+                &mut self.funding_18
+            } else {
+                &mut self.other_trading_cash_18
+            };
+            *total = total.checked_add(amount)?;
+        }
+        Some(self)
+    }
+
+    fn matches(self, closing_cash_18: i128, position_delta: i128) -> bool {
+        self.net_fill_atoms == position_delta
+            && self.opening_trading_cash_18.checked_add(self.gross_trade_cash_18)
+                .and_then(|cash| cash.checked_sub(self.booked_fees_18))
+                .and_then(|cash| cash.checked_add(self.funding_18))
+                .and_then(|cash| cash.checked_add(self.other_trading_cash_18)) == Some(closing_cash_18)
+    }
+
+    fn marked_inventory_change(
+        self, opening_wealth_18: i128, closing_wealth_18: i128, closing_cash_18: i128,
+    ) -> Option<i128> {
+        let opening_inventory_18 = opening_wealth_18.checked_sub(self.opening_trading_cash_18)?;
+        let closing_inventory_18 = closing_wealth_18.checked_sub(closing_cash_18)?;
+        closing_inventory_18.checked_sub(opening_inventory_18)
+    }
 }
 
 /// Real reduce-only attempts within the authorized terminal evaluation window.
@@ -1192,6 +1372,11 @@ enum TerminalCutoffStatus<'a> {
         mark_receive_ns: Option<u64>,
         marked_trading_wealth_18: Option<i128>,
         marked_change_from_opening_18: Option<i128>,
+        cash_flows: Option<&'a TerminalCashFlows>,
+        marked_inventory_change_18: Option<i128>,
+        execution_settled: Option<bool>,
+        request_attempts: Option<u64>,
+        settled_cash_change_from_opening_18: Option<i128>,
     },
 }
 
@@ -1280,27 +1465,82 @@ impl TerminalDisposalObservation {
             reductions: self.reductions.as_ref().map(TerminalReductions::status),
             execution_settled_ns: self.execution_settled_ns,
             disposal_cutoff_ns,
-            cutoff: disposal_cutoff_ns.map(|_| match &self.cutoff {
+            cutoff: disposal_cutoff_ns.map(|disposal_cutoff_ns| match &self.cutoff {
                 None => TerminalCutoffStatus::Pending,
                 Some(TerminalCutoff::Censored) => TerminalCutoffStatus::Censored,
                 Some(TerminalCutoff::Observed {
                     through, cut_ns, position_atoms, position_confirmed, missing_fees, portfolio,
                     booked_trading_cash_18, mark_receive_ns, marked_trading_wealth_18,
                     marked_change_from_opening_18,
-                }) => TerminalCutoffStatus::Observed {
-                    through,
-                    cut_ns: *cut_ns,
-                    position_atoms: *position_atoms,
-                    position_confirmed: *position_confirmed,
-                    missing_fees: *missing_fees,
-                    active_orders: portfolio.active_orders.len(),
-                    pending_commands: portfolio.pending_commands.len(),
-                    unsettled_reports: portfolio.unsettled_reports.len(),
-                    booked_trading_cash_18: *booked_trading_cash_18,
-                    mark_receive_ns: *mark_receive_ns,
-                    marked_trading_wealth_18: *marked_trading_wealth_18,
-                    marked_change_from_opening_18: *marked_change_from_opening_18,
-                },
+                }) => {
+                    let cash_flows = self.cutoff_cash_flows.as_ref().filter(|flows| {
+                        // A quiet interval can leave the last committed frame
+                        // before T even though it is valid through the cutoff.
+                        disposal_cutoff_ns >= self.operating_end_ns
+                            && *cut_ns >= self.opening_cut_ns
+                            && *cut_ns <= disposal_cutoff_ns
+                            && self.opening_through.as_ref().is_some_and(|opening| through.covers(opening))
+                            && booked_trading_cash_18.is_some_and(|cash| flows.matches(
+                                cash, i128::from(*position_atoms) - i128::from(self.opening_position_atoms),
+                            ))
+                    });
+                    let marked_inventory_change_18 = (|| {
+                        let (_, _, state) = cut?;
+                        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+                        let flows = cash_flows?;
+                        let closing_cash = (*booked_trading_cash_18)?;
+                        let inventory_change = flows.marked_inventory_change(
+                            self.qualified_opening_wealth(maximum_age_ns)?,
+                            (*marked_trading_wealth_18)?, closing_cash,
+                        )?;
+                        let cash_change = closing_cash.checked_sub(flows.opening_trading_cash_18)?;
+                        (cash_change.checked_add(inventory_change)? == (*marked_change_from_opening_18)?)
+                            .then_some(inventory_change)
+                    })();
+                    let has_obligations = !portfolio.active_orders.is_empty()
+                        || !portfolio.pending_commands.is_empty() || !portfolio.unsettled_reports.is_empty();
+                    let execution_settled = if has_obligations {
+                        Some(false)
+                    } else {
+                        position_confirmed.then_some(*position_atoms == 0)
+                    };
+                    let settled_cash_change_from_opening_18 = (|| {
+                        if execution_settled != Some(true) || *missing_fees != 0 {
+                            return None;
+                        }
+                        let (_, _, state) = cut?;
+                        let completed_ns = self.fees_reconciled_ns?;
+                        let closing = self.committed_closing(state, completed_ns)?;
+                        let anchor = closing.wal_anchor.as_ref()?;
+                        if completed_ns > disposal_cutoff_ns || anchor.sequence > through.sequence
+                            || (anchor.sequence == through.sequence && anchor.chain_sha256 != through.chain_sha256)
+                            || Some(closing.trading_cash_18) != *booked_trading_cash_18
+                        {
+                            return None;
+                        }
+                        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+                        closing.trading_cash_18.checked_sub(self.qualified_opening_wealth(maximum_age_ns)?)
+                    })();
+                    TerminalCutoffStatus::Observed {
+                        through,
+                        cut_ns: *cut_ns,
+                        position_atoms: *position_atoms,
+                        position_confirmed: *position_confirmed,
+                        missing_fees: *missing_fees,
+                        active_orders: portfolio.active_orders.len(),
+                        pending_commands: portfolio.pending_commands.len(),
+                        unsettled_reports: portfolio.unsettled_reports.len(),
+                        booked_trading_cash_18: *booked_trading_cash_18,
+                        mark_receive_ns: *mark_receive_ns,
+                        marked_trading_wealth_18: *marked_trading_wealth_18,
+                        marked_change_from_opening_18: *marked_change_from_opening_18,
+                        cash_flows,
+                        marked_inventory_change_18,
+                        execution_settled,
+                        request_attempts: self.cutoff_request_attempts,
+                        settled_cash_change_from_opening_18,
+                    }
+                }
             }),
             closing_reconciliation: cut.and_then(|(sequence, hash, state)| {
                 let completed_ns = self.fees_reconciled_ns?;
@@ -1433,6 +1673,8 @@ impl TerminalDisposalObservation {
                 }
                 if after.config.mandate.disposal_cutoff_ns.is_some() && record.cutoff.is_none() {
                     record.cutoff = Some(TerminalCutoff::Censored);
+                    record.cutoff_cash_flows = None;
+                    record.cutoff_request_attempts = None;
                 }
             }
             return;
@@ -1467,6 +1709,9 @@ impl TerminalDisposalObservation {
                     state, Self::position_confirmed_at(state, end), mark,
                 )),
                 cutoff: None,
+                cutoff_cash_flows: opening.zip(after.config.mandate.disposal_cutoff_ns)
+                    .and_then(|(state, _)| TerminalCashFlows::start(state)),
+                cutoff_request_attempts: opening.zip(after.config.mandate.disposal_cutoff_ns).map(|_| 0),
                 disposal_request_attempts: opening.map(|_| 0),
                 reductions: opening.and_then(TerminalReductions::new),
                 interrupted: opening.is_none(),
@@ -1486,6 +1731,8 @@ impl TerminalDisposalObservation {
             }
             if record.cutoff.is_none() {
                 record.cutoff = Some(TerminalCutoff::Censored);
+                record.cutoff_cash_flows = None;
+                record.cutoff_request_attempts = None;
             }
             return;
         }
@@ -1499,6 +1746,8 @@ impl TerminalDisposalObservation {
         {
             if discontinuity || !chain_contiguous || record.interrupted {
                 record.cutoff = Some(TerminalCutoff::Censored);
+                record.cutoff_cash_flows = None;
+                record.cutoff_request_attempts = None;
             } else if after.clock_ns > cutoff_ns {
                 // Wait until the clock passes T_g so all frames at exactly T_g
                 // are included. The crossing frame belongs to later observation.
@@ -1511,8 +1760,19 @@ impl TerminalDisposalObservation {
                     {
                         record.capture_cutoff(previous_sequence, previous_hash, before, cutoff_ns)
                     }
-                    _ => TerminalCutoff::Censored,
+                    _ => {
+                        record.cutoff_cash_flows = None;
+                        record.cutoff_request_attempts = None;
+                        TerminalCutoff::Censored
+                    }
                 });
+            } else {
+                record.cutoff_cash_flows = record.cutoff_cash_flows
+                    .and_then(|flows| flows.advance(before, after));
+                if matches!(event, Event::Attempt { .. }) {
+                    record.cutoff_request_attempts = record.cutoff_request_attempts
+                        .and_then(|count| count.checked_add(1));
+                }
             }
         }
         if record.fees_reconciled_ns.is_some() {
@@ -1607,6 +1867,7 @@ struct ZeroTimeObservation {
     executable_obligations_present: bool,
     mark_price_atoms: (Option<i64>, Option<i64>),
     booked_trading_cash_delta_18: Option<i128>,
+    booked_funding_delta_18: Option<i128>,
     marked_wealth_delta_18: Option<i128>,
     newly_booked_fills: usize,
     maker_notional_bounds_atoms: Option<(i128, i128)>,
@@ -1619,6 +1880,7 @@ struct ZeroTimeObservation {
 struct ZeroTimeInventoryReference {
     snapshot_sha256: String,
     inventory_value_delta: mm_core::control::reward::ValueVector,
+    wealth_excluding_funding_plus_inventory_profit_delta: Option<Interval>,
     wealth_plus_inventory_profit_delta: Option<Interval>,
 }
 
@@ -1656,6 +1918,17 @@ impl ZeroTimeObservation {
         let cash = |state: &State| state.ledger.exact_trading_cash_ratio(state.config.contract.money_decimals)
             .ok().map(|(cash, _)| cash);
         let booked_cash = cash(before).zip(cash(after)).and_then(|(start, end)| end.checked_sub(start));
+        let mut funding_cash_ids = before.ledger.new_cash_ids(&after.ledger).filter(|id| {
+            mm_core::input::is_funding_cash_identity(id)
+                && after.ledger.recorded_cash(id).is_some_and(|(_, _, capital)| !capital)
+        }).peekable();
+        let funding_booked = funding_cash_ids.peek().is_some();
+        let booked_funding = funding_cash_ids.try_fold(0i128, |total, id| {
+            let (atoms, residual, _) = after.ledger.recorded_cash(id)?;
+            let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(after.config.contract.money_decimals)?;
+            let amount = atoms.checked_mul(10i128.pow(u32::from(scale)))?.checked_add(residual)?;
+            total.checked_add(amount)
+        });
         let mut fills = 0;
         let mut maker_notional = Some((0i128, 0i128));
         for (_, trade) in before.ledger.trade_changes(&after.ledger).filter(|(prior, _)| prior.is_none()) {
@@ -1671,7 +1944,7 @@ impl ZeroTimeObservation {
         }
         let attempted_requests = matches!(event, Event::Attempt { .. }) as u64;
         if inventory.0 == inventory.1 && mark.0 == mark.1 && booked_cash == Some(0)
-            && fills == 0 && attempted_requests == 0 && !order_or_command_changed
+            && !funding_booked && fills == 0 && attempted_requests == 0 && !order_or_command_changed
         {
             return None;
         }
@@ -1701,13 +1974,21 @@ impl ZeroTimeObservation {
             }
             let horizon = (end_ns - clock_ns) as f64 / 1e9;
             let delta = snapshot.inventory_values.same_time_difference(inventory.0 / lot, inventory.1 / lot, horizon).ok()?;
-            let profit = marked_wealth.and_then(|amount| Interval::from_integer(amount)
-                .div_positive(Interval::from_integer(1_000_000_000_000_000_000)).ok())
-                .and_then(|wealth| wealth.add(delta.profit).ok());
+            let profit_delta = |wealth: i128| {
+                Interval::from_integer(wealth)
+                    .div_positive(Interval::from_integer(1_000_000_000_000_000_000)).ok()?
+                    .add(delta.profit).ok()
+            };
+            // The ledger can receive a Funding receipt after its settlement atom.
+            let profit_excluding_funding = marked_wealth.zip(booked_funding)
+                .and_then(|(wealth, funding)| wealth.checked_sub(funding))
+                .and_then(profit_delta);
+            let profit_including_funding = marked_wealth.and_then(profit_delta);
             Some(ZeroTimeInventoryReference {
                 snapshot_sha256: snapshot.sha256().ok()?,
                 inventory_value_delta: delta,
-                wealth_plus_inventory_profit_delta: profit,
+                wealth_excluding_funding_plus_inventory_profit_delta: profit_excluding_funding,
+                wealth_plus_inventory_profit_delta: profit_including_funding,
             })
         })();
         Some(Self {
@@ -1719,6 +2000,7 @@ impl ZeroTimeObservation {
             executable_obligations_present,
             mark_price_atoms: mark,
             booked_trading_cash_delta_18: booked_cash,
+            booked_funding_delta_18: booked_funding,
             marked_wealth_delta_18: marked_wealth,
             newly_booked_fills: fills,
             maker_notional_bounds_atoms: maker_notional,
@@ -2159,6 +2441,8 @@ struct AttemptOrigin {
 #[serde(deny_unknown_fields)]
 struct AttemptEconomicForecast {
     score: Interval,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inventory_jump_advantage_per_second: Option<Interval>,
     maximum_mark_age_ns: u64,
 }
 
@@ -2530,6 +2814,15 @@ struct AttemptMarkObservations {
     covered: u64,
     uncovered: u64,
     observed_ticks_squared: f64,
+    covered_seconds: f64,
+}
+
+#[derive(Serialize)]
+struct CommandReviewMarkObservations {
+    key: CommandEffectKey,
+    /// Each index selects an outcome in the published execution cell.
+    training: Vec<(usize, AttemptMarkObservations)>,
+    scoring: Vec<(usize, AttemptMarkObservations)>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -2873,6 +3166,13 @@ impl AttemptPublicSample {
         }
         self.zero_fill_category().unwrap_or(4)
     }
+
+    fn effect_index(&self, shape: Option<CommandFillShape>, shapes: &[CommandFillShape]) -> usize {
+        match shape {
+            Some(shape) => shapes.binary_search(&shape).map_or(4, |index| 6 + index),
+            None => self.effect_without_settled_fill(),
+        }
+    }
 }
 
 /// Fixed-cut marginal intervals, intersected with the probability simplex.
@@ -2883,32 +3183,34 @@ fn effect_bounds(
     maximum_fill_lots: i64,
     shapes: &[CommandFillShape],
 ) -> Result<Vec<Interval>> {
-    let n = samples.len() as f64;
+    let n = Interval::from_integer(samples.len() as i128);
     // Include every possible training-selected subset absorbed by unresolved.
-    let maximum = maximum_fill_lots as f64;
-    let fill_categories = 3.0 * if operation == CommandOperation::Amend {
-        maximum * (maximum + 1.0)
+    let maximum = Interval::from_integer(i128::from(maximum_fill_lots));
+    let one = Interval::point(1.0);
+    let fill_shapes = if operation == CommandOperation::Amend {
+        maximum.mul(maximum.add(one)?)?
     } else {
-        2.0 * maximum
+        maximum.scale(2.0)?
     };
+    let fill_categories = fill_shapes.scale(3.0)?;
     let log_selections = if shapes.is_empty() {
-        0.0
+        Interval::point(0.0)
     } else {
-        fill_categories * std::f64::consts::LN_2
+        fill_categories.mul(Interval::point(2.0).ln()?)?
     };
     // A result outstanding at the cut and an unresolved result are possible
     // in every stratum. One terminal zero-fill category is operation-specific.
-    let log_categories = (3.0 + fill_categories).ln();
+    let log_categories = Interval::point(3.0).add(fill_categories)?.ln()?;
     let larger = log_categories.max(log_selections);
-    let log_comparisons = larger + (log_categories.min(log_selections) - larger).exp().ln_1p();
-    let margin = (((4.0 * cells as f64 / COVERAGE_MISSES).ln() + log_comparisons) / (2.0 * n)).sqrt();
+    let smaller = log_categories.min(log_selections);
+    let relative = smaller.sub(larger)?.min(Interval::point(0.0)).exp()?;
+    let log_comparisons = larger.add(one.add(relative)?.ln()?)?;
+    let log_family = Interval::from_integer(cells as i128).scale(4.0 * INVERSE_COVERAGE_MISSES)?.ln()?;
+    let margin = log_family.add(log_comparisons)?.div_positive(n.scale(2.0)?)?.sqrt()?.upper;
+    let deviations = Interval::new(-margin, margin)?;
     let mut counts = vec![0_u64; 6 + shapes.len()];
     for &(sample, shape) in samples {
-        let index = match shape {
-            Some(shape) => shapes.binary_search(&shape).map_or(4, |index| 6 + index),
-            None => sample.effect_without_settled_fill(),
-        };
-        counts[index] += 1;
+        counts[sample.effect_index(shape, shapes)] += 1;
     }
     let marginal: Vec<_> = counts.into_iter().enumerate().map(|(index, count)| {
         if (index == 0 && operation != CommandOperation::Cancel)
@@ -2916,14 +3218,10 @@ fn effect_bounds(
             || (index == 2 && operation != CommandOperation::Amend)
             || index == 5
         {
-            return Interval::point(0.0);
+            return Ok(Interval::point(0.0));
         }
-        let frequency = count as f64 / n;
-        Interval {
-            lower: (frequency - margin).next_down().max(0.0),
-            upper: (frequency + margin).next_up().min(1.0),
-        }
-    }).collect();
+        Interval::from_integer(i128::from(count)).div_positive(n)?.add(deviations)?.probability()
+    }).collect::<Result<_>>()?;
     let lower_total = Interval::sum(marginal.iter().map(|bound| Interval::point(bound.lower)))?;
     let upper_total = Interval::sum(marginal.iter().map(|bound| Interval::point(bound.upper)))?;
     marginal.into_iter().map(|bound| {
@@ -2935,40 +3233,10 @@ fn effect_bounds(
 }
 
 impl AttemptPublicEvidence {
-    fn mark_observations(&self, tick_atoms: i64) -> [[[AttemptMarkObservations; 4]; 3]; 5] {
-        let mut counts = [[[AttemptMarkObservations::default(); 4]; 3]; 5];
-        let tick_atoms = tick_atoms as f64;
-        for sample in &self.samples {
-            let event = match &sample.public_event {
-                AttemptPublicEvent::Trade(_) => 0,
-                AttemptPublicEvent::Touch { .. } => 1,
-                AttemptPublicEvent::CoincidentTradeAndTouch => 2,
-                AttemptPublicEvent::ReviewDeadline => 3,
-                AttemptPublicEvent::CoverageInterrupted => 4,
-            };
-            let result = match sample.confirmed_ordering() {
-                Some(mm_core::engine::ReceiptOutcome::Accepted) => 0,
-                Some(mm_core::engine::ReceiptOutcome::Rejected) => 1,
-                Some(mm_core::engine::ReceiptOutcome::AmendCancelled) => 2,
-                _ => 3,
-            };
-            if let Some(operation) = counts[event].get_mut(usize::from(sample.operation)) {
-                let cell = &mut operation[result];
-                if let Some(atoms2) = sample.review_mark_variation_atoms2.filter(|_| tick_atoms > 0.0) {
-                    cell.covered += 1;
-                    cell.observed_ticks_squared += atoms2 as f64 / tick_atoms.powi(2);
-                } else {
-                    cell.uncovered += 1;
-                }
-            }
-        }
-        counts
-    }
-
     fn qualify(
         &self, window: AttemptEvidenceWindow<'_>, market: &MarketLaw, support: &MarketSupport,
         expires_ns: u64, contract: &mm_core::contracts::Contract,
-    ) -> Option<ExecutionQualification> {
+    ) -> Option<(ExecutionQualification, Vec<CommandReviewMarkObservations>)> {
         if !self.capacity.covers(window.now_ns, window.age_ns) {
             return None;
         }
@@ -3010,6 +3278,7 @@ impl AttemptPublicEvidence {
         let mut qualified_at_ns = 0;
         let mut valid_until_ns = expires_ns;
         let mut command_effects = Vec::new();
+        let mut mark_observations = Vec::new();
         let cells = groups.len();
         for (stratum, samples) in groups {
             let fees = contract.fee_schedule.as_ref();
@@ -3038,6 +3307,28 @@ impl AttemptPublicEvidence {
             }) {
                 continue;
             }
+            let mark_by_outcome = |samples: &[(&AttemptPublicSample, Option<CommandFillShape>)]| {
+                let mut moments = vec![AttemptMarkObservations::default(); 6 + shapes.len()];
+                let tick_atoms = window.units.tick as f64;
+                for &(sample, shape) in samples {
+                    let outcome = &mut moments[sample.effect_index(shape, &shapes)];
+                    if let Some(atoms2) = sample.review_mark_variation_atoms2.filter(|_| tick_atoms > 0.0) {
+                        outcome.covered += 1;
+                        outcome.observed_ticks_squared += atoms2 as f64 / tick_atoms.powi(2);
+                        outcome.covered_seconds += sample.delay_ns as f64 / 1e9;
+                    } else {
+                        outcome.uncovered += 1;
+                    }
+                }
+                moments.into_iter().enumerate()
+                    .filter(|(_, outcome)| outcome.covered > 0 || outcome.uncovered > 0)
+                    .collect()
+            };
+            mark_observations.push(CommandReviewMarkObservations {
+                key: stratum,
+                training: mark_by_outcome(&train),
+                scoring: mark_by_outcome(&score),
+            });
             let settled_fills = shapes.into_iter().zip(prediction[6..].iter().copied())
                 .map(|(shape, probability)| {
                     let fees = fees?;
@@ -3070,7 +3361,7 @@ impl AttemptPublicEvidence {
         if command_effects.is_empty() || qualified_at_ns >= valid_until_ns || window.now_ns >= valid_until_ns {
             return None;
         }
-        Some(ExecutionQualification {
+        Some((ExecutionQualification {
             qualified_at_ns, valid_until_ns,
             market_parameters_sha256: market.parameters_sha256.clone(),
             trained_through: trained_through?,
@@ -3078,7 +3369,7 @@ impl AttemptPublicEvidence {
             scored_through: scored_through?,
             command_effects,
             command_evidence_version: Some(mm_core::control::model::COMMAND_EVIDENCE_VERSION),
-        })
+        }, mark_observations))
     }
 
     fn ordering_counts(&self, window: Option<AttemptEvidenceWindow<'_>>) -> ([[[u64; 4]; 3]; 4], Option<[bool; 3]>) {
@@ -3378,6 +3669,7 @@ impl AttemptPublicEvidence {
                 }
                 Some(AttemptEconomicForecast {
                     score: chosen.score,
+                    inventory_jump_advantage_per_second: chosen.inventory_jump_advantage_per_second,
                     maximum_mark_age_ns: model.support.maximum_market_age_ns,
                 })
             })();
@@ -3778,6 +4070,81 @@ struct PublishedIdentity {
     snapshot_sha256: Option<String>,
 }
 
+/// Compare a forecast already committed before settlement to the public
+/// settled rate. A late history refresh can label the immediately prior
+/// schedule after the stream has advanced to the next one.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FundingForecastCalibration {
+    current: Option<CommittedFundingForecast>,
+    previous: Option<CommittedFundingForecast>,
+    matched: u64,
+    skipped_unlabelled: u64,
+    latest: Option<FundingForecastPair>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommittedFundingForecast {
+    through: Watermark,
+    forecast: mm_core::facts::FundingForecast,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FundingForecastPair {
+    forecast: CommittedFundingForecast,
+    actual_through: Watermark,
+    actual: mm_core::facts::FundingSettlementObservation,
+    actual_less_forecast_rate: Interval,
+}
+
+impl FundingForecastCalibration {
+    fn observe(&mut self, sequence: u64, hash: &[u8; 32], before: &State, after: &State) -> Result<()> {
+        let watermark = || Watermark { sequence, chain_sha256: mm_core::journal::hex(hash) };
+        if let Some(forecast) = &after.funding_forecast
+            && before.funding_forecast.as_ref() != Some(forecast)
+            && forecast.event_ms < forecast.next_funding_ms
+            && self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < forecast.next_funding_ms)
+        {
+            if self.current.as_ref().is_some_and(|current| {
+                current.forecast.next_funding_ms != forecast.next_funding_ms
+            }) {
+                let prior = self.current.take();
+                // A schedule correction can return to the previous target.
+                // Replace that target's own old forecast without counting it.
+                let evicted = std::mem::replace(&mut self.previous, prior);
+                if evicted.is_some_and(|old| old.forecast.next_funding_ms != forecast.next_funding_ms) {
+                    self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
+                }
+            }
+            self.current = Some(CommittedFundingForecast { through: watermark(), forecast: forecast.clone() });
+        }
+        let Some(history) = after.funding_history.as_ref().filter(|history| {
+            history.complete && before.funding_history.as_ref() != Some(*history)
+        }) else { return Ok(()) };
+        let Some(actual) = history.latest_regular.filter(|actual| {
+            self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < actual.settlement_ms)
+        }) else { return Ok(()) };
+        let Some(forecast) = [self.current.as_ref(), self.previous.as_ref()].into_iter().flatten()
+            .find(|entry| entry.through.sequence < sequence && entry.forecast.next_funding_ms == actual.settlement_ms)
+        else { return Ok(()) };
+        let actual_rate = Interval::from_integer(actual.rate_atoms)
+            .div_positive(Interval::from_integer(1_000_000_000_000_000_000))?;
+        let actual_less_forecast_rate = actual_rate.sub(forecast.forecast.rate_interval()?)?;
+        self.latest = Some(FundingForecastPair {
+            forecast: (*forecast).clone(), actual_through: watermark(), actual, actual_less_forecast_rate,
+        });
+        for entry in [&mut self.current, &mut self.previous] {
+            if entry.as_ref().is_some_and(|entry| entry.forecast.next_funding_ms == actual.settlement_ms) {
+                *entry = None;
+            }
+        }
+        self.matched = self.matched.saturating_add(1);
+        Ok(())
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LearnerState {
@@ -3797,6 +4164,8 @@ struct LearnerState {
     attempt_public_evidence: AttemptPublicEvidence,
     windows: OperatingWindows,
     inventory_exits: InventoryExitStatistics,
+    #[serde(default)]
+    funding_forecast_calibration: FundingForecastCalibration,
     #[serde(deserialize_with = "Option::deserialize")]
     terminal_disposal: Option<TerminalDisposalObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3854,12 +4223,10 @@ impl LearnerState {
                     .map(|pending| pending.origin.through.sequence))
                     .min().into_iter().chain(self.fill_learning.retention_floor(state.clock_ns, age_ns)).min()
             });
-            let released = publication.into_iter().flat_map(|publication| {
-                mm_core::engine::model_publication_cuts(&publication.model).into_iter().chain(
-                    publication.snapshot.iter().flat_map(mm_core::engine::snapshot_publication_cuts),
-                )
-            }).filter(|cut| !state.has_installed_publication_cut(cut)).map(|cut| cut.sequence);
-            recent.into_iter().chain(released).min()
+            // A retirement or withdrawal can invalidate the installed
+            // receipt before this consumer sees the event. Keep the cuts
+            // of the publication that Trader can still read.
+            recent.into_iter().chain(publication.and_then(|release| release.retention_floor(state))).min()
         });
         acknowledge(directory, contract, bookmark, floor)
     }
@@ -3888,6 +4255,7 @@ impl LearnerState {
         let attempt_public_evidence = &mut self.attempt_public_evidence;
         let fill_learning = &mut self.fill_learning;
         let inventory_exits = &mut self.inventory_exits;
+        let funding_forecast_calibration = &mut self.funding_forecast_calibration;
         let terminal_disposal = &mut self.terminal_disposal;
         let latest_zero_time_observation = &mut self.latest_zero_time_observation;
         let constraints = &mut self.constraints;
@@ -3907,6 +4275,7 @@ impl LearnerState {
             attempt_public_evidence.observe(sequence, hash, previous, before, event, after);
             fill_learning.observe(sequence, hash, before, event, after);
             inventory_exits.observe(before, after, event);
+            funding_forecast_calibration.observe(sequence, &hash, before, after)?;
             TerminalDisposalObservation::observe(terminal_disposal, sequence, hash, previous, before, after, event);
             if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
                 *latest_zero_time_observation = Some(observation);
@@ -4070,79 +4439,41 @@ fn stationary_memory_bound(
 }
 
 fn reconstruct_market_memory(
-    config: &ConfigFile,
+    state: &State,
     law: &MarketLaw,
     through: &Watermark,
-) -> Result<MarketMemoryInitialization> {
-    let chain_hash = mm_core::journal::parse_hex(&through.chain_sha256)
-        .ok_or("invalid market memory reconstruction watermark")?;
-    let lot = config.binding.contract.units().lot;
+) -> Result<Option<MarketMemoryInitialization>> {
+    let lot = state.config.contract.units().lot;
     if lot <= 0 {
         return Err("invalid contract lot for market memory reconstruction".into());
     }
-    let mut memory = mm_core::joint::hawkes::Memory::empty(&law.parameters, 0.0)?;
+    let mut observed = state.public_trade_bridge.trades.iter()
+        .map(|(_, trade)| trade)
+        .filter(|trade| trade.receive_ns >= law.time_origin_ns)
+        .peekable();
+    let Some(first) = observed.peek() else {
+        return Ok(None);
+    };
+    // The retained suffix is exact from its first observed trade. History
+    // omitted before that boundary is covered by the residual at formation.
+    let last_recovery_ns = Some(first.receive_ns);
+    let mut memory = mm_core::joint::hawkes::Memory::empty(
+        &law.parameters, law.model_time(first.receive_ns)?,
+    )?;
     let mut trades = 0u64;
     let mut last_trade_receive_ns = None;
-    let mut last_recovery_ns = None;
-    let mut position = None;
-    let state = Engine::inspect_history_through_bookmarks(
-        &config.core_wal,
-        config.maximum_record_bytes,
-        through.sequence,
-        Some(chain_hash),
-        &mut position,
-        None,
-        |event| matches!(event, Event::MarketRecovered { .. } | Event::PublicHistoryOrigin { .. } | Event::EvidenceApplied { .. }),
-        |_, _, _, before, event, after| {
-            if let Event::MarketRecovered { now_ns } | Event::PublicHistoryOrigin { now_ns } = event {
-                if *now_ns < law.time_origin_ns {
-                    return Ok(());
-                }
-                memory = mm_core::joint::hawkes::Memory::empty(
-                    &law.parameters,
-                    law.model_time(*now_ns)?,
-                )?;
-                trades = 0;
-                last_trade_receive_ns = None;
-                last_recovery_ns = Some(*now_ns);
-                return Ok(());
-            }
-            let Event::EvidenceApplied { frame, .. } = event else {
-                return Ok(());
-            };
-            let Some(trade) = frame.joint_aggregate_trade()? else {
-                return Ok(());
-            };
-            if before.last_public_trade.as_ref().is_some_and(|previous| {
-                previous.trade_id == trade.trade_id
-            }) || after.last_public_trade.as_ref().is_none_or(|accepted| {
-                accepted.trade_id != trade.trade_id
-            }) {
-                return Ok(());
-            }
-            if trade.receive_ns < law.time_origin_ns {
-                return Ok(());
-            }
-            if trade.quantity <= 0 || trade.quantity % lot != 0 {
-                return Err("historical public trade is outside the lot lattice".into());
-            }
-            memory.advance(&law.parameters, law.model_time(trade.receive_ns)?)?;
-            let channel = law.channel_for_aggressor(trade.side)?;
-            memory.excite(
-                &law.parameters,
-                channel,
-                &mm_core::joint::hawkes::Mark {
-                    quantity: trade.quantity / lot,
-                    offset: 0,
-                },
-            )?;
-            trades = trades.checked_add(1).ok_or("market memory trade count overflow")?;
-            last_trade_receive_ns = Some(trade.receive_ns);
-            Ok(())
-        },
-    )?;
-    if state.model.is_some() && state.model_unavailable.is_some() {
-        return Err("causal history unavailable: market observation has not recovered".into());
+    for trade in observed {
+        if trade.quantity <= 0 || trade.quantity % lot != 0 {
+            return Err("retained public trade is outside the lot lattice".into());
+        }
+        memory.advance(&law.parameters, law.model_time(trade.receive_ns)?)?;
+        memory.excite(
+            &law.parameters,
+            law.channel_for_aggressor(trade.side)?,
+            &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 },
+        )?;
+        trades += 1;
+        last_trade_receive_ns = Some(trade.receive_ns);
     }
     let formed_ns = state.clock_ns.max(law.time_origin_ns);
     memory.advance(&law.parameters, law.model_time(formed_ns)?)?;
@@ -4157,7 +4488,7 @@ fn reconstruct_market_memory(
         trades,
         last_trade_receive_ns,
     ))?;
-    Ok(MarketMemoryInitialization {
+    Ok(Some(MarketMemoryInitialization {
         evidence_sha256,
         through: through.clone(),
         formed_ns,
@@ -4165,7 +4496,7 @@ fn reconstruct_market_memory(
         memory_h: memory.h,
         trades,
         last_trade_receive_ns,
-    })
+    }))
 }
 
 #[derive(Serialize)]
@@ -4176,7 +4507,17 @@ struct RenewalResidualObservation {
     valuation_cut_sha256: String,
     /// A frozen-cut diagnostic has no whole-horizon publication qualification.
     scope: &'static str,
+    weighted_residual_per_second: Option<WeightedRenewalResidual>,
     result: Result<mm_core::control::inventory::InventoryRenewalResidual>,
+}
+
+#[derive(Serialize)]
+struct WeightedRenewalResidual {
+    profit: Interval,
+    running_risk: Interval,
+    requests: Interval,
+    capital: Interval,
+    total: Interval,
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -4248,6 +4589,50 @@ impl CommandEconomicObservations {
     }
 }
 
+#[derive(Default)]
+struct CommandMomentCalibration {
+    labels: usize,
+    observed_sum: f64,
+    predicted_sum: Option<Interval>,
+}
+
+impl CommandMomentCalibration {
+    fn observe(&mut self, predicted: Interval, observed: f64) {
+        self.predicted_sum = if self.labels == 0 {
+            Some(predicted)
+        } else {
+            self.predicted_sum.and_then(|prior| prior.add(predicted).ok())
+        };
+        self.observed_sum += observed;
+        self.labels += 1;
+    }
+
+    fn summary(&self) -> Option<CommandMomentSummary> {
+        let count = self.labels as f64;
+        Some(CommandMomentSummary {
+            observed_mean: self.observed_sum / count,
+            predicted_mean: self.predicted_sum?.div_positive(Interval::point(count)).ok()?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct CommandMomentSummary {
+    observed_mean: f64,
+    predicted_mean: Interval,
+}
+
+#[derive(Serialize)]
+struct CoreHistoryCounts {
+    orders: usize,
+    active_orders: usize,
+    commands: usize,
+    unresolved_commands: usize,
+    booked_trades: usize,
+    booked_cash_events: usize,
+    missing_fees: usize,
+}
+
 #[derive(Default, Serialize)]
 struct CommandFillCalibrationBin {
     forecasts: usize,
@@ -4259,12 +4644,55 @@ struct CommandFillCalibrationBin {
     fill_frequency_bounds: Option<[f64; 2]>,
 }
 
+/// Empirical first-fill probability in [start, end), conditional on surviving
+/// to start. A censored attempt can still be at risk and can still fill.
+#[derive(Default, Serialize)]
+struct CommandFirstFillBand {
+    definite_at_risk: usize,
+    possible_at_risk: usize,
+    definite_first_fills: usize,
+    possible_first_fills: usize,
+    probability_bounds: Option<Interval>,
+}
+
+impl CommandFirstFillBand {
+    fn observe(&mut self, start: u64, end: u64, first_fill: Option<(u64, u64)>, no_fill_before: u64) {
+        let (definite_risk, possible_risk, definite_fill, possible_fill) = match first_fill {
+            Some((lower, upper)) => (
+                start <= lower,
+                start <= upper,
+                start <= lower && upper < end,
+                start <= upper && lower < end,
+            ),
+            None => (start <= no_fill_before, true, false, no_fill_before < end),
+        };
+        self.definite_at_risk += usize::from(definite_risk);
+        self.possible_at_risk += usize::from(possible_risk);
+        self.definite_first_fills += usize::from(definite_fill);
+        self.possible_first_fills += usize::from(possible_fill);
+    }
+
+    fn summarize(&mut self) {
+        if self.possible_at_risk == 0 {
+            return;
+        }
+        let lower = self.definite_first_fills as f64 / self.possible_at_risk as f64;
+        let upper = self.possible_first_fills as f64
+            / self.definite_at_risk.max(self.possible_first_fills).max(1) as f64;
+        self.probability_bounds = Some(Interval {
+            lower: lower.next_down().max(0.0),
+            upper: upper.next_up().min(1.0),
+        });
+    }
+}
+
 #[derive(Serialize)]
 struct Status<'a> {
     contract: &'a str,
     wal_sequence: Option<u64>,
     law_sha256: Option<&'a str>,
     execution_fills: u64,
+    core_history_counts: Option<CoreHistoryCounts>,
     pending_markouts: usize,
     markout_horizons_s: &'a [u64],
     markouts: &'a [MarkoutStatistics],
@@ -4286,11 +4714,15 @@ struct Status<'a> {
     attempt_first_execution_mature: usize,
     attempt_first_execution_clock_qualified: usize,
     attempt_first_execution_settled: usize,
+    /// Post, Cancel, Amend from the durable send attempt. Bands reuse the public arrival edges.
+    attempt_first_fill_band_ends_ns: &'a [u64],
+    attempt_first_fill_bands: [[CommandFirstFillBand; kernel::ARRIVAL_BOUNDARIES_NS.len()]; 3],
     attempt_command_forecasts: usize,
     attempt_command_forecasts_coverage_interrupted: usize,
     /// Any fill, lots, squared lots, and lots times Mark move.
     attempt_command_forecast_label_counts: [usize; 4],
     attempt_command_forecast_exact_label_mse: [Option<f64>; 4],
+    attempt_command_forecast_labelled_moments: [Option<CommandMomentSummary>; 4],
     attempt_command_forecast_fill_calibration: [CommandFillCalibrationBin; 10],
     /// Mean Brier score bounds over the retained forecasts, including
     /// unlabelled attempts with a possible binary outcome of either 0 or 1.
@@ -4307,9 +4739,8 @@ struct Status<'a> {
     attempt_touch_ordering_counts: [[u64; 4]; 3],
     attempt_coincident_ordering_counts: [[u64; 4]; 3],
     attempt_review_ordering_counts: [[u64; 4]; 3],
-    // Trade, touch, coincident, deadline, interruption; within each use
-    // the same operation and result order as the ordering counts.
-    attempt_review_mark_observations: [[[AttemptMarkObservations; 4]; 3]; 5],
+    /// Observed attempt-to-review variation using the execution law's cells and outcome order.
+    attempt_review_mark_observations: &'a [CommandReviewMarkObservations],
     recent_attempt_public_ordering_counts: Option<[[u64; 4]; 3]>,
     recent_attempt_touch_ordering_counts: Option<[[u64; 4]; 3]>,
     recent_attempt_coincident_ordering_counts: Option<[[u64; 4]; 3]>,
@@ -4327,8 +4758,13 @@ struct Status<'a> {
     fill_diagnostic_exposures_evicted: u64,
     fill_labels_untracked_at_capacity: u64,
     fill_forecast_errors: &'a fill_learning::ForecastErrors,
+    /// Buy, sell. Within each side, zero and positive queue-ahead upper bound.
+    kept_queue_observations: [[fill_learning::KeptQueueObservations; 2]; 2],
     published_fill_cells: usize,
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
+    funding_forecast_pairs: u64,
+    funding_forecasts_evicted_before_label: u64,
+    latest_funding_forecast_pair: Option<&'a FundingForecastPair>,
     inventory_exits: &'a InventoryExitStatistics,
     inventory_renewal_residual: Option<&'a RenewalResidualObservation>,
     latest_zero_time_observation: Option<&'a ZeroTimeObservation>,
@@ -4349,6 +4785,8 @@ struct AttemptPortfolioPair<'a> {
     hold_inventory_mark_change_18: Option<i128>,
     wealth_change_less_hold_mark_18: Option<i128>,
     inventory_reference: Option<&'a AttemptInventoryReference>,
+    command_fill_forecast: Option<mm_core::control::fill::FillMoments>,
+    economic_forecast: Option<&'a AttemptEconomicForecast>,
     marked_wealth_less_hold_mark_plus_inventory_profit: Option<Interval>,
 }
 
@@ -4398,6 +4836,8 @@ impl AttemptPublicSample {
             hold_inventory_mark_change_18,
             wealth_change_less_hold_mark_18,
             inventory_reference,
+            command_fill_forecast: self.origin.command_fill_forecast,
+            economic_forecast: self.origin.economic_forecast.as_ref(),
             marked_wealth_less_hold_mark_plus_inventory_profit,
         })
     }
@@ -4416,6 +4856,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     let contract_sha256 = fingerprint(&config.binding.contract)?;
     let authorization_sha256 = fingerprint(&config.core.mandate)?;
     let mut current = LearnerState::restore(directory, &learner_identity)?;
+    authenticate_consumer_checkpoint(config, current.position.as_ref(), current.wal_position)?;
     let units = *config.binding.contract.units();
     let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
     let progress = |learner: &LearnerState| {
@@ -4429,16 +4870,25 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
         0 => config.core_wal_reserves().0.max(config.maximum_record_bytes as u64),
         bytes => bytes,
     };
-    let mut last_publication = None::<Arc<Publication>>;
-    let mut publication_pending = false;
     let adapter_binding = config.binding.adapter_fingerprint()?;
+    // Trader can still consume the atomic release even if the Learner
+    // stopped before saving the checkpoint that names it.
+    let mut last_publication = read_publication(&directory.join(PUBLICATION_FILE))?.map(Arc::new);
+    if last_publication.as_ref().is_some_and(|release| release.adapter_binding != adapter_binding) {
+        return Err("control release belongs to another deployment or environment".into());
+    }
+    // A stop between checkpoint fsync and acknowledgement can leave the
+    // identities equal while the acknowledgement still needs to advance.
+    let mut publication_pending = last_publication.is_some() || current.published.is_some();
     let mut model: Option<(Model, String)> = None;
     let mut execution_evaluated_cut = None;
+    let mut command_review_mark_observations = Vec::new();
     let mut renewal_residual: Option<RenewalResidualObservation> = None;
     loop {
         let authorization = config.core.mandate.operating.as_ref();
         // The committed public law.
-        let committed = super::public_learner::Committed::read(config, public).ok();
+        let replay_state = current.position.as_ref().map(|(_, _, state)| state.as_ref());
+        let committed = super::public_learner::Committed::read(config, public, replay_state).ok();
         let candidate = committed.as_ref().and_then(|c| c.incumbent());
         if let Some(cut) = CoreWatermark::read(config)? {
             if let Some((sequence, hash, _)) = &current.position
@@ -4513,18 +4963,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                             None
                         }
                     } else {
-                        market.memory_initialization = match reconstruct_market_memory(config, &market, &through) {
-                            Ok(initialization) => Some(initialization),
-                            Err(reason) if reason.starts_with("causal history unavailable:") => {
-                                current.last_refusal = Some(format!("memory history: {reason}"));
-                                None
-                            }
-                            Err(reason) => return Err(reason),
-                        };
-                        Some(market.memory_initialization.as_ref().map_or(
-                            state.clock_ns.max(candidate.time_origin_ns),
-                            |initialization| initialization.last_recovery_ns.unwrap_or(candidate.time_origin_ns),
-                        ))
+                        market.memory_initialization = reconstruct_market_memory(state, &market, &through)?;
+                        Some(state.clock_ns.max(candidate.time_origin_ns))
                     };
                     if let Some(formed_ns) = residual_from_ns {
                         market.memory_initialization_bound = Some(stationary_memory_bound(
@@ -4559,11 +4999,11 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     now_ns: state.clock_ns, age_ns, through_sequence: *seq,
                     units: &units, minimum_effect_samples,
                 });
-            let qualification = window.and_then(|window| {
+            let (qualification, mark_observations) = window.and_then(|window| {
                 current.attempt_public_evidence.qualify(
                     window, market, &public.support, expires_ns, &state.config.contract,
                 )
-            });
+            }).map_or_else(|| (None, Vec::new()), |(qualification, observations)| (Some(qualification), observations));
             let minimum_fills = config.core.mandate.identification.as_ref()
                 .map(|scope| scope.minimum_fills)
                 .or_else(|| authorization.map(|scope| scope.minimum_window_fills));
@@ -4583,6 +5023,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     });
                     if unchanged {
                         execution_evaluated_cut = Some((*seq, *hash));
+                        command_review_mark_observations = mark_observations;
                     } else {
                         execution.evidence.through = through.clone();
                         let rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, public.support.clone(), expires_ns, through);
@@ -4591,6 +5032,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                                 let sha = rebuilt.sha256()?;
                                 model = Some((rebuilt, sha));
                                 execution_evaluated_cut = Some((*seq, *hash));
+                                command_review_mark_observations = mark_observations;
                             }
                             Err(reason) => current.last_refusal = Some(format!("model refresh: {reason}")),
                         }
@@ -4607,8 +5049,12 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             // current authoritative account and market cut independently.
             let continuation = authorization.zip(current.position.as_ref()).map(|(_, (seq, hash, state))| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
+                let inputs = mm_core::control::snapshot::ContinuationInputs {
+                    funding: state.funding_horizon_from_facts(m, &through)?,
+                    ..Default::default()
+                };
                 state.local_continuation_from_facts(
-                    m, state.clock_ns, &through, None, super::resource_pressure::check_solver_memory,
+                    m, state.clock_ns, &through, inputs, super::resource_pressure::check_solver_memory,
                 ).map(Arc::new)
             }).transpose();
             let continuation = match continuation {
@@ -4700,11 +5146,39 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         None
                     };
                     let inventory_values = if let Some(_slot) = solve_slot {
-                        match state.solve_inventory_reference(
+                        let mut residual = None;
+                        let result = state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
-                            valid_until_ns, super::resource_pressure::check_solver_memory,
+                            valid_until_ns, super::resource_pressure::check_solver_memory, &mut residual,
                             |_, _, _, _, _, _| Err("Unknown: original review law lacks full future state, time, terminal, Funding and zero-time coverage".into()),
-                        ) {
+                        );
+                        if let Some(result) = residual {
+                            let weighted_residual_per_second = result.as_ref().ok().and_then(|residual| {
+                                let raw = &residual.residual_per_second;
+                                let risk = raw.running_risk.scale(-constraints.running_risk).ok()?;
+                                let requests = raw.resources[mm_core::control::reward::REQUESTS]
+                                    .scale(-constraints.resources[mm_core::control::reward::REQUESTS]).ok()?;
+                                let capital = raw.resources[mm_core::control::reward::CAPITAL_SECONDS]
+                                    .scale(-constraints.resources[mm_core::control::reward::CAPITAL_SECONDS]).ok()?;
+                                Some(WeightedRenewalResidual {
+                                    profit: raw.profit,
+                                    running_risk: risk,
+                                    requests,
+                                    capital,
+                                    total: constraints.score(raw).ok()?,
+                                })
+                            });
+                            renewal_residual = Some(RenewalResidualObservation {
+                                computed_at_ns: now_ns,
+                                wal_sequence: evidence_through.sequence,
+                                model_sha256: sha.clone(),
+                                valuation_cut_sha256: state.working_transition_cut()?,
+                                scope: "frozen_market_cut_full_review_steps_on_provisional_values",
+                                weighted_residual_per_second,
+                                result,
+                            });
+                        }
+                        match result {
                             Ok(values) => Some(values),
                             Err(reason) => {
                                 snapshot = None;
@@ -4716,15 +5190,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         None
                     };
                     let solved_at_cut = inventory_values.is_some();
-                    if let Some((certified, inventory_values, inventory_decisions, working_assessment, residual)) = inventory_values {
-                        renewal_residual = Some(RenewalResidualObservation {
-                            computed_at_ns: now_ns,
-                            wal_sequence: evidence_through.sequence,
-                            model_sha256: sha.clone(),
-                            valuation_cut_sha256: state.working_transition_cut()?,
-                            scope: "frozen_market_cut_full_review_steps_on_provisional_values",
-                            result: residual,
-                        });
+                    if let Some((certified, inventory_values, inventory_decisions, working_assessment)) = inventory_values {
                         let publishable = certified.map(Arc::new).or_else(|| {
                             matches!(
                                 &continuation.approximation,
@@ -4801,14 +5267,11 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
                     snapshot,
                 };
-                publish_control(&directory.join(PUBLICATION_FILE), &publication, MAX_BUNDLE_BYTES)?;
+                let (_, _, state) = current.position.as_ref().ok_or("control publication lacks a committed state")?;
+                publication.release(directory, &learner_identity, state)?;
                 last_publication = Some(Arc::new(publication));
                 publication_pending = true;
             }
-            current.published = last_publication.as_ref().map(|publication| PublishedIdentity {
-                model_sha256: publication.model_sha256.clone(),
-                snapshot_sha256: publication.snapshot_sha256.clone(),
-            });
         }
         let current_progress = progress(&current);
         let (sequence, position) = current_progress;
@@ -4823,6 +5286,10 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
         if (current_progress != saved_progress || publication_pending) && (required_save || settled) {
             let slot = if required_save { None } else { super::try_background_work(&config.core_wal)? };
             if required_save || slot.is_some() {
+                current.published = last_publication.as_ref().map(|publication| PublishedIdentity {
+                    model_sha256: publication.model_sha256.clone(),
+                    snapshot_sha256: publication.snapshot_sha256.clone(),
+                });
                 current.save(directory, &learner_identity, last_publication.as_deref())?;
                 saved_progress = current_progress;
                 publication_pending = false;
@@ -4847,17 +5314,43 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
         let mut command_forecast_squared_error = [0.0; 4];
         let mut fill_brier_bounds = [0.0; 2];
         let mut calibration: [CommandFillCalibrationBin; 10] = Default::default();
+        let mut labelled_moments: [CommandMomentCalibration; 4] = Default::default();
         let mut selected_command_fill_edge: [CommandEconomicObservations; 3] = Default::default();
+        let mut attempt_first_fill_bands: [[CommandFirstFillBand; kernel::ARRIVAL_BOUNDARIES_NS.len()]; 3] = Default::default();
         let contract = &config.core.contract;
         for sample in &current.attempt_public_evidence.samples {
             let economic = sample.origin.economic_forecast.as_ref();
-            if economic.is_none() && sample.origin.command_fill_forecast.is_none() {
-                continue;
-            }
             let exact_lots = sample.stratum(&units).and_then(|key| {
                 sample.settled_fill_quantity(key, &units).map(|shape| shape.lots)
                     .or_else(|| sample.zero_fill_category().map(|_| 0))
             });
+            if let Some(bands) = attempt_first_fill_bands.get_mut(usize::from(sample.operation))
+                && let Some(duration) = sample.review_deadline_ns.checked_sub(sample.attempted_ns)
+            {
+                let no_fill_before = if exact_lots == Some(0) {
+                    sample.event_delay_bounds_ns.map_or(0, |(lower, _)| lower.min(sample.delay_ns))
+                } else {
+                    0
+                };
+                let first_fill = exact_lots.filter(|&lots| lots > 0).and_then(|_| {
+                    let mut lower = u64::MAX;
+                    let mut upper = u64::MAX;
+                    for fill in sample.first_execution.iter().chain(&sample.following_executions) {
+                        let (fill_lower, fill_upper) = fill.execution_time_bounds_ns?;
+                        lower = lower.min(fill_lower);
+                        upper = upper.min(fill_upper);
+                    }
+                    Some((lower.checked_sub(sample.attempted_ns)?, upper.checked_sub(sample.attempted_ns)?))
+                });
+                let mut start = 0;
+                for (band, end) in bands.iter_mut().zip(kernel::ARRIVAL_BOUNDARIES_NS) {
+                    if end > duration {
+                        break;
+                    }
+                    band.observe(start, end, first_fill, no_fill_before);
+                    start = end;
+                }
+            }
             if let Some(economic) = economic
                 && let Some(observations) = selected_command_fill_edge.get_mut(usize::from(sample.operation))
             {
@@ -4893,6 +5386,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             fill_brier_bounds[1] += brier;
             command_forecast_label_counts[0] += 1;
             command_forecast_squared_error[0] += brier;
+            labelled_moments[0].observe(forecast.probability, f64::from(u8::from(filled)));
             let Some(lots) = exact_lots else { continue };
             let observed_joint = if lots == 0 {
                 Some(0.0)
@@ -4908,8 +5402,12 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 if let (Some(prediction), Some(observation)) = (prediction, observation) {
                     command_forecast_label_counts[index] += 1;
                     command_forecast_squared_error[index] += (prediction.midpoint() - observation).powi(2);
+                    labelled_moments[index].observe(prediction, observation);
                 }
             }
+        }
+        for band in attempt_first_fill_bands.iter_mut().flatten() {
+            band.summarize();
         }
         for bin in &mut calibration {
             if bin.forecasts != 0 {
@@ -4936,6 +5434,15 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 wal_sequence: current.position.as_ref().map(|p| p.0),
                 law_sha256: current.statistics.law_sha256.as_deref(),
                 execution_fills: current.execution.fills,
+                core_history_counts: current.position.as_ref().map(|(_, _, state)| CoreHistoryCounts {
+                    orders: state.orders.len(),
+                    active_orders: state.active_orders().len(),
+                    commands: state.commands.len(),
+                    unresolved_commands: state.pending_commands().count(),
+                    booked_trades: state.ledger.trade_count(),
+                    booked_cash_events: state.ledger.cash_event_count(),
+                    missing_fees: state.ledger.missing_fees(),
+                }),
                 pending_markouts: current.pending_markouts.len(),
                 markout_horizons_s: &mm_core::learning::MARKOUT_HORIZONS_S,
                 markouts: &current.execution.markouts,
@@ -4977,6 +5484,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                             && fill.occurred_during(sample.attempted_ns, sample.review_deadline_ns)
                             && fill.through.sequence < sample.event_through.sequence
                     })).count(),
+                attempt_first_fill_band_ends_ns: &kernel::ARRIVAL_BOUNDARIES_NS,
+                attempt_first_fill_bands,
                 attempt_command_forecasts: command_forecasts,
                 attempt_command_forecasts_coverage_interrupted: interrupted_command_forecasts,
                 attempt_command_forecast_label_counts: command_forecast_label_counts,
@@ -4984,6 +5493,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     let count = command_forecast_label_counts[index];
                     (count > 0).then(|| command_forecast_squared_error[index] / count as f64)
                 }),
+                attempt_command_forecast_labelled_moments: labelled_moments.map(|moment| moment.summary()),
                 attempt_command_forecast_fill_calibration: calibration,
                 attempt_command_forecast_fill_brier_bounds: (command_forecasts > 0)
                     .then(|| fill_brier_bounds.map(|sum| sum / command_forecasts as f64)),
@@ -5000,7 +5510,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 attempt_touch_ordering_counts: touch_effects,
                 attempt_coincident_ordering_counts: coincident_effects,
                 attempt_review_ordering_counts: review_effects,
-                attempt_review_mark_observations: current.attempt_public_evidence.mark_observations(units.tick),
+                attempt_review_mark_observations: &command_review_mark_observations,
                 recent_attempt_public_ordering_counts: recent_effects,
                 recent_attempt_touch_ordering_counts: recent.map(|[_, touch, ..]| touch),
                 recent_attempt_coincident_ordering_counts: recent.map(|[_, _, coincident, _]| coincident),
@@ -5021,11 +5531,15 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 fill_diagnostic_exposures_evicted: current.fill_learning.diagnostic_exposures_evicted,
                 fill_labels_untracked_at_capacity: current.fill_learning.labels_untracked_at_capacity,
                 fill_forecast_errors: &current.fill_learning.forecast_errors,
+                kept_queue_observations: current.fill_learning.kept_queue_observations(),
                 published_fill_cells: model.as_ref().map_or(0, |(model, _)| model.execution.fill_cells.len()),
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
+                funding_forecast_pairs: current.funding_forecast_calibration.matched,
+                funding_forecasts_evicted_before_label: current.funding_forecast_calibration.skipped_unlabelled,
+                latest_funding_forecast_pair: current.funding_forecast_calibration.latest.as_ref(),
                 inventory_exits: &current.inventory_exits,
                 inventory_renewal_residual: renewal_residual.as_ref().filter(|observation| {
-                    current.position.as_ref().is_some_and(|(sequence, _, _)| *sequence == observation.wal_sequence)
+                    current.position.as_ref().is_some_and(|(sequence, _, _)| *sequence >= observation.wal_sequence)
                         && model.as_ref().is_some_and(|(_, sha)| sha == &observation.model_sha256)
                 }),
                 latest_zero_time_observation: current.latest_zero_time_observation.as_ref(),
@@ -5038,8 +5552,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                             .checked_mul(1_000_000)?;
                         observation.realized_change(state, maximum_age_ns)
                     }),
-                published_model: current.published.as_ref().map(|p| p.model_sha256.as_str()),
-                published_snapshot: current.published.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
+                published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
+                published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
                 last_refusal: current.last_refusal.as_deref(),
             },
         )?;

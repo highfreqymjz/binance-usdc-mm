@@ -1827,8 +1827,8 @@ fn close_venue_terminated(
     orders: &[crate::private::Order],
 ) -> Result<()> {
     let mut closes = Vec::new();
-    for (id, managed) in &engine.state().orders {
-        if managed.order.terminal || managed.order.pending != mm_core::orders::Pending::None {
+    for (id, managed) in engine.state().active_orders() {
+        if managed.order.pending != mm_core::orders::Pending::None {
             continue;
         }
         let client_id = binding.client_id(*id)?;
@@ -1945,17 +1945,28 @@ fn attribute_known_trades(
     state: &mm_core::engine::State,
     evidence: &mut crate::private::PrivateEvidence,
 ) -> Result<()> {
+    let mut owners = BTreeMap::new();
+    let mut unattributed = Vec::new();
     for fill in evidence.fills.iter_mut().filter(|f| f.client_id.is_none()) {
         let (trade, _) = crate::private::trade_identity(binding, &fill.symbol, &fill.external_id)?;
-        let mut owners = state
-            .orders
-            .iter()
-            .filter(|(_, m)| m.order.has_trade(trade))
-            .map(|(id, _)| *id);
-        if let Some(id) = owners.next() {
-            if owners.next().is_some() {
-                return Err("execution recorded on several core orders".into());
+        owners.insert(trade, None);
+        unattributed.push((trade, fill));
+    }
+    if let Some(((&first, _), (&last, _))) = owners.first_key_value().zip(owners.last_key_value()) {
+        // Walk retained executions once for this history batch. Only the
+        // requested identities get an entry in the temporary owner map.
+        for (&id, managed) in &state.orders {
+            for (trade, _) in managed.order.trades_in(first, last) {
+                if let Some(owner) = owners.get_mut(&trade)
+                    && owner.replace(id).is_some()
+                {
+                    return Err("execution recorded on several core orders".into());
+                }
             }
+        }
+    }
+    for (trade, fill) in unattributed {
+        if let Some(id) = owners[&trade] {
             fill.client_id = Some(binding.client_id(id)?);
         }
     }

@@ -12,10 +12,14 @@ use serde::{Deserialize, Serialize};
 pub enum MarkClock {
     /// The conditional accumulated second-moment density is bounded per second.
     Continuous { ticks_squared_per_second: Interval },
-    /// The covered clock has at most one initial receipt plus one receipt per
-    /// minimum spacing. Bound each atom conditional on the review branch and
-    /// the clock, including selection on whether that receipt occurs.
-    Discrete { minimum_spacing_ns: u64, conditional_ticks_squared_per_update: Interval },
+    /// Bound the count in every half-open window of this width, including
+    /// multiple receipts at the same clock. Bound each atom conditional on
+    /// the review branch and clock, including whether that receipt occurs.
+    Discrete {
+        window_ns: u64,
+        maximum_updates_per_window: u64,
+        conditional_ticks_squared_per_update: Interval,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -67,9 +71,9 @@ impl MarkVariation {
     pub fn validate(self) -> Result<()> {
         let clock_bound = match self.clock {
             MarkClock::Continuous { ticks_squared_per_second } => ticks_squared_per_second,
-            MarkClock::Discrete { minimum_spacing_ns, conditional_ticks_squared_per_update } => {
-                if minimum_spacing_ns == 0 {
-                    return Err("Unknown: Official Mark discrete clock lacks a minimum receipt spacing".into());
+            MarkClock::Discrete { window_ns, maximum_updates_per_window, conditional_ticks_squared_per_update } => {
+                if window_ns == 0 || maximum_updates_per_window == 0 {
+                    return Err("Unknown: Official Mark discrete clock lacks a positive receipt window and capacity".into());
                 }
                 conditional_ticks_squared_per_update
             }
@@ -100,11 +104,13 @@ impl MarkVariation {
         let covered = match self.clock {
             MarkClock::Continuous { ticks_squared_per_second } =>
                 ticks_squared_per_second.mul(elapsed_seconds)?,
-            MarkClock::Discrete { minimum_spacing_ns, conditional_ticks_squared_per_update } => {
-                let spacing = Interval::from_integer(i128::from(minimum_spacing_ns));
-                let capacity = elapsed_seconds.scale(1e9)?.div_positive(spacing)?.upper.floor();
-                // The first atom can follow the source cut at the same clock.
-                let count = Interval::point(capacity).add(Interval::point(1.0))?;
+            MarkClock::Discrete { window_ns, maximum_updates_per_window, conditional_ticks_squared_per_update } => {
+                let width = Interval::from_integer(i128::from(window_ns));
+                let full_windows = elapsed_seconds.scale(1e9)?.div_positive(width)?.upper.floor();
+                // Include the right endpoint of the review even when its
+                // duration is an exact multiple of the half-open window.
+                let count = Interval::point(full_windows).add(Interval::point(1.0))?
+                    .mul(Interval::from_integer(i128::from(maximum_updates_per_window)))?;
                 Interval::new(0.0, count.mul(conditional_ticks_squared_per_update)?.upper)?
             }
         };

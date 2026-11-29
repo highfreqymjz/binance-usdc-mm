@@ -6,7 +6,7 @@ use crate::{
     hash,
     rest::Response,
 };
-use mm_core::facts::{FundingHistory, FundingRateRange};
+use mm_core::facts::{FundingHistory, FundingRateRange, FundingSettlementObservation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -36,6 +36,8 @@ pub struct FundingPager {
     boundary: BTreeMap<(u64, String), String>,
     regular: Option<FundingRateRange>,
     special: Option<FundingRateRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_regular: Option<FundingSettlementObservation>,
 }
 
 impl FundingPager {
@@ -61,6 +63,7 @@ impl FundingPager {
             boundary: BTreeMap::new(),
             regular: None,
             special: None,
+            latest_regular: None,
         })
     }
 
@@ -71,6 +74,7 @@ impl FundingPager {
             complete: self.complete,
             regular: self.regular.clone(),
             special: self.special.clone(),
+            latest_regular: self.latest_regular,
         }
     }
 
@@ -156,6 +160,7 @@ impl FundingPager {
             }
             page_identities.insert(identity, digest);
             let range = if rate_type == "Regular" {
+                next.latest_regular = Some(FundingSettlementObservation { settlement_ms: funding_time, rate_atoms });
                 &mut next.regular
             } else {
                 &mut next.special

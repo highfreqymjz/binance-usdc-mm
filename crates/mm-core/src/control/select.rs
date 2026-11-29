@@ -144,6 +144,10 @@ pub struct Evaluated {
     /// Fill forecast from the same command branches used to compute value.
     #[serde(deserialize_with = "Option::deserialize")]
     pub command_fill_forecast: Option<FillMoments>,
+    /// Paired inventory-generator contribution in score units per second.
+    /// Whole-path execution scores remain a separate contribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_jump_advantage_per_second: Option<Interval>,
     /// Value of the target active quote versus leaving it absent, including
     /// queue-conditioned residuals and one request but before command races.
     pub reference_fifo_value: Option<Interval>,
@@ -764,7 +768,7 @@ pub(crate) fn inventory_reference_rows(
     review_end_ns: u64,
     deadline_seconds: Interval,
     source_remaining: Interval,
-    terminal_paths: Option<&[kernel::TerminalCommandBranchBounds]>,
+    mut terminal_paths: Option<&mut kernel::TerminalCommandPathProducer<'_>>,
     waiting_capital: Interval,
     disposal: &ValueVector,
     constraints: Option<&super::reward::OperatingConstraints>,
@@ -776,10 +780,8 @@ pub(crate) fn inventory_reference_rows(
     if forecast.is_some() && candidates.len() != 1 {
         return Err("a command forecast requires one selected candidate".into());
     }
-    if terminal_paths.is_some() && (candidates.len() != 1 || constraints.is_some()
-        || deadline_seconds.lower == deadline_seconds.upper)
-    {
-        return Err("terminal-truncated path evidence requires one original command review over a deadline interval".into());
+    if terminal_paths.is_some() && (candidates.len() != 1 || constraints.is_some()) {
+        return Err("truncated path evidence requires one original command review".into());
     }
     if !build_waiting && candidates.is_empty() {
         return Ok((None, Vec::new()));
@@ -787,6 +789,11 @@ pub(crate) fn inventory_reference_rows(
     waiting_capital.validate()?;
     let horizon_seconds = review_end_ns.checked_sub(inputs.now_ns)
         .ok_or("reference review deadline precedes its source")? as f64 / 1e9;
+    let anchor_remaining = Interval::point(
+        continuation.operating_end_ns.checked_sub(inputs.now_ns)
+            .ok_or("reference review source follows the operating end")? as f64 / 1e9,
+    );
+    let regional = source_remaining != anchor_remaining;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
         mark_support_ticks: model.support.mark_ticks_interval()?,
@@ -833,6 +840,7 @@ pub(crate) fn inventory_reference_rows(
     let mut last_depth = None;
     // This reference cycle starts without existing orders. The Learner's
     // lattice and quote gates already reserve the real execution obligations.
+    let require_regional_evidence = regional || terminal_paths.is_some();
     for &candidate in candidates {
         let CandidateKind::Post { side, price_ticks, lots: quote_lots } = candidate.kind else {
             return Err("inventory-only reference cycle requires a new quote".into());
@@ -840,7 +848,7 @@ pub(crate) fn inventory_reference_rows(
         let state = (|| {
             let command = command_transition_with_depth(inputs, candidate, &mut last_depth)?;
             kernel::command_inventory_state(
-                &command_probe, review, &command, continuation, source_remaining, terminal_paths, fee_rounding_scale,
+                &command_probe, review, &command, continuation, source_remaining, terminal_paths.take(), fee_rounding_scale,
                 lattice, disposal.clone(), constraints, work, inputs.contract, forecast.as_deref_mut(),
             )
         })();
@@ -854,12 +862,62 @@ pub(crate) fn inventory_reference_rows(
                 alternatives.push(state);
             }
             Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
-            Err(reason) if deadline_seconds.lower != deadline_seconds.upper => return Err(reason),
+            Err(reason) if require_regional_evidence => return Err(reason),
             Err(reason) if reason.starts_with("Unknown:") => {}
             Err(reason) => return Err(reason),
         }
     }
     Ok((waiting, alternatives))
+}
+
+/// Rebuild the selected actions with the original kernel for one independently
+/// qualified market domain. The witness covers market coordinates, fee terms,
+/// review timing and action applicability across the supplied source-time band.
+pub fn renewal_domain_rows(
+    inputs: &ControlInputs<'_>, model: &Model, continuation: &LocalContinuation,
+    policy: &super::inventory::InventoryPolicy,
+    domain_evidence_sha256: String, source_remaining: Interval,
+    review_end_ns: u64, deadline_seconds: Interval,
+    mut truncated_paths: Option<&mut kernel::TerminalCommandPathProducer<'_>>,
+    work: &mut dyn SolverWork,
+) -> Result<super::snapshot::RenewalDomainRows> {
+    if !super::model::is_sha256(&domain_evidence_sha256)
+        || model.market.parameters_sha256 != continuation.market_parameters_sha256
+        || model.expires_ns != continuation.operating_end_ns
+    {
+        return Err("Unknown: regional original review lacks applicable market evidence".into());
+    }
+    source_remaining.validate()?;
+    let selected = policy.states();
+    let first = selected.first().ok_or("regional review has an empty inventory policy")?;
+    let last = selected.last().ok_or("regional review has an empty inventory policy")?;
+    let lattice = first.lots..=last.lots;
+    work.charge(selected.len())?;
+    reserve_solver_items::<InventoryState>(work, selected.len())?;
+    let mark_support = model.support.mark_ticks_interval()?;
+    let mut review = None;
+    let mut states = Vec::with_capacity(selected.len());
+    for state in selected {
+        let waiting_capital = Interval::new(0.0, kernel::gross_capital_money(
+            inputs.contract, mark_support, 0, state.lots.unsigned_abs(),
+        )?)?;
+        let post = state.reference_action.as_ref().map(|quote| {
+            post_candidate(quote.side, quote.price_ticks, quote.lots, inputs.next_order_id, inputs.next_command_id)
+        });
+        let candidates = post.as_ref().map(|post| [post]);
+        let paths = if post.is_some() { truncated_paths.as_deref_mut() } else { None };
+        let (waiting, mut posts) = inventory_reference_rows(
+            inputs, model, continuation, &lattice, state.lots,
+            candidates.as_ref().map_or(&[], |candidate| candidate.as_slice()),
+            review_end_ns, deadline_seconds, source_remaining, paths,
+            waiting_capital, &state.disposal, None, post.is_none(), &mut review, work, None,
+        )?;
+        let rebuilt = if post.is_some() { posts.pop() } else { waiting };
+        states.push(rebuilt.ok_or_else(|| {
+            format!("Unknown: original review lacks the selected action at inventory {}", state.lots)
+        })?);
+    }
+    Ok(super::snapshot::RenewalDomainRows { domain_evidence_sha256, states })
 }
 
 /// Compare one-command steps toward the inventory target against keeping
@@ -1203,7 +1261,7 @@ fn reference_fill_keys(context: FillContext) -> impl Iterator<Item = super::fill
 fn live_action_advantage(
     inputs: &ControlInputs<'_>, model: &Model, control: &super::snapshot::ControlSnapshot,
     candidate: &Candidate, working: bool, review_ns: u64, horizon: f64,
-) -> Result<(Interval, Option<FillMoments>)> {
+) -> Result<(Interval, Option<FillMoments>, Option<Interval>)> {
     let continuation = &control.continuation;
     let boundary = &continuation.inventory_boundary;
     let values = &control.inventory_values;
@@ -1259,18 +1317,21 @@ fn live_action_advantage(
     let mut comparison_scratch = InventoryComparisonScratch::default();
     work.charge(points.len().saturating_add(bands.len()))?;
     let origin_score = values.score_at_slices(origin, points.clone(), bands.clone(), constraints)?;
-    let score = action.compare_review(&baseline, constraints, &mut comparison_scratch, origin_score, &mut work, |successor, work| {
-        if let Some(&delta) = paired_deltas.get(&successor) {
-            return Ok(delta);
-        }
-        work.charge(points.len().saturating_add(bands.len()).max(1))?;
-        let successor_index = values.lots().binary_search(&successor)
-            .map_err(|_| "Unknown: live action successor outside the inventory lattice")?;
-        let delta = values.paired_score_difference(origin, successor_index, points.clone(), bands.clone(), constraints)?;
-        paired_deltas.insert(successor, delta);
-        Ok(delta)
-    })?;
-    Ok((score, forecast))
+    let (score, inventory_jump_advantage) = action.compare_review(
+        &baseline, constraints, &mut comparison_scratch, origin_score, &mut work,
+        |successor, work| {
+            if let Some(&delta) = paired_deltas.get(&successor) {
+                return Ok(delta);
+            }
+            work.charge(points.len().saturating_add(bands.len()).max(1))?;
+            let successor_index = values.lots().binary_search(&successor)
+                .map_err(|_| "Unknown: live action successor outside the inventory lattice")?;
+            let delta = values.paired_score_difference(origin, successor_index, points.clone(), bands.clone(), constraints)?;
+            paired_deltas.insert(successor, delta);
+            Ok(delta)
+        },
+    )?;
+    Ok((score, forecast, inventory_jump_advantage.filter(|_| score.lower > 0.0)))
 }
 
 /// Translate the published reference only within its covered order state.
@@ -1301,6 +1362,7 @@ pub(crate) fn follow_reference(
             },
             value: None, score: Interval::point(0.0), elapsed_seconds, rows: 0,
             resting_forecasts: Vec::new(), command_fill_forecast: None,
+            inventory_jump_advantage_per_second: None,
             reference_fifo_value: None,
         }],
         baseline: 0, choice: Choice::Baseline, desired_state: Some(working.clone()),
@@ -1381,14 +1443,14 @@ pub(crate) fn follow_reference(
             return Err("published command differs from its desired transition".into());
         }
         quote_legal(&plan)?;
-        let (score, command_fill_forecast) = live_action_advantage(
+        let (score, command_fill_forecast, inventory_jump_advantage_per_second) = live_action_advantage(
             inputs, model, control, &candidate, !working.orders.is_empty(), review_ns, horizon,
         )?;
         let candidate_index = decision.evaluated.len();
         decision.evaluated.push(Evaluated {
             candidate, value: None, score,
             elapsed_seconds, rows: 0, resting_forecasts: Vec::new(),
-            command_fill_forecast, reference_fifo_value: None,
+            command_fill_forecast, inventory_jump_advantage_per_second, reference_fifo_value: None,
         });
         if score.lower <= 0.0 {
             return Err("published action lacks a positive live advantage lower bound".into());
@@ -1539,6 +1601,7 @@ pub(crate) fn identify(
                     rows,
                     resting_forecasts,
                     command_fill_forecast: None,
+                    inventory_jump_advantage_per_second: None,
                     reference_fifo_value: None,
                 });
             }

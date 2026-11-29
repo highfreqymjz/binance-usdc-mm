@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Halt latched when the core journal passes its soft byte watermark.
@@ -1054,6 +1057,13 @@ pub struct State {
     model_cuts_verified: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     control_cuts_verified: bool,
+    /// Public training and scoring cuts from the latest verified installation.
+    /// They are retained independently of the active model and control rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    market_cut_receipt: Option<MarketCutReceipt>,
+    /// The preceding receipt, kept during the handoff between model publications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_market_cut_receipt: Option<MarketCutReceipt>,
     /// Publication time of the most recently withdrawn control snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     control_withdrawn_through_ns: Option<u64>,
@@ -1430,6 +1440,8 @@ impl State {
             control: None,
             model_cuts_verified: false,
             control_cuts_verified: false,
+            market_cut_receipt: None,
+            previous_market_cut_receipt: None,
             control_withdrawn_through_ns: None,
             last_decision: None,
             feedback_cancel_ttl_ns,
@@ -2000,7 +2012,7 @@ impl State {
     /// quadratic variation and Funding under its only admissible policy.
     pub fn local_continuation_from_facts(
         &self, model: &Model, now_ns: u64, through: &crate::control::model::Watermark,
-        inputs: Option<crate::control::snapshot::ContinuationInputs<'_>>,
+        inputs: crate::control::snapshot::ContinuationInputs<'_>,
         check_solver_resources: fn(usize) -> Result<()>,
     ) -> Result<crate::control::snapshot::LocalContinuation> {
         use crate::control::{
@@ -2030,24 +2042,22 @@ impl State {
         }
         if lattice != (0..=0) || !self.confirmed_flat_disposal(now_ns) {
             let missing = [
-                (inputs.as_ref().is_none_or(|inputs| inputs.official_mark.is_none()), "conditional Official Mark risk"),
-                (inputs.as_ref().is_none_or(|inputs| inputs.terminal.is_none()), "authorized conditional terminal exit law"),
-                (inputs.as_ref().is_none_or(|inputs| inputs.orders.is_none()), "joint resting and command path law"),
-                (settlement_ns <= end && inputs.as_ref().is_none_or(|inputs| inputs.funding.is_none()), "complete horizon Funding schedule"),
+                (inputs.official_mark.is_none(), "conditional Official Mark risk"),
+                (inputs.terminal.is_none(), "authorized conditional terminal exit law"),
+                (inputs.orders.is_none(), "joint resting and command path law"),
+                (inputs.funding.is_none(), "complete horizon Funding schedule"),
             ];
             let missing_evidence = || {
                 let components = missing.iter().filter_map(|&(absent, name)| absent.then_some(name))
                     .collect::<Vec<_>>().join(", ");
                 format!("Unknown: inventory {}..={} lacks {components}", lattice.start(), lattice.end())
             };
-            let Some(inputs) = inputs else {
-                return Err(missing_evidence());
-            };
-            let (Some(mark), Some((exit, rows)), Some(orders)) =
-                (inputs.official_mark, inputs.terminal, inputs.orders)
+            let (Some(mark), Some((exit, rows)), Some(orders), Some(funding_scope)) =
+                (inputs.official_mark, inputs.terminal, inputs.orders, inputs.funding)
             else {
                 return Err(missing_evidence());
             };
+            let solver = inputs.solver.ok_or("Unknown: nonflat continuation lacks a numerical solve budget")?;
             let model_sha = model.sha256()?;
             let cut_sha = self.working_transition_cut()?;
             let authorization_sha = crate::joint::controller::fingerprint(&self.config.mandate)?;
@@ -2066,25 +2076,27 @@ impl State {
                 return Err("Unknown: terminal or order law does not match the current valuation, authorization and gross domain".into());
             }
             orders.through.validate()?;
-            let mut work = crate::control::inventory::ResourceLimitedWork::new(inputs.maximum_solver_work, check_solver_resources);
-            let mut valid_until_ns = valid_until_ns.min(orders.valid_until_ns);
+            funding_scope.through.validate()?;
+            if !through.covers(&funding_scope.through) || funding_scope.model_sha256 != model_sha
+                || funding_scope.authorization_sha256 != authorization_sha
+                || funding_scope.valuation_cut_sha256 != cut_sha || funding_scope.operating_end_ns != end
+                || !crate::control::model::is_sha256(&funding_scope.schedule_sha256)
+            {
+                return Err("Unknown: horizon Funding evidence does not match the valuation or operating horizon".into());
+            }
+            let valid_until_ns = valid_until_ns.min(orders.valid_until_ns).min(funding_scope.valid_until_ns);
+            if valid_until_ns <= now_ns {
+                return Err("Unknown: continuation order or Funding evidence has expired".into());
+            }
+            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources);
             let (funding, funding_evidence_sha) = if settlement_ns > end {
-                (Vec::new(), crate::joint::controller::fingerprint(&(forecast, settlement_ns, end))?)
+                let expected = Self::no_settlement_schedule_sha(through, forecast, settlement_ns, end)?;
+                if !funding_scope.settlements.is_empty() || funding_scope.schedule_sha256 != expected {
+                    return Err("Unknown: empty Funding horizon does not match the committed next settlement".into());
+                }
+                (Vec::new(), crate::joint::controller::fingerprint(&funding_scope)?)
             } else {
-                let scope = inputs.funding.ok_or_else(missing_evidence)?;
-                scope.through.validate()?;
-                if !through.covers(&scope.through) || scope.model_sha256 != model_sha
-                    || scope.authorization_sha256 != authorization_sha
-                    || scope.valuation_cut_sha256 != cut_sha || scope.operating_end_ns != end
-                    || !crate::control::model::is_sha256(&scope.schedule_sha256)
-                {
-                    return Err("Unknown: horizon Funding evidence does not match the valuation or operating horizon".into());
-                }
-                valid_until_ns = valid_until_ns.min(scope.valid_until_ns);
-                if valid_until_ns <= now_ns {
-                    return Err("Unknown: horizon Funding evidence has expired".into());
-                }
-                let next = scope.settlements.last().filter(|next| next.settlement_ns == settlement_ns)
+                let next = funding_scope.settlements.last().filter(|next| next.settlement_ns == settlement_ns)
                     .ok_or("Unknown: horizon Funding evidence lacks the next official settlement")?;
                 let forecast_rate = forecast.rate_interval()?;
                 if next.rate.lower > forecast_rate.lower || next.rate.upper < forecast_rate.upper {
@@ -2092,7 +2104,7 @@ impl State {
                 }
                 let state_count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
                     .map_err(|_| "Funding inventory lattice size overflow")?;
-                let count = scope.settlements.len();
+                let count = funding_scope.settlements.len();
                 let cash_count = state_count.checked_mul(count).ok_or("Funding cash work overflow")?;
                 work.charge(cash_count.checked_add(count).ok_or("Funding cash work overflow")?)?;
                 reserve_solver_buffers(&mut work, &[
@@ -2100,10 +2112,10 @@ impl State {
                     (cash_count, std::mem::size_of::<Interval>()),
                 ])?;
                 work.reserve(1 << 16)?;
-                let evidence_sha = crate::joint::controller::fingerprint(&scope)?;
+                let evidence_sha = crate::joint::controller::fingerprint(&funding_scope)?;
                 let mut previous = None;
                 let mut funding = Vec::with_capacity(count);
-                for settlement in scope.settlements {
+                for settlement in funding_scope.settlements {
                     if settlement.settlement_ns < settlement_ns || settlement.settlement_ns > end
                         || previous.is_some_and(|time| settlement.settlement_ns >= time)
                     {
@@ -2122,16 +2134,13 @@ impl State {
                 }
                 (funding, evidence_sha)
             };
-            if valid_until_ns <= now_ns {
-                return Err("Unknown: continuation order or Funding evidence has expired".into());
-            }
             let (terminal_exit, terminal) = crate::control::terminal::TerminalExitEvidence::evaluate(exit, rows, lattice.clone(), &mut work)?;
             let boundary = InventoryBoundary {
                 terminal, funding, model_error: ValueVector::zero(),
-                maximum_step_seconds: inputs.maximum_step_seconds,
-                poisson_tail_tolerance: inputs.poisson_tail_tolerance,
-                maximum_solver_work: inputs.maximum_solver_work,
-                time_value_tolerance: inputs.time_value_tolerance,
+                maximum_step_seconds: solver.maximum_step_seconds,
+                poisson_tail_tolerance: solver.poisson_tail_tolerance,
+                maximum_solver_work: solver.maximum_solver_work,
+                time_value_tolerance: solver.time_value_tolerance,
             };
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
                 "continuation-facts-v1", through, &cut_sha, &mark, &terminal_exit, &orders,
@@ -2226,6 +2235,7 @@ impl State {
         review_seconds: f64,
         certified_until_ns: u64,
         check_solver_resources: fn(usize) -> Result<()>,
+        renewal_residual: &mut Option<Result<crate::control::inventory::InventoryRenewalResidual>>,
         certify: impl FnOnce(
             &crate::control::inventory::InventoryPolicy,
             &crate::control::inventory::InventoryValues,
@@ -2237,7 +2247,6 @@ impl State {
         crate::control::inventory::InventoryValues,
         Vec<crate::control::snapshot::InventoryDecision>,
         crate::control::snapshot::WorkingAssessment,
-        Result<crate::control::inventory::InventoryRenewalResidual>,
     )> {
         use crate::control::inventory::{ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
         use crate::control::snapshot::{ContinuationApproximation, InventoryDecision, RenewalErrorCertificate};
@@ -2377,13 +2386,19 @@ impl State {
             capital_by_inventory.push(waiting_capital);
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
-        let (policy, values, possibly_positive, (proof, renewal_residual)) = policy.improve_reference(
+        let (policy, values, possibly_positive, proof) = policy.improve_reference(
             continuation.maximum_remaining_seconds, remaining, constraints, &mut work,
             |policy, provisional, work| {
-                let (error, proof, identity) = if provisional_renewal {
-                    let policy_sha = policy.original_review_policy_sha256(continuation.maximum_remaining_seconds, work)?;
-                    provisional.admit_fingerprint(work)?;
-                    let values_sha = fingerprint(provisional)?;
+                if !provisional_renewal {
+                    *renewal_residual = Some(policy.renewal_residual(
+                        provisional, now_ns, continuation.operating_end_ns, None, work,
+                    ));
+                    return Ok((crate::control::reward::ValueVector::zero(), None));
+                }
+                let policy_sha = policy.original_review_policy_sha256(continuation.maximum_remaining_seconds, work)?;
+                provisional.admit_fingerprint(work)?;
+                let values_sha = fingerprint(provisional)?;
+                let certification = (|| {
                     work.charge(continuation.resting_orders.len())?;
                     let inputs_sha = continuation.renewal_inputs_sha256()?;
                     let review_inputs = certify(policy, provisional, &policy_sha, &values_sha, &inputs_sha, work)?;
@@ -2401,12 +2416,14 @@ impl State {
                         return Err("Unknown: original review residual evidence differs from the provisional solve".into());
                     }
                     let evidence = review_inputs.evaluate(policy, provisional, settlement, work)?;
-                    (evidence.cumulative_error(settlement)?, Some(evidence), Some((policy_sha, values_sha)))
-                } else {
-                    (crate::control::reward::ValueVector::zero(), None, None)
-                };
-                let residual = policy.renewal_residual(provisional, now_ns, continuation.operating_end_ns, identity, work);
-                Ok((error.clone(), (proof.map(|proof| (proof, error)), residual)))
+                    let error = evidence.cumulative_error(settlement)?;
+                    Ok::<_, String>((evidence, error))
+                })();
+                *renewal_residual = Some(policy.renewal_residual(
+                    provisional, now_ns, continuation.operating_end_ns, Some((policy_sha, values_sha)), work,
+                ));
+                let (proof, error) = certification?;
+                Ok((error.clone(), Some((proof, error))))
             },
             |waiting, selected, offset, work| {
                 let lots = waiting.lots;
@@ -2547,7 +2564,7 @@ impl State {
             }
             Err(reason) => return Err(reason),
         };
-        Ok((certified, values, decisions, working_assessment, renewal_residual))
+        Ok((certified, values, decisions, working_assessment))
     }
 
     /// Check one passive reference quote at a counterfactual lot coordinate
@@ -2970,11 +2987,6 @@ impl State {
 
     pub fn control_cuts_verified(&self) -> bool {
         self.control_cuts_verified
-    }
-
-    /// Whether this cut was verified when the current model or control was installed.
-    pub fn has_installed_publication_cut(&self, cut: &crate::control::model::Watermark) -> bool {
-        installed_publication_cuts(self).any(|known| known == cut)
     }
 
     /// The installed model binds the current contract and authorization end.
@@ -3646,6 +3658,51 @@ impl State {
             return Err("Unknown: Funding forecast settlement has elapsed".into());
         }
         Ok((forecast, settlement))
+    }
+
+    fn no_settlement_schedule_sha(
+        through: &crate::control::model::Watermark, forecast: &crate::facts::FundingForecast,
+        settlement_ns: u64, operating_end_ns: u64,
+    ) -> Result<String> {
+        crate::joint::controller::fingerprint(&(
+            "funding-before-next-official-settlement-v1", through, forecast, settlement_ns, operating_end_ns,
+        ))
+    }
+
+    /// The next official settlement is outside the operating interval at
+    /// this cut. An in-horizon settlement needs independent rate evidence.
+    pub fn funding_horizon_from_facts(
+        &self, model: &Model, through: &crate::control::model::Watermark,
+    ) -> Result<Option<crate::control::snapshot::HorizonFundingEvidence>> {
+        let now_ns = self.clock_ns;
+        let operating_end_ns = model.expires_ns;
+        if operating_end_ns <= now_ns || !model.evidence_covered_by(through)
+            || self.funding_history.as_ref().is_none_or(|history| !history.complete)
+        {
+            return Ok(None);
+        }
+        let (forecast, settlement_ns) = match self.current_inventory_funding(model, now_ns) {
+            Ok(facts) => facts,
+            Err(_) => return Ok(None),
+        };
+        if settlement_ns <= operating_end_ns {
+            return Ok(None);
+        }
+        let valid_until_ns = forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns)
+            .min(operating_end_ns);
+        if valid_until_ns <= now_ns {
+            return Ok(None);
+        }
+        Ok(Some(crate::control::snapshot::HorizonFundingEvidence {
+            through: through.clone(),
+            model_sha256: model.sha256()?,
+            authorization_sha256: crate::joint::controller::fingerprint(&self.config.mandate)?,
+            schedule_sha256: Self::no_settlement_schedule_sha(through, forecast, settlement_ns, operating_end_ns)?,
+            valuation_cut_sha256: self.working_transition_cut()?,
+            operating_end_ns,
+            valid_until_ns,
+            settlements: Vec::new(),
+        }))
     }
 
     fn inventory_funding_cash_per_long_lot(
@@ -5219,7 +5276,28 @@ impl State {
     /// holding clock, the directional exposure-time consumed, and the
     /// latched margin first crossing (final design §4.3, §6.5).
     fn apply_inner(&mut self, event: &Event) -> Result<()> {
+        // A checkpoint written before the receipt field existed may still
+        // carry a verified active model. Preserve its public cuts before a
+        // state transition can drop that model.
+        let prior_market_cuts = if self.market_cut_receipt.is_none()
+            && self.model_cuts_verified
+        {
+            self.model.as_deref().map(MarketCutReceipt::from_model)
+        } else {
+            None
+        };
         self.apply_scoped(event, false)?;
+        if let Some(receipt) = prior_market_cuts {
+            self.market_cut_receipt = Some(receipt);
+        }
+        if let Event::InstallModel { model, cuts_verified: true, .. }
+            | Event::SwitchModel { model, cuts_verified: true, .. } = event
+        {
+            let installed = MarketCutReceipt::from_model(model);
+            if self.market_cut_receipt.as_ref() != Some(&installed) {
+                self.previous_market_cut_receipt = self.market_cut_receipt.replace(installed);
+            }
+        }
         self.settle_identification()
     }
     /// Close the identification cycles whose order is terminal (or whose
@@ -5882,6 +5960,12 @@ impl State {
                                 || value.since_ms > value.requested_end_ms
                                 || [&value.regular, &value.special].into_iter().flatten().any(|range| {
                                     range.settlements == 0 || range.minimum_rate_atoms > range.maximum_rate_atoms
+                                })
+                                || value.latest_regular.is_some_and(|settlement| {
+                                    !(value.since_ms..=value.requested_end_ms).contains(&settlement.settlement_ms)
+                                        || value.regular.as_ref().is_none_or(|range| {
+                                            !(range.minimum_rate_atoms..=range.maximum_rate_atoms).contains(&settlement.rate_atoms)
+                                        })
                                 })
                             {
                                 return Err("invalid funding history recovery evidence".into());
@@ -7207,18 +7291,15 @@ impl State {
                     return Ok(());
                 }
                 self.settle_terminal_after_fact(*order_id, joint_frame)?;
-                let deferred: Vec<_> = self
-                    .commands
-                    .iter()
-                    .filter_map(|(command_id, intent)| {
+                let booked_filled = self.orders[order_id].order.filled;
+                let deferred: Vec<_> = self.pending_commands_for_order(*order_id)
+                    .filter_map(|(_, intent)| {
                         let receipt = intent.receipt.as_ref()?;
-                        (intent.resolved_evidence.is_none()
-                            && Self::target(&intent.command).ok() == Some(*order_id)
-                            && receipt.filled <= self.orders.get(order_id)?.order.filled)
-                            .then(|| (*command_id, receipt.clone()))
+                        (intent.resolved_evidence.is_none() && receipt.filled <= booked_filled)
+                            .then(|| receipt.clone())
                     })
                     .collect();
-                for (_, receipt) in deferred {
+                for receipt in deferred {
                     self.apply_inner(&Event::Receipt(receipt))?;
                 }
             }
@@ -7383,6 +7464,14 @@ enum CommitMode {
     CancelAudit,
 }
 
+type PublicationHashes = BTreeMap<u64, [u8; 32]>;
+
+struct PublicationVerification {
+    cuts: PublicationHashes,
+    cancelled: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<Result<()>>,
+}
+
 pub struct Engine {
     state: Arc<State>,
     journal: Journal,
@@ -7402,6 +7491,8 @@ pub struct Engine {
     /// Journal sequence, state sequence after it and chain hash of the
     /// recent records, oldest first (never journaled).
     appended: std::collections::VecDeque<(u64, u64, [u8; 32])>,
+    publication_verification: Option<PublicationVerification>,
+    verified_publication_cuts: PublicationHashes,
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -7840,6 +7931,47 @@ fn publication_verification(event: &Event) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarketCutReceipt {
+    trained_through: crate::control::model::Watermark,
+    scored_through: Option<crate::control::model::Watermark>,
+}
+
+impl MarketCutReceipt {
+    fn from_model(model: &Model) -> Self {
+        Self {
+            trained_through: model.market.trained_through.clone(),
+            scored_through: model.market.qualification.as_ref()
+                .map(|proof| proof.scored_through.clone()),
+        }
+    }
+
+    fn cuts(&self) -> impl Iterator<Item = &crate::control::model::Watermark> {
+        std::iter::once(&self.trained_through).chain(self.scored_through.iter())
+    }
+
+    fn matches_model(&self, model: &Model) -> bool {
+        self.trained_through == model.market.trained_through
+            && self.scored_through.as_ref() == model.market.qualification.as_ref()
+                .map(|proof| &proof.scored_through)
+    }
+}
+
+impl State {
+    /// Whether a verified Core installation covered these public evidence cuts.
+    pub fn has_market_cut_receipt(
+        &self,
+        trained: (u64, &str),
+        scored: Option<(u64, &str)>,
+    ) -> bool {
+        self.market_cut_receipt.iter().chain(self.previous_market_cut_receipt.iter()).any(|receipt| {
+            (receipt.trained_through.sequence, receipt.trained_through.chain_sha256.as_str()) == trained
+                && receipt.scored_through.as_ref().map(|cut| (cut.sequence, cut.chain_sha256.as_str())) == scored
+        })
+    }
+}
+
 /// Only installations committed by a writer that verified the named cuts
 /// carry provenance forward across a checkpoint or WAL reclamation.
 fn installed_publication_cuts(state: &State) -> impl Iterator<Item = &crate::control::model::Watermark> {
@@ -7847,9 +7979,17 @@ fn installed_publication_cuts(state: &State) -> impl Iterator<Item = &crate::con
         .flat_map(|model| model_publication_cuts(model))
         .chain(state.control.iter().filter(|_| state.control_cuts_verified)
             .flat_map(|snapshot| snapshot_publication_cuts(snapshot)))
+        .chain(state.market_cut_receipt.iter().flat_map(MarketCutReceipt::cuts))
+        .chain(state.previous_market_cut_receipt.iter().flat_map(MarketCutReceipt::cuts))
 }
 
 fn installed_publication_hashes(state: &State) -> Result<BTreeMap<u64, [u8; 32]>> {
+    if let (Some(receipt), Some(model)) = (&state.market_cut_receipt, &state.model)
+        && state.model_cuts_verified
+        && !receipt.matches_model(model)
+    {
+        return Err("verified market cut receipt differs from the installed model".into());
+    }
     let mut cuts = BTreeMap::new();
     for cut in installed_publication_cuts(state) {
         cut.validate()?;
@@ -7863,30 +8003,32 @@ fn installed_publication_hashes(state: &State) -> Result<BTreeMap<u64, [u8; 32]>
 fn verify_retained_cuts(
     path: &Path,
     max_record: usize,
+    segments: (u64, u64),
     anchor: (u64, [u8; 32]),
-    cuts: BTreeMap<u64, [u8; 32]>,
+    cuts: &PublicationHashes,
+    cancelled: &AtomicBool,
 ) -> Result<()> {
-    if cuts.is_empty() {
-        return Ok(());
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("publication WAL verification superseded".into());
     }
-    let mut reader = Journal::reader(path, max_record)?;
-    let mut matched = BTreeSet::new();
-    let mut previous = None::<u64>;
-    while let Some(record) = reader.next_cut() {
+    let mut reader = Journal::reader_for_verification(path, max_record, segments)?;
+    let mut unmatched = cuts.iter().peekable();
+    while !cancelled.load(Ordering::Relaxed) && let Some(record) = reader.next_cut() {
         let (sequence, hash) = record?;
-        if previous.is_some_and(|prior| prior.checked_add(1) != Some(sequence)) {
-            matched.clear();
-        }
-        if cuts.get(&sequence) == Some(&hash) {
-            matched.insert(sequence);
+        if let Some((&expected, expected_hash)) = unmatched.peek().copied()
+            && sequence >= expected
+        {
+            if sequence != expected || &hash != expected_hash {
+                return Err("publication cut is outside the verified durable Core WAL".into());
+            }
+            let _ = unmatched.next();
         }
         if sequence == anchor.0 {
-            if hash == anchor.1 && cuts.len() == matched.len() {
+            if hash == anchor.1 && unmatched.peek().is_none() {
                 return Ok(());
             }
             break;
         }
-        previous = Some(sequence);
     }
     Err("publication cut is outside the verified durable Core WAL".into())
 }
@@ -8175,6 +8317,8 @@ impl Engine {
             since,
             taken_commands: 0,
             appended,
+            publication_verification: None,
+            verified_publication_cuts: BTreeMap::new(),
         }
     }
     /// Recently appended records whose cut the Learner may still name: its
@@ -8380,6 +8524,14 @@ impl Engine {
         // onward. A readable checkpoint can still contain an incomplete ledger.
         if let Some(gap) = self.state.operating_ledger.first_unprojected_sequence {
             limit = limit.min(gap.saturating_sub(1));
+        }
+        // The verifier opens one segment at a time. Reclaiming through its
+        // first requested frame could unlink a file before it is opened.
+        if let Some(job) = &self.publication_verification
+            && !job.worker.is_finished()
+            && let Some((&first, _)) = job.cuts.first_key_value()
+        {
+            limit = limit.min(first.saturating_sub(1));
         }
         let reclaim_through = (self.verified.len() >= retained).then_some(limit);
         let reclaimed = if let Some(limit) = reclaim_through {
@@ -8596,6 +8748,66 @@ impl Engine {
     fn commit(&mut self, event: Event) -> Result<u64> {
         self.commit_from(event, None, CommitMode::Standard)
     }
+    /// Poll at installation time. A single reader authenticates older cuts
+    /// against a head already made durable by this writer.
+    fn verify_publication_cuts(
+        &mut self,
+        anchor: (u64, [u8; 32]),
+        mut missing: PublicationHashes,
+    ) -> Result<()> {
+        if self.publication_verification.as_ref().is_some_and(|job| job.worker.is_finished())
+            && let Some(job) = self.publication_verification.take()
+        {
+            let required = !job.cancelled.load(Ordering::Relaxed)
+                && job.cuts.iter().all(|(sequence, hash)| missing.get(sequence) == Some(hash));
+            match job.worker.join() {
+                Ok(Ok(())) => self.verified_publication_cuts.extend(job.cuts),
+                Ok(Err(reason)) if required => return Err(reason),
+                Err(_) if required => return Err("publication WAL verifier panicked".into()),
+                _ => {}
+            }
+        }
+        if let Some(job) = &self.publication_verification
+            && !job.cuts.iter().any(|(sequence, hash)| missing.get(sequence) == Some(hash))
+        {
+            job.cancelled.store(true, Ordering::Relaxed);
+        }
+        self.verified_publication_cuts.retain(|sequence, _| missing.contains_key(sequence));
+        for (sequence, hash) in &missing {
+            if self.verified_publication_cuts.get(sequence).is_some_and(|known| known != hash) {
+                return Err("publication cut has a different Core WAL hash".into());
+            }
+        }
+        missing.retain(|sequence, _| !self.verified_publication_cuts.contains_key(sequence));
+        let Some((&first, _)) = missing.first_key_value() else {
+            return Ok(());
+        };
+        if self.publication_verification.is_none() {
+            // Missing cuts precede the contiguous recent index. Its oldest
+            // durable frame is enough to link the older range to this writer.
+            let anchor = self.appended.front()
+                .filter(|(sequence, _, _)| {
+                    *sequence <= anchor.0 && missing.last_key_value()
+                        .is_some_and(|(&last, _)| last < *sequence)
+                })
+                .map_or(anchor, |&(sequence, _, hash)| (sequence, hash));
+            let segments = self.journal.verification_segments(first, anchor.0)?;
+            let path = self.path.clone();
+            let max_record = self.journal.maximum_record_bytes();
+            let cuts = missing.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let worker_cancelled = Arc::clone(&cancelled);
+            let worker = std::thread::Builder::new()
+                .name("publication-wal-verifier".into())
+                .spawn(move || {
+                    verify_retained_cuts(&path, max_record, segments, anchor, &cuts, &worker_cancelled)
+                })
+                .map_err(|error| format!("start publication WAL verifier: {error}"))?;
+            self.publication_verification = Some(PublicationVerification { cuts: missing, cancelled, worker });
+        }
+        Err("awaiting background verification of publication WAL cuts".into())
+    }
+
     fn commit_from(&mut self, mut event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
         if let Event::Attempt { command_id, .. } = &event {
             let intent = self.state.commands.get(command_id).ok_or("missing durable command")?;
@@ -8629,9 +8841,7 @@ impl Engine {
                     record_publication_cut(&mut missing, cut.sequence, hash)?;
                 }
             }
-            verify_retained_cuts(
-                &self.path, self.journal.maximum_record_bytes(), (next - 1, durable_hash), missing,
-            )?;
+            self.verify_publication_cuts((next - 1, durable_hash), missing)?;
         }
         match &mut event {
             Event::InstallModel { cuts_verified, .. }
@@ -8759,7 +8969,7 @@ impl Engine {
             cuts_verified: false,
         })
     }
-    /// The state sequence at a retained durable journal cut with this hash.
+    /// The state sequence at a recent durable journal cut with this hash.
     /// The Learner names cuts by journal record; the kernel orders its
     /// public trade bridge by state sequence.
     pub fn state_sequence_at(&self, sequence: u64, chain_hash: &[u8; 32]) -> Option<u64> {
@@ -8980,12 +9190,10 @@ impl Engine {
             ));
         }
         let reader = Journal::reader(path, max_record)?;
-        Self::inspect_history_from_genesis(path, max_record, reader, sequence, chain_hash, position, decoded_events, &observes, &mut visit)
+        Self::inspect_history_from_genesis(reader, sequence, chain_hash, position, decoded_events, &observes, &mut visit)
     }
 
     fn inspect_history_from_genesis<F>(
-        path: &Path,
-        max_record: usize,
         mut reader: crate::journal::RecordReader,
         sequence: u64,
         chain_hash: Option<[u8; 32]>,
@@ -9134,6 +9342,7 @@ impl Engine {
                     Ok((state, mut origin)) => {
                         origin.rejected = rejected;
                         let mut engine = Self::assemble(state, journal, path, Some(sequence));
+                        engine.appended = replay.recent_cuts;
                         engine.verified.push(VerifiedCheckpoint {
                             sequence,
                             path: candidate,
@@ -9182,6 +9391,7 @@ impl Engine {
         let (state, mut origin) = replay.finish(journal.head())?;
         origin.rejected = rejected;
         let mut engine = Self::assemble(state, journal, path, None);
+        engine.appended = replay.recent_cuts;
         engine.hygiene(&refused, &mut origin)?;
         engine.apply(Event::Restart)?;
         Ok(Resumed {

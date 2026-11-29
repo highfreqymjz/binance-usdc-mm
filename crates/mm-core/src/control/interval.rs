@@ -191,6 +191,31 @@ impl Interval {
         Self::new(lower.lower, exp_point(self.upper)?.upper)
     }
 
+    /// Natural logarithm enclosure using exact binary range reduction.
+    pub fn ln(self) -> Result<Self> {
+        self.validate()?;
+        if self.lower <= 0.0 {
+            return Err("interval logarithm requires positive endpoints".into());
+        }
+        let lower = log_point(self.lower)?;
+        if self.lower == self.upper {
+            return Ok(lower);
+        }
+        Self::new(lower.lower, log_point(self.upper)?.upper)
+    }
+
+    /// Square root enclosure from the correctly rounded IEEE 754 operation.
+    pub fn sqrt(self) -> Result<Self> {
+        self.validate()?;
+        if self.lower < 0.0 {
+            return Err("interval square root requires nonnegative endpoints".into());
+        }
+        if self.upper == 0.0 {
+            return Ok(Self::point(0.0));
+        }
+        Ok(Self::rounded(self.lower.sqrt(), self.upper.sqrt())?.max(Self::point(0.0)))
+    }
+
     /// Encloses 1 - exp(-x) without cancellation near zero.
     pub(crate) fn event_probability(self) -> Result<Self> {
         self.validate()?;
@@ -256,6 +281,53 @@ fn exp_point(x: f64) -> Result<Interval> {
         }
     }
     Ok(value)
+}
+
+fn log_point(value: f64) -> Result<Interval> {
+    if value == 1.0 {
+        return Ok(Interval::point(0.0));
+    }
+    let (normalized, shift) = if value.is_subnormal() {
+        (value * 4_503_599_627_370_496.0, 52)
+    } else {
+        (value, 0)
+    };
+    let bits = normalized.to_bits();
+    let exponent = ((bits >> 52) as i32) - 1023 - shift;
+    let mantissa = f64::from_bits((bits & ((1_u64 << 52) - 1)) | 1.0_f64.to_bits());
+    let one = Interval::point(1.0);
+    let m = Interval::point(mantissa);
+    // The mantissa lies in [1,2), so the exact series argument is in [0,1/3).
+    let z = Interval::point(mantissa - 1.0).div_positive(m.add(one)?)?;
+    let mantissa_log = log_ratio_series(z)?;
+    if exponent == 0 {
+        return Ok(mantissa_log);
+    }
+    let ln_two = log_ratio_series(one.div_positive(Interval::point(3.0))?)?;
+    mantissa_log.add(ln_two.scale(f64::from(exponent))?)
+}
+
+/// Encloses ln((1+z)/(1-z)) when the exact argument enclosed by z is in [0,1/3].
+pub(crate) fn log_ratio_series(z: Interval) -> Result<Interval> {
+    let zero = Interval::point(0.0);
+    if z == zero {
+        return Ok(zero);
+    }
+    let z_squared = z.mul(z)?.max(zero);
+    let mut power = z;
+    let mut sum = z;
+    let mut term = z;
+    // ln((1+z)/(1-z)) = 2 * (z + z³/3 + z⁵/5 + ...).
+    for k in (3..=39).step_by(2) {
+        power = power.mul(z_squared)?;
+        term = power.div_positive(Interval::point(f64::from(k)))?;
+        sum = sum.add(term)?;
+    }
+    // The exact z is at most 1/3. Successive terms have ratio at most 1/9.
+    let remainder = term.div_positive(Interval::point(8.0))?;
+    sum.add(Interval::new(0.0, remainder.upper.max(0.0))?)?
+        .scale(2.0)
+        .map(|hazard| hazard.max(Interval::point(0.0)))
 }
 
 fn event_probability_point(x: f64) -> Result<Interval> {

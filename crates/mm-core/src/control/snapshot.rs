@@ -111,11 +111,17 @@ pub struct HorizonFundingEvidence {
 
 /// Components produced independently of the reference solve. The core
 /// constructs the terminal inventory vector and rechecks the Funding schedule.
+#[derive(Default)]
 pub struct ContinuationInputs<'a> {
     pub official_mark: Option<OfficialMarkRiskEvidence>,
     pub terminal: Option<(super::terminal::TerminalExitScope, &'a [super::terminal::TerminalExitRow])>,
     pub orders: Option<OrderContinuationEvidence>,
     pub funding: Option<HorizonFundingEvidence>,
+    pub solver: Option<ContinuationSolverSettings>,
+}
+
+/// Numerical policy for the nonflat solve, independent of market evidence.
+pub struct ContinuationSolverSettings {
     pub maximum_solver_work: usize,
     pub maximum_step_seconds: f64,
     pub poisson_tail_tolerance: f64,
@@ -653,6 +659,7 @@ impl LocalContinuation {
         let requests = super::reward::REQUESTS;
         fixed.resources[requests] = fixed.resources[requests].add(Interval::point(initial_requests))?;
         Ok(InventoryReviewPath {
+            conditional_evidence_sha256: None,
             remaining_seconds: bounds.remaining_seconds,
             per_second: bounds.per_second.clone(),
             before_end_jumps: bounds.before_end_jumps.clone(),

@@ -3061,7 +3061,10 @@ pub(crate) fn run_stoppable(
                     Ok(file) => {
                         let retention = crate::model_lifecycle::learner::try_lock_retention(&config);
                         let limits = match &retention {
-                            Ok(_) => crate::model_lifecycle::learner::retention_watermarks(&config),
+                            Ok(_) => crate::model_lifecycle::learner::retention_watermarks(
+                                &config,
+                                engine.committed_watermark().0,
+                            ),
                             Err(reason) => Err(reason.clone()),
                         };
                         let limit = match limits {

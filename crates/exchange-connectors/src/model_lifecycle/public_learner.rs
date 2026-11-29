@@ -533,7 +533,11 @@ impl PublicationAnchor {
 }
 
 impl Committed {
-    pub(super) fn read(config: &ConfigFile, policy: &PublicLearning) -> Result<Self> {
+    pub(super) fn read(config: &ConfigFile, policy: &PublicLearning, state: Option<&State>) -> Result<Self> {
+        // Pin the release and its acknowledged bookmarks together while
+        // opening the frames. The writer and reclaimer take this lock
+        // exclusively when replacing the release or unlinking its WAL.
+        let _retention = learner::try_read_retention(&policy.directory)?;
         let publication: Self = learner::read(&policy.directory.join(COMMITTED))?
             .ok_or("awaiting a committed public learner publication")?;
         let checkpoint = checkpoint_identity(policy, &config.binding)?;
@@ -562,12 +566,14 @@ impl Committed {
             mm_core::journal::Journal::reader_after_position(
                 &config.core_wal, config.maximum_record_bytes, anchor.position, (cut.sequence, hash),
             )?;
-            let training_hash = mm_core::journal::parse_hex(&candidate.trained_through.chain_hash)
-                .ok_or("invalid public candidate training hash")?;
-            mm_core::journal::Journal::reader_after_position(
-                &config.core_wal, config.maximum_record_bytes, candidate.training_position,
-                (candidate.trained_through.sequence, training_hash),
-            )?;
+            if !state.is_some_and(|state| candidate.cuts_received_by(state)) {
+                let training_hash = mm_core::journal::parse_hex(&candidate.trained_through.chain_hash)
+                    .ok_or("invalid public candidate training hash")?;
+                mm_core::journal::Journal::reader_after_position(
+                    &config.core_wal, config.maximum_record_bytes, candidate.training_position,
+                    (candidate.trained_through.sequence, training_hash),
+                )?;
+            }
         } else if publication.anchor.is_some() {
             return Err("public release has an anchor without an incumbent".into());
         }
@@ -578,6 +584,17 @@ impl Committed {
         self.incumbent.as_ref()
     }
 
+}
+
+impl MarketCandidate {
+    fn cuts_received_by(&self, state: &State) -> bool {
+        state.has_market_cut_receipt(
+            (self.trained_through.sequence, &self.trained_through.chain_hash),
+            self.prospective.as_ref().map(|proof| {
+                (proof.scored_through.sequence, proof.scored_through.chain_hash.as_str())
+            }),
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -1267,14 +1284,15 @@ impl PublicState {
             }, bookmark)?;
         }
         evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
-        self.publish_committed(directory, checkpoint, contract)?;
-        self.acknowledge_checkpoint(directory, contract)
+        self.release_checkpoint(directory, checkpoint, contract)
     }
 
-    fn acknowledge_checkpoint(&self, directory: &Path, contract: &str) -> Result<()> {
-        // Retain a challenger that can be promoted and the incumbent used
-        // to build control publications. The fixed trainer seed is lineage.
+    fn release_checkpoint(&self, directory: &Path, checkpoint: &str, contract: &str) -> Result<()> {
+        // Keep the incumbent's raw cuts until the verified installation is
+        // covered by this learner's own durable checkpoint.
+        let state = self.position.as_ref().map(|(_, _, state)| state.as_ref());
         let floor = self.incumbent.iter().map(|item| &item.candidate)
+            .filter(|candidate| !state.is_some_and(|state| candidate.cuts_received_by(state)))
             .chain(self.challenger.iter().map(|item| &item.scored.candidate))
             .map(|candidate| candidate.trained_through.sequence)
             .min();
@@ -1282,7 +1300,9 @@ impl PublicState {
             .position
             .as_ref()
             .and_then(|(sequence, hash, _)| Some((*sequence, *hash, self.wal_position?)));
-        learner::acknowledge(directory, contract, bookmark, floor)
+        learner::acknowledge_after(directory, contract, bookmark, floor, || {
+            self.publish_committed(directory, checkpoint, contract)
+        })
     }
 
     fn publish_committed(&self, directory: &Path, checkpoint: &str, contract: &str) -> Result<()> {
@@ -1732,29 +1752,11 @@ fn restore_checkpoint(
 }
 
 fn authenticate_checkpoint(config: &ConfigFile, current: &PublicState) -> Result<()> {
+    learner::authenticate_consumer_checkpoint(config, current.position.as_ref(), current.wal_position)?;
     current.official_mark.authenticate(config)?;
-    if current.candidate_lineage_sha256.is_none() {
-        if current.checkpoint_candidates().next().is_some() {
-            return Err("public checkpoint has no authenticated candidate lineage".into());
-        }
-        return Ok(());
-    }
     if current.candidate_lineage_digest()? != current.candidate_lineage_sha256 {
         return Err("public checkpoint candidate lineage digest differs from its evidence".into());
     }
-    let (sequence, hash, _) = current
-        .position
-        .as_ref()
-        .ok_or("public checkpoint lacks its WAL cut")?;
-    let bookmark = current
-        .wal_position
-        .ok_or("public checkpoint lacks its WAL bookmark")?;
-    mm_core::journal::Journal::reader_after_position(
-        &config.core_wal,
-        config.maximum_record_bytes,
-        bookmark,
-        (*sequence, *hash),
-    )?;
     Ok(())
 }
 
@@ -1775,9 +1777,9 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     let checkpoint = checkpoint_identity(policy, &config.binding)?;
     let (mut current, recovery) = restore_checkpoint(config, policy, &checkpoint, &contract)?;
     authenticate_checkpoint(config, &current)?;
-    // Complete the publication and acknowledgement of the restored checkpoint.
-    current.publish_committed(directory, &checkpoint, &contract)?;
-    current.acknowledge_checkpoint(directory, &contract)?;
+    // Finish an interrupted release only after checking the restored cut
+    // against the current Trader chain in the first pass.
+    let mut release_pending = true;
     let mut running: Option<std::thread::JoinHandle<Result<Scored>>> = None;
     let mut saved_at = Instant::now();
     let mut saved_sequence = current.position.as_ref().map_or(0, |position| position.0);
@@ -1832,9 +1834,11 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
         }
         // Leave the read position at the warmup cut until its law is ready.
         // Records committed during the build then enter the incremental trainer.
-        if running.is_none()
-            && let Some(cut) = CoreWatermark::read(config)?
-        {
+        let published_cut = if running.is_none() { CoreWatermark::read(config)? } else { None };
+        if release_pending && current.position.is_some() && published_cut.is_none() {
+            return Err("public learner release has no committed Core watermark".into());
+        }
+        if let Some(cut) = published_cut {
             if let Some((sequence, _, _)) = &current.position
                 && *sequence > cut.sequence
             {
@@ -2121,7 +2125,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
         status_pending |= changed;
         let sequence = current.position.as_ref().map_or(0, |position| position.0);
         let record_budget = config.core_wal_checkpoint.every_records;
-        let required_save = decided || (checkpoint_pending && (saved_sequence == 0
+        let required_save = decided || (checkpoint_pending && (release_pending || saved_sequence == 0
             || (record_budget > 0 && sequence.saturating_sub(saved_sequence) >= record_budget)
             || current.wal_position.zip(saved_position).is_some_and(|(position, saved)| {
                 position.checkpoint_due_after(saved, checkpoint_bytes)
@@ -2130,11 +2134,16 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             let slot = if required_save { None } else { super::try_background_work(&config.core_wal)? };
             if required_save || slot.is_some() {
                 current.save(directory, &checkpoint, &contract)?;
+                release_pending = false;
                 checkpoint_pending = false;
                 saved_at = Instant::now();
                 saved_sequence = sequence;
                 saved_position = current.wal_position;
             }
+        }
+        if release_pending {
+            current.release_checkpoint(directory, &checkpoint, &contract)?;
+            release_pending = false;
         }
         // The Trader publishes a cut every second: the status follows the
         // decisions at once and the position at its own pace.

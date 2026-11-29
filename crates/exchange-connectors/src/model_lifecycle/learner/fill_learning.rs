@@ -1,8 +1,8 @@
 //! Causal Maker labels from committed own orders, public arrivals and ledger identities.
-use super::{COVERAGE_MISSES, Event, State, Watermark};
+use super::{Event, INVERSE_COVERAGE_MISSES, State, Watermark};
 use mm_core::{
     control::{
-        fill::{ConditionalFillForecast, FillCell, FillCellKey, FillContext, FillOutcome, OrderForecast, calibrate_hazard_tail},
+        fill::{ConditionalFillForecast, FillCell, FillCellKey, FillContext, FillOutcome, OrderForecast, SATURATED_LOG_MULTIPLIER, calibrate_hazard_tail},
         interval::Interval,
         kernel::ARRIVAL_BOUNDARIES_NS,
         model::MarketSupport,
@@ -39,20 +39,17 @@ fn count_probability(exact: u64, possible: u64, samples: u64, radius: f64) -> mm
         .probability()
 }
 
-fn confidence_radius(samples: u64, prefix: Option<u64>, estimates: f64) -> f64 {
-    if samples == 0 || prefix == Some(0) {
-        return f64::INFINITY;
-    }
-    let log_inverse_weight = |count| {
-        let n = count_interval(count).upper;
-        (n.ln().next_up() + (n + 1.0).next_up().ln().next_up()).next_up()
+fn confidence_radius(samples: u64, prefix: Option<u64>, estimates: f64) -> mm_core::Result<f64> {
+    let inverse_weight = |count| {
+        let count = count_interval(count);
+        count.mul(count.add(Interval::point(1.0))?)
     };
-    let family = (4.0 * estimates).next_up();
-    let log = ((family / COVERAGE_MISSES).next_up().ln().next_up()
-        + log_inverse_weight(samples)).next_up();
-    let log = (log + prefix.map_or(0.0, log_inverse_weight)).next_up();
-    let denominator = (2.0 * count_interval(samples).lower).next_down();
-    (log / denominator).next_up().sqrt().next_up()
+    let family = Interval::point(estimates).scale(4.0 * INVERSE_COVERAGE_MISSES)?;
+    let mut budget = family.mul(inverse_weight(samples)?)?;
+    if let Some(count) = prefix {
+        budget = budget.mul(inverse_weight(count)?)?;
+    }
+    Ok(budget.ln()?.div_positive(count_interval(samples).scale(2.0)?)?.sqrt()?.upper)
 }
 
 // Keep JSON object keys at the persistence boundary. Online observations
@@ -184,6 +181,16 @@ struct Exposure {
     through: Watermark,
 }
 
+#[derive(Default, Serialize)]
+pub(super) struct KeptQueueObservations {
+    exposures: usize,
+    labelled_arrivals: usize,
+    positive_fills: usize,
+    filled_lots: i128,
+    mark_labelled_filled_lots: i128,
+    signed_lot_mark_ticks: f64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ForecastErrors {
@@ -247,6 +254,34 @@ pub(super) struct FillLearning {
 impl FillLearning {
     pub(super) fn pending(&self) -> usize {
         self.watching.len() + self.awaiting.len()
+    }
+
+    /// Retained exposures by side, then zero versus positive queue-ahead upper bound.
+    pub(super) fn kept_queue_observations(&self) -> [[KeptQueueObservations; 2]; 2] {
+        let mut groups: [[KeptQueueObservations; 2]; 2] = Default::default();
+        for exposure in &self.exposures {
+            let context = exposure.origin.forecast.context;
+            let side = match context.quote.side {
+                1 => 0,
+                -1 => 1,
+                _ => continue,
+            };
+            let observations = &mut groups[side][usize::from(context.ahead_microlots > 0)];
+            observations.exposures += 1;
+            let Some(outcome) = &exposure.outcome else { continue };
+            observations.labelled_arrivals += 1;
+            if outcome.filled_lots <= 0 {
+                continue;
+            }
+            observations.positive_fills += 1;
+            observations.filled_lots += i128::from(outcome.filled_lots);
+            if let Some(mark) = outcome.mark_move_ticks {
+                observations.mark_labelled_filled_lots += i128::from(outcome.filled_lots);
+                observations.signed_lot_mark_ticks += f64::from(context.quote.side)
+                    * outcome.filled_lots as f64 * mark;
+            }
+        }
+        groups
     }
 
     fn archive(&mut self, exposure: Exposure) {
@@ -874,7 +909,9 @@ impl ServiceCheck {
     }
 
     fn consistent(&self, training_samples: u64, checks: f64) -> bool {
-        let radius = confidence_radius(self.samples, Some(training_samples), checks);
+        let Ok(radius) = confidence_radius(self.samples, Some(training_samples), checks) else {
+            return false;
+        };
         let observed = count_probability(self.positive, self.positive + self.unknown, self.samples, radius);
         let predicted = self.predicted_sum.div_positive(count_interval(self.samples))
             .and_then(Interval::probability);
@@ -1139,7 +1176,7 @@ impl SufficientStatistics {
         }
     }
 
-    fn calibration_radius(&self, samples: u64, frozen_training_samples: Option<u64>) -> f64 {
+    fn calibration_radius(&self, samples: u64, frozen_training_samples: Option<u64>) -> mm_core::Result<f64> {
         // Two tails and two splits for each quantity probability and Mark
         // numerator, plus price match and fill given price in this cell.
         let estimates = 3.0 * self.outcomes.len() as f64 + 2.0;
@@ -1157,7 +1194,7 @@ impl SufficientStatistics {
             return None;
         }
         let n = count_interval(samples);
-        let radius = self.calibration_radius(samples, (frozen_training_samples > 0).then_some(frozen_training_samples));
+        let radius = self.calibration_radius(samples, (frozen_training_samples > 0).then_some(frozen_training_samples)).ok()?;
         let target = count_probability(self.structural_positive,
             self.structural_positive + self.structural_unknown, samples, radius).ok()?;
         // Either endpoint at the probability boundary leaves an unbounded
@@ -1176,23 +1213,12 @@ impl SufficientStatistics {
             let probability = |value| {
                 mean_probability(value).map(|p| if upper_envelope { p.upper } else { p.lower })
             };
-            let mut lower = -1.0;
-            let mut upper = 1.0;
-            while probability(lower)? >= target {
-                let next = lower * 2.0;
-                if !next.is_finite() || (next.abs() > f64::MAX.ln() - f64::from_bits(1).ln()
-                    && probability(next)? == probability(lower)?) {
-                    return None;
-                }
-                lower = next;
-            }
-            while probability(upper)? <= target {
-                let next = upper * 2.0;
-                if !next.is_finite() || (next > f64::MAX.ln() - f64::from_bits(1).ln()
-                    && probability(next)? == probability(upper)?) {
-                    return None;
-                }
-                upper = next;
+            // The hazard evaluator has reached its binary64 endpoint
+            // enclosure by this magnitude for every interior probability.
+            let mut lower = -SATURATED_LOG_MULTIPLIER;
+            let mut upper = SATURATED_LOG_MULTIPLIER;
+            if probability(lower)? >= target || probability(upper)? <= target {
+                return None;
             }
             // Retaining the enclosing endpoints makes the numerical stopping
             // rule affect precision only, never confidence-set coverage.
@@ -1223,6 +1249,7 @@ impl SufficientStatistics {
         if self.outcomes.len() != bands.len() {
             return Err("fill statistics do not cover the quantity bands".into());
         }
+        let radius = self.calibration_radius(self.samples, frozen_training_samples)?;
         let mut censored = self.right_censored_quantities.range(..key.maximum_lots()).peekable();
         let mut censored_from_lower_bands = 0;
         let mut bounds = Vec::with_capacity(bands.len());
@@ -1236,7 +1263,7 @@ impl SufficientStatistics {
                 in_band.marks += source.marks;
             }
             bounds.push(self.band_bounds(
-                statistics, &in_band, censored_from_lower_bands, support, frozen_training_samples,
+                statistics, &in_band, censored_from_lower_bands, support, radius,
             )?);
             censored_from_lower_bands += in_band.samples;
         }
@@ -1245,7 +1272,7 @@ impl SufficientStatistics {
 
     fn band_bounds(
         &self, statistics: &OutcomeStatistics, censored_in_band: &RightCensoredQuantity,
-        censored_from_lower_bands: u64, support: Interval, frozen_training_samples: Option<u64>,
+        censored_from_lower_bands: u64, support: Interval, radius: f64,
     ) -> mm_core::Result<(Interval, Interval)> {
         let exact = statistics.exact.saturating_sub(censored_in_band.samples);
         let possible = statistics.possible.saturating_add(censored_from_lower_bands);
@@ -1253,7 +1280,6 @@ impl SufficientStatistics {
         let mark_sum = supported_mark_sum(statistics.mark_sum_bounds, statistics.marks, support)?
             .sub(supported_mark_sum(censored_in_band.mark_sum_bounds, censored_in_band.marks, support)?)?;
         let n = count_interval(self.samples);
-        let radius = self.calibration_radius(self.samples, frozen_training_samples);
         let probability = count_probability(exact, possible, self.samples, radius)?;
         let mark = if probability.lower == 0.0 {
             support
@@ -1282,7 +1308,7 @@ impl SufficientStatistics {
         if possible > self.price_matches {
             return None;
         }
-        let radius = self.calibration_radius(self.price_matches, frozen_training_samples);
+        let radius = self.calibration_radius(self.price_matches, frozen_training_samples).ok()?;
         count_probability(self.positive, possible, self.price_matches, radius).ok()
     }
 
@@ -1312,7 +1338,7 @@ impl SufficientStatistics {
         if possible > self.samples || self.samples == 0 {
             return None;
         }
-        let margin = self.calibration_radius(self.samples, frozen_training_samples);
+        let margin = self.calibration_radius(self.samples, frozen_training_samples).ok()?;
         count_probability(exact, possible, self.samples, margin).ok()
     }
 
@@ -1526,7 +1552,7 @@ impl CalibrationTrack {
             });
         }
         let price_bounds = |statistics: &SufficientStatistics, training_samples| {
-            let margin = statistics.calibration_radius(statistics.samples, training_samples);
+            let margin = statistics.calibration_radius(statistics.samples, training_samples).ok()?;
             count_probability(statistics.price_matches, statistics.price_matches,
                 statistics.samples, margin).ok()
         };

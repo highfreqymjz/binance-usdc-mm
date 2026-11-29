@@ -147,29 +147,25 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
         }
     }
     let missing_orders = state.active_orders().filter(|(id, _)| !seen.contains_key(*id));
-    let mut unsent_placements: BTreeMap<u64, Option<bool>> = missing_orders
-        .filter(|(_, order)| order.order.pending == Pending::Place && order.order.filled == 0)
-        .map(|(&id, _)| (id, None))
-        .collect();
-    if !unsent_placements.is_empty() {
+    for (&id, order) in missing_orders {
         // All historical placements must agree that no request was admitted.
         // No placement evidence, or any conflicting placement, leaves the order unresolved.
-        for (&id, intent) in &state.commands {
-            let order_id = match &intent.command.action {
-                Action::Post { key, .. } => key.id,
-                Action::Reduce { .. } => id,
-                Action::Cancel { .. } | Action::Amend { .. } => continue,
-            };
-            if let Some(evidence) = unsent_placements.get_mut(&order_id) {
-                *evidence.get_or_insert(true) &= matches!(
+        let unsent = if order.order.pending == Pending::Place && order.order.filled == 0 {
+            let posts = state.order_generation_commands(id)
+                .filter(|intent| matches!(&intent.command.action, Action::Post { .. }));
+            let reduce = state.commands.get(&id)
+                .filter(|intent| matches!(&intent.command.action, Action::Reduce { .. }));
+            let mut placements = posts.chain(reduce).peekable();
+            placements.peek().is_some() && placements.all(|intent| {
+                matches!(
                     intent.status,
                     CommandStatus::Prepared | CommandStatus::Waiting
-                ) && intent.request_serial.is_none();
-            }
-        }
-    }
-    for (id, _) in state.active_orders() {
-        if !seen.contains_key(id) && unsent_placements.get(id) != Some(&Some(true)) {
+                ) && intent.request_serial.is_none()
+            })
+        } else {
+            false
+        };
+        if !unsent {
             issues.push(format!("missing_known_order:{id}"));
         }
     }

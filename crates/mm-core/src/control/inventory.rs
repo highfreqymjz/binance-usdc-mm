@@ -104,7 +104,6 @@ impl InventoryReviewLaw {
         deadline_seconds.validate()?;
         if deadline_seconds.lower <= 0.0
             || deadline_seconds.upper != (review_end_ns - source_ns) as f64 / 1e9
-            || (deadline_seconds.lower != deadline_seconds.upper && review_end_ns != operating_end_ns)
         {
             return Err("invalid original inventory review deadline support".into());
         }
@@ -162,13 +161,17 @@ impl InventoryReviewLaw {
             if row.support_seconds != self.deadline_seconds || row.expected_seconds != self.deadline_seconds {
                 return Err("original review deadline row does not match its committed clock".into());
             }
-            return Ok(Interval::point((self.operating_end_ns - self.review_end_ns) as f64 / 1e9));
+            return Ok(self.deadline_remaining());
         }
         self.regional_successor_remaining(row, self.source_remaining())
     }
 
     pub(crate) fn source_remaining(&self) -> Interval {
         Interval::point((self.operating_end_ns - self.source_ns) as f64 / 1e9)
+    }
+
+    fn deadline_remaining(&self) -> Interval {
+        Interval::point((self.operating_end_ns - self.review_end_ns) as f64 / 1e9)
     }
 
     pub(crate) fn covers_source_remaining(&self, remaining: Interval) -> bool {
@@ -178,14 +181,22 @@ impl InventoryReviewLaw {
         if self.review_end_ns == self.operating_end_ns {
             return remaining == self.deadline_seconds;
         }
+        if self.deadline_seconds.lower != self.deadline_seconds.upper {
+            // The deadline stays on the calendar while the source moves.
+            // The latest source must still be inside the shortest modeled window.
+            return Interval::point(remaining.lower).sub(self.deadline_remaining())
+                .is_ok_and(|elapsed| elapsed.lower >= self.deadline_seconds.lower);
+        }
         remaining.lower >= self.deadline_seconds.upper
     }
 
     pub(crate) fn regional_successor_remaining(
         &self, row: InventoryReviewTiming, remaining: Interval,
     ) -> Result<Interval> {
-        if row.at_deadline && self.review_end_ns == self.operating_end_ns {
-            return Ok(Interval::point(0.0));
+        if row.at_deadline && (self.review_end_ns == self.operating_end_ns
+            || self.deadline_seconds.lower != self.deadline_seconds.upper)
+        {
+            return Ok(self.deadline_remaining());
         }
         remaining.sub(row.support_seconds)?.clamp(0.0, remaining.upper)
     }
@@ -412,6 +423,7 @@ pub(super) struct InventoryComparisonScratch {
 #[derive(Default)]
 struct InventoryQuantityPrefix {
     origin: Option<i64>,
+    last_jump_advantage: Option<Interval>,
     sides: [Vec<(i64, Interval, Interval, Interval)>; 2],
 }
 
@@ -773,6 +785,7 @@ pub(crate) struct InventoryReviewOutcome {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct InventoryReviewPath {
+    pub conditional_evidence_sha256: Option<String>,
     pub remaining_seconds: Interval,
     pub per_second: ValueVector,
     pub before_end_jumps: ValueVector,
@@ -1314,8 +1327,12 @@ impl InventoryState {
         &self, incumbent: &Self, constraints: &OperatingConstraints, scratch: &mut InventoryComparisonScratch, origin_score: Interval,
         work: &mut dyn SolverWork,
         continuation_difference: impl FnMut(i64, &mut dyn SolverWork) -> Result<Interval>,
-    ) -> Result<Interval> {
-        self.compare_review_until(incumbent, constraints, scratch, origin_score, work, None, continuation_difference)
+    ) -> Result<(Interval, Option<Interval>)> {
+        scratch.quantity_prefix.last_jump_advantage = None;
+        let score = self.compare_review_until(
+            incumbent, constraints, scratch, origin_score, work, None, continuation_difference,
+        )?;
+        Ok((score, scratch.quantity_prefix.last_jump_advantage))
     }
 
     pub(super) fn compare_review_until(
@@ -1450,7 +1467,9 @@ impl InventoryState {
                 advantage = advantage.add(rate_difference.mul(difference)?)?;
             }
         }
-        let telescoped = flow.add(prefix.evaluate(self.lots, &paired_rates)?)?;
+        let jump_advantage = prefix.evaluate(self.lots, &paired_rates)?;
+        prefix.last_jump_advantage = Some(jump_advantage);
+        let telescoped = flow.add(jump_advantage)?;
         advantage.clamp(telescoped.lower, telescoped.upper)
     }
 }
@@ -2313,6 +2332,10 @@ impl InventoryPolicy {
         self.states.iter().map(|state| state.reference_action.clone()).collect()
     }
 
+    pub(crate) fn states(&self) -> &[InventoryState] {
+        &self.states
+    }
+
     /// Evaluate the selected policy against its retained original review law.
     /// Coverage is restricted to this market cut and full review steps. A
     /// whole-horizon certificate additionally needs future-state, endpoint,
@@ -2456,7 +2479,9 @@ impl InventoryPolicy {
                 if probability.upper == 0.0 { continue }
                 if timing.at_deadline && terminal_deadline {
                     terminal_probability = probability;
-                } else if timing.at_deadline && remaining.lower == law.deadline_seconds.upper {
+                } else if timing.at_deadline && law.deadline_seconds.lower == law.deadline_seconds.upper
+                    && remaining.lower == law.deadline_seconds.upper
+                {
                     // The fixed horizon reaches T only at the lower
                     // endpoint of the source-time region.
                     terminal_probability = probability.hull(Interval::point(0.0));
@@ -2542,9 +2567,10 @@ impl InventoryPolicy {
         };
         if states.len() != self.states.len() || states.iter().zip(&self.states).any(|(region, selected)| {
             region.lots != selected.lots || action_geometry(region) != action_geometry(selected)
+                || region.disposal != selected.disposal
                 || region.original_review.as_ref().is_none_or(|review| review.law.operating_end_ns != operating_end_ns)
         }) {
-            return Err("Unknown: regional reviews do not cover the selected policy and operating end".into());
+            return Err("Unknown: regional reviews differ from the selected policy, terminal value or operating end".into());
         }
         Self::original_review_rows_sha256(states, &("renewal-region-rows-v1", operating_end_ns), work)
     }

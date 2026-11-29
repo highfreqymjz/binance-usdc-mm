@@ -1149,7 +1149,7 @@ impl Session {
                 if let Some(order_id) = observed.client_id.as_deref()
                     .and_then(|client_id| self.binding.order_id(client_id).ok())
                 {
-                    let mut matching = state.commands.values().filter(|intent| {
+                    let mut matching = state.order_generation_commands(order_id).filter(|intent| {
                         (matches!(intent.status,
                             mm_core::engine::CommandStatus::Attempted
                                 | mm_core::engine::CommandStatus::Unknown)

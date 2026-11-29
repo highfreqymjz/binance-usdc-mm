@@ -131,7 +131,7 @@ impl ProspectiveMoments {
             || (self.observations == 0 && self.unsupported_predictions == 0) != self.last_sequence.is_none()
             || self.unsupported_observed.as_ref().is_some_and(|observed| {
                 observed.count == 0 || observed.count > self.unsupported_predictions
-                    || !observed.elapsed_seconds.is_finite() || observed.elapsed_seconds <= 0.0
+                    || !observed.elapsed_seconds.is_finite() || observed.elapsed_seconds < 0.0
                     || !observed.squared_ticks.is_finite() || observed.squared_ticks < 0.0
             })
         {
@@ -214,7 +214,7 @@ impl FrozenMoments {
         let result: [f64; RESPONSES] = std::array::from_fn(|response| {
             x.iter().zip(&self.coefficients).map(|(x, coefficient)| x * coefficient[response]).sum()
         });
-        (result.iter().all(|x| x.is_finite()) && result[0] > 0.0
+        (result.iter().all(|x| x.is_finite()) && result[0] >= 0.0
             && result[2] >= result[1] * result[1]).then_some(result)
     }
 
@@ -229,7 +229,7 @@ impl FrozenMoments {
         let [elapsed, change, squared] = bounds;
         // E[Z²] - E[Z]² is concave for these affine fits. Its minimum
         // is attained at a vertex of the box, including degenerate axes.
-        let mut constraints_certified = elapsed.lower > 0.0;
+        let mut constraints_certified = elapsed.lower >= 0.0;
         for vertex in 0..(1usize << COORDINATES) {
             let mut mean = Interval::point(0.0);
             let mut second_moment = Interval::point(0.0);
@@ -488,8 +488,9 @@ impl Learning {
             self.parameters_sha256 = Some(current.parameters_sha256.clone());
         }
         if let Some(previous) = &self.previous {
+            // WAL order distinguishes receipts with equal receive timestamps.
             let duration = current.receive_ns.checked_sub(previous.receive_ns)
-                .filter(|&ns| ns > 0 && ns <= policy.maximum_market_age_ns);
+                .filter(|&ns| ns <= policy.maximum_market_age_ns);
             if previous.epoch == current.epoch && previous.connection == current.connection
                 && let Some(duration) = duration
             {

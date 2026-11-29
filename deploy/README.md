@@ -51,12 +51,17 @@ Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real
 
 ## Demo Execution 首装
 
-为 Demo 选择独立的实例名、部署标识和官方 Demo 账户。先准备完整的 Demo 配置模板，其中包含 `binding.environment=demo`、Demo 合约与账户、执行和恢复策略、Learner 策略、明确的订单/损失/资本范围及处置策略。模板中的交易权限、金额和终点由操作员审定。下面的生成器读取 Demo 的 `exchangeInfo`，核对精度和合约限制，生成请求窗和独立状态路径。
+为 Demo 选择独立实例名、部署标识和官方 Demo 账户。首装策略包含 `mode`、`deployment`、`account`、`account_inception_ms`、`account_policy`、`maintenance`、`money_decimals`、`quantity_decimals`、`exit_reserve_numerator`、`exit_reserve_denominator`、`capabilities` 和 `mandate`。如已有经核对的账户费率，可提供 `fee_schedule`。策略中的金额、手数和保证金档位采用明确审定的原子精度。生成器拒绝精度与 Demo 规则不符的策略。
+
+`mode=diagnostic` 要求独立识别授权，使用其预算和复核范围收集真实执行证据。`mode=economic` 要求经营授权，继续通过现有统计、资金、风险和退出资格门。两者均需独立运行授权。
 
 ```sh
 /opt/mm/current/bin/mm-mkconfig.py --venue binance --symbol "$SYMBOL" \
-  --demo-execution-template "$DEMO_CONFIG_TEMPLATE" --out "/var/lib/mm/$DEMO_INSTANCE"
+  --demo-policy "$DEMO_POLICY" --out "/var/lib/mm/$DEMO_INSTANCE" \
+  --server-uncertainty-ms "$DEMO_CLOCK_BOUND_MS" --exclusive-request-scopes
 ```
+
+生成器读取 Demo `exchangeInfo`，生成合约的交易所字段和请求窗，以及用于单实例的恢复、WAL、公共学习与 Learner 配置。运行时校验生成的请求负载和恢复时序。公共学习从本实例的新时间原点开始，经营期限沿用审定的 Demo 授权。已有审定的完整执行配置也可通过 `--demo-execution-template` 首装。
 
 在目标 Linux 主机上，以可写入该空实例目录且具有正确文件组的服务账户运行生成器。Trader 状态在 `/var/lib/mm/<instance>`，Learner 状态在 `/var/lib/mm-learner/<instance>`，应使用从未运行过的实例目录。生成器离线校验最终配置并原子写入 `config.json`。完成后，按下节为该配置字节和当前发布二进制签署授权，将该实例的环境及凭证写入其独立文件。启动已授权的 Trader，首份 WAL 可读后启动对应的独立 watchdog。正常增险需要 watchdog 就绪和其他现有风险门通过。
 

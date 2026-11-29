@@ -37,6 +37,16 @@ pub struct FundingHistory {
     pub complete: bool,
     pub regular: Option<FundingRateRange>,
     pub special: Option<FundingRateRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_regular: Option<FundingSettlementObservation>,
+}
+
+/// A public settled rate in 10^-18 units. This does not book private cash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingSettlementObservation {
+    pub settlement_ms: u64,
+    pub rate_atoms: i128,
 }
 
 /// Exact rates in 10^-18 units. Historical extrema do not bound future rates.

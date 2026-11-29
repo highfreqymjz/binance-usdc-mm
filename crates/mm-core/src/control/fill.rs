@@ -373,6 +373,10 @@ impl FillCell {
     }
 }
 
+/// Beyond this absolute log multiplier, an interior binary64 probability
+/// is enclosed by the extreme event or survival interval.
+pub const SATURATED_LOG_MULTIPLIER: f64 = 1500.0;
+
 /// Evaluate 1 - (1-p)^exp(log_multiplier) at the monotone endpoints.
 pub fn calibrate_hazard_tail(tail: Interval, rate: Interval) -> Result<Interval> {
     tail.validate()?;
@@ -397,10 +401,10 @@ fn calibrated_hazard_point(p: f64, log_multiplier: f64) -> Result<Interval> {
     // For a binary64 0 < p < 1, 2^-1074 <= -ln(1-p) < 53.
     // The same e^(3/4) > 2 bound used by exp makes these extreme cases
     // fall outside the representable survival or event-probability range.
-    if log_multiplier >= 1500.0 {
+    if log_multiplier >= SATURATED_LOG_MULTIPLIER {
         return cap.event_probability();
     }
-    if log_multiplier <= -1500.0 {
+    if log_multiplier <= -SATURATED_LOG_MULTIPLIER {
         return Interval::new(0.0, f64::from_bits(1));
     }
     let mut hazard = if p <= 0.5 {
@@ -427,22 +431,9 @@ fn calibrated_hazard_point(p: f64, log_multiplier: f64) -> Result<Interval> {
 
 fn small_probability_hazard(p: f64) -> Result<Interval> {
     let p = Interval::point(p);
+    // -ln(1-p) is the log ratio with z = p/(2-p), where p <= 1/2.
     let z = p.div_positive(Interval::point(2.0).sub(p)?)?.max(Interval::point(0.0));
-    let z_squared = z.mul(z)?.max(Interval::point(0.0));
-    let mut power = z;
-    let mut sum = z;
-    let mut term = z;
-    // -ln(1-p) = 2 * (z + z³/3 + z⁵/5 + ...), z = p/(2-p).
-    for k in (3..=39).step_by(2) {
-        power = power.mul(z_squared)?;
-        term = power.div_positive(Interval::point(f64::from(k)))?;
-        sum = sum.add(term)?;
-    }
-    // The exact z is at most 1/3. Omitted terms have ratio at most 1/9.
-    let remainder = term.div_positive(Interval::point(8.0))?;
-    sum.add(Interval::new(0.0, remainder.upper.max(0.0))?)?
-        .scale(2.0)
-        .map(|hazard| hazard.max(Interval::point(0.0)))
+    super::interval::log_ratio_series(z)
 }
 
 fn intersection_probability(left: Interval, right: Interval) -> Result<Interval> {

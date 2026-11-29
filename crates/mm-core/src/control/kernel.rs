@@ -129,16 +129,58 @@ impl StepRow {
 
     fn terminal_branch_sha256(&self, context_sha256: &str) -> Result<String> {
         crate::joint::controller::fingerprint(&(
-            "terminal-command-public-row-v1", context_sha256, self.event, self.aggregate_channel,
+            "terminal-command-public-row-v2", context_sha256, self.event, self.aggregate_channel,
             self.probability, self.review_timing(), self.mark_change_ticks,
             self.trade_lot_support, self.bid_after_ticks, self.ask_after_ticks,
         ))
     }
 }
 
-pub(crate) struct TerminalCommandBranchBounds {
-    pub(crate) public_row_sha256: String,
-    pub(crate) path: super::snapshot::ContinuationLotBounds,
+pub struct TerminalCommandBranchBounds {
+    pub public_row_sha256: String,
+    pub conditional_path_evidence_sha256: String,
+    pub outcomes: Vec<TerminalCommandOutcome>,
+}
+
+pub struct TerminalCommandPublicBranch {
+    pub sha256: String,
+    pub event: EventTag,
+    pub aggregate_channel: Option<usize>,
+    pub probability: Interval,
+    pub expected_seconds: Interval,
+    pub time_support_seconds: Interval,
+    pub mark_change_ticks: Interval,
+    pub trade_lot_support: Option<(i64, Option<i64>)>,
+    pub bid_after_ticks: i64,
+    pub ask_after_ticks: i64,
+}
+
+pub struct TerminalCommandReview<'a, 'model> {
+    pub input: &'a KernelInput<'model>,
+    pub command: &'a CommandTransition,
+    pub source_remaining_seconds: Interval,
+    pub deadline_seconds: Interval,
+    pub executable_fills: (i64, i64),
+    pub fee_rounding_scale: u8,
+    pub funding: &'a [super::inventory::InventoryFunding],
+    pub branches: &'a [TerminalCommandPublicBranch],
+}
+
+/// Produce one joint conditional law for each positive-mass public branch,
+/// in branch order. Each law applies throughout the source-time region.
+pub type TerminalCommandPathProducer<'a> = dyn FnMut(
+    TerminalCommandReview<'_, '_>,
+    &mut dyn SolverWork,
+) -> Result<Vec<TerminalCommandBranchBounds>> + 'a;
+
+pub struct TerminalCommandOutcome {
+    /// Conditional on this public row across its certified deadline interval.
+    pub probability: Interval,
+    /// Net fills of the target generations and all concurrent orders by review.
+    pub signed_fill_lots: (i64, i64),
+    /// Complete value through disposal. Includes Funding cash conditioned on
+    /// inventory at each settlement. The core adds the initial request.
+    pub path: super::snapshot::ContinuationLotBounds,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -327,9 +369,7 @@ impl InventoryReview {
             return Err("inventory review deadline differs from its kernel horizon".into());
         }
         deadline_seconds.validate()?;
-        if deadline_seconds.lower <= 0.0 || deadline_seconds.upper != input.horizon_seconds
-            || (deadline_seconds.lower != deadline_seconds.upper && review_end_ns != operating_end_ns)
-        {
+        if deadline_seconds.lower <= 0.0 || deadline_seconds.upper != input.horizon_seconds {
             return Err("invalid inventory review deadline support".into());
         }
         work.reserve(0)?;
@@ -715,9 +755,7 @@ pub(crate) fn command_inventory_state(
     command: &CommandTransition,
     continuation: &super::snapshot::LocalContinuation,
     source_remaining: Interval,
-    // One bound per positive-mass public row, in review order, for every
-    // deadline in the source-time region.
-    terminal_paths: Option<&[TerminalCommandBranchBounds]>,
+    terminal_paths: Option<&mut TerminalCommandPathProducer<'_>>,
     fee_rounding_scale: u8,
     lattice: &std::ops::RangeInclusive<i64>,
     disposal: ValueVector,
@@ -743,15 +781,6 @@ pub(crate) fn command_inventory_state(
     }
     work.charge(review.rows.len().max(1))?;
     reserve_solver_items::<InventoryReviewRow>(work, review.rows.len())?;
-    let proof = input.execution.qualification.as_ref().filter(|proof| {
-        (proof.qualified_at_ns..proof.valid_until_ns).contains(&input.now_ns)
-    }).ok_or("Unknown: reference command lacks applicable private execution evidence")?;
-    if source_remaining != anchor {
-        let expiry_remaining = continuation.operating_end_ns.saturating_sub(proof.valid_until_ns) as f64 / 1e9;
-        if source_remaining.lower <= expiry_remaining {
-            return Err("Unknown: private execution law expires within the command source-time region".into());
-        }
-    }
     let previous = command.previous(&input.orders)?;
     let requested = command.requested.as_ref();
     command.requested_at_cut(&input.orders)?;
@@ -801,53 +830,93 @@ pub(crate) fn command_inventory_state(
     if gross_lots > u64::from(continuation.maximum_gross_lots) {
         return Err("Unknown: command review outside the certified gross domain".into());
     }
-    if variable_deadline {
+    if let Some(produce) = terminal_paths {
         if forecast.is_some() {
-            return Err("Unknown: terminal-truncated command path does not supply a point-cut fill forecast".into());
+            return Err("Unknown: truncated command path does not supply a fill forecast".into());
         }
-        let bounds = terminal_paths
-            .ok_or("Unknown: terminal-truncated command lacks branch-conditional whole-path evidence")?;
         let public_rows = review.rows.iter().filter(|row| row.probability.upper > 0.0);
         let count = public_rows.clone().count();
-        if bounds.len() != count {
-            return Err("Unknown: terminal-truncated command does not cover every positive-mass review row".into());
-        }
         let reference = continuation.resting_inventory_reference.as_ref()
             .ok_or("Unknown: terminal-truncated command lacks a certified inventory reference range")?;
         let maximum = order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots));
         let target = if order.side > 0 { (0, maximum) } else { (-maximum, 0) };
-        let signed_fill_lots = (
+        let executable_fills = (
             target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
             target.1.checked_add(other_bounds.1).ok_or("reference maximum fill overflow")?,
         );
+        work.reserve(1 << 16)?;
+        let context_sha256 = crate::joint::controller::fingerprint(&(
+            &continuation.evidence_sha256,
+            (input.now_ns, input.inventory_lots, source_remaining, deadline, review.review_end_ns()),
+            (&input.touch, input.memory_h, input.memory_error_by_decay, input.features, input.mark_support_ticks),
+            (input.money_per_lot_tick, input.maker_fee_rate, fee_rounding_scale),
+            (command.operation, &command.previous, requested, &input.orders),
+        ))?;
+        reserve_solver_items::<TerminalCommandPublicBranch>(work, count)?;
+        work.charge(review.rows.len())?;
+        let branches = public_rows.map(|row| Ok(TerminalCommandPublicBranch {
+            sha256: row.terminal_branch_sha256(&context_sha256)?,
+            event: row.event,
+            aggregate_channel: row.aggregate_channel,
+            probability: row.probability,
+            expected_seconds: row.elapsed_seconds,
+            time_support_seconds: row.time_support_seconds,
+            mark_change_ticks: row.mark_change_ticks,
+            trade_lot_support: row.trade_lot_support,
+            bid_after_ticks: row.bid_after_ticks,
+            ask_after_ticks: row.ask_after_ticks,
+        })).collect::<Result<Vec<_>>>()?;
+        let bounds = produce(TerminalCommandReview {
+            input, command, source_remaining_seconds: source_remaining, deadline_seconds: deadline,
+            executable_fills, fee_rounding_scale, funding: &continuation.inventory_boundary.funding,
+            branches: &branches,
+        }, work)?;
+        if bounds.len() != count {
+            return Err("Unknown: terminal-truncated command does not cover every positive-mass review row".into());
+        }
+        let outcome_count = bounds.iter().try_fold(0usize, |total, branch| {
+            total.checked_add(branch.outcomes.len()).ok_or("terminal command outcome count overflow")
+        })?;
         reserve_solver_buffers(work, &[
             (count, std::mem::size_of::<InventoryReviewRow>()),
-            (count, std::mem::size_of::<InventoryReviewOutcome>()),
-            (count, std::mem::size_of::<InventoryReviewPath>() + 2 * std::mem::size_of::<usize>()),
+            (outcome_count, std::mem::size_of::<InventoryReviewOutcome>()),
+            (outcome_count, std::mem::size_of::<InventoryReviewPath>() + 2 * std::mem::size_of::<usize>() + 64),
         ])?;
-        work.charge(count)?;
-        let context_sha256 = crate::joint::controller::fingerprint(&(
-            &continuation.evidence_sha256, input.now_ns, input.inventory_lots,
-            source_remaining, command.operation, &command.previous, requested, &input.orders,
-        ))?;
-        let rows = public_rows.zip(bounds).map(|(row, bounds)| {
-            if row.terminal_branch_sha256(&context_sha256)? != bounds.public_row_sha256 {
+        work.charge(count.checked_add(outcome_count).ok_or("terminal command review work overflow")?)?;
+        let rows = branches.iter().zip(bounds).map(|(row, bounds)| {
+            if row.sha256 != bounds.public_row_sha256 {
                 return Err("Unknown: terminal command path differs from its public review row".into());
             }
-            let path = continuation.terminal_truncated_command_path(
-                &bounds.path, other_fee_lots.unsigned_abs(), input.requests,
-            )?;
-            let value = path.evaluate(source_remaining)?;
+            if !super::model::is_sha256(&bounds.conditional_path_evidence_sha256) {
+                return Err("Unknown: terminal command path lacks conditional evidence".into());
+            }
+            let path_evidence_sha256 = crate::joint::controller::fingerprint(&(
+                &row.sha256, &bounds.conditional_path_evidence_sha256,
+            ))?;
+            validate_mixture_mass_iter(bounds.outcomes.iter().map(|outcome| (outcome.probability, ())))?;
+            let outcomes = bounds.outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0)
+                .map(|outcome| {
+                    let (low, high) = outcome.signed_fill_lots;
+                    if low > high || low < executable_fills.0 || high > executable_fills.1 {
+                        return Err("Unknown: terminal command outcome exceeds executable fill support".into());
+                    }
+                    let mut path = continuation.terminal_truncated_command_path(
+                        &outcome.path, other_fee_lots.unsigned_abs(), input.requests,
+                    )?;
+                    path.conditional_evidence_sha256 = Some(path_evidence_sha256.clone());
+                    let value = path.evaluate(source_remaining)?;
+                    Ok(InventoryReviewOutcome {
+                        probability: outcome.probability,
+                        signed_fill_lots: outcome.signed_fill_lots,
+                        signed_fill_prefix_lots: None,
+                        reward: value.sub(reference)?,
+                        path_score: constraints.map(|weights| weights.score(&value)).transpose()?,
+                        path_value: Some(std::sync::Arc::new(path)),
+                    })
+                }).collect::<Result<Vec<_>>>()?;
             Ok(InventoryReviewRow {
                 probability: row.probability,
-                outcomes: vec![InventoryReviewOutcome {
-                    probability: Interval::point(1.0),
-                    signed_fill_lots,
-                    signed_fill_prefix_lots: None,
-                    reward: value.sub(reference)?,
-                    path_score: constraints.map(|weights| weights.score(&value)).transpose()?,
-                    path_value: Some(std::sync::Arc::new(path)),
-                }],
+                outcomes,
                 fill_reward: None,
                 fill_tails: None,
             })
@@ -855,6 +924,18 @@ pub(crate) fn command_inventory_state(
         return InventoryState::from_review_scored(
             input.inventory_lots, lattice, &rows, &review.law, source_remaining, disposal, constraints, work,
         );
+    }
+    if variable_deadline {
+        return Err("Unknown: variable-deadline command lacks branch-conditional whole-path evidence".into());
+    }
+    let proof = input.execution.qualification.as_ref().filter(|proof| {
+        (proof.qualified_at_ns..proof.valid_until_ns).contains(&input.now_ns)
+    }).ok_or("Unknown: reference command lacks applicable private execution evidence")?;
+    if source_remaining != anchor {
+        let expiry_remaining = continuation.operating_end_ns.saturating_sub(proof.valid_until_ns) as f64 / 1e9;
+        if source_remaining.lower <= expiry_remaining {
+            return Err("Unknown: private execution law expires within the command source-time region".into());
+        }
     }
     // Old and amended generations share the order's cumulative quantity.
     // The gross bound counts their maximum once and retains every other order.

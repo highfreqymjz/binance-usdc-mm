@@ -412,7 +412,15 @@ struct Scan {
 }
 impl Scan {
     fn open(path: &Path, max_record: usize, writable: bool) -> Result<Self> {
-        let segments = segments(path)?;
+        Self::open_segments(segments(path)?, max_record, writable)
+    }
+
+    fn open_segments(
+        segments: Vec<(u64, PathBuf)>,
+        max_record: usize,
+        writable: bool,
+    ) -> Result<Self> {
+        let (index, path) = segments.first().ok_or("journal scan has no segments")?;
         let mut options = OpenOptions::new();
         options.read(true).write(writable);
         let mut file = options.open(path).map_err(err)?;
@@ -427,7 +435,8 @@ impl Scan {
         let end = file.metadata().map_err(err)?.len();
         let mut magic = [0; 8];
         file.read_exact(&mut magic).map_err(err)?;
-        let (next, hash) = if &magic == MAGIC_V2 {
+        let expected_magic = if *index == 0 { MAGIC_V2 } else { SEGMENT_MAGIC };
+        let (next, hash) = if &magic == expected_magic {
             if end < SEGMENT_HEADER {
                 return Err("journal header missing".into());
             }
@@ -1207,6 +1216,29 @@ impl Journal {
             .find(|s| s.index > 0)
             .map_or(self.active_first, |s| s.first)
     }
+    /// Select the start of a contiguous retained range from writer metadata.
+    /// Its frames still need to be authenticated against the durable head.
+    pub(crate) fn verification_segments(&self, first: u64, through: u64) -> Result<(u64, u64)> {
+        if first > through || through >= self.durable.0 {
+            return Err("publication verification range exceeds the durable WAL".into());
+        }
+        let (first_index, first_sequence) = self.sealed.iter().find(|segment| segment.index != 0)
+            .map_or((self.active, self.active_first), |segment| (segment.index, segment.first));
+        if first_index > 1 && first < first_sequence {
+            return Err("publication cut precedes a reclaimed WAL segment".into());
+        }
+        let segment_at = |sequence| {
+            if sequence >= self.active_first {
+                Some(self.active)
+            } else {
+                self.sealed.iter().rev().find(|segment| segment.first <= sequence)
+                    .map(|segment| segment.index)
+            }
+        };
+        let start = segment_at(first).ok_or("publication cut predates this WAL")?;
+        let end = segment_at(through).ok_or("publication anchor predates this WAL")?;
+        Ok((start, end))
+    }
     /// Sealed segments retained in the chain, segment 0 included.
     pub fn sealed_segments(&self) -> usize {
         self.sealed.len()
@@ -1708,6 +1740,24 @@ impl Journal {
     pub fn reader(path: &Path, max_record: usize) -> Result<RecordReader> {
         Self::reader_with_policy(path, max_record, TailPolicy::Strict)
     }
+    /// Read the contiguous range named by the writer. The writer must protect
+    /// that range against reclamation until the reader closes it.
+    pub(crate) fn reader_for_verification(
+        path: &Path,
+        max_record: usize,
+        segments: (u64, u64),
+    ) -> Result<RecordReader> {
+        check_capacity(max_record)?;
+        let files = (segments.0..=segments.1)
+            .map(|index| (index, segment_path(path, index)))
+            .collect();
+        Ok(RecordReader {
+            scan: Scan::open_segments(files, max_record, false)?,
+            policy: TailPolicy::Strict,
+            torn: None,
+            done: false,
+        })
+    }
     /// Start at a retained bookmark and require subsequent records to extend its hash.
     pub fn reader_after_position(
         path: &Path,
@@ -1744,11 +1794,16 @@ impl Journal {
         max_record: usize,
         position: ReadPosition,
         cut: (u64, [u8; 32]),
+        durable_through: u64,
     ) -> Result<()> {
-        let mut reader = Self::reader_after_position(path, max_record, position, cut)?;
-        // Reclamation also needs a retained successor that extends this frame.
-        if !reader.verify_successor()? {
+        // A complete frame can be visible to a reader before the writer's fsync.
+        if cut.0 >= durable_through {
             return Err("awaiting committed successor for reclamation".into());
+        }
+        let mut reader = Self::reader_after_position(path, max_record, position, cut)?;
+        // Reclamation also needs the retained successor to extend this frame.
+        if !reader.verify_successor()? {
+            return Err("committed successor for reclamation is missing".into());
         }
         Ok(())
     }
@@ -1866,7 +1921,7 @@ mod tests {
             assert!(segment_path(&path, position.segment).exists());
             drop(journal);
 
-            Journal::verify_read_position(&path, maximum, position, cut)?;
+            Journal::verify_read_position(&path, maximum, position, cut, successor)?;
             let mut reader = Journal::reader_after_position(&path, maximum, position, cut)?;
             assert_eq!(reader.next().transpose()?.map(|row| row.sequence), Some(successor));
             assert!(reader.next().is_none());

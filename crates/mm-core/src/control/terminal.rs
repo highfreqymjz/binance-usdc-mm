@@ -25,7 +25,9 @@ pub struct TerminalExitOutcome {
     pub gross_trade_cash: Interval,
     pub fees: Interval,
     pub funding: Interval,
-    pub other_costs: Interval,
+    /// Signed non-capital trading cash, excluding fills, fees and Funding.
+    pub other_trading_cash: Interval,
+    pub operating_costs: Interval,
     pub maker_notional: Interval,
     pub running_risk: Interval,
     pub requests: Interval,
@@ -45,9 +47,9 @@ impl TerminalExitOutcome {
                 return Err("negative terminal utilization".into());
             }
         }
-        self.other_costs.validate()?;
-        if self.other_costs.lower < 0.0 {
-            return Err("negative terminal non-trade costs".into());
+        self.operating_costs.validate()?;
+        if self.operating_costs.lower < 0.0 {
+            return Err("negative terminal operating costs".into());
         }
         let closing_lots = (
             opening_lots.checked_add(self.net_fill_lots.0).ok_or("terminal lower inventory overflow")?,
@@ -64,7 +66,8 @@ impl TerminalExitOutcome {
         let opening_inventory = Interval::from_integer(i128::from(opening_lots));
         let profit = closing_inventory.mul(self.closing_mark_money_per_lot)?
             .sub(opening_inventory.mul(opening_mark)?)?
-            .add(self.gross_trade_cash)?.sub(self.fees)?.add(self.funding)?.sub(self.other_costs)?;
+            .add(self.gross_trade_cash)?.sub(self.fees)?.add(self.funding)?
+            .add(self.other_trading_cash)?.sub(self.operating_costs)?;
         let mut value = ValueVector::zero();
         value.profit = profit;
         value.maker_notional = self.maker_notional;
