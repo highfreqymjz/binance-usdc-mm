@@ -79,38 +79,6 @@ impl LimitRules {
         }
         Ok(())
     }
-    /// Legal integer lot count interval at a price. No amount buckets or equity fractions.
-    pub fn quantity_domain(
-        &self,
-        price: i64,
-        reduce_only: bool,
-    ) -> super::Result<Option<(i64, i64)>> {
-        self.validate()?;
-        if price <= 0
-            || price % self.units.tick != 0
-            || price < self.min_price
-            || (self.max_price != 0 && price > self.max_price)
-        {
-            return Err("illegal price".into());
-        }
-        let lot = i128::from(self.units.lot);
-        let ceil = |n: i128, d: i128| n / d + i128::from(n % d != 0);
-        let mut min = ceil(i128::from(self.min_quantity), lot);
-        if !reduce_only {
-            min = min.max(ceil(
-                self.min_notional_product_atoms,
-                i128::from(price) * lot,
-            ));
-        }
-        let max = i128::from(self.max_quantity) / lot;
-        if min > max {
-            return Ok(None);
-        }
-        Ok(Some((
-            i64::try_from(min).map_err(|_| "quantity overflow")?,
-            i64::try_from(max).map_err(|_| "quantity overflow")?,
-        )))
-    }
 }
 
 /// Venue price protection around the official mark price (Binance USDⓈ-M

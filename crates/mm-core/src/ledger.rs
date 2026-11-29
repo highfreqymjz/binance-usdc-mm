@@ -366,11 +366,6 @@ impl Ledger {
         self.cash_events.insert(id, delta);
         Ok(())
     }
-    /// Net capital booked so far (transfers in less transfers out,
-    /// conversions, bonuses), in money atoms as booked.
-    pub fn capital_flow(&self) -> i128 {
-        self.capital_total
-    }
     pub fn wealth(&self, price: i64) -> Result<i128> {
         if price <= 0 {
             return Err("invalid mark".into());
@@ -453,15 +448,6 @@ impl Ledger {
             .ok_or_else(|| "exact cash overflow".into())
     }
 
-    /// Marked trading wealth in 10^-18 settlement units.
-    pub fn exact_trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
-        let (cash, factor) = self.exact_trading_cash_ratio(money_decimals)?;
-        self.wealth(price)?
-            .checked_sub(self.cash_product_atoms)
-            .and_then(|marked| marked.checked_mul(factor))
-            .and_then(|marked| cash.checked_add(marked))
-            .ok_or_else(|| "exact trading wealth overflow".into())
-    }
     pub fn missing_fees(&self) -> usize {
         self.missing_fee_count
     }

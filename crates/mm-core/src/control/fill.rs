@@ -59,25 +59,6 @@ impl FillContext {
         self.quote.side == other.quote.side
             && self.reference_imbalance_micros.is_some() == other.reference_imbalance_micros.is_some()
     }
-
-    pub fn feature_distance(self, other: Self) -> Option<f64> {
-        if !self.shares_service_domain(other) {
-            return None;
-        }
-        let price = (self.quote.passive_offset_ticks - other.quote.passive_offset_ticks)
-            .unsigned_abs() as f64;
-        let spread = (self.spread_ticks as f64 / other.spread_ticks as f64).ln().abs();
-        let imbalance = (self.imbalance_micros - other.imbalance_micros).unsigned_abs() as f64 / 1_000_000.0;
-        let queue_a = (self.ahead_microlots as f64 / 1_000_000.0).ln_1p();
-        let queue_b = (other.ahead_microlots as f64 / 1_000_000.0).ln_1p();
-        let queue = (queue_a - queue_b).abs();
-        let reference = match (self.reference_imbalance_micros, other.reference_imbalance_micros) {
-            (Some(a), Some(b)) => (a - b).unsigned_abs() as f64 / 1_000_000.0,
-            (None, None) => 0.0,
-            _ => return None,
-        };
-        Some(price + spread + imbalance + reference + queue)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -89,6 +70,22 @@ pub struct FillCellKey {
 }
 
 impl FillCellKey {
+    /// The FIFO predictor carries queue, size and public-state dependence.
+    /// One prospective service-rate correction is shared over its arrival
+    /// band, side and reference-feature family, including shortened reviews.
+    pub fn service_key(mut self) -> Self {
+        self.context.quote.remaining_lots = 1;
+        self.context.quote.passive_offset_ticks = 0;
+        self.context.spread_ticks = 1;
+        self.context.ahead_microlots = 0;
+        self.context.imbalance_micros = 0;
+        self.context.reference_imbalance_micros =
+            self.context.reference_imbalance_micros.map(|_| 0);
+        self.end_ns = super::kernel::ARRIVAL_BOUNDARIES_NS.get(self.arrival_band)
+            .copied().unwrap_or(u64::MAX);
+        self
+    }
+
     pub(super) fn for_trade(
         context: FillContext,
         time_support_seconds: Interval,
@@ -184,6 +181,10 @@ pub(super) fn projected_fill_tail(
 #[serde(deny_unknown_fields)]
 pub struct FillCell {
     pub key: FillCellKey,
+    /// Shared structural service correction. Conditional price and Mark
+    /// estimates are consumed only from a separately qualified local cell.
+    #[serde(default)]
+    pub shared_service: bool,
     /// Indexed by the cell's quantity bands. The zero band includes unmatched prices.
     pub outcomes: Vec<FillOutcome>,
     /// Probability that an aggregate notification is at the quote price.
@@ -226,7 +227,12 @@ impl FillCell {
         }
         // The trained price match is marginal over public quantities. Bound
         // it on this quantity row before coupling it to the structural tail.
-        let price = if quantity_cell_mass == 1.0 {
+        let price = if self.shared_service {
+            // This correction is scored against every mature arrival,
+            // including unmatched prices, so its tails already include
+            // the price-match event.
+            Interval::point(1.0)
+        } else if quantity_cell_mass == 1.0 {
             self.price_match
         } else if quantity_cell_mass.next_down() > 0.0 {
             let mass = Interval::new(quantity_cell_mass.next_down(), quantity_cell_mass.next_up().min(1.0)).ok()?;
@@ -269,6 +275,7 @@ impl FillCell {
                 // Mark evidence is used only when its complete trained band
                 // matches this projection.
                 mark_move_ticks: trained_band
+                    .filter(|_| !self.shared_service)
                     .filter(|&(trained_lower, trained_upper)| {
                         lower == trained_lower && upper == trained_upper
                     })
@@ -323,6 +330,12 @@ impl FillCell {
                 .any(|value| !value.is_finite() || value < 0.0)
         {
             return Err("invalid conditional Maker fill evidence".into());
+        }
+        if self.shared_service && (self.key != self.key.service_key()
+            || self.price_match != Interval::point(1.0)
+            || self.fill_rate_log_multiplier.is_none())
+        {
+            return Err("invalid shared FIFO service calibration".into());
         }
         self.price_match.validate()?;
         if self.price_match.lower < 0.0 || self.price_match.upper > 1.0 {
@@ -430,6 +443,9 @@ impl FillMoments {
 #[serde(deny_unknown_fields)]
 pub struct ConditionalFillForecast {
     pub key: FillCellKey,
+    /// Public quantity branch fixed at the forecast cut.
+    #[serde(default)]
+    pub trade_lot_support: Option<(i64, Option<i64>)>,
     pub moments: FillMoments,
     /// Uncalibrated FIFO service tails for this public-arrival row, aligned
     /// with the positive lower edges in `key.quantity_bands()`.

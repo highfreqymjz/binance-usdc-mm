@@ -209,25 +209,27 @@ fn records_with(
         }
         _ => {}
     }
-    // The persistent-map diff skips shared subtrees. Keep the learning
-    // stream keyed to status changes and emit the command body on creation.
+    // Keep receipt-time revisions separate from command lifecycle transitions.
     for change in before.commands.diff(&after.commands) {
-        let (id, intent, command) = match change {
-            DiffItem::Add(id, intent) => (id, intent, Some(&intent.command)),
+        let (id, intent, command, receipt_revision) = match change {
+            DiffItem::Add(id, intent) => (id, intent, Some(&intent.command), false),
             DiffItem::Update { old: (_, old), new: (id, intent) }
-                if old.status != intent.status => (id, intent, None),
+                if old.status != intent.status
+                    || (old.receipt.as_ref().and_then(|receipt| receipt.effective_ms).is_none()
+                        && intent.receipt.as_ref().and_then(|receipt| receipt.effective_ms).is_some()) => {
+                    (id, intent, None, old.status == intent.status)
+                }
             _ => continue,
         };
         let confirmation_receive_ns = command_result_receive_ns(event, *id);
-        // A matched result bounds an effect by the observation time. The
-        // durable attempt precedes the wire write and bounds it from below.
         let effect_delay_ns = intent.receipt.as_ref()
             .filter(|receipt| receipt.outcome.confirms_command())
             .zip(intent.attempted_ns.zip(confirmation_receive_ns))
-            .and_then(|(_, (attempt, receive))| receive.checked_sub(attempt))
-            .map(|upper| [0, upper]);
+            .and_then(|(receipt, (attempt, receive))| {
+                command_effect_delay_ns(after, receipt, attempt, receive)
+            });
         out.push(json!({
-            "kind": "command",
+            "kind": if receipt_revision { "command_effect_time" } else { "command" },
             "seq": seq,
             "clock_ns": clock,
             "command_id": id,
@@ -280,6 +282,22 @@ pub fn command_result_receive_ns(event: &Event, id: u64) -> Option<u64> {
                 }) => Some(frame.receive_ns),
         _ => None,
     }
+}
+
+/// Exchange-proven effect time, relative to the durable command attempt.
+pub fn command_effect_delay_ns(
+    state: &State,
+    receipt: &crate::engine::Receipt,
+    attempt_ns: u64,
+    receive_ns: u64,
+) -> Option<[u64; 2]> {
+    const ENDPOINT: &str = "/fapi/v1/time";
+    if state.authority_faults.contains_key(ENDPOINT) {
+        return None;
+    }
+    let (lower, upper) = state.authority_sources.get(ENDPOINT)?
+        .exchange_transaction_time_range(receipt.effective_ms?, receive_ns)?;
+    Some([lower.saturating_sub(attempt_ns), upper.checked_sub(attempt_ns)?])
 }
 
 /// Compare authoritative ledger identities, including late metadata completion.

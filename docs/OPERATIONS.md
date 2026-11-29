@@ -24,9 +24,9 @@ Learner 两个工作器在 `learner` 进程内按 `--poll-seconds` 读取 `core-
 
 **主动减仓。** 记录触发原因、被动基准、预估深度成本、费用、价格边界和可能库存。生效前后均核对在途命令。部分成交或拒单后按真实余仓重新评价，未确认时继续占用减仓额度。模型不可用或保证金危险时立即冻结增险、撤单并核账；紧急主动处置仍须符合已授权的范围、可核验盘口和单向减仓条件。
 
-**无回放事务边界。** 当前状态、去重身份、水位与未决意图使用同一原子持久提交；发送必须在该意图和资金义务持久化之后。崩溃于发送与 ACK 之间时先按唯一订单身份查询，不盲目重发。Learner 原子提交统计、消费水位、参数身份与待成熟标签，恢复只消费新事实；缺口重新核账或在线预热。公共 Learner 读到已提交的盘口失效记录时立即关闭当前覆盖段并结算最后一段有效的递推统计。日志哈希完整性与状态可恢复性是不同结论，归档缺失锚点明确报告 Unknown。归档前核对 Core 检查点覆盖、两个 Learner 的已验证消费水位，以及仍需查验的 WAL 事实。
+**无回放事务边界。** 当前状态、去重身份、水位与未决意图使用同一原子持久提交；发送必须在该意图和资金义务持久化之后。崩溃于发送与 ACK 之间时先按唯一订单身份查询，不盲目重发。Learner 原子提交统计、消费水位、参数身份与待成熟标签，恢复只消费新事实；缺口重新核账或在线预热。公共 Learner 读到已提交的盘口失效记录时立即关闭当前覆盖段并结算最后一段有效的递推统计。恢复须认证 WAL 书签锚点及其连续后缀，缺失锚点时拒绝书签恢复。回收前核对 Core 检查点覆盖、两个 Learner 的已验证消费水位，以及仍需查验的 WAL 事实。
 
-在有界 Runlog 中查看 `category=fault`，用 `wal_seq` 关联权威事实、保护动作和恢复结果。Runlog 启动失败或事故诊断不完整时查看服务 stderr 和已配置告警端的 `incident_diagnostics`。交易保护仍由权威持久化、磁盘预算、核账和独立 watchdog 决定。停机和恢复时继续核对待入账成交、终态与在途命令，订单终态须和权威账本一致后才计为已结清。WAL 留存水位按消费者报告：`core_checkpoint` 记录 `public_learner_through`、`control_learner_through`、`archive_through`、`first_retained_sequence`、`retained_sealed_segments` 和 `wal_budget_used_bytes`。见[故障记录](../deploy/README.md#故障记录)。
+在有界 Runlog 中查看 `category=fault`，用 `wal_seq` 关联权威事实、保护动作和恢复结果。Runlog 启动失败或事故诊断不完整时查看服务 stderr 和已配置告警端的 `incident_diagnostics`。交易保护仍由权威持久化、磁盘预算、核账和独立 watchdog 决定。停机和恢复时继续核对待入账成交、终态与在途命令，订单终态须和权威账本一致后才计为已结清。WAL 留存水位按消费者报告：`core_checkpoint` 记录 `public_learner_through`、`control_learner_through`、`reclaim_through`、`first_retained_sequence`、`retained_sealed_segments` 和 `wal_budget_used_bytes`。见[故障记录](../deploy/README.md#故障记录)。
 
 **聚合成交时钟与覆盖。** 原始单调采样缺失、与排序接收时间不同或接收时间未严格递增时，Trader 把市场状态标记为降级并拒绝决策，权威收据仍入账。公共源出现已识别缺口或盘口失效也使市场降级。覆盖恢复后以 `MarketRecovered` 事件从静止重新形成记忆。Trader 要求发布的初始记忆上界涵盖该形成切面，通过首达概率和成交分支传播残余误差。缺失上界时记录拒绝，有界时按当前动作的价值区间判断。运维在 WAL 和生命周期状态中核对降级、恢复及拒绝原因。
 
@@ -36,7 +36,7 @@ Learner 两个工作器在 `learner` 进程内按 `--poll-seconds` 读取 `core-
 
 **决策日志。** Trader 把每次决策异步写入有界 `runlog`：`decision_taken` 记录快照身份与已发布库存动作或识别动作，`decision_refused` 记录拒绝原因（市场降级、预热、支持域、无费率、快照过期、时钟回退或当前订单状态无法落实目标）。`operational_rates` 窗口记录 events、decisions、chosen、unknown、refusals、sends、fills。范围超限的日志条目标记 `diagnostic_oversize`，观察报告中的 `runlog_dropped_records` 记录本窗口日志队列丢弃数。
 
-**背压与过载。** Learner 以最低优先级轮询并受 systemd 资源限制；Trader 决策在事件后同步完成，无后台求值可取消。目标机记录输入速率、峰值积压、最老事实龄期及 WAL 提交尾延迟。事实超龄时控制输入拒绝决策（新鲜度检查），序号缺口时市场降级并重同步。普通命令的 WAL 提交仍在写者线程同步完成，异步回执再复验与预持久化保护计划复用未接通，为 NotVerified。
+**背压与过载。** Learner 以最低优先级轮询并受 systemd 资源限制；Trader 决策在事件后同步完成。目标机记录输入速率、峰值积压、最老事实龄期及 WAL 提交尾延迟。事实超龄时控制输入拒绝决策，序号缺口时市场降级并重同步。增险 Attempt 等待 Core WAL 异步持久回执，再复验账本、健康、授权与请求资源。纯撤单复用已持久化的准备记录并复验订单代际，减仓保留发送前持久化。预持久化保护计划复用与过载合并仍待接通，实机效果为 NotVerified。
 
 **OperatingConstraintInfeasible。** 某乘子达到上限且其约束连续违反超过授权窗口数时，Learner 在快照资格置 `constraint_infeasible`，Trader 暂停普通增险，保护、核账与识别继续。恢复须在后续窗口重新取得组合资格（新的快照资格四项成立且无不可行标记）。
 
@@ -98,11 +98,13 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 ## Learner 发布与留存
 
-模型生命周期要求公共学习和绝对的 `learner_directory`。`learner` 在同一进程运行两个工作器，各有自己的状态目录；配置生成器把公共工作器的目录默认设为 `learner_directory/public`。任一工作器失败结束 Learner 进程以便服务监督。WAL 留存取两个工作器已验证确认中的较低者：公共 Learner 保留包含其持久检查点帧的分段及其后继，首个候选前保留整份日志；控制 Learner 在 `retention-v3.json` 确认它已消费的水位。Trader 在 `core_checkpoint` 记录两处水位、允许归档的上限、保留分段数和 WAL 预算占用，归档保留最早有效检查点所在的分段。Trader 和 Learner 以文件锁串行化归档与留存登记；Trader 不能立即取锁时该次检查点跳过归档。
+模型生命周期要求公共学习和绝对的 `learner_directory`。`learner` 在同一进程运行两个工作器，各有自己的状态目录；配置生成器把公共工作器的目录默认设为 `learner_directory/public`。任一工作器失败结束 Learner 进程以便服务监督。WAL 留存取两个工作器已验证确认中的较低者：公共 Learner 保留包含其持久检查点帧的分段及其后继，首个候选前保留整份日志；控制 Learner 在 `retention-v3.json` 确认它已消费的水位。Trader 在 `core_checkpoint` 记录两处水位、允许回收的上限、保留分段数和 WAL 预算占用，回收保留最早有效检查点所在的分段。每个 Learner 写入留存确认时持有其状态目录的 `wal-retention.lock`。Trader 在读取并核验确认及执行分段留存操作期间持有所有已配置 Learner 的留存锁。任一锁尚未建立或不能立即取得时，该次检查点保留 WAL 分段。
 
 公共 Learner 在检查点持久后写 `public-committed.json`，记录检查点身份、学习合同、WAL 切面和现任候选（含前瞻证据）。重启时从已验证检查点重建该发布。候选文件可能包含未晋升的挑战者，不构成晋升。评分前先认证新提交的 WAL 记录。控制 Learner 的检查点 `control-learner-v3.json.gz` 原子保存消费书签、触价增量、执行统计、待成熟 Markout、已完成窗口、乘子与已发布身份；恢复后继续从持久水位消费。
 
 ## 经营切换与当班核对
+
+人工解除统一使用 `clear-halt` 的三个子命令。`compliance --state-dir DIR --sha256 SHA256` 核对被复核文件的精确摘要并封存该文件。`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 要求停机、取得 WAL 写锁并匹配已记录的冷却终点，合规停机文件存在时拒绝解除。`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅允许解除 `external_algo_order` 或 `margin_call`，要求停机和重复确认原因，解除后重新核账。冷却及人工停机解除写入 Core WAL、Runlog 和告警。
 
 值班按[动作权限与恢复](FINAL_SYSTEM_DESIGN.md#143-动作权限与恢复)依次处理保护、授权、账户或行情缺口、快照资格及经济排序。收到送达状态未知或迟到成交时冻结受影响的新增，查询原命令身份并补核真实成交、费用和残量。停止发单后持续跟踪全部未结义务。到 T 结束普通经营，到 T_g 核对处置状态，若仍未结清则记录残余敞口、通知当班责任人并核验独立处置权限。
 
@@ -112,7 +114,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 允许报价的执行服务须配置 `model_lifecycle` 和 `core.mandate.operating`（或仅识别时的 `identification`）。仅执行紧急保护的服务可单独运行。
 
-`operating-report` 读取包含平仓关账切面的当前 Core 检查点。开账早于 T，关账在 T 或之后发起。启用 Core 检查点时，新的关账切面触发下一次检查点写入。从 WAL 恢复出尚未入检查点的关账切面也会触发写入。报告从检查点内的成交、费用、Funding 和现金记录重算精确交易现金差，并输出两处 WAL 锚点、资本占用、决策和命令尝试计数。资本占用按 Core 应用时钟累积。有敞口的时间段缺少标记价、投影有缺口或现金差额不一致时拒绝输出。
+`operating-report` 读取包含平仓关账切面的当前 Core 检查点，关账后的轮转检查点也保留该切面。开账早于 T，关账在 T 或之后发起。启用 Core 检查点时，新的关账切面触发下一次检查点写入。从 WAL 恢复出尚未入检查点的关账切面也会触发写入。报告从检查点内的成交、费用、Funding 和现金记录重算精确交易现金差，并输出两处 WAL 锚点、资本占用、决策和命令尝试计数。资本占用按 Core 应用时钟累积。有敞口的时间段缺少标记价、投影有缺口或现金差额不一致时拒绝输出。Maker 名义成交额按交易所标记统计，并单列识别单与非识别单。自成交双边归因仍待核验，合格 Maker 成交率为 NotVerified。
 
 ```sh
 exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
@@ -121,6 +123,6 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 
 成交与现金按权威账本实际新增的身份计数，迟到费用按入账差额计入，重复通知不重复累计。当前账本每个交易所成交 ID 只能保存一条记录。有成交的报告会把自成交双边归因标记为证据不足，Maker 名义额仍需核验后才能用作经营资格证据。
 
-经营期原始 Core WAL 归档在目标机核账及恢复验收前继续保留。
+源码已删除全量 Core WAL 归档搬移、重名处理及专用报告字段。新运行按已验证水位直接回收已封段。目标机切换前须完成关账、Trader、watchdog 和两个 Learner 恢复验收，现场已有数据按该验收结果释放。
 
 报告列出两处 WAL 链与核账身份、期间去重成交、交易所标记的 Maker 名义额、10⁻¹⁸ 结算单位的精确交易现金变化及其重算、已入账成交费用与 Funding、其他交易现金、资本流计数、决策数与带命令的决策数。报告生成时核对请求合约和检查点的适配器绑定。费用和 Funding 使用实际入账金额。

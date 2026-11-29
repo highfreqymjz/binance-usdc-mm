@@ -161,11 +161,11 @@ impl LocalContinuation {
     }
 
     pub fn validate_inventory_reference(&self, values: &InventoryValues) -> Result<()> {
-        if self.resting_orders.is_empty() {
+        if self.resting_orders.is_empty() && self.pending_command.is_none() && self.uncovered_command.is_none() {
             return Ok(());
         }
         let reference = self.resting_inventory_reference.as_ref()
-            .ok_or("Unknown: resting-order evidence lacks an inventory reference domain")?;
+            .ok_or("Unknown: order continuation evidence lacks an inventory reference domain")?;
         values.require_reference_envelope(reference)
     }
 
@@ -272,6 +272,19 @@ impl LocalContinuation {
             RestingAge::Confirmed(age) => age,
             RestingAge::Unknown => return Err("Unknown: order lacks a confirmed resting clock".into()),
         };
+        self.resting_order_value_at_ages(order, minimum, maximum, remaining, age..=age)
+    }
+
+    pub(super) fn resting_order_value_at_ages(
+        &self, order: &KernelOrder, minimum: i64, maximum: i64, remaining: Interval,
+        ages: std::ops::RangeInclusive<u64>,
+    ) -> Result<(ValueVector, u64)> {
+        if minimum < 0 || maximum < minimum || maximum > order.remaining_lots || ages.is_empty() {
+            return Err("invalid resting order residual range".into());
+        }
+        if maximum == 0 {
+            return Ok((ValueVector::zero(), u64::MAX));
+        }
         let mut age_valid_for_ns = u64::MAX;
         let mut next = minimum.max(1);
         let mut residual = (minimum == 0).then(ValueVector::zero);
@@ -283,17 +296,17 @@ impl LocalContinuation {
                 && bound.minimum_remaining_lots <= maximum
                 && bound.maximum_remaining_lots >= next
         }) {
-            if age < bound.minimum_observed_age_ns {
+            if *ages.start() < bound.minimum_observed_age_ns {
                 if matches!(order.resting_age, RestingAge::Confirmed(_)) {
-                    age_valid_for_ns = age_valid_for_ns.min(bound.minimum_observed_age_ns - age);
+                    age_valid_for_ns = age_valid_for_ns.min(bound.minimum_observed_age_ns - *ages.start());
                 }
                 continue;
             }
-            if age > bound.maximum_observed_age_ns {
+            if *ages.end() > bound.maximum_observed_age_ns {
                 continue;
             }
             if matches!(order.resting_age, RestingAge::Confirmed(_)) {
-                let valid_for_ns = (bound.maximum_observed_age_ns - age).saturating_add(1);
+                let valid_for_ns = (bound.maximum_observed_age_ns - *ages.end()).saturating_add(1);
                 age_valid_for_ns = age_valid_for_ns.min(valid_for_ns);
             }
             let mut branch = bound.per_second.scale(remaining)?.add(&bound.disposal)?;

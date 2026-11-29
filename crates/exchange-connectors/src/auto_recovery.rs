@@ -4,7 +4,7 @@
 //! (minus an overlap) so its cost does not grow with runtime.
 use crate::{
     Result, binance_account,
-    binance_history::{Kind, Pager},
+    binance_history::{FundingPager, Kind, Pager},
     binance_history_facts,
     execution::Binding,
     reconcile::Coverage,
@@ -167,13 +167,10 @@ impl LightPolicy {
 /// rate when a fee schedule is bound. Order lookups and further history
 /// pages come on top.
 pub fn minimum_queries_per_cycle(binding: &Binding) -> u64 {
-    full_queries_without_commission(binding) + u64::from(reads_commission(binding))
+    FULL_QUERIES_WITHOUT_COMMISSION + u64::from(reads_commission(binding))
 }
 /// `minimum_queries_per_cycle` without the commission read.
-pub fn full_queries_without_commission(binding: &Binding) -> u64 {
-    let _ = binding;
-    14
-}
+pub const FULL_QUERIES_WITHOUT_COMMISSION: u64 = 14;
 /// Whether full cycles read the account's commission rate (Binance with a
 /// bound fee schedule).
 pub fn reads_commission(binding: &Binding) -> bool {
@@ -196,6 +193,12 @@ pub trait Io {
         engine: &mut Engine,
         binding: &Binding,
         pager: &mut Pager,
+    ) -> Result<Vec<Value>>;
+    fn funding_page(
+        &mut self,
+        engine: &mut Engine,
+        binding: &Binding,
+        pager: &mut FundingPager,
     ) -> Result<Vec<Value>>;
     /// Expected deadman traffic of this scheduler. Account observers
     /// share recovery but do not renew the venue protection timer.
@@ -342,6 +345,7 @@ pub struct Recovery {
     history_hashes: BTreeMap<usize, Vec<String>>,
     /// Plan position of each pager in flight.
     pager_slots: Vec<usize>,
+    funding_pager: Option<FundingPager>,
 }
 /// Private source cursors (kernel frame counts) of `state`, excluding the
 /// recovery's own history source.
@@ -418,6 +422,7 @@ impl Recovery {
             pagers: vec![],
             history_hashes: BTreeMap::new(),
             pager_slots: vec![],
+            funding_pager: None,
         })
     }
     /// This cycle uses still-valid canonical exchangeInfo evidence. The
@@ -788,6 +793,12 @@ impl Recovery {
                         }
                     }
                     self.plan = Some(plan);
+                    self.funding_pager = Some(FundingPager::new(
+                        binding.contract.identity.instrument.clone(),
+                        since,
+                        self.end_ms,
+                        self.policy.maximum_pages,
+                    )?);
                 }
                 let mut queries = vec![];
                 if self.read_rules {
@@ -1085,13 +1096,38 @@ impl Recovery {
                     }
                     index += 1;
                 }
+                if let Some(pager) = self.funding_pager.as_mut() {
+                    if !pager.complete && pager.pages >= pager.maximum_pages {
+                        self.incomplete.insert("funding");
+                    } else if pager.complete {
+                        self.hashes.extend(pager.evidence_hashes.iter().cloned());
+                    } else if refused.is_none() {
+                        match io.funding_page(engine, binding, pager) {
+                            Ok(rows) => {
+                                let _ = rows;
+                                if pager.complete {
+                                    self.hashes.extend(pager.evidence_hashes.iter().cloned());
+                                } else {
+                                    waiting = true;
+                                }
+                            }
+                            Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+                            Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
+                            Err(reason) => return Err(reason),
+                        }
+                    }
+                }
                 if let Some(reason) = refused
                     && !waiting
                 {
                     return Err(reason);
                 }
                 let shards = self.plan.as_ref().map_or(0, VecDeque::len);
-                if !self.open_orders_read || self.history_hashes.len() < shards {
+                if !self.open_orders_read || self.history_hashes.len() < shards
+                    || self.funding_pager.as_ref().is_some_and(|pager| {
+                        !pager.complete && pager.pages < pager.maximum_pages
+                    })
+                {
                     return Ok(());
                 }
                 for hashes in std::mem::take(&mut self.history_hashes).into_values() {

@@ -2,7 +2,7 @@ use super::interval::Interval;
 use super::reward::{CAPITAL_SECONDS, MixtureScratch, OperatingConstraints, OrderedMixture, REQUESTS, ValueVector, validate_mixture_mass_iter};
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, ops::Range};
+use std::{collections::{BTreeMap, HashMap}, ops::Range};
 
 #[derive(Debug, Clone, PartialEq)]
 struct InventoryJump {
@@ -11,10 +11,24 @@ struct InventoryJump {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) enum InventoryRate {
+    Vector(ValueVector),
+}
+
+impl InventoryRate {
+    pub(crate) fn vector(&self) -> Result<&ValueVector> {
+        match self {
+            Self::Vector(value) => Ok(value),
+        }
+    }
+
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InventoryState {
     pub lots: i64,
     jumps: Vec<InventoryJump>,
-    pub rate: ValueVector,
+    pub rate: InventoryRate,
     pub disposal: ValueVector,
     pub reference_action: Option<ReferenceQuote>,
 }
@@ -46,11 +60,14 @@ pub(crate) struct InventoryReviewOutcome {
 
 pub(crate) struct InventoryReviewRow {
     pub probability: Interval,
-    pub elapsed_seconds: Interval,
     pub outcomes: Vec<InventoryReviewOutcome>,
 }
 
 impl InventoryState {
+    pub(super) fn waiting(lots: i64, rate: ValueVector, disposal: ValueVector) -> Self {
+        Self { lots, jumps: Vec::new(), rate: InventoryRate::Vector(rate), disposal, reference_action: None }
+    }
+
     /// Freeze a renewal approximation at the current market cut. Each
     /// transition uses expected occurrences per review divided by expected
     /// review duration. All step rewards enter the running flow once.
@@ -58,6 +75,7 @@ impl InventoryState {
         lots: i64,
         lattice: &std::ops::RangeInclusive<i64>,
         rows: &[InventoryReviewRow],
+        reviews_per_second: Interval,
         disposal: ValueVector,
         work: &mut usize,
     ) -> Result<Self> {
@@ -66,18 +84,19 @@ impl InventoryState {
         })?;
         charge(work, outcome_count.checked_add(rows.len()).ok_or("inventory review work overflow")?)?;
         let mut scratch = MixtureScratch::default();
-        let duration = scratch.interval(rows.iter().map(|row| (row.probability, row.elapsed_seconds)))?;
-        if duration.lower <= 0.0 {
-            return Err("Unknown: reference review has no positive expected duration bound".into());
-        }
-        let rewards = rows.iter().map(|row| {
-            let conditional = row.outcomes.iter().map(|outcome| (outcome.probability, &outcome.reward));
-            Ok((row.probability, ValueVector::conditional_mixture_with(conditional, &mut scratch)?))
-        }).collect::<Result<Vec<_>>>()?;
-        let rate = ValueVector::conditional_mixture(&rewards)?
-            .scale(Interval::point(1.0).div_positive(duration)?)?;
+        let rate = {
+            let rewards = rows.iter().map(|row| {
+                let conditional = row.outcomes.iter().map(|outcome| (outcome.probability, &outcome.reward));
+                Ok((row.probability, ValueVector::conditional_mixture_with(conditional, &mut scratch)?))
+            }).collect::<Result<Vec<_>>>()?;
+            InventoryRate::Vector(ValueVector::conditional_mixture_with(
+                rewards.iter().map(|(probability, reward)| (*probability, reward)), &mut scratch,
+            )?.scale(reviews_per_second)?)
+        };
 
-        let mut targets = std::collections::BTreeSet::new();
+        // Between consecutive support endpoints every indicator mixture
+        // has the same required, optional and excluded branches.
+        let mut boundaries = BTreeMap::<i128, i128>::new();
         let live_outcomes = rows.iter().filter(|row| row.probability.upper > 0.0)
             .flat_map(|row| &row.outcomes).filter(|outcome| outcome.probability.upper > 0.0);
         for outcome in live_outcomes {
@@ -87,27 +106,38 @@ impl InventoryState {
             if start > end || !lattice.contains(&start) || !lattice.contains(&end) {
                 return Err("Unknown: reference review exceeds inventory lattice".into());
             }
-            let width = usize::try_from(i128::from(end) - i128::from(start) + 1)
-                .map_err(|_| "reference fill support exceeds work budget")?;
-            charge(work, width)?;
-            targets.extend((start..=end).filter(|&target| target != lots));
+            *boundaries.entry(i128::from(low)).or_default() += 1;
+            *boundaries.entry(i128::from(high) + 1).or_default() -= 1;
         }
-        charge(work, targets.len().checked_mul(outcome_count).ok_or("reference work overflow")?)?;
-        let mut jumps = Vec::with_capacity(targets.len());
+        let mut jumps = Vec::new();
         let mut events = Vec::with_capacity(rows.len());
-        for target_lots in targets {
-            let change = target_lots.checked_sub(lots).ok_or("reference inventory overflow")?;
+        let mut active = 0i128;
+        let mut boundaries = boundaries.into_iter().peekable();
+        while let Some((start, delta)) = boundaries.next() {
+            active += delta;
+            let Some(&(end, _)) = boundaries.peek() else { break };
+            if active == 0 || (start == 0 && end == 1) {
+                continue;
+            }
+            charge(work, outcome_count)?;
+            let change = i64::try_from(start).map_err(|_| "reference inventory overflow")?;
             events.clear();
             for row in rows {
                 events.push((row.probability, jump_probability(&row.outcomes, change)?));
             }
             let probability = scratch.interval(events.iter().copied())?.probability()?;
-            let intensity = probability.div_positive(duration)?;
-            if intensity.upper > 0.0 {
-                jumps.push(InventoryJump {
-                    target_lots,
-                    rate_per_second: Interval::new(intensity.lower.max(0.0), intensity.upper)?,
-                });
+            let intensity = probability.mul(reviews_per_second)?;
+            if intensity.upper == 0.0 {
+                continue;
+            }
+            let width = end - start - if start <= 0 && end > 0 { 1 } else { 0 };
+            let width = usize::try_from(width).map_err(|_| "reference fill support exceeds work budget")?;
+            charge(work, width)?;
+            let rate_per_second = Interval::new(intensity.lower.max(0.0), intensity.upper)?;
+            for offset in (start..end).filter(|&offset| offset != 0) {
+                let target_lots = i64::try_from(i128::from(lots) + offset)
+                    .map_err(|_| "reference inventory overflow")?;
+                jumps.push(InventoryJump { target_lots, rate_per_second });
             }
         }
         Ok(Self { lots, jumps, rate, disposal, reference_action: None })
@@ -143,7 +173,7 @@ impl InventoryState {
     }
 
     fn validate_in(&self, lattice: &[InventoryState]) -> Result<()> {
-        self.rate.validate()?;
+        self.rate.vector()?.validate()?;
         self.disposal.validate()?;
         if self.jumps.windows(2).any(|pair| pair[0].target_lots >= pair[1].target_lots) {
             return Err("inventory generator targets must be sorted and unique".into());
@@ -165,7 +195,7 @@ impl InventoryState {
         origin: &ValueVector,
         mut successor: impl FnMut(i64) -> Result<ValueVector>,
     ) -> Result<ValueVector> {
-        self.jumps.iter().try_fold(self.rate.clone(), |flow, jump| {
+        self.jumps.iter().try_fold(self.rate.vector()?.clone(), |flow, jump| {
             let delta = successor(jump.target_lots)?.sub(origin)?;
             flow.add(&delta.scale(jump.rate_per_second)?)
         })
@@ -178,7 +208,18 @@ impl InventoryState {
         constraints: &OperatingConstraints,
         mut successor: impl FnMut(i64) -> Result<Interval>,
     ) -> Result<Interval> {
-        let mut advantage = constraints.score(&self.rate.sub(&incumbent.rate)?)?;
+        self.advantage_rate_paired(incumbent, constraints, |target| successor(target)?.sub(origin))
+    }
+
+    fn advantage_rate_paired(
+        &self,
+        incumbent: &Self,
+        constraints: &OperatingConstraints,
+        mut continuation_difference: impl FnMut(i64) -> Result<Interval>,
+    ) -> Result<Interval> {
+        let mut advantage = match (&self.rate, &incumbent.rate) {
+            (InventoryRate::Vector(left), InventoryRate::Vector(right)) => constraints.score(&left.sub(right)?)?,
+        };
         let mut candidate = self.jumps.iter().peekable();
         let mut baseline = incumbent.jumps.iter().peekable();
         let zero = Interval::point(0.0);
@@ -194,8 +235,7 @@ impl InventoryState {
             };
             let rate_difference = rate_at(&mut candidate).sub(rate_at(&mut baseline))?;
             if rate_difference != zero {
-                let continuation_difference = successor(target)?.sub(origin)?;
-                advantage = advantage.add(rate_difference.mul(continuation_difference)?)?;
+                advantage = advantage.add(rate_difference.mul(continuation_difference(target)?)?)?;
             }
         }
         Ok(advantage)
@@ -268,7 +308,7 @@ pub(super) struct InventoryQuery<'a> {
 impl<'a> InventoryQuery<'a> {
     pub(super) fn new(values: &'a InventoryValues) -> Self {
         // One entry per source cell at most. A miss beyond this limit still
-        // returns the same enclosure by scanning the source rectangle.
+        // combines cached descendants and the remaining source cells.
         let tile_limit = values.points.len().saturating_add(values.bands.len())
             .saturating_mul(values.lots.len());
         Self { values, tiles: HashMap::new(), tile_limit }
@@ -279,12 +319,9 @@ impl<'a> InventoryQuery<'a> {
         let (points, bands) = self.values.time_slices(remaining)?;
         let lots = start..end + 1;
         let mut result = None;
-        for (is_band, times, source) in [
-            (false, points, &self.values.points),
-            (true, bands, &self.values.bands),
-        ] {
-            // The small, common case stays on the contiguous scan path.
+        for (is_band, times) in [(false, points), (true, bands)] {
             if times.len().saturating_mul(lots.len()) <= 4 {
+                let source = if is_band { &self.values.bands } else { &self.values.points };
                 if let Some(value) = rectangle_hull(source, times, lots.clone())? {
                     include_hull(&mut result, &value)?;
                 }
@@ -292,22 +329,38 @@ impl<'a> InventoryQuery<'a> {
             }
             for time in dyadic_blocks(times) {
                 for lot in dyadic_blocks(lots.clone()) {
-                    let key = (is_band, time.start, time.end, lot.start, lot.end);
-                    if let Some(value) = self.tiles.get(&key) {
-                        include_hull(&mut result, value)?;
-                        continue;
-                    }
-                    let value = rectangle_hull(source, time.clone(), lot.clone())?
-                        .ok_or("empty inventory query tile")?;
-                    include_hull(&mut result, &value)?;
-                    if time.len().saturating_mul(lot.len()) > 1 && self.tiles.len() < self.tile_limit {
-                        self.tiles.insert(key, value);
-                    }
+                    include_hull(&mut result, &self.tile(is_band, time.clone(), lot)?)?;
                 }
             }
         }
         result.ok_or_else(|| "Unknown: inventory query has no time coverage".into())
     }
+
+    fn tile(&mut self, is_band: bool, times: Range<usize>, lots: Range<usize>) -> Result<ValueVector> {
+        let key = (is_band, times.start, times.end, lots.start, lots.end);
+        if let Some(value) = self.tiles.get(&key) {
+            return Ok(value.clone());
+        }
+        let area = times.len().saturating_mul(lots.len());
+        let value = if area <= 4 {
+            let source = if is_band { &self.values.bands } else { &self.values.points };
+            rectangle_hull(source, times, lots)?.ok_or("empty inventory query tile")?
+        } else if times.len() >= lots.len() {
+            let middle = times.start + times.len() / 2;
+            let left = self.tile(is_band, times.start..middle, lots.clone())?;
+            left.hull(&self.tile(is_band, middle..times.end, lots)?)?
+        } else {
+            let middle = lots.start + lots.len() / 2;
+            let left = self.tile(is_band, times.clone(), lots.start..middle)?;
+            left.hull(&self.tile(is_band, times, middle..lots.end)?)?
+        };
+        // Descendant tiles remain reusable even after the bounded cache fills.
+        if area > 1 && self.tiles.len() < self.tile_limit {
+            self.tiles.insert(key, value.clone());
+        }
+        Ok(value)
+    }
+
 }
 
 fn dyadic_blocks(mut range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
@@ -554,10 +607,10 @@ impl InventoryPolicy {
         let stochastic = self.uniformized_rows(intensity)?;
         let weights = PoissonWeights::new(Interval::point(duration), intensity, self.poisson_tail_tolerance, work)?;
         let mut total = vec![vec![zero; n]; n];
-        let mut term_flow = self.states.iter().map(|state| state.rate.clone()).collect::<Vec<_>>();
+        let mut term_flow = self.states.iter().map(|state| state.rate.vector().cloned()).collect::<Result<Vec<_>>>()?;
         let mut cumulative_flow = term_flow.clone();
         let mut flow = vec![ValueVector::zero(); n];
-        let max_rate = self.states.iter().try_fold(ValueVector::zero(), |bound, state| bound.hull(&state.rate))?;
+        let max_rate = self.states.iter().try_fold(ValueVector::zero(), |bound, state| bound.hull(state.rate.vector()?))?;
         let stride = self.states.iter().try_fold(n, |size, state| size.checked_add(state.jumps.len()))
             .and_then(|size| size.checked_mul(n)).ok_or("inventory work overflow")?;
         let mut scratch = MixtureScratch::default();
@@ -603,7 +656,7 @@ impl InventoryPolicy {
         &self, sparse: &SparsePropagation, duration: Interval, weights: &PoissonWeights,
         values: &[ValueVector], work: &mut usize,
     ) -> Result<Vec<ValueVector>> {
-        let rates = self.states.iter().map(|state| state.rate.clone()).collect::<Vec<_>>();
+        let rates = self.states.iter().map(|state| state.rate.vector().cloned()).collect::<Result<Vec<_>>>()?;
         let hull = |items: &[ValueVector]| items.iter().try_fold(ValueVector::zero(), |bound, value| bound.hull(value));
         let tail_bound = hull(values)?.add(&hull(&rates)?.scale(duration)?)?;
         let mut terminal = values.to_vec();
@@ -680,11 +733,32 @@ impl InventoryPolicy {
                 continue;
             }
             let origin = value_at(incumbent.lots, work)?;
+            let mut paired_deltas = HashMap::<i64, Interval>::new();
             let mut compare = |left: &InventoryState, right: &InventoryState, work: &mut usize| {
                 let work_units = left.jumps.len().checked_add(right.jumps.len())
                     .and_then(|count| count.checked_add(1)).ok_or("inventory work overflow")?;
                 charge(work, work_units)?;
-                left.advantage_rate(right, origin, constraints, |lots| value_at(lots, work))
+                let coarse = left.advantage_rate(right, origin, constraints, |lots| value_at(lots, work))?;
+                let refine_cost = work_units.saturating_mul(slices.saturating_add(1));
+                if !coarse.contains(0.0) || (left.jumps.is_empty() && right.jumps.is_empty())
+                    || refine_cost > *work
+                {
+                    return Ok(coarse);
+                }
+                charge(work, work_units)?;
+                let paired = left.advantage_rate_paired(right, constraints, |target| {
+                    if let Some(&delta) = paired_deltas.get(&target) {
+                        return Ok(delta);
+                    }
+                    charge(work, slices)?;
+                    let (target_index, _) = values.covered_indices((target, target))?;
+                    let delta = values.paired_score_difference(
+                        index, target_index, points.clone(), bands.clone(), constraints,
+                    )?;
+                    paired_deltas.insert(target, delta);
+                    Ok(delta)
+                })?;
+                coarse.clamp(paired.lower, paired.upper)
             };
             let mut best = None;
             let mut best_lower = 0.0;
@@ -782,7 +856,7 @@ impl InventoryPolicy {
                 let duration = Interval::point(end).sub(Interval::point(start))?;
                 let mut band = Vec::with_capacity(values.len());
                 for (value, state) in values.iter_mut().zip(&self.states) {
-                    let next = value.add(&state.rate.scale(duration)?)?;
+                    let next = value.add(&state.rate.vector()?.scale(duration)?)?;
                     // With no jumps, every attainable path is affine here.
                     band.push(value.hull(&next)?);
                     *value = next;
@@ -1031,6 +1105,18 @@ impl InventoryValues {
         Ok((first..last, first_band..last_band))
     }
 
+    fn paired_score_difference(
+        &self, origin: usize, target: usize, points: Range<usize>, bands: Range<usize>,
+        constraints: &OperatingConstraints,
+    ) -> Result<Interval> {
+        let mut delta: Option<Interval> = None;
+        for slice in self.points[points].iter().chain(&self.bands[bands]) {
+            let scored = constraints.score(&slice[target].sub(&slice[origin])?)?;
+            delta = Some(delta.map_or(scored, |previous| previous.hull(scored)));
+        }
+        delta.ok_or_else(|| "Unknown: inventory query has no time coverage".into())
+    }
+
     pub fn marginals(&self, lots: i64, remaining: Interval) -> Result<InventoryMarginals> {
         let (index, _) = self.covered_indices((lots, lots))?;
         let first_edge = index.saturating_sub(1);
@@ -1045,43 +1131,6 @@ impl InventoryValues {
             edges.get(index - first_edge).cloned().flatten()
         } else { None };
         Ok(InventoryMarginals { increase, decrease })
-    }
-
-    /// Read the inventory edges in fill order, starting at the current lot.
-    pub(crate) fn marginal_path(
-        &self,
-        lots: i64,
-        direction: i64,
-        count: usize,
-        remaining: Interval,
-    ) -> Result<Vec<Option<ValueVector>>> {
-        if direction != 1 && direction != -1 {
-            return Err("invalid inventory marginal direction".into());
-        }
-        let (index, _) = self.covered_indices((lots, lots))?;
-        let available = if direction > 0 {
-            self.lots.len().saturating_sub(index + 1)
-        } else {
-            index
-        };
-        let count = count.min(available);
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let first_edge = if direction > 0 {
-            index
-        } else {
-            index.checked_sub(count).ok_or("inventory marginal path exceeds lattice")?
-        };
-        let last_edge = first_edge.checked_add(count - 1).ok_or("inventory marginal path overflow")?;
-        let edges = self.edge_values(first_edge, last_edge, remaining)?;
-        if direction > 0 {
-            Ok(edges)
-        } else {
-            edges.into_iter().rev()
-                .map(|value| value.map(|delta| delta.scale(Interval::point(-1.0))).transpose())
-                .collect()
-        }
     }
 
     fn edge_values(
@@ -1198,11 +1247,11 @@ mod tests {
                 InventoryState {
                     lots: 0,
                     jumps: vec![InventoryJump { target_lots: 1, rate_per_second: Interval::point(10.0) }],
-                    rate: profit(2.0),
+                    rate: InventoryRate::Vector(profit(2.0)),
                     disposal: profit(0.0),
                     reference_action: None,
                 },
-                InventoryState { lots: 1, jumps: Vec::new(), rate: profit(5.0), disposal: profit(0.0), reference_action: None },
+                InventoryState { lots: 1, jumps: Vec::new(), rate: InventoryRate::Vector(profit(5.0)), disposal: profit(0.0), reference_action: None },
             ],
             maximum_step_seconds: 1.0,
             poisson_tail_tolerance: 1e-12,
@@ -1219,7 +1268,7 @@ mod tests {
     #[test]
     fn sparse_and_dense_enclose_signed_affine_action() -> Result<()> {
         let mut policy = policy();
-        policy.states[0].rate = profit(-2.0);
+        policy.states[0].rate = InventoryRate::Vector(profit(-2.0));
         let values = [profit(-4.0), profit(3.0)];
         let mut work = policy.maximum_solver_work;
         let intensity = policy.uniformization_rate()?;
@@ -1244,7 +1293,7 @@ mod tests {
     #[test]
     fn wide_banded_grid_solves_across_funding_below_dense_work_budget() -> Result<()> {
         let mut policy = policy();
-        policy.states[0].rate = profit(-2.0);
+        policy.states[0].rate = InventoryRate::Vector(profit(-2.0));
         for lots in 2..128 {
             let jumps = if lots < 127 {
                 vec![InventoryJump { target_lots: lots + 1, rate_per_second: Interval::point(10.0) }]
@@ -1252,7 +1301,7 @@ mod tests {
                 vec![]
             };
             policy.states.push(InventoryState {
-                lots, jumps, rate: profit(5.0), disposal: profit(0.0), reference_action: None,
+                lots, jumps, rate: InventoryRate::Vector(profit(5.0)), disposal: profit(0.0), reference_action: None,
             });
         }
         let funding_time = 0.3_f64;
@@ -1286,7 +1335,7 @@ mod tests {
     fn reference_advantage_cancels_shared_point_jump_rates() -> Result<()> {
         let incumbent = policy().states.remove(0);
         let mut candidate = incumbent.clone();
-        candidate.rate = profit(3.0);
+        candidate.rate = InventoryRate::Vector(profit(3.0));
         let constraints = OperatingConstraints { running_risk: 0.0, resources: vec![0.0; 2] };
         let wide = Interval::new(-100.0, 100.0)?;
         let advantage = candidate.advantage_rate(&incumbent, wide, &constraints, |_| {
@@ -1306,12 +1355,12 @@ mod tests {
     fn paired_reference_ranking_cancels_shared_continuation() -> Result<()> {
         let mut waiting = policy();
         waiting.states[0].jumps.clear();
-        waiting.states[0].rate = profit(0.0);
-        waiting.states[1].rate = profit(0.0);
+        waiting.states[0].rate = InventoryRate::Vector(profit(0.0));
+        waiting.states[1].rate = InventoryRate::Vector(profit(0.0));
         waiting.states[1].disposal.profit = Interval::new(-10.0, 10.0)?;
         let make_quote = |price, flow| {
             let mut quote = waiting.states[0].clone();
-            quote.rate = profit(flow);
+            quote.rate = InventoryRate::Vector(profit(flow));
             quote.jumps.push(InventoryJump { target_lots: 1, rate_per_second: Interval::point(1.0) });
             quote.reference_action = Some(ReferenceQuote {
                 inventory_lots: 0,
@@ -1342,13 +1391,13 @@ mod tests {
         let waiting_policy = || {
             let mut waiting = policy();
             waiting.states[0].jumps.clear();
-            waiting.states[0].rate = profit(0.0);
-            waiting.states[1].rate = profit(-1.0);
+            waiting.states[0].rate = InventoryRate::Vector(profit(0.0));
+            waiting.states[1].rate = InventoryRate::Vector(profit(-1.0));
             waiting
         };
         let waiting = waiting_policy();
         let mut quote = waiting.states[0].clone();
-        quote.rate = profit(0.5);
+        quote.rate = InventoryRate::Vector(profit(0.5));
         quote.jumps.push(InventoryJump { target_lots: 1, rate_per_second: Interval::point(1.0) });
         quote.reference_action = Some(ReferenceQuote {
             inventory_lots: 0,
@@ -1401,7 +1450,7 @@ mod tests {
         policy.states = (0..count).map(|lots| InventoryState {
             lots: lots as i64,
             jumps: Vec::new(),
-            rate: profit(-2.0),
+            rate: InventoryRate::Vector(profit(-2.0)),
             disposal: profit(lots as f64),
             reference_action: None,
         }).collect();
@@ -1426,7 +1475,7 @@ mod tests {
     #[test]
     fn day_long_path_refines_by_error_instead_of_jump_count() -> Result<()> {
         let mut policy = policy();
-        policy.states[0].rate = profit(5.0);
+        policy.states[0].rate = InventoryRate::Vector(profit(5.0));
         policy.funding.push(InventoryFunding {
             settlement_ns: 1,
             remaining_seconds: 36_000.0,

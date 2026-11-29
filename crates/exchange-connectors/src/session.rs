@@ -1005,6 +1005,49 @@ impl Session {
                         evidence: evidence.evidence_hash.clone(),
                     }));
                 }
+            } else if v["o"]["x"] == "NEW" && v["o"]["X"] == "NEW" {
+                let observed = evidence.orders.first().ok_or("new order event lacks order state")?;
+                if evidence.orders.len() != 1 {
+                    return Err("new order event has ambiguous order state".into());
+                }
+                if let Some(order_id) = observed.client_id.as_deref()
+                    .and_then(|client_id| self.binding.order_id(client_id).ok())
+                {
+                    let mut matching = state.commands.values().filter(|intent| {
+                        (matches!(intent.status,
+                            mm_core::engine::CommandStatus::Attempted
+                                | mm_core::engine::CommandStatus::Unknown)
+                            || intent.status == mm_core::engine::CommandStatus::Confirmed
+                                && intent.receipt.as_ref().is_some_and(|receipt| {
+                                    receipt.outcome == ReceiptOutcome::Accepted
+                                }))
+                            && matches!(&intent.command.action, Action::Post { key, .. } if key.id == order_id)
+                    });
+                    if let Some(intent) = matching.next() {
+                        if matching.next().is_some() {
+                            return Err("new order event matches multiple attempted posts".into());
+                        }
+                        let (command_id, side, price, lots) = match &intent.command.action {
+                            Action::Post { side, price, lots, .. } => (intent.command.id, *side,
+                                price.checked_mul(self.binding.contract.units().tick).ok_or("new order price overflow")?,
+                                lots.checked_mul(self.binding.contract.units().lot).ok_or("new order quantity overflow")?),
+                            _ => return Err("new order event matched a non-post command".into()),
+                        };
+                        if observed.side != i64::from(side) || observed.price != Some(price) || observed.total != lots {
+                            return Err("new order event conflicts with attempted post".into());
+                        }
+                        let effective_ms = v["o"]["T"].as_u64().ok_or("new order event lacks transaction time")?;
+                        batch.facts.push(mm_core::input::Fact::Receipt(Receipt {
+                            command_id,
+                            outcome: ReceiptOutcome::Accepted,
+                            total: observed.total,
+                            filled: observed.filled,
+                            terminal: observed.terminal,
+                            effective_ms: Some(effective_ms),
+                            evidence: evidence.evidence_hash.clone(),
+                        }));
+                    }
+                }
             }
             let status = v["o"]["X"].as_str().ok_or("private order status absent")?;
             if matches!(

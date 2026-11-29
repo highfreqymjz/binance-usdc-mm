@@ -96,12 +96,12 @@ pub enum Category {
     Recovery,
     Latency,
     Runlog,
-    /// Core checkpoints, archiving and archive retention.
+    /// Core checkpoints and WAL retention.
     Wal,
     Model,
 }
 
-/// Stable reason codes. Renaming a variant breaks log consumers; add instead.
+/// Current diagnostic reason codes, shared with log consumers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
@@ -144,7 +144,6 @@ pub enum Reason {
     GateBlockedNoStrategy,
     GateBlockedRequestCooldown,
     CommandRejected,
-    CommandDefinitivelyRejected,
     CommandUnknown,
     HaltShutdownRequested,
     HaltDriverFailure,
@@ -194,7 +193,7 @@ pub enum Reason {
     LatencyBook,
     /// Posterior (Hawkes + Bayesian) update completed (belief boundary).
     LatencyBelief,
-    /// QVI candidate decision computed (qvi boundary).
+    /// Published policy decision selected (decision boundary).
     LatencyDecide,
     /// Proposal finalized (proposal boundary).
     LatencyPlan,
@@ -210,7 +209,7 @@ pub enum Reason {
     LatencyPrivate,
     /// Order/account reconciled with venue truth (reconciled boundary).
     LatencyReconciled,
-    // Added with core checkpoints and archive retention.
+    // Added with core checkpoints and WAL retention.
     CoreCheckpoint,
     CoreCheckpointFailed,
     ResumeCheckpoint,
@@ -228,14 +227,11 @@ pub enum Reason {
     // Added with checkpoint hygiene.
     CheckpointQuarantined,
     CheckpointTemporaryRemoved,
-    ArchiveAlreadyArchived,
-    ArchiveNameConflict,
     // Added with the clean-stop handling of a resume.
     ResumeAfterCleanStop,
     ResumeAfterUncleanStop,
     // Added with clock jump detection.
     ClockJump,
-    // Added with the archive retention guard and compression hook.
     // Added with the consecutive-instability reconnect budget.
     ConnectionRotated,
     // Added with the bounded rate-limit cooldown and its operator release.
@@ -383,10 +379,6 @@ const REASON_CODES: &[(Reason, &str)] = &[
         "gate_blocked_request_cooldown",
     ),
     (Reason::CommandRejected, "command_rejected"),
-    (
-        Reason::CommandDefinitivelyRejected,
-        "command_definitively_rejected",
-    ),
     (Reason::CommandUnknown, "command_unknown"),
     (Reason::HaltShutdownRequested, "halt_shutdown_requested"),
     (Reason::HaltDriverFailure, "halt_driver_failure"),
@@ -484,8 +476,6 @@ const REASON_CODES: &[(Reason, &str)] = &[
         Reason::CheckpointTemporaryRemoved,
         "checkpoint_temporary_removed",
     ),
-    (Reason::ArchiveAlreadyArchived, "archive_already_archived"),
-    (Reason::ArchiveNameConflict, "archive_name_conflict"),
     (Reason::ResumeAfterCleanStop, "resume_after_clean_stop"),
     (Reason::ResumeAfterUncleanStop, "resume_after_unclean_stop"),
     (Reason::ClockJump, "clock_jump"),

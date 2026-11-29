@@ -337,7 +337,7 @@ pub struct Receipt {
     pub total: i64,
     pub filled: i64,
     pub terminal: bool,
-    /// Exchange transaction time at which the command became effective.
+    /// Exchange transaction time at which an accepted post or amendment became effective.
     /// Absent when the evidence does not establish that boundary.
     pub effective_ms: Option<u64>,
     pub evidence: String,
@@ -1600,7 +1600,7 @@ impl State {
     }
     /// Prefix exposure and visible exit liquidity need no private balance.
     /// They do not establish margin, reconciliation or whole-path safety.
-    pub(crate) fn check_prefix_exposure(&self, mark: i64) -> Result<(i64, i64)> {
+    pub(crate) fn check_prefix_exposure(&self) -> Result<(i64, i64)> {
         let mandate = &self.config.mandate;
         let active = self.active_orders();
         if active.len().max(self.execution_obligations()?.len()) > self.config.maximum_orders {
@@ -1608,7 +1608,6 @@ impl State {
         }
         let (low, high) = self.reachable_inventory()?;
         self.config.mandate.exposure(low, high)?;
-        let _ = mark;
         // Gross: |position| plus every remaining order on both sides.
         let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
         match mandate.max_gross_quantity_atoms {
@@ -1821,7 +1820,7 @@ impl State {
         work = work.checked_sub(quote_checks).ok_or("inventory quote checks exceed solver budget")?;
         let mut states = Vec::with_capacity(count);
         let mut alternatives = Vec::with_capacity(count);
-        let mut reference_evaluator = None;
+        let mut reference_review = None;
         let mark = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("reference mark overflow")?;
         let worst_open_price = obligations.values()
             .flat_map(|order| order.prices.iter().copied()).fold(mark.max(base_worst_price), i64::max);
@@ -1851,7 +1850,7 @@ impl State {
                 as f64 / money_scale;
             let (waiting, choices) = crate::control::select::inventory_reference_rows(
                 &inputs, model, continuation, &lattice, lots, &legal_quotes, horizon, waiting_capital,
-                command_capital, &settlement.terminal[index].disposal, &mut reference_evaluator, &mut work,
+                command_capital, &settlement.terminal[index].disposal, &mut reference_review, &mut work,
             )?;
             states.push(waiting);
             alternatives.push(choices);
@@ -1982,7 +1981,7 @@ impl State {
     pub fn check_risk(&self, now: u64) -> Result<()> {
         self.check_risk_horizon(now)?;
         let h = self.marked(self.healthy(now)?)?;
-        let (low, high) = self.check_prefix_exposure(h.mark_price)?;
+        let (low, high) = self.check_prefix_exposure()?;
         let obligations = self.execution_obligations()?;
         let quantity = self
             .config
@@ -2048,7 +2047,7 @@ impl State {
             return Err("operating stress requires reconciled inventory, orders and fees".into());
         }
         let mark = health.mark_price;
-        let (low_inventory, high_inventory) = self.check_prefix_exposure(mark)?;
+        let (low_inventory, high_inventory) = self.check_prefix_exposure()?;
         let contract = &self.config.contract;
         let move_atoms = i64::try_from(crate::contracts::ratio_ceil(
             i128::from(mark), i128::from(stress.price_move_bps), 10_000,
@@ -2315,11 +2314,12 @@ impl State {
         }
         let operating = self.config.mandate.operating.as_ref()
             .ok_or("control snapshot without operating authorization")?;
-        let continuation = operating.local_continuation.as_ref().filter(|value| {
-            value.applies(&model.market.parameters_sha256, model.expires_ns, snapshot.published_at_ns)
-        });
         if snapshot.review_seconds != operating.review_seconds
-            || Some(&snapshot.continuation) != continuation
+            || !snapshot.continuation.applies(
+                &model.market.parameters_sha256,
+                model.expires_ns,
+                snapshot.published_at_ns,
+            )
         {
             return Err("control snapshot differs from the authorized local continuation".into());
         }
@@ -2718,7 +2718,7 @@ impl State {
             crate::control::select::follow_reference(
                 &inputs,
                 model,
-                control.sha256()?,
+                control,
                 review_ns,
                 reference_action,
                 |plan| {
@@ -2747,7 +2747,7 @@ impl State {
             && send_authorized
         {
             let chosen = &decision.evaluated[index];
-            // The published reference has already compiled and previewed this plan at this cut.
+            // The live comparison already compiled and previewed the plan at this cut.
             let selected_plan = &chosen.candidate.plan;
             let eligible = if decision.identification {
                 self.identification_admits(selected_plan, now_ns)?
@@ -2783,9 +2783,8 @@ impl State {
     }
     pub fn active_identification_scope(&self, now_ns: u64) -> Option<&crate::risk::IdentificationScope> {
         let model = self.model.as_ref()?;
-        let continuation = self.config.mandate.operating.as_ref()
-            .and_then(|authorization| authorization.local_continuation.as_ref());
-        let ready = continuation.is_some_and(|value| {
+        let ready = self.control.as_ref().is_some_and(|control| {
+            let value = &control.continuation;
             value.applies(&model.market.parameters_sha256, model.expires_ns, now_ns)
                 && model.execution.has_live_fill_evidence(now_ns)
                 && value.covers_command_paths(now_ns)
@@ -5797,13 +5796,22 @@ impl State {
                     return Ok(());
                 }
                 if intent.status == CommandStatus::Confirmed {
-                    let Action::Amend { key, new_generation, total_lots, .. } = &intent.command.action else {
-                        return Err("only a confirmed amendment can receive later evidence".into());
+                    let (key, expected_total, expected_generation) = match &intent.command.action {
+                        Action::Amend { key, new_generation, total_lots, .. } => (
+                            key,
+                            total_lots.checked_mul(self.config.contract.units().lot)
+                                .ok_or("receipt quantity overflow")?,
+                            Some(*new_generation),
+                        ),
+                        Action::Post { key, lots, .. } => (
+                            key,
+                            lots.checked_mul(self.config.contract.units().lot)
+                                .ok_or("receipt quantity overflow")?,
+                            None,
+                        ),
+                        _ => return Err("only a confirmed post or amendment can receive later evidence".into()),
                     };
                     let prior = intent.receipt.as_ref().ok_or("confirmed command lacks receipt")?;
-                    let expected_total = total_lots
-                        .checked_mul(self.config.contract.units().lot)
-                        .ok_or("receipt quantity overflow")?;
                     let order = self.orders.get(&key.id).ok_or("receipt order absent")?;
                     if receipt.evidence.trim().is_empty()
                         || receipt.outcome != ReceiptOutcome::Accepted
@@ -5813,11 +5821,13 @@ impl State {
                         || receipt.terminal != prior.terminal
                         || receipt.effective_ms.is_none()
                         || prior.effective_ms.is_some_and(|time| Some(time) != receipt.effective_ms)
-                        || order.generation != *new_generation
-                        || key.generation >= order.generation
+                        || expected_generation.is_some_and(|generation| {
+                            order.generation != generation || key.generation >= order.generation
+                        })
+                        || expected_generation.is_none_or(|_| order.generation != key.generation)
                         || receipt.filled < prior.filled
                     {
-                        return Err("later amendment evidence conflicts with confirmed command".into());
+                        return Err("later post or amendment evidence conflicts with confirmed command".into());
                     }
                     if receipt.filled > order.order.filled {
                         let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
@@ -5842,10 +5852,10 @@ impl State {
                     return Err("receipt lacks attempt or authoritative evidence".into());
                 }
                 if receipt.effective_ms.is_some()
-                    && (!matches!(intent.command.action, Action::Amend { .. })
+                    && (!matches!(intent.command.action, Action::Amend { .. } | Action::Post { .. })
                         || receipt.outcome != ReceiptOutcome::Accepted)
                 {
-                    return Err("effective time belongs only to an accepted amendment".into());
+                    return Err("effective time belongs only to an accepted post or amendment".into());
                 }
                 let id = Self::target(&intent.command)?;
                 let booked_filled = self
@@ -6291,7 +6301,7 @@ pub struct CheckpointPolicy {
     pub every_records: u64,
     /// Checkpoint once this many journal bytes follow the last one.
     pub every_bytes: u64,
-    /// Verified checkpoints kept; journal segments are archived only once
+    /// Verified checkpoints kept; journal segments are reclaimed only once
     /// this many exist, and only those the oldest kept one covers.
     pub retained: usize,
     /// Largest checkpoint file written; a larger state is not checkpointed
@@ -6332,14 +6342,12 @@ pub struct CheckpointReport {
     /// Older checkpoints deleted.
     pub removed: Vec<PathBuf>,
     /// Inclusive sequence permitted by Core recovery and the consumers.
-    pub archive_through: Option<u64>,
+    pub reclaim_through: Option<u64>,
     pub first_retained_sequence: u64,
     pub retained_sealed_segments: usize,
     pub wal_budget_used_bytes: u64,
-    /// Core journal segments moved to `archive/`.
-    pub archived: Vec<PathBuf>,
-    /// Segments whose name was already taken in `archive/`.
-    pub archive_notes: Vec<crate::journal::ArchiveNote>,
+    /// Core journal segments deleted after all recovery dependencies advanced.
+    pub reclaimed: Vec<PathBuf>,
     /// Temporary files of interrupted checkpoint writes deleted first.
     pub removed_temporaries: Vec<PathBuf>,
 }
@@ -6362,6 +6370,7 @@ pub struct CheckpointFile {
     bytes: u64,
     removed_temporaries: Vec<PathBuf>,
 }
+#[derive(Clone)]
 struct VerifiedCheckpoint {
     sequence: u64,
     path: PathBuf,
@@ -6746,7 +6755,7 @@ impl Replay {
         }
         if record.sequence != self.expected {
             return Err(self.refuse(format!(
-                "core journal record {} missing (archived without a covering checkpoint)",
+                "core journal record {} missing (reclaimed without a covering checkpoint)",
                 self.expected
             )));
         }
@@ -7029,7 +7038,7 @@ impl Engine {
     pub fn checkpoint_finish_through(
         &mut self,
         file: CheckpointFile,
-        archive_through: u64,
+        reclaim_through: u64,
     ) -> Result<CheckpointReport> {
         let CheckpointFile {
             sequence,
@@ -7044,8 +7053,6 @@ impl Engine {
             path: path.clone(),
         };
         self.open_verified_checkpoint(&verified)?;
-        self.verified.retain(|v| v.sequence != sequence);
-        self.verified.push(verified);
         // Without a policy (a manual call) nothing is retired: only a
         // configured retention may end the full-replay path.
         let Some(retained) = retained else {
@@ -7054,48 +7061,50 @@ impl Engine {
                 path,
                 bytes,
                 removed: Vec::new(),
-                archive_through: None,
+                reclaim_through: None,
                 first_retained_sequence: self.journal.first_retained_sequence(),
                 retained_sealed_segments: self.journal.sealed_segments(),
                 wal_budget_used_bytes: self.journal.used(),
-                archived: Vec::new(),
-                archive_notes: Vec::new(),
+                reclaimed: Vec::new(),
                 removed_temporaries,
             });
         };
-        let keep = self.verified.len().saturating_sub(retained);
-        for checkpoint in &self.verified[keep..self.verified.len() - 1] {
+        let mut next_verified = self.verified.clone();
+        next_verified.retain(|checkpoint| checkpoint.sequence != sequence);
+        next_verified.push(verified);
+        next_verified.sort_unstable_by_key(|checkpoint| checkpoint.sequence);
+        let keep = next_verified.len().saturating_sub(retained);
+        next_verified.drain(..keep);
+        for checkpoint in next_verified.iter().filter(|checkpoint| checkpoint.sequence != sequence) {
             self.open_verified_checkpoint(checkpoint)?;
         }
-        self.verified.drain(..keep);
-        let oldest_sequence = self.verified[0].sequence;
+        let oldest_sequence = next_verified[0].sequence;
         let removed: Vec<PathBuf> = crate::checkpoint::list(&self.path)?
             .into_iter()
             .filter(|(s, _)| *s < oldest_sequence)
             .map(|(_, p)| p)
             .collect();
         crate::checkpoint::remove(&removed)?;
+        self.verified = next_verified;
         self.update_companion_bytes()?;
-        let archive_through = (self.verified.len() >= retained)
-            .then_some(oldest_sequence.saturating_sub(1).min(archive_through));
-        let archived = if let Some(limit) = archive_through {
-            self.journal.archive_through(limit)
+        let reclaim_through = (self.verified.len() >= retained)
+            .then_some(oldest_sequence.saturating_sub(1).min(reclaim_through));
+        let reclaimed = if let Some(limit) = reclaim_through {
+            self.journal.reclaim_through(limit)
         } else {
             Ok(Vec::new())
         };
-        let archive_notes = self.journal.take_archive_notes();
-        let archived = archived?;
+        let reclaimed = reclaimed?;
         Ok(CheckpointReport {
             sequence,
             path,
             bytes,
             removed,
-            archive_through,
+            reclaim_through,
             first_retained_sequence: self.journal.first_retained_sequence(),
             retained_sealed_segments: self.journal.sealed_segments(),
             wal_budget_used_bytes: self.journal.used(),
-            archived,
-            archive_notes,
+            reclaimed,
             removed_temporaries,
         })
     }
@@ -7142,19 +7151,6 @@ impl Engine {
     }
     pub fn state(&self) -> &State {
         &self.state
-    }
-    pub fn state_snapshot(&self) -> Arc<State> {
-        Arc::clone(&self.state)
-    }
-    /// Last committed record and its hash (inclusive replay boundary).
-    pub fn journal_cut(&mut self) -> Result<(u64, [u8; 32])> {
-        self.journal.commit()?;
-        let (next, hash) = self.journal.head();
-        let sequence = next
-            .checked_sub(1)
-            .filter(|sequence| *sequence > 0)
-            .ok_or("canonical WAL has no committed record")?;
-        Ok((sequence, hash))
     }
     /// Enable (Some) or disable (None) group commit. While enabled, the
     /// records `deferrable` admits are not fsynced one by one; they become
@@ -7811,7 +7807,7 @@ impl Engine {
                 }
             };
             return Err(format!(
-                "core journal records missing (archived without a usable checkpoint): {why}{}",
+                "core journal records missing (reclaimed without a usable checkpoint): {why}{}",
                 gap.describe(path)
             ));
         }

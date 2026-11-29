@@ -18,7 +18,7 @@ use mm_core::{
             ExecutionEvidence, ExecutionLaw,
             ExecutionQualification, MarketFeature, MarketLaw, MarketQualification,
             MarketMemoryInitialization, MemoryInitializationBound, MemoryResidualMethod,
-            MarketSupport, Model, Watermark,
+            MarketSupport, Model, TIMED_POST_MINIMUM_AGE_NS, Watermark,
         },
         reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
         snapshot::{ControlSnapshot, OperatingEligibility, SNAPSHOT_SCHEMA_VERSION},
@@ -188,6 +188,7 @@ fn read_publication(path: &Path) -> Result<Option<Publication>> {
 // ---------------------------------------------------------------- retention
 
 type Bookmark = (u64, [u8; 32], mm_core::journal::ReadPosition);
+const RETENTION_LOCK: &str = "wal-retention.lock";
 
 pub(super) fn acknowledge(
     directory: &Path,
@@ -195,15 +196,71 @@ pub(super) fn acknowledge(
     bookmark: Option<Bookmark>,
     floor: Option<u64>,
 ) -> Result<()> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join(RETENTION_LOCK))
+        .map_err(|error| format!("learner retention lock: {error}"))?;
+    lock.lock()
+        .map_err(|error| format!("learner retention lock: {error}"))?;
     publish(&directory.join(RETENTION), &(contract, bookmark, floor))
 }
 
+#[cfg(test)]
+#[test]
+fn read_only_retention_lock_blocks_each_learner_acknowledgement() -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?;
+    let root = std::env::temp_dir().join(format!(
+        "mm-learner-retention-{}-{}", std::process::id(), nonce.as_nanos()
+    ));
+    fs::create_dir(&root).map_err(|error| error.to_string())?;
+    let result = (|| -> Result<()> {
+        for name in ["public", "control"] {
+            let directory = root.join(name);
+            fs::create_dir(&directory).map_err(|error| error.to_string())?;
+            acknowledge(&directory, name, None, None)?;
+            let held = fs::File::open(directory.join(RETENTION_LOCK))
+                .map_err(|error| error.to_string())?;
+            held.try_lock().map_err(|error| error.to_string())?;
+            let competing = fs::File::open(directory.join(RETENTION_LOCK))
+                .map_err(|error| error.to_string())?;
+            assert!(competing.try_lock().is_err());
+            let (started, ready) = std::sync::mpsc::channel();
+            let (finished, received) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let result = acknowledge(&directory, name, None, Some(7));
+                finished.send(()).unwrap();
+                result
+            });
+            ready.recv().map_err(|error| error.to_string())?;
+            let blocked = received.recv_timeout(Duration::from_millis(50));
+            drop(held);
+            writer.join().map_err(|_| "learner acknowledgement panicked")??;
+            assert!(matches!(blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            competing.try_lock().map_err(|error| error.to_string())?;
+            let acknowledged = read::<(String, Option<Bookmark>, Option<u64>)>(
+                &root.join(name).join(RETENTION),
+            )?.ok_or("learner acknowledgement missing")?;
+            assert_eq!(acknowledged, (name.into(), None, Some(7)));
+        }
+        Ok(())
+    })();
+    let cleaned = fs::remove_dir_all(root).map_err(|error| error.to_string());
+    result.and(cleaned)
+}
+
 #[derive(Default)]
-pub(crate) struct ArchiveWatermarks {
+pub(crate) struct RetentionWatermarks {
     pub public_learner: Option<u64>,
     pub control_learner: Option<u64>,
 }
-impl ArchiveWatermarks {
+impl RetentionWatermarks {
     pub(crate) fn limit(&self) -> u64 {
         [self.public_learner, self.control_learner]
             .into_iter()
@@ -213,31 +270,28 @@ impl ArchiveWatermarks {
     }
 }
 
-fn retention_lock(directory: &Path) -> Result<fs::File> {
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(directory.join("release-retention.lock"))
-        .map_err(|error| format!("learner retention lock: {error}"))
+/// Hold the acknowledged consumer watermarks stable through segment retention.
+pub(crate) fn try_lock_retention(config: &ConfigFile) -> Result<Vec<fs::File>> {
+    let public = config.public_learning.as_ref().map(|policy| &policy.directory);
+    let control = config.model_lifecycle.as_ref().map(|policy| &policy.learner_directory);
+    [public, control]
+        .into_iter()
+        .flatten()
+        .map(|directory| {
+            let lock = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(directory.join(RETENTION_LOCK))
+                .map_err(|error| format!("learner retention lock: {error}"))?;
+            lock.try_lock()
+                .map_err(|error| format!("learner retention lock: {error}"))?;
+            Ok(lock)
+        })
+        .collect()
 }
 
-/// Hold through the archive operation so a new checkpoint cannot acquire a
-/// dependency on a segment after the archive watermarks have been read.
-pub(crate) fn try_lock_archive(config: &ConfigFile) -> Result<Option<fs::File>> {
-    let Some(policy) = &config.model_lifecycle else {
-        return Ok(None);
-    };
-    let lock = retention_lock(&policy.learner_directory)?;
-    lock.try_lock()
-        .map_err(|error| format!("learner retention lock: {error}"))?;
-    Ok(Some(lock))
-}
-
-pub(crate) fn archive_watermarks(config: &ConfigFile) -> Result<ArchiveWatermarks> {
-    let mut watermarks = ArchiveWatermarks::default();
+pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWatermarks> {
+    let mut watermarks = RetentionWatermarks::default();
     if let Some(public) = &config.public_learning {
         watermarks.public_learner = Some(0);
         if let Some((contract, Some((sequence, hash, pos)), floor)) =
@@ -414,11 +468,12 @@ fn execution_quantiles(samples: &VecDeque<f64>) -> Option<Interval> {
 
 #[derive(Default, Serialize, Deserialize)]
 struct CommandEffectObservations {
-    accepted: VecDeque<[u64; 2]>,
-    terminated: VecDeque<[u64; 2]>,
-    accepted_without_time: u64,
-    terminated_without_time: u64,
     rejected: u64,
+    /// One timing observation per command, including later exchange-time evidence.
+    #[serde(default)]
+    accepted_by_command: BTreeMap<u64, Option<[u64; 2]>>,
+    #[serde(default)]
+    terminated_by_command: BTreeMap<u64, Option<[u64; 2]>>,
 }
 
 impl CommandEffectObservations {
@@ -427,21 +482,21 @@ impl CommandEffectObservations {
             self.rejected = self.rejected.saturating_add(1);
             return;
         }
-        let (samples, missing) = match record["receipt"]["outcome"].as_str() {
-            Some("accepted") => (&mut self.accepted, &mut self.accepted_without_time),
-            Some("amend_cancelled") => (&mut self.terminated, &mut self.terminated_without_time),
+        let samples = match record["receipt"]["outcome"].as_str() {
+            Some("accepted") => &mut self.accepted_by_command,
+            Some("amend_cancelled") => &mut self.terminated_by_command,
             _ => return,
         };
+        let Some(command_id) = record["command_id"].as_u64() else { return };
         let bound = record["effect_delay_ns"][0].as_u64()
             .zip(record["effect_delay_ns"][1].as_u64())
             .filter(|&(lower, upper)| lower <= upper);
+        let sample = samples.entry(command_id).or_default();
         if let Some((lower, upper)) = bound {
-            if samples.len() >= MAX_FILL_OUTCOMES {
-                samples.pop_front();
-            }
-            samples.push_back([lower, upper]);
-        } else {
-            *missing = missing.saturating_add(1);
+            *sample = Some([lower, upper]);
+        }
+        while samples.len() > MAX_FILL_OUTCOMES {
+            samples.pop_first();
         }
     }
 }
@@ -483,10 +538,10 @@ impl ExecutionStatistics {
         let kind = record["kind"].as_str().unwrap_or("");
         let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
         match kind {
-            "command" => {
+            "command" | "command_effect_time" => {
                 let status = record["status"].as_str().unwrap_or("");
-                let id = record["command_id"].as_u64().unwrap_or(0);
-                if matches!(status, "Confirmed" | "Rejected")
+                let timing_revision = kind == "command_effect_time";
+                if (status == "Confirmed" || (!timing_revision && status == "Rejected"))
                     && record["attempted_ns"].as_u64().is_some()
                 {
                     let action = &record["resolved_command"]["action"];
@@ -496,6 +551,10 @@ impl ExecutionStatistics {
                         self.command_races[operation].consume(status, record);
                     }
                 }
+                if timing_revision {
+                    return;
+                }
+                let id = record["command_id"].as_u64().unwrap_or(0);
                 if status == "Confirmed" && let Some(attempted) = record["attempted_ns"].as_u64() {
                     let action = &record["resolved_command"]["action"];
                     let amended_to_terminal = action.get("Amend").is_some()
@@ -1215,13 +1274,27 @@ impl AttemptExecution {
         };
         let settled_result = after.commands.get(&command_id).and_then(|intent| {
             let receipt = intent.receipt.as_ref()?;
+            let result_in_frame =
+                mm_core::learning::command_result_receive_ns(event, command_id) == Some(frame.receive_ns)
+                    && receipt.total == new.order.total
+                    && receipt.filled == new.order.filled
+                    && receipt.terminal == new.order.terminal;
+            let previously_accepted_post = matches!(&pending.origin.action, Action::Post { .. })
+                && receipt.outcome == mm_core::engine::ReceiptOutcome::Accepted
+                && !receipt.terminal
+                && receipt.total == old.order.total
+                && old.order.total == new.order.total
+                && receipt.filled == 0
+                && old.order.filled == 0
+                && !old.order.terminal
+                && old.order.pending == Pending::None
+                && before.commands.get(&command_id).is_some_and(|prior| {
+                    prior.status == CommandStatus::Confirmed && prior.receipt.as_ref() == Some(receipt)
+                });
             (matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected)
-                && mm_core::learning::command_result_receive_ns(event, command_id) == Some(frame.receive_ns)
+                && (result_in_frame || previously_accepted_post)
                 && new.order.pending == Pending::None
                 && receipt.command_id == command_id
-                && receipt.total == new.order.total
-                && receipt.filled == new.order.filled
-                && receipt.terminal == new.order.terminal
                 && after.terminal_reports.get(&key.id).is_none_or(|report| {
                     report.order == *key && report.total == new.order.total
                         && report.filled == new.order.filled && new.order.terminal
@@ -1281,6 +1354,8 @@ impl AttemptExecution {
 struct AttemptPublicResult {
     receive_delay_ns: u64,
     commit_delay_ns: u64,
+    #[serde(default)]
+    effect_delay_ns: Option<[u64; 2]>,
     clean: bool,
     outcome: mm_core::engine::ReceiptOutcome,
     through: Watermark,
@@ -1335,12 +1410,21 @@ impl AttemptPublicSample {
         let fill = self.first_execution.as_ref()?;
         let result = self.matched_result.as_ref()?;
         let touch = self.origin.external_touch.as_ref()?;
-        let cutoff = self.attempted_ns.checked_add(self.delay_ns)?;
+        let (cut_lower, cut_upper) = self.event_delay_bounds_ns?;
+        if cut_lower > cut_upper || cut_upper > self.review_deadline_ns.checked_sub(self.attempted_ns)? {
+            return None;
+        }
+        let cutoff = self.attempted_ns.checked_add(cut_lower.min(self.delay_ns))?;
         let mark = fill.mark_before_atoms?;
-        if self.intervening_cut || !fill.isolated_cut || result.clean
-            || fill.settled_result.is_none() || fill.net_edge_18.is_none()
-            || fill.through != result.through || fill.through.sequence >= self.event_through.sequence
-            || fill.received_ns > cutoff || result.commit_delay_ns > self.delay_ns
+        let earlier_post_result = result.clean && key.operation == CommandOperation::Post
+            && result.outcome == ReceiptOutcome::Accepted
+            && result.through.sequence < fill.through.sequence;
+        let same_frame_result = !result.clean && fill.through == result.through;
+        if self.intervening_cut || !fill.isolated_cut
+            || fill.settled_result != Some(result.outcome) || fill.net_edge_18.is_none()
+            || !(earlier_post_result || same_frame_result)
+            || fill.through.sequence >= self.event_through.sequence
+            || fill.received_ns >= cutoff || result.commit_delay_ns >= cut_lower
             || !fill.occurred_during(self.attempted_ns, cutoff)
             || fill.mark_after_atoms != Some(mark)
             || touch.mark_ticks.checked_mul(units.tick) != Some(mark)
@@ -1444,6 +1528,11 @@ impl AttemptPublicSample {
             return 4;
         };
         match outcome {
+            ReceiptOutcome::Accepted if operation == CommandOperation::Post
+                && result.effect_delay_ns.zip(self.event_delay_bounds_ns)
+                    .is_some_and(|([lower, upper], (cut_lower, _))| lower <= upper
+                        && cut_lower.saturating_sub(upper) >= TIMED_POST_MINIMUM_AGE_NS)
+                => 5,
             ReceiptOutcome::Accepted => 0,
             ReceiptOutcome::Rejected => 1,
             ReceiptOutcome::AmendCancelled if operation == CommandOperation::Amend => 2,
@@ -1456,6 +1545,7 @@ impl AttemptPublicSample {
 fn effect_bounds(
     samples: &[&AttemptPublicSample],
     operation: CommandOperation,
+    end_ns: u64,
     cells: usize,
     maximum_fill_lots: i64,
     shapes: &[CommandFillShape],
@@ -1469,21 +1559,23 @@ fn effect_bounds(
     } else {
         fill_categories * std::f64::consts::LN_2
     };
-    let log_categories = (5.0 + fill_categories).ln();
+    let log_categories = (6.0 + fill_categories).ln();
     let larger = log_categories.max(log_selections);
     let log_comparisons = larger + (log_categories.min(log_selections) - larger).exp().ln_1p();
     let margin = (((4.0 * cells as f64 / COVERAGE_MISSES).ln() + log_comparisons) / (2.0 * n)).sqrt();
-    let mut counts = vec![0_u64; 5 + shapes.len()];
+    let mut counts = vec![0_u64; 6 + shapes.len()];
     for sample in samples {
         let index = match label(sample) {
-            Some(shape) => shapes.binary_search(&shape).map_or(4, |index| 5 + index),
+            Some(shape) => shapes.binary_search(&shape).map_or(4, |index| 6 + index),
             None if sample.first_execution.is_some() => 4,
             None => sample.outcome_index(operation),
         };
         counts[index] += 1;
     }
     let marginal: Vec<_> = counts.into_iter().enumerate().map(|(index, count)| {
-        if index == 2 && operation != CommandOperation::Amend {
+        if (index == 2 && operation != CommandOperation::Amend)
+            || (index == 5 && (operation != CommandOperation::Post || end_ns < TIMED_POST_MINIMUM_AGE_NS))
+        {
             return Interval::point(0.0);
         }
         let frequency = count as f64 / n;
@@ -1565,14 +1657,14 @@ impl AttemptPublicEvidence {
             shapes.sort_unstable();
             shapes.dedup();
             let maximum_fill_lots = stratum.geometry.previous.or(stratum.geometry.requested)?.remaining_lots;
-            let prediction = effect_bounds(&train, stratum.operation, cells, maximum_fill_lots, &shapes, label).ok()?;
-            let observed = effect_bounds(&score, stratum.operation, cells, maximum_fill_lots, &shapes, label).ok()?;
+            let prediction = effect_bounds(&train, stratum.operation, stratum.end_ns, cells, maximum_fill_lots, &shapes, label).ok()?;
+            let observed = effect_bounds(&score, stratum.operation, stratum.end_ns, cells, maximum_fill_lots, &shapes, label).ok()?;
             if prediction.iter().zip(observed).any(|(predicted, actual)| {
                 predicted.upper < actual.lower || actual.upper < predicted.lower
             }) {
                 continue;
             }
-            let settled_fills = shapes.into_iter().zip(prediction[5..].iter().copied())
+            let settled_fills = shapes.into_iter().zip(prediction[6..].iter().copied())
                 .map(|(shape, probability)| {
                     let fees = fees?;
                     Some(CommandFillOutcome {
@@ -1581,7 +1673,7 @@ impl AttemptPublicEvidence {
                     })
                 }).collect::<Option<Vec<_>>>()?;
             command_effects.push(CommandEffectCell {
-                key: stratum, probabilities: prediction[..5].try_into().ok()?, settled_fills,
+                key: stratum, probabilities: prediction[..6].try_into().ok()?, settled_fills,
             });
             for sample in &train {
                 if trained_through.as_ref().is_none_or(|cut| cut.sequence < sample.retained_through.sequence) {
@@ -1706,6 +1798,39 @@ impl AttemptPublicEvidence {
             return;
         }
         let samples = &mut self.samples;
+        let revised_receipts = match event {
+            Event::EvidenceApplied { frame, .. } => frame.facts.as_slice(),
+            _ => &[],
+        };
+        for fact in revised_receipts {
+            let Fact::Receipt(evidence) = fact else { continue };
+            let id = evidence.command_id;
+            let Some(old) = before.commands.get(&id) else { continue };
+            let Some(current) = after.commands.get(&id) else { continue };
+            if old.status != CommandStatus::Confirmed || current.status != CommandStatus::Confirmed
+                || old.receipt.as_ref().and_then(|receipt| receipt.effective_ms).is_some()
+            {
+                continue;
+            }
+            let Some(receipt) = current.receipt.as_ref().filter(|receipt| receipt.effective_ms.is_some()) else {
+                continue;
+            };
+            let Some(received) = mm_core::learning::command_result_receive_ns(event, id) else {
+                continue;
+            };
+            if let Some(sample) = samples.iter_mut().rev().find(|sample| sample.command_id == id)
+                && sample.regime == self.regime
+                && let Some(result) = sample.matched_result.as_mut()
+                && result.outcome == receipt.outcome
+                && let Some([lower, upper]) = mm_core::learning::command_effect_delay_ns(
+                    after, receipt, sample.attempted_ns, received,
+                )
+                && upper <= result.receive_delay_ns
+            {
+                result.effect_delay_ns = Some([lower, upper]);
+                sample.retained_through = watermark();
+            }
+        }
         let private_execution_update = matches!(event, Event::EvidenceApplied { frame, .. }
             if frame.facts.iter().any(|fact| matches!(fact, Fact::Fill { .. })))
             && before.ledger != after.ledger;
@@ -1733,6 +1858,9 @@ impl AttemptPublicEvidence {
                 sample.matched_result = Some(AttemptPublicResult {
                     receive_delay_ns,
                     commit_delay_ns: after.clock_ns.max(received) - *attempted,
+                    effect_delay_ns: mm_core::learning::command_effect_delay_ns(
+                        after, receipt, *attempted, received,
+                    ),
                     clean: false,
                     outcome: receipt.outcome,
                     through: watermark(),
@@ -1883,18 +2011,37 @@ impl AttemptPublicEvidence {
         let results_before_event = &mut self.results_before_event;
         self.pending.retain(|&command_id, pending| {
             let PendingPublicAttempt { operation, attempted_ns: attempted, deadline_ns: deadline, .. } = *pending;
+            let had_execution = pending.first_execution.is_some();
             if private_execution_update {
                 if let Some(execution) = pending.first_execution.as_mut() {
                     execution.enrich(after);
-                } else if clock < deadline && !pending.intervening_cut
-                    && !results_before_event.contains_key(&command_id)
-                    && before.commands.get(&command_id)
-                        .is_some_and(|intent| intent.status == CommandStatus::Attempted)
-                {
-                    pending.first_execution = AttemptExecution::observe(command_id, pending, before, after, event, watermark());
+                } else if clock < deadline && !pending.intervening_cut {
+                    let eligible = match results_before_event.get(&command_id) {
+                        None => before.commands.get(&command_id)
+                            .is_some_and(|intent| intent.status == CommandStatus::Attempted),
+                        Some(result) => matches!(&pending.origin.action, Action::Post { .. })
+                            && result.clean
+                            && result.outcome == mm_core::engine::ReceiptOutcome::Accepted,
+                    };
+                    if eligible {
+                        pending.first_execution = AttemptExecution::observe(
+                            command_id, pending, before, after, event, watermark(),
+                        );
+                    }
                 }
             }
             let mut recorded_result = false;
+            // One isolated execution can explain the change at this cut.
+            // Subsequent executions or order changes require a different label.
+            if (had_execution || (pending.first_execution.is_none()
+                && results_before_event.contains_key(&command_id)))
+                && (before.orders != after.orders
+                    || before.ledger.position != after.ledger.position
+                    || before.ledger.trade_count() != after.ledger.trade_count()
+                    || before.ledger.cash_event_count() != after.ledger.cash_event_count())
+            {
+                pending.intervening_cut = true;
+            }
             if let Some(intent) = after.commands.get(&command_id)
                 && matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected)
                 && let Some(receipt) = intent.receipt.as_ref()
@@ -1912,9 +2059,18 @@ impl AttemptPublicEvidence {
                 } else {
                     receipt.outcome
                 };
-                results_before_event.entry(command_id).or_insert(AttemptPublicResult {
+                let effect_delay_ns = mm_core::learning::command_effect_delay_ns(
+                    after, receipt, attempted, received,
+                );
+                let result = results_before_event.entry(command_id).or_insert_with(|| AttemptPublicResult {
                     receive_delay_ns, commit_delay_ns, clean, outcome, through: watermark(),
+                    effect_delay_ns,
                 });
+                if result.outcome == outcome && let Some([lower, upper]) = effect_delay_ns
+                    && upper <= result.receive_delay_ns
+                {
+                    result.effect_delay_ns = Some([lower, upper]);
+                }
             }
             if clock >= deadline {
                 let delay_ns = deadline - attempted;
@@ -2608,7 +2764,9 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
             let window = config.core.mandate.identification.as_ref()
                 .map(|scope| (scope.evidence_window_ns, scope.minimum_effect_samples))
-                .or_else(|| authorization.map(|scope| ((scope.evidence_window_seconds * 1e9) as u64, 1)))
+                .or_else(|| authorization.map(|scope| {
+                    ((scope.evidence_window_seconds * 1e9) as u64, scope.minimum_window_fills)
+                }))
                 .map(|(age_ns, minimum_effect_samples)| AttemptEvidenceWindow {
                     now_ns: state.clock_ns, age_ns, through_sequence: *seq,
                     units: &units, minimum_effect_samples,
@@ -2620,7 +2778,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             });
             let minimum_fills = config.core.mandate.identification.as_ref()
                 .map(|scope| scope.minimum_fills)
-                .or_else(|| authorization.map(|_| 2));
+                .or_else(|| authorization.map(|scope| scope.minimum_window_fills));
             let fill_cells = minimum_fills.map_or_else(Vec::new, |minimum_fills| {
                 current.fill_learning.qualify(
                     state.clock_ns, minimum_fills, &m.support,
@@ -2655,9 +2813,10 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             if let Some((authorization, (seq, hash, state), continuation)) = authorization
                 .zip(current.position.as_ref())
                 .and_then(|(authorization, cut)| {
-                    let continuation = authorization.local_continuation.as_ref().filter(|value| {
-                        value.applies(&m.market.parameters_sha256, m.expires_ns, cut.2.clock_ns)
-                    })?;
+                    let continuation = authorization.local_continuation.as_ref()
+                        .filter(|value| value.applies(&m.market.parameters_sha256, m.expires_ns, cut.2.clock_ns))
+                        .or_else(|| last_snapshot.as_ref().map(|snapshot| &snapshot.continuation)
+                            .filter(|value| value.applies(&m.market.parameters_sha256, m.expires_ns, cut.2.clock_ns)))?;
                     Some((authorization, cut, continuation))
                 })
             {
@@ -2681,7 +2840,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                         .unwrap_or_else(|| m.expires_ns.min(continuation.valid_until_ns))
                         .min(continuation.operating_end_ns);
                     let refresh_ns = ((authorization.review_seconds * 1e9).ceil() as u64).max(1);
-                    let valid_until_ns = evidence_until_ns.min(now_ns.saturating_add(refresh_ns));
+                    let valid_until_ns = evidence_until_ns.min(now_ns.saturating_add(refresh_ns.saturating_mul(2)));
                     let refresh = last_snapshot.is_none_or(|previous| {
                         previous.authorization_sha256 != authorization_sha256
                             || (now_ns > previous.published_at_ns
@@ -2689,7 +2848,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                                     || previous.constraints != constraints
                                     || &previous.continuation != continuation
                                     || previous.valid_until_ns > evidence_until_ns
-                                    || now_ns >= previous.valid_until_ns))
+                                    || now_ns >= previous.published_at_ns.saturating_add(refresh_ns)))
                     });
                     let solve_slot = if refresh && m.evidence_covered_by(&evidence_through) {
                         match super::try_background_work(&config.core_wal)? {
@@ -2830,7 +2989,11 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
             let exact_lots = contract.fee_schedule.as_ref()
                 .and_then(|fees| sample.settled_fill(key, &units, contract, fees))
                 .map(|shape| shape.lots)
-                .or_else(|| (sample.outcome_index(key.operation) < 3).then_some(0));
+                .or_else(|| {
+                    (sample.first_execution.is_none()
+                        && matches!(sample.outcome_index(key.operation), 0..=2 | 5))
+                        .then_some(0)
+                });
             let Some(lots) = exact_lots else { continue };
             let Some(joint) = forecast.lot_mark_ticks else { continue };
             command_forecasts_with_exact_label += 1;
@@ -2861,10 +3024,10 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 command_effect_counts: std::array::from_fn(|operation| {
                     let effects = &current.execution.command_races[operation];
                     [
-                        effects.accepted.len() as u64,
-                        effects.terminated.len() as u64,
-                        effects.accepted_without_time,
-                        effects.terminated_without_time,
+                        effects.accepted_by_command.values().flatten().count() as u64,
+                        effects.terminated_by_command.values().flatten().count() as u64,
+                        effects.accepted_by_command.values().filter(|value| value.is_none()).count() as u64,
+                        effects.terminated_by_command.values().filter(|value| value.is_none()).count() as u64,
                         effects.rejected,
                     ]
                 }),

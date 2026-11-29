@@ -86,6 +86,9 @@ impl FundingPager {
         let value: Value =
             serde_json::from_slice(&response.body).map_err(|_| "invalid funding history JSON")?;
         let rows = value.as_array().ok_or("missing funding history records")?;
+        if rows.is_empty() {
+            return Err("empty funding history page cannot prove completion".into());
+        }
         if rows.len() > 1000 {
             return Err("funding history page exceeds requested count".into());
         }
@@ -112,11 +115,15 @@ impl FundingPager {
             if !matches!(rate_type, "Regular" | "Special") {
                 return Err("unsupported funding rateType".into());
             }
-            if row["fundingRate"].as_str().is_none() {
-                return Err("missing fundingRate".into());
+            let funding_rate = row["fundingRate"].as_str().ok_or("missing fundingRate")?;
+            let funding_rate_value = funding_rate.parse::<f64>().map_err(|_| "invalid fundingRate")?;
+            if !funding_rate_value.is_finite() {
+                return Err("non-finite fundingRate".into());
             }
-            if row["markPrice"].as_str().is_none() {
-                return Err("missing funding markPrice".into());
+            let mark_price = row["markPrice"].as_str().ok_or("missing funding markPrice")?;
+            let mark_price_value = mark_price.parse::<f64>().map_err(|_| "invalid funding markPrice")?;
+            if !mark_price_value.is_finite() || mark_price_value <= 0.0 {
+                return Err("invalid funding markPrice".into());
             }
             let identity = (funding_time, rate_type.to_owned());
             let digest = hash(

@@ -16,7 +16,7 @@ use super::inventory::{InventoryReviewOutcome, InventoryReviewRow, InventoryStat
 use super::market::Touch;
 use super::model::{CommandOperation, ExecutionLaw, MarketLaw};
 use crate::joint::control::OrderKey;
-use super::reward::{CAPITAL_SECONDS, REQUESTS, ValueVector};
+use super::reward::{CAPITAL_SECONDS, MixtureScratch, REQUESTS, ValueVector};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -292,32 +292,6 @@ impl StepRow {
     }
 }
 
-pub(super) fn settled_command_fill_reward(
-    input: &KernelInput<'_>, terminal: &StepRow, order: &KernelOrder, lots: i64,
-    fee_rate: f64, fee_rounding_scale: u8,
-) -> Result<ValueVector> {
-    let inventory_after = input.inventory_lots.checked_add(i64::from(order.side) * lots)
-        .ok_or("settled command inventory overflow")?;
-    let mut reward = RewardContext::from_input(input);
-    reward.maker_fee_rate = fee_rate;
-    let mut value = reward.row(
-        std::slice::from_ref(order),
-        &[Fill { order: 0, lots: Interval::point(lots as f64) }],
-        Interval::point(0.0), Interval::point(0.0), None,
-    )?;
-    let exposure = Interval::point(input.inventory_lots as f64)
-        .hull(Interval::point(inventory_after as f64));
-    let nearest = if exposure.contains(0.0) { 0.0 }
-        else { exposure.lower.abs().min(exposure.upper.abs()) };
-    let farthest = exposure.lower.abs().max(exposure.upper.abs());
-    let absolute = Interval::new(nearest, farthest)?.scale(input.money_per_lot_tick)?;
-    value.running_risk = absolute.mul(absolute)?.mul(input.mark_variance_ticks2_per_second)?
-        .mul(terminal.time_support_seconds)?.max(Interval::point(0.0));
-    let rounding = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
-    value.profit = value.profit.add(Interval::new(-rounding, rounding)?)?;
-    Ok(value)
-}
-
 impl StepRow {
     pub(super) fn command_terminal(
         &self, input: &KernelInput<'_>, inventory: i64, orders: &[KernelOrder], capital_seconds: Interval,
@@ -389,31 +363,55 @@ fn fill_total_bounds(
     Ok((low, high))
 }
 
-/// Model a no-command review with the same public rows and execution
-/// realizations used to value outstanding quotes.
-pub(crate) fn waiting_inventory_state(
-    input: &KernelInput<'_>,
-    rows: &[StepRow],
-    lattice: &std::ops::RangeInclusive<i64>,
-    disposal: ValueVector,
-    work: &mut usize,
-) -> Result<InventoryState> {
-    if input.funding_at_horizon.is_some() || input.requests != 0.0 {
-        return Err("reference waiting review must exclude funding and requests".into());
-    }
-    let reviews = rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
-        let outcomes = row.realizations(input)?.into_iter().map(|(probability, realization)| {
-            Ok(InventoryReviewOutcome {
-                probability,
-                signed_fill_lots: realization.signed_fill_bounds(&input.orders)?,
-                reward: realization.reward,
-            })
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(InventoryReviewRow {
-            probability: row.probability, elapsed_seconds: row.elapsed_seconds, outcomes,
+/// The public first-arrival law for one inventory-only publication cut.
+/// With no own orders, it is independent of inventory and occupied margin.
+pub(crate) struct InventoryReviewKernel {
+    rows: Vec<StepRow>,
+    command_cells: std::collections::BTreeMap<super::model::CommandEffectKey, Option<usize>>,
+    reviews_per_second: Interval,
+    mark_ticks_per_second: Interval,
+    money_per_lot_tick: f64,
+    mark_variance_ticks2_per_second: Interval,
+}
+
+impl InventoryReviewKernel {
+    pub(crate) fn new(input: &KernelInput<'_>, work: &mut usize) -> Result<Self> {
+        if !input.orders.is_empty() || input.funding_at_horizon.is_some() || input.requests != 0.0 {
+            return Err("inventory-only review must exclude working orders, funding and requests".into());
+        }
+        let rows = evaluate(input)?;
+        let cost = rows.len().checked_mul(2).ok_or("inventory review work overflow")?;
+        *work = work.checked_sub(cost).ok_or("inventory solver budget exhausted")?;
+        let mut scratch = MixtureScratch::default();
+        let duration = scratch.interval(rows.iter().map(|row| (row.probability, row.elapsed_seconds)))?;
+        if duration.lower <= 0.0 {
+            return Err("Unknown: reference review has no positive expected duration bound".into());
+        }
+        let mark_move = scratch.interval(rows.iter().map(|row| (row.probability, row.mark_change_ticks)))?;
+        Ok(Self {
+            rows,
+            command_cells: std::collections::BTreeMap::new(),
+            reviews_per_second: Interval::point(1.0).div_positive(duration)?,
+            mark_ticks_per_second: mark_move.div_positive(duration)?,
+            money_per_lot_tick: input.money_per_lot_tick,
+            mark_variance_ticks2_per_second: input.mark_variance_ticks2_per_second,
         })
-    }).collect::<Result<Vec<_>>>()?;
-    InventoryState::from_review(input.inventory_lots, lattice, &reviews, disposal, work)
+    }
+
+    pub(crate) fn waiting_state(
+        &self, lots: i64, capital_money: f64, disposal: ValueVector, work: &mut usize,
+    ) -> Result<InventoryState> {
+        *work = work.checked_sub(1).ok_or("inventory solver budget exhausted")?;
+        let exposure = Interval::point(lots as f64).scale(self.money_per_lot_tick)?;
+        // Risk and capital accumulate at constant rates until this review
+        // ends, so the same expected holding time cancels exactly.
+        let mut rate = ValueVector::zero();
+        rate.profit = exposure.mul(self.mark_ticks_per_second)?;
+        rate.running_risk = exposure.mul(exposure)?.mul(self.mark_variance_ticks2_per_second)?;
+        rate.resources[CAPITAL_SECONDS] = Interval::point(capital_money);
+        rate.validate()?;
+        Ok(InventoryState::waiting(lots, rate, disposal))
+    }
 }
 
 /// Build a common public-review cycle for one passive command and the
@@ -423,8 +421,9 @@ pub(crate) fn waiting_inventory_state(
 /// upper bound on margin occupied throughout the cycle in capital_money.
 pub(crate) fn command_inventory_state(
     input: &KernelInput<'_>,
-    rows: &[StepRow],
+    review: &mut InventoryReviewKernel,
     command: &CommandTransition,
+    continuation: &super::snapshot::LocalContinuation,
     fee_rounding_scale: u8,
     lattice: &std::ops::RangeInclusive<i64>,
     disposal: ValueVector,
@@ -435,6 +434,10 @@ pub(crate) fn command_inventory_state(
     if input.funding_at_horizon.is_some() || input.requests != 1.0 || fee_rounding_scale > 18 {
         return Err("invalid reference command review economics".into());
     }
+    *work = work.checked_sub(review.rows.len().max(1)).ok_or("inventory solver budget exhausted")?;
+    let proof = input.execution.qualification.as_ref().filter(|proof| {
+        (proof.qualified_at_ns..proof.valid_until_ns).contains(&input.now_ns)
+    }).ok_or("Unknown: reference command lacks applicable private execution evidence")?;
     let previous = command.previous(&input.orders)?;
     let requested = command.requested.as_ref();
     command.requested_at_cut(&input.orders)?;
@@ -446,10 +449,9 @@ pub(crate) fn command_inventory_state(
     let all_prices = previous.into_iter().chain(requested).map(|quote| Interval::point(quote.price_ticks as f64))
         .reduce(Interval::hull).ok_or("missing reference command price")?;
     let mark = Interval::point(input.touch.mark_ticks as f64);
-    let mark_change = input.mark_support_ticks.sub(mark)?;
     let fee_quantum = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
     let origin = Interval::point(input.inventory_lots as f64);
-    let reward_context = RewardContext::from_input(input);
+    let capital = Interval::new(0.0, input.capital_money)?;
     let mut other_bounds = (0i64, 0i64);
     let mut other_notional = Interval::point(0.0);
     let mut other_edge = Interval::point(0.0);
@@ -472,32 +474,62 @@ pub(crate) fn command_inventory_state(
         other_edge = other_edge.add(quantity.scale(f64::from(quote.side))?
             .mul(input.mark_support_ticks.sub(price)?)?)?;
     }
-    let reviews = rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
+    let reviews = review.rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
         let key = row.command_effect_key(command.operation, geometry);
-        let cell = input.execution.command_effect(key, input.now_ns)
+        // The publication keeps one immutable execution law and receipt cut.
+        // Cache indices into its evidence, including missing geometries.
+        let index = *review.command_cells.entry(key).or_insert_with(|| {
+            proof.command_effects.binary_search_by_key(&key, |cell| cell.key).ok()
+        });
+        let cell = index.and_then(|index| proof.command_effects.get(index))
+            .filter(|cell| cell.key == key)
             .ok_or("Unknown: reference command lacks applicable private execution evidence")?;
+        // Conditioning on a private outcome can change the review duration.
         let elapsed = row.time_support_seconds;
+        let operating_remaining = continuation.operating_end_ns.checked_sub(input.now_ns)
+            .ok_or("Unknown: reference command is past the operating endpoint")? as f64 / 1e9;
+        let remaining = Interval::point(operating_remaining).sub(row.time_support_seconds)?;
+        if remaining.lower < 0.0 || remaining.upper > continuation.maximum_remaining_seconds {
+            return Err("Unknown: command successor time outside continuation evidence".into());
+        }
+        let capital_seconds = capital.mul(elapsed)?.max(Interval::point(0.0));
         let outcomes = cell.outcomes().map(|(probability, effect)| {
-            let (minimum, maximum, price) = match effect {
+            let (minimum, maximum, price, continuation_value) = match effect {
                 CommandEffect::Applied if command.operation == super::model::CommandOperation::Cancel => {
                     // A confirmed Cancel has removed the referenced generation.
                     // Its later execution mass is zero. Any fill ordered before
                     // the cancellation is represented by the separate settled
                     // fill outcomes, so no residual-order continuation applies.
-                    (0, 0, all_prices)
+                    (0, 0, all_prices, ValueVector::zero())
                 }
-                CommandEffect::Applied => {
-                    return Err("Unknown: applied reference quote lacks post-review order continuation".into());
+                CommandEffect::Applied | CommandEffect::PostEffectiveBeforeCut => {
+                    let successor = requested.ok_or("Unknown: applied command lacks successor order")?;
+                    let minimum_age = if matches!(effect, CommandEffect::PostEffectiveBeforeCut) {
+                        super::model::TIMED_POST_MINIMUM_AGE_NS
+                    } else {
+                        0
+                    };
+                    let (value, _) = continuation.resting_order_value_at_ages(
+                        successor, successor.remaining_lots, successor.remaining_lots, remaining,
+                        minimum_age..=key.end_ns,
+                    )?;
+                    (0, 0, all_prices, value)
                 }
                 CommandEffect::Rejected if command.operation == super::model::CommandOperation::Post => {
-                    (0, 0, all_prices)
+                    (0, 0, all_prices, ValueVector::zero())
                 }
                 CommandEffect::Rejected => {
-                    return Err("Unknown: rejected Cancel or Amend leaves the prior order active without continuation".into());
+                    let successor = previous.ok_or("Unknown: rejected command lacks prior order")?;
+                    let (value, _) = continuation.resting_order_value(
+                        successor, 0, successor.remaining_lots, remaining,
+                    )?;
+                    (0, 0, all_prices, value)
                 }
-                CommandEffect::OldGenerationTerminated => (0, 0, all_prices),
+                CommandEffect::OldGenerationTerminated => (0, 0, all_prices, ValueVector::zero()),
                 CommandEffect::Outstanding | CommandEffect::Unresolved => {
-                    return Err("Unknown: unresolved reference quote lacks joint order continuation".into());
+                    // A whole-path value bound does not identify the review
+                    // cut's inventory successor or its one-cycle reward.
+                    return Err("Unknown: unresolved command lacks a joint review successor".into());
                 }
                 CommandEffect::SettledFill(fill) => {
                     let fee_rate = fill.maker_fee_millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
@@ -509,10 +541,26 @@ pub(crate) fn command_inventory_state(
                     {
                         return Err("invalid settled reference command fill quantity".into());
                     }
-                    if !fill.shape.terminal {
-                        return Err("Unknown: partial reference fill lacks residual-order continuation".into());
-                    }
-                    (fill.shape.lots, fill.shape.lots, Interval::point(order.price_ticks as f64))
+                    let continuation_value = if fill.shape.terminal {
+                        ValueVector::zero()
+                    } else {
+                        let mut residual = order.clone();
+                        residual.remaining_lots = residual.remaining_lots
+                            .checked_sub(fill.shape.lots)
+                            .ok_or("settled reference fill exceeds order quantity")?;
+                        let (value, _) = if command.operation == super::model::CommandOperation::Post {
+                            continuation.resting_order_value_at_ages(
+                                &residual, residual.remaining_lots, residual.remaining_lots, remaining,
+                                0..=key.end_ns,
+                            )?
+                        } else {
+                            continuation.resting_order_value(
+                                &residual, 0, residual.remaining_lots, remaining,
+                            )?
+                        };
+                        value
+                    };
+                    (fill.shape.lots, fill.shape.lots, Interval::point(order.price_ticks as f64), continuation_value)
                 }
             };
             if minimum < 0 || minimum > maximum {
@@ -525,15 +573,14 @@ pub(crate) fn command_inventory_state(
             );
             let filled = Interval::new(minimum as f64, maximum as f64)?;
             let signed = Interval::new(target.0 as f64, target.1 as f64)?;
-            let mut reward = reward_context.row(&[], &[], mark_change, elapsed, None)?;
-            reward.maker_notional = filled.mul(price)?.add(other_notional)?.scale(input.money_per_lot_tick)?
+            let maker_notional = filled.mul(price)?.add(other_notional)?.scale(input.money_per_lot_tick)?
                 .max(Interval::point(0.0));
             let fee_slack = filled.add(Interval::point(other_fee_lots as f64))?.scale(fee_quantum)?.upper;
-            let fees = reward.maker_notional.scale(input.maker_fee_rate)?
+            let fees = maker_notional.scale(input.maker_fee_rate)?
                 .add(Interval::new(-fee_slack, fee_slack)?)?;
-            reward.profit = reward.profit.add(
-                signed.mul(input.mark_support_ticks.sub(price)?)?.add(other_edge)?.scale(input.money_per_lot_tick)?,
-            )?.sub(fees)?;
+            let fill_profit = signed.mul(mark.add(row.mark_change_ticks)?.sub(price)?)?
+                .add(other_edge)?.scale(input.money_per_lot_tick)?.sub(fees)?;
+            let profit = origin.mul(row.mark_change_ticks)?.scale(input.money_per_lot_tick)?.add(fill_profit)?;
             let prefix = Interval::new(
                 target.0.min(0).checked_add(other_bounds.0).ok_or("reference minimum prefix overflow")? as f64,
                 target.1.max(0).checked_add(other_bounds.1).ok_or("reference maximum prefix overflow")? as f64,
@@ -542,15 +589,19 @@ pub(crate) fn command_inventory_state(
             let nearest = if exposure.contains(0.0) { 0.0 }
                 else { exposure.lower.abs().min(exposure.upper.abs()) };
             let farthest = exposure.lower.abs().max(exposure.upper.abs());
-            reward.running_risk = Interval::new(nearest, farthest)?.mul(Interval::new(nearest, farthest)?)?
+            let running_risk = Interval::new(nearest, farthest)?.mul(Interval::new(nearest, farthest)?)?
                 .mul(input.mark_variance_ticks2_per_second)?.mul(elapsed)?.max(Interval::point(0.0));
-            reward.resources[CAPITAL_SECONDS] = Interval::new(0.0, input.capital_money)?.mul(elapsed)?
-                .max(Interval::point(0.0));
+            let reward = ValueVector {
+                maker_notional, profit, running_risk,
+                resources: [Interval::point(input.requests), capital_seconds],
+            }.add(&continuation_value)?;
             Ok(InventoryReviewOutcome { probability, signed_fill_lots: bounds, reward })
         }).collect::<Result<Vec<_>>>()?;
-        Ok(InventoryReviewRow { probability: row.probability, elapsed_seconds: row.elapsed_seconds, outcomes })
+        Ok(InventoryReviewRow { probability: row.probability, outcomes })
     }).collect::<Result<Vec<_>>>()?;
-    InventoryState::from_review(input.inventory_lots, lattice, &reviews, disposal, work)
+    InventoryState::from_review(
+        input.inventory_lots, lattice, &reviews, review.reviews_per_second, disposal, work,
+    )
 }
 
 /// Evaluate the step rows. The rows enclose the whole probability law: their
@@ -660,45 +711,6 @@ impl Evaluator {
         Ok(integrals)
     }
 
-    /// Conditional quantity and Mark atoms on one already computed public row.
-    pub(super) fn requested_fill_outcomes(
-        &mut self,
-        input: &KernelInput<'_>,
-        row: &StepRow,
-        target: &KernelOrder,
-    ) -> Result<Option<(Vec<ProjectedFill>, u64)>> {
-        if !matches!(row.event, EventTag::AggregateTrade { aggressor } if aggressor == -target.side)
-            || row.probability.upper <= 0.0
-        {
-            return Ok(None);
-        }
-        let (Some((channel, mass)), Some(support)) = (row.trade_channel_mass, row.trade_lot_support) else {
-            return Ok(None);
-        };
-        let context = FillContext::new(&input.touch, target, &input.law.features, input.features)?;
-        let key = FillCellKey::for_trade(context, row.time_support_seconds)?;
-        let Some(evidence) = input.execution.fill_cell(key, input.now_ns) else {
-            return Ok(None);
-        };
-        let service = input.execution.service_fraction.upper;
-        let mark_support = input.mark_support_ticks.sub(Interval::point(input.touch.mark_ticks as f64))?;
-        let upper_service = if service == 0.0 {
-            0.0
-        } else {
-            support.1.map_or(f64::INFINITY, |last| last as f64 * service)
-        };
-        let maximum = (upper_service - target.ahead_lots.lower).floor()
-            .clamp(0.0, target.remaining_lots as f64) as i64;
-        let marks = &self.mark_laws[channel];
-        let key = ServiceTailKey::new(channel, support, mass, target.ahead_lots, input.execution.service_fraction);
-        let bands = self.quantity_bands.entry((evidence.key, maximum))
-            .or_insert_with(|| FillCellKey::quantity_bands_through(maximum));
-        let tails = shared_service_tails(
-            &mut self.service_tails, key, marks, bands,
-        )?;
-        Ok(evidence.outcomes_with_service_for_bands(&tails, mass, maximum, mark_support, bands)
-            .map(|outcomes| (outcomes, evidence.valid_until_ns)))
-    }
     pub fn evaluate(&mut self, input: &KernelInput<'_>) -> Result<Vec<StepRow>> {
         input.validate()?;
         if !self.matches(input) {
@@ -1340,7 +1352,6 @@ impl RewardContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::joint::hawkes::{MarkBin, MarkLaw};
 
     #[test]
     fn omitted_memory_encloses_fill_probability_and_can_remove_a_value_advantage() -> Result<()> {

@@ -128,37 +128,6 @@ impl MarkLaw {
         }
         Ok(mass)
     }
-    /// E[Q · 1{lower ≤ Q ≤ upper}] over a validated law, in lots: the finite
-    /// bins exactly (each uniform within its bin) and the geometric tail in
-    /// closed form. Used by the one-step kernel for expected partial fills.
-    pub fn expected_quantity_in(&self, offset: i64, lower: i64, upper: i64) -> Result<f64> {
-        if lower < 1 || upper < lower {
-            return Err("invalid physical quantity interval".into());
-        }
-        let mut total = 0.0;
-        self.visit_finite_quantities(offset, lower, Some(upper), |lo, hi, part| {
-            // Uniform within [lo, hi]: the mean quantity is the midpoint.
-            total += part * 0.5 * (lo as f64 + hi as f64);
-            Ok(())
-        })?;
-        let lo = lower.max(self.tail_start);
-        if self.tail_offset == offset && self.tail_probability > 0.0 && lo <= upper {
-            let r = 1.0 - self.tail_success;
-            let scale = self.tail_probability
-                * self.tail_success
-                * ((lo - self.tail_start) as f64 * r.ln()).exp();
-            let n = (upper - lo) as f64;
-            let rn = (n * r.ln()).exp();
-            // Σ_{k=0}^{n} r^k and Σ_{k=0}^{n} k r^k.
-            let sum0 = (1.0 - rn * r) / (1.0 - r);
-            let sum1 = r * (1.0 - (n + 1.0) * rn + n * rn * r) / ((1.0 - r) * (1.0 - r));
-            total += scale * (lo as f64 * sum0 + sum1);
-        }
-        if !total.is_finite() || total < 0.0 {
-            return Err("nonfinite expected mark quantity".into());
-        }
-        Ok(total)
-    }
     fn visit_finite_quantities(
         &self,
         offset: i64,
@@ -452,12 +421,6 @@ impl Memory {
             return Err("invalid memory/time or kernel version".into());
         }
         Ok(())
-    }
-    /// `from_state(p, 0.0, h)?.rates(p, features)` without building the
-    /// memory: the same values and errors.
-    pub fn rates_at(p: &Parameters, h: &[Vec<f64>], features: &[f64]) -> Result<Vec<f64>> {
-        Self::validate_coordinates(p, h)?;
-        Self::excited_rates(p, h, p.baseline(features)?)
     }
     fn excited_rates(p: &Parameters, h: &[Vec<f64>], mut out: Vec<f64>) -> Result<Vec<f64>> {
         if out.len() != p.channels.len() {

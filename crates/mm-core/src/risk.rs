@@ -285,11 +285,6 @@ impl RiskMandate {
     pub fn validate(&self) -> Result<()> {
         if let Some(operating) = &self.operating {
             operating.validate()?;
-            if operating.local_continuation.as_ref().is_some_and(|continuation| {
-                self.expires_ns != Some(continuation.operating_end_ns) || self.exit_policy.is_none()
-            }) {
-                return Err("local continuation must bind the mandate end and disposal policy".into());
-            }
         }
         if self.provenance.is_empty()
             || self

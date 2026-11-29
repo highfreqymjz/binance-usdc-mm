@@ -150,9 +150,6 @@ impl ExecutionBelief {
         self.updated_ns = now_ns;
         Ok(())
     }
-    pub fn on_side(&self, side: i8) -> impl Iterator<Item = &OrderBelief> + '_ {
-        self.orders.values().filter(move |o| o.side == side && o.remaining_lots > 0)
-    }
 }
 
 /// The public level bounds displayed external size from above. The private

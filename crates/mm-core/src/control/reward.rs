@@ -48,8 +48,21 @@ impl ValueVector {
         for (_, value) in branches.clone() {
             value.validate()?;
         }
+        let mut supported = branches.clone().filter(|(p, _)| p.upper > 0.0);
+        let first = supported.next().ok_or("conditional mixture has no supported outcome")?;
+        let mut binary = None;
+        match (supported.next(), supported.next()) {
+            (None, _) => return Ok(first.1.clone()),
+            (Some((p, second)), None) => {
+                binary = Some((BinaryMixture::new(first.0, p)?, first.1, second));
+            }
+            _ => {}
+        }
         let mut mix = |component: &dyn Fn(&Self) -> Interval| {
-            scratch.mix(branches.clone(), component)
+            match binary {
+                Some((weights, left, right)) => weights.enclose(component(left), component(right)),
+                None => scratch.mix(branches.clone(), component),
+            }
         };
         Ok(Self {
             maker_notional: mix(&|value| value.maker_notional)?,
@@ -130,19 +143,6 @@ impl ValueVector {
     }
 }
 
-/// Mix branch economics jointly before taking an interval envelope. This
-/// preserves the branch correlation between profit, risk, and resources that
-/// is lost when each vector component is enclosed independently first.
-pub fn conditional_score_mixture(
-    branches: &[(Interval, ValueVector)],
-    constraints: &OperatingConstraints,
-) -> Result<Interval> {
-    let scored = branches
-        .iter()
-        .map(|(probability, value)| Ok((*probability, constraints.score(value)?)))
-        .collect::<Result<Vec<_>>>()?;
-    conditional_interval_mixture(&scored)
-}
 
 pub(super) fn conditional_interval_mixture(branches: &[(Interval, Interval)]) -> Result<Interval> {
     conditional_interval_mixture_iter(branches.iter().copied())
@@ -209,6 +209,13 @@ impl MixtureScratch {
         for (_, value) in branches.clone() {
             value.validate()?;
         }
+        let mut supported = branches.clone().filter(|(p, _)| p.upper > 0.0);
+        let (p, left) = supported.next().ok_or("conditional mixture has no supported outcome")?;
+        match (supported.next(), supported.next()) {
+            (None, _) => return Ok(left),
+            (Some((q, right)), None) => return BinaryMixture::new(p, q)?.enclose(left, right),
+            _ => {}
+        }
         self.mix(branches, std::convert::identity)
     }
 
@@ -217,6 +224,38 @@ impl MixtureScratch {
         I: Iterator<Item = (Interval, T)> + Clone,
     {
         mixture_component_iter(branches, component, &mut self.endpoints, &mut self.suffix_mass)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BinaryMixture {
+    left_upper: f64,
+    right_upper: f64,
+}
+
+impl BinaryMixture {
+    fn new(left: Interval, right: Interval) -> Result<Self> {
+        let one = Interval::point(1.0);
+        Ok(Self {
+            left_upper: left.upper.min(one.sub(Interval::point(right.lower))?.upper),
+            right_upper: right.upper.min(one.sub(Interval::point(left.lower))?.upper),
+        })
+    }
+
+    fn enclose(self, left: Interval, right: Interval) -> Result<Interval> {
+        // The minimum puts the largest feasible mass on the cheaper
+        // endpoint. Negating the upper endpoints gives the maximum.
+        let minimum = |a: f64, b: f64| -> Result<f64> {
+            let (low, high, mass) = if a <= b {
+                (a, b, self.left_upper)
+            } else {
+                (b, a, self.right_upper)
+            };
+            let low = Interval::point(low);
+            let high = Interval::point(high);
+            Ok(high.sub(high.sub(low)?.scale(mass)?)?.lower.max(low.lower))
+        };
+        Interval::new(minimum(left.lower, right.lower)?, -minimum(-left.upper, -right.upper)?)
     }
 }
 
@@ -250,8 +289,7 @@ where
     let supported = || branches.clone().filter(|(probability, _)| probability.upper > 0.0);
     let support = supported().map(|(_, value)| component(value)).reduce(Interval::hull)
         .ok_or("conditional mixture has no supported outcome")?;
-    let support_count = supported().count();
-    if support.lower == support.upper || support_count == 1 {
+    if support.lower == support.upper {
         return Ok(support);
     }
     endpoints.clear();

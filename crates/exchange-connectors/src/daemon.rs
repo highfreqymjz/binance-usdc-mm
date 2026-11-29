@@ -166,9 +166,9 @@ pub struct ConfigFile {
     #[serde(default)]
     pub wal_group_commit: GroupCommitConfig,
     /// Rotate the core WAL into segment files of about this size. With
-    /// checkpoints, sealed segments a retained checkpoint covers move to
-    /// `archive/` and leave the byte budget; without rotation nothing can be
-    /// archived. None (default): one file.
+    /// checkpoints, sealed segments covered by verified recovery and consumer
+    /// watermarks are deleted and leave the byte budget; without rotation nothing can be
+    /// reclaimed. None (default): one file.
     #[serde(default)]
     pub core_wal_segment_bytes: Option<u64>,
     /// Kernel state checkpoints of the core WAL (default on).
@@ -180,7 +180,7 @@ pub struct ConfigFile {
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
     /// Read-only status socket (`<instance>/status.sock`). Absent: no status
-    /// endpoint is served; `mm status`/`mm monitor` cannot connect.
+    /// endpoint is served; `exchange-connectors status --socket` cannot connect.
     #[serde(default)]
     pub status_socket: Option<PathBuf>,
     #[serde(default)]
@@ -822,7 +822,7 @@ pub struct CheckpointConfig {
     pub enabled: bool,
     pub every_records: u64,
     pub every_bytes: u64,
-    /// Checkpoints kept. Core segments are archived only once this many
+    /// Checkpoints kept. Core segments are reclaimed only once this many
     /// exist, and only those the oldest kept one covers, so every kept
     /// checkpoint can still be resumed from.
     pub retained: usize,
@@ -1083,7 +1083,7 @@ fn validate_scheduler_timing(
     // (what, queries each, period): the cycles that start at most once per
     // period.
     let binding = &config.binding;
-    let full = crate::auto_recovery::full_queries_without_commission(binding);
+    let full = crate::auto_recovery::FULL_QUERIES_WITHOUT_COMMISSION;
     let commission = u64::from(crate::auto_recovery::reads_commission(binding));
     use crate::binance_request_load::{Work, work_cost_with_floor};
     let cycles: Vec<(&str, u64, u64, Vec<Work>)> = match &recovery.light {
@@ -1562,7 +1562,7 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 /// Whether `file` names, lexically, `wal` itself or a file kept beside it
-/// or in its `archive/` (segments, checkpoints, temporaries).
+/// (segments, checkpoints, temporaries).
 fn beside_wal(file: &Path, wal: &Path) -> bool {
     let (file, wal) = (lexical(file), lexical(wal));
     if file == wal {
@@ -1577,7 +1577,7 @@ fn beside_wal(file: &Path, wal: &Path) -> bool {
         .is_some_and(|f| f.as_encoded_bytes().starts_with(prefix.as_encoded_bytes()))
         && file
             .parent()
-            .is_some_and(|p| p == directory || p == directory.join("archive"))
+            .is_some_and(|p| p == directory)
 }
 /// Both paths exist and are the same file (symlinks followed, hard links
 /// included).
@@ -3011,7 +3011,7 @@ pub(crate) fn run_stoppable(
             // The job is taken only once its result has arrived: taking it
             // while the thread still writes would drop the receiver, and
             // the written checkpoint would never be completed (nothing
-            // pruned, nothing archived).
+            // pruned, nothing reclaimed).
             if let Some(result) = written
                 && let Some((_, started, begin, _slot)) = checkpoint_job.take()
             {
@@ -3019,9 +3019,9 @@ pub(crate) fn run_stoppable(
                 let mut watermarks = None;
                 let finished = match result {
                     Ok(file) => {
-                        let retention = crate::model_lifecycle::learner::try_lock_archive(&config);
+                        let retention = crate::model_lifecycle::learner::try_lock_retention(&config);
                         let limits = match &retention {
-                            Ok(_) => crate::model_lifecycle::learner::archive_watermarks(&config),
+                            Ok(_) => crate::model_lifecycle::learner::retention_watermarks(&config),
                             Err(reason) => Err(reason.clone()),
                         };
                         let limit = match limits {
@@ -3052,7 +3052,7 @@ pub(crate) fn run_stoppable(
                             .wal_seq(engine.state().sequence)
                             .value("record", report.sequence)
                             .value("bytes", report.bytes)
-                            .value("archived", report.archived.len() as u64)
+                            .value("reclaimed", report.reclaimed.len() as u64)
                             .value("removed", report.removed.len() as u64)
                             .value("first_retained_sequence", report.first_retained_sequence)
                             .value("retained_sealed_segments", report.retained_sealed_segments as u64)
@@ -3066,8 +3066,8 @@ pub(crate) fn run_stoppable(
                                 u64::try_from((begin + finishing.elapsed()).as_micros())
                                     .unwrap_or(u64::MAX),
                             );
-                        if let Some(limit) = report.archive_through {
-                            checkpoint = checkpoint.value("archive_through", limit);
+                        if let Some(limit) = report.reclaim_through {
+                            checkpoint = checkpoint.value("reclaim_through", limit);
                         }
                         if let Some(cuts) = watermarks {
                             for (name, cut) in [
@@ -3081,7 +3081,6 @@ pub(crate) fn run_stoppable(
                         }
                         runlog.emit(checkpoint);
                         log_removed_temporaries(&runlog, &report.removed_temporaries);
-                        log_archive_notes(&runlog, &report.archive_notes);
                     }
                     Err(reason) => runlog.emit(
                         Log::new(Category::Wal, Reason::CoreCheckpointFailed)
@@ -3500,23 +3499,6 @@ fn log_removed_temporaries(runlog: &crate::runlog::RunLog, removed: &[PathBuf]) 
         runlog.emit(
             Log::new(Category::Wal, Reason::CheckpointTemporaryRemoved).detail(&file_name(path)),
         );
-    }
-}
-/// A segment whose archive name was taken: already archived, or kept
-/// beside another chain's segment under a suffixed name.
-fn log_archive_notes(runlog: &crate::runlog::RunLog, notes: &[mm_core::journal::ArchiveNote]) {
-    use crate::runlog::{Category, Event as Log, Reason};
-    for note in notes {
-        let event = match &note.stored {
-            None => Log::new(Category::Wal, Reason::ArchiveAlreadyArchived)
-                .detail(&file_name(&note.existing)),
-            Some(stored) => Log::new(Category::Wal, Reason::ArchiveNameConflict).detail(&format!(
-                "{} kept as {}",
-                file_name(&note.existing),
-                file_name(stored)
-            )),
-        };
-        runlog.emit(event.value("segment", note.index));
     }
 }
 /// Bounded diagnostics share the canonical fact's committed sequence.

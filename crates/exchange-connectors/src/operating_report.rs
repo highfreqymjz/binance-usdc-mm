@@ -1,7 +1,7 @@
 //! Read-only reconciliation of an operating period between two committed
 //! flat reconciliation cuts of the Core WAL (final design §7.1, §14.1): the
 //! exact ledger trading cash change recomputed from booked fills, fees,
-//! Funding and other trading cash, the qualified Maker notional, the
+//! Funding and other trading cash, venue-flagged Maker notional, the
 //! realized rates per elapsed second, and what cannot be attributed.
 use crate::Result;
 use mm_core::joint::controller::Identity;
@@ -33,7 +33,7 @@ pub struct Report {
     /// Maker notional of fills the venue flagged Maker, money atoms.
     pub maker_notional_atoms: i128,
     pub identification_maker_notional_atoms: i128,
-    pub operating_maker_notional_atoms: i128,
+    pub non_identification_maker_notional_atoms: i128,
     /// Margin occupied by the position and the resting orders, averaged
     /// over the elapsed period (money units), and the net profit per unit
     /// of occupied capital per elapsed second.
@@ -202,7 +202,7 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
         booked_gross_execution_cash_18: gross_18,
         maker_notional_atoms: maker_notional,
         identification_maker_notional_atoms: identification_notional,
-        operating_maker_notional_atoms: maker_notional - identification_notional,
+        non_identification_maker_notional_atoms: maker_notional - identification_notional,
         capital_mean_money,
         capital_return_rate: (capital_mean_money > 0.0 && elapsed > 0.0)
             .then(|| profit_money / capital_mean_money / elapsed),
@@ -339,6 +339,19 @@ mod tests {
             assert_eq!((report.opening_wal_sequence, report.closing_wal_sequence), (2, 4));
             assert!(run(&file, "OTHERUSDC").is_err());
 
+            let mut later_state = state.clone();
+            later_state.sequence = 5;
+            let later_file = checkpoint::path(&wal, later_state.sequence);
+            std::fs::write(
+                &later_file,
+                checkpoint::encode(&later_state, later_state.sequence, [5; 32], None)?,
+            )?;
+            std::fs::remove_file(&file)?;
+            assert_eq!(
+                serde_json::to_value(run(&later_file, "TESTUSDC")?)?,
+                serde_json::to_value(&report)?,
+            );
+
             let batch = state.operating_ledger.bookings.get_mut(&3).unwrap();
             batch.cash[0].amount_18 = 11;
             write(&state)?;
@@ -392,11 +405,12 @@ mod tests {
             writer.apply(Event::Trip { reason: "retained-successor".into() })?;
             let (next, successor_hash) = writer.chain_head();
             let successor = next - 1;
-            let retired = writer.checkpoint_finish_through(checkpoint, u64::MAX)?.archived;
+            let retired = writer.checkpoint_finish_through(checkpoint, u64::MAX)?.reclaimed;
             assert!(!retired.is_empty());
             for segment in retired {
-                std::fs::remove_file(segment)?;
+                assert!(!segment.exists());
             }
+            assert!(!directory.join("archive").exists());
             drop(writer);
 
             assert!(Engine::inspect_history_after_bookmarks(

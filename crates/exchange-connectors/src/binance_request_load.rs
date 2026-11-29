@@ -566,20 +566,6 @@ impl Load {
 fn per_window(window_ms: u64, period_ms: u64) -> u64 {
     (window_ms / period_ms.max(1)).saturating_add(1)
 }
-/// The worst load of `policy` and deadman renewals every
-/// `renewal_interval_ms` in the Binance request-weight pool. Without light refreshes every
-/// cycle is a full one (with the commission read, when bound) once per
-/// `refresh_ms`. With them: a light refresh once per `refresh_ms`, a full
-/// cycle once per `full_spacing_ms` and a commission read once per
-/// `commission_refresh_ms`.
-pub fn loads(
-    binding: &Binding,
-    policy: &Policy,
-    renewal_interval_ms: u64,
-    pools: &[Pool],
-) -> Vec<Load> {
-    scheduler_loads(binding, policy, Some(renewal_interval_ms), pools)
-}
 
 fn scheduler_loads(
     binding: &Binding,

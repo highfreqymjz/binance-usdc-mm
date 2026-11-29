@@ -7,7 +7,10 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 19;
+pub const MODEL_SCHEMA_VERSION: u32 = 20;
+
+/// Minimum resting age certified by the timed Post outcome.
+pub const TIMED_POST_MINIMUM_AGE_NS: u64 = 1_000_000;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,13 +440,15 @@ pub struct CommandEffectKey {
 pub struct CommandEffectCell {
     pub key: CommandEffectKey,
     /// Clean accepted, clean rejected, amend cancelled, result outstanding,
-    /// and unresolved paths conditional on this public row.
-    pub probabilities: [Interval; 5],
+    /// unresolved, and clean Post with at least one millisecond of proven
+    /// resting age at the public cut.
+    pub probabilities: [Interval; 6],
     pub settled_fills: Vec<CommandFillOutcome>,
 }
 
 pub(super) enum CommandEffect<'a> {
     Applied,
+    PostEffectiveBeforeCut,
     Rejected,
     OldGenerationTerminated,
     Outstanding,
@@ -459,6 +464,7 @@ impl CommandEffectCell {
             CommandEffect::OldGenerationTerminated,
             CommandEffect::Outstanding,
             CommandEffect::Unresolved,
+            CommandEffect::PostEffectiveBeforeCut,
         ]).chain(self.settled_fills.iter().map(|fill| {
             (fill.probability, CommandEffect::SettledFill(fill))
         })).filter(|(probability, _)| probability.upper > 0.0)
@@ -588,49 +594,16 @@ impl ExecutionLaw {
         self.fill_cells.iter().any(|cell| now_ns < cell.valid_until_ns)
     }
 
-    /// Reuse qualified local Mark evidence with a shared structural service
-    /// law, including requested quantities outside the local training support.
-    pub fn fill_cell(&self, key: FillCellKey, now_ns: u64) -> Option<FillCell> {
-        let distance = |candidate: FillCellKey| {
-            (candidate.arrival_band == key.arrival_band && candidate.end_ns == key.end_ns)
-                .then(|| candidate.context.feature_distance(key.context)).flatten()
+    /// Prefer qualified conditional price/Mark evidence. The shared FIFO
+    /// correction remains usable for other quantities and queue geometries.
+    pub fn fill_cell(&self, key: FillCellKey, now_ns: u64) -> Option<&FillCell> {
+        let find = |shared_service, key| {
+            let index = self.fill_cells.binary_search_by_key(
+                &(shared_service, key), |cell| (cell.shared_service, cell.key),
+            ).ok()?;
+            self.fill_cells.get(index).filter(|cell| now_ns < cell.valid_until_ns)
         };
-        let candidates = self.fill_cells.iter()
-            .filter(|cell| {
-                now_ns < cell.valid_until_ns
-            })
-            .filter_map(|cell| distance(cell.key).map(|distance| (cell, distance)))
-            .collect::<Vec<_>>();
-        let (source, nearest_distance) = candidates.iter()
-            .min_by(|(left, left_distance), (right, right_distance)| {
-                left_distance.total_cmp(right_distance)
-                    .then_with(|| right.training_samples.cmp(&left.training_samples))
-            })?;
-        let mut cell = (**source).clone();
-        let nearest_radius = nearest_distance.min(1.0);
-        let mark_support = cell.outcomes.iter()
-            .map(|outcome| outcome.mark_move_ticks)
-            .reduce(Interval::hull)?;
-        for outcome in &mut cell.outcomes {
-            outcome.probability.lower = (outcome.probability.lower - nearest_radius).max(0.0);
-            outcome.probability.upper = (outcome.probability.upper + nearest_radius).min(1.0);
-            let padding = mark_support.width() * nearest_radius;
-            outcome.mark_move_ticks.lower = (outcome.mark_move_ticks.lower - padding).max(mark_support.lower);
-            outcome.mark_move_ticks.upper = (outcome.mark_move_ticks.upper + padding).min(mark_support.upper);
-        }
-        for (neighbor, distance) in candidates {
-            let radius = distance.min(1.0);
-            let widen_probability = |mut interval: Interval| {
-                interval.lower = (interval.lower - radius).max(0.0);
-                interval.upper = (interval.upper + radius).min(1.0);
-                interval
-            };
-            cell.price_match = cell.price_match.hull(widen_probability(neighbor.price_match));
-            for (target, source) in cell.fill_tails.iter_mut().zip(&neighbor.fill_tails) {
-                *target = target.hull(widen_probability(*source));
-            }
-        }
-        Some(cell)
+        find(false, key).or_else(|| find(true, key.service_key()))
     }
 
     pub fn qualified_at(&self, now_ns: u64) -> bool {
@@ -672,7 +645,9 @@ impl ExecutionLaw {
             return Err("invalid execution evidence".into());
         }
         self.evidence.through.validate()?;
-        if self.fill_cells.windows(2).any(|cells| cells[0].key >= cells[1].key) {
+        if self.fill_cells.windows(2).any(|cells| {
+            (cells[0].shared_service, cells[0].key) >= (cells[1].shared_service, cells[1].key)
+        }) {
             return Err("conditional Maker fill cells are duplicated or unsorted".into());
         }
         for cell in &self.fill_cells {
@@ -710,6 +685,8 @@ impl ExecutionLaw {
                 };
                 if key.end_ns == 0 || !valid_row
                     || (key.operation != CommandOperation::Amend && cell.probabilities[2].upper != 0.0)
+                    || ((key.operation != CommandOperation::Post || key.end_ns < TIMED_POST_MINIMUM_AGE_NS)
+                        && cell.probabilities[5].upper != 0.0)
                 {
                     return Err("invalid conditional command effect row".into());
                 }

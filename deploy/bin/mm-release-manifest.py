@@ -14,7 +14,7 @@ import sys
 REQUIRED = {
     "bin/exchange-connectors", "abi.json", "build-provenance.json",
     *("bin/" + name for name in (
-        "mm", "mm-shadow-run", "mm-shadow-stop", "mm-real-run",
+        "mm-shadow-run", "mm-shadow-stop", "mm-real-run",
         "mm-real-stop", "mm-watchdog-run", "mm-watchdog-stop",
         "mm-mkconfig.py", "mm-report.py", "mm-preflight.sh",
         "mm-release-manifest.py", "mm-release-install.sh",
@@ -167,7 +167,7 @@ def verify_authorization(path, config_path, binary, venue, symbol, environment,
                       object_pairs_hook=unique_object)
     if not isinstance(auth, dict) or set(auth) != AUTHORIZATION_FIELDS:
         raise ValueError("authorization has missing or unknown fields")
-    if auth["schema"] not in ("mm-real-authorization-v1", "mm-real-adaptive-authorization-v1"):
+    if auth["schema"] != "mm-real-adaptive-authorization-v1":
         raise ValueError("unknown Real authorization schema")
     if not isinstance(auth["approved_by"], str) or not auth["approved_by"].strip():
         raise ValueError("approved_by is required")
@@ -185,15 +185,14 @@ def verify_authorization(path, config_path, binary, venue, symbol, environment,
     config_bytes = controlled_bytes(config_path, 16 * 1024 * 1024, "config")
     config = json.loads(config_bytes, object_pairs_hook=unique_object)
     lifecycle = config.get("model_lifecycle")
-    if (lifecycle is not None) != (auth["schema"] == "mm-real-adaptive-authorization-v1"):
-        raise ValueError("Real authorization must explicitly cover the configured model lifecycle")
-    if lifecycle is not None:
-        epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-        delta = expires - epoch
-        expires_ns = ((delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds) * 1000
-        horizon = config["core"]["mandate"].get("expires_ns")
-        if type(horizon) is not int or not 0 < horizon <= expires_ns:
-            raise ValueError("adaptive Real requires a finite Core authorization end T within the launch authorization")
+    if not isinstance(lifecycle, dict):
+        raise ValueError("Real authorization requires the configured model lifecycle")
+    epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    delta = expires - epoch
+    expires_ns = ((delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds) * 1000
+    horizon = config["core"]["mandate"].get("expires_ns")
+    if type(horizon) is not int or not 0 < horizon <= expires_ns:
+        raise ValueError("adaptive Real requires a finite Core authorization end T within the launch authorization")
     for key, actual in (("config_sha256", hashlib.sha256(config_bytes).hexdigest()),
                         ("binary_sha256", digest(Path(binary)))):
         if not isinstance(auth[key], str) or not re.fullmatch(r"[0-9a-f]{64}", auth[key]) or actual != auth[key]:

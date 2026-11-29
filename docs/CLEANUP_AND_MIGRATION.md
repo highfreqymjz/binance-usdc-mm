@@ -14,9 +14,9 @@
 |---|---|
 | 原始采集与提交屏障 | 源码已移除原始采集双写及提交屏障。停机结果和 watchdog 接管使用 Core WAL。运行报告使用有界 Runlog，可选校验 Core。目标机恢复待验收。 |
 | Learning Store | 源码已删除独立派生日志及其压缩入口。两个 Learner 跟随同一 Core 持久水位。控制 Learner 原子保存执行统计、待成熟 Markout 和消费书签。存量切换与跨重启连续性待目标机验证。 |
-| 经营期 Core 历史 | 经营报告读取支持关账的 Core 检查点，检查点保留账务、资本占用、执行指标和开闭核账切面。全量归档退役后由已验证的消费者水位决定分段回收。 |
+| 经营期 Core 历史 | 经营报告读取支持关账的 Core 检查点，检查点保留账务、资本占用、执行指标和开闭核账切面。全量归档搬移已删除，由已验证的消费者水位决定分段直接回收。 |
 | 故障诊断 | 停机、核账异常及保护计划使用有界 Runlog 记录原因、事实水位、模型身份、敞口和未决义务。诊断故障发出告警。权威持久化失败继续冻结新增风险并执行保护。 |
-| CLI 与部署 | 以 Shadow、Real、Learner、Watchdog、Status、Control、Report 和 Verify 为目标入口。核账查询及人工解除条件须有接替路径。消费者切换后同步删除旧命令、配置、部署引用及过时说明。 |
+| CLI 与部署 | 以 Shadow、Real、Learner、Watchdog、Status、Control、Report 和 Verify 为目标入口。核账查询使用 `query`，人工解除使用 `clear-halt compliance/request-cooldown/operator`，保留每类解除的独立核验条件。三个原独立解除命令及其提示引用已删除。消费者切换后同步删除旧命令、配置、部署引用及过时说明。 |
 
 目标机验收使用同一生产 Core，检查公共和账户 Shadow、订单与账务恢复、两个 Learner 的连续水位、留存回收、CPU、内存和决策延迟。各阶段按实际证据登记。
 
@@ -29,9 +29,9 @@
 | 学习与运行 | 已接通：`learner` 同进程双工作器、`control-learner-v3.json.gz` 检查点、`retention-v3.json` 留存确认、`core_checkpoint` 两处水位、Core 事件 `InstallModel`/`RetireModel`/`InstallControl`/`Decision`/`MarketRecovered`。已删除：`ModelRelease` 格式 46、提案恢复 v87、学习窗口交接、`learner-fit-public-input.json`、`own_orders` 与 `upgrade` 生命周期策略。 |
 | 验收 | 待取得账户 Shadow 的完整决策链证据、Real 识别和经营资格证据。 |
 
-2026 年 11 月 28 日设计细化（§4 深度/成交重叠、§6 结构成交危险率修正、当时设计中的局部续值包络与终端处置、归一化乘子与 OperatingConstraintInfeasible、§11 识别信息增益与记忆复用、§12 调度与异步 WAL、§14.1 自成交与资本收益）的落地：执行信念对成交与深度共用潜在服务量（覆盖深度给出区间，无覆盖为未知，公共成交不重复扣减）；公共聚合成交数量质量守恒，私有服务比例只作用于同价 FIFO 成交支持；删除成交格倾斜和跨档耗尽推断；快照 schema 11 发布局部向量证据及有效域；乘子按 Proj_D(λ + ηe/√(v+ε)) 更新并记录饱和，饱和且持续违反时暂停当前策略的经营资格，满足恢复条件后重新评估。净利润是唯一经营目标，成交额只用于诊断和同分排序，利润权重调节已删除；识别模式下主动集为最小合法量 Post，按成交参数扰动产生的可分辨预测差异选择；退役 epoch 的 Hawkes 记忆在指数基底、标记映射与通道身份一致时随下一模型复用；主动集拒绝跨越自身对手单的价位，经营报告给出单位时间资本收益，自成交双边归因待核验；增险 Attempt 通过异步 Core WAL 回执后复验，持久化期间暂停检查点、学习发布、归档和状态输出。BTCUSDT 参考特征已通过独立行情事实接入，前瞻消融和资源占用待取证。预持久化保护计划复用与过载时同档最终状态合并仍待接通。
+2026 年 11 月 28 日设计细化（§4 深度/成交重叠、§6 结构成交危险率修正、当时设计中的局部续值包络与终端处置、归一化乘子与 OperatingConstraintInfeasible、§11 识别信息增益与记忆复用、§12 调度与异步 WAL、§14.1 自成交与资本收益）的落地：执行信念对成交与深度共用潜在服务量（覆盖深度给出区间，无覆盖为未知，公共成交不重复扣减）；公共聚合成交数量质量守恒，私有服务比例只作用于同价 FIFO 成交支持；删除成交格倾斜和跨档耗尽推断；快照 schema 11 发布局部向量证据及有效域；乘子按 Proj_D(λ + ηe/√(v+ε)) 更新并记录饱和，饱和且持续违反时暂停当前策略的经营资格，满足恢复条件后重新评估。净利润是唯一经营目标，成交额只用于诊断和同分排序，利润权重调节已删除；识别模式下主动集为最小合法量 Post，按成交参数扰动产生的可分辨预测差异选择；退役 epoch 的 Hawkes 记忆在指数基底、标记映射与通道身份一致时随下一模型复用；主动集拒绝跨越自身对手单的价位，经营报告给出单位时间资本收益，自成交双边归因待核验；增险 Attempt 通过异步 Core WAL 回执后复验，持久化期间暂停检查点、学习发布、分段回收和状态输出。BTCUSDT 参考特征已通过独立行情事实接入，前瞻消融和资源占用待取证。预持久化保护计划复用与过载时同档最终状态合并仍待接通。
 
-切换前停止新增风险并核清真实活动订单、持仓、未决命令、账务和学习水位。Core 123、schema 19 模型、schema 25 快照和当前控制 Learner 检查点只读取当前格式。切换前封存旧发布及检查点，并交接 WAL 水位、执行样本和约束窗口到当前格式。核清及建立当前格式的可恢复状态之前，保留仍承载真实义务的 WAL、账本及统计。真实事实的崩溃恢复使用当前格式的持久增量。
+切换前停止新增风险并核清真实活动订单、持仓、未决命令、账务和学习水位。Core 123、schema 20 模型、schema 25 快照和当前控制 Learner 检查点只读取当前格式。切换前封存旧发布及检查点，并交接 WAL 水位、执行样本和约束窗口到当前格式。核清及建立当前格式的可恢复状态之前，保留仍承载真实义务的 WAL、账本及统计。真实事实的崩溃恢复使用当前格式的持久增量。
 
 ## 接管及退出条件
 
@@ -52,7 +52,7 @@ Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型�
 
 连接器（`exchange-connectors`）：`session.rs` 把事实送入 Core 并在触发点调用 `Engine::decide`；`daemon.rs` 主循环、生命周期 tick、决策日志与状态发布；`model_lifecycle.rs` 读取 Learner 发布并安装；`model_lifecycle/learner.rs` 控制 Learner；`model_lifecycle/public_learner.rs` 公共 Learner；`learning_window.rs` 公共收据准入；`operating_report.rs` 只读经营期报告；`driver.rs`、`auto_recovery.rs`、`watchdog.rs` 执行、核账与保护。
 
-部署（`deploy/`）：`mm-mkconfig.py` 生成公共 Shadow 配置（`core.mandate.operating`、`--lifecycle` + `--evaluation-expires-ns`、`--public-learning`）；`mm-check-shadow.py` 按决策计数与快照状态观察；`mm-report.py` 汇总运行目录；`mm-real-run` 要求 `model_lifecycle.learner_directory` 与经营或识别授权；`mm-release-manifest.py` 核对授权终点在启动许可内。
+部署（`deploy/`）：`mm-mkconfig.py` 生成公共 Shadow 配置（`core.mandate.operating`、`--lifecycle` + `--evaluation-expires-ns`、`--public-learning`）；`mm-check-shadow.py` 按决策计数与快照状态观察；`mm-report.py` 汇总运行目录；`mm-real-run` 要求 `model_lifecycle.learner_directory` 与经营或识别授权；`mm-release-manifest.py` 只接受 `mm-real-adaptive-authorization-v1` 并核对授权终点在启动许可内。Real 和 watchdog 共用该格式校验，watchdog 允许当前格式授权过期后继续保护已有敞口。目标机切换须先完成当前格式授权及未结义务交接。
 
 ## 持久格式切换
 
@@ -62,7 +62,7 @@ Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型�
 
 Shadow 逐次诊断使用受保留预算约束的 `runlog`，旧 `decisions/` 目录按原运行身份封存。两个 Learner 从 `core-committed.json` 读取已完成 fsync 的 Core 水位，并认证对应 WAL 链。Core 检查点格式 2 保存状态和 WAL 帧书签，写者持锁认证锚定帧后应用后缀。WAL 回收上限严格早于两个 Learner 的持久书签帧，公共 Learner 还须保留候选依赖的最早帧。
 
-现有 Core WAL 归档原始段继续保留，独立归档配额及按配额删除路径已退役。回收前须用关账检查点核对精确账务，并验证 Trader、watchdog 和两个 Learner 能以各自所需的检查点、书签和后缀恢复。
+全量 Core WAL 归档搬移、重名冲突分支、归档配额及专用报告字段已删除。已封段按最早恢复锚点和消费者确认直接回收，逐段同步目录。目标机切换前须用关账检查点核对精确账务，并验证 Trader、watchdog 和两个 Learner 能以各自所需的检查点、书签和后缀恢复，再释放现场旧数据。
 
 实例迁移交接权威 WAL 核账范围。需要留存的现有故障诊断按现场用途导出，滚动日志的使用见[部署说明](../deploy/README.md#故障记录)。
 

@@ -149,9 +149,28 @@ enum Mode {
         #[arg(long, default_value = ".")]
         state_dir: PathBuf,
     },
+    /// Release a reviewed halt offline under its specific clearance conditions.
+    ClearHalt {
+        #[command(subcommand)]
+        command: HaltRelease,
+    },
+    /// Check retained WAL frame hashes and stored checkpoint anchors.
+    WalVerify {
+        #[arg(long)]
+        wal: PathBuf,
+    },
+    /// Reconcile the closed operating period recorded in a Core checkpoint.
+    OperatingReport {
+        #[arg(long)]
+        checkpoint: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum HaltRelease {
     /// Archive a reviewed compliance_halt.json so the next start is allowed.
     /// Offline; the SHA-256 must match the file being released.
-    ClearComplianceHalt {
+    Compliance {
         #[arg(long)]
         state_dir: PathBuf,
         #[arg(long)]
@@ -163,7 +182,7 @@ enum Mode {
     /// --note says why the limit is known to be lifted. Refused while
     /// compliance_halt.json exists. Writes a core WAL record, a runlog event
     /// and an alert; sends nothing.
-    ClearRequestCooldown {
+    RequestCooldown {
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -177,7 +196,7 @@ enum Mode {
     /// --halt; --note says what was checked. Any other halt is refused.
     /// Writes a core WAL record and a runlog event, latches
     /// reconciliation_required; sends nothing.
-    ClearOperatorHalt {
+    Operator {
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -187,18 +206,8 @@ enum Mode {
         #[arg(long)]
         note: String,
     },
-    /// Check retained WAL frame hashes and stored checkpoint anchors.
-    WalVerify {
-        #[arg(long)]
-        wal: PathBuf,
-    },
-    /// Reconcile the closed operating period recorded in a Core checkpoint.
-    OperatingReport {
-        #[arg(long)]
-        checkpoint: PathBuf,
-    },
-
 }
+
 fn now_ms() -> Result<u64> {
     u64::try_from(
         SystemTime::now()
@@ -208,6 +217,7 @@ fn now_ms() -> Result<u64> {
     )
     .map_err(|_| "system clock overflow".into())
 }
+
 fn write_json_line(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *out, value).map_err(|e| e.to_string())?;
     out.write_all(b"\n").map_err(|e| e.to_string())
@@ -609,17 +619,17 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Mode::ClearComplianceHalt { state_dir, sha256 } => {
+        Mode::ClearHalt {
+            command: HaltRelease::Compliance { state_dir, sha256 },
+        } => {
             let archive = exchange_connectors::network::clear_halt(state_dir, sha256)?;
             write_json(
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({"cleared":true,"archived_to":archive}),
             )
         }
-        Mode::ClearRequestCooldown {
-            config,
-            blocked_until_ms,
-            note,
+        Mode::ClearHalt {
+            command: HaltRelease::RequestCooldown { config, blocked_until_ms, note },
         } => {
             let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
             if config.binding.venue != cli.venue
@@ -635,11 +645,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
-        Mode::ClearOperatorHalt {
-            config,
-            halt,
-            confirm_halt,
-            note,
+        Mode::ClearHalt {
+            command: HaltRelease::Operator { config, halt, confirm_halt, note },
         } => {
             let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
             if config.binding.venue != cli.venue

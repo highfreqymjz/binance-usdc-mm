@@ -2,7 +2,7 @@
 use super::{COVERAGE_MISSES, Event, State, Watermark};
 use mm_core::{
     control::{
-        fill::{FillCell, FillCellKey, FillOutcome, OrderForecast},
+        fill::{ConditionalFillForecast, FillCell, FillCellKey, FillContext, FillOutcome, OrderForecast},
         interval::Interval,
         kernel::ARRIVAL_BOUNDARIES_NS,
         model::MarketSupport,
@@ -17,6 +17,55 @@ use std::collections::{BTreeMap, VecDeque};
 
 const MAX_DIAGNOSTIC_EXPOSURES: usize = 4_096;
 const MAX_CALIBRATION_TRACKS_PER_LAW: usize = 4_096;
+
+// Keep JSON object keys at the persistence boundary. Online observations
+// compare the structured service key directly, without allocating a string.
+mod calibration_tracks {
+    use super::{BTreeMap, CalibrationTrack, FillCellKey};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
+
+    pub(super) fn serialize<S: Serializer>(
+        tracks: &BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        struct Tracks<'a>(&'a BTreeMap<FillCellKey, CalibrationTrack>);
+
+        impl Serialize for Tracks<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(self.0.len()))?;
+                for (key, track) in self.0 {
+                    let key = serde_json::to_string(key).map_err(serde::ser::Error::custom)?;
+                    map.serialize_entry(&key, track)?;
+                }
+                map.end()
+            }
+        }
+
+        let mut map = serializer.serialize_map(Some(tracks.len()))?;
+        for (law, cells) in tracks {
+            map.serialize_entry(law, &Tracks(cells))?;
+        }
+        map.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>, D::Error> {
+        let persisted = BTreeMap::<String, BTreeMap<String, CalibrationTrack>>::deserialize(deserializer)?;
+        let mut tracks = BTreeMap::new();
+        for (law, cells) in persisted {
+            let mut structured = BTreeMap::new();
+            for (key, track) in cells {
+                let key = serde_json::from_str(&key).map_err(serde::de::Error::custom)?;
+                if structured.insert(key, track).is_some() {
+                    return Err(serde::de::Error::custom("duplicate structured fill calibration key"));
+                }
+            }
+            tracks.insert(law, structured);
+        }
+        Ok(tracks)
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Origin {
@@ -39,11 +88,26 @@ struct Origin {
 struct PendingLabel {
     origin: Origin,
     key: FillCellKey,
+    #[serde(default)]
+    conditional_index: Option<usize>,
     trade: PublicTrade,
     mark_move_ticks: Option<i64>,
     price_match: bool,
     timing_known: bool,
     terminal_at_arrival: bool,
+}
+
+impl PendingLabel {
+    fn prediction(&self) -> Option<&ConditionalFillForecast> {
+        if let Some(index) = self.conditional_index {
+            return self.origin.forecast.conditional.get(index).filter(|row| row.key == self.key);
+        }
+        // Older evidence has no quantity-branch identity. A unique matching
+        // row remains identifiable. Ambiguous rows retain their real label.
+        let mut matching = self.origin.forecast.conditional.iter().filter(|row| row.key == self.key);
+        let row = matching.next()?;
+        matching.next().is_none().then_some(row)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -100,8 +164,8 @@ pub(super) struct ForecastErrors {
 }
 
 impl ForecastErrors {
-    fn observe(&mut self, origin: &Origin, key: FillCellKey, outcome: &Outcome) {
-        let Some(prediction) = origin.forecast.conditional.iter().find(|row| row.key == key) else {
+    fn observe(&mut self, label: &PendingLabel, outcome: &Outcome) {
+        let Some(prediction) = label.prediction() else {
             return;
         };
         let predicted = prediction.moments;
@@ -129,7 +193,10 @@ pub(super) struct FillLearning {
     awaiting: BTreeMap<u64, PendingLabel>,
     regime: u64,
     coverage_gap: bool,
-    tracks: BTreeMap<String, BTreeMap<String, CalibrationTrack>>,
+    #[serde(with = "calibration_tracks")]
+    tracks: BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>,
+    #[serde(default, with = "calibration_tracks")]
+    service_tracks: BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>,
     exposures: VecDeque<Exposure>,
     pub(super) forecast_errors: ForecastErrors,
     pub(super) interrupted_exposures: u64,
@@ -174,7 +241,7 @@ impl FillLearning {
     fn retain(&mut self, label: PendingLabel, outcome: Option<Outcome>, state: &State, through: &Watermark, reason: ExposureEnd, age_ns: u64) {
         if let Some(outcome) = &outcome {
             self.settled_labels = self.settled_labels.saturating_add(1);
-            self.forecast_errors.observe(&label.origin, label.key, outcome);
+            self.forecast_errors.observe(&label, outcome);
         } else {
             self.censored_labels = self.censored_labels.saturating_add(1);
         }
@@ -183,28 +250,37 @@ impl FillLearning {
             self.tracks.retain(|_, tracks| tracks.values().any(|track| !track.expired(state.clock_ns, age_ns)));
         }
         let mut tracked = false;
+        // Local qualification shares quantity support while retaining every
+        // price, queue and market condition needed by conditional Mark means.
         let mut shared_key = label.key;
         shared_key.context.quote.remaining_lots = 1;
-        shared_key.context.quote.passive_offset_ticks = 0;
-        shared_key.context.spread_ticks = 1;
-        shared_key.context.ahead_microlots = 0;
-        shared_key.context.imbalance_micros = 0;
-        shared_key.context.reference_imbalance_micros =
-            shared_key.context.reference_imbalance_micros.map(|_| 0);
-        if (self.tracks.contains_key(law) || self.tracks.len() < 4)
-            && let Ok(key) = serde_json::to_string(&shared_key)
-        {
+        if self.tracks.contains_key(law) || self.tracks.len() < 4 {
             let tracks = self.tracks.entry(law.clone()).or_default();
-            if !tracks.contains_key(&key) && tracks.len() >= MAX_CALIBRATION_TRACKS_PER_LAW {
+            if !tracks.contains_key(&shared_key) && tracks.len() >= MAX_CALIBRATION_TRACKS_PER_LAW {
                 tracks.retain(|_, track| !track.expired(state.clock_ns, age_ns));
             }
-            if tracks.contains_key(&key) || tracks.len() < MAX_CALIBRATION_TRACKS_PER_LAW {
-                let track = tracks.entry(key).or_insert_with(|| CalibrationTrack::new(&label));
+            if tracks.contains_key(&shared_key) || tracks.len() < MAX_CALIBRATION_TRACKS_PER_LAW {
+                let track = tracks.entry(shared_key).or_insert_with(|| CalibrationTrack::new(&label, false));
                 let minimum_fills = state.config.mandate.identification.as_ref()
                     .map_or(2, |scope| scope.minimum_fills);
                 track.observe(&label, outcome.as_ref(), through, state.clock_ns, age_ns, minimum_fills);
                 tracked = true;
             }
+        }
+        if !self.service_tracks.contains_key(law) && self.service_tracks.len() >= 4 {
+            self.service_tracks.retain(|_, tracks| tracks.values()
+                .any(|track| !track.expired(state.clock_ns, age_ns)));
+        }
+        if self.service_tracks.contains_key(law) || self.service_tracks.len() < 4 {
+            let tracks = self.service_tracks.entry(law.clone()).or_default();
+            // The canonical service key has a finite number of arrival/side/
+            // reference families and is independent of exact quote geometry.
+            let track = tracks.entry(label.key.service_key())
+                .or_insert_with(|| CalibrationTrack::new(&label, true));
+            let minimum_fills = state.config.mandate.identification.as_ref()
+                .map_or(2, |scope| scope.minimum_fills);
+            track.observe(&label, outcome.as_ref(), through, state.clock_ns, age_ns, minimum_fills);
+            tracked = true;
         }
         if !tracked {
             self.labels_untracked_at_capacity = self.labels_untracked_at_capacity.saturating_add(1);
@@ -355,9 +431,13 @@ impl FillLearning {
                         return false;
                     }
                     let arrival_band = ARRIVAL_BOUNDARIES_NS.partition_point(|&edge| edge <= delay);
-                    let Some(cell) = origin.forecast.conditional.iter().find(|row| {
+                    let trade_lots = trade.quantity / units.lot;
+                    let Some((conditional_index, cell)) = origin.forecast.conditional.iter().enumerate().find(|(_, row)| {
                         row.key.arrival_band == arrival_band
                             && delay < row.key.end_ns
+                            && row.trade_lot_support.is_some_and(|(lower, upper)| {
+                                lower <= trade_lots && upper.is_none_or(|upper| trade_lots <= upper)
+                            })
                     }) else {
                         interrupted.push((id, origin.clone(), ExposureEnd::UnsupportedArrival));
                         return false;
@@ -377,6 +457,7 @@ impl FillLearning {
                         PendingLabel {
                             origin: origin.clone(),
                             key: cell.key,
+                            conditional_index: Some(conditional_index),
                             trade: trade.clone(),
                             mark_move_ticks,
                             price_match,
@@ -496,7 +577,9 @@ impl FillLearning {
         market_parameters_sha256: &str,
         expires_ns: u64,
     ) -> Vec<FillCell> {
-        let mut cells = self.tracks.get(market_parameters_sha256).into_iter().flat_map(|tracks| tracks.values()).filter_map(|track| {
+        let mut cells = self.tracks.get(market_parameters_sha256).into_iter()
+            .chain(self.service_tracks.get(market_parameters_sha256))
+            .flat_map(|tracks| tracks.values()).filter_map(|track| {
             if track.regime != self.regime {
                 return None;
             }
@@ -504,7 +587,7 @@ impl FillLearning {
             cell.valid_until_ns = cell.valid_until_ns.min(expires_ns);
             (now_ns < cell.valid_until_ns).then_some(cell)
         }).collect::<Vec<_>>();
-        cells.sort_unstable_by_key(|cell| cell.key);
+        cells.sort_unstable_by_key(|cell| (cell.shared_service, cell.key));
         cells
     }
 }
@@ -656,6 +739,46 @@ struct RightCensoredQuantity {
     mark_sum: f64,
 }
 
+// IEEE exponent buckets bound storage independently of label history. Each
+// bucket keeps the actual hazard range, including zero and infinite hazards.
+#[derive(Clone, Serialize, Deserialize)]
+struct HazardBucket {
+    samples: u64,
+    lower_probability: f64,
+    upper_probability: f64,
+}
+
+impl HazardBucket {
+    fn probability(&self, log_multiplier: f64) -> Interval {
+        let endpoint = |baseline: f64, upper: bool| {
+            if baseline == 0.0 {
+                return 0.0;
+            }
+            if baseline == 1.0 {
+                return 1.0;
+            }
+            let hazard = -(-baseline).ln_1p();
+            let hazard = if upper { hazard.next_up() } else { hazard.next_down().max(0.0) };
+            if hazard == 0.0 {
+                return 0.0;
+            }
+            let log_hazard = if upper { hazard.ln().next_up() } else { hazard.ln().next_down() };
+            let scaled = if upper {
+                (log_hazard + log_multiplier).next_up().exp().next_up()
+            } else {
+                (log_hazard + log_multiplier).next_down().exp().next_down().max(0.0)
+            };
+            let probability = -(-scaled).exp_m1();
+            if upper { probability.next_up().min(1.0) }
+            else { probability.next_down().max(0.0) }
+        };
+        Interval {
+            lower: endpoint(self.lower_probability, false),
+            upper: endpoint(self.upper_probability, true),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct SufficientStatistics {
     samples: u64,
@@ -678,6 +801,8 @@ struct SufficientStatistics {
     structural_hazard_upper_sum: f64,
     structural_hazard_samples: u64,
     structural_positive: u64,
+    #[serde(default)]
+    structural_hazard_buckets: BTreeMap<u16, HazardBucket>,
 }
 
 impl SufficientStatistics {
@@ -692,6 +817,7 @@ impl SufficientStatistics {
             zero_joint_squared_error: 0.0,
             structural_hazard_sum: 0.0, structural_hazard_lower_sum: 0.0,
             structural_hazard_upper_sum: 0.0, structural_hazard_samples: 0, structural_positive: 0,
+            structural_hazard_buckets: BTreeMap::new(),
         }
     }
 
@@ -728,6 +854,7 @@ impl SufficientStatistics {
         outcome: Option<&Outcome>,
         through: &Watermark,
         support_key: FillCellKey,
+        shared_service: bool,
     ) {
         self.samples += 1;
         self.censored += u64::from(outcome.is_none());
@@ -737,17 +864,29 @@ impl SufficientStatistics {
         self.through = Some(through.clone());
         if let Some(outcome) = outcome {
             self.positive += u64::from(outcome.filled_lots > 0);
-            if label.price_match && let Some(tail) = label.origin.forecast.conditional.iter()
-                .find(|forecast| forecast.key == label.key)
+            if (shared_service || label.price_match) && let Some(tail) = label.prediction()
                 .and_then(|forecast| forecast.structural_fill_tails.first())
             {
-                let lower = tail.lower.clamp(0.0, 1.0 - f64::EPSILON);
-                let upper = tail.upper.clamp(0.0, 1.0 - f64::EPSILON);
-                let probability = tail.midpoint().clamp(0.0, 1.0 - f64::EPSILON);
-                if upper > 0.0 {
-                    self.structural_hazard_sum += -(-probability).ln_1p();
-                    self.structural_hazard_lower_sum += -(-lower).ln_1p();
-                    self.structural_hazard_upper_sum += -(-upper).ln_1p();
+                if tail.validate().is_ok() && tail.lower >= 0.0 && tail.upper <= 1.0 {
+                    // p = 1 has infinite cumulative hazard. Preserve that atom
+                    // instead of replacing it with an arbitrary finite cap.
+                    let upper_hazard = -(-tail.upper).ln_1p();
+                    let bucket_key = ((upper_hazard.to_bits() >> 52) & 0x7ff) as u16;
+                    let bucket = self.structural_hazard_buckets.entry(bucket_key)
+                        .or_insert(HazardBucket {
+                            samples: 0,
+                            lower_probability: tail.lower,
+                            upper_probability: tail.upper,
+                        });
+                    bucket.samples += 1;
+                    bucket.lower_probability = bucket.lower_probability.min(tail.lower);
+                    bucket.upper_probability = bucket.upper_probability.max(tail.upper);
+                    // The historical sums remain persisted for evidence
+                    // continuity. Inversion consumes the bounded histogram.
+                    let historical_hazard = |p: f64| -(-p.min(1.0 - f64::EPSILON)).ln_1p();
+                    self.structural_hazard_sum += historical_hazard(tail.midpoint());
+                    self.structural_hazard_lower_sum += historical_hazard(tail.lower);
+                    self.structural_hazard_upper_sum += historical_hazard(tail.upper);
                     self.structural_hazard_samples += 1;
                     self.structural_positive += u64::from(outcome.filled_lots > 0);
                 }
@@ -860,34 +999,73 @@ impl SufficientStatistics {
 
     fn fill_rate_log_multiplier(&self, frozen_training_samples: u64) -> Option<Interval> {
         let samples = self.structural_hazard_samples;
-        if samples < 2 {
+        // A checkpoint containing only historical hazard sums cannot recover
+        // the nonlinear mixture. Its original evidence remains persisted.
+        if samples < 2 || self.structural_hazard_buckets.values()
+            .map(|bucket| bucket.samples).sum::<u64>() != samples
+        {
             return None;
         }
-        let n = samples as f64;
-        let baseline_hazard = self.structural_hazard_sum / n;
-        if !baseline_hazard.is_finite() || baseline_hazard <= 0.0 {
+        let n = Interval::point(samples as f64);
+        let radius = self.calibration_radius(samples, (frozen_training_samples > 0).then_some(frozen_training_samples));
+        let observed = Interval::point(self.structural_positive as f64)
+            .div_positive(n).ok()?;
+        let target = observed.add(Interval::new(-radius, radius).ok()?).ok()?
+            .probability().ok()?;
+        // Either endpoint at the probability boundary leaves an unbounded
+        // log-rate confidence set. Finite publication then awaits evidence.
+        if target.lower <= 0.0 || target.upper >= 1.0 {
             return None;
         }
-        let radius = self.calibration_radius(samples, Some(frozen_training_samples));
-        let observed = (self.structural_positive as f64 + 1.0) / (n + 2.0);
-        let lower_probability = (self.structural_positive as f64 / n - radius).max(0.0);
-        let upper_probability = (self.structural_positive as f64 / n + radius)
-            .min(1.0 - f64::EPSILON);
-        let shrink = n / (n + 4.0);
-        let estimate = ((-(-observed).ln_1p() / baseline_hazard).ln() * shrink)
-            .clamp(-20.0, 20.0);
-        let lower_baseline = self.structural_hazard_upper_sum / n;
-        let upper_baseline = self.structural_hazard_lower_sum / n;
-        let observed_hazard_lower = -(-lower_probability).ln_1p();
-        let observed_hazard_upper = -(-upper_probability).ln_1p();
-        let lower = ((observed_hazard_lower / lower_baseline).ln() * shrink)
-            .clamp(-20.0, 20.0);
-        let upper = if upper_baseline > 0.0 {
-            ((observed_hazard_upper / upper_baseline).ln() * shrink).clamp(-20.0, 20.0)
-        } else {
-            20.0
+        let mean_probability = |log_multiplier: f64| -> Option<Interval> {
+            let total = self.structural_hazard_buckets.values()
+                .try_fold(Interval::point(0.0), |sum, bucket| {
+                    sum.add(bucket.probability(log_multiplier).scale(bucket.samples as f64)?)
+                }).ok()?;
+            total.div_positive(n).ok()?.probability().ok()
         };
-        Interval::new(lower.min(estimate), upper.max(estimate)).ok()
+        let inverse = |target: f64, upper_envelope: bool| -> Option<(f64, f64)> {
+            let probability = |value| {
+                mean_probability(value).map(|p| if upper_envelope { p.upper } else { p.lower })
+            };
+            let mut lower = -1.0;
+            let mut upper = 1.0;
+            while probability(lower)? >= target {
+                let next = lower * 2.0;
+                if !next.is_finite() || (next.abs() > f64::MAX.ln() - f64::from_bits(1).ln()
+                    && probability(next)? == probability(lower)?) {
+                    return None;
+                }
+                lower = next;
+            }
+            while probability(upper)? <= target {
+                let next = upper * 2.0;
+                if !next.is_finite() || (next > f64::MAX.ln() - f64::from_bits(1).ln()
+                    && probability(next)? == probability(upper)?) {
+                    return None;
+                }
+                upper = next;
+            }
+            // Retaining the enclosing endpoints makes the numerical stopping
+            // rule affect precision only, never confidence-set coverage.
+            for _ in 0..f64::MANTISSA_DIGITS + 2 {
+                let middle = lower + (upper - lower) * 0.5;
+                if middle <= lower || middle >= upper {
+                    break;
+                }
+                if probability(middle)? < target {
+                    lower = middle;
+                } else {
+                    upper = middle;
+                }
+            }
+            Some((lower, upper))
+        };
+        // E[1-exp(-k h)] is inverted as a mixture over predictable hazards.
+        // Monotonicity reverses the hazard envelope used at each endpoint.
+        let (lower, _) = inverse(target.lower, true)?;
+        let (_, upper) = inverse(target.upper, false)?;
+        Interval::new(lower.next_down(), upper.next_up()).ok()
     }
 
     fn bounds(&self, key: FillCellKey, lots: usize, support: Interval, frozen_training_samples: Option<u64>) -> mm_core::Result<(Interval, Interval)> {
@@ -996,6 +1174,17 @@ impl SufficientStatistics {
         self.structural_hazard_upper_sum += other.structural_hazard_upper_sum;
         self.structural_hazard_samples += other.structural_hazard_samples;
         self.structural_positive += other.structural_positive;
+        for (&key, source) in &other.structural_hazard_buckets {
+            let target = self.structural_hazard_buckets.entry(key)
+                .or_insert(HazardBucket {
+                    samples: 0,
+                    lower_probability: source.lower_probability,
+                    upper_probability: source.upper_probability,
+                });
+            target.samples += source.samples;
+            target.lower_probability = target.lower_probability.min(source.lower_probability);
+            target.upper_probability = target.upper_probability.max(source.upper_probability);
+        }
         self.oldest_ns = self.oldest_ns.min(other.oldest_ns);
         if let Some(through) = &other.through {
             self.through = Some(through.clone());
@@ -1018,6 +1207,10 @@ impl SufficientStatistics {
 #[derive(Serialize, Deserialize)]
 struct CalibrationTrack {
     key: FillCellKey,
+    #[serde(default)]
+    shared_service: bool,
+    #[serde(default)]
+    conditional_context: Option<FillContext>,
     regime: u64,
     mark_support: Interval,
     training: SufficientStatistics,
@@ -1026,9 +1219,13 @@ struct CalibrationTrack {
 }
 
 impl CalibrationTrack {
-    fn new(label: &PendingLabel) -> Self {
+    fn new(label: &PendingLabel, shared_service: bool) -> Self {
+        let mut context = label.key.context;
+        context.quote.remaining_lots = 1;
         Self {
             key: label.key,
+            shared_service,
+            conditional_context: Some(context),
             regime: label.origin.regime,
             mark_support: label.origin.mark_support,
             training: SufficientStatistics::new(label.key),
@@ -1043,7 +1240,12 @@ impl CalibrationTrack {
 
     fn observe(&mut self, label: &PendingLabel, outcome: Option<&Outcome>, through: &Watermark, now_ns: u64, age_ns: u64, minimum_fills: u64) {
         if self.regime != label.origin.regime || self.expired(now_ns, age_ns) {
-            *self = Self::new(label);
+            *self = Self::new(label, self.shared_service);
+        }
+        let mut context = label.key.context;
+        context.quote.remaining_lots = 1;
+        if self.conditional_context != Some(context) {
+            self.conditional_context = None;
         }
         if self.mark_support != label.origin.mark_support {
             return;
@@ -1066,20 +1268,32 @@ impl CalibrationTrack {
             self.training.extend_support(previous, self.key);
             self.scoring.extend_support(previous, self.key);
         }
-        if self.scoring.samples == 0 && !self.training.ready(minimum_fills, None) {
-            self.training.observe(label, outcome, through, self.key);
+        let training_ready = if self.shared_service {
+            self.training.structural_positive >= minimum_fills
+                && self.training.fill_rate_log_multiplier(0).is_some()
+        } else {
+            self.training.ready(minimum_fills, None)
+        };
+        if self.scoring.samples == 0 && !training_ready {
+            self.training.observe(label, outcome, through, self.key, self.shared_service);
             return;
         }
         let forecast = self.training.estimates(label.key);
-        self.scoring.observe(label, outcome, through, self.key);
+        self.scoring.observe(label, outcome, through, self.key, self.shared_service);
         if let Some(outcome) = outcome {
             self.scoring.score(outcome, forecast);
         }
-        if self.scoring.ready(0, Some(self.training.samples)) && self.scoring.scored_joint > 0 {
+        let scoring_ready = if self.shared_service {
+            self.scoring.fill_rate_log_multiplier(self.training.samples).is_some()
+        } else {
+            self.scoring.ready(0, Some(self.training.samples)) && self.scoring.scored_joint > 0
+        };
+        if scoring_ready {
             // A failed challenger removes stale operating evidence. All of
             // its observations still update the next incremental challenger.
-            self.published = if self.training.ready(minimum_fills, None) {
-                self.calibrated(age_ns)
+            self.published = if training_ready {
+                if self.shared_service { self.calibrated_service(age_ns) }
+                else { self.calibrated(age_ns) }
             } else {
                 None
             };
@@ -1089,6 +1303,7 @@ impl CalibrationTrack {
     }
 
     fn calibrated(&self, age_ns: u64) -> Option<FillCell> {
+        self.conditional_context?;
         let (training, scored) = (&self.training, &self.scoring);
         let frozen_training_samples = Some(training.samples);
         if scored.joint_squared_error > scored.zero_joint_squared_error {
@@ -1154,7 +1369,7 @@ impl CalibrationTrack {
             });
         }
         Some(FillCell {
-            key: self.key, outcomes, price_match, fill_tails,
+            key: self.key, shared_service: false, outcomes, price_match, fill_tails,
             fill_rate_log_multiplier,
             trained_through: training.through.clone()?,
             first_scored_at: scored.first_origin.clone()?,
@@ -1166,6 +1381,35 @@ impl CalibrationTrack {
             fill_brier: scored.fill_brier / scored.scored_exact as f64,
             lots_mse: scored.lots_squared_error / scored.scored_exact as f64,
             joint_mse: scored.joint_squared_error / scored.scored_joint as f64,
+        })
+    }
+
+    fn calibrated_service(&self, age_ns: u64) -> Option<FillCell> {
+        let (training, scored) = (&self.training, &self.scoring);
+        let trained_rate = training.fill_rate_log_multiplier(0)?;
+        let scored_rate = scored.fill_rate_log_multiplier(training.samples)?;
+        if trained_rate.lower > scored_rate.upper || scored_rate.lower > trained_rate.upper {
+            return None;
+        }
+        let support = Interval { lower: 0.0, upper: 1.0 };
+        let outcome = FillOutcome { probability: support, mark_move_ticks: self.mark_support };
+        Some(FillCell {
+            key: self.key.service_key(),
+            shared_service: true,
+            outcomes: vec![outcome; 2],
+            price_match: Interval::point(1.0),
+            fill_tails: vec![support],
+            fill_rate_log_multiplier: Some(trained_rate.hull(scored_rate)),
+            trained_through: training.through.clone()?,
+            first_scored_at: scored.first_origin.clone()?,
+            scored_through: scored.through.clone()?,
+            valid_until_ns: training.oldest_ns.min(scored.oldest_ns).checked_add(age_ns)?,
+            training_samples: training.structural_hazard_samples,
+            scored_samples: scored.structural_hazard_samples,
+            censored_samples: training.censored + scored.censored,
+            fill_brier: scored.fill_brier / scored.scored_exact.max(1) as f64,
+            lots_mse: scored.lots_squared_error / scored.scored_exact.max(1) as f64,
+            joint_mse: scored.joint_squared_error / scored.scored_joint.max(1) as f64,
         })
     }
 

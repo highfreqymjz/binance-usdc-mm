@@ -2068,6 +2068,50 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
         *pager = next;
         Ok(rows)
     }
+    fn funding_page(
+        &mut self,
+        engine: &mut Engine,
+        binding: &Binding,
+        pager: &mut crate::binance_history::FundingPager,
+    ) -> Result<Vec<serde_json::Value>> {
+        let options = self.options()?;
+        let wire = pager.request()?;
+        if self
+            .reads
+            .as_ref()
+            .map_or(Ok(true), |reads| reads.needs_admission(&wire))?
+        {
+            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
+                time: options.accounting_time,
+                exclusive_since_ms: self.exclusive_since_ms,
+                proof_hash: self.proof_hash.clone(),
+            })?;
+        }
+        let options = DispatchOptions {
+            accounting_time: options.accounting_time,
+            maximum_admission_ns: options.maximum_admission_ns,
+            maximum_response_bytes: options.maximum_response_bytes,
+            authority: self.authority,
+            owner: &self.config.owner,
+            term: self.term,
+            timestamp_ms: options.timestamp_ms,
+        };
+        let response = self.reads.as_mut().ok_or("async reader absent")?.poll(
+            engine,
+            binding,
+            &wire,
+            true,
+            self.client,
+            self.credentials,
+            options,
+            self.clock,
+            None,
+        )?;
+        let mut next = pager.clone();
+        let rows = next.accept(&response)?;
+        *pager = next;
+        Ok(rows)
+    }
 }
 
 fn recovery_book_usable(state: &mm_core::engine::State, now: u64) -> bool {
@@ -2094,7 +2138,7 @@ pub(crate) fn refuse_while_cooling_down(
         return Err(format!(
             "a rate-limit cooldown is recorded until server time {blocked_until_server_ms} ms; \
              no request is sent before it ends. Once the venue limit is known to be lifted, an \
-             operator may release it offline: clear-request-cooldown --config <config> \
+             operator may release it offline: clear-halt request-cooldown --config <config> \
              --blocked-until-ms {blocked_until_server_ms} --note <text>"
         ));
     }

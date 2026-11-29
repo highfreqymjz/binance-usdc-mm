@@ -548,7 +548,7 @@ pub fn halt_file_refusal(state_dir: &Path) -> Result<()> {
         Ok(_) => {
             let digest = read_halt(&path).map_or_else(|_| "unreadable".into(), |b| crate::hash(&b));
             Err(format!(
-                "compliance halt file {} is present (sha256 {digest}); refusing all network I/O. After review, archive it with: clear-compliance-halt --state-dir {} --sha256 <digest>",
+                "compliance halt file {} is present (sha256 {digest}); refusing all network I/O. After review, archive it with: clear-halt compliance --state-dir {} --sha256 <digest>",
                 path.display(),
                 state_dir.display()
             ))

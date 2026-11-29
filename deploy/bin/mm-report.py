@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """Summarize one shadow run directory; optionally pack the result bundle.
 
-usage: mm-report.py RUN_DIR [--bin exchange-connectors] [--out DIR] [--pack]
+usage: mm-report.py RUN_DIR [--out DIR] [--pack]
 
 Reads (never writes) RUN_DIR: config.json, runlog/, both alerts files, report.json,
-the WAL files' sizes and archive/. Writes DIR/summary.md and DIR/summary.json
-(DIR defaults to ./mm-report-<run>-<UTC time>). With --bin it also runs the
-binary's offline, read-only `wal-verify` on Core WAL and includes its result.
+the WAL files' sizes. Writes DIR/summary.md and DIR/summary.json
+(DIR defaults to ./mm-report-<run>-<UTC time>).
 Connection, book and latency diagnostics are drawn from the retained runlog.
 With --pack it writes DIR.tar.gz holding
 only the two summaries, the runlog files and the active and previous alerts: no WAL bytes.
 
-Exit code: 0; 2 when a --bin tool reported failure (the summaries are still
-written); 1 on usage or read errors. Standard library only.
+Standard library only.
 """
 import argparse
 import collections
@@ -21,7 +19,6 @@ import json
 import os
 import re
 import statistics
-import subprocess
 import sys
 import tarfile
 import time
@@ -266,28 +263,11 @@ def storage(run, config):
     def journal(path):
         return [path] + [p for p in glob.glob(path + ".seg*") if re.search(r"\.seg\d{6,}$", p)]
 
-    def archived(path):
-        pattern = re.compile(re.escape(os.path.basename(path)) + r"\.seg[0-9]{6,}(?:\..+)?$")
-        directory = os.path.join(os.path.dirname(path), "archive")
-        return [os.path.join(directory, name) for name in os.listdir(directory)
-                if pattern.fullmatch(name) and not name.endswith(".tmp")]
-
-    def existing_archive(path):
-        try:
-            return archived(path)
-        except FileNotFoundError:
-            return []
-
-    core_archive = existing_archive(core)
-    archive = set(core_archive)
     alerts = ((config.get("alerts") or {}).get("file")) or os.path.join(run, "alerts.jsonl")
     runlog = ((config.get("runlog") or {}).get("directory")) or os.path.join(run, "runlog")
     out = {
         "core_wal_bytes": size(journal(core)),
         "checkpoint_bytes": size(glob.glob(core + ".ckpt*")),
-        "core_archive_bytes": size(core_archive),
-        "archive_bytes": size(archive),
-        "archive_files": len(archive),
         "alerts_bytes": size([alerts, alerts + ".previous"]),
         "runlog_bytes": size(glob.glob(os.path.join(runlog, "runlog-*.ndjson"))),
         "quarantine_files": len(glob.glob(os.path.join(os.path.dirname(core), "quarantine", "*"))),
@@ -307,23 +287,6 @@ def storage(run, config):
     except OSError:
         pass
     return out
-
-
-def run_tool(binary, ident, args):
-    cmd = [binary, "--venue", ident["venue"], "--environment", ident["environment"],
-           "--symbol", ident["symbol"]] + args
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True)
-    except OSError as e:
-        return {"command": cmd, "exit_code": None, "error": str(e), "report": None}
-    first = p.stdout.strip().splitlines()[:1]
-    report = None
-    if first:
-        try:
-            report = json.loads(first[0])
-        except ValueError:
-            pass
-    return {"command": cmd, "exit_code": p.returncode, "report": report, "stderr_tail": p.stderr[-2000:]}
 
 
 def verdict(s):
@@ -358,9 +321,6 @@ def verdict(s):
             reasons.append("failures %d" % last["failures"])
         if last.get("repaired_tails"):
             reasons.append("repaired WAL tails %d" % len(last["repaired_tails"]))
-    verification = s.get("wal_verify")
-    if verification is not None and verification.get("exit_code") != 0:
-        reasons.append("wal-verify failed (exit %s)" % verification.get("exit_code"))
     runtime = s.get("runtime") or {}
     if not runtime.get("status_available"):
         reasons.append("status.json unavailable")
@@ -445,19 +405,12 @@ def markdown(s):
     lines += ["", "## 告警", "", "按类别：%s；计划外 %d 条。" % (json.dumps(a["by_kind"], ensure_ascii=False), a["unexpected"])]
     if s.get("last_report"):
         lines += ["", "## 最后一次运行报告（report.json）", "", "```", json.dumps(s["last_report"], ensure_ascii=False), "```"]
-    verification = s.get("wal_verify")
-    if verification is not None:
-        lines += ["", "## wal-verify（Core WAL）", "", "退出码 %s。" % verification.get("exit_code")]
-        report = verification.get("report") or {}
-        if report:
-            lines += ["```", json.dumps(report, ensure_ascii=False)[:3000], "```"]
     return "\n".join(lines) + "\n"
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("run_dir")
-    ap.add_argument("--bin", help="exchange-connectors binary: also run wal-verify on Core WAL")
     ap.add_argument("--out")
     ap.add_argument("--pack", action="store_true", help="also write OUT.tar.gz (summaries, runlog, alerts)")
     a = ap.parse_args(argv)
@@ -483,6 +436,7 @@ def main(argv=None):
     bad_alerts = bad_older + bad_active
     unexpected = [x for x in alerts if not (x.get("kind") == "halt" and x.get("reason") in EXPECTED_HALTS)]
     runlog_events = load_runlog(runlog_dir)
+    last_report = read_json(os.path.join(run, "report.json"))
     s = {
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "run": dict(ident, directory=run, private=config.get("private"),
@@ -490,8 +444,7 @@ def main(argv=None):
                     account_observation=config.get("account_observation") is not None),
         "runlog": runlog_summary(runlog_dir, runlog_events),
         "storage": storage(run, config),
-        "runtime": runtime_summary(run, status, read_json(os.path.join(run, "report.json")),
-                                    runlog_events[1]),
+        "runtime": runtime_summary(run, status, last_report, runlog_events[1]),
         "alerts": {
             "count": len(alerts),
             "unreadable_lines": bad_alerts,
@@ -501,13 +454,8 @@ def main(argv=None):
             "unexpected_by_kind": dict(collections.Counter(
                 x.get("kind") if x.get("kind") != "halt" else "halt %s" % x.get("reason") for x in unexpected)),
         },
-        "last_report": read_json(os.path.join(run, "report.json")),
+        "last_report": last_report,
     }
-    failed = False
-    if a.bin:
-        core = config.get("core_wal") or os.path.join(run, "core.wal")
-        s["wal_verify"] = run_tool(a.bin, ident, ["wal-verify", "--wal", core])
-        failed = s["wal_verify"]["exit_code"] != 0
     s["verdict"] = verdict(s)
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "summary.json"), "w") as f:
@@ -531,7 +479,7 @@ def main(argv=None):
         print(out + ".tar.gz")
     print(os.path.join(out, "summary.md"))
     print("verdict: %s %s" % (s["verdict"]["status"], "; ".join(s["verdict"]["reasons"])), file=sys.stderr)
-    return 2 if failed else 0
+    return 0
 
 
 if __name__ == "__main__":
