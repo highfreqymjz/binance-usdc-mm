@@ -3134,10 +3134,9 @@ impl State {
                     let has_working = inputs.orders.iter().any(|order| order.remaining_lots > 0);
                     match &command.action {
                         Action::Post { side, price, lots, .. } if !has_working => {
-                            if record.working_transition_cut.as_ref().is_some_and(|cut| {
-                                chosen.score.lower <= 0.0
-                                    || !self.working_transition_cut().is_ok_and(|current| &current == cut)
-                            })
+                            let cut = self.working_transition_cut()?;
+                            if record.working_transition_cut.as_ref() != Some(&cut)
+                                || chosen.score.lower <= 0.0
                                 || control.inventory_decision(inputs.inventory_lots)?.quote().is_none_or(|target| {
                                     target.side != *side || target.price_ticks != *price || target.lots != *lots
                                 })

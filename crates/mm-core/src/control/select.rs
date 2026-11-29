@@ -966,7 +966,12 @@ fn live_action_advantage(
     let constraints = &control.constraints;
     let (baseline, action) = if working {
         let (probe, fee_scale) = working_probe(inputs, model, continuation, target, horizon)?;
-        let mut review = kernel::InventoryReviewKernel::new(&probe, &mut work)?;
+        let public_probe = KernelInput {
+            orders: Vec::new(),
+            touch: probe.touch.clone(),
+            ..probe
+        };
+        let mut review = kernel::InventoryReviewKernel::new(&public_probe, &mut work)?;
         let keep = review.keeping_state(
             &probe, continuation, fee_scale, &lattice, disposal.clone(), constraints, &mut work,
         )?;
@@ -1103,7 +1108,7 @@ pub(crate) fn follow_reference(
         let removes_target = working.orders.iter()
             .any(|order| matches_target(order) && !desired.orders.contains(order));
         let cancels_target = matches!(&candidate.kind, CandidateKind::Cancel { order_id }
-            if working.orders.iter().any(|order| order.order_id == *order_id && matches_target(order)));
+            if working.orders.iter().any(|order| order.key.id == *order_id && matches_target(order)));
         let adds_other = desired.orders.iter()
             .any(|order| !working.orders.contains(order) && !matches_target(order));
         let duplicates_target = desired.orders.iter().filter(|order| matches_target(order)).count() > 1

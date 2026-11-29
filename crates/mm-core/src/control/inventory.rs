@@ -110,7 +110,7 @@ pub struct ReferenceQuote {
     pub side: i8,
     pub price_ticks: i64,
     pub lots: i64,
-    /// Certified lower and upper bounds on advantage over waiting, per second.
+    /// Advantage over waiting using the final published inventory values, per second.
     pub improvement_per_second: Interval,
     /// Worst paired advantage against every evaluated alternative and waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -885,7 +885,8 @@ impl InventoryPolicy {
         reserve_solver_buffers(work, &[
             (self.states.len(), std::mem::size_of::<Option<Interval>>()),
             (self.states.len(), std::mem::size_of::<bool>()),
-            (self.states.len(), std::mem::size_of::<(usize, InventoryState)>()),
+            (self.states.len(), std::mem::size_of::<(usize, usize)>()),
+            (self.states.len(), std::mem::size_of::<Option<(usize, InventoryState)>>()),
         ])?;
         let mut scored_values = vec![None; self.states.len()];
         let mut value_at = |lots, work: &mut dyn SolverWork| {
@@ -900,7 +901,7 @@ impl InventoryPolicy {
         };
         let mut changes = Vec::new();
         let mut possibly_positive = vec![false; self.states.len()];
-        for (index, (incumbent, mut choices)) in self.states.iter().zip(alternatives).enumerate() {
+        for (index, (incumbent, choices)) in self.states.iter().zip(&alternatives).enumerate() {
             if choices.is_empty() {
                 continue;
             }
@@ -970,34 +971,21 @@ impl InventoryPolicy {
                         winner = rival;
                     }
                 }
-                let improvement = advantages[winner];
-                let mut margin = Some(improvement);
-                for rival in 0..choices.len() {
-                    if rival == winner {
-                        continue;
-                    }
-                    let gap = paired(winner, rival, work)?;
-                    if gap.lower <= 0.0 {
-                        margin = None;
-                        break;
-                    }
-                    margin = margin.map(|prior| prior.min(gap));
-                }
-                let mut action = choices.swap_remove(winner);
-                if let Some(quote) = &mut action.reference_action {
-                    quote.inventory_lots = action.lots;
-                    quote.improvement_per_second = improvement;
-                    quote.ranking_margin_per_second = margin;
-                }
-                changes.push((index, action));
+                changes.push((index, winner));
             }
         }
         if changes.is_empty() {
             return Ok((self, values, possibly_positive));
         }
-        for (index, action) in changes {
+        drop(value_at);
+        drop(query);
+        drop(scored_values);
+        drop(values);
+        let mut replaced = vec![None; self.states.len()];
+        for (index, winner) in changes {
+            let action = &alternatives[index][winner];
             let mut complete = if matches!(action.rate, InventoryRate::Scalar { .. }) {
-                materialize(&action, work)?
+                materialize(action, work)?
             } else {
                 action.clone()
             };
@@ -1009,10 +997,65 @@ impl InventoryPolicy {
             if scalar.upper < full_score.lower || full_score.upper < scalar.lower {
                 return Err("materialized reference scalar and vector flows disagree".into());
             }
-            complete.reference_action = action.reference_action;
-            self.states[index] = complete;
+            complete.reference_action = action.reference_action.clone();
+            let waiting = std::mem::replace(&mut self.states[index], complete);
+            replaced[index] = Some((winner, waiting));
         }
-        let values = self.solve(horizon, &[], work)?;
+        let values = self.solve(horizon, &[remaining.lower, remaining.upper], work)?;
+        let (points, bands) = values.time_slices(remaining)?;
+        let slices = points.len().checked_add(bands.len()).ok_or("inventory query work overflow")?;
+        // Policy improvement changes H at every coordinate. Rebind both the
+        // selected quote and the waiting decisions to this final H before
+        // publishing any positivity or ranking claim.
+        for (index, choices) in alternatives.iter().enumerate() {
+            possibly_positive[index] = false;
+            let waiting = replaced[index].as_ref().map_or(&self.states[index], |(_, waiting)| waiting);
+            reserve_solver_items::<[(i64, Interval); 4]>(work, self.states.len())?;
+            let mut paired_deltas = HashMap::<i64, Interval>::new();
+            let mut compare = |left: &InventoryState, right: &InventoryState, work: &mut dyn SolverWork| {
+                let work_units = left.jumps.len().checked_add(right.jumps.len())
+                    .and_then(|count| count.checked_add(1)).ok_or("inventory work overflow")?;
+                charge(work, work_units)?;
+                left.advantage_rate_paired(right, constraints, |target| {
+                    if let Some(&delta) = paired_deltas.get(&target) {
+                        return Ok(delta);
+                    }
+                    charge(work, slices)?;
+                    let (target_index, _) = values.covered_indices((target, target))?;
+                    let delta = values.paired_score_difference(
+                        index, target_index, points.clone(), bands.clone(), constraints,
+                    )?;
+                    paired_deltas.insert(target, delta);
+                    Ok(delta)
+                })
+            };
+            for choice in choices {
+                possibly_positive[index] |= compare(choice, waiting, work)?.upper > 0.0;
+            }
+            let Some((winner, _)) = &replaced[index] else { continue };
+            let selected = &choices[*winner];
+            let improvement = compare(selected, waiting, work)?;
+            if improvement.lower <= 0.0 {
+                return Err("Unknown: selected reference lacks positive advantage under final inventory values".into());
+            }
+            let mut margin = Some(improvement);
+            for (rival, choice) in choices.iter().enumerate() {
+                if rival == *winner {
+                    continue;
+                }
+                let gap = compare(selected, choice, work)?;
+                if gap.lower <= 0.0 {
+                    margin = None;
+                    break;
+                }
+                margin = margin.map(|prior| prior.min(gap));
+            }
+            if let Some(quote) = &mut self.states[index].reference_action {
+                quote.inventory_lots = selected.lots;
+                quote.improvement_per_second = improvement;
+                quote.ranking_margin_per_second = margin;
+            }
+        }
         Ok((self, values, possibly_positive))
     }
 
