@@ -31,7 +31,7 @@
 
 2026 年 11 月 28 日设计细化（§4 深度/成交重叠、§6 结构成交危险率修正、当时设计中的局部续值包络与终端处置、归一化乘子与 OperatingConstraintInfeasible、§11 识别信息增益与记忆复用、§12 调度与异步 WAL、§14.1 自成交与资本收益）的落地：执行信念对成交与深度共用潜在服务量（覆盖深度给出区间，无覆盖为未知，公共成交不重复扣减）；公共聚合成交数量质量守恒，私有服务比例只作用于同价 FIFO 成交支持；删除成交格倾斜和跨档耗尽推断；快照 schema 11 发布局部向量证据及有效域；乘子按 Proj_D(λ + ηe/√(v+ε)) 更新并记录饱和，饱和且持续违反时暂停当前策略的经营资格，满足恢复条件后重新评估。净利润是唯一经营目标，成交额只用于诊断和同分排序，利润权重调节已删除；识别模式下主动集为最小合法量 Post，按成交参数扰动产生的可分辨预测差异选择；退役 epoch 的 Hawkes 记忆在指数基底、标记映射与通道身份一致时随下一模型复用；主动集拒绝跨越自身对手单的价位，经营报告给出单位时间资本收益，自成交双边归因待核验；增险 Attempt 通过异步 Core WAL 回执后复验，持久化期间暂停检查点、学习发布、分段回收和状态输出。BTCUSDT 参考特征已通过独立行情事实接入，前瞻消融和资源占用待取证。预持久化保护计划复用与过载时同档最终状态合并仍待接通。
 
-切换前停止新增风险并核清真实活动订单、持仓、未决命令、账务和学习水位。Core 126、schema 23 模型、schema 32 快照和当前控制 Learner 检查点只读取当前格式。切换前封存旧发布及检查点，并交接 WAL 水位、执行样本和约束窗口到当前格式。核清及建立当前格式的可恢复状态之前，保留仍承载真实义务的 WAL、账本及统计。真实事实的崩溃恢复使用当前格式的持久增量。
+切换前停止新增风险并核清真实活动订单、持仓、未决命令、账务和学习水位。Core 126、schema 23 模型、schema 37 快照和当前控制 Learner 检查点只读取当前格式。切换前封存旧发布及检查点，并交接 WAL 水位、执行样本和约束窗口到当前格式。核清及建立当前格式的可恢复状态之前，保留仍承载真实义务的 WAL、账本及统计。真实事实的崩溃恢复使用当前格式的持久增量。
 
 ## 接管及退出条件
 
@@ -52,7 +52,7 @@ Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型�
 
 连接器（`exchange-connectors`）：`session.rs` 把事实送入 Core 并在触发点调用 `Engine::decide`；`daemon.rs` 主循环、生命周期 tick、决策日志与状态发布；`model_lifecycle.rs` 读取 Learner 发布并安装；`model_lifecycle/learner.rs` 控制 Learner；`model_lifecycle/public_learner.rs` 公共 Learner；`learning_window.rs` 公共收据准入；`operating_report.rs` 只读经营期报告；`driver.rs`、`auto_recovery.rs`、`watchdog.rs` 执行、核账与保护。
 
-部署（`deploy/`）：`mm-mkconfig.py` 生成公共 Shadow 配置（`core.mandate.operating`、`--lifecycle` + `--evaluation-expires-ns`、`--public-learning`）；`mm-check-shadow.py` 按决策计数与快照状态观察；`mm-report.py` 汇总运行目录；`mm-real-run` 要求 `model_lifecycle.learner_directory` 与经营或识别授权；`mm-release-manifest.py` 只接受 `mm-real-adaptive-authorization-v1` 并核对授权终点在启动许可内。Real 和 watchdog 共用该格式校验，watchdog 允许当前格式授权过期后继续保护已有敞口。目标机切换须先完成当前格式授权及未结义务交接。
+部署（`deploy/`）：`mm-mkconfig.py` 使用 `--policy` 首装公共 Shadow，使用 `--demo-execution-template` 生成独立的 Demo Execution 配置；`mm-check-shadow.py` 按决策计数与快照状态观察；`mm-report.py` 汇总运行目录；`mm-real-run` 要求 `model_lifecycle.learner_directory` 与经营或识别授权；`mm-release-manifest.py` 只接受 `mm-real-adaptive-authorization-v1` 并核对授权终点在启动许可内。Real 和 watchdog 共用该格式校验，watchdog 允许当前格式授权过期后继续保护已有敞口。目标机切换须先完成当前格式授权及未结义务交接。
 
 ## 持久格式切换
 

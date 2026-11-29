@@ -66,6 +66,7 @@ pub struct Session {
 #[derive(Clone, Debug, Serialize)]
 pub struct DecisionNote {
     pub sequence: u64,
+    pub wal_sequence: u64,
     pub now_ns: u64,
     pub trigger: Option<String>,
     pub elapsed_ns: u64,
@@ -417,21 +418,27 @@ impl Session {
 
 
     fn record_statistical_unknown(&self, engine: &Engine, trigger: Option<&str>, now_ns: u64, reason: &str) {
+        self.record_unknown_with_prefix(engine, trigger, now_ns, "", reason);
+    }
+
+    fn record_unknown_with_prefix(&self, engine: &Engine, trigger: Option<&str>, now_ns: u64, prefix: &str, reason: &str) {
         self.decisions_unknown.set(self.decisions_unknown.get().saturating_add(1));
         // Count every blocked review, but emit a note only on a dependency
         // transition. Diagnostics and independent protection still run.
         let mut blocker = self.economic_blocker.borrow_mut();
-        if blocker.as_deref() == Some(reason) {
+        if blocker.as_deref().and_then(|message| message.strip_prefix(prefix)) == Some(reason) {
             return;
         }
-        *blocker = Some(reason.to_owned());
+        let message = format!("{prefix}{reason}");
+        *blocker = Some(message.clone());
         self.decision_notes.borrow_mut().push(DecisionNote {
             sequence: engine.state().sequence,
+            wal_sequence: engine.wal_sequence(),
             now_ns,
             trigger: trigger.map(str::to_owned),
             elapsed_ns: 0,
             record: None,
-            refusal: Some(reason.to_owned()),
+            refusal: Some(message),
             request_diagnostic: None,
         });
     }
@@ -485,7 +492,7 @@ impl Session {
                 counts.encoding_refusals += diagnostic.proposals.iter().filter(|proposal| proposal.encoding_refusal.is_some()).count() as u64;
                 self.request_diagnostic_counts.set(counts);
                 self.decision_notes.borrow_mut().push(DecisionNote {
-                    sequence: state.sequence, now_ns, trigger: trigger.map(str::to_owned),
+                    sequence: state.sequence, wal_sequence: engine.wal_sequence(), now_ns, trigger: trigger.map(str::to_owned),
                     elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     record: None, refusal: None, request_diagnostic: Some(diagnostic),
                 });
@@ -506,15 +513,11 @@ impl Session {
         let cancel_ttl_ns = Self::cancel_ttl_ns(engine, config)?;
         engine.configure_feedback_protection(cancel_ttl_ns, now_ns)?;
         let state = engine.state();
-        if state.model_fault.is_some()
-            || state.model_unavailable.is_some()
-            || self.fee_schedule_expired.is_some()
+        if let Some(reason) = state.model_fault.as_deref().or(state.model_unavailable.as_deref())
+            .or(self.fee_schedule_expired.as_deref())
         {
             if evaluate_economics {
-                let reason = state.model_fault.as_ref().or(state.model_unavailable.as_ref())
-                    .or(self.fee_schedule_expired.as_ref()).cloned()
-                    .unwrap_or_else(|| "model or fee evidence unavailable".into());
-                self.record_statistical_unknown(engine, trigger, now_ns, &format!("Unknown: {reason}"));
+                self.record_unknown_with_prefix(engine, trigger, now_ns, "Unknown: ", reason);
             }
             if !self.decision_shadow {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
@@ -545,7 +548,14 @@ impl Session {
             }
             return Ok(());
         }
-        if !evaluate_economics {
+        let inactive_publication = evaluate_economics
+            && state.control.as_ref().is_some_and(|control| !control.covers(now_ns))
+            && state.active_identification_scope(now_ns).is_none();
+        if !evaluate_economics || inactive_publication {
+            if inactive_publication {
+                self.record_statistical_unknown(engine, trigger, now_ns,
+                    "Unknown: local operating publication expired or not yet active");
+            }
             if !self.decision_shadow
                 && state.active_orders().len() != 0
                 && state.check_risk(now_ns).is_err()
@@ -581,6 +591,7 @@ impl Session {
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut note = DecisionNote {
             sequence,
+            wal_sequence: engine.wal_sequence(),
             now_ns,
             trigger: trigger.map(str::to_owned),
             elapsed_ns,

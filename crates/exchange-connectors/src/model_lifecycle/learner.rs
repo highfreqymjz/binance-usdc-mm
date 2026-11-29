@@ -18,7 +18,7 @@ use mm_core::{
             ExecutionEvidence, ExecutionLaw,
             ExecutionQualification, MarketFeature, MarketLaw, MarketQualification,
             MarketMemoryInitialization, MemoryInitializationBound, MemoryResidualMethod,
-            MarketSupport, Model, TIMED_POST_MINIMUM_AGE_NS, Watermark,
+            MarketSupport, Model, Watermark,
         },
         reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
         snapshot::{ControlSnapshot, OperatingEligibility, SNAPSHOT_SCHEMA_VERSION},
@@ -101,39 +101,13 @@ fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
     publish_control(path, data, MAX_CONTROL_BYTES)
 }
 
-/// A committed account cut witnessing the settled, zero-inventory terminal state.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FlatTerminalEvidence {
-    authorization_sha256: String,
-    through: Watermark,
-    /// Conditional boundary for flat inventory with all orders and cash settled.
-    terminal: mm_core::control::inventory::InventoryTerminal,
-}
-
-impl FlatTerminalEvidence {
-    fn check_boundary(&self, snapshot: &ControlSnapshot) -> Result<()> {
-        if self.authorization_sha256 != snapshot.authorization_sha256 {
-            return Err("flat terminal evidence belongs to another authorization".into());
-        }
-        let states = &snapshot.continuation.inventory_boundary.terminal;
-        let index = states.binary_search_by_key(&0, |state| state.lots)
-            .map_err(|_| "inventory boundary omits the settled flat terminal state")?;
-        if states[index] != self.terminal {
-            return Err("inventory boundary contradicts the settled flat terminal value".into());
-        }
-        Ok(())
-    }
-}
-
 /// One atomic publication of the model and its operating evidence.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publication {
     pub model: Model,
     pub model_sha256: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub flat_terminal: Option<FlatTerminalEvidence>,
+    pub adapter_binding: String,
     #[serde(deserialize_with = "Option::deserialize")]
     pub snapshot: Option<ControlSnapshot>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -200,20 +174,11 @@ fn read_publication(path: &Path) -> Result<Option<Publication>> {
     if published.model.sha256()? != published.model_sha256 {
         return Err("published model identity differs from its content".into());
     }
-    if let Some(flat) = &published.flat_terminal {
-        flat.through.validate()?;
-        if mm_core::journal::parse_hex(&flat.authorization_sha256).is_none()
-            || !published.model.evidence_covered_by(&flat.through)
-            || flat.terminal.lots != 0 || flat.terminal.disposal != mm_core::control::reward::ValueVector::zero()
-        {
-            return Err("invalid settled flat terminal evidence".into());
-        }
+    if mm_core::journal::parse_hex(&published.adapter_binding).is_none() {
+        return Err("learner publication lacks a valid deployment binding".into());
     }
     if let Some(snapshot) = &published.snapshot {
         snapshot.validate()?;
-        if let Some(flat) = &published.flat_terminal {
-            flat.check_boundary(snapshot)?;
-        }
         if snapshot.model_sha256 != published.model_sha256 {
             return Err("published snapshot belongs to another model".into());
         }
@@ -346,14 +311,14 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
                 (sequence, hash),
             )?;
             watermarks.public_learner =
-                Some(floor.map_or(0, |floor| sequence.min(floor).saturating_sub(1)));
+                Some(sequence.min(floor.unwrap_or(sequence)).saturating_sub(1));
         }
     }
     let Some(policy) = &config.model_lifecycle else {
         return Ok(watermarks);
     };
     watermarks.control_learner = Some(0);
-    if let Some((contract, Some((sequence, hash, pos)), _)) =
+    if let Some((contract, Some((sequence, hash, pos)), floor)) =
         read::<(String, Option<Bookmark>, Option<u64>)>(&policy.learner_directory.join(RETENTION))?
     {
         if contract != identity(policy, &config.binding)? {
@@ -365,7 +330,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
             pos,
             (sequence, hash),
         )?;
-        watermarks.control_learner = Some(sequence.saturating_sub(1));
+        watermarks.control_learner = Some(sequence.min(floor.unwrap_or(sequence)).saturating_sub(1));
     }
     Ok(watermarks)
 }
@@ -487,7 +452,6 @@ struct OrderTrack {
 }
 
 const MAX_FILL_OUTCOMES: usize = 20_000;
-const MAX_COMMAND_EXECUTIONS: usize = 32;
 
 fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
     while samples.len() >= MAX_FILL_OUTCOMES {
@@ -561,6 +525,8 @@ struct ExecutionStatistics {
     exposure_seconds: f64,
     tracked_orders: u64,
     markouts: [MarkoutStatistics; mm_core::learning::MARKOUT_HORIZONS_S.len()],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bbo_markouts: Option<[BboMarkoutStatistics; mm_core::learning::BBO_MARKOUT_HORIZONS_MS.len()]>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -569,6 +535,44 @@ struct MarkoutStatistics {
     mature: u64,
     unavailable: u64,
     signed_price_delta_atoms: i128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    official_bps: Option<MarkoutBps>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BboMarkoutStatistics {
+    mid_bps: MarkoutBps,
+    displayed_exit_bps: MarkoutBps,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkoutBps {
+    observed: u64,
+    unavailable: u64,
+    gross_bps_sum: f64,
+    fee_observed: u64,
+    after_fill_fee_bps_sum: f64,
+}
+
+impl MarkoutBps {
+    fn observe(&mut self, price: Option<f64>, record: &serde_json::Value) {
+        let observation = price.zip(record["fill_price"].as_i64())
+            .zip(record["side"].as_i64())
+            .filter(|&((_, fill), side)| fill > 0 && matches!(side, -1 | 1));
+        let Some(((price, fill), side)) = observation else {
+            self.unavailable = self.unavailable.saturating_add(1);
+            return;
+        };
+        let gross_bps = 1e4 * side as f64 * (price - fill as f64) / fill as f64;
+        self.observed = self.observed.saturating_add(1);
+        self.gross_bps_sum += gross_bps;
+        if let Some(fee_bps) = record["fill_fee_bps"].as_f64() {
+            self.fee_observed = self.fee_observed.saturating_add(1);
+            self.after_fill_fee_bps_sum += gross_bps - fee_bps;
+        }
+    }
 }
 
 impl ExecutionStatistics {
@@ -689,13 +693,22 @@ impl ExecutionStatistics {
                 }
             }
             "markout" | "markout_unavailable" => {
-                let Some(index) = mm_core::learning::MARKOUT_HORIZONS_S
-                    .iter()
-                    .position(|horizon| record["horizon_s"].as_u64() == Some(*horizon))
-                else {
+                let horizon_ms = record["horizon_ms"].as_u64();
+                if record["reference"].as_str() == Some("bbo") {
+                    let Some(index) = mm_core::learning::BBO_MARKOUT_HORIZONS_MS.iter()
+                        .position(|&horizon| horizon_ms == Some(horizon))
+                    else { return };
+                    let statistics = &mut self.bbo_markouts.get_or_insert_with(Default::default)[index];
+                    statistics.mid_bps.observe(record["mid_price_atoms"].as_f64(), record);
+                    statistics.displayed_exit_bps.observe(record["exit_bbo_price_atoms"].as_f64(), record);
                     return;
-                };
+                }
+                let Some(index) = mm_core::learning::MARKOUT_HORIZONS_S.iter()
+                    .position(|&horizon| horizon_ms == Some(horizon * 1_000))
+                else { return };
                 let statistics = &mut self.markouts[index];
+                statistics.official_bps.get_or_insert_with(MarkoutBps::default)
+                    .observe(record["mark_price_atoms"].as_f64(), record);
                 if let (Some(mark), Some(fill), Some(side)) = (
                     record["mark_price_atoms"].as_i64(),
                     record["fill_price"].as_i64(),
@@ -815,7 +828,11 @@ impl InventoryExitStatistics {
 #[derive(Serialize, Deserialize)]
 struct TerminalDisposalObservation {
     operating_end_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authorization_sha256: Option<String>,
     opening_cut_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opening_through: Option<Watermark>,
     opening_position_atoms: i64,
     /// Absent on left-censored recovery. Preserve cumulative fills and the
     /// pending action together so an amendment is one order across generations.
@@ -823,13 +840,300 @@ struct TerminalDisposalObservation {
     opening_portfolio: Option<TerminalPortfolio>,
     opening_mark_receive_ns: Option<u64>,
     opening_wealth_18: Option<i128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cutoff: Option<TerminalCutoff>,
     /// Durable attempts from the operating end through closing reconciliation.
     #[serde(deserialize_with = "Option::deserialize")]
     disposal_request_attempts: Option<u64>,
+    reductions: Option<TerminalReductions>,
     interrupted: bool,
     execution_settled_ns: Option<u64>,
     fees_reconciled_ns: Option<u64>,
     closing_trading_cash_18: Option<i128>,
+}
+
+/// Real reduce-only attempts within the authorized terminal evaluation window.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalReductions {
+    authorization_sha256: String,
+    disposal_cutoff_ns: u64,
+    pending: BTreeMap<u64, TerminalReductionAttempt>,
+    full: u64,
+    partial: u64,
+    zero: u64,
+    rejected: u64,
+    interrupted: bool,
+    unresolved_at_cutoff: Option<usize>,
+    latest_outcome: Option<TerminalReductionOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    late: Option<LateTerminalReductions>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LateTerminalReductions {
+    full: u64,
+    partial: u64,
+    zero: u64,
+    rejected: u64,
+    latest_outcome: Option<TerminalReductionOutcome>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalReductionAttempt {
+    command_id: u64,
+    action: mm_core::joint::control::Action,
+    through: Watermark,
+    attempted_ns: u64,
+    rule_version: u64,
+    position_atoms: i64,
+    requested_atoms: i64,
+    pre_attempt_depth: Option<TerminalReductionDepthObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sweep: Option<mm_core::engine::TerminalSweepEvidence>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalReductionDepthObservation {
+    through: Watermark,
+    depth: Result<mm_core::engine::TerminalDisposalDepth>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TerminalReductionResult {
+    Full,
+    Partial,
+    Zero,
+    Rejected,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalReductionOutcome {
+    attempt: TerminalReductionAttempt,
+    through: Watermark,
+    observed_ns: u64,
+    result: TerminalReductionResult,
+    booked_fill_atoms: i64,
+    gross_fill_cash_18: Option<i128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gross_cash_difference_18: Option<Result<i128>>,
+    booked_fill_fees_18: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fee_through: Option<Watermark>,
+    remaining_position_atoms: i64,
+}
+
+#[derive(Serialize)]
+struct TerminalReductionStatus<'a> {
+    authorization_sha256: &'a str,
+    disposal_cutoff_ns: u64,
+    full: u64,
+    partial: u64,
+    zero: u64,
+    rejected: u64,
+    interrupted: bool,
+    awaiting_outcome: usize,
+    unresolved_at_cutoff: Option<usize>,
+    latest_outcome: Option<&'a TerminalReductionOutcome>,
+    late: Option<&'a LateTerminalReductions>,
+}
+
+impl TerminalReductions {
+    fn new(state: &State) -> Option<Self> {
+        Some(Self {
+            authorization_sha256: fingerprint(&state.config.mandate).ok()?,
+            disposal_cutoff_ns: state.config.mandate.disposal_cutoff_ns?,
+            pending: BTreeMap::new(),
+            full: 0, partial: 0, zero: 0, rejected: 0,
+            interrupted: false,
+            unresolved_at_cutoff: None,
+            latest_outcome: None,
+            late: None,
+        })
+    }
+
+    fn status(&self) -> TerminalReductionStatus<'_> {
+        TerminalReductionStatus {
+            authorization_sha256: &self.authorization_sha256,
+            disposal_cutoff_ns: self.disposal_cutoff_ns,
+            full: self.full, partial: self.partial, zero: self.zero, rejected: self.rejected,
+            interrupted: self.interrupted,
+            awaiting_outcome: self.pending.len(),
+            unresolved_at_cutoff: self.unresolved_at_cutoff,
+            latest_outcome: self.latest_outcome.as_ref(),
+            late: self.late.as_ref(),
+        }
+    }
+
+    fn observe(
+        &mut self, sequence: u64, hash: &[u8; 32], before: &State, after: &State, event: &Event,
+        previous: Option<(u64, [u8; 32])>,
+    ) {
+        if self.interrupted {
+            return;
+        }
+        let Some((previous_sequence, previous_hash)) = previous else {
+            self.interrupted = true;
+            return;
+        };
+        let watermark = || Watermark { sequence, chain_sha256: mm_core::journal::hex(hash) };
+        if after.clock_ns > self.disposal_cutoff_ns {
+            self.unresolved_at_cutoff.get_or_insert(self.pending.len());
+            self.late.get_or_insert_with(Default::default);
+        }
+        let after_cutoff = self.unresolved_at_cutoff.is_some();
+        // Only commands admitted through the cutoff enter this cohort.
+        // Keep consuming committed outcomes for those commands after cutoff.
+        if !after_cutoff
+            && let Event::Attempt { command_id, now_ns, .. } = event
+            && let Some(intent) = after.commands.get(command_id)
+            && let mm_core::joint::control::Action::Reduce { lots, .. } = &intent.command.action
+            && let Some(order) = after.orders.get(command_id).filter(|order| order.reduce_only)
+            && lots.checked_mul(after.config.contract.units().lot) == Some(order.order.total)
+        {
+            let depth = before.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)
+                .ok_or_else(|| "terminal depth maximum market age overflow".to_owned())
+                .and_then(|maximum| before.terminal_reduction_depth_at(
+                    &intent.command.action, *now_ns, maximum,
+                ));
+            let (depth, sweep) = match depth {
+                Ok((depth, sweep)) => (Ok(depth), sweep),
+                Err(reason) => (Err(reason), None),
+            };
+            self.pending.insert(*command_id, TerminalReductionAttempt {
+                command_id: *command_id,
+                action: intent.command.action.clone(),
+                through: watermark(),
+                attempted_ns: *now_ns,
+                rule_version: intent.rule_version,
+                position_atoms: before.ledger.position,
+                requested_atoms: order.order.total,
+                pre_attempt_depth: Some(TerminalReductionDepthObservation {
+                    through: Watermark {
+                        sequence: previous_sequence,
+                        chain_sha256: mm_core::journal::hex(&previous_hash),
+                    },
+                    depth,
+                }),
+                sweep,
+            });
+        }
+        for outcome in [
+            self.latest_outcome.as_mut(),
+            self.late.as_mut().and_then(|late| late.latest_outcome.as_mut()),
+        ].into_iter().flatten() {
+            if outcome.booked_fill_fees_18.is_none()
+                && let Some((_, Some(fees))) = Self::booked_cash(after, outcome.attempt.command_id, outcome.booked_fill_atoms)
+            {
+                outcome.booked_fill_fees_18 = Some(fees);
+                outcome.fee_through = Some(watermark());
+            }
+        }
+        loop {
+            let resolved = self.pending.iter().find_map(|(&id, attempt)| {
+                use mm_core::engine::{CommandStatus, ReceiptOutcome};
+                let intent = after.commands.get(&id)?;
+                let receipt = intent.receipt.as_ref()?;
+                let order = after.orders.get(&id)?;
+                if !order.reduce_only || !order.order.terminal || order.order.total != attempt.requested_atoms
+                    || after.terminal_reports.get(&id).is_some_and(|report| {
+                        report.order.generation != order.generation || report.total != order.order.total
+                            || report.filled != order.order.filled
+                    })
+                {
+                    return None;
+                }
+                let filled = order.order.filled;
+                let result = match (intent.status, receipt.outcome) {
+                    (CommandStatus::Rejected, ReceiptOutcome::Rejected) if filled == 0 => TerminalReductionResult::Rejected,
+                    (CommandStatus::Confirmed, ReceiptOutcome::Accepted) => {
+                        match filled {
+                            n if n == attempt.requested_atoms => TerminalReductionResult::Full,
+                            0 => TerminalReductionResult::Zero,
+                            n if (1..attempt.requested_atoms).contains(&n) => TerminalReductionResult::Partial,
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                let (gross, fees) = Self::booked_cash(after, id, filled)?;
+                Some((id, result, filled, gross, fees))
+            });
+            let Some((id, result, booked_fill_atoms, gross_fill_cash_18, booked_fill_fees_18)) = resolved else { break };
+            let Some(mut attempt) = self.pending.remove(&id) else { break };
+            let sweep = attempt.sweep.take();
+            let gross_cash_difference_18 = (|| {
+                if booked_fill_atoms == 0 {
+                    return Ok(0);
+                }
+                let ledger_cash = gross_fill_cash_18.ok_or("booked gross cash unavailable")?;
+                let sweep = sweep.as_ref().ok_or_else(|| {
+                    attempt.pre_attempt_depth.as_ref()
+                        .and_then(|observation| observation.depth.as_ref().err())
+                        .cloned().unwrap_or_else(|| "pre-attempt depth prefix unavailable".to_owned())
+                })?;
+                let displayed_cash = sweep.displayed_gross_cash_18(booked_fill_atoms)?;
+                ledger_cash.checked_sub(displayed_cash)
+                    .ok_or_else(|| "terminal gross cash difference overflow".into())
+            })();
+            let outcome = TerminalReductionOutcome {
+                attempt, through: watermark(), observed_ns: after.clock_ns, result, booked_fill_atoms,
+                gross_fill_cash_18, gross_cash_difference_18: Some(gross_cash_difference_18),
+                booked_fill_fees_18,
+                fee_through: booked_fill_fees_18.map(|_| watermark()),
+                remaining_position_atoms: after.ledger.position,
+            };
+            let count = if after_cutoff {
+                let late = self.late.get_or_insert_with(Default::default);
+                late.latest_outcome = Some(outcome);
+                match result {
+                    TerminalReductionResult::Full => &mut late.full,
+                    TerminalReductionResult::Partial => &mut late.partial,
+                    TerminalReductionResult::Zero => &mut late.zero,
+                    TerminalReductionResult::Rejected => &mut late.rejected,
+                }
+            } else {
+                self.latest_outcome = Some(outcome);
+                match result {
+                    TerminalReductionResult::Full => &mut self.full,
+                    TerminalReductionResult::Partial => &mut self.partial,
+                    TerminalReductionResult::Zero => &mut self.zero,
+                    TerminalReductionResult::Rejected => &mut self.rejected,
+                }
+            };
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn booked_cash(state: &State, id: u64, expected_atoms: i64) -> Option<(Option<i128>, Option<i128>)> {
+        let order = &state.orders.get(&id)?.order;
+        let contract = &state.config.contract;
+        let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)?;
+        let factor = 10i128.pow(u32::from(scale));
+        let mut gross = Some(0i128);
+        let mut fees = Some(0i128);
+        let mut quantity = 0i64;
+        for (trade_id, atoms) in order.trades_in(0, u64::MAX) {
+            let trade = state.ledger.recorded_trade(trade_id)?;
+            if trade.quantity != atoms || trade.side != order.side {
+                return None;
+            }
+            quantity = quantity.checked_add(atoms)?;
+            gross = gross.and_then(|total| {
+                let notional = contract.notional(trade.price, atoms).ok()?.checked_mul(factor)?;
+                total.checked_sub(notional.checked_mul(i128::from(trade.side))?)
+            });
+            fees = fees.and_then(|total| {
+                total.checked_add(trade.fee?.checked_mul(factor)?)?.checked_add(trade.fee_residual)
+            });
+        }
+        (quantity == expected_atoms).then_some((gross, fees))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -840,20 +1144,84 @@ struct TerminalPortfolio {
     unsettled_reports: BTreeMap<u64, mm_core::engine::TerminalReport>,
 }
 
+impl TerminalPortfolio {
+    fn capture(state: &State) -> Self {
+        Self {
+            active_orders: state.active_orders().map(|(&id, order)| (id, order.clone())).collect(),
+            pending_commands: state.pending_commands().map(|(_, intent)| intent.clone()).collect(),
+            unsettled_reports: state.unsettled_terminal_reports()
+                .map(|(id, report)| (id, report.clone())).collect(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+// Keep the payload typed while decoding the full-width ledger integers.
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum TerminalCutoff {
+    Censored,
+    Observed {
+        through: Watermark,
+        cut_ns: u64,
+        position_atoms: i64,
+        position_confirmed: bool,
+        missing_fees: usize,
+        portfolio: TerminalPortfolio,
+        booked_trading_cash_18: Option<i128>,
+        mark_receive_ns: Option<u64>,
+        marked_trading_wealth_18: Option<i128>,
+        marked_change_from_opening_18: Option<i128>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum TerminalCutoffStatus<'a> {
+    Pending,
+    Censored,
+    Observed {
+        through: &'a Watermark,
+        cut_ns: u64,
+        position_atoms: i64,
+        position_confirmed: bool,
+        missing_fees: usize,
+        active_orders: usize,
+        pending_commands: usize,
+        unsettled_reports: usize,
+        booked_trading_cash_18: Option<i128>,
+        mark_receive_ns: Option<u64>,
+        marked_trading_wealth_18: Option<i128>,
+        marked_change_from_opening_18: Option<i128>,
+    },
+}
+
 /// Keep the bounded status file independent of the size of the checkpointed portfolio.
 #[derive(Serialize)]
-struct TerminalDisposalStatus {
+struct TerminalDisposalStatus<'a> {
     operating_end_ns: u64,
+    authorization_sha256: Option<&'a str>,
     opening_cut_ns: u64,
+    opening_through: Option<&'a Watermark>,
     opening_position_atoms: i64,
     opening_active_orders: Option<usize>,
     opening_pending_commands: Option<usize>,
     opening_unsettled_reports: Option<usize>,
     interrupted: bool,
     disposal_request_attempts: Option<u64>,
+    reductions: Option<TerminalReductionStatus<'a>>,
     execution_settled_ns: Option<u64>,
-    fees_reconciled_ns: Option<u64>,
+    disposal_cutoff_ns: Option<u64>,
+    cutoff: Option<TerminalCutoffStatus<'a>>,
+    closing_reconciliation: Option<TerminalClosingReconciliation>,
     observed_cut: Option<TerminalDisposalCut>,
+}
+
+#[derive(Serialize)]
+struct TerminalClosingReconciliation {
+    through: Watermark,
+    completed_ns: u64,
+    reconciliation_sha256: String,
+    trading_cash_18: i128,
 }
 
 /// The actual residual portfolio at a committed evaluation cut. Marked wealth
@@ -869,6 +1237,7 @@ struct TerminalDisposalCut {
     unsettled_reports: usize,
     missing_fees: usize,
     mark_receive_ns: Option<u64>,
+    booked_trading_cash_18: Option<i128>,
     marked_trading_wealth_18: Option<i128>,
     marked_change_from_opening_18: Option<i128>,
     next_reduce_depth: Result<Option<mm_core::engine::TerminalDisposalDepth>>,
@@ -876,21 +1245,86 @@ struct TerminalDisposalCut {
 }
 
 impl TerminalDisposalObservation {
-    fn status(&self, cut: Option<&(u64, [u8; 32], Arc<State>)>) -> TerminalDisposalStatus {
+    fn authorization_identity(&self) -> Option<&str> {
+        self.authorization_sha256.as_deref()
+            .or_else(|| self.reductions.as_ref().map(|reductions| reductions.authorization_sha256.as_str()))
+    }
+
+    fn matches_authorization(&self, state: &State) -> bool {
+        state.config.mandate.expires_ns == Some(self.operating_end_ns)
+            && self.authorization_identity().is_some_and(|identity| {
+                self.reductions.as_ref().is_none_or(|reductions| {
+                    reductions.authorization_sha256 == identity
+                        && state.config.mandate.disposal_cutoff_ns == Some(reductions.disposal_cutoff_ns)
+                }) && fingerprint(&state.config.mandate).is_ok_and(|current| current == identity)
+            })
+    }
+
+    fn status(&self, cut: Option<&(u64, [u8; 32], Arc<State>)>) -> TerminalDisposalStatus<'_> {
         let portfolio = self.opening_portfolio.as_ref();
+        let disposal_cutoff_ns = cut.and_then(|(_, _, state)| {
+            self.matches_authorization(state)
+                .then_some(state.config.mandate.disposal_cutoff_ns).flatten()
+        }).or_else(|| self.reductions.as_ref().map(|reductions| reductions.disposal_cutoff_ns));
         TerminalDisposalStatus {
             operating_end_ns: self.operating_end_ns,
+            authorization_sha256: self.authorization_identity(),
             opening_cut_ns: self.opening_cut_ns,
+            opening_through: self.opening_through.as_ref(),
             opening_position_atoms: self.opening_position_atoms,
             opening_active_orders: portfolio.map(|p| p.active_orders.len()),
             opening_pending_commands: portfolio.map(|p| p.pending_commands.len()),
             opening_unsettled_reports: portfolio.map(|p| p.unsettled_reports.len()),
             interrupted: self.interrupted,
             disposal_request_attempts: self.disposal_request_attempts,
+            reductions: self.reductions.as_ref().map(TerminalReductions::status),
             execution_settled_ns: self.execution_settled_ns,
-            fees_reconciled_ns: self.fees_reconciled_ns,
+            disposal_cutoff_ns,
+            cutoff: disposal_cutoff_ns.map(|_| match &self.cutoff {
+                None => TerminalCutoffStatus::Pending,
+                Some(TerminalCutoff::Censored) => TerminalCutoffStatus::Censored,
+                Some(TerminalCutoff::Observed {
+                    through, cut_ns, position_atoms, position_confirmed, missing_fees, portfolio,
+                    booked_trading_cash_18, mark_receive_ns, marked_trading_wealth_18,
+                    marked_change_from_opening_18,
+                }) => TerminalCutoffStatus::Observed {
+                    through,
+                    cut_ns: *cut_ns,
+                    position_atoms: *position_atoms,
+                    position_confirmed: *position_confirmed,
+                    missing_fees: *missing_fees,
+                    active_orders: portfolio.active_orders.len(),
+                    pending_commands: portfolio.pending_commands.len(),
+                    unsettled_reports: portfolio.unsettled_reports.len(),
+                    booked_trading_cash_18: *booked_trading_cash_18,
+                    mark_receive_ns: *mark_receive_ns,
+                    marked_trading_wealth_18: *marked_trading_wealth_18,
+                    marked_change_from_opening_18: *marked_change_from_opening_18,
+                },
+            }),
+            closing_reconciliation: cut.and_then(|(sequence, hash, state)| {
+                let completed_ns = self.fees_reconciled_ns?;
+                let closing = self.committed_closing(state, completed_ns)?;
+                let anchor = closing.wal_anchor.as_ref()?;
+                if self.closing_trading_cash_18 != Some(closing.trading_cash_18)
+                    || *sequence < anchor.sequence
+                    || (*sequence == anchor.sequence
+                        && mm_core::journal::parse_hex(&anchor.chain_sha256) != Some(*hash))
+                {
+                    return None;
+                }
+                Some(TerminalClosingReconciliation {
+                    through: Watermark {
+                        sequence: anchor.sequence,
+                        chain_sha256: anchor.chain_sha256.clone(),
+                    },
+                    completed_ns,
+                    reconciliation_sha256: closing.reconciliation_sha256.clone(),
+                    trading_cash_18: closing.trading_cash_18,
+                })
+            }),
             observed_cut: cut.and_then(|(sequence, hash, state)| {
-                if state.config.mandate.expires_ns != Some(self.operating_end_ns)
+                if !self.matches_authorization(state)
                     || state.clock_ns < self.operating_end_ns
                 {
                     return None;
@@ -901,110 +1335,140 @@ impl TerminalDisposalObservation {
                     state.clock_ns.checked_sub(mark.receive_ns).zip(maximum_age_ns)
                         .is_some_and(|(age, maximum)| age <= maximum)
                 });
-                let wealth = mark.filter(|_| state.position_confirmed && state.ledger.missing_fees() == 0)
-                    .and_then(|mark| state.ledger.exact_trading_wealth(
-                        mark.price_atoms, state.config.contract.money_decimals,
-                    ).ok());
-                let opening_qualified = !self.interrupted
-                    && self.opening_cut_ns < self.operating_end_ns
-                    && self.opening_mark_receive_ns.and_then(|received|
-                        self.operating_end_ns.checked_sub(received)).zip(maximum_age_ns)
-                        .is_some_and(|(age, maximum)| age <= maximum);
+                let decimals = state.config.contract.money_decimals;
+                let booked_cash = state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
+                let position_confirmed = Self::position_confirmed_at(state, state.clock_ns);
+                let wealth = Self::observed_wealth(state, position_confirmed, mark);
                 Some(TerminalDisposalCut {
                     through: Watermark { sequence: *sequence, chain_sha256: mm_core::journal::hex(hash) },
                     evaluated_ns: state.clock_ns,
                     remaining_position_atoms: state.ledger.position,
-                    position_confirmed: state.position_confirmed,
+                    position_confirmed,
                     active_orders: state.active_orders().count(),
                     pending_commands: state.pending_commands().count(),
                     unsettled_reports: state.unsettled_terminal_reports().count(),
                     missing_fees: state.ledger.missing_fees(),
                     mark_receive_ns: mark.map(|mark| mark.receive_ns),
+                    booked_trading_cash_18: booked_cash,
                     marked_trading_wealth_18: wealth,
-                    marked_change_from_opening_18: opening_qualified.then(|| {
-                        wealth?.checked_sub(self.opening_wealth_18?)
-                    }).flatten(),
+                    marked_change_from_opening_18: wealth.zip(maximum_age_ns)
+                        .and_then(|(wealth, maximum)| wealth.checked_sub(self.qualified_opening_wealth(maximum)?)),
                     next_reduce_depth: maximum_age_ns
                         .ok_or_else(|| "terminal depth maximum market age overflow".to_owned())
                         .and_then(|maximum| state.terminal_disposal_depth(maximum)),
-                    session_settled: state.session_settled() && state.position_confirmed,
+                    session_settled: state.session_settled() && position_confirmed,
                 })
             }),
         }
     }
 
     /// Reconciled, capital-neutral cash change from the pre-end marked cut
-    /// through flat settlement, in 10^-18 settlement currency. The cut and the Mark
-    /// must both be recent enough to describe the terminal opening state.
+    /// through flat settlement, in 10^-18 settlement currency. The opening
+    /// observation must be recent, including its Mark when inventory is nonzero.
     fn realized_change(&self, state: &State, maximum_age_ns: u64) -> Option<i128> {
-        if self.interrupted || self.opening_cut_ns >= self.operating_end_ns
-            || self.operating_end_ns.checked_sub(self.opening_mark_receive_ns?)? > maximum_age_ns
-        {
-            return None;
-        }
+        let opening = self.qualified_opening_wealth(maximum_age_ns)?;
         let settled = self.execution_settled_ns?;
         let reconciled = self.fees_reconciled_ns?;
         if settled < self.operating_end_ns || reconciled < settled {
             return None;
         }
-        let closing_cash = self.committed_closing_cash(state, reconciled)?;
+        let closing_cash = self.committed_closing(state, reconciled)?.trading_cash_18;
         if self.closing_trading_cash_18 != Some(closing_cash) {
             return None;
         }
-        closing_cash.checked_sub(self.opening_wealth_18?)
+        closing_cash.checked_sub(opening)
     }
 
-    fn committed_closing_cash(&self, state: &State, completed_ns: u64) -> Option<i128> {
+    fn qualified_opening_wealth(&self, maximum_age_ns: u64) -> Option<i128> {
+        let observation_ns = if self.opening_position_atoms == 0 {
+            self.opening_cut_ns
+        } else {
+            self.opening_mark_receive_ns?
+        };
+        if self.interrupted || self.opening_through.is_none()
+            || self.opening_cut_ns >= self.operating_end_ns
+            || observation_ns > self.opening_cut_ns
+            || self.operating_end_ns.checked_sub(observation_ns)? > maximum_age_ns
+        {
+            return None;
+        }
+        self.opening_wealth_18
+    }
+
+    fn committed_closing<'a>(
+        &self, state: &'a State, completed_ns: u64,
+    ) -> Option<&'a mm_core::engine::OperatingOpening> {
         let closing = state.operating_ledger.closing.as_ref()?;
-        if state.config.mandate.expires_ns != Some(self.operating_end_ns)
+        if !self.matches_authorization(state)
             || closing.completed_ns != completed_ns
             || closing.completed_ns < self.operating_end_ns
             || closing.wal_anchor.is_none()
         {
             return None;
         }
-        Some(closing.trading_cash_18)
+        Some(closing)
     }
 
-    fn observe(observation: &mut Option<Self>, before: &State, after: &State, event: &Event) {
+    fn observe(
+        observation: &mut Option<Self>, sequence: u64, hash: [u8; 32],
+        previous: Option<(u64, [u8; 32])>,
+        before: &State, after: &State, event: &Event,
+    ) {
         let Some(end) = after.config.mandate.expires_ns else {
             return;
         };
         let discontinuity = after.clock_ns < before.clock_ns
-            || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
+            || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || matches!(event, Event::AuthorityUnavailable { reason, .. }
+                if reason == crate::daemon::CLOCK_JUMP);
         if after.clock_ns < end {
             if discontinuity && let Some(record) = observation.as_mut()
-                && record.operating_end_ns == end && record.fees_reconciled_ns.is_none()
+                && record.operating_end_ns == end
             {
-                record.interrupted = true;
+                if record.fees_reconciled_ns.is_none() {
+                    record.interrupted = true;
+                }
+                if let Some(reductions) = &mut record.reductions {
+                    reductions.interrupted = true;
+                }
+                if after.config.mandate.disposal_cutoff_ns.is_some() && record.cutoff.is_none() {
+                    record.cutoff = Some(TerminalCutoff::Censored);
+                }
             }
             return;
         }
         if observation.as_ref().is_none_or(|record| record.operating_end_ns != end) {
+            let authorization_sha256 = fingerprint(&after.config.mandate).ok();
             // When resuming beyond T, the opening cut is left-censored.
             let opening = (before.clock_ns < end
                 && before.config.mandate.expires_ns == Some(end)
+                && authorization_sha256.as_ref().is_some_and(|identity| {
+                    Arc::ptr_eq(&before.config, &after.config)
+                        || fingerprint(&before.config.mandate).is_ok_and(|prior| prior == identity.as_str())
+                })
+                && previous.is_some_and(|(seq, _)| seq.checked_add(1) == Some(sequence))
                 && !discontinuity)
                 .then_some(before);
             let cut = opening.unwrap_or(after);
             let mark = opening.and_then(|state| state.official_mark.as_ref())
                 .filter(|mark| mark.receive_ns <= cut.clock_ns);
-            let decimals = cut.config.contract.money_decimals;
             *observation = Some(Self {
                 operating_end_ns: end,
+                authorization_sha256,
                 opening_cut_ns: cut.clock_ns,
-                opening_position_atoms: cut.ledger.position,
-                opening_portfolio: opening.map(|state| TerminalPortfolio {
-                    active_orders: state.active_orders().map(|(&id, order)| (id, order.clone())).collect(),
-                    pending_commands: state.pending_commands().map(|(_, intent)| intent.clone()).collect(),
-                    unsettled_reports: state.unsettled_terminal_reports()
-                        .map(|(id, report)| (id, report.clone())).collect(),
+                opening_through: opening.and(previous).map(|(sequence, hash)| Watermark {
+                    sequence,
+                    chain_sha256: mm_core::journal::hex(&hash),
                 }),
+                opening_position_atoms: cut.ledger.position,
+                opening_portfolio: opening.map(TerminalPortfolio::capture),
                 opening_mark_receive_ns: mark.map(|mark| mark.receive_ns),
-                opening_wealth_18: mark
-                    .filter(|_| cut.position_confirmed && cut.ledger.missing_fees() == 0)
-                    .and_then(|mark| cut.ledger.exact_trading_wealth(mark.price_atoms, decimals).ok()),
+                opening_wealth_18: opening.and_then(|state| Self::observed_wealth(
+                    state, Self::position_confirmed_at(state, end), mark,
+                )),
+                cutoff: None,
                 disposal_request_attempts: opening.map(|_| 0),
+                reductions: opening.and_then(TerminalReductions::new),
                 interrupted: opening.is_none(),
                 execution_settled_ns: None,
                 fees_reconciled_ns: None,
@@ -1014,10 +1478,47 @@ impl TerminalDisposalObservation {
         let Some(record) = observation.as_mut() else {
             return;
         };
+        if !Arc::ptr_eq(&before.config, &after.config) && !record.matches_authorization(after) {
+            record.interrupted = true;
+            record.disposal_request_attempts = None;
+            if let Some(reductions) = &mut record.reductions {
+                reductions.interrupted = true;
+            }
+            if record.cutoff.is_none() {
+                record.cutoff = Some(TerminalCutoff::Censored);
+            }
+            return;
+        }
+        let chain_contiguous = previous.is_some_and(|(seq, _)| seq.checked_add(1) == Some(sequence));
+        if let Some(reductions) = record.reductions.as_mut() {
+            let contiguous = !record.interrupted && !discontinuity && chain_contiguous;
+            reductions.observe(sequence, &hash, before, after, event, previous.filter(|_| contiguous));
+        }
+        if let Some(cutoff_ns) = after.config.mandate.disposal_cutoff_ns
+            && record.cutoff.is_none()
+        {
+            if discontinuity || !chain_contiguous || record.interrupted {
+                record.cutoff = Some(TerminalCutoff::Censored);
+            } else if after.clock_ns > cutoff_ns {
+                // Wait until the clock passes T_g so all frames at exactly T_g
+                // are included. The crossing frame belongs to later observation.
+                record.cutoff = Some(match previous {
+                    Some((previous_sequence, previous_hash))
+                        if previous_sequence.checked_add(1) == Some(sequence)
+                            && before.clock_ns <= cutoff_ns
+                            && before.config.mandate.expires_ns == Some(end)
+                            && before.config.mandate.disposal_cutoff_ns == Some(cutoff_ns) =>
+                    {
+                        record.capture_cutoff(previous_sequence, previous_hash, before, cutoff_ns)
+                    }
+                    _ => TerminalCutoff::Censored,
+                });
+            }
+        }
         if record.fees_reconciled_ns.is_some() {
             return;
         }
-        record.interrupted |= discontinuity;
+        record.interrupted |= discontinuity || !chain_contiguous;
         if record.interrupted {
             record.disposal_request_attempts = None;
         } else if matches!(event, Event::Attempt { .. }) {
@@ -1032,11 +1533,198 @@ impl TerminalDisposalObservation {
         }
         record.execution_settled_ns.get_or_insert(after.clock_ns);
         if let Event::Reconciliation(snapshot) = event
-            && let Some(cash) = record.committed_closing_cash(after, snapshot.completed_ns)
+            && let Some(closing) = record.committed_closing(after, snapshot.completed_ns)
+            && let Some(anchor) = closing.wal_anchor.as_ref()
+            && anchor.sequence == sequence
+            && mm_core::journal::parse_hex(&anchor.chain_sha256) == Some(hash)
         {
-            record.closing_trading_cash_18 = Some(cash);
+            record.closing_trading_cash_18 = Some(closing.trading_cash_18);
             record.fees_reconciled_ns = Some(snapshot.completed_ns);
         }
+    }
+
+    fn capture_cutoff(&self, sequence: u64, hash: [u8; 32], state: &State, cutoff_ns: u64) -> TerminalCutoff {
+        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000);
+        let mark = state.official_mark.as_ref().filter(|mark| {
+            cutoff_ns.checked_sub(mark.receive_ns).zip(maximum_age_ns)
+                .is_some_and(|(age, maximum)| age <= maximum)
+        });
+        let position_confirmed = Self::position_confirmed_at(state, cutoff_ns);
+        let decimals = state.config.contract.money_decimals;
+        let cash = state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
+        let missing_fees = state.ledger.missing_fees();
+        let wealth = Self::observed_wealth(state, position_confirmed, mark);
+        TerminalCutoff::Observed {
+            through: Watermark { sequence, chain_sha256: mm_core::journal::hex(&hash) },
+            cut_ns: state.clock_ns,
+            position_atoms: state.ledger.position,
+            position_confirmed,
+            missing_fees,
+            portfolio: TerminalPortfolio::capture(state),
+            booked_trading_cash_18: cash,
+            mark_receive_ns: mark.map(|mark| mark.receive_ns),
+            marked_trading_wealth_18: wealth,
+            marked_change_from_opening_18: wealth.zip(maximum_age_ns)
+                .and_then(|(wealth, maximum)| wealth.checked_sub(self.qualified_opening_wealth(maximum)?)),
+        }
+    }
+
+    fn position_confirmed_at(state: &State, ns: u64) -> bool {
+        state.position_confirmed
+            && !state.halted.contains("reconciliation_required")
+            && state.health.as_ref().is_some_and(|health| {
+                health.observed_ns <= ns
+                    && ns < health.valid_until_ns.min(health.private_valid_until_ns)
+                    && health.reconciled_position == state.ledger.position
+            })
+    }
+
+    fn observed_wealth(
+        state: &State, position_confirmed: bool, mark: Option<&mm_core::facts::OfficialMark>,
+    ) -> Option<i128> {
+        if !position_confirmed || state.ledger.missing_fees() != 0 {
+            return None;
+        }
+        let decimals = state.config.contract.money_decimals;
+        if state.ledger.position == 0 {
+            return state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
+        }
+        let mark = mark.filter(|mark| mark.price_atoms > 0)?;
+        state.ledger.exact_trading_wealth(mark.price_atoms, decimals).ok()
+    }
+}
+
+/// Ordered same-clock changes observed in the committed operating WAL.
+/// This is path evidence for the observed cuts only.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZeroTimeObservation {
+    from: Watermark,
+    through: Watermark,
+    clock_ns: u64,
+    inventory_atoms: (i64, i64),
+    order_or_command_changed: bool,
+    executable_obligations_present: bool,
+    mark_price_atoms: (Option<i64>, Option<i64>),
+    booked_trading_cash_delta_18: Option<i128>,
+    marked_wealth_delta_18: Option<i128>,
+    newly_booked_fills: usize,
+    maker_notional_bounds_atoms: Option<(i128, i128)>,
+    attempted_order_requests: u64,
+    inventory_reference: Option<ZeroTimeInventoryReference>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZeroTimeInventoryReference {
+    snapshot_sha256: String,
+    inventory_value_delta: mm_core::control::reward::ValueVector,
+    wealth_plus_inventory_profit_delta: Option<Interval>,
+}
+
+impl ZeroTimeObservation {
+    fn from_transition(
+        previous: Option<(u64, [u8; 32])>, sequence: u64, hash: [u8; 32],
+        before: &State, event: &Event, after: &State,
+    ) -> Option<Self> {
+        let clock_ns = after.clock_ns;
+        let end_ns = before.config.mandate.expires_ns?;
+        if clock_ns != before.clock_ns || clock_ns >= end_ns || before.operating_opening.is_none()
+            || after.config.mandate.expires_ns != Some(end_ns)
+            || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || matches!(event, Event::AuthorityUnavailable { reason, .. } if reason == crate::daemon::CLOCK_JUMP)
+        {
+            return None;
+        }
+        let (previous_sequence, previous_hash) = previous?;
+        if previous_sequence.checked_add(1) != Some(sequence) {
+            return None;
+        }
+        let mark = (before.official_mark.as_ref().map(|mark| mark.price_atoms),
+            after.official_mark.as_ref().map(|mark| mark.price_atoms));
+        let inventory = (before.ledger.position, after.ledger.position);
+        let order_key = |(&id, order): (&u64, &mm_core::engine::ManagedOrder)| {
+            (id, order.generation, order.price, order.order.total, order.order.filled, order.order.pending)
+        };
+        let order_or_command_changed = !before.active_orders().map(order_key).eq(after.active_orders().map(order_key))
+            || !before.pending_commands().map(|(id, intent)| (id, intent.status))
+                .eq(after.pending_commands().map(|(id, intent)| (id, intent.status)));
+        let executable_obligations_present = [before, after].into_iter().any(|state| {
+            state.active_orders().len() != 0 || state.pending_commands().next().is_some()
+                || state.unsettled_terminal_reports().next().is_some()
+        });
+        let cash = |state: &State| state.ledger.exact_trading_cash_ratio(state.config.contract.money_decimals)
+            .ok().map(|(cash, _)| cash);
+        let booked_cash = cash(before).zip(cash(after)).and_then(|(start, end)| end.checked_sub(start));
+        let mut fills = 0;
+        let mut maker_notional = Some((0i128, 0i128));
+        for (_, trade) in before.ledger.trade_changes(&after.ledger).filter(|(prior, _)| prior.is_none()) {
+            fills += 1;
+            if trade.maker == Some(false) {
+                continue;
+            }
+            maker_notional = maker_notional.and_then(|(lower, upper)| {
+                let notional = after.config.contract.notional(trade.price, trade.quantity).ok()?;
+                let known_maker = if trade.maker == Some(true) { notional } else { 0 };
+                Some((lower.checked_add(known_maker)?, upper.checked_add(notional)?))
+            });
+        }
+        let attempted_requests = matches!(event, Event::Attempt { .. }) as u64;
+        if inventory.0 == inventory.1 && mark.0 == mark.1 && booked_cash == Some(0)
+            && fills == 0 && attempted_requests == 0 && !order_or_command_changed
+        {
+            return None;
+        }
+        let wealth = |state: &State| -> Option<i128> {
+            if !state.position_confirmed || state.ledger.missing_fees() != 0 {
+                return None;
+            }
+            if state.ledger.position == 0 {
+                return cash(state);
+            }
+            let mark = state.official_mark.as_ref()?;
+            let maximum = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+            if clock_ns.checked_sub(mark.receive_ns)? > maximum {
+                return None;
+            }
+            state.ledger.exact_trading_wealth(mark.price_atoms, state.config.contract.money_decimals).ok()
+        };
+        let marked_wealth = wealth(before).zip(wealth(after)).and_then(|(start, end)| end.checked_sub(start));
+        let reference = (|| {
+            let snapshot = before.control.as_ref()?;
+            if !Arc::ptr_eq(snapshot, after.control.as_ref()?) || !snapshot.covers(clock_ns) || snapshot.expires_ns != end_ns {
+                return None;
+            }
+            let lot = before.config.contract.units().lot;
+            if lot <= 0 || inventory.0 % lot != 0 || inventory.1 % lot != 0 || lot != after.config.contract.units().lot {
+                return None;
+            }
+            let horizon = (end_ns - clock_ns) as f64 / 1e9;
+            let delta = snapshot.inventory_values.same_time_difference(inventory.0 / lot, inventory.1 / lot, horizon).ok()?;
+            let profit = marked_wealth.and_then(|amount| Interval::from_integer(amount)
+                .div_positive(Interval::from_integer(1_000_000_000_000_000_000)).ok())
+                .and_then(|wealth| wealth.add(delta.profit).ok());
+            Some(ZeroTimeInventoryReference {
+                snapshot_sha256: snapshot.sha256().ok()?,
+                inventory_value_delta: delta,
+                wealth_plus_inventory_profit_delta: profit,
+            })
+        })();
+        Some(Self {
+            from: Watermark { sequence: previous_sequence, chain_sha256: mm_core::journal::hex(&previous_hash) },
+            through: Watermark { sequence, chain_sha256: mm_core::journal::hex(&hash) },
+            clock_ns,
+            inventory_atoms: inventory,
+            order_or_command_changed,
+            executable_obligations_present,
+            mark_price_atoms: mark,
+            booked_trading_cash_delta_18: booked_cash,
+            marked_wealth_delta_18: marked_wealth,
+            newly_booked_fills: fills,
+            maker_notional_bounds_atoms: maker_notional,
+            attempted_order_requests: attempted_requests,
+            inventory_reference: reference,
+        })
     }
 }
 
@@ -1108,11 +1796,14 @@ impl OperatingWindows {
                 as f64
                 / money_scale;
             self.capital_seconds += margin * dt;
-            if let Some(last_mark) = self.last_mark {
-                let d = (mark.price_atoms - last_mark) as f64;
-                let exposure = before.ledger.position as f64 * after.config.contract.notional_multiplier()? as f64 / money_scale;
-                self.quadratic_variation += (exposure * d).powi(2);
-            }
+        }
+        if let Some(last_mark) = self.last_mark
+            && mark.price_atoms != last_mark
+        {
+            let change = (i128::from(mark.price_atoms) - i128::from(last_mark)) as f64;
+            let exposure = before.ledger.position as f64
+                * after.config.contract.notional_multiplier()? as f64 / money_scale;
+            self.quadratic_variation += (exposure * change).powi(2);
         }
         self.last_clock_ns = Some(now_ns);
         self.last_mark = Some(mark.price_atoms);
@@ -1272,6 +1963,7 @@ enum AttemptPublicEvent {
     Touch { bid_improved: Option<bool>, ask_improved: Option<bool> },
     CoincidentTradeAndTouch,
     ReviewDeadline,
+    CoverageInterrupted,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1287,6 +1979,8 @@ struct AttemptPublicSample {
     event_delay_bounds_ns: Option<(u64, u64)>,
     #[serde(deserialize_with = "Option::deserialize")]
     review_mark: Option<mm_core::facts::OfficialMark>,
+    /// Quadratic variation on the observed receipt clock, in price atoms squared.
+    review_mark_variation_atoms2: Option<u128>,
     matched_result: Option<AttemptPublicResult>,
     first_execution: Option<AttemptExecution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1295,6 +1989,146 @@ struct AttemptPublicSample {
     origin: AttemptOrigin,
     event_through: Watermark,
     retained_through: Watermark,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_portfolio: Option<AttemptPortfolioCut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_inventory_reference: Option<AttemptInventoryReference>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptInventoryReference {
+    snapshot_sha256: String,
+    inventory_value_delta: mm_core::control::reward::ValueVector,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptPortfolioCut {
+    through: Watermark,
+    evaluated_ns: u64,
+    position_atoms: i64,
+    unsettled_reports: usize,
+    active_orders: usize,
+    pending_commands: usize,
+    orders: Option<Vec<AttemptPortfolioOrder>>,
+    pending: Option<Vec<AttemptPortfolioCommand>>,
+    target_status: Option<mm_core::engine::CommandStatus>,
+    marked_wealth_18: Option<i128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mark: Option<AttemptMark>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounting_basis: Option<AttemptAccountingBasis>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptMark {
+    price_atoms: i64,
+    receive_ns: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptAccountingBasis {
+    /// Exact settlement units in 10^-18 per price atom per quantity atom.
+    multiplier_18: i128,
+    price_decimals: u8,
+    quantity_decimals: u8,
+    lot_atoms: i64,
+}
+
+impl AttemptAccountingBasis {
+    fn capture(state: &State) -> Option<Self> {
+        let contract = &state.config.contract;
+        let units = contract.units();
+        units.validate().ok()?;
+        let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)?;
+        let multiplier_18 = contract.notional_multiplier().ok()?.checked_mul(10i128.pow(u32::from(scale)))?;
+        Some(Self {
+            multiplier_18,
+            price_decimals: units.price_decimals,
+            quantity_decimals: units.quantity_decimals,
+            lot_atoms: units.lot,
+        })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptPortfolioOrder {
+    id: u64,
+    generation: u64,
+    side: i64,
+    price_atoms: i64,
+    filled_atoms: i64,
+    remaining_atoms: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptPortfolioCommand {
+    id: u64,
+    action: mm_core::joint::control::Action,
+    status: mm_core::engine::CommandStatus,
+    attempted_ns: Option<u64>,
+    expires_ns: u64,
+}
+
+impl AttemptPortfolioCut {
+    fn capture(state: &State, through: Watermark, evaluated_ns: u64, command_id: u64) -> Option<Self> {
+        if state.clock_ns > evaluated_ns {
+            return None;
+        }
+        let orders = state.active_orders();
+        let active_orders = orders.len();
+        // Preserve the coverage count even when older obligations exceed
+        // the normal two-slot portfolio retained per sample.
+        let orders = (active_orders <= 2).then(|| orders.map(|(&id, order)| AttemptPortfolioOrder {
+            id, generation: order.generation, side: order.order.side, price_atoms: order.price,
+            filled_atoms: order.order.filled, remaining_atoms: order.order.remaining_bound(),
+        }).collect());
+        let mut pending = Vec::new();
+        let mut pending_commands = 0;
+        for (id, intent) in state.pending_commands() {
+            pending_commands += 1;
+            if pending.len() < 2 {
+                pending.push(AttemptPortfolioCommand {
+                    id, action: intent.command.action.clone(), status: intent.status,
+                    attempted_ns: intent.attempted_ns, expires_ns: intent.expires_ns,
+                });
+            }
+        }
+        let contract = &state.config.contract;
+        let accounting_basis = AttemptAccountingBasis::capture(state);
+        let mark = (|| {
+            let mark = state.official_mark.as_ref()?;
+            let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+            if mark.price_atoms <= 0 || evaluated_ns.checked_sub(mark.receive_ns)? > maximum_age_ns {
+                return None;
+            }
+            Some(AttemptMark { price_atoms: mark.price_atoms, receive_ns: mark.receive_ns })
+        })();
+        let marked_wealth_18 = (|| {
+            if !state.position_confirmed || state.ledger.missing_fees() != 0 {
+                return None;
+            }
+            if state.ledger.position == 0 {
+                return state.ledger.exact_trading_cash_ratio(contract.money_decimals).ok().map(|(cash, _)| cash);
+            }
+            state.ledger.exact_trading_wealth(mark.as_ref()?.price_atoms, contract.money_decimals).ok()
+        })();
+        Some(Self {
+            through, evaluated_ns, position_atoms: state.ledger.position,
+            unsettled_reports: state.unsettled_terminal_reports().count(),
+            active_orders, pending_commands, orders,
+            pending: (pending.len() == pending_commands).then_some(pending),
+            target_status: state.commands.get(&command_id).map(|intent| intent.status),
+            marked_wealth_18,
+            mark,
+            accounting_basis,
+        })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1307,15 +2141,54 @@ struct AttemptOrigin {
     certificate: Option<mm_core::engine::DecisionCertificate>,
     #[serde(deserialize_with = "Option::deserialize")]
     command_fill_forecast: Option<mm_core::control::fill::FillMoments>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    economic_forecast: Option<AttemptEconomicForecast>,
     market_parameters_sha256: Option<String>,
     ticker: mm_core::facts::Ticker,
     #[serde(deserialize_with = "Option::deserialize")]
     mark_atoms: Option<i64>,
     #[serde(deserialize_with = "Option::deserialize")]
     external_touch: Option<Touch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    portfolio: Option<AttemptPortfolioCut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory_snapshot_sha256: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptEconomicForecast {
+    score: Interval,
+    maximum_mark_age_ns: u64,
 }
 
 impl AttemptOrigin {
+    fn review_inventory_reference(&self, state: &State, endpoint_ns: u64) -> Option<AttemptInventoryReference> {
+        let origin = self.portfolio.as_ref()?;
+        let snapshot = state.control.as_ref()?;
+        let snapshot_sha256 = self.inventory_snapshot_sha256.as_ref()?;
+        if !state.position_confirmed || state.clock_ns > endpoint_ns || !snapshot.covers(endpoint_ns)
+            || state.config.mandate.expires_ns != Some(snapshot.expires_ns)
+            || *snapshot_sha256 != snapshot.sha256().ok()?
+        {
+            return None;
+        }
+        let remaining = snapshot.expires_ns.checked_sub(endpoint_ns)?;
+        let basis = origin.accounting_basis?;
+        let lot = basis.lot_atoms;
+        if Some(basis) != AttemptAccountingBasis::capture(state) || lot <= 0
+            || origin.position_atoms % lot != 0 || state.ledger.position % lot != 0
+        {
+            return None;
+        }
+        let delta = snapshot.inventory_values.same_time_difference(
+            origin.position_atoms / lot, state.ledger.position / lot, remaining as f64 / 1e9,
+        ).ok()?;
+        Some(AttemptInventoryReference {
+            snapshot_sha256: snapshot_sha256.clone(), inventory_value_delta: delta,
+        })
+    }
+
     fn command_geometry(&self, units: &mm_core::rules::Units) -> Option<CommandGeometry> {
         use mm_core::joint::control::Action;
         let touch = self.external_touch.as_ref()?;
@@ -1367,9 +2240,63 @@ struct PendingPublicAttempt {
     deadline_ns: u64,
     origin: AttemptOrigin,
     intervening_cut: bool,
+    mark_path: Option<AttemptMarkPath>,
     first_execution: Option<AttemptExecution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     following_executions: Vec<AttemptExecution>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptMarkPath {
+    price_atoms: i64,
+    receive_ns: u64,
+    epoch: u64,
+    connection: Option<u32>,
+    variation_atoms2: u128,
+}
+
+impl AttemptMarkPath {
+    fn current(state: &State) -> Option<(&mm_core::facts::OfficialMark, &mm_core::input::PublicObservation)> {
+        let mark = state.official_mark.as_ref()?;
+        let cursor = state.public_sources.get(mm_core::input::PublicStream::Mark.source())?;
+        let source = cursor.last.as_ref()?;
+        (!cursor.identified_gap() && !source.historical && mark.price_atoms > 0
+            && cursor.last_receive_ns == mark.receive_ns
+            && source.sampled_receive_ns == Some(mark.receive_ns)).then_some((mark, source))
+    }
+
+    fn start(state: &State, attempted_ns: u64, maximum_age_ns: u64) -> Option<Self> {
+        let (mark, source) = Self::current(state)?;
+        (attempted_ns.checked_sub(mark.receive_ns)? <= maximum_age_ns).then_some(Self {
+            price_atoms: mark.price_atoms,
+            receive_ns: mark.receive_ns,
+            epoch: source.epoch,
+            connection: source.connection,
+            variation_atoms2: 0,
+        })
+    }
+
+    fn advance(
+        &mut self, state: &State, committed_mark: bool, clock_ns: u64, maximum_age_ns: u64,
+    ) -> Option<u128> {
+        let (mark, source) = Self::current(state)?;
+        if source.epoch != self.epoch || source.connection != self.connection {
+            return None;
+        }
+        if committed_mark {
+            if mark.receive_ns.checked_sub(self.receive_ns)? > maximum_age_ns {
+                return None;
+            }
+            let change = (i128::from(mark.price_atoms) - i128::from(self.price_atoms)).unsigned_abs();
+            self.variation_atoms2 = self.variation_atoms2.checked_add(change.checked_mul(change)?)?;
+            self.price_atoms = mark.price_atoms;
+            self.receive_ns = mark.receive_ns;
+        } else if mark.price_atoms != self.price_atoms || mark.receive_ns != self.receive_ns {
+            return None;
+        }
+        (clock_ns.checked_sub(self.receive_ns)? <= maximum_age_ns).then_some(self.variation_atoms2)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1432,9 +2359,6 @@ impl AttemptExecution {
         if new.generation != old.generation {
             return None;
         }
-        let capacity = MAX_COMMAND_EXECUTIONS.checked_sub(
-            pending.following_executions.len() + usize::from(pending.first_execution.is_some()),
-        )?;
         let mut trades = Vec::new();
         let mut seen = BTreeSet::new();
         let mut filled = 0i64;
@@ -1447,9 +2371,6 @@ impl AttemptExecution {
                 return None;
             }
             if seen.insert(trade.id) {
-                if trades.len() == capacity {
-                    return None;
-                }
                 filled = filled.checked_add(trade.quantity)?;
                 position = position.checked_add(trade.side.checked_mul(trade.quantity)?)?;
                 trades.push(trade);
@@ -1600,6 +2521,37 @@ struct AttemptPublicEvidence {
     censored: u64,
     locally_not_sent: u64,
     regime: u64,
+    #[serde(default)]
+    capacity: AttemptEvidenceCapacity,
+}
+
+#[derive(Default, Clone, Copy, Serialize)]
+struct AttemptMarkObservations {
+    covered: u64,
+    uncovered: u64,
+    observed_ticks_squared: f64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptEvidenceCapacity {
+    evicted_samples: u64,
+    dropped_pending_attempts: u64,
+    dropped_result_pairs: u64,
+    latest_truncated_attempt_ns: Option<u64>,
+}
+
+impl AttemptEvidenceCapacity {
+    fn truncate(&mut self, attempted_ns: u64) {
+        let latest = self.latest_truncated_attempt_ns.get_or_insert(attempted_ns);
+        *latest = (*latest).max(attempted_ns);
+    }
+
+    fn covers(&self, now_ns: u64, age_ns: u64) -> bool {
+        self.latest_truncated_attempt_ns.is_none_or(|attempted_ns| {
+            now_ns.checked_sub(attempted_ns).is_some_and(|age| age >= age_ns)
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1611,15 +2563,26 @@ struct AttemptEvidenceWindow<'a> {
     minimum_effect_samples: u64,
 }
 
+struct SettledCommandFill {
+    lots: i64,
+    terminal: bool,
+    amended_generation: bool,
+    prior_generation_lots: Option<i64>,
+}
+
 impl AttemptPublicSample {
-    fn review_mark_change_atoms(&self, maximum_age_ns: u64) -> Option<i64> {
+    fn review_mark_atoms(&self, maximum_age_ns: u64) -> Option<i64> {
         let mark = self.review_mark.as_ref()?;
         let endpoint_ns = self.attempted_ns.checked_add(self.delay_ns)?;
         let age_ns = endpoint_ns.checked_sub(mark.receive_ns)?;
         if endpoint_ns > self.review_deadline_ns || age_ns > maximum_age_ns {
             return None;
         }
-        mark.price_atoms.checked_sub(self.origin.mark_atoms?)
+        Some(mark.price_atoms)
+    }
+
+    fn review_mark_change_atoms(&self, maximum_age_ns: u64) -> Option<i64> {
+        self.review_mark_atoms(maximum_age_ns)?.checked_sub(self.origin.mark_atoms?)
     }
 
     fn observed_fill_mark(&self, lots: i64, units: &mm_core::rules::Units, maximum_age_ns: u64) -> Option<f64> {
@@ -1643,18 +2606,52 @@ impl AttemptPublicSample {
         contract: &mm_core::contracts::Contract, fees: &mm_core::contracts::FeeSchedule,
         maximum_mark_age_ns: u64,
     ) -> Option<CommandFillShape> {
+        let SettledCommandFill { lots, terminal, amended_generation, prior_generation_lots } =
+            self.settled_fill_quantity(key, units)?;
+        let origin_mark = self.origin.mark_atoms?;
+        if self.origin.external_touch.as_ref()?.mark_ticks != origin_mark.checked_div(units.tick)?
+            || !fees.usable_at(self.attempted_ns / 1_000_000)
+        {
+            return None;
+        }
+        let scale = 10_i128.checked_pow(u32::from(18_u8.checked_sub(contract.money_decimals)?))?;
+        let denominator = mm_core::contracts::FEE_RATE_DENOMINATOR;
+        let quantum = 10_i128.checked_pow(u32::from(18_u8.checked_sub(fees.rounding_scale)?))?;
+        let max_fee_error = quantum.checked_mul(denominator)? as u128;
+        for execution in self.first_execution.iter().chain(&self.following_executions) {
+            if execution.net_edge_18.is_none()
+                || execution.mark_before_atoms.is_none()
+                || execution.mark_before_atoms != execution.mark_after_atoms
+                || !fees.usable_at(execution.received_ns / 1_000_000)
+            {
+                return None;
+            }
+            let trade = &execution.trade;
+            let fee = trade.fee?.checked_mul(scale)?.checked_add(trade.fee_residual)?;
+            let notional = contract.notional(trade.price, trade.quantity).ok()?.checked_mul(scale)?;
+            let fee_error = fee.checked_mul(denominator)?
+                .checked_sub(notional.checked_mul(i128::from(fees.maker_fee_millibp))?)?;
+            if fee_error.unsigned_abs() > max_fee_error {
+                return None;
+            }
+        }
+        let mark_direction = self.review_mark_change_atoms(maximum_mark_age_ns)?.signum() as i8;
+        Some(CommandFillShape { lots, terminal, amended_generation, prior_generation_lots, mark_direction })
+    }
+
+    fn settled_fill_quantity(
+        &self, key: CommandEffectKey, units: &mm_core::rules::Units,
+    ) -> Option<SettledCommandFill> {
         use mm_core::engine::ReceiptOutcome;
         use mm_core::joint::control::Action;
         units.validate().ok()?;
         let fill = self.first_execution.as_ref()?;
         let result = self.matched_result.as_ref()?;
-        let touch = self.origin.external_touch.as_ref()?;
         let (cut_lower, cut_upper) = self.event_delay_bounds_ns?;
         if cut_lower > cut_upper || cut_upper > self.review_deadline_ns.checked_sub(self.attempted_ns)? {
             return None;
         }
         let cutoff = self.attempted_ns.checked_add(cut_lower.min(self.delay_ns))?;
-        let origin_mark = self.origin.mark_atoms?;
         let last = self.following_executions.last().unwrap_or(fill);
         let amended_generation = matches!(&self.origin.action, Action::Amend { key, new_generation, .. }
             if last.order.id == key.id && last.order.generation == *new_generation && *new_generation > key.generation);
@@ -1675,8 +2672,6 @@ impl AttemptPublicSample {
             && last.settled_result == Some(result.outcome);
         if self.intervening_cut || !(earlier_quote_result || (same_frame_result && !amended_generation))
             || result.commit_delay_ns >= cut_lower
-            || touch.mark_ticks != origin_mark.checked_div(units.tick)?
-            || !fees.usable_at(self.attempted_ns / 1_000_000)
         {
             return None;
         }
@@ -1694,10 +2689,6 @@ impl AttemptPublicSample {
                 self.origin.previous_order.as_ref()?.price_atoms,
             _ => return None,
         };
-        let scale = 10_i128.checked_pow(u32::from(18_u8.checked_sub(contract.money_decimals)?))?;
-        let denominator = mm_core::contracts::FEE_RATE_DENOMINATOR;
-        let quantum = 10_i128.checked_pow(u32::from(18_u8.checked_sub(fees.rounding_scale)?))?;
-        let max_fee_error = quantum.checked_mul(denominator)? as u128;
         let mut lots = 0i64;
         let mut previous: Option<&AttemptExecution> = None;
         let mut prior_generation_lots = None;
@@ -1726,12 +2717,9 @@ impl AttemptPublicSample {
                 }
                 (quote, price, fill_start_ns, cutoff)
             };
-            if !execution.isolated_cut || execution.net_edge_18.is_none()
+            if !execution.isolated_cut || trade.maker != Some(true)
                 || execution.through.sequence >= self.event_through.sequence
                 || execution.received_ns >= cutoff || !execution.occurred_during(start, end)
-                || execution.mark_before_atoms.is_none()
-                || execution.mark_before_atoms != execution.mark_after_atoms
-                || !fees.usable_at(execution.received_ns / 1_000_000)
                 || trade.price != execution_price || trade.side != i64::from(execution_quote.side)
                 || trade.quantity <= 0 || trade.quantity % units.lot != 0
                 || previous.is_some_and(|prior| {
@@ -1755,24 +2743,48 @@ impl AttemptPublicSample {
             {
                 return None;
             }
-            let fee = trade.fee?.checked_mul(scale)?.checked_add(trade.fee_residual)?;
-            let notional = contract.notional(execution_price, trade.quantity).ok()?.checked_mul(scale)?;
-            let fee_error = fee.checked_mul(denominator)?
-                .checked_sub(notional.checked_mul(i128::from(fees.maker_fee_millibp))?)?;
-            if fee_error.unsigned_abs() > max_fee_error {
-                return None;
-            }
             previous = Some(execution);
         }
         let terminal = previous?.successor_terminal;
-        if !terminal && key.operation == CommandOperation::Cancel && result.outcome == ReceiptOutcome::Accepted {
+        if !terminal {
+            // Another fill may already have occurred and arrive after the
+            // cut. The observed prefix proves presence, not final quantity.
             return None;
         }
-        // Self-financing wealth at the review cut depends on final inventory,
-        // execution prices and fees. Intermediate Mark updates telescope into
-        // that endpoint repricing, so each isolated fill may have its own Mark.
-        let mark_direction = self.review_mark_change_atoms(maximum_mark_age_ns)?.signum() as i8;
-        Some(CommandFillShape { lots, terminal, amended_generation, prior_generation_lots, mark_direction })
+        Some(SettledCommandFill { lots, terminal, amended_generation, prior_generation_lots })
+    }
+
+    /// Realized contribution of the target order's fills to wealth at
+    /// the forecast's common review cut, in 10^-18 settlement units.
+    fn realized_fill_edge(
+        &self, lots: i64, contract: &mm_core::contracts::Contract, maximum_mark_age_ns: u64,
+    ) -> Option<CommandFillEdge> {
+        if lots == 0 {
+            return Some(CommandFillEdge::default());
+        }
+        let origin = self.origin.mark_atoms?;
+        let endpoint = self.review_mark_atoms(maximum_mark_age_ns)?;
+        let scale = 10_i128.checked_pow(u32::from(mm_core::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)?))?;
+        let multiplier = contract.notional_multiplier().ok()?.checked_mul(scale)?;
+        let mut edge = CommandFillEdge::default();
+        let mut quantity = 0_i64;
+        for execution in self.first_execution.iter().chain(&self.following_executions) {
+            let trade = &execution.trade;
+            quantity = quantity.checked_add(trade.quantity)?;
+            let signed_value_per_atom = i128::from(trade.side)
+                .checked_mul(i128::from(trade.quantity))?.checked_mul(multiplier)?;
+            edge.spread_18 = edge.spread_18.checked_add(
+                (i128::from(origin) - i128::from(trade.price)).checked_mul(signed_value_per_atom)?)?;
+            edge.mark_move_18 = edge.mark_move_18.checked_add(
+                (i128::from(endpoint) - i128::from(origin)).checked_mul(signed_value_per_atom)?)?;
+            edge.fees_18 = edge.fees_18.checked_add(
+                trade.fee?.checked_mul(scale)?.checked_add(trade.fee_residual)?)?;
+        }
+        if quantity != lots.checked_mul(contract.units().lot)? {
+            return None;
+        }
+        edge.net_18 = edge.spread_18.checked_add(edge.mark_move_18)?.checked_sub(edge.fees_18)?;
+        Some(edge)
     }
 
     fn stratum(&self, units: &mm_core::rules::Units) -> Option<CommandEffectKey> {
@@ -1817,35 +2829,49 @@ impl AttemptPublicSample {
             })
     }
 
-    /// First committed decision input after the attempt. A late result says
-    /// nothing about physical execution before the public cut.
-    fn outcome_index(&self, operation: CommandOperation) -> usize {
-        use mm_core::engine::ReceiptOutcome;
+    fn zero_fill_category(&self) -> Option<usize> {
+        use mm_core::{engine::ReceiptOutcome, joint::control::Action};
+        if self.intervening_cut || self.first_execution.is_some() {
+            return None;
+        }
+        let (lower, _) = self.event_delay_bounds_ns?;
+        if self.matched_result.as_ref()?.commit_delay_ns >= lower {
+            return None;
+        }
+        // Only a clean terminal receipt closes the fill count at this cut.
+        match (&self.origin.action, self.confirmed_ordering()?) {
+            (Action::Cancel { .. }, ReceiptOutcome::Accepted) => Some(0),
+            (Action::Post { .. }, ReceiptOutcome::Rejected) => Some(1),
+            (Action::Amend { .. }, ReceiptOutcome::AmendCancelled) => Some(2),
+            _ => None,
+        }
+    }
+
+    fn positive_fill_proven(&self) -> bool {
         if self.intervening_cut {
+            return false;
+        }
+        let Some((cut_lower, cut_upper)) = self.event_delay_bounds_ns else { return false };
+        let Some(duration) = self.review_deadline_ns.checked_sub(self.attempted_ns) else { return false };
+        if cut_lower > cut_upper || cut_upper > duration {
+            return false;
+        }
+        let Some(cutoff) = self.attempted_ns.checked_add(cut_lower.min(self.delay_ns)) else { return false };
+        self.first_execution.as_ref().is_some_and(|execution| {
+            execution.through.sequence < self.event_through.sequence
+                && execution.trade.maker == Some(true)
+                && execution.occurred_during(self.attempted_ns, cutoff)
+        })
+    }
+
+    fn effect_without_settled_fill(&self) -> usize {
+        if self.intervening_cut || self.first_execution.is_some() {
             return 4;
         }
-        let Some(result) = self.matched_result.as_ref() else {
-            return 3;
-        };
-        if result.through.sequence > self.event_through.sequence {
+        if self.matched_result.as_ref().is_none_or(|result| result.through.sequence > self.event_through.sequence) {
             return 3;
         }
-        let Some(outcome) = self.confirmed_ordering() else {
-            // A result was committed before the cut, but its outcome cannot
-            // be assigned to the physical event ordering with current evidence.
-            return 4;
-        };
-        match outcome {
-            ReceiptOutcome::Accepted if operation == CommandOperation::Post
-                && result.effect_delay_ns.zip(self.event_delay_bounds_ns)
-                    .is_some_and(|([lower, upper], (cut_lower, _))| lower <= upper
-                        && cut_lower.saturating_sub(upper) >= TIMED_POST_MINIMUM_AGE_NS)
-                => 5,
-            ReceiptOutcome::Accepted => 0,
-            ReceiptOutcome::Rejected => 1,
-            ReceiptOutcome::AmendCancelled if operation == CommandOperation::Amend => 2,
-            ReceiptOutcome::AmendCancelled => 4,
-        }
+        self.zero_fill_category().unwrap_or(4)
     }
 }
 
@@ -1853,7 +2879,6 @@ impl AttemptPublicSample {
 fn effect_bounds(
     samples: &[(&AttemptPublicSample, Option<CommandFillShape>)],
     operation: CommandOperation,
-    end_ns: u64,
     cells: usize,
     maximum_fill_lots: i64,
     shapes: &[CommandFillShape],
@@ -1871,7 +2896,9 @@ fn effect_bounds(
     } else {
         fill_categories * std::f64::consts::LN_2
     };
-    let log_categories = (6.0 + fill_categories).ln();
+    // A result outstanding at the cut and an unresolved result are possible
+    // in every stratum. One terminal zero-fill category is operation-specific.
+    let log_categories = (3.0 + fill_categories).ln();
     let larger = log_categories.max(log_selections);
     let log_comparisons = larger + (log_categories.min(log_selections) - larger).exp().ln_1p();
     let margin = (((4.0 * cells as f64 / COVERAGE_MISSES).ln() + log_comparisons) / (2.0 * n)).sqrt();
@@ -1879,14 +2906,15 @@ fn effect_bounds(
     for &(sample, shape) in samples {
         let index = match shape {
             Some(shape) => shapes.binary_search(&shape).map_or(4, |index| 6 + index),
-            None if sample.first_execution.is_some() => 4,
-            None => sample.outcome_index(operation),
+            None => sample.effect_without_settled_fill(),
         };
         counts[index] += 1;
     }
     let marginal: Vec<_> = counts.into_iter().enumerate().map(|(index, count)| {
-        if (index == 2 && operation != CommandOperation::Amend)
-            || (index == 5 && (operation != CommandOperation::Post || end_ns < TIMED_POST_MINIMUM_AGE_NS))
+        if (index == 0 && operation != CommandOperation::Cancel)
+            || (index == 1 && operation != CommandOperation::Post)
+            || (index == 2 && operation != CommandOperation::Amend)
+            || index == 5
         {
             return Interval::point(0.0);
         }
@@ -1907,10 +2935,43 @@ fn effect_bounds(
 }
 
 impl AttemptPublicEvidence {
+    fn mark_observations(&self, tick_atoms: i64) -> [[[AttemptMarkObservations; 4]; 3]; 5] {
+        let mut counts = [[[AttemptMarkObservations::default(); 4]; 3]; 5];
+        let tick_atoms = tick_atoms as f64;
+        for sample in &self.samples {
+            let event = match &sample.public_event {
+                AttemptPublicEvent::Trade(_) => 0,
+                AttemptPublicEvent::Touch { .. } => 1,
+                AttemptPublicEvent::CoincidentTradeAndTouch => 2,
+                AttemptPublicEvent::ReviewDeadline => 3,
+                AttemptPublicEvent::CoverageInterrupted => 4,
+            };
+            let result = match sample.confirmed_ordering() {
+                Some(mm_core::engine::ReceiptOutcome::Accepted) => 0,
+                Some(mm_core::engine::ReceiptOutcome::Rejected) => 1,
+                Some(mm_core::engine::ReceiptOutcome::AmendCancelled) => 2,
+                _ => 3,
+            };
+            if let Some(operation) = counts[event].get_mut(usize::from(sample.operation)) {
+                let cell = &mut operation[result];
+                if let Some(atoms2) = sample.review_mark_variation_atoms2.filter(|_| tick_atoms > 0.0) {
+                    cell.covered += 1;
+                    cell.observed_ticks_squared += atoms2 as f64 / tick_atoms.powi(2);
+                } else {
+                    cell.uncovered += 1;
+                }
+            }
+        }
+        counts
+    }
+
     fn qualify(
         &self, window: AttemptEvidenceWindow<'_>, market: &MarketLaw, support: &MarketSupport,
         expires_ns: u64, contract: &mm_core::contracts::Contract,
     ) -> Option<ExecutionQualification> {
+        if !self.capacity.covers(window.now_ns, window.age_ns) {
+            return None;
+        }
         let mut groups = BTreeMap::<CommandEffectKey, Vec<&AttemptPublicSample>>::new();
         for sample in &self.samples {
             if sample.regime != self.regime
@@ -1970,8 +3031,8 @@ impl AttemptPublicEvidence {
             shapes.dedup();
             let maximum_fill_lots = stratum.geometry.previous.iter().chain(&stratum.geometry.requested)
                 .try_fold(0i64, |lots, quote| lots.checked_add(quote.remaining_lots))?;
-            let prediction = effect_bounds(&train, stratum.operation, stratum.end_ns, cells, maximum_fill_lots, &shapes).ok()?;
-            let observed = effect_bounds(&score, stratum.operation, stratum.end_ns, cells, maximum_fill_lots, &shapes).ok()?;
+            let prediction = effect_bounds(&train, stratum.operation, cells, maximum_fill_lots, &shapes).ok()?;
+            let observed = effect_bounds(&score, stratum.operation, cells, maximum_fill_lots, &shapes).ok()?;
             if prediction.iter().zip(observed).any(|(predicted, actual)| {
                 predicted.upper < actual.lower || actual.upper < predicted.lower
             }) {
@@ -2016,6 +3077,7 @@ impl AttemptPublicEvidence {
             first_scored_attempt: first_scored_attempt?,
             scored_through: scored_through?,
             command_effects,
+            command_evidence_version: Some(mm_core::control::model::COMMAND_EVIDENCE_VERSION),
         })
     }
 
@@ -2054,6 +3116,7 @@ impl AttemptPublicEvidence {
                 AttemptPublicEvent::Touch { .. } => 1,
                 AttemptPublicEvent::CoincidentTradeAndTouch => 2,
                 AttemptPublicEvent::ReviewDeadline => 3,
+                AttemptPublicEvent::CoverageInterrupted => continue,
             };
             let operation = usize::from(sample.operation);
             if let Some(operation_counts) = counts[event].get_mut(operation) {
@@ -2073,7 +3136,10 @@ impl AttemptPublicEvidence {
         (counts, minimum_met)
     }
 
-    fn observe(&mut self, sequence: u64, hash: [u8; 32], before: &State, event: &Event, after: &State) {
+    fn observe(
+        &mut self, sequence: u64, hash: [u8; 32], previous: Option<(u64, [u8; 32])>,
+        before: &State, event: &Event, after: &State,
+    ) {
         use mm_core::{engine::CommandStatus, input::{Fact, PublicStream}, joint::control::Action};
         if let Event::Receipt(receipt) = event
             && receipt.outcome == mm_core::engine::ReceiptOutcome::Rejected
@@ -2097,20 +3163,50 @@ impl AttemptPublicEvidence {
         };
         let discontinuity = matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
         let watermark = || Watermark { sequence, chain_sha256: mm_core::journal::hex(&hash) };
+        let predecessor = || previous.filter(|(prior, _)| prior.checked_add(1) == Some(sequence))
+            .map(|(sequence, hash)| Watermark { sequence, chain_sha256: mm_core::journal::hex(&hash) });
         if discontinuity || gap(after) {
             if discontinuity || !gap(before) {
                 self.regime = self.regime.saturating_add(1);
             }
             self.censored = self.censored.saturating_add(self.pending.len() as u64);
-            self.pending.clear();
+            for (command_id, pending) in std::mem::take(&mut self.pending) {
+                if pending.origin.command_fill_forecast.is_none() && pending.origin.economic_forecast.is_none() {
+                    continue;
+                }
+                let through = watermark();
+                retain_attempt_public_sample(&mut self.samples, &mut self.capacity, AttemptPublicSample {
+                    command_id,
+                    operation: pending.operation,
+                    attempted_ns: pending.attempted_ns,
+                    review_deadline_ns: pending.deadline_ns,
+                    regime: self.regime,
+                    delay_ns: after.clock_ns.min(pending.deadline_ns).saturating_sub(pending.attempted_ns),
+                    public_event: AttemptPublicEvent::CoverageInterrupted,
+                    event_delay_bounds_ns: None,
+                    review_mark: None,
+                    review_mark_variation_atoms2: None,
+                    matched_result: self.results_before_event.remove(&command_id),
+                    first_execution: pending.first_execution,
+                    following_executions: pending.following_executions,
+                    intervening_cut: true,
+                    origin: pending.origin,
+                    event_through: through.clone(),
+                    retained_through: through,
+                    review_portfolio: None,
+                    review_inventory_reference: None,
+                });
+            }
             self.results_before_event.clear();
             for (_, (_, _, mut sample)) in std::mem::take(&mut self.awaiting_result) {
                 sample.retained_through = watermark();
-                retain_attempt_public_sample(&mut self.samples, sample);
+                retain_attempt_public_sample(&mut self.samples, &mut self.capacity, sample);
             }
             return;
         }
+        let maximum_mark_age_ns = after.config.price_band_gate.maximum_mark_age_ms.saturating_mul(1_000_000);
         let samples = &mut self.samples;
+        let capacity = &mut self.capacity;
         let observed = match event {
             Event::ReceiptObserved { receipt, .. } => Some(receipt.command_id),
             _ => None,
@@ -2189,7 +3285,7 @@ impl AttemptPublicEvidence {
                 return true;
             }
             sample.retained_through = watermark();
-            retain_attempt_public_sample(samples, sample.clone());
+            retain_attempt_public_sample(samples, capacity, sample.clone());
             false
         });
         if let Event::Attempt { command_id, now_ns, .. } = event
@@ -2258,15 +3354,32 @@ impl AttemptPublicEvidence {
             };
             if self.pending.len() >= MAX_FILL_OUTCOMES {
                 self.censored = self.censored.saturating_add(1);
+                capacity.dropped_pending_attempts = capacity.dropped_pending_attempts.saturating_add(1);
+                capacity.truncate(*now_ns);
                 return;
             }
-            let command_fill_forecast = (|| {
+            let evaluated = (|| {
                 let record = before.last_decision.as_ref()?;
                 let certificate = intent.decision_certificate.as_ref()?;
-                if record.certificate.as_ref() != Some(certificate) {
+                if record.certificate.as_ref() != Some(certificate)
+                    || record.plan.commands.as_slice() != std::slice::from_ref(&intent.command)
+                {
                     return None;
                 }
-                record.decision.chosen()?.command_fill_forecast
+                record.decision.chosen()
+            })();
+            let command_fill_forecast = evaluated.and_then(|chosen| chosen.command_fill_forecast);
+            let economic_forecast = (|| {
+                let chosen = evaluated?;
+                let certificate = intent.decision_certificate.as_ref()?;
+                let model = before.model.as_ref()?;
+                if certificate.identification || certificate.model_sha256 != model.sha256().ok()? {
+                    return None;
+                }
+                Some(AttemptEconomicForecast {
+                    score: chosen.score,
+                    maximum_mark_age_ns: model.support.maximum_market_age_ns,
+                })
             })();
             self.pending.insert(*command_id, PendingPublicAttempt {
                 operation,
@@ -2279,6 +3392,8 @@ impl AttemptPublicEvidence {
                     || before.official_mark.as_ref().is_some_and(|mark| mark.receive_ns > decision_ns)
                     || before.last_reference_ticker.as_ref().is_some_and(|ticker| ticker.receive_ns > decision_ns)
                     || before.health.as_ref().is_some_and(|health| health.observed_ns > decision_ns),
+                mark_path: predecessor()
+                    .and_then(|_| AttemptMarkPath::start(before, *now_ns, maximum_mark_age_ns)),
                 origin: AttemptOrigin {
                     through: watermark(),
                     action: intent.command.action.clone(),
@@ -2286,10 +3401,16 @@ impl AttemptPublicEvidence {
                     concurrent_orders_sha256,
                     certificate: intent.decision_certificate.clone(),
                     command_fill_forecast,
+                    economic_forecast,
                     market_parameters_sha256: before.model.as_ref().map(|model| model.market.parameters_sha256.clone()),
                     ticker: ticker.clone(),
                     mark_atoms: before.official_mark.as_ref().map(|mark| mark.price_atoms),
                     external_touch,
+                    portfolio: predecessor().and_then(|cut| AttemptPortfolioCut::capture(before, cut, *now_ns, *command_id)),
+                    inventory_snapshot_sha256: before.control.as_ref()
+                        .filter(|snapshot| before.position_confirmed && snapshot.covers(*now_ns)
+                            && before.config.mandate.expires_ns == Some(snapshot.expires_ns))
+                        .and_then(|snapshot| snapshot.sha256().ok()),
                 },
             });
             return;
@@ -2360,8 +3481,28 @@ impl AttemptPublicEvidence {
         let regime = self.regime;
         let awaiting_result = &mut self.awaiting_result;
         let results_before_event = &mut self.results_before_event;
+        let committed_mark = matches!(event, Event::EvidenceApplied { frame, .. }
+            if frame.source == PublicStream::Mark.source()
+                && frame.facts.iter().any(|fact| matches!(fact, Fact::OfficialMark(_)))
+                && before.public_sources.get(PublicStream::Mark.source()).map(|source| &source.accepted_sha256)
+                    != after.public_sources.get(PublicStream::Mark.source()).map(|source| &source.accepted_sha256));
+        let contiguous = predecessor().is_some();
         self.pending.retain(|&command_id, pending| {
             let PendingPublicAttempt { operation, attempted_ns: attempted, deadline_ns: deadline, .. } = *pending;
+            let review_mark_variation_atoms2 = if contiguous {
+                pending.mark_path.as_mut().and_then(|path| {
+                    if clock >= deadline {
+                        path.advance(before, false, deadline, maximum_mark_age_ns)
+                    } else {
+                        path.advance(after, committed_mark, clock, maximum_mark_age_ns)
+                    }
+                })
+            } else {
+                None
+            };
+            if review_mark_variation_atoms2.is_none() {
+                pending.mark_path = None;
+            }
             let had_execution = pending.first_execution.is_some();
             let had_result = results_before_event.contains_key(&command_id);
             let mut recorded_execution = false;
@@ -2425,7 +3566,15 @@ impl AttemptPublicEvidence {
                     result.effect_delay_ns = Some([lower, upper]);
                 }
             }
-            if !recorded_execution && !observed_amend_switch && (had_execution || had_result)
+            use mm_core::joint::control::Action;
+            let target_fill = match &pending.origin.action {
+                Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => {
+                    let filled = |state: &State| state.orders.get(&key.id).map_or(0, |order| order.order.filled);
+                    filled(before) != filled(after)
+                }
+                Action::Reduce { .. } => false,
+            };
+            if !recorded_execution && !observed_amend_switch && (had_execution || had_result || target_fill)
                 && (before.orders != after.orders
                     || before.ledger.position != after.ledger.position
                     || before.ledger.trade_count() != after.ledger.trade_count()
@@ -2440,7 +3589,7 @@ impl AttemptPublicEvidence {
                 let review_mark = before.official_mark.as_ref()
                     .filter(|mark| mark.receive_ns <= deadline)
                     .cloned();
-                retain_attempt_public_sample(samples, AttemptPublicSample {
+                retain_attempt_public_sample(samples, capacity, AttemptPublicSample {
                     command_id,
                     operation,
                     attempted_ns: attempted,
@@ -2450,6 +3599,7 @@ impl AttemptPublicEvidence {
                     public_event: AttemptPublicEvent::ReviewDeadline,
                     event_delay_bounds_ns: Some((delay_ns, delay_ns)),
                     review_mark,
+                    review_mark_variation_atoms2,
                     matched_result: results_before_event.remove(&command_id),
                     first_execution: pending.first_execution.take(),
                     following_executions: std::mem::take(&mut pending.following_executions),
@@ -2457,6 +3607,8 @@ impl AttemptPublicEvidence {
                     origin: pending.origin.clone(),
                     event_through: watermark(),
                     retained_through: watermark(),
+                    review_portfolio: predecessor().and_then(|cut| AttemptPortfolioCut::capture(before, cut, deadline, command_id)),
+                    review_inventory_reference: pending.origin.review_inventory_reference(before, deadline),
                 });
                 return false;
             }
@@ -2490,6 +3642,7 @@ impl AttemptPublicEvidence {
                 review_mark: after.official_mark.as_ref()
                     .filter(|mark| mark.receive_ns <= clock)
                     .cloned(),
+                review_mark_variation_atoms2,
                 matched_result: results_before_event.remove(&command_id),
                 first_execution: pending.first_execution.take(),
                 following_executions: std::mem::take(&mut pending.following_executions),
@@ -2497,15 +3650,20 @@ impl AttemptPublicEvidence {
                 origin: pending.origin.clone(),
                 event_through: watermark(),
                 retained_through: watermark(),
+                review_portfolio: AttemptPortfolioCut::capture(after, watermark(), clock, command_id),
+                review_inventory_reference: pending.origin.review_inventory_reference(after, clock),
             };
             if sample.matched_result.is_none()
                 && matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
-                && awaiting_result.len() < MAX_FILL_OUTCOMES
             {
-                awaiting_result.insert(command_id, (attempted, deadline, sample));
-            } else {
-                retain_attempt_public_sample(samples, sample);
+                if awaiting_result.len() < MAX_FILL_OUTCOMES {
+                    awaiting_result.insert(command_id, (attempted, deadline, sample));
+                    return false;
+                }
+                capacity.dropped_result_pairs = capacity.dropped_result_pairs.saturating_add(1);
+                capacity.truncate(attempted);
             }
+            retain_attempt_public_sample(samples, capacity, sample);
             false
         });
     }
@@ -2599,9 +3757,16 @@ fn clean_command_cut(
     }
 }
 
-fn retain_attempt_public_sample(samples: &mut VecDeque<AttemptPublicSample>, sample: AttemptPublicSample) {
-    if samples.len() >= MAX_FILL_OUTCOMES {
-        samples.pop_front();
+fn retain_attempt_public_sample(
+    samples: &mut VecDeque<AttemptPublicSample>,
+    capacity: &mut AttemptEvidenceCapacity,
+    sample: AttemptPublicSample,
+) {
+    while samples.len() >= MAX_FILL_OUTCOMES {
+        if let Some(evicted) = samples.pop_front() {
+            capacity.evicted_samples = capacity.evicted_samples.saturating_add(1);
+            capacity.truncate(evicted.attempted_ns);
+        }
     }
     samples.push_back(sample);
 }
@@ -2623,13 +3788,19 @@ struct LearnerState {
     wal_position: Option<mm_core::journal::ReadPosition>,
     statistics: MarketStatistics,
     execution: ExecutionStatistics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_request_wal_sequence: Option<u64>,
     pending_markouts: Vec<mm_core::learning::PendingMarkout>,
+    #[serde(skip)]
+    markout_schedule: Option<mm_core::learning::MarkoutSchedule>,
     fill_learning: fill_learning::FillLearning,
     attempt_public_evidence: AttemptPublicEvidence,
     windows: OperatingWindows,
     inventory_exits: InventoryExitStatistics,
     #[serde(deserialize_with = "Option::deserialize")]
     terminal_disposal: Option<TerminalDisposalObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_zero_time_observation: Option<ZeroTimeObservation>,
     constraints: Option<OperatingConstraints>,
     published: Option<PublishedIdentity>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -2644,17 +3815,53 @@ impl LearnerState {
                 "control learner checkpoint lacks the request budget readiness of its state",
             )?;
             restore_replay_request_readiness(Arc::make_mut(state), readiness);
+            if let Some(record) = current.terminal_disposal.as_mut() {
+                let matches_authorization = record.matches_authorization(state);
+                if !matches_authorization {
+                    record.interrupted = true;
+                    record.disposal_request_attempts = None;
+                    record.cutoff.get_or_insert(TerminalCutoff::Censored);
+                }
+                if let Some(reductions) = record.reductions.as_mut() {
+                    // A checkpoint that stopped at the cutoff cannot date any
+                    // outcomes already committed before its saved WAL cut.
+                    reductions.interrupted |= record.interrupted
+                        || (reductions.unresolved_at_cutoff.is_some() && reductions.late.is_none());
+                }
+            }
         }
         Ok(current)
     }
-    fn save(&mut self, directory: &Path, contract: &str) -> Result<()> {
+    fn save(&mut self, directory: &Path, contract: &str, publication: Option<&Publication>) -> Result<()> {
         self.requests_ready = self.position.as_ref().map(|(_, _, state)| replay_request_readiness(state));
         evidence_checkpoint::publish_state(directory, CHECKPOINT, contract, self)?;
         let bookmark = self
             .position
             .as_ref()
             .and_then(|(sequence, hash, _)| Some((*sequence, *hash, self.wal_position?)));
-        acknowledge(directory, contract, bookmark, None)
+        let floor = self.position.as_ref().and_then(|(_, _, state)| {
+            let mandate = &state.config.mandate;
+            let age_ns = mandate.identification.as_ref().map(|scope| scope.evidence_window_ns)
+                .or_else(|| mandate.operating.as_ref().map(|scope| (scope.evidence_window_seconds * 1e9) as u64));
+            let recent = age_ns.and_then(|age_ns| {
+                let attempts = &self.attempt_public_evidence;
+                let within_window = |at| state.clock_ns.checked_sub(at).is_some_and(|age| age < age_ns);
+                let samples = attempts.samples.iter().chain(
+                    attempts.awaiting_result.values().map(|(_, _, sample)| sample),
+                ).filter(|sample| sample.regime == attempts.regime && within_window(sample.attempted_ns))
+                    .map(|sample| sample.origin.through.sequence);
+                samples.chain(attempts.pending.values().filter(|pending| within_window(pending.attempted_ns))
+                    .map(|pending| pending.origin.through.sequence))
+                    .min().into_iter().chain(self.fill_learning.retention_floor(state.clock_ns, age_ns)).min()
+            });
+            let released = publication.into_iter().flat_map(|publication| {
+                mm_core::engine::model_publication_cuts(&publication.model).into_iter().chain(
+                    publication.snapshot.iter().flat_map(mm_core::engine::snapshot_publication_cuts),
+                )
+            }).filter(|cut| !state.has_installed_publication_cut(cut)).map(|cut| cut.sequence);
+            recent.into_iter().chain(released).min()
+        });
+        acknowledge(directory, contract, bookmark, floor)
     }
     /// Read the committed journal from the last position through `cut`,
     /// feeding every record to the statistics.
@@ -2668,31 +3875,43 @@ impl LearnerState {
     ) -> Result<()> {
         let hash = mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid learner WAL hash")?;
         let position = self.position.take();
+        let mut previous = position.as_ref().map(|(sequence, hash, _)| (*sequence, *hash));
         let mut wal_position = self.wal_position.take();
         let execution = &mut self.execution;
+        let refresh_request_wal_sequence = &mut self.refresh_request_wal_sequence;
         let pending_markouts = &mut self.pending_markouts;
+        let markout_schedule = &mut self.markout_schedule;
+        let maximum_horizon_error_ns = config.public_learning.as_ref()
+            .ok_or("execution learning requires a public policy")?.maximum_market_age_ns;
         let statistics = &mut self.statistics;
         let windows = &mut self.windows;
         let attempt_public_evidence = &mut self.attempt_public_evidence;
         let fill_learning = &mut self.fill_learning;
         let inventory_exits = &mut self.inventory_exits;
         let terminal_disposal = &mut self.terminal_disposal;
+        let latest_zero_time_observation = &mut self.latest_zero_time_observation;
         let constraints = &mut self.constraints;
         let mut failure = None;
         let mut visit = |sequence: u64, hash: [u8; 32], _pos, before: &State, event: &Event, after: &State| -> Result<()> {
             let records = mm_core::learning::execution_increments(
-                before, event, after, pending_markouts,
+                before, event, after, pending_markouts, markout_schedule, maximum_horizon_error_ns,
             );
-            if records.iter().any(|record| record["kind"] == "learning_gap") {
-                return Err(format!("execution learning gap at Core record {sequence}"));
-            }
             for record in &records {
                 execution.consume(record);
             }
-            attempt_public_evidence.observe(sequence, hash, before, event, after);
+            if let Event::Decision { record, .. } = event {
+                *refresh_request_wal_sequence = record.decision.requests_learner_refresh().then_some(sequence);
+            } else if after.last_decision.is_none() {
+                *refresh_request_wal_sequence = None;
+            }
+            attempt_public_evidence.observe(sequence, hash, previous, before, event, after);
             fill_learning.observe(sequence, hash, before, event, after);
             inventory_exits.observe(before, after, event);
-            TerminalDisposalObservation::observe(terminal_disposal, before, after, event);
+            TerminalDisposalObservation::observe(terminal_disposal, sequence, hash, previous, before, after, event);
+            if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
+                *latest_zero_time_observation = Some(observation);
+            }
+            previous = Some((sequence, hash));
             if let Some(law_sha256) = law_sha256 {
                 statistics.observe(law_sha256, before, after, event);
             }
@@ -2960,6 +4179,86 @@ struct RenewalResidualObservation {
     result: Result<mm_core::control::inventory::InventoryRenewalResidual>,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+struct CommandFillEdge {
+    spread_18: i128,
+    mark_move_18: i128,
+    fees_18: i128,
+    net_18: i128,
+}
+
+impl CommandFillEdge {
+    fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            spread_18: self.spread_18.checked_add(other.spread_18)?,
+            mark_move_18: self.mark_move_18.checked_add(other.mark_move_18)?,
+            fees_18: self.fees_18.checked_add(other.fees_18)?,
+            net_18: self.net_18.checked_add(other.net_18)?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct CommandEconomicObservations {
+    forecasts: usize,
+    labelled: usize,
+    economically_positive: usize,
+    totals: Option<CommandFillEdge>,
+    mean_predicted_advantage_per_second: f64,
+    mean_realized_fill_edge_money: f64,
+    #[serde(skip)]
+    squared_prediction: f64,
+    #[serde(skip)]
+    squared_realization: f64,
+    #[serde(skip)]
+    cross_product: f64,
+    predicted_realized_correlation: Option<f64>,
+}
+
+impl Default for CommandEconomicObservations {
+    fn default() -> Self {
+        Self {
+            forecasts: 0, labelled: 0, economically_positive: 0,
+            totals: Some(CommandFillEdge::default()),
+            mean_predicted_advantage_per_second: 0.0, mean_realized_fill_edge_money: 0.0,
+            squared_prediction: 0.0, squared_realization: 0.0, cross_product: 0.0,
+            predicted_realized_correlation: None,
+        }
+    }
+}
+
+impl CommandEconomicObservations {
+    fn observe(&mut self, score: Interval, edge: CommandFillEdge) {
+        let prediction = score.midpoint();
+        let realization = edge.net_18 as f64 * 1e-18;
+        self.labelled += 1;
+        self.economically_positive += usize::from(edge.net_18 > 0);
+        self.totals = self.totals.and_then(|total| total.checked_add(edge));
+        let prediction_delta = prediction - self.mean_predicted_advantage_per_second;
+        let realization_delta = realization - self.mean_realized_fill_edge_money;
+        self.mean_predicted_advantage_per_second += prediction_delta / self.labelled as f64;
+        self.mean_realized_fill_edge_money += realization_delta / self.labelled as f64;
+        self.squared_prediction += prediction_delta * (prediction - self.mean_predicted_advantage_per_second);
+        self.squared_realization += realization_delta * (realization - self.mean_realized_fill_edge_money);
+        self.cross_product += prediction_delta * (realization - self.mean_realized_fill_edge_money);
+        let denominator = self.squared_prediction.sqrt() * self.squared_realization.sqrt();
+        if denominator.is_finite() && denominator > 0.0 {
+            self.predicted_realized_correlation = Some((self.cross_product / denominator).clamp(-1.0, 1.0));
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct CommandFillCalibrationBin {
+    forecasts: usize,
+    exact_labels: usize,
+    positive_labels: usize,
+    prediction_sum: f64,
+    labelled_prediction_sum: f64,
+    /// Empirical binary outcome bounds over retained forecasts, including unlabelled outcomes.
+    fill_frequency_bounds: Option<[f64; 2]>,
+}
+
 #[derive(Serialize)]
 struct Status<'a> {
     contract: &'a str,
@@ -2967,7 +4266,10 @@ struct Status<'a> {
     law_sha256: Option<&'a str>,
     execution_fills: u64,
     pending_markouts: usize,
+    markout_horizons_s: &'a [u64],
     markouts: &'a [MarkoutStatistics],
+    bbo_markout_horizons_ms: &'a [u64],
+    bbo_markouts: Option<&'a [BboMarkoutStatistics]>,
     execution_latency_samples: usize,
     cancel_confirmation_samples: usize,
     amend_confirmation_samples: usize,
@@ -2977,16 +4279,27 @@ struct Status<'a> {
     confirmations_without_acquisition_time: u64,
     command_effect_counts: [[u64; 5]; 3],
     attempt_public_samples: usize,
+    attempt_portfolio_pairs: usize,
+    attempt_portfolio_inventory_profit_pairs: usize,
+    latest_attempt_portfolio_pair: Option<AttemptPortfolioPair<'a>>,
     attempt_first_execution_samples: usize,
     attempt_first_execution_mature: usize,
     attempt_first_execution_clock_qualified: usize,
     attempt_first_execution_settled: usize,
     attempt_command_forecasts: usize,
-    attempt_command_forecasts_with_exact_label: usize,
-    /// Mean squared error at forecast midpoints on the exactly labelled subset.
-    /// Components: any fill, lots, squared lots, and lots times Mark move.
-    attempt_command_forecast_exact_label_mse: Option<[f64; 4]>,
+    attempt_command_forecasts_coverage_interrupted: usize,
+    /// Any fill, lots, squared lots, and lots times Mark move.
+    attempt_command_forecast_label_counts: [usize; 4],
+    attempt_command_forecast_exact_label_mse: [Option<f64>; 4],
+    attempt_command_forecast_fill_calibration: [CommandFillCalibrationBin; 10],
+    /// Mean Brier score bounds over the retained forecasts, including
+    /// unlabelled attempts with a possible binary outcome of either 0 or 1.
+    attempt_command_forecast_fill_brier_bounds: Option<[f64; 2]>,
+    /// Post, Cancel, Amend. Selected economic actions only.
+    selected_command_fill_edge: [CommandEconomicObservations; 3],
     attempt_public_censored: u64,
+    attempt_public_capacity: &'a AttemptEvidenceCapacity,
+    attempt_public_window_within_capacity: Option<bool>,
     attempt_public_locally_not_sent: u64,
     // Post, Cancel, Amend. Columns: applied before event, rejected,
     // old generation terminated before event, ordering unknown.
@@ -2994,6 +4307,9 @@ struct Status<'a> {
     attempt_touch_ordering_counts: [[u64; 4]; 3],
     attempt_coincident_ordering_counts: [[u64; 4]; 3],
     attempt_review_ordering_counts: [[u64; 4]; 3],
+    // Trade, touch, coincident, deadline, interruption; within each use
+    // the same operation and result order as the ordering counts.
+    attempt_review_mark_observations: [[[AttemptMarkObservations; 4]; 3]; 5],
     recent_attempt_public_ordering_counts: Option<[[u64; 4]; 3]>,
     recent_attempt_touch_ordering_counts: Option<[[u64; 4]; 3]>,
     recent_attempt_coincident_ordering_counts: Option<[[u64; 4]; 3]>,
@@ -3015,11 +4331,76 @@ struct Status<'a> {
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
     inventory_exits: &'a InventoryExitStatistics,
     inventory_renewal_residual: Option<&'a RenewalResidualObservation>,
-    terminal_disposal: Option<TerminalDisposalStatus>,
+    latest_zero_time_observation: Option<&'a ZeroTimeObservation>,
+    terminal_disposal: Option<TerminalDisposalStatus<'a>>,
     terminal_disposal_realized_change_18: Option<i128>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
     last_refusal: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AttemptPortfolioPair<'a> {
+    command_id: u64,
+    action: &'a mm_core::joint::control::Action,
+    origin: &'a AttemptPortfolioCut,
+    review: &'a AttemptPortfolioCut,
+    marked_wealth_change_18: Option<i128>,
+    hold_inventory_mark_change_18: Option<i128>,
+    wealth_change_less_hold_mark_18: Option<i128>,
+    inventory_reference: Option<&'a AttemptInventoryReference>,
+    marked_wealth_less_hold_mark_plus_inventory_profit: Option<Interval>,
+}
+
+impl AttemptPublicSample {
+    fn portfolio_pair(&self) -> Option<AttemptPortfolioPair<'_>> {
+        let origin = self.origin.portfolio.as_ref()?;
+        let review = self.review_portfolio.as_ref()?;
+        if origin.orders.is_none() || review.orders.is_none() || origin.pending.is_none() || review.pending.is_none()
+            || !review.through.covers(&origin.through)
+            || origin.evaluated_ns != self.attempted_ns
+            || review.evaluated_ns.checked_sub(origin.evaluated_ns) != Some(self.delay_ns)
+        {
+            return None;
+        }
+        let basis = origin.accounting_basis.filter(|basis| review.accounting_basis == Some(*basis));
+        let marked_wealth_change_18 = basis.and_then(|_| {
+            let (start, end) = origin.marked_wealth_18.zip(review.marked_wealth_18)?;
+            end.checked_sub(start)
+        });
+        let hold_inventory_mark_change_18 = (|| {
+            let basis = basis?;
+            if origin.position_atoms == 0 {
+                return Some(0);
+            }
+            let start = origin.mark.as_ref()?;
+            let end = review.mark.as_ref()?;
+            if start.receive_ns > end.receive_ns {
+                return None;
+            }
+            let mark_move = i128::from(end.price_atoms) - i128::from(start.price_atoms);
+            i128::from(origin.position_atoms).checked_mul(mark_move)?.checked_mul(basis.multiplier_18)
+        })();
+        let wealth_change_less_hold_mark_18 = marked_wealth_change_18.zip(hold_inventory_mark_change_18)
+            .and_then(|(wealth, hold)| wealth.checked_sub(hold));
+        let inventory_reference = self.review_inventory_reference.as_ref();
+        let marked_wealth_less_hold_mark_plus_inventory_profit = (|| {
+            let adjusted_wealth = Interval::from_integer(wealth_change_less_hold_mark_18?)
+                .div_positive(Interval::from_integer(1_000_000_000_000_000_000)).ok()?;
+            adjusted_wealth.add(inventory_reference?.inventory_value_delta.profit).ok()
+        })();
+        Some(AttemptPortfolioPair {
+            command_id: self.command_id,
+            action: &self.origin.action,
+            origin,
+            review,
+            marked_wealth_change_18,
+            hold_inventory_mark_change_18,
+            wealth_change_less_hold_mark_18,
+            inventory_reference,
+            marked_wealth_less_hold_mark_plus_inventory_profit,
+        })
+    }
 }
 
 /// The control Learner. Returns when a failure ends this worker.
@@ -3031,10 +4412,10 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
     let _lock = super::public_learner::lock_checkpoint(directory)?;
     lower_priority();
-    let contract = identity(policy, &config.binding)?;
+    let learner_identity = identity(policy, &config.binding)?;
     let contract_sha256 = fingerprint(&config.binding.contract)?;
     let authorization_sha256 = fingerprint(&config.core.mandate)?;
-    let mut current = LearnerState::restore(directory, &contract)?;
+    let mut current = LearnerState::restore(directory, &learner_identity)?;
     let units = *config.binding.contract.units();
     let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
     let progress = |learner: &LearnerState| {
@@ -3048,14 +4429,16 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
         0 => config.core_wal_reserves().0.max(config.maximum_record_bytes as u64),
         bytes => bytes,
     };
-    let mut last_publication = read_publication(&directory.join(PUBLICATION_FILE))?.map(Arc::new);
+    let mut last_publication = None::<Arc<Publication>>;
+    let mut publication_pending = false;
+    let adapter_binding = config.binding.adapter_fingerprint()?;
     let mut model: Option<(Model, String)> = None;
     let mut execution_evaluated_cut = None;
     let mut renewal_residual: Option<RenewalResidualObservation> = None;
     loop {
         let authorization = config.core.mandate.operating.as_ref();
         // The committed public law.
-        let committed = super::public_learner::Committed::read(public).ok();
+        let committed = super::public_learner::Committed::read(config, public).ok();
         let candidate = committed.as_ref().and_then(|c| c.incumbent());
         if let Some(cut) = CoreWatermark::read(config)? {
             if let Some((sequence, hash, _)) = &current.position
@@ -3084,7 +4467,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     }) != candidate.prospective.as_ref().map(|proof| {
                         (proof.scored_through.sequence, proof.scored_through.chain_hash.as_str())
                     })
-                    || current.position.as_ref().is_some_and(|(sequence, _, state)| {
+                    || current.position.as_ref().is_some_and(|(sequence, hash, state)| {
                         if let Some(installed) = &state.model {
                             state.model_unavailable.is_none()
                                 && m.market.shares_memory_basis(&installed.market)
@@ -3095,11 +4478,15 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                                 })
                         } else {
                             m.built_through.sequence != *sequence
+                                || m.built_through.chain_sha256 != mm_core::journal::hex(hash)
                                 || m.market.memory_initialization.as_ref().is_some_and(|initialization| {
                                     initialization.through.sequence != *sequence
+                                        || initialization.through.chain_sha256 != mm_core::journal::hex(hash)
                                 })
                                 || m.market.memory_initialization_bound.as_ref().is_some_and(|bound| {
-                                    m.market.memory_initialization.is_none() && bound.through.sequence != *sequence
+                                    m.market.memory_initialization.is_none()
+                                        && (bound.through.sequence != *sequence
+                                            || bound.through.chain_sha256 != mm_core::journal::hex(hash))
                                 })
                         }
                     })
@@ -3215,31 +4602,14 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
         if let Some((m, sha)) = &model {
             let previous = last_publication.as_deref();
             let last_snapshot = previous.and_then(|publication| publication.snapshot.as_ref());
-            let prior_flat = previous.and_then(|publication| publication.flat_terminal.as_ref());
-            let flat_terminal = authorization.zip(current.position.as_ref()).and_then(|(_, (seq, hash, state))| {
-                let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                if state.clock_ns >= m.expires_ns || !state.confirmed_flat_disposal(state.clock_ns)
-                    || !m.evidence_covered_by(&through) {
-                    return None;
-                }
-                // A reused witness must cover the current model evidence as
-                // required by the publication reader, even after model refresh.
-                if let Some(flat) = prior_flat.filter(|flat| flat.authorization_sha256 == authorization_sha256
-                    && through.covers(&flat.through) && m.evidence_covered_by(&flat.through)) {
-                    return Some(flat.clone());
-                }
-                Some(FlatTerminalEvidence {
-                    authorization_sha256: authorization_sha256.clone(), through,
-                    terminal: mm_core::control::inventory::InventoryTerminal {
-                        lots: 0, disposal: mm_core::control::reward::ValueVector::zero(),
-                    },
-                })
-            });
             let mut snapshot = last_snapshot.cloned();
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
-            let continuation = current.position.as_ref().map(|(_, _, state)| {
-                state.local_continuation_from_facts(m, state.clock_ns).map(Arc::new)
+            let continuation = authorization.zip(current.position.as_ref()).map(|(_, (seq, hash, state))| {
+                let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
+                state.local_continuation_from_facts(
+                    m, state.clock_ns, &through, None, super::resource_pressure::check_solver_memory,
+                ).map(Arc::new)
             }).transpose();
             let continuation = match continuation {
                 Ok(Some(fresh)) => {
@@ -3292,17 +4662,23 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         .min(continuation.operating_end_ns);
                     let refresh_ns = ((authorization.review_seconds * 1e9).ceil() as u64).max(1);
                     let valid_until_ns = evidence_until_ns.min(now_ns.saturating_add(refresh_ns.saturating_mul(2)));
+                    let same_solve_inputs = last_snapshot
+                        .map(|previous| previous.continuation.matches_solve_inputs(continuation))
+                        .transpose()?
+                        .unwrap_or(false);
                     let refresh = last_snapshot.is_none_or(|previous| {
                         previous.model_sha256 != *sha
                             || previous.authorization_sha256 != authorization_sha256
-                            || state.last_decision.as_ref().is_some_and(|record| {
-                                record.decision.requests_learner_refresh()
-                                    && record.sequence > previous.evidence_through.sequence
-                            })
+                            || !same_solve_inputs
+                            || current.refresh_request_wal_sequence
+                                .is_some_and(|sequence| {
+                                    sequence > previous.evidence_through.sequence
+                                        || (sequence == previous.evidence_through.sequence
+                                            && previous.evidence_through.chain_sha256 != evidence_through.chain_sha256)
+                                })
                             || (now_ns > previous.published_at_ns
                                 && (previous.eligibility != eligibility
                                     || previous.constraints != constraints
-                                    || &previous.continuation != continuation
                                     || previous.valid_until_ns > evidence_until_ns
                                     || now_ns >= previous.published_at_ns.saturating_add(refresh_ns)))
                     });
@@ -3310,7 +4686,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         previous.model_sha256 != *sha
                             || previous.eligibility != eligibility
                             || previous.constraints != constraints
-                            || &previous.continuation != continuation
+                            || !same_solve_inputs
                             || previous.authorization_sha256 != authorization_sha256
                             || previous.published_at_ns > now_ns
                             || previous.valid_until_ns <= now_ns
@@ -3325,12 +4701,10 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     };
                     let inventory_values = if let Some(_slot) = solve_slot {
                         match state.solve_inventory_reference(
-                            now_ns, m, continuation, &constraints, authorization.review_seconds,
+                            now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
                             valid_until_ns, super::resource_pressure::check_solver_memory,
-                        ).and_then(|(values, actions, working_assessment, residual)| {
-                            continuation.validate_inventory_reference(&values)?;
-                            Ok((values, actions, working_assessment, residual))
-                        }) {
+                            |_, _, _, _, _, _| Err("Unknown: original review law lacks full future state, time, terminal, Funding and zero-time coverage".into()),
+                        ) {
                             Ok(values) => Some(values),
                             Err(reason) => {
                                 snapshot = None;
@@ -3342,33 +4716,44 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         None
                     };
                     let solved_at_cut = inventory_values.is_some();
-                    if let Some((inventory_values, inventory_decisions, working_assessment, residual)) = inventory_values {
+                    if let Some((certified, inventory_values, inventory_decisions, working_assessment, residual)) = inventory_values {
                         renewal_residual = Some(RenewalResidualObservation {
                             computed_at_ns: now_ns,
                             wal_sequence: evidence_through.sequence,
                             model_sha256: sha.clone(),
                             valuation_cut_sha256: state.working_transition_cut()?,
-                            scope: "frozen_market_cut_full_review_steps",
+                            scope: "frozen_market_cut_full_review_steps_on_provisional_values",
                             result: residual,
                         });
-                        snapshot = Some(ControlSnapshot {
-                            sha256_cache: Default::default(),
-                            schema_version: SNAPSHOT_SCHEMA_VERSION,
-                            model_sha256: sha.clone(),
-                            authorization_sha256: authorization_sha256.clone(),
-                            valuation_cut_sha256: state.working_transition_cut()?,
-                            published_at_ns: now_ns,
-                            valid_until_ns,
-                            expires_ns: m.expires_ns,
-                            evidence_through: evidence_through.clone(),
-                            review_seconds: authorization.review_seconds,
-                            continuation: Arc::clone(continuation),
-                            inventory_values: inventory_values.into(),
-                            inventory_decisions: inventory_decisions.into(),
-                            working_assessment,
-                            constraints,
-                            eligibility,
+                        let publishable = certified.map(Arc::new).or_else(|| {
+                            matches!(
+                                &continuation.approximation,
+                                mm_core::control::snapshot::ContinuationApproximation::ExactSettledFlat
+                            ).then(|| Arc::clone(continuation))
                         });
+                        if let Some(publishable) = publishable {
+                            snapshot = Some(ControlSnapshot {
+                                sha256_cache: Default::default(),
+                                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                                model_sha256: sha.clone(),
+                                authorization_sha256: authorization_sha256.clone(),
+                                valuation_cut_sha256: state.working_transition_cut()?,
+                                published_at_ns: now_ns,
+                                valid_until_ns,
+                                expires_ns: m.expires_ns,
+                                evidence_through: evidence_through.clone(),
+                                review_seconds: authorization.review_seconds,
+                                continuation: publishable,
+                                inventory_values: inventory_values.into(),
+                                inventory_decisions: inventory_decisions.into(),
+                                working_assessment,
+                                constraints,
+                                eligibility,
+                            });
+                        } else {
+                            snapshot = None;
+                            current.last_refusal = Some("Unknown: renewal continuation has no publication certificate".into());
+                        }
                     }
                     if !solved_at_cut && let Some(candidate) = snapshot.as_ref() {
                         let coverage = state.check_inventory_funding(m, candidate, now_ns).and_then(|()| {
@@ -3405,22 +4790,20 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 }
             }
             if previous.is_none_or(|publication| publication.model_sha256 != *sha)
-                || snapshot.as_ref() != last_snapshot || flat_terminal.as_ref() != prior_flat {
+                || snapshot.as_ref() != last_snapshot {
                 if let Some(snapshot) = &snapshot {
                     snapshot.validate()?;
-                    if let Some(flat) = &flat_terminal {
-                        flat.check_boundary(snapshot)?;
-                    }
                 }
                 let publication = Publication {
                     model: m.clone(),
                     model_sha256: sha.clone(),
-                    flat_terminal,
+                    adapter_binding: adapter_binding.clone(),
                     snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
                     snapshot,
                 };
                 publish_control(&directory.join(PUBLICATION_FILE), &publication, MAX_BUNDLE_BYTES)?;
                 last_publication = Some(Arc::new(publication));
+                publication_pending = true;
             }
             current.published = last_publication.as_ref().map(|publication| PublishedIdentity {
                 model_sha256: publication.model_sha256.clone(),
@@ -3437,11 +4820,12 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             });
         let settled = current_progress == previous_progress;
         let required_save = saved_sequence == 0 || wal_budget_reached;
-        if current_progress != saved_progress && (required_save || settled) {
+        if (current_progress != saved_progress || publication_pending) && (required_save || settled) {
             let slot = if required_save { None } else { super::try_background_work(&config.core_wal)? };
             if required_save || slot.is_some() {
-                current.save(directory, &contract)?;
+                current.save(directory, &learner_identity, last_publication.as_deref())?;
                 saved_progress = current_progress;
+                publication_pending = false;
             }
         }
         previous_progress = current_progress;
@@ -3458,44 +4842,105 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             });
         let recent_effects = recent.map(|[trade, ..]| trade);
         let mut command_forecasts = 0;
-        let mut command_forecasts_with_exact_label = 0;
+        let mut interrupted_command_forecasts = 0;
+        let mut command_forecast_label_counts = [0; 4];
         let mut command_forecast_squared_error = [0.0; 4];
-        let maximum_mark_age_ns = model.as_ref().map(|(model, _)| model.support.maximum_market_age_ns);
+        let mut fill_brier_bounds = [0.0; 2];
+        let mut calibration: [CommandFillCalibrationBin; 10] = Default::default();
+        let mut selected_command_fill_edge: [CommandEconomicObservations; 3] = Default::default();
+        let contract = &config.core.contract;
         for sample in &current.attempt_public_evidence.samples {
+            let economic = sample.origin.economic_forecast.as_ref();
+            if economic.is_none() && sample.origin.command_fill_forecast.is_none() {
+                continue;
+            }
+            let exact_lots = sample.stratum(&units).and_then(|key| {
+                sample.settled_fill_quantity(key, &units).map(|shape| shape.lots)
+                    .or_else(|| sample.zero_fill_category().map(|_| 0))
+            });
+            if let Some(economic) = economic
+                && let Some(observations) = selected_command_fill_edge.get_mut(usize::from(sample.operation))
+            {
+                observations.forecasts += 1;
+                if let Some(edge) = exact_lots.and_then(|lots| {
+                    sample.realized_fill_edge(lots, contract, economic.maximum_mark_age_ns)
+                }) {
+                    observations.observe(economic.score, edge);
+                }
+            }
             let Some(forecast) = sample.origin.command_fill_forecast else { continue };
             command_forecasts += 1;
-            let Some(key) = sample.stratum(&units) else { continue };
-            let contract = &config.core.contract;
-            let Some(maximum_mark_age_ns) = maximum_mark_age_ns else { continue };
-            let exact_lots = contract.fee_schedule.as_ref()
-                .and_then(|fees| sample.settled_fill(key, &units, contract, fees, maximum_mark_age_ns))
-                .map(|shape| shape.lots)
-                .or_else(|| {
-                    (sample.first_execution.is_none()
-                        && matches!(sample.outcome_index(key.operation), 0..=2 | 5))
-                        .then_some(0)
-                });
+            interrupted_command_forecasts += usize::from(matches!(sample.public_event, AttemptPublicEvent::CoverageInterrupted));
+            let probability = forecast.probability.midpoint();
+            let index = ((probability * calibration.len() as f64) as usize).min(calibration.len() - 1);
+            let bin = &mut calibration[index];
+            bin.forecasts += 1;
+            bin.prediction_sum += probability;
+            let error_if_zero = probability.powi(2);
+            let error_if_one = (1.0 - probability).powi(2);
+            let Some(filled) = exact_lots.map(|lots| lots > 0)
+                .or_else(|| sample.positive_fill_proven().then_some(true))
+            else {
+                fill_brier_bounds[0] += error_if_zero.min(error_if_one);
+                fill_brier_bounds[1] += error_if_zero.max(error_if_one);
+                continue;
+            };
+            bin.exact_labels += 1;
+            bin.positive_labels += usize::from(filled);
+            bin.labelled_prediction_sum += probability;
+            let brier = if filled { error_if_one } else { error_if_zero };
+            fill_brier_bounds[0] += brier;
+            fill_brier_bounds[1] += brier;
+            command_forecast_label_counts[0] += 1;
+            command_forecast_squared_error[0] += brier;
             let Some(lots) = exact_lots else { continue };
-            let Some(joint) = forecast.lot_mark_ticks else { continue };
-            let Some(observed_joint) = sample.observed_fill_mark(lots, &units, maximum_mark_age_ns) else { continue };
-            command_forecasts_with_exact_label += 1;
-            for ((error, predicted), observed) in command_forecast_squared_error.iter_mut()
-                .zip([forecast.probability, forecast.lots, forecast.lots_squared, joint])
-                .zip([f64::from(u8::from(lots > 0)), lots as f64, (lots as f64).powi(2), observed_joint])
-            {
-                let midpoint = predicted.lower * 0.5 + predicted.upper * 0.5;
-                *error += (midpoint - observed).powi(2);
+            let observed_joint = if lots == 0 {
+                Some(0.0)
+            } else {
+                economic.map(|origin| origin.maximum_mark_age_ns)
+                    .and_then(|age| sample.observed_fill_mark(lots, &units, age))
+            };
+            for (index, prediction, observation) in [
+                (1, Some(forecast.lots), Some(lots as f64)),
+                (2, Some(forecast.lots_squared), Some((lots as f64).powi(2))),
+                (3, forecast.lot_mark_ticks, observed_joint),
+            ] {
+                if let (Some(prediction), Some(observation)) = (prediction, observation) {
+                    command_forecast_label_counts[index] += 1;
+                    command_forecast_squared_error[index] += (prediction.midpoint() - observation).powi(2);
+                }
             }
+        }
+        for bin in &mut calibration {
+            if bin.forecasts != 0 {
+                let unknown = bin.forecasts - bin.exact_labels;
+                let count = bin.forecasts as f64;
+                bin.fill_frequency_bounds = Some([
+                    (bin.positive_labels as f64 / count).next_down().max(0.0),
+                    ((bin.positive_labels + unknown) as f64 / count).next_up().min(1.0),
+                ]);
+            }
+        }
+        let mut attempt_portfolio_pairs = 0;
+        let mut attempt_portfolio_inventory_profit_pairs = 0;
+        let mut latest_attempt_portfolio_pair = None;
+        for pair in current.attempt_public_evidence.samples.iter().filter_map(AttemptPublicSample::portfolio_pair) {
+            attempt_portfolio_pairs += 1;
+            attempt_portfolio_inventory_profit_pairs += usize::from(pair.marked_wealth_less_hold_mark_plus_inventory_profit.is_some());
+            latest_attempt_portfolio_pair = Some(pair);
         }
         publish(
             &directory.join(STATUS_FILE),
             &Status {
-                contract: &contract,
+                contract: &learner_identity,
                 wal_sequence: current.position.as_ref().map(|p| p.0),
                 law_sha256: current.statistics.law_sha256.as_deref(),
                 execution_fills: current.execution.fills,
                 pending_markouts: current.pending_markouts.len(),
+                markout_horizons_s: &mm_core::learning::MARKOUT_HORIZONS_S,
                 markouts: &current.execution.markouts,
+                bbo_markout_horizons_ms: &mm_core::learning::BBO_MARKOUT_HORIZONS_MS,
+                bbo_markouts: current.execution.bbo_markouts.as_ref().map(|stats| stats.as_slice()),
                 execution_latency_samples: current.execution.timed_post_confirmations.len(),
                 cancel_confirmation_samples: current.execution.timed_cancel_confirmations.len(),
                 amend_confirmation_samples: current.execution.timed_amend_confirmations.len(),
@@ -3514,6 +4959,9 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     ]
                 }),
                 attempt_public_samples: current.attempt_public_evidence.samples.len(),
+                attempt_portfolio_pairs,
+                attempt_portfolio_inventory_profit_pairs,
+                latest_attempt_portfolio_pair,
                 attempt_first_execution_samples: current.attempt_public_evidence.samples.iter()
                     .filter(|sample| sample.first_execution.is_some()).count(),
                 attempt_first_execution_mature: current.attempt_public_evidence.samples.iter()
@@ -3530,17 +4978,29 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                             && fill.through.sequence < sample.event_through.sequence
                     })).count(),
                 attempt_command_forecasts: command_forecasts,
-                attempt_command_forecasts_with_exact_label: command_forecasts_with_exact_label,
-                attempt_command_forecast_exact_label_mse: (command_forecasts_with_exact_label > 0)
-                    .then(|| command_forecast_squared_error.map(|error| {
-                        error / command_forecasts_with_exact_label as f64
-                    })),
+                attempt_command_forecasts_coverage_interrupted: interrupted_command_forecasts,
+                attempt_command_forecast_label_counts: command_forecast_label_counts,
+                attempt_command_forecast_exact_label_mse: std::array::from_fn(|index| {
+                    let count = command_forecast_label_counts[index];
+                    (count > 0).then(|| command_forecast_squared_error[index] / count as f64)
+                }),
+                attempt_command_forecast_fill_calibration: calibration,
+                attempt_command_forecast_fill_brier_bounds: (command_forecasts > 0)
+                    .then(|| fill_brier_bounds.map(|sum| sum / command_forecasts as f64)),
+                selected_command_fill_edge,
                 attempt_public_censored: current.attempt_public_evidence.censored,
+                attempt_public_capacity: &current.attempt_public_evidence.capacity,
+                attempt_public_window_within_capacity: scope.map(|scope| scope.evidence_window_ns)
+                    .or_else(|| authorization.map(|scope| (scope.evidence_window_seconds * 1e9) as u64))
+                    .zip(current.position.as_ref())
+                    .map(|(age_ns, (_, _, state))| current.attempt_public_evidence.capacity
+                        .covers(state.clock_ns, age_ns)),
                 attempt_public_locally_not_sent: current.attempt_public_evidence.locally_not_sent,
                 attempt_public_ordering_counts: trade_effects,
                 attempt_touch_ordering_counts: touch_effects,
                 attempt_coincident_ordering_counts: coincident_effects,
                 attempt_review_ordering_counts: review_effects,
+                attempt_review_mark_observations: current.attempt_public_evidence.mark_observations(units.tick),
                 recent_attempt_public_ordering_counts: recent_effects,
                 recent_attempt_touch_ordering_counts: recent.map(|[_, touch, ..]| touch),
                 recent_attempt_coincident_ordering_counts: recent.map(|[_, _, coincident, _]| coincident),
@@ -3568,6 +5028,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     current.position.as_ref().is_some_and(|(sequence, _, _)| *sequence == observation.wal_sequence)
                         && model.as_ref().is_some_and(|(_, sha)| sha == &observation.model_sha256)
                 }),
+                latest_zero_time_observation: current.latest_zero_time_observation.as_ref(),
                 terminal_disposal: current.terminal_disposal.as_ref()
                     .map(|observation| observation.status(current.position.as_ref())),
                 terminal_disposal_realized_change_18: current.terminal_disposal.as_ref()

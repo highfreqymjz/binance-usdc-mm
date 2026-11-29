@@ -137,6 +137,7 @@ pub struct Lifecycle {
     status: Status,
     writer: StatusWriter,
     contract_sha256: String,
+    adapter_binding: String,
     publications: learner::PublicationReader,
     observed_ns: u64,
 }
@@ -257,6 +258,7 @@ impl Lifecycle {
             },
             writer: StatusWriter::open(state_dir)?,
             contract_sha256: mm_core::joint::controller::fingerprint(&binding.contract)?,
+            adapter_binding: binding.adapter_fingerprint()?,
             publications: learner::PublicationReader::default(),
             observed_ns: 0,
         })
@@ -428,14 +430,22 @@ impl Lifecycle {
             model_sha256,
             snapshot,
             snapshot_sha256,
-            ..
+            adapter_binding,
         } = publication;
+        if adapter_binding != &self.adapter_binding {
+            self.status.refusal = Some("published model belongs to another deployment or environment".into());
+            return Ok(());
+        }
         if model.contract_sha256 != self.contract_sha256 {
             self.status.refusal = Some("published model belongs to another contract".into());
             return Ok(());
         }
         if Some(model.expires_ns) != engine.state().config.mandate.expires_ns {
             self.status.refusal = Some("published model binds another authorization end".into());
+            return Ok(());
+        }
+        if model.execution.qualification.as_ref().is_some_and(|proof| !proof.current_command_evidence()) {
+            self.status.refusal = Some("published command evidence requires requalification".into());
             return Ok(());
         }
         self.status.publication_lag_records = engine.committed_watermark().0
@@ -468,17 +478,15 @@ impl Lifecycle {
                     self.status.refusal = Some("market installation awaits evidence after the public history origin".into());
                     return Ok(());
                 }
-                let path = self.directory.join(format!(
-                    "model-{:06}-{model_sha256}.json",
-                    engine.state().model_epoch + 1
-                ));
-                learner::publish_control(&path, model, learner::MAX_PUBLICATION_BYTES)?;
                 match engine.install_model(model.clone(), now_ns, Some(memory_cut)) {
                     Ok(_) => {
                         session.configure_model(&self.policy);
                         self.status.installs += 1;
                         self.status.model_sha256 = Some(model_sha256.clone());
                         self.status.refusal = None;
+                        self.write_copy(engine.state(), notes,
+                            format!("model-{:06}-{model_sha256}.json", engine.state().model_epoch),
+                            model, learner::MAX_PUBLICATION_BYTES);
                         notes.push(Note {
                             phase: Phase::Warming,
                             detail: format!(
@@ -494,33 +502,31 @@ impl Lifecycle {
                     }
                 }
             }
-            Some(current) if &current != model_sha256 => {
+            Some(current) if &current != model_sha256 || !engine.state().model_cuts_verified() => {
                 let current_snapshot = snapshot.as_ref().filter(|snapshot| {
                     &snapshot.model_sha256 == model_sha256 && snapshot.covers(now_ns)
                 });
                 if engine.state().model.as_ref().is_some_and(|installed| {
                     model.market.shares_memory_basis(&installed.market)
                 }) {
-                    let path = self.directory.join(format!(
-                        "model-{:06}-{model_sha256}.json",
-                        engine.state().model_epoch + 1
-                    ));
-                    learner::publish_control(&path, model, learner::MAX_PUBLICATION_BYTES)?;
-                    let control_sha = if let Some(snapshot) = current_snapshot {
-                        let sha = snapshot_sha256.as_ref().ok_or("published snapshot lacks an identity")?;
-                        let path = self.directory.join(format!("control-{sha}.json"));
-                        learner::publish_control(&path, snapshot, learner::MAX_CONTROL_BYTES)?;
-                        Some(sha.clone())
-                    } else {
-                        None
-                    };
+                    let control_copy = current_snapshot.map(|snapshot| {
+                        snapshot_sha256.as_ref().map(|sha| (snapshot, sha))
+                            .ok_or("published snapshot lacks an identity")
+                    }).transpose()?;
                     match engine.switch_model(model.clone(), current_snapshot.cloned(), now_ns) {
                         Ok(_) => {
                             self.status.installs += 1;
-                            self.status.control_installs += u64::from(control_sha.is_some());
+                            self.status.control_installs += u64::from(control_copy.is_some());
                             self.status.model_sha256 = Some(model_sha256.clone());
-                            self.status.control_sha256 = control_sha;
+                            self.status.control_sha256 = control_copy.map(|(_, sha)| sha.clone());
                             self.status.refusal = None;
+                            self.write_copy(engine.state(), notes,
+                                format!("model-{:06}-{model_sha256}.json", engine.state().model_epoch),
+                                model, learner::MAX_PUBLICATION_BYTES);
+                            if let Some((snapshot, sha)) = control_copy {
+                                self.write_copy(engine.state(), notes, format!("control-{sha}.json"),
+                                    snapshot, learner::MAX_CONTROL_BYTES);
+                            }
                             notes.push(Note {
                                 phase: self.phase(engine.state()),
                                 detail: "model switched on the current market memory basis".into(),
@@ -558,13 +564,30 @@ impl Lifecycle {
                 }
                 return Ok(());
             }
-            Some(_) => {}
+            Some(_) => {
+                if snapshot.is_none() && let Some(installed) = engine.state().control.as_ref() {
+                    let snapshot_sha256 = installed.sha256()?;
+                    match engine.apply(Event::WithdrawControl { snapshot_sha256, now_ns }) {
+                        Ok(_) => {
+                            self.status.control_sha256 = None;
+                            self.status.refusal = Some("learner withdrew operating control".into());
+                            notes.push(Note {
+                                phase: self.phase(engine.state()),
+                                detail: "withdrawal of the control snapshot committed".into(),
+                                model_sha256: Some(model_sha256.clone()),
+                            });
+                        }
+                        Err(reason) => self.status.refusal = Some(format!("control withdrawal refused: {reason}")),
+                    }
+                    return Ok(());
+                }
+            }
         }
         // The control snapshot of the installed model.
         if let Some(snapshot) = snapshot {
             let sha = snapshot_sha256.as_ref().ok_or("published snapshot lacks an identity")?;
             if &snapshot.model_sha256 != model_sha256
-                || (engine.state().control.is_some() && self.status.control_sha256.as_ref() == Some(sha))
+                || (engine.state().control_cuts_verified() && self.status.control_sha256.as_ref() == Some(sha))
             {
                 return Ok(());
             }
@@ -572,13 +595,13 @@ impl Lifecycle {
                 self.status.refusal = Some("published control snapshot is outside its validity".into());
                 return Ok(());
             }
-            let path = self.directory.join(format!("control-{sha}.json"));
-            learner::publish_control(&path, snapshot, learner::MAX_CONTROL_BYTES)?;
             match engine.install_control(snapshot.clone(), now_ns) {
                 Ok(_) => {
                     self.status.control_installs += 1;
                     self.status.control_sha256 = Some(sha.clone());
                     self.status.refusal = None;
+                    self.write_copy(engine.state(), notes, format!("control-{sha}.json"),
+                        snapshot, learner::MAX_CONTROL_BYTES);
                     notes.push(Note {
                         phase: self.phase(engine.state()),
                         detail: format!("control snapshot {sha} installed"),
@@ -591,6 +614,19 @@ impl Lifecycle {
             }
         }
         Ok(())
+    }
+    fn write_copy(&self, state: &State, notes: &mut Vec<Note>, name: String,
+        value: &impl serde::Serialize, maximum_bytes: u64,
+    ) {
+        // Core already committed the complete payload. An auxiliary copy
+        // failure is observable without interrupting the committed epoch.
+        if let Err(reason) = learner::publish_control(&self.directory.join(&name), value, maximum_bytes) {
+            notes.push(Note {
+                phase: self.phase(state),
+                detail: format!("copy {name} failed: {reason}"),
+                model_sha256: self.status.model_sha256.clone(),
+            });
+        }
     }
     fn finish(&mut self, state: &State, notes: &mut Vec<Note>) {
         let phase = self.phase(state);

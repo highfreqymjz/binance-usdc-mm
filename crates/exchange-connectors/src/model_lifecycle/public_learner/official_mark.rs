@@ -90,11 +90,35 @@ impl ConditionalMoments {
 struct ProspectiveMoments {
     observations: u64,
     unsupported_predictions: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    censored_intervals: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsupported_observed: Option<UnsupportedObservedMoments>,
     residual_sum: [f64; RESPONSES],
     residual_square_sum: [f64; RESPONSES],
     observed_sum: [f64; RESPONSES],
     predicted_sum: [f64; RESPONSES],
     last_sequence: Option<u64>,
+}
+
+fn is_zero(value: &u64) -> bool { *value == 0 }
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnsupportedObservedMoments {
+    count: u64,
+    elapsed_seconds: f64,
+    squared_ticks: f64,
+}
+
+impl UnsupportedObservedMoments {
+    fn merge(&mut self, other: &Self) -> Result<()> {
+        self.count = self.count.checked_add(other.count)
+            .ok_or("Official-Mark unsupported observation count overflow")?;
+        self.elapsed_seconds += other.elapsed_seconds;
+        self.squared_ticks += other.squared_ticks;
+        Ok(())
+    }
 }
 
 impl ProspectiveMoments {
@@ -105,6 +129,11 @@ impl ProspectiveMoments {
             || self.observed_sum[0] < 0.0 || self.observed_sum[2] < 0.0
             || self.predicted_sum[0] < 0.0 || self.predicted_sum[2] < 0.0
             || (self.observations == 0 && self.unsupported_predictions == 0) != self.last_sequence.is_none()
+            || self.unsupported_observed.as_ref().is_some_and(|observed| {
+                observed.count == 0 || observed.count > self.unsupported_predictions
+                    || !observed.elapsed_seconds.is_finite() || observed.elapsed_seconds <= 0.0
+                    || !observed.squared_ticks.is_finite() || observed.squared_ticks < 0.0
+            })
         {
             return Err("invalid Official-Mark prospective statistics".into());
         }
@@ -116,6 +145,11 @@ impl ProspectiveMoments {
         let Some(prediction) = prediction else {
             self.unsupported_predictions = self.unsupported_predictions.checked_add(1)
                 .ok_or("Official-Mark unsupported prediction count overflow")?;
+            self.unsupported_observed.get_or_insert_with(Default::default).merge(&UnsupportedObservedMoments {
+                count: 1,
+                elapsed_seconds: observed[0],
+                squared_ticks: observed[2],
+            })?;
             return Ok(());
         };
         self.observations = self.observations.checked_add(1).ok_or("Official-Mark score count overflow")?;
@@ -162,6 +196,16 @@ struct ConditionalPrediction<'a> {
     expected_change_ticks_squared: f64,
 }
 
+/// Range of the frozen regression over its observed coordinate box, before
+/// sampling error or future-state coverage is considered.
+#[derive(Serialize)]
+struct FittedMomentRanges {
+    expected_update_seconds: Interval,
+    expected_change_ticks: Interval,
+    expected_change_ticks_squared: Interval,
+    moment_constraints_certified_throughout: bool,
+}
+
 impl FrozenMoments {
     fn predict(&self, x: &[f64; COORDINATES]) -> Option<[f64; RESPONSES]> {
         if x.iter().zip(&self.coordinate_support).any(|(value, [lower, upper])| value < lower || value > upper) {
@@ -172,6 +216,36 @@ impl FrozenMoments {
         });
         (result.iter().all(|x| x.is_finite()) && result[0] > 0.0
             && result[2] >= result[1] * result[1]).then_some(result)
+    }
+
+    fn fitted_ranges(&self) -> Result<FittedMomentRanges> {
+        let mut bounds = [Interval::point(0.0); RESPONSES];
+        for (&[lower, upper], coefficients) in self.coordinate_support.iter().zip(&self.coefficients) {
+            let coordinate = Interval::new(lower, upper)?;
+            for (bound, &coefficient) in bounds.iter_mut().zip(coefficients) {
+                *bound = bound.add(coordinate.scale(coefficient)?)?;
+            }
+        }
+        let [elapsed, change, squared] = bounds;
+        // E[Z²] - E[Z]² is concave for these affine fits. Its minimum
+        // is attained at a vertex of the box, including degenerate axes.
+        let mut constraints_certified = elapsed.lower > 0.0;
+        for vertex in 0..(1usize << COORDINATES) {
+            let mut mean = Interval::point(0.0);
+            let mut second_moment = Interval::point(0.0);
+            for (axis, (support, coefficients)) in self.coordinate_support.iter().zip(&self.coefficients).enumerate() {
+                let coordinate = Interval::point(support[(vertex >> axis) & 1]);
+                mean = mean.add(coordinate.scale(coefficients[1])?)?;
+                second_moment = second_moment.add(coordinate.scale(coefficients[2])?)?;
+            }
+            constraints_certified &= second_moment.sub(mean.mul(mean)?)?.lower >= 0.0;
+        }
+        Ok(FittedMomentRanges {
+            expected_update_seconds: elapsed,
+            expected_change_ticks: change,
+            expected_change_ticks_squared: squared,
+            moment_constraints_certified_throughout: constraints_certified,
+        })
     }
 }
 
@@ -201,6 +275,15 @@ pub(super) struct Learning {
     last_missing: Option<String>,
 }
 
+/// Each qualified starting receipt yields a covered increment, a continuity
+/// break, or an interval awaiting its successor.
+#[derive(Serialize)]
+struct ObservedIntervalCoverage {
+    complete: u64,
+    censored: u64,
+    awaiting_next_update: bool,
+}
+
 #[derive(Serialize)]
 pub(super) struct Status<'a> {
     through: &'a Option<CoreWatermark>,
@@ -216,6 +299,8 @@ pub(super) struct Status<'a> {
     training_coordinate_support: &'a Option<[[f64; 2]; COORDINATES]>,
     training_residual_cross: &'a [[f64; RESPONSES]; RESPONSES],
     frozen: &'a Option<FrozenMoments>,
+    fitted_moments_on_observed_coordinate_box: Option<Result<FittedMomentRanges>>,
+    observed_interval_coverage: ObservedIntervalCoverage,
     next_update: Option<ConditionalPrediction<'a>>,
     completed_scores: &'a ProspectiveMoments,
     completed_laws_sha256: &'a Option<String>,
@@ -251,7 +336,14 @@ impl Learning {
             realized_ticks_squared: self.realized_ticks_squared, training_rows: self.moments.rows,
             training_coordinate_support: &self.coordinate_support,
             training_residual_cross: &self.moments.residual_cross,
-            frozen: &self.frozen, next_update,
+            frozen: &self.frozen,
+            fitted_moments_on_observed_coordinate_box: self.frozen.as_ref().map(FrozenMoments::fitted_ranges),
+            observed_interval_coverage: ObservedIntervalCoverage {
+                complete: self.covered_increments,
+                censored: self.coverage_breaks,
+                awaiting_next_update: self.previous.is_some(),
+            },
+            next_update,
             completed_scores: &self.completed_scores, last_missing: &self.last_missing,
             completed_laws_sha256: &self.completed_laws_sha256,
             conditioning_history_sha256: &self.conditioning_history_sha256,
@@ -265,10 +357,23 @@ impl Learning {
         if self.through.as_ref().is_some_and(|cut| sequence <= cut.sequence) {
             return;
         }
-        if self.previous.take().is_some() {
+        if let Some(previous) = self.previous.take() {
             self.coverage_breaks = self.coverage_breaks.saturating_add(1);
+            if let Some(frozen) = &mut self.frozen
+                && previous.record_sequence >= frozen.trained_through_sequence
+            {
+                frozen.prospective.censored_intervals = frozen.prospective.censored_intervals.saturating_add(1);
+            }
         }
         self.last_missing = Some(reason.into());
+    }
+
+    pub(super) fn expire_preceding_receipt(&mut self, sequence: u64, receive_ns: u64, maximum_age_ns: u64) {
+        if self.previous.as_ref().is_some_and(|previous| {
+            receive_ns.checked_sub(previous.receive_ns).is_some_and(|age| age > maximum_age_ns)
+        }) {
+            self.interrupt(sequence, "Official-Mark successor did not arrive within the covered interval");
+        }
     }
 
     pub(super) fn restore(directory: &Path, checkpoint: &str, public_cut: Option<CoreWatermark>) -> Result<Self> {
@@ -497,7 +602,9 @@ impl Learning {
         if self.completed_scores.last_sequence.is_some_and(|sequence|
             self.last_observation_sequence.is_none_or(|last| sequence > last))
             || completed_count > self.covered_increments
-            || (completed_count > 0 && self.completed_laws_sha256.is_none())
+            || self.completed_scores.censored_intervals > self.coverage_breaks
+            || ((completed_count > 0 || self.completed_scores.censored_intervals > 0)
+                && self.completed_laws_sha256.is_none())
         {
             return Err("Official-Mark completed scores exceed their observation cut".into());
         }
@@ -518,6 +625,8 @@ impl Learning {
                     .is_none_or(|count| count > self.moments.rows - law.training_rows
                         || completed_count.checked_add(count).is_none_or(|total| total > self.covered_increments))
                 || self.completed_scores.last_sequence.is_some_and(|sequence| sequence > law.trained_through_sequence)
+                || self.completed_scores.censored_intervals.checked_add(law.prospective.censored_intervals)
+                    .is_none_or(|count| count > self.coverage_breaks)
                 || law.sha256 != fingerprint(&("official-mark-discrete-conditional-moments-v2",
                     &law.parameters_sha256, &Some(&law.conditioning_history_sha256),
                     &law.training_information_sha256, law.coordinate_support,
@@ -547,6 +656,11 @@ impl Learning {
         total.observations = total.observations.checked_add(law.prospective.observations).ok_or("Official-Mark total score overflow")?;
         total.unsupported_predictions = total.unsupported_predictions.checked_add(law.prospective.unsupported_predictions)
             .ok_or("Official-Mark total unsupported count overflow")?;
+        total.censored_intervals = total.censored_intervals.checked_add(law.prospective.censored_intervals)
+            .ok_or("Official-Mark total censored count overflow")?;
+        if let Some(observed) = &law.prospective.unsupported_observed {
+            total.unsupported_observed.get_or_insert_with(Default::default).merge(observed)?;
+        }
         for response in 0..RESPONSES {
             total.residual_sum[response] += law.prospective.residual_sum[response];
             total.residual_square_sum[response] += law.prospective.residual_square_sum[response];

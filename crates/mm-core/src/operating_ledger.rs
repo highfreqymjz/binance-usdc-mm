@@ -36,6 +36,14 @@ pub struct BookingBatch {
     pub cash: Vec<CashBooking>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedDrawdown {
+    pub peak_wealth_18: i128,
+    pub maximum_drawdown_18: i128,
+    pub skipped_cuts: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingLedger {
@@ -43,6 +51,8 @@ pub struct OperatingLedger {
     pub first_unprojected_sequence: Option<u64>,
     pub closing: Option<crate::engine::OperatingOpening>,
     pub capital_atom_ns: i128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_drawdown: Option<ObservedDrawdown>,
     pub decisions: usize,
     pub decisions_with_plan: usize,
     pub attempted: imbl::OrdSet<u64>,
@@ -80,6 +90,7 @@ impl OperatingLedger {
     }
 
     pub(crate) fn record(&mut self, sequence: u64, before: &State, event: &Event, after: &State) {
+        self.record_drawdown(before, event, after);
         if self.record_metrics(before, event, after).is_err() {
             self.first_unprojected_sequence.get_or_insert(sequence);
         }
@@ -100,6 +111,55 @@ impl OperatingLedger {
                 self.first_unprojected_sequence.get_or_insert(sequence);
             }
         }
+    }
+
+    pub(crate) fn start_observed_drawdown(&mut self, opening_cash_18: i128) {
+        self.observed_drawdown = Some(ObservedDrawdown {
+            peak_wealth_18: opening_cash_18,
+            maximum_drawdown_18: 0,
+            skipped_cuts: 0,
+        });
+    }
+
+    fn record_drawdown(&mut self, before: &State, event: &Event, after: &State) {
+        let Some(drawdown) = &mut self.observed_drawdown else { return };
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
+            drawdown.skipped_cuts = drawdown.skipped_cuts.saturating_add(1);
+            return;
+        }
+        let mark_cut = |state: &State| state.official_mark.as_ref()
+            .map(|mark| (mark.price_atoms, mark.receive_ns));
+        if before.ledger == after.ledger
+            && before.position_confirmed == after.position_confirmed
+            && (after.ledger.position == 0 || mark_cut(before) == mark_cut(after))
+        {
+            return;
+        }
+        let wealth = |state: &State| {
+            if !state.position_confirmed || state.ledger.missing_fees() != 0 {
+                return None;
+            }
+            let decimals = state.config.contract.money_decimals;
+            if state.ledger.position == 0 {
+                return state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
+            }
+            let mark = state.official_mark.as_ref()?;
+            let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+            if state.clock_ns.checked_sub(mark.receive_ns)? > maximum_age_ns {
+                return None;
+            }
+            state.ledger.exact_trading_wealth(mark.price_atoms, decimals).ok()
+        };
+        let Some(value) = wealth(after) else {
+            drawdown.skipped_cuts = drawdown.skipped_cuts.saturating_add(1);
+            return;
+        };
+        drawdown.peak_wealth_18 = drawdown.peak_wealth_18.max(value);
+        let Some(decline) = drawdown.peak_wealth_18.checked_sub(value) else {
+            self.observed_drawdown = None;
+            return;
+        };
+        drawdown.maximum_drawdown_18 = drawdown.maximum_drawdown_18.max(decline);
     }
 
     fn record_metrics(&mut self, before: &State, event: &Event, after: &State) -> Result<()> {

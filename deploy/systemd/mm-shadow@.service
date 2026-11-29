@@ -23,7 +23,7 @@ Type=simple
 User=mm
 Group=mm
 EnvironmentFile=/etc/mm/%i.env
-UnsetEnvironment=BINANCE_API_KEY BINANCE_API_SECRET
+UnsetEnvironment=BINANCE_API_KEY BINANCE_API_SECRET BINANCE_DEMO_API_KEY BINANCE_DEMO_API_SECRET
 Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=90
 ExecStart=/opt/mm/current/bin/mm-shadow-run %i
 # Clean stop: write the stop file and wait for the service to exit by itself.

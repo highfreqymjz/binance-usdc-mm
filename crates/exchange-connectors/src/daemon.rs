@@ -61,7 +61,7 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
     use crate::runlog::{Category, Event as Log, Reason};
     use serde_json::json;
     for note in session.take_decision_notes() {
-        let log = |reason| Log::new(Category::Model, reason).wal_seq(note.sequence);
+        let log = |reason| Log::new(Category::Model, reason).wal_seq(note.wal_sequence).state_sequence(note.sequence);
         if let Some(diagnostic) = &note.request_diagnostic {
             runlog.emit(log(Reason::ShadowRequestEncoded).diagnostic(json!({
                 "engine_sequence": note.sequence,
@@ -1315,6 +1315,9 @@ impl ConfigFile {
     }
     /// Shared fence for public and authenticated decision Shadow.
     pub fn validate_shadow_fence(&self) -> Result<()> {
+        if self.binding.environment != crate::Environment::Live {
+            return Err("Shadow requires the live market environment".into());
+        }
         if self.execution.is_some() || self.control_socket.is_some() {
             return Err("Decision Shadow requires no execution or control socket".into());
         }
@@ -1339,6 +1342,27 @@ impl ConfigFile {
         self.account_observation.as_ref().map(|policy| {
             policy.scheduler(state_dir(self).join("account-shadow.authority.json"))
         })
+    }
+
+    pub fn validate_execution_start(&self) -> Result<()> {
+        self.validate()?;
+        self.validate_execution_scope()?;
+        mm_core::engine::State::new(self.core.clone())?;
+        Ok(())
+    }
+
+    fn validate_execution_scope(&self) -> Result<()> {
+        if !self.private
+            || self.execution.as_ref().is_none_or(|execution| execution.emergency_only)
+            || self.account_observation.is_some()
+            || self.public_requests.is_some()
+            || self.control_socket.is_none()
+            || self.runlog.is_none()
+            || (self.core.mandate.operating.is_none() && self.core.mandate.identification.is_none())
+        {
+            return Err("execution requires a primary sender, private evidence, a control socket, a runlog and an operating or identification mandate".into());
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1585,6 +1609,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 /// A finite duration stops the service after the interval. None runs until stop_file appears.
 pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
+    config.validate_execution_scope()?;
     run_claimed(config, resume, duration, None, false)
 }
 /// Run the no-send decision diagnostic with the configured evidence sources.
@@ -1638,7 +1663,7 @@ impl VenueIo {
                         timeout,
                         maximum_bytes,
                     )?,
-                    credentials: crate::auth::Credentials::from_env(binding.venue)?,
+                    credentials: crate::auth::Credentials::from_env(binding.venue, binding.environment)?,
                     probe: crate::driver::ClockProbe::system(),
                 })
             }),
@@ -1883,7 +1908,7 @@ pub(crate) fn run_stoppable(
         alerts.emit(
             crate::alerts::Kind::IncidentDiagnostics,
             "configured runlog could not start; see service stderr",
-            Some(engine.state().sequence),
+            Some(engine.wal_sequence()),
         );
     }
     let mut incident_failure_reported = false;
@@ -1921,7 +1946,7 @@ pub(crate) fn run_stoppable(
             .map_or(u64::MAX, |r| r.latency_window_ms),
     );
     watch.observe(&runlog, engine.state(), base_ns);
-    alert_watch.observe(&alerts, engine.state());
+    alert_watch.observe(&alerts, &engine);
     // Read-only status for operators (final design §15.7): a Core snapshot
     // written atomically at most once a second; readers never touch the
     // process or its control socket.
@@ -1968,7 +1993,7 @@ pub(crate) fn run_stoppable(
         }
         log_removed_temporaries(&runlog, &origin.removed_temporaries);
         let mut event = Log::new(Category::Wal, Reason::ResumeCheckpoint)
-            .wal_seq(engine.state().sequence)
+            .wal_seq(engine.wal_sequence())
             .value("replayed", origin.replayed)
             .value("rejected", origin.rejected.len() as u64);
         if let Some(checkpoint) = origin.checkpoint {
@@ -2270,12 +2295,12 @@ pub(crate) fn run_stoppable(
                     .detail(reason)
             }
         };
-        runlog.emit(event.wal_seq(engine.state().sequence));
+        runlog.emit(event.wal_seq(engine.wal_sequence()));
         if !matches!(outcome, StopExitOutcome::Settled { .. }) {
             alerts.emit(
                 crate::alerts::Kind::StopExit,
                 &format!("{outcome:?}; venue deadman remains"),
-                Some(engine.state().sequence),
+                Some(engine.wal_sequence()),
             );
             eprintln!("emergency exit before stop incomplete: {outcome:?}; venue deadman remains");
         }
@@ -2306,7 +2331,7 @@ pub(crate) fn run_stoppable(
             };
             if let Some(reason) = &storage_fault {
                 eprintln!("storage budget controlled stop: {reason}");
-                alerts.emit(crate::alerts::Kind::WalBudget, reason, Some(engine.state().sequence));
+                alerts.emit(crate::alerts::Kind::WalBudget, reason, Some(engine.wal_sequence()));
                 runlog.emit(Log::new(Category::Wal, Reason::HaltWalBudget).detail(reason));
             }
             if shutdown_deadline.is_none()
@@ -2383,7 +2408,7 @@ pub(crate) fn run_stoppable(
                 );
                 runlog.emit(
                     Log::new(Category::Process, Reason::ClockJump)
-                        .wal_seq(engine.state().sequence)
+                        .wal_seq(engine.wal_sequence())
                         .value("mono_gap_ms", jump.mono_gap_ns / 1_000_000)
                         .value("wall_gap_ms", jump.wall_gap_ns / 1_000_000)
                         .detail(&detail),
@@ -2391,7 +2416,7 @@ pub(crate) fn run_stoppable(
                 alerts.emit(
                     crate::alerts::Kind::ClockJump,
                     &detail,
-                    Some(engine.state().sequence),
+                    Some(engine.wal_sequence()),
                 );
                 // Everything queued was read before the jump was seen: the
                 // public backlog is dropped (as shed records, not as an
@@ -2613,7 +2638,7 @@ pub(crate) fn run_stoppable(
                             Ok(None) => checkpoint_contended = true,
                             Err(reason) => {
                                 runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                    .wal_seq(engine.state().sequence).detail(&reason));
+                                    .wal_seq(engine.wal_sequence()).detail(&reason));
                                 checkpoint_cut = true;
                                 break;
                             }
@@ -2727,7 +2752,7 @@ pub(crate) fn run_stoppable(
                             Log::new(Category::Connection, Reason::PublicStoppedWalReserve)
                                 .stream(false)
                                 .epoch(record.connection.into())
-                                .wal_seq(engine.state().sequence),
+                                .wal_seq(engine.wal_sequence()),
                         );
                     }
                     dropped = dropped.saturating_add(1);
@@ -3004,7 +3029,7 @@ pub(crate) fn run_stoppable(
                         let _ = engine.checkpoint_failed();
                         runlog.emit(
                             Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                .wal_seq(engine.state().sequence)
+                                .wal_seq(engine.wal_sequence())
                                 .detail(&reason),
                         )
                     }
@@ -3047,7 +3072,7 @@ pub(crate) fn run_stoppable(
                             }
                             Err(reason) => {
                                 runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                    .wal_seq(engine.state().sequence)
+                                    .wal_seq(engine.wal_sequence())
                                     .detail(&format!("keeping Core WAL for learner: {reason}")));
                                 0
                             }
@@ -3064,7 +3089,7 @@ pub(crate) fn run_stoppable(
                 match finished {
                     Ok(report) => {
                         let mut checkpoint = Log::new(Category::Wal, Reason::CoreCheckpoint)
-                            .wal_seq(engine.state().sequence)
+                            .wal_seq(engine.wal_sequence())
                             .value("record", report.sequence)
                             .value("bytes", report.bytes)
                             .value("reclaimed", report.reclaimed.len() as u64)
@@ -3108,7 +3133,7 @@ pub(crate) fn run_stoppable(
                     }
                     Err(reason) => runlog.emit(
                         Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                            .wal_seq(engine.state().sequence)
+                            .wal_seq(engine.wal_sequence())
                             .detail(&reason),
                     ),
                 }
@@ -3138,7 +3163,7 @@ pub(crate) fn run_stoppable(
                 engine.commit_pending()?;
                 runlog.emit(
                     Log::new(Category::Gate, Reason::FeeScheduleExpired)
-                        .wal_seq(engine.state().sequence)
+                        .wal_seq(engine.wal_sequence())
                         .value(
                             "expires_ms",
                             config
@@ -3154,7 +3179,7 @@ pub(crate) fn run_stoppable(
                 alerts.emit(
                     crate::alerts::Kind::FeeScheduleExpired,
                     &reason,
-                    Some(engine.state().sequence),
+                    Some(engine.wal_sequence()),
                 );
             }
             let no_backlog =
@@ -3162,7 +3187,7 @@ pub(crate) fn run_stoppable(
             let emit_lifecycle_notes = |notes: Vec<crate::model_lifecycle::Note>, engine: &Engine| {
                         for note in notes {
                             let mut event = Log::new(Category::Model, Reason::ModelLifecycle)
-                                .wal_seq(engine.state().sequence)
+                                .wal_seq(engine.wal_sequence())
                                 .value("epoch", engine.state().model_epoch)
                                 .detail(&format!("{:?}: {}", note.phase, note.detail));
                             if let Some(hash) = &note.model_sha256 {
@@ -3236,6 +3261,13 @@ pub(crate) fn run_stoppable(
             {
                 driver.prepare_timed_disposal(&mut engine, ceiling)?;
             }
+            if !admission_flushing && let Some(ceiling) = quiet
+                && engine.state().config.mandate.disposal_cutoff_ns.is_some_and(|cutoff| {
+                    engine.state().clock_ns <= cutoff && cutoff < ceiling
+                })
+            {
+                engine.apply(Event::TerminalCutoffPassed { now_ns: ceiling })?;
+            }
             // Safety, leases, deadman, recovery and timeouts are served every
             // loop iteration under bounded ingress; they do not wait for a quiet
             // market or an empty ingress queue.
@@ -3256,7 +3288,7 @@ pub(crate) fn run_stoppable(
             if let Some(Err(reason)) = tick {
                 runlog.emit(
                     Log::new(Category::Trip, Reason::HaltDriverFailure)
-                        .wal_seq(engine.state().sequence)
+                        .wal_seq(engine.wal_sequence())
                         .detail(&reason),
                 );
                 engine.apply(Event::Trip {
@@ -3273,7 +3305,7 @@ pub(crate) fn run_stoppable(
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
-            alert_watch.observe(&alerts, engine.state());
+            alert_watch.observe(&alerts, &engine);
             let admission_flushing = engine.journal_flush_in_progress()?;
             if !admission_flushing {
                 latency.record_fsyncs(engine.journal_fsyncs());
@@ -3293,7 +3325,7 @@ pub(crate) fn run_stoppable(
                         Ok(cut) => published_core_cut = Some(cut),
                         Err(reason) => runlog.emit(
                             Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                .wal_seq(engine.state().sequence)
+                                .wal_seq(engine.wal_sequence())
                                 .detail(&format!("committed Core watermark: {reason}")),
                         ),
                     }
@@ -3354,7 +3386,7 @@ pub(crate) fn run_stoppable(
             })?;
         }
         watch.observe(&runlog, engine.state(), engine.state().clock_ns);
-        alert_watch.observe(&alerts, engine.state());
+        alert_watch.observe(&alerts, &engine);
         // Final order state transitions and stop-exit records are evidence too.
         eprintln!("shutdown: committing final evidence, elapsed_ms={}",
             shutdown_teardown_started.elapsed().as_millis());
@@ -3402,12 +3434,12 @@ pub(crate) fn run_stoppable(
         shutdown_teardown_started.elapsed().as_millis());
     latency.flush(&runlog);
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);
-    alert_watch.observe(&alerts, engine.state());
+    alert_watch.observe(&alerts, &engine);
     if let Err(reason) = &report {
         alerts.emit(
             crate::alerts::Kind::ServiceError,
             reason,
-            Some(engine.state().sequence),
+            Some(engine.wal_sequence()),
         );
     }
     crate::runlog::exit(
@@ -3474,7 +3506,7 @@ fn resume_after_stop(
     use crate::runlog::{Category, Event as Log, Reason};
     use mm_core::engine::SHUTDOWN_HALT;
     let latched = engine.state().halted.contains(SHUTDOWN_HALT);
-    let sequence = engine.state().sequence;
+    let sequence = engine.wal_sequence();
     match last_stop {
         Some(mm_core::engine::ServiceStop { sequence: stop_sequence, clean: true }) => {
             let public_only = !config.private && config.execution.is_none();
@@ -3543,7 +3575,7 @@ fn report_input_fault(
     runlog.emit(
         Log::new(Category::Connection, Reason::InputFault)
             .stream(private)
-            .wal_seq(state.sequence)
+            .state_sequence(state.sequence)
             .detail(&reason),
     );
     alerts.fault(&reason);
@@ -3657,7 +3689,7 @@ pub fn clear_request_cooldown(
         note: note.to_owned(),
     })?;
     engine.commit_pending()?;
-    let wal_seq = engine.state().sequence;
+    let wal_seq = engine.wal_sequence();
     let detail = format!("cleared cooldown until {blocked_until_ms} ms: {note}");
     if let Some(runlog) = &config.runlog {
         match crate::runlog::start(runlog, Instant::now(), wall_ns()) {
@@ -3747,7 +3779,7 @@ pub fn clear_operator_halt(
         note: note.to_owned(),
     })?;
     engine.commit_pending()?;
-    let wal_seq = engine.state().sequence;
+    let wal_seq = engine.wal_sequence();
     if let Some(runlog) = &config.runlog {
         match crate::runlog::start(runlog, Instant::now(), wall_ns()) {
             Ok((log, guard)) => {

@@ -467,7 +467,7 @@ pub struct SafeExit {
 /// Instantaneous self-financing slice for the next reduction selected by the
 /// existing exit policy. All economics use settlement currency. The displayed
 /// book is frozen and maximum possibly visible own depth is removed.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalDisposalDepth {
     pub book_epoch: u64,
     pub book_sequence: u64,
@@ -483,6 +483,31 @@ pub struct TerminalDisposalDepth {
     pub fees: crate::control::interval::Interval,
     pub cash_change: crate::control::interval::Interval,
     pub marked_wealth_change: crate::control::interval::Interval,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalSweepEvidence {
+    prefix: crate::facts::SweepPrefix,
+    cash_18_per_product_atom: i128,
+    side: i8,
+}
+
+impl TerminalSweepEvidence {
+    /// Gross trading cash on the frozen external book, for exactly the
+    /// quantity that was later booked. Fees are compared separately.
+    pub fn displayed_gross_cash_18(&self, filled_atoms: i64) -> Result<i128> {
+        if filled_atoms == 0 {
+            return Ok(0);
+        }
+        let quote = self.prefix.quote(filled_atoms)?;
+        if quote.filled != filled_atoms {
+            return Err("booked reduction exceeds displayed depth at the request limit".into());
+        }
+        quote.gross_product_atoms.checked_mul(self.cash_18_per_product_atom)
+            .and_then(|cash| cash.checked_mul(-i128::from(self.side)))
+            .ok_or_else(|| "terminal displayed gross cash overflow".into())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
@@ -613,6 +638,8 @@ pub enum Event {
         now_ns: u64,
         #[serde(deserialize_with = "required_option")]
         memory_cut: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cuts_verified: bool,
     },
     /// Ends the installed model's epoch: the model, its market state, its
     /// control snapshot and its last decision leave the state; the public
@@ -627,11 +654,20 @@ pub enum Event {
     InstallControl {
         snapshot: Box<ControlSnapshot>,
         now_ns: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cuts_verified: bool,
+    },
+    /// The Learner withdrew control for the installed model.
+    WithdrawControl {
+        snapshot_sha256: String,
+        now_ns: u64,
     },
     SwitchModel {
         model: Box<Model>,
         snapshot: Option<Box<ControlSnapshot>>,
         now_ns: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cuts_verified: bool,
     },
     /// One decision at the current cut (final design §9, §14.2): the
     /// evaluated active set and, when a candidate was chosen under send
@@ -654,6 +690,10 @@ pub enum Event {
     },
     ProtectiveCancelRequested {
         cancel_ttl_ns: u64,
+        now_ns: u64,
+    },
+    /// Advance a quiet committed clock past the terminal evaluation cutoff.
+    TerminalCutoffPassed {
         now_ns: u64,
     },
     DeadmanRequested {
@@ -739,6 +779,8 @@ pub enum Event {
     WithdrawUnsent {
         command_id: u64,
         now_ns: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        check_command_evidence: bool,
     },
     Timeout {
         command_id: u64,
@@ -1008,6 +1050,13 @@ pub struct State {
     /// The immutable control snapshot the decisions read (final design §11).
     #[serde(deserialize_with = "required_option")]
     pub control: Option<Arc<ControlSnapshot>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    model_cuts_verified: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    control_cuts_verified: bool,
+    /// Publication time of the most recently withdrawn control snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_withdrawn_through_ns: Option<u64>,
     /// The last committed decision and the review it is held to.
     #[serde(deserialize_with = "required_option")]
     pub last_decision: Option<DecisionRecord>,
@@ -1379,6 +1428,9 @@ impl State {
             market: None,
             execution: ExecutionBelief::default(),
             control: None,
+            model_cuts_verified: false,
+            control_cuts_verified: false,
+            control_withdrawn_through_ns: None,
             last_decision: None,
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
@@ -1854,7 +1906,6 @@ impl State {
     /// outstanding-obligation gates. Receipt and future liquidity uncertainty
     /// still belong to the conditional execution kernel.
     pub fn terminal_disposal_depth(&self, maximum_age_ns: u64) -> Result<Option<TerminalDisposalDepth>> {
-        use crate::control::interval::Interval;
         let Some((exit, plan)) = self.protective_exit_plan(self.clock_ns, 0)? else {
             return Ok(None);
         };
@@ -1866,26 +1917,51 @@ impl State {
                     exit.residual_reason.as_deref().unwrap_or("an applicable reduction")))
             };
         };
+        self.terminal_reduction_depth_at(action, self.clock_ns, maximum_age_ns)
+            .map(|(depth, _)| Some(depth))
+    }
+
+    /// Price an admitted reduce-only request on its pre-attempt facts.
+    /// This returns displayed depth at the request limit and signed fee terms.
+    pub fn terminal_reduction_depth_at(
+        &self, action: &Action, now_ns: u64, maximum_age_ns: u64,
+    ) -> Result<(TerminalDisposalDepth, Option<TerminalSweepEvidence>)> {
+        use crate::control::interval::Interval;
         let Action::Reduce { side, lots, limit } = action else {
             return Err("terminal depth action is not a reduction".into());
         };
+        if now_ns < self.clock_ns || i64::from(*side) != -self.ledger.position.signum() || *lots <= 0 {
+            return Err("Unknown: terminal depth request does not reduce the pre-attempt position".into());
+        }
         let mark = self.official_mark.as_ref().ok_or("Unknown: terminal depth lacks Official Mark")?;
         if [self.book.receive_ns, mark.receive_ns].into_iter().any(|received| {
-            self.clock_ns.checked_sub(received).is_none_or(|age| age > maximum_age_ns)
+            now_ns.checked_sub(received).is_none_or(|age| age > maximum_age_ns)
         }) {
             return Err("Unknown: terminal depth book/Mark cut is stale or in the future".into());
         }
         let contract = &self.config.contract;
         let fees = contract.fee_schedule.as_ref()
-            .filter(|fees| fees.usable_at(self.clock_ns / 1_000_000))
+            .filter(|fees| fees.usable_at(now_ns / 1_000_000))
             .ok_or("Unknown: terminal depth lacks an eligible signed fee schedule")?;
         fees.validate()?;
         let quantity = lots.checked_mul(contract.units().lot).ok_or("terminal depth quantity overflow")?;
+        if quantity.unsigned_abs() > self.ledger.position.unsigned_abs() {
+            return Err("Unknown: terminal depth request exceeds the pre-attempt position".into());
+        }
         let limit_atoms = limit.map(|price| price.checked_mul(contract.units().tick)
             .ok_or("terminal depth limit overflow")).transpose()?;
-        let sweep = self.book.sweep(*side, quantity, limit_atoms, self.own_displayed_bounds()?)?;
-        let notional = sweep.gross_product_atoms.checked_mul(contract.notional_multiplier()?)
+        let depth = self.book.sweep_prefix(*side, quantity, limit_atoms, self.own_displayed_bounds()?)?;
+        let sweep = depth.quote(quantity)?;
+        let multiplier = contract.notional_multiplier()?;
+        let notional = sweep.gross_product_atoms.checked_mul(multiplier)
             .ok_or("terminal depth notional overflow")?;
+        let sweep_evidence = crate::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)
+            .and_then(|scale| multiplier.checked_mul(10_i128.pow(u32::from(scale))))
+            .map(|cash_18_per_product_atom| TerminalSweepEvidence {
+                prefix: depth,
+                cash_18_per_product_atom,
+                side: *side,
+            });
         let money_scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
         let gross = Interval::from_integer(notional).div_positive(money_scale)?;
         let fee = if fees.taker_fee_millibp == 0 || sweep.filled == 0 {
@@ -1906,7 +1982,7 @@ impl State {
             .ok_or("terminal depth marked wealth overflow")?;
         let remaining = self.ledger.position.checked_add(i64::from(*side).checked_mul(sweep.filled)
             .ok_or("terminal depth fill overflow")?).ok_or("terminal depth residual position overflow")?;
-        Ok(Some(TerminalDisposalDepth {
+        Ok((TerminalDisposalDepth {
             book_epoch: self.book.epoch, book_sequence: self.book.sequence,
             book_receive_ns: self.book.receive_ns, mark_receive_ns: mark.receive_ns,
             mark_price_atoms: mark.price_atoms,
@@ -1916,40 +1992,165 @@ impl State {
             fees: fee,
             cash_change: gross.mul(Interval::point(-f64::from(*side)))?.sub(fee)?,
             marked_wealth_change: Interval::from_integer(edge).div_positive(money_scale)?.sub(fee)?,
-        }))
+        }, sweep_evidence))
     }
 
     /// Construct the inventory boundary directly from authoritative facts.
     /// A settled, unfunded flat lattice has exactly zero future trading wealth,
     /// quadratic variation and Funding under its only admissible policy.
     pub fn local_continuation_from_facts(
-        &self, model: &Model, now_ns: u64,
+        &self, model: &Model, now_ns: u64, through: &crate::control::model::Watermark,
+        inputs: Option<crate::control::snapshot::ContinuationInputs<'_>>,
+        check_solver_resources: fn(usize) -> Result<()>,
     ) -> Result<crate::control::snapshot::LocalContinuation> {
         use crate::control::{
             interval::Interval,
-            inventory::{InventoryBoundary, InventoryFunding, InventoryTerminal},
+            inventory::{InventoryBoundary, InventoryFunding, InventoryTerminal, SolverWork, reserve_solver_buffers},
             reward::{ValueVector, RESOURCE_COUNT},
             snapshot::{ContinuationApproximation, LocalContinuation},
         };
         self.check_model_contract(model)?;
+        through.validate()?;
+        if now_ns != self.clock_ns || !model.evidence_covered_by(through) {
+            return Err("Unknown: continuation must start at the committed account and model evidence cut".into());
+        }
         let maximum_gross_lots = u32::try_from(model.support.maximum_inventory_lots)
             .map_err(|_| "Unknown: inventory support exceeds continuation gross representation")?;
         let lattice = self.inventory_lattice(now_ns, model.support.maximum_inventory_lots, maximum_gross_lots)?;
-        if lattice != (0..=0) || !self.confirmed_flat_disposal(now_ns) {
-            return Err(format!(
-                "Unknown: continuation components missing for inventory {}..={}: conditional official-Mark quadratic variation, terminal exit depth/fees/settlement-time bounds, renewal finite-horizon model-error qualification, resting residual and pending-command joint path envelopes",
-                lattice.start(), lattice.end(),
-            ));
-        }
         let end = model.expires_ns;
         let remaining = end.checked_sub(now_ns).filter(|&duration| duration > 0)
             .ok_or("Unknown: continuation operating horizon has elapsed")? as f64 / 1e9;
         let (forecast, settlement_ns) = self.current_inventory_funding(model, now_ns)?;
-        let account_valid_until_ns = self.reconciled(now_ns)?.private_valid_until_ns;
+        let account = self.reconciled(now_ns)?;
+        let account_valid_until_ns = account.valid_until_ns.min(account.private_valid_until_ns);
         let valid_until_ns = forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns)
             .min(account_valid_until_ns).min(end).min(settlement_ns);
         if valid_until_ns <= now_ns {
             return Err("Unknown: no continuation validity remains at the committed account cut".into());
+        }
+        if lattice != (0..=0) || !self.confirmed_flat_disposal(now_ns) {
+            let missing = [
+                (inputs.as_ref().is_none_or(|inputs| inputs.official_mark.is_none()), "conditional Official Mark risk"),
+                (inputs.as_ref().is_none_or(|inputs| inputs.terminal.is_none()), "authorized conditional terminal exit law"),
+                (inputs.as_ref().is_none_or(|inputs| inputs.orders.is_none()), "joint resting and command path law"),
+                (settlement_ns <= end && inputs.as_ref().is_none_or(|inputs| inputs.funding.is_none()), "complete horizon Funding schedule"),
+            ];
+            let missing_evidence = || {
+                let components = missing.iter().filter_map(|&(absent, name)| absent.then_some(name))
+                    .collect::<Vec<_>>().join(", ");
+                format!("Unknown: inventory {}..={} lacks {components}", lattice.start(), lattice.end())
+            };
+            let Some(inputs) = inputs else {
+                return Err(missing_evidence());
+            };
+            let (Some(mark), Some((exit, rows)), Some(orders)) =
+                (inputs.official_mark, inputs.terminal, inputs.orders)
+            else {
+                return Err(missing_evidence());
+            };
+            let model_sha = model.sha256()?;
+            let cut_sha = self.working_transition_cut()?;
+            let authorization_sha = crate::joint::controller::fingerprint(&self.config.mandate)?;
+            if !through.covers(&mark.through)
+                || !through.covers(&exit.through) || !through.covers(&orders.through)
+            {
+                return Err("Unknown: continuation inputs exceed the committed evidence watermark".into());
+            }
+            if exit.model_sha256 != model_sha || exit.authorization_sha256 != authorization_sha
+                || Some(exit.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns || exit.operating_end_ns != end
+                || orders.model_sha256 != model_sha || orders.authorization_sha256 != authorization_sha
+                || orders.valuation_cut_sha256 != cut_sha || orders.operating_end_ns != end
+                || orders.maximum_gross_lots != maximum_gross_lots
+                || !crate::control::model::is_sha256(&orders.joint_path_law_sha256)
+            {
+                return Err("Unknown: terminal or order law does not match the current valuation, authorization and gross domain".into());
+            }
+            orders.through.validate()?;
+            let mut work = crate::control::inventory::ResourceLimitedWork::new(inputs.maximum_solver_work, check_solver_resources);
+            let mut valid_until_ns = valid_until_ns.min(orders.valid_until_ns);
+            let (funding, funding_evidence_sha) = if settlement_ns > end {
+                (Vec::new(), crate::joint::controller::fingerprint(&(forecast, settlement_ns, end))?)
+            } else {
+                let scope = inputs.funding.ok_or_else(missing_evidence)?;
+                scope.through.validate()?;
+                if !through.covers(&scope.through) || scope.model_sha256 != model_sha
+                    || scope.authorization_sha256 != authorization_sha
+                    || scope.valuation_cut_sha256 != cut_sha || scope.operating_end_ns != end
+                    || !crate::control::model::is_sha256(&scope.schedule_sha256)
+                {
+                    return Err("Unknown: horizon Funding evidence does not match the valuation or operating horizon".into());
+                }
+                valid_until_ns = valid_until_ns.min(scope.valid_until_ns);
+                if valid_until_ns <= now_ns {
+                    return Err("Unknown: horizon Funding evidence has expired".into());
+                }
+                let next = scope.settlements.last().filter(|next| next.settlement_ns == settlement_ns)
+                    .ok_or("Unknown: horizon Funding evidence lacks the next official settlement")?;
+                let forecast_rate = forecast.rate_interval()?;
+                if next.rate.lower > forecast_rate.lower || next.rate.upper < forecast_rate.upper {
+                    return Err("Unknown: horizon Funding rate does not enclose the current forecast".into());
+                }
+                let state_count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
+                    .map_err(|_| "Funding inventory lattice size overflow")?;
+                let count = scope.settlements.len();
+                let cash_count = state_count.checked_mul(count).ok_or("Funding cash work overflow")?;
+                work.charge(cash_count.checked_add(count).ok_or("Funding cash work overflow")?)?;
+                reserve_solver_buffers(&mut work, &[
+                    (count, std::mem::size_of::<InventoryFunding>()),
+                    (cash_count, std::mem::size_of::<Interval>()),
+                ])?;
+                work.reserve(1 << 16)?;
+                let evidence_sha = crate::joint::controller::fingerprint(&scope)?;
+                let mut previous = None;
+                let mut funding = Vec::with_capacity(count);
+                for settlement in scope.settlements {
+                    if settlement.settlement_ns < settlement_ns || settlement.settlement_ns > end
+                        || previous.is_some_and(|time| settlement.settlement_ns >= time)
+                    {
+                        return Err("Unknown: horizon Funding settlements must be distinct, ordered and within the operating horizon".into());
+                    }
+                    previous = Some(settlement.settlement_ns);
+                    let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, settlement.rate)?;
+                    let cash_by_state = lattice.clone().map(|lots| {
+                        cash_per_long_lot.mul(Interval::from_integer(i128::from(lots)))
+                    }).collect::<Result<Vec<_>>>()?;
+                    funding.push(InventoryFunding {
+                        settlement_ns: settlement.settlement_ns,
+                        remaining_seconds: (end - settlement.settlement_ns) as f64 / 1e9,
+                        cash_by_state,
+                    });
+                }
+                (funding, evidence_sha)
+            };
+            if valid_until_ns <= now_ns {
+                return Err("Unknown: continuation order or Funding evidence has expired".into());
+            }
+            let (terminal_exit, terminal) = crate::control::terminal::TerminalExitEvidence::evaluate(exit, rows, lattice.clone(), &mut work)?;
+            let boundary = InventoryBoundary {
+                terminal, funding, model_error: ValueVector::zero(),
+                maximum_step_seconds: inputs.maximum_step_seconds,
+                poisson_tail_tolerance: inputs.poisson_tail_tolerance,
+                maximum_solver_work: inputs.maximum_solver_work,
+                time_value_tolerance: inputs.time_value_tolerance,
+            };
+            let evidence_sha256 = crate::joint::controller::fingerprint(&(
+                "continuation-facts-v1", through, &cut_sha, &mark, &terminal_exit, &orders,
+                &funding_evidence_sha, &boundary, now_ns, valid_until_ns,
+            ))?;
+            let continuation = LocalContinuation {
+                evidence_sha256, market_parameters_sha256: model.market.parameters_sha256.clone(),
+                operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
+                maximum_remaining_seconds: remaining, maximum_gross_lots,
+                approximation: ContinuationApproximation::ProvisionalRenewal,
+                official_mark_risk: Some(mark), terminal_exit: Some(terminal_exit), inventory_boundary: boundary,
+                resting_orders: orders.resting_orders, resting_inventory_reference: Some(orders.inventory_reference),
+                pending_command: Some(orders.pending_command), joint_resting_residual: Some(orders.joint_resting_residual),
+                uncovered_command: Some(orders.uncovered_command),
+            };
+            continuation.validate_inputs()?;
+            self.check_official_mark_risk_units(&continuation)?;
+            self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
+            return Ok(continuation);
         }
         let funding = if settlement_ns <= end {
             vec![InventoryFunding {
@@ -1972,14 +2173,14 @@ impl State {
         };
         let continuation = LocalContinuation {
             evidence_sha256: crate::joint::controller::fingerprint(&(
-                self.working_transition_cut()?, &model.market.parameters_sha256,
+                through, self.working_transition_cut()?, &model.market.parameters_sha256,
                 &boundary, now_ns, valid_until_ns, end,
             ))?,
             market_parameters_sha256: model.market.parameters_sha256.clone(),
             operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
             maximum_remaining_seconds: remaining, maximum_gross_lots: 0,
             approximation: ContinuationApproximation::ExactSettledFlat,
-            mark_variance_ticks2_per_second: Interval::point(0.0), inventory_boundary: boundary,
+            official_mark_risk: None, terminal_exit: None, inventory_boundary: boundary,
             resting_orders: Vec::new(), resting_inventory_reference: None,
             pending_command: None, joint_resting_residual: None, uncovered_command: None,
         };
@@ -2020,20 +2221,55 @@ impl State {
         now_ns: u64,
         model: &Model,
         continuation: &crate::control::snapshot::LocalContinuation,
+        through: &crate::control::model::Watermark,
         constraints: &crate::control::reward::OperatingConstraints,
         review_seconds: f64,
         certified_until_ns: u64,
         check_solver_resources: fn(usize) -> Result<()>,
+        certify: impl FnOnce(
+            &crate::control::inventory::InventoryPolicy,
+            &crate::control::inventory::InventoryValues,
+            &str, &str, &str,
+            &mut dyn crate::control::inventory::SolverWork,
+        ) -> Result<crate::control::snapshot::RenewalReviewInputs>,
     ) -> Result<(
+        Option<crate::control::snapshot::LocalContinuation>,
         crate::control::inventory::InventoryValues,
         Vec<crate::control::snapshot::InventoryDecision>,
         crate::control::snapshot::WorkingAssessment,
         Result<crate::control::inventory::InventoryRenewalResidual>,
     )> {
         use crate::control::inventory::{ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
-        use crate::control::snapshot::InventoryDecision;
+        use crate::control::snapshot::{ContinuationApproximation, InventoryDecision, RenewalErrorCertificate};
+        use crate::joint::controller::fingerprint;
         check_solver_resources(0)?;
+        let provisional_renewal = match &continuation.approximation {
+            ContinuationApproximation::FrozenRenewal { .. } =>
+                return Err("Unknown: inventory solve requires fresh provisional inputs".into()),
+            ContinuationApproximation::ProvisionalRenewal => true,
+            ContinuationApproximation::ExactSettledFlat => false,
+        };
+        continuation.validate_inputs()?;
         self.check_model_contract(model)?;
+        through.validate()?;
+        if now_ns != self.clock_ns || !model.evidence_covered_by(through)
+            || continuation.official_mark_risk.as_ref().is_some_and(|risk| !through.covers(&risk.through))
+        {
+            return Err("Unknown: inventory inputs exceed the committed account and model evidence cut".into());
+        }
+        self.check_official_mark_risk_units(continuation)?;
+        if let Some(exit) = &continuation.terminal_exit
+            && (exit.scope.model_sha256 != model.sha256()?
+                || exit.scope.authorization_sha256 != fingerprint(&self.config.mandate)?
+                || Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns
+                || !through.covers(&exit.scope.through))
+        {
+            return Err("Unknown: terminal exit evidence does not apply to the current model, authorization or WAL cut".into());
+        }
+        if !continuation.applies(&model.market.parameters_sha256, model.expires_ns, now_ns) {
+            return Err("Unknown: inventory continuation does not cover the model and current cut".into());
+        }
+        let valuation_cut_sha256 = self.working_transition_cut()?;
         self.check_model_available()?;
         let installed = self.model.as_ref().ok_or("Unknown: reference inventory has no installed model")?;
         if !model.market.shares_memory_basis(&installed.market) {
@@ -2066,6 +2302,8 @@ impl State {
         let review_duration_ns = review_end_ns.checked_sub(now_ns).filter(|&duration| duration > 0)
             .ok_or("Unknown: no reference review time remains before Funding or publication expiry")?;
         let horizon = review_duration_ns as f64 / 1e9;
+        let review_deadline = crate::control::interval::Interval::point(horizon);
+        let source_remaining = crate::control::interval::Interval::point(remaining.upper);
         self.check_inventory_funding_at(model, continuation, now_ns, lattice.clone())?;
         let contract = &self.config.contract;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
@@ -2131,15 +2369,45 @@ impl State {
             let waiting_capital = contract.required_margin(contract.notional(mark, waiting_quantity)?)?
                 as f64 / money_scale;
             let (waiting, _) = crate::control::select::inventory_reference_rows(
-                &inputs, model, continuation, &lattice, lots, &[], horizon, waiting_capital,
+                &inputs, model, continuation, &lattice, lots, &[], review_end_ns, review_deadline, source_remaining, None,
+                crate::control::interval::Interval::point(waiting_capital),
                 &settlement.terminal[index].disposal, Some(constraints), true, &mut reference_review, &mut work, None,
             )?;
             states.push(waiting.ok_or("reference inventory lacks a waiting baseline")?);
             capital_by_inventory.push(waiting_capital);
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
-        let (policy, values, possibly_positive) = policy.improve_reference(
+        let (policy, values, possibly_positive, (proof, renewal_residual)) = policy.improve_reference(
             continuation.maximum_remaining_seconds, remaining, constraints, &mut work,
+            |policy, provisional, work| {
+                let (error, proof, identity) = if provisional_renewal {
+                    let policy_sha = policy.original_review_policy_sha256(continuation.maximum_remaining_seconds, work)?;
+                    provisional.admit_fingerprint(work)?;
+                    let values_sha = fingerprint(provisional)?;
+                    work.charge(continuation.resting_orders.len())?;
+                    let inputs_sha = continuation.renewal_inputs_sha256()?;
+                    let review_inputs = certify(policy, provisional, &policy_sha, &values_sha, &inputs_sha, work)?;
+                    let coverage = &review_inputs.coverage;
+                    if coverage.original_policy_sha256 != policy_sha
+                        || coverage.provisional_inventory_values_sha256 != values_sha
+                        || coverage.continuation_inputs_sha256 != inputs_sha
+                        || coverage.inventory_lots.as_slice() != provisional.lots()
+                        || coverage.market_parameters_sha256 != continuation.market_parameters_sha256
+                        || coverage.authorization_sha256 != fingerprint(&self.config.mandate)?
+                        || coverage.valuation_cut_sha256 != valuation_cut_sha256
+                        || coverage.operating_end_ns != continuation.operating_end_ns
+                        || coverage.maximum_horizon_seconds != continuation.maximum_remaining_seconds
+                    {
+                        return Err("Unknown: original review residual evidence differs from the provisional solve".into());
+                    }
+                    let evidence = review_inputs.evaluate(policy, provisional, settlement, work)?;
+                    (evidence.cumulative_error(settlement)?, Some(evidence), Some((policy_sha, values_sha)))
+                } else {
+                    (crate::control::reward::ValueVector::zero(), None, None)
+                };
+                let residual = policy.renewal_residual(provisional, now_ns, continuation.operating_end_ns, identity, work);
+                Ok((error.clone(), (proof.map(|proof| (proof, error)), residual)))
+            },
             |waiting, selected, offset, work| {
                 let lots = waiting.lots;
                 let index = usize::try_from(i128::from(lots) - i128::from(*lattice.start()))
@@ -2153,8 +2421,9 @@ impl State {
                     let position = reference_posts.binary_search_by_key(&key, |candidate| post_key(candidate))
                         .map_err(|_| "selected reference is outside the enumerated quote domain")?;
                     return crate::control::select::inventory_reference_rows(
-                        &inputs, model, continuation, &lattice, lots, &[reference_posts[position]], horizon,
-                        waiting_capital, &waiting.disposal, None, false, &mut reference_review, work, None,
+                        &inputs, model, continuation, &lattice, lots, &[reference_posts[position]], review_end_ns,
+                        review_deadline, source_remaining, None, crate::control::interval::Interval::point(waiting_capital),
+                        &waiting.disposal, None, false, &mut reference_review, work, None,
                     ).map(|(_, rows)| (rows, None));
                 }
                 legal_quotes.clear();
@@ -2196,7 +2465,8 @@ impl State {
                     }
                 }
                 let (_, choices) = crate::control::select::inventory_reference_rows(
-                    &inputs, model, continuation, &lattice, lots, &legal_quotes, horizon, waiting_capital,
+                    &inputs, model, continuation, &lattice, lots, &legal_quotes, review_end_ns, review_deadline, source_remaining, None,
+                    crate::control::interval::Interval::point(waiting_capital),
                     &waiting.disposal, Some(constraints), false, &mut reference_review, work, None,
                 )?;
                 let no_legal_quantity = (!buy_allowed || buy_room < minimum_possible_quote)
@@ -2224,6 +2494,22 @@ impl State {
                     None => InventoryDecision::Unknown,
                 }
             }).collect::<Vec<_>>();
+        let certified = proof.map(|(proof, error)| -> Result<_> {
+            let final_policy_sha = policy.original_review_policy_sha256(
+                continuation.maximum_remaining_seconds, &mut work,
+            )?;
+            if final_policy_sha != proof.coverage.original_policy_sha256 {
+                return Err("Unknown: final reference policy differs from the residual-certified policy".into());
+            }
+            let certificate = RenewalErrorCertificate::seal(proof, &values, &decisions, &mut work)?;
+            let mut certified = continuation.clone();
+            certified.inventory_boundary.model_error = error;
+            certified.approximation = ContinuationApproximation::FrozenRenewal { certificate: Box::new(certificate) };
+            Ok(certified)
+        }).transpose()?;
+        let continuation = certified.as_ref().unwrap_or(continuation);
+        continuation.validate()?;
+        continuation.validate_inventory_reference(&values)?;
         let index = settlement.terminal.binary_search_by_key(&inputs.inventory_lots, |state| state.lots)
             .map_err(|_| "working inventory lacks terminal disposal evidence")?;
         let review = reference_review.as_mut().ok_or("reference review unavailable")?;
@@ -2251,7 +2537,7 @@ impl State {
                 }
                 Ok(true)
             },
-            self.working_transition_cut()?, review_duration_ns,
+            valuation_cut_sha256, review_duration_ns,
         );
         let working_assessment = match working_transition {
             Ok(assessment) => assessment,
@@ -2261,18 +2547,7 @@ impl State {
             }
             Err(reason) => return Err(reason),
         };
-        if matches!(&continuation.approximation,
-            crate::control::snapshot::ContinuationApproximation::FrozenRenewal { .. })
-        {
-            let original_policy_sha256 = policy.original_review_policy_sha256(
-                continuation.maximum_remaining_seconds, &mut work,
-            )?;
-            continuation.validate_solved_policy(&original_policy_sha256, &values, &decisions, &mut work)?;
-        }
-        let renewal_residual = policy.renewal_residual(
-            &values, crate::control::interval::Interval::point(remaining.upper), &mut work,
-        );
-        Ok((values, decisions, working_assessment, renewal_residual))
+        Ok((certified, values, decisions, working_assessment, renewal_residual))
     }
 
     /// Check one passive reference quote at a counterfactual lot coordinate
@@ -2689,6 +2964,19 @@ impl State {
         }
         Ok(())
     }
+    pub fn model_cuts_verified(&self) -> bool {
+        self.model_cuts_verified
+    }
+
+    pub fn control_cuts_verified(&self) -> bool {
+        self.control_cuts_verified
+    }
+
+    /// Whether this cut was verified when the current model or control was installed.
+    pub fn has_installed_publication_cut(&self, cut: &crate::control::model::Watermark) -> bool {
+        installed_publication_cuts(self).any(|known| known == cut)
+    }
+
     /// The installed model binds the current contract and authorization end.
     pub(crate) fn check_model_contract(&self, model: &Model) -> Result<()> {
         model.validate()?;
@@ -2714,6 +3002,12 @@ impl State {
     }
     fn check_control_binding(&self, model: &Model, snapshot: &ControlSnapshot) -> Result<()> {
         snapshot.validate()?;
+        self.check_official_mark_risk_units(&snapshot.continuation)?;
+        if snapshot.continuation.terminal_exit.as_ref().is_some_and(|exit| {
+            Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns
+        }) {
+            return Err("Unknown: terminal exit evidence uses a different authorized disposal cutoff".into());
+        }
         if snapshot.model_sha256 != model.sha256()? {
             return Err("control snapshot belongs to another model".into());
         }
@@ -2744,6 +3038,13 @@ impl State {
                 .is_none_or(|until| snapshot.valid_until_ns > until)
         {
             return Err("control snapshot claims unsupported statistical qualification".into());
+        }
+        Ok(())
+    }
+
+    fn check_official_mark_risk_units(&self, continuation: &crate::control::snapshot::LocalContinuation) -> Result<()> {
+        if continuation.official_mark_risk.as_ref().is_some_and(|risk| risk.tick_atoms != self.config.contract.units().tick) {
+            return Err("Unknown: Official Mark risk uses a different price tick".into());
         }
         Ok(())
     }
@@ -3155,6 +3456,14 @@ impl State {
         self.check_model_contract(model)?;
         self.check_model_available()?;
         let scope = self.active_identification_scope(now_ns);
+        if !self.model_cuts_verified || (scope.is_none() && !self.control_cuts_verified) {
+            return Err("Unknown: installed decision evidence requires WAL cut verification".into());
+        }
+        if scope.is_none() && model.execution.qualification.as_ref()
+            .is_some_and(|proof| !proof.current_command_evidence())
+        {
+            return Err("Unknown: command execution evidence requires requalification".into());
+        }
         let market = self.market.as_ref().ok_or("no market state")?;
         let account = self.control_account_cut(now_ns)?;
         let inputs = self.control_inputs_for_model(
@@ -3288,18 +3597,20 @@ impl State {
         })
     }
     pub fn active_identification_scope(&self, now_ns: u64) -> Option<&crate::risk::IdentificationScope> {
+        let scope = self.config.mandate.identification.as_ref()?;
         let model = self.model.as_ref()?;
+        if now_ns >= scope.expires_ns.min(model.expires_ns)
+            || self.config.mandate.experiment_loss_product_atoms <= 0
+        {
+            return None;
+        }
         let ready = self.control.as_ref().is_some_and(|control| {
             let value = &control.continuation;
             value.applies(&model.market.parameters_sha256, model.expires_ns, now_ns)
                 && model.execution.has_live_fill_evidence(now_ns)
                 && value.covers_command_paths(now_ns)
         });
-        self.config.mandate.identification.as_ref().filter(|scope| {
-            !ready
-                && now_ns < scope.expires_ns.min(model.expires_ns)
-                && self.config.mandate.experiment_loss_product_atoms > 0
-        })
+        (!ready).then_some(scope)
     }
 
     fn economic_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
@@ -3338,10 +3649,11 @@ impl State {
     }
 
     fn inventory_funding_cash_per_long_lot(
-        &self, model: &Model, forecast: &crate::facts::FundingForecast,
+        &self, model: &Model, rate: crate::control::interval::Interval,
     ) -> Result<crate::control::interval::Interval> {
         use crate::control::interval::Interval;
 
+        rate.validate()?;
         let contract = &self.config.contract;
         let units = contract.units();
         let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
@@ -3353,7 +3665,7 @@ impl State {
         let mark = Interval::from_integer(minimum_mark).hull(Interval::from_integer(maximum_mark));
         let money = Interval::from_integer(contract.notional(1, units.lot)?)
             .div_positive(Interval::from_integer(money_scale))?;
-        mark.mul(money)?.mul(forecast.rate_interval()?)?.scale(-1.0)
+        mark.mul(money)?.mul(rate)?.scale(-1.0)
     }
 
     fn check_inventory_funding_at(
@@ -3380,7 +3692,7 @@ impl State {
         }
         let cash = next.filter(|cash| cash.settlement_ns == until)
             .ok_or("Unknown: inventory continuation lacks the next Funding boundary")?;
-        let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, forecast)?;
+        let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, forecast.rate_interval()?)?;
         let mut inventory = inventory.into_iter().peekable();
         let Some(&first) = inventory.peek() else { return Ok(()) };
         let start = boundary.terminal.partition_point(|state| state.lots < first);
@@ -4073,6 +4385,7 @@ impl State {
         {
             return Err("stale or no longer attempted intent".into());
         }
+        self.check_current_command_evidence(intent)?;
         let action = &intent.command.action;
         match action {
             Action::Cancel { .. } => return self.check_cancel_intent(intent, now_ns),
@@ -4136,6 +4449,22 @@ impl State {
         self.check_maker_commitment(intent, now_ns)?;
         if intent.status == CommandStatus::Prepared {
             self.quote_gate(&intent.command.action, now_ns)?;
+        }
+        Ok(())
+    }
+    fn check_current_command_evidence(&self, intent: &Intent) -> Result<()> {
+        let needs_evidence = intent.economic_cancel_filled.is_some()
+            || (matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+                && intent.decision_certificate.as_ref().is_some_and(|certificate| !certificate.identification));
+        let maker = matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. });
+        if (maker && !self.model_cuts_verified) || (needs_evidence && !self.control_cuts_verified) {
+            return Err("command requires verified installation evidence".into());
+        }
+        if needs_evidence && !self.model.as_ref()
+            .and_then(|model| model.execution.qualification.as_ref())
+            .is_some_and(|proof| proof.current_command_evidence())
+        {
+            return Err("command execution evidence requires requalification".into());
         }
         Ok(())
     }
@@ -4363,6 +4692,7 @@ impl State {
         if intent.status != CommandStatus::Prepared
             || now >= intent.expires_ns
             || intent.rule_version != self.config.contract.identity.rules_version
+            || self.check_current_command_evidence(intent).is_err()
         {
             return false;
         }
@@ -4468,6 +4798,7 @@ impl State {
                 wal_anchor: None,
             });
             if opening {
+                self.operating_ledger.start_observed_drawdown(trading_cash_18);
                 self.operating_opening = boundary;
             } else {
                 self.operating_ledger.closing = boundary;
@@ -5248,8 +5579,10 @@ impl State {
                 self.health = None;
                 self.safety.health = None;
                 self.model = None;
+                self.model_cuts_verified = false;
                 self.market = None;
                 self.control = None;
+                self.control_cuts_verified = false;
                 self.last_decision = None;
                 self.model_since_ns = None;
                 self.model_unavailable = None;
@@ -5900,7 +6233,7 @@ impl State {
                     h.book = crate::health::FeedHealth::invalid(reason);
                 }
             }
-            Event::InstallModel { model, now_ns, memory_cut } => {
+            Event::InstallModel { model, now_ns, memory_cut, cuts_verified } => {
                 self.clock(*now_ns)?;
                 self.check_model_contract(model)?;
                 if self.model.is_some() {
@@ -5987,30 +6320,44 @@ impl State {
                     .checked_add(1)
                     .ok_or("model epoch overflow")?;
                 self.model = Some(model);
+                self.model_cuts_verified = *cuts_verified;
                 self.market = Some(market);
                 self.control = None;
+                self.control_cuts_verified = false;
                 self.last_decision = None;
                 self.model_since_ns = Some(formed_ns);
                 self.model_unavailable = None;
                 self.refresh_market(*now_ns)?;
                 self.refresh_execution(*now_ns)?;
             }
-            Event::InstallControl { snapshot, now_ns } => {
+            Event::InstallControl { snapshot, now_ns, cuts_verified } => {
                 self.clock(*now_ns)?;
                 self.check_control_contract(snapshot)?;
                 if !snapshot.covers(*now_ns)
-                    || snapshot.evidence_through.sequence > self.sequence
+                    || self.control_withdrawn_through_ns.is_some_and(|time| snapshot.published_at_ns <= time)
                     || self.control.as_ref().is_some_and(|installed| {
                         snapshot.published_at_ns <= installed.published_at_ns
-                            || snapshot.evidence_through.sequence < installed.evidence_through.sequence
+                            || !snapshot.evidence_through.covers(&installed.evidence_through)
                     })
                 {
                     return Err("control snapshot is stale or uncommitted".into());
                 }
                 self.control = Some(Arc::from(snapshot.clone()));
+                self.control_cuts_verified = *cuts_verified;
                 self.last_decision = None;
             }
-            Event::SwitchModel { model, snapshot, now_ns } => {
+            Event::WithdrawControl { snapshot_sha256, now_ns } => {
+                self.clock(*now_ns)?;
+                let installed = self.control.as_ref().ok_or("no installed control to withdraw")?;
+                if installed.sha256()? != *snapshot_sha256 {
+                    return Err("control withdrawal does not bind the installed snapshot".into());
+                }
+                self.control_withdrawn_through_ns = Some(installed.published_at_ns);
+                self.control = None;
+                self.control_cuts_verified = false;
+                self.last_decision = None;
+            }
+            Event::SwitchModel { model, snapshot, now_ns, cuts_verified } => {
                 self.clock(*now_ns)?;
                 self.check_model_contract(model)?;
                 if self.model_fault.is_some() || self.model_unavailable.is_some() {
@@ -6020,10 +6367,10 @@ impl State {
                 if let Some(snapshot) = snapshot {
                     self.check_control_binding(model, snapshot)?;
                     if !snapshot.covers(*now_ns)
-                        || snapshot.evidence_through.sequence > self.sequence
+                        || self.control_withdrawn_through_ns.is_some_and(|time| snapshot.published_at_ns <= time)
                         || self.control.as_ref().is_some_and(|installed| {
                             snapshot.published_at_ns < installed.published_at_ns
-                                || snapshot.evidence_through.sequence < installed.evidence_through.sequence
+                                || !snapshot.evidence_through.covers(&installed.evidence_through)
                         })
                     {
                         return Err("model switch snapshot is stale or uncommitted".into());
@@ -6034,11 +6381,10 @@ impl State {
                 if !law.shares_memory_basis(previous_law) {
                     return Err("model switch cannot reuse the current market memory".into());
                 }
-                if model.market.trained_through.sequence > self.sequence
-                    || model.execution.evidence.through.sequence > self.sequence
-                    || model.execution.evidence.through.sequence < previous.execution.evidence.through.sequence
+                if !model.built_through.covers(&previous.built_through)
+                    || !model.execution.evidence.through.covers(&previous.execution.evidence.through)
                 {
-                    return Err("model switch has stale or uncommitted evidence".into());
+                    return Err("model switch has stale evidence".into());
                 }
                 let market = self.market.as_mut().ok_or("model switch lacks market state")?;
                 if market.degraded.is_some() {
@@ -6048,7 +6394,9 @@ impl State {
                 market.model_sha256 = model.sha256()?;
                 self.model_epoch = self.model_epoch.checked_add(1).ok_or("model epoch overflow")?;
                 self.model = Some(Arc::from(model.clone()));
+                self.model_cuts_verified = *cuts_verified;
                 self.control = snapshot.as_deref().map(|value| Arc::new(value.clone()));
+                self.control_cuts_verified = *cuts_verified && snapshot.is_some();
                 self.last_decision = None;
             }
             Event::Decision { record, now_ns } => {
@@ -6096,8 +6444,10 @@ impl State {
                     _ => None,
                 };
                 self.model = None;
+                self.model_cuts_verified = false;
                 self.market = None;
                 self.control = None;
+                self.control_cuts_verified = false;
                 self.model_since_ns = None;
                 self.last_decision = None;
                 self.model_fault = None;
@@ -6142,6 +6492,14 @@ impl State {
                 self.clock(*now_ns)?;
                 self.last_decision = None;
                 self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
+            }
+            Event::TerminalCutoffPassed { now_ns } => {
+                if self.config.mandate.disposal_cutoff_ns.is_none_or(|cutoff| {
+                    self.clock_ns > cutoff || *now_ns <= cutoff
+                }) {
+                    return Err("terminal cutoff timer must cross the authorized disposal cutoff".into());
+                }
+                self.clock(*now_ns)?;
             }
             Event::DeadmanRequested { now_ns } => {
                 self.clock(*now_ns)?;
@@ -6352,7 +6710,7 @@ impl State {
                 }
                 self.activate_ready(*now_ns)?;
             }
-            Event::WithdrawUnsent { command_id, now_ns } => {
+            Event::WithdrawUnsent { command_id, now_ns, check_command_evidence } => {
                 self.clock(*now_ns)?;
                 let intent = self
                     .commands
@@ -6371,6 +6729,12 @@ impl State {
                         && intent.economic_cancel_filled.is_some() => self.check_cancel_intent(&intent, *now_ns),
                     _ => return Err("command has no withdrawable economic admission".into()),
                 };
+                let eligibility = eligibility.and_then(|()| {
+                    if *check_command_evidence {
+                        self.check_current_command_evidence(&intent)?;
+                    }
+                    Ok(())
+                });
                 let Err(reason) = eligibility else {
                     return Err("quote still passes its admission gates; not withdrawn".into());
                 };
@@ -6401,8 +6765,10 @@ impl State {
                 }
                 self.healthy(self.clock_ns)?;
                 self.model = None;
+                self.model_cuts_verified = false;
                 self.market = None;
                 self.control = None;
+                self.control_cuts_verified = false;
                 self.last_decision = None;
             }
             Event::Attempt {
@@ -7027,7 +7393,7 @@ pub struct Engine {
     /// send attempt; observability only, never journaled).
     taken_commands: u64,
     /// Journal sequence, state sequence after it and chain hash of the
-    /// records this process appended last, oldest first (never journaled).
+    /// recent records, oldest first (never journaled).
     appended: std::collections::VecDeque<(u64, u64, [u8; 32])>,
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
@@ -7407,9 +7773,140 @@ fn timed_fact(fact: &mut serde_json::Value) -> Option<&mut Object> {
     .then(|| body.as_object_mut())
     .flatten()
 }
-/// Deterministic replay of journal records, from scratch or on top of a
-/// checkpoint. A refusal it records in `mismatch` means the checkpoint does
-/// not belong to this chain; any other error is the journal's.
+pub fn model_publication_cuts(model: &Model) -> Vec<&crate::control::model::Watermark> {
+    let mut cuts = vec![&model.built_through, &model.market.trained_through, &model.execution.evidence.through];
+    if let Some(qualification) = &model.market.qualification {
+        cuts.push(&qualification.scored_through);
+    }
+    if let Some(initialization) = &model.market.memory_initialization {
+        cuts.push(&initialization.through);
+    }
+    if let Some(bound) = &model.market.memory_initialization_bound {
+        cuts.push(&bound.through);
+    }
+    if let Some(qualification) = &model.execution.qualification {
+        cuts.extend([
+            &qualification.trained_through,
+            &qualification.first_scored_attempt,
+            &qualification.scored_through,
+        ]);
+    }
+    for cell in &model.execution.fill_cells {
+        cuts.extend([&cell.trained_through, &cell.first_scored_at, &cell.scored_through]);
+    }
+    cuts
+}
+
+pub fn snapshot_publication_cuts(snapshot: &ControlSnapshot) -> Vec<&crate::control::model::Watermark> {
+    let mut cuts = vec![&snapshot.evidence_through];
+    if let Some(risk) = &snapshot.continuation.official_mark_risk {
+        cuts.push(&risk.through);
+    }
+    if let Some(terminal) = &snapshot.continuation.terminal_exit {
+        cuts.push(&terminal.scope.through);
+    }
+    cuts
+}
+
+/// Every publication evidence watermark validated against Core WAL history.
+fn publication_cuts(event: &Event) -> Vec<&crate::control::model::Watermark> {
+    match event {
+        Event::InstallModel { model, .. } => model_publication_cuts(model),
+        Event::InstallControl { snapshot, .. } => snapshot_publication_cuts(snapshot),
+        Event::SwitchModel { model, snapshot, .. } => {
+            let mut cuts = model_publication_cuts(model);
+            if let Some(snapshot) = snapshot {
+                cuts.extend(snapshot_publication_cuts(snapshot));
+            }
+            cuts
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn publication_verification(event: &Event) -> bool {
+    match event {
+        Event::InstallModel { cuts_verified, .. }
+        | Event::InstallControl { cuts_verified, .. }
+        | Event::SwitchModel { cuts_verified, .. } => *cuts_verified,
+        _ => false,
+    }
+}
+
+/// Only installations committed by a writer that verified the named cuts
+/// carry provenance forward across a checkpoint or WAL reclamation.
+fn installed_publication_cuts(state: &State) -> impl Iterator<Item = &crate::control::model::Watermark> {
+    state.model.iter().filter(|_| state.model_cuts_verified)
+        .flat_map(|model| model_publication_cuts(model))
+        .chain(state.control.iter().filter(|_| state.control_cuts_verified)
+            .flat_map(|snapshot| snapshot_publication_cuts(snapshot)))
+}
+
+fn installed_publication_hashes(state: &State) -> Result<BTreeMap<u64, [u8; 32]>> {
+    let mut cuts = BTreeMap::new();
+    for cut in installed_publication_cuts(state) {
+        cut.validate()?;
+        let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid publication chain hash")?;
+        record_publication_cut(&mut cuts, cut.sequence, hash)?;
+    }
+    Ok(cuts)
+}
+
+/// Verify requested older cuts against a suffix ending at a trusted cut.
+fn verify_retained_cuts(
+    path: &Path,
+    max_record: usize,
+    anchor: (u64, [u8; 32]),
+    cuts: BTreeMap<u64, [u8; 32]>,
+) -> Result<()> {
+    if cuts.is_empty() {
+        return Ok(());
+    }
+    let mut reader = Journal::reader(path, max_record)?;
+    let mut matched = BTreeSet::new();
+    let mut previous = None::<u64>;
+    while let Some(record) = reader.next_cut() {
+        let (sequence, hash) = record?;
+        if previous.is_some_and(|prior| prior.checked_add(1) != Some(sequence)) {
+            matched.clear();
+        }
+        if cuts.get(&sequence) == Some(&hash) {
+            matched.insert(sequence);
+        }
+        if sequence == anchor.0 {
+            if hash == anchor.1 && cuts.len() == matched.len() {
+                return Ok(());
+            }
+            break;
+        }
+        previous = Some(sequence);
+    }
+    Err("publication cut is outside the verified durable Core WAL".into())
+}
+
+fn record_publication_cut(cuts: &mut BTreeMap<u64, [u8; 32]>, sequence: u64, hash: [u8; 32]) -> Result<()> {
+    if cuts.insert(sequence, hash).is_some_and(|previous| previous != hash) {
+        return Err("publication contains conflicting Core WAL hashes".into());
+    }
+    Ok(())
+}
+
+fn recent_wal_cut(
+    cuts: &VecDeque<(u64, u64, [u8; 32])>,
+    sequence: u64,
+) -> Option<&(u64, u64, [u8; 32])> {
+    let offset = usize::try_from(sequence.checked_sub(cuts.front()?.0)?).ok()?;
+    cuts.get(offset).filter(|(at, _, _)| *at == sequence)
+}
+
+fn installation_memory_watermark(event: &Event) -> Option<(&crate::control::model::Watermark, Option<u64>)> {
+    let Event::InstallModel { model, memory_cut, .. } = event else { return None };
+    model.market.memory_initialization.as_ref().map(|initial| &initial.through)
+        .or_else(|| model.market.memory_initialization_bound.as_ref().map(|bound| &bound.through))
+        .map(|through| (through, *memory_cut))
+}
+
+/// Deterministic replay of journal records from genesis or a verified checkpoint.
 struct Replay {
     /// Checkpoint sequence and chain hash.
     base: Option<(u64, [u8; 32])>,
@@ -7418,8 +7915,7 @@ struct Replay {
     linked: bool,
     replayed: u64,
     mismatch: Option<String>,
-    /// Re-encode each applied event for a journal of this format.
-    target: bool,
+    recent_cuts: VecDeque<(u64, u64, [u8; 32])>,
 }
 impl Replay {
     fn scratch() -> Self {
@@ -7430,7 +7926,7 @@ impl Replay {
             linked: true,
             replayed: 0,
             mismatch: None,
-            target: false,
+            recent_cuts: VecDeque::new(),
         }
     }
     fn from(checkpoint: crate::checkpoint::Checkpoint) -> Result<Self> {
@@ -7447,17 +7943,19 @@ impl Replay {
         if let Some(control) = &checkpoint.state.control {
             checkpoint.state.check_control_contract(control)?;
         }
-        Ok(Self {
-            base: Some((sequence, hash)),
-            state: Some(checkpoint.state),
-            expected: sequence
-                .checked_add(1)
-                .ok_or("checkpoint sequence overflow")?,
-            linked: false,
-            replayed: 0,
-            mismatch: None,
-            target: false,
-        })
+        Self::anchored(checkpoint.state, (sequence, hash))
+    }
+    fn anchored(state: State, base: (u64, [u8; 32])) -> Result<Self> {
+        let mut replay = Self::scratch();
+        replay.expected = base.0.checked_add(1).ok_or("journal sequence overflow")?;
+        replay.base = Some(base);
+        replay.linked = false;
+        if installed_publication_hashes(&state)?.keys().any(|sequence| *sequence >= base.0) {
+            return Err("checkpoint publication cut does not precede its Core WAL boundary".into());
+        }
+        replay.recent_cuts.push_back((base.0, state.sequence, base.1));
+        replay.state = Some(state);
+        Ok(replay)
     }
     fn refuse(&mut self, reason: String) -> String {
         if self.base.is_some() {
@@ -7465,15 +7963,14 @@ impl Replay {
         }
         reason
     }
-    /// Apply a record after the checkpoint and return its encoding when
-    /// the recovery fork is copying events to another WAL.
-    fn visit(&mut self, record: &crate::journal::Record) -> Result<Option<serde_json::Value>> {
+    /// Apply a record after the checkpoint.
+    fn visit(&mut self, record: &crate::journal::Record) -> Result<()> {
         if self.covers(record.sequence) {
-            return Ok(None);
+            return Ok(());
         }
         self.validate_next(record)?;
         let event = unwire(self.state.as_ref(), record.payload.clone()).map_err(|e| self.refuse(e))?;
-        self.apply_decoded(record, &event, None).map(Some)
+        self.apply_decoded(record, &event, None)
     }
     fn covers(&self, sequence: u64) -> bool {
         self.base.is_some_and(|(base, _)| sequence <= base)
@@ -7547,13 +8044,40 @@ impl Replay {
         record: &crate::journal::Record,
         event: &Event,
         observed_before: Option<&State>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<()> {
         let result = (|| {
-            let payload = if self.target {
-                wire(self.state.as_ref(), event)?
-            } else {
-                serde_json::Value::Null
-            };
+            let cuts = publication_cuts(event);
+            if publication_verification(event) {
+                let known = self.state.as_ref().map(installed_publication_hashes)
+                    .transpose()?.unwrap_or_default();
+                let mut claimed = BTreeMap::new();
+                for cut in cuts {
+                    cut.validate()?;
+                    let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid publication chain hash")?;
+                    if cut.sequence >= record.sequence {
+                        return Err("publication cut is not an exact cut of the preceding Core WAL".into());
+                    }
+                    record_publication_cut(&mut claimed, cut.sequence, hash)?;
+                    let recent = recent_wal_cut(&self.recent_cuts, cut.sequence).map(|(_, _, hash)| hash);
+                    if let Some(actual) = recent.or_else(|| known.get(&cut.sequence)) {
+                        if *actual != hash {
+                            return Err("publication cut has a different Core WAL hash".into());
+                        }
+                    }
+                }
+                // The authenticated installation record is the receipt of
+                // the writer's durable-cut validation. Old source records
+                // may have been reclaimed before this replay began.
+            }
+            if publication_verification(event)
+                && let Some((through, memory_cut)) = installation_memory_watermark(event)
+            {
+                let actual = recent_wal_cut(&self.recent_cuts, through.sequence)
+                    .map(|(_, state_sequence, _)| *state_sequence);
+                if memory_cut.is_none() || actual.is_some_and(|value| memory_cut != Some(value)) {
+                    return Err("memory installation cut differs from its Core WAL state".into());
+                }
+            }
             match (&mut self.state, event) {
                 (
                     None,
@@ -7583,12 +8107,18 @@ impl Replay {
                 }
                 _ => return Err("core journal missing initialization".to_string()),
             }
-            Ok(payload)
+            Ok(())
         })();
-        let payload = result.map_err(|e| self.refuse(e))?;
+        result.map_err(|e| self.refuse(e))?;
         self.expected += 1;
         self.replayed += 1;
-        Ok(payload)
+        if let Some(state) = &self.state {
+            if self.recent_cuts.len() == Engine::APPENDED_CUTS {
+                self.recent_cuts.pop_front();
+            }
+            self.recent_cuts.push_back((record.sequence, state.sequence, record.frame_hash));
+        }
+        Ok(())
     }
     /// The rebuilt state, given the journal head after the last record.
     fn finish(&mut self, head: (u64, [u8; 32])) -> Result<(State, ResumeOrigin)> {
@@ -7616,7 +8146,11 @@ impl Engine {
         path: &Path,
         restored_checkpoint: Option<u64>,
     ) -> Self {
-        let next = journal.head().0;
+        let (next, hash) = journal.head();
+        let mut appended = std::collections::VecDeque::new();
+        if next > 1 && journal.durable_head() == (next, hash) {
+            appended.push_back((next - 1, state.sequence, hash));
+        }
         let pending_close = state.operating_ledger.closing.as_ref()
             .and_then(|close| close.wal_anchor.as_ref())
             .filter(|anchor| restored_checkpoint.is_none_or(|sequence| sequence < anchor.sequence));
@@ -7633,13 +8167,19 @@ impl Engine {
             verified: Vec::new(),
             since,
             taken_commands: 0,
-            appended: std::collections::VecDeque::new(),
+            appended,
         }
     }
-    /// Latest durable Core boundary, including only fsync-completed records.
     /// Recently appended records whose cut the Learner may still name: its
     /// publication trails the committed watermark by its own cycle.
     const APPENDED_CUTS: usize = 1 << 17;
+
+    /// Last accepted WAL record, including records awaiting group commit.
+    pub fn wal_sequence(&self) -> u64 {
+        self.journal.head().0.saturating_sub(1)
+    }
+
+    /// Latest durable Core boundary, including only fsync-completed records.
     pub fn committed_watermark(&self) -> (u64, String) {
         let (next, hash) = self.journal.durable_head();
         (next.saturating_sub(1), crate::journal::hex(&hash))
@@ -8011,8 +8551,8 @@ impl Engine {
             | Event::SwitchModel { .. } => {
                 Class::Risk
             }
-            // Removes model state only: it must commit when risk is refused.
-            Event::RetireModel { .. } => Class::Safety,
+            // These remove decision rights and must commit when risk is refused.
+            Event::RetireModel { .. } | Event::WithdrawControl { .. } => Class::Safety,
             Event::ClearTrip { reason, .. } if reason == WAL_BUDGET_HALT => Class::Risk,
             Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
                 Class::Routine
@@ -8049,7 +8589,46 @@ impl Engine {
     fn commit(&mut self, event: Event) -> Result<u64> {
         self.commit_from(event, None, CommitMode::Standard)
     }
-    fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
+    fn commit_from(&mut self, mut event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
+        if let Some((through, memory_cut)) = installation_memory_watermark(&event) {
+            let hash = crate::journal::parse_hex(&through.chain_sha256).ok_or("invalid installation chain hash")?;
+            if memory_cut.is_none() || self.state_sequence_at(through.sequence, &hash) != memory_cut {
+                return Err("memory installation cut differs from its durable Core WAL state".into());
+            }
+        }
+        let (next, durable_hash) = self.journal.durable_head();
+        let cuts = publication_cuts(&event);
+        if !cuts.is_empty() {
+            let known = installed_publication_hashes(&self.state)?;
+            let mut claimed = BTreeMap::new();
+            let mut missing = BTreeMap::new();
+            for cut in cuts {
+                cut.validate()?;
+                let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid publication chain hash")?;
+                if cut.sequence >= next {
+                    return Err("publication cut lies outside the durable Core WAL".into());
+                }
+                record_publication_cut(&mut claimed, cut.sequence, hash)?;
+                let recent = recent_wal_cut(&self.appended, cut.sequence).map(|(_, _, hash)| hash);
+                if let Some(actual) = recent.or_else(|| known.get(&cut.sequence)) {
+                    if *actual != hash {
+                        return Err("publication cut has a different Core WAL hash".into());
+                    }
+                } else {
+                    record_publication_cut(&mut missing, cut.sequence, hash)?;
+                }
+            }
+            verify_retained_cuts(
+                &self.path, self.journal.maximum_record_bytes(), (next - 1, durable_hash), missing,
+            )?;
+        }
+        match &mut event {
+            Event::InstallModel { cuts_verified, .. }
+            | Event::InstallControl { cuts_verified, .. }
+            | Event::SwitchModel { cuts_verified, .. } => *cuts_verified = true,
+            Event::WithdrawUnsent { check_command_evidence, .. } => *check_command_evidence = true,
+            _ => {}
+        }
         let mut next = self.state.as_ref().clone();
         if let Some(snapshot) = assessed
             && !Arc::ptr_eq(snapshot, &self.state)
@@ -8076,18 +8655,8 @@ impl Engine {
         if self.appended.back().is_some_and(|(last, _, _)| last.checked_add(1) != Some(sequence)) {
             self.appended.clear();
         }
-        // A publication older than the retained trade history cannot install.
-        // Release its journal-to-state mappings at the same consumption floor.
-        let installation_floor = if next.model.is_some() {
-            next.sequence
-        } else {
-            next.public_trade_bridge.from_sequence
-        };
-        while self.appended.front().is_some_and(|(_, state_sequence, _)| {
-            *state_sequence < installation_floor
-        }) {
-            self.appended.pop_front();
-        }
+        // Both the initial memory installation and subsequent publications
+        // can trail the committed head. Retain one bounded cut index.
         if self.appended.len() >= Self::APPENDED_CUTS {
             self.appended.pop_front();
         }
@@ -8099,6 +8668,21 @@ impl Engine {
     pub fn taken_commands(&self) -> u64 {
         self.taken_commands
     }
+    /// Apply the current classification rule at the live handoff boundary.
+    /// Journal replay validates attempts under their original model evidence.
+    fn check_current_command_evidence(&self, command_id: u64) -> Result<()> {
+        let intent = self.state.commands.get(&command_id).ok_or("missing durable command")?;
+        self.state.check_current_command_evidence(intent)
+    }
+
+    pub fn withdraw_unsent(&mut self, command_id: u64, now_ns: u64) -> Result<u64> {
+        self.apply(Event::WithdrawUnsent {
+            command_id,
+            now_ns,
+            check_command_evidence: true,
+        })
+    }
+
     /// Returning a command is the durable handoff boundary. Failure after this
     /// point is UNKNOWN; no automatic retry or replay of external effects.
     pub fn take_command(
@@ -8107,6 +8691,7 @@ impl Engine {
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
     ) -> Result<Command> {
+        self.check_current_command_evidence(command_id)?;
         self.apply(Event::Attempt {
             command_id,
             now_ns,
@@ -8123,6 +8708,7 @@ impl Engine {
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
     ) -> Result<u64> {
+        self.check_current_command_evidence(command_id)?;
         self.check_wal_risk_headroom()?;
         let sequence = self.commit_from(Event::Attempt {
             command_id,
@@ -8141,6 +8727,7 @@ impl Engine {
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
     ) -> Result<()> {
+        self.check_current_command_evidence(command_id)?;
         let intent = self.state.commands.get(&command_id).ok_or("missing cancel intent")?;
         self.state.check_cancel_intent(intent, now_ns)?;
         self.commit_from(Event::Attempt {
@@ -8168,16 +8755,18 @@ impl Engine {
             model: Box::new(model),
             now_ns,
             memory_cut,
+            cuts_verified: false,
         })
     }
-    /// The state sequence after journal record `sequence`, when this process
-    /// appended that record recently and its chain hash is `chain_hash`.
+    /// The state sequence at a retained durable journal cut with this hash.
     /// The Learner names cuts by journal record; the kernel orders its
     /// public trade bridge by state sequence.
     pub fn state_sequence_at(&self, sequence: u64, chain_hash: &[u8; 32]) -> Option<u64> {
-        let first = self.appended.front()?.0;
-        let (at, state_sequence, hash) = self.appended.get(usize::try_from(sequence.checked_sub(first)?).ok()?)?;
-        (*at == sequence && hash == chain_hash).then_some(*state_sequence)
+        if sequence >= self.journal.durable_head().0 {
+            return None;
+        }
+        let (_, state_sequence, hash) = recent_wal_cut(&self.appended, sequence)?;
+        (hash == chain_hash).then_some(*state_sequence)
     }
     /// Retained journal-to-state mappings used by first-model installation.
     pub fn installation_cut_coverage(&self) -> (usize, Option<u64>) {
@@ -8192,6 +8781,7 @@ impl Engine {
     pub fn install_control(&mut self, snapshot: ControlSnapshot, now_ns: u64) -> Result<u64> {
         self.apply(Event::InstallControl {
             snapshot: Box::new(snapshot),
+            cuts_verified: false,
             now_ns,
         })
     }
@@ -8199,6 +8789,7 @@ impl Engine {
         self.apply(Event::SwitchModel {
             model: Box::new(model),
             snapshot: snapshot.map(Box::new),
+            cuts_verified: false,
             now_ns,
         })
     }
@@ -8388,10 +8979,12 @@ impl Engine {
             ));
         }
         let reader = Journal::reader(path, max_record)?;
-        Self::inspect_history_from_genesis(reader, sequence, chain_hash, position, decoded_events, &observes, &mut visit)
+        Self::inspect_history_from_genesis(path, max_record, reader, sequence, chain_hash, position, decoded_events, &observes, &mut visit)
     }
 
     fn inspect_history_from_genesis<F>(
+        path: &Path,
+        max_record: usize,
         mut reader: crate::journal::RecordReader,
         sequence: u64,
         chain_hash: Option<[u8; 32]>,
@@ -8444,15 +9037,7 @@ impl Engine {
         if through == after.0 {
             return Ok((state, after.1));
         }
-        let mut replay = Replay {
-            base: Some(after),
-            state: Some(state),
-            expected: after.0.checked_add(1).ok_or("journal sequence overflow")?,
-            linked: false,
-            replayed: 0,
-            mismatch: None,
-            target: false,
-        };
+        let mut replay = Replay::anchored(state, after)?;
         while let Some(row) = reader.next_cached(|hash| decoded_events.lookup(replay.state.as_ref(), hash)) {
             let (row, cached) = row?;
             if replay.covers(row.sequence) {
@@ -8686,8 +9271,11 @@ impl Engine {
         }
         let exit = exit.map(|(exit, _)| exit);
         if let Some((command_id, _)) = self.state.pending_commands().find(|(_, intent)| {
-            intent.status == CommandStatus::Prepared && intent.economic_cancel_filled.is_some()
-                && self.state.check_cancel_intent(intent, now_ns).is_err()
+            matches!(intent.status, CommandStatus::Prepared | CommandStatus::Waiting)
+                && (self.state.check_current_command_evidence(intent).is_err()
+                    || (intent.status == CommandStatus::Prepared
+                        && intent.economic_cancel_filled.is_some()
+                        && self.state.check_cancel_intent(intent, now_ns).is_err()))
         }) {
             return Ok(Work::Withdraw { command_id });
         }
@@ -8877,6 +9465,9 @@ impl Engine {
         if source == destination || maximum_records == 0 {
             return Err("invalid emergency journal bounds".into());
         }
+        if std::fs::symlink_metadata(destination).is_ok() {
+            return Err("emergency ledger already exists".into());
+        }
         let open_source = |checkpoint: Option<&crate::checkpoint::Checkpoint>| {
             Self::recovery_reader(source, max_record, policy, checkpoint)
         };
@@ -8884,15 +9475,18 @@ impl Engine {
                         replay: &mut Replay,
                         sink: &mut Option<Journal>|
          -> Result<(u64, [u8; 32], Option<TornTail>)> {
-            for (index, row) in reader.by_ref().enumerate() {
-                if index >= maximum_records {
+            let mut count = 0;
+            while let Some(row) = reader.next() {
+                if count >= maximum_records {
                     return Err("source journal exceeds takeover record bound".into());
                 }
+                count += 1;
                 progress()?;
-                if let Some(wire) = replay.visit(&row?)?
-                    && let Some(journal) = sink
-                {
-                    journal.append(&wire)?;
+                let record = row?;
+                let copy = !replay.covers(record.sequence);
+                replay.visit(&record)?;
+                if copy && let Some(journal) = sink {
+                    journal.append_verified_frame(&record, reader.verified_frame_body())?;
                 }
             }
             let (next, hash) = reader.head();
@@ -8921,41 +9515,70 @@ impl Engine {
                 Err(reason) => return Err(reason),
             }
         }
+        let mut temporary_name = destination.as_os_str().to_os_string();
+        temporary_name.push(".fork-incomplete");
+        let temporary = PathBuf::from(temporary_name);
+        if let Ok(existing) = temporary.canonicalize()
+            && source.canonicalize().is_ok_and(|source| source == existing)
+        {
+            return Err("takeover temporary path aliases the primary journal".into());
+        }
+        // The incomplete path is never used by Trader or watchdog recovery.
+        // Lock it before removing a prior interrupted copy.
+        match std::fs::symlink_metadata(&temporary) {
+            Ok(metadata) if metadata.is_file() => {
+                let file = std::fs::OpenOptions::new().write(true).open(&temporary)
+                    .map_err(|error| format!("open incomplete takeover copy: {error}"))?;
+                file.try_lock().map_err(|error| format!("takeover copy in use: {error}"))?;
+                std::fs::remove_file(&temporary).map_err(|error| error.to_string())?;
+            }
+            Ok(_) => return Err("incomplete takeover copy is not a regular file".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("inspect incomplete takeover copy: {error}")),
+        }
         let (mut replay, journal, reader) = match chosen {
             Some(checkpoint) => {
                 let reader = open_source(Some(&checkpoint))?;
                 // The fork continues the chain where the checkpoint stands.
                 let sequence = checkpoint.header.sequence;
                 let hash = checkpoint.chain_hash()?;
-                let journal = Journal::create_at(destination, max_record, sequence + 1, hash)?;
-                let bytes = crate::checkpoint::encode(&checkpoint.state, sequence, hash, None)?;
-                crate::checkpoint::write(destination, sequence, &bytes)?;
+                let journal = Journal::create_at(&temporary, max_record, sequence + 1, hash)?;
                 (Replay::from(checkpoint)?, journal, reader)
             }
             None => {
                 let reader = open_source(None)?;
-                (Replay::scratch(), Journal::create(destination, max_record)?, reader)
+                (Replay::scratch(), Journal::create(&temporary, max_record)?, reader)
             }
         };
-        replay.target = true;
         let mut sink = Some(journal);
         let (next, hash, torn) = pass(reader, &mut replay, &mut sink)?;
-        let base = replay.base;
+        let anchored_fork = replay.base.is_some();
         let (state, _) = replay
             .finish((next, hash))
             .map_err(|e| format!("takeover source: {e}"))?;
-        let journal = sink.ok_or("takeover journal missing")?;
-        let mut engine = Self::assemble(state, journal, destination, base.map(|(sequence, _)| sequence));
-        if let Some((sequence, _)) = base {
-            engine.verified.push(VerifiedCheckpoint {
-                sequence,
-                path: crate::checkpoint::path(destination, sequence),
-            });
+        let mut journal = sink.ok_or("takeover journal missing")?;
+        journal.commit()?;
+        if journal.durable_head() != (next, hash) {
+            return Err("takeover WAL does not end at the verified source cut".into());
+        }
+        let sequence = next - 1;
+        let restored = anchored_fork.then_some(sequence);
+        let mut engine = Self::assemble(state, journal, &temporary, restored);
+        if anchored_fork {
+            // This verified state includes publications in the copied suffix
+            // whose evidence predates the destination's first record.
+            let bookmark = (replay.replayed > 0)
+                .then(|| engine.journal.committed_position()).transpose()?;
+            let bytes = crate::checkpoint::encode(&engine.state, sequence, hash, bookmark)?;
+            let path = crate::checkpoint::write(destination, sequence, &bytes)?;
+            engine.verified.push(VerifiedCheckpoint { sequence, path });
         }
         engine.apply(Event::Restart)?;
         engine.apply(Event::Trip {
             reason: WATCHDOG_TAKEOVER_HALT.into(),
         })?;
+        engine.journal.publish_takeover(destination)?;
+        engine.path = destination.to_path_buf();
         Ok((engine, torn))
     }
 }

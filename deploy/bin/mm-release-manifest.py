@@ -194,19 +194,59 @@ def verify_authorization(path, config_path, binary, venue, symbol, environment,
     epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
     delta = expires - epoch
     expires_ns = ((delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds) * 1000
-    horizon = config["core"]["mandate"].get("expires_ns")
+    mandate = config["core"]["mandate"]
+    horizon = mandate.get("expires_ns")
     if type(horizon) is not int or not 0 < horizon <= expires_ns:
         raise ValueError("adaptive Real requires a finite Core authorization end T within the launch authorization")
+    cutoff = mandate.get("disposal_cutoff_ns")
+    if (cutoff is not None or not allow_expired_protection) and (
+            type(cutoff) is not int or not horizon <= cutoff < (1 << 64)):
+        raise ValueError("adaptive Real requires an explicit Core disposal cutoff T_g at or after T")
     for key, actual in (("config_sha256", hashlib.sha256(config_bytes).hexdigest()),
                         ("binary_sha256", digest(Path(binary)))):
         if not isinstance(auth[key], str) or not re.fullmatch(r"[0-9a-f]{64}", auth[key]) or actual != auth[key]:
             raise ValueError(key + " differs from the approved artifact")
-    identity = config["binding"]["contract"]["identity"]
+    binding = config["binding"]
+    identity = binding["contract"]["identity"]
+    if (venue != "binance" or environment not in ("live", "demo")
+            or (binding["venue"], binding["environment"], identity["instrument"]) != (venue, environment, symbol)):
+        raise ValueError("execution config does not match the service environment")
+    if environment == "demo":
+        verify_demo_paths(config, Path(config_path).parent)
     expected = {"venue": venue, "environment": environment, "symbol": symbol,
-                "account": identity["account"], "exit_policy": config["core"]["mandate"]["exit_policy"]}
+                "account": identity["account"], "exit_policy": mandate["exit_policy"]}
     if not all(isinstance(v, str) and v.strip() for v in expected.values()) or auth["scope"] != expected:
         raise ValueError("authorization scope differs from account, market or exit policy")
     return auth["config_sha256"]
+
+
+def verify_demo_paths(config, instance):
+    trader = instance.absolute()
+    learner = Path("/var/lib/mm-learner") / instance.name
+    for directory in (trader, learner):
+        if directory.resolve() != directory:
+            raise ValueError("Demo state directories cannot resolve through an alias")
+    optional = (("storage_budget", "directory", trader), ("alerts", "file", trader / "alerts.jsonl"))
+    expected = [
+        (config, "core_wal", trader / "core.wal"),
+        (config, "stop_file", trader / "stop"),
+        (config, "status_socket", trader / "status.sock"),
+        (config, "control_socket", trader / "control.sock"),
+        (config["execution"], "authority", trader / "authority.json"),
+        (config["runlog"], "directory", trader / "runlog"),
+        (config["model_lifecycle"], "learner_directory", learner),
+        (config["public_learning"], "directory", learner / "public"),
+    ]
+    expected.extend((config[section], field, path) for section, field, path in optional
+                    if config.get(section) is not None)
+    if config["model_lifecycle"].get("directory") is not None:
+        raise ValueError("Demo model copies must stay in the instance")
+    for section, field, path in expected:
+        if section[field] != str(path) or path.resolve() != path:
+            raise ValueError(f"Demo requires an instance-local {field}")
+    for path in (trader / "model", trader / "emergency"):
+        if path.resolve() != path:
+            raise ValueError("Demo model and emergency paths cannot resolve through an alias")
 
 
 def main():

@@ -18,7 +18,8 @@ impl Interval {
             upper: value,
         }
     }
-    pub(crate) fn from_integer(value: i128) -> Self {
+    /// Enclose an exact integer even when it needs rounding to binary64.
+    pub fn from_integer(value: i128) -> Self {
         let rounded = value as f64;
         if value.unsigned_abs() <= 1_u128 << 53 {
             Self::point(rounded)
@@ -136,7 +137,7 @@ impl Interval {
         self.upper - self.lower
     }
     pub fn midpoint(self) -> f64 {
-        0.5 * (self.lower + self.upper)
+        0.5 * self.lower + 0.5 * self.upper
     }
     pub fn contains(self, value: f64) -> bool {
         self.lower <= value && value <= self.upper
@@ -180,10 +181,27 @@ impl Interval {
             upper: self.upper.min(other.upper),
         }
     }
-    /// Outward-rounded exponential of the interval.
+    /// Exponential enclosure from a dyadically reduced Taylor series.
     pub fn exp(self) -> Result<Self> {
         self.validate()?;
-        Self::rounded(self.lower.exp(), self.upper.exp())
+        let lower = exp_point(self.lower)?;
+        if self.lower == self.upper {
+            return Ok(lower);
+        }
+        Self::new(lower.lower, exp_point(self.upper)?.upper)
+    }
+
+    /// Encloses 1 - exp(-x) without cancellation near zero.
+    pub(crate) fn event_probability(self) -> Result<Self> {
+        self.validate()?;
+        if self.lower < 0.0 {
+            return Err("negative integrated hazard".into());
+        }
+        let lower = event_probability_point(self.lower)?;
+        if self.lower == self.upper {
+            return Ok(lower);
+        }
+        Self::new(lower.lower, event_probability_point(self.upper)?.upper)
     }
     /// A probability: the enclosure intersected with [0, 1].
     pub fn probability(self) -> Result<Self> {
@@ -191,6 +209,79 @@ impl Interval {
     }
 }
 
+
+// e^(3/4) > 2 from the first three Taylor terms, so e^-810 < 2^-1080.
+pub(crate) const NEGLIGIBLE_SURVIVAL_HAZARD: f64 = 810.0;
+
+fn reduced_exp_excess(mut x: f64) -> Result<(Interval, usize)> {
+    let mut squarings = 0;
+    while x > 0.125 {
+        x *= 0.5;
+        squarings += 1;
+    }
+    let x = Interval::point(x);
+    let mut term = x;
+    let mut excess = x;
+    for k in 2..=14 {
+        term = term.mul(x)?.div_positive(Interval::point(f64::from(k)))?;
+        excess = excess.add(term)?;
+    }
+    // Each omitted term is at most 1/120 of the preceding term.
+    // Their sum is at most the last retained term divided by 119.
+    let remainder = term.div_positive(Interval::point(119.0))?;
+    Ok((excess.add(Interval::new(0.0, remainder.upper.max(0.0))?)?
+        .max(Interval::point(0.0)), squarings))
+}
+
+fn exp_point(x: f64) -> Result<Interval> {
+    if x == 0.0 {
+        return Ok(Interval::point(1.0));
+    }
+    if x <= -NEGLIGIBLE_SURVIVAL_HAZARD {
+        return Interval::new(0.0, f64::from_bits(1));
+    }
+    if x >= 768.0 {
+        return Err("interval exponential overflow".into());
+    }
+    let (excess, squarings) = reduced_exp_excess(x.abs())?;
+    let one = Interval::point(1.0);
+    let mut value = one.add(excess)?;
+    if x < 0.0 {
+        value = one.div_positive(value)?.probability()?;
+    }
+    for _ in 0..squarings {
+        value = value.mul(value)?.max(Interval::point(0.0));
+        if x < 0.0 {
+            value = value.probability()?;
+        }
+    }
+    Ok(value)
+}
+
+fn event_probability_point(x: f64) -> Result<Interval> {
+    let one = Interval::point(1.0);
+    if x == 0.0 {
+        return Ok(Interval::point(0.0));
+    }
+    if x >= 1.0 {
+        return one.sub(exp_point(-x)?)?.probability();
+    }
+    let (excess, squarings) = reduced_exp_excess(x)?;
+    let mut probability = excess.div_positive(one.add(excess)?)?.probability()?;
+    for _ in 0..squarings {
+        // y(2-y) is increasing on [0,1]. Evaluate both endpoints
+        // to avoid treating the two occurrences of y as independent.
+        let double_horizon = |y| -> Result<Interval> {
+            let y = Interval::point(y);
+            y.mul(Interval::point(2.0).sub(y)?)
+        };
+        probability = Interval::new(
+            double_horizon(probability.lower)?.lower.max(0.0),
+            double_horizon(probability.upper)?.upper.min(1.0),
+        )?;
+    }
+    Ok(probability)
+}
 
 /// A feasible nominal point of a bounded simplex. Every coordinate uses the
 /// same interpolation fraction so the result preserves total unit mass.

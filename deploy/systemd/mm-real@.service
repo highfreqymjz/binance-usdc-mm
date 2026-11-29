@@ -1,4 +1,4 @@
-# Real Run: real account and order execution, separately authorized.
+# Execution on the selected Demo or Live account, separately authorized.
 # The config must carry model_lifecycle, execution (private feed +
 # durable-before-send) and an operating or identification authorization in
 # core.mandate. This unit can send orders; it is started only after the user
@@ -7,11 +7,11 @@
 #
 # Instance name = run directory under /var/lib/mm, e.g.
 #   mm-real@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/config.json
-# with VENUE, SYMBOL, ENVIRONMENT, BINANCE_API_KEY, BINANCE_API_SECRET in
+# with VENUE, SYMBOL, ENVIRONMENT and environment-specific credentials in
 # /etc/mm/binance-BTCUSDC.env.
 # See deploy/README.md.
 [Unit]
-Description=Real Run %i (real account, execution, separately authorized)
+Description=Execution %i (Demo or Live, separately authorized)
 Wants=network-online.target time-sync.target mm-learner@%i.service
 After=network-online.target time-sync.target
 StartLimitIntervalSec=1800

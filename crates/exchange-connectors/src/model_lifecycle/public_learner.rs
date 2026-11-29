@@ -533,13 +533,48 @@ impl PublicationAnchor {
 }
 
 impl Committed {
-    pub(super) fn read(policy: &PublicLearning) -> Result<Self> {
-        learner::read(&policy.directory.join(COMMITTED))?
-            .ok_or_else(|| "awaiting a committed public learner publication".into())
+    pub(super) fn read(config: &ConfigFile, policy: &PublicLearning) -> Result<Self> {
+        let publication: Self = learner::read(&policy.directory.join(COMMITTED))?
+            .ok_or("awaiting a committed public learner publication")?;
+        let checkpoint = checkpoint_identity(policy, &config.binding)?;
+        let contract = identity(policy, &config.binding)?;
+        if publication.checkpoint_identity != checkpoint || publication.learner_contract != contract {
+            return Err("public publication belongs to another checkpoint contract".into());
+        }
+        if let Some(candidate) = &publication.incumbent {
+            let cut = publication.checkpoint_cut.as_ref().ok_or("public release cut missing")?;
+            let anchor = publication.anchor.as_ref().ok_or("public release anchor missing")?;
+            if anchor.sha256 != PublicationAnchor::digest(&checkpoint, &contract, cut, anchor.position, candidate)?
+                || candidate.version != CANDIDATE_VERSION
+                || candidate.learner_contract != contract
+                || candidate.instrument != config.binding.contract.identity.instrument
+                || candidate.time_origin_ns != policy.time_origin_ns
+                || candidate.trained_through.sequence >= cut.sequence
+                    && candidate.trained_through != *cut
+                || candidate.prospective.as_ref().is_some_and(|proof| {
+                    proof.scored_through.sequence > cut.sequence
+                        || (proof.scored_through.sequence == cut.sequence && proof.scored_through != *cut)
+                })
+            {
+                return Err("public release disagrees with its checkpoint or candidate identity".into());
+            }
+            let hash = mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid public release chain hash")?;
+            mm_core::journal::Journal::reader_after_position(
+                &config.core_wal, config.maximum_record_bytes, anchor.position, (cut.sequence, hash),
+            )?;
+            let training_hash = mm_core::journal::parse_hex(&candidate.trained_through.chain_hash)
+                .ok_or("invalid public candidate training hash")?;
+            mm_core::journal::Journal::reader_after_position(
+                &config.core_wal, config.maximum_record_bytes, candidate.training_position,
+                (candidate.trained_through.sequence, training_hash),
+            )?;
+        } else if publication.anchor.is_some() {
+            return Err("public release has an anchor without an incumbent".into());
+        }
+        Ok(publication)
     }
-    /// The committed incumbent, once its publication anchor is present.
+
     pub(super) fn incumbent(&self) -> Option<&MarketCandidate> {
-        self.anchor.as_ref()?;
         self.incumbent.as_ref()
     }
 
@@ -759,6 +794,10 @@ impl PublicState {
                 Err("Official-Mark public conditioning coverage is closed".into())
             };
             self.official_mark.consume(batch, mark_coordinates, policy)?;
+        } else if coverage_open {
+            self.official_mark.expire_preceding_receipt(
+                batch.record_sequence, receive_ns, policy.maximum_market_age_ns,
+            );
         }
         self.last_receive_ns = receive_ns;
         if !warming_up {
@@ -1229,12 +1268,16 @@ impl PublicState {
         }
         evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
         self.publish_committed(directory, checkpoint, contract)?;
-        // Keep the genesis prefix until the first candidate and its durable
-        // lineage are available. The publication precedes the new watermark.
-        let floor = self
-            .candidate_lineage_sha256
-            .as_ref()
-            .and_then(|_| self.position.as_ref().map(|(sequence, _, _)| *sequence));
+        self.acknowledge_checkpoint(directory, contract)
+    }
+
+    fn acknowledge_checkpoint(&self, directory: &Path, contract: &str) -> Result<()> {
+        // Retain a challenger that can be promoted and the incumbent used
+        // to build control publications. The fixed trainer seed is lineage.
+        let floor = self.incumbent.iter().map(|item| &item.candidate)
+            .chain(self.challenger.iter().map(|item| &item.scored.candidate))
+            .map(|candidate| candidate.trained_through.sequence)
+            .min();
         let bookmark = self
             .position
             .as_ref()
@@ -1732,8 +1775,9 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     let checkpoint = checkpoint_identity(policy, &config.binding)?;
     let (mut current, recovery) = restore_checkpoint(config, policy, &checkpoint, &contract)?;
     authenticate_checkpoint(config, &current)?;
-    // Repair publication after a crash between checkpoint commit and publication.
+    // Complete the publication and acknowledgement of the restored checkpoint.
     current.publish_committed(directory, &checkpoint, &contract)?;
+    current.acknowledge_checkpoint(directory, &contract)?;
     let mut running: Option<std::thread::JoinHandle<Result<Scored>>> = None;
     let mut saved_at = Instant::now();
     let mut saved_sequence = current.position.as_ref().map_or(0, |position| position.0);

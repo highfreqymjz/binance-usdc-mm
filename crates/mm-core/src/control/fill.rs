@@ -4,6 +4,7 @@ use super::{
     kernel::KernelOrder,
     market::Touch,
     model::{CommandQuote, MarketFeature, Watermark},
+    reward::validate_mixture_mass_iter,
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -192,19 +193,18 @@ impl FillCell {
             && self.joint_service_features.binary_search(&key.context.service_feature_signature()).is_ok()
     }
 
-    /// Project the joint constraints on the shared FIFO tails onto each
-    /// quantity atom. The public row's mass is independent of this projection.
+    /// Project the exact order cell onto one aggregate arrival's complete
+    /// positive quantity support. The public row's mass stays unchanged.
     pub(super) fn outcomes_with_service_for_bands(
         &self,
         structural_tails: &[Interval],
         physical_tails: &[Interval],
         service_rate: Option<Interval>,
-        quantity_cell_mass: f64,
         maximum_lots: i64,
         mark_support: Interval,
         bands: &[(i64, i64)],
     ) -> Option<Vec<ProjectedFill>> {
-        if maximum_lots < 0 {
+        if self.shared_service || maximum_lots < 0 {
             return None;
         }
         let count = bands.len();
@@ -214,30 +214,10 @@ impl FillCell {
         {
             return None;
         }
-        let mass = if quantity_cell_mass == 1.0 {
-            Interval::point(1.0)
-        } else if quantity_cell_mass.next_down() > 0.0 {
-            Interval::new(quantity_cell_mass.next_down(), quantity_cell_mass.next_up().min(1.0)).ok()?
-        } else {
-            Interval::new(0.0, 1.0).ok()?
-        };
-        // Transfer a marginal constraint to the current public quantity row
-        // through Frechet bounds, preserving its unknown dependence.
-        let on_quantity_row = |probability: Interval| -> Option<Interval> {
-            if mass.lower <= 0.0 {
-                return Interval::new(0.0, 1.0).ok();
-            }
-            let joint = intersection_probability(probability, mass).ok()?;
-            Interval::new(
-                (joint.lower / mass.upper).next_down().max(0.0),
-                (joint.upper / mass.lower).next_up().min(1.0),
-            ).ok()
-        };
-        let price = if self.shared_service { Interval::point(1.0) }
-            else { on_quantity_row(self.price_match)? };
+        let trained_bands = self.key.quantity_bands();
         let mut tails = Vec::with_capacity(count + 1);
         tails.push(Interval::point(1.0));
-        for (&tail, &physical) in structural_tails.iter().zip(physical_tails) {
+        for (index, (&tail, &physical)) in structural_tails.iter().zip(physical_tails).enumerate() {
             let calibrated = match service_rate.or(self.fill_rate_log_multiplier) {
                 Some(rate) => calibrate_hazard_tail(tail, rate).ok()?,
                 None => tail,
@@ -246,7 +226,12 @@ impl FillCell {
             // lots still requires at least k lots of public traded volume.
             // A contradictory calibration has no qualified projection.
             let calibrated = calibrated.clamp(0.0, physical.upper).ok()?;
-            tails.push(intersection_probability(calibrated, price).ok()?);
+            let mut qualified = intersection_probability(calibrated, self.price_match).ok()?;
+            if trained_bands.get(index + 1).is_some_and(|band| band.0 == bands[index + 1].0) {
+                let empirical = self.fill_tails.get(index)?;
+                qualified = qualified.clamp(empirical.lower, empirical.upper).ok()?;
+            }
+            tails.push(qualified);
         }
         tails.push(Interval::point(0.0));
         // Enforce monotone service tails. The final zero tail is exact.
@@ -259,41 +244,35 @@ impl FillCell {
         if tails.iter().any(|tail| tail.lower > tail.upper) {
             return None;
         }
-        let trained_bands = self.key.quantity_bands();
         let mut projected = Vec::with_capacity(count);
         for (index, &(lower, upper)) in bands.iter().enumerate() {
             let implied = tails[index].sub(tails[index + 1]).ok()?.clamp(0.0, 1.0).ok()?;
             let trained = trained_bands.get(index).copied()
                 .filter(|&(trained_lower, trained_upper)| {
-                    !self.shared_service && lower == trained_lower && upper == trained_upper
+                    lower == trained_lower && upper == trained_upper
                 })
                 .and_then(|_| self.outcomes.get(index));
             let probability = if let Some(trained) = trained {
-                let empirical = on_quantity_row(trained.probability)?;
-                implied.clamp(empirical.lower, empirical.upper).ok()?
+                implied.clamp(trained.probability.lower, trained.probability.upper).ok()?
             } else { implied };
-            let mark_move_ticks = if let Some(trained) = trained {
-                let selected_mass = probability.mul(mass).ok()?.probability().ok()?;
-                if selected_mass.lower > 0.0 {
-                    // The Mark mean was learned over all public quantities.
-                    // Remove the unselected mass using its full Mark support
-                    // before conditioning on this public quantity branch.
-                    let remainder = trained.probability.sub(selected_mass).ok()?
-                        .clamp(0.0, 1.0).ok()?;
-                    trained.probability.mul(trained.mark_move_ticks).ok()?
-                        .sub(remainder.mul(mark_support).ok()?).ok()?
-                        .div_positive(selected_mass).ok()?
-                        .clamp(mark_support.lower, mark_support.upper).ok()?
-                } else { mark_support }
-            } else { mark_support };
+            let mark_move_ticks = match trained {
+                Some(trained) if probability.lower > 0.0 => trained.mark_move_ticks
+                    .clamp(mark_support.lower, mark_support.upper).ok()?,
+                _ => mark_support,
+            };
             let outcome = FillOutcome { probability, mark_move_ticks };
             projected.push(ProjectedFill {
-                lots: Interval::new(lower as f64, upper as f64).ok()?,
+                lots: Interval::from_integer(i128::from(lower))
+                    .hull(Interval::from_integer(i128::from(upper))),
                 outcome,
             });
         }
-        let mass = Interval::sum(projected.iter().map(|fill| fill.outcome.probability)).ok()?;
-        mass.contains(1.0).then_some(projected)
+        let mut suffix = Interval::point(0.0);
+        for (fill, tail) in projected.iter().zip(&tails[..count]).rev() {
+            suffix = suffix.add(fill.outcome.probability).ok()?.clamp(tail.lower, tail.upper).ok()?;
+        }
+        validate_mixture_mass_iter(projected.iter().map(|fill| (fill.outcome.probability, ()))).ok()?;
+        Some(projected)
     }
 
     pub(super) fn validate(&self, through: &Watermark) -> Result<()> {
@@ -394,34 +373,76 @@ impl FillCell {
     }
 }
 
-/// Apply a log-rate correction without forming exp(rate), which may
-/// overflow even when the resulting probability is representable.
+/// Evaluate 1 - (1-p)^exp(log_multiplier) at the monotone endpoints.
 pub fn calibrate_hazard_tail(tail: Interval, rate: Interval) -> Result<Interval> {
     tail.validate()?;
     rate.validate()?;
     if tail.lower < 0.0 || tail.upper > 1.0 {
         return Err("structural service tail outside unit interval".into());
     }
-    let transform = |probability: f64, log_multiplier: f64, upper: bool| {
-        if probability == 0.0 || probability == 1.0 {
-            return probability;
+    let lower = calibrated_hazard_point(tail.lower, rate.lower)?;
+    if tail.lower == tail.upper && rate.lower == rate.upper {
+        return Ok(lower);
+    }
+    Interval::new(lower.lower, calibrated_hazard_point(tail.upper, rate.upper)?.upper)
+}
+
+fn calibrated_hazard_point(p: f64, log_multiplier: f64) -> Result<Interval> {
+    use super::interval::NEGLIGIBLE_SURVIVAL_HAZARD;
+
+    if p == 0.0 || p == 1.0 || log_multiplier == 0.0 {
+        return Ok(Interval::point(p));
+    }
+    let cap = Interval::point(NEGLIGIBLE_SURVIVAL_HAZARD);
+    // For a binary64 0 < p < 1, 2^-1074 <= -ln(1-p) < 53.
+    // The same e^(3/4) > 2 bound used by exp makes these extreme cases
+    // fall outside the representable survival or event-probability range.
+    if log_multiplier >= 1500.0 {
+        return cap.event_probability();
+    }
+    if log_multiplier <= -1500.0 {
+        return Interval::new(0.0, f64::from_bits(1));
+    }
+    let mut hazard = if p <= 0.5 {
+        small_probability_hazard(p)?
+    } else {
+        // 1-p is exact here. Normalize it by powers of two until the
+        // residual probability for the series is at most 1/2.
+        let mut survival = 1.0 - p;
+        let mut shifts = 0;
+        while survival < 0.5 {
+            survival *= 2.0;
+            shifts += 1;
         }
-        let hazard = -(-probability).ln_1p();
-        let hazard = if upper { hazard.next_up() } else { hazard.next_down().max(0.0) };
-        if hazard == 0.0 {
-            return 0.0;
-        }
-        let log_hazard = if upper { hazard.ln().next_up() } else { hazard.ln().next_down() };
-        let scaled = if upper {
-            (log_hazard + log_multiplier).next_up().exp().next_up()
-        } else {
-            (log_hazard + log_multiplier).next_down().exp().next_down().max(0.0)
-        };
-        let transformed = -(-scaled).exp_m1();
-        if upper { transformed.next_up().min(1.0) }
-        else { transformed.next_down().max(0.0) }
+        small_probability_hazard(0.5)?.scale(f64::from(shifts))?
+            .add(small_probability_hazard(1.0 - survival)?)?
     };
-    Interval::new(transform(tail.lower, rate.lower, false), transform(tail.upper, rate.upper, true))
+    let steps = if log_multiplier.abs() <= 350.0 { 1 } else { 4 };
+    let multiplier = Interval::point(log_multiplier / f64::from(steps)).exp()?;
+    for _ in 0..steps {
+        hazard = hazard.mul(multiplier)?.max(Interval::point(0.0)).min(cap);
+    }
+    hazard.event_probability()
+}
+
+fn small_probability_hazard(p: f64) -> Result<Interval> {
+    let p = Interval::point(p);
+    let z = p.div_positive(Interval::point(2.0).sub(p)?)?.max(Interval::point(0.0));
+    let z_squared = z.mul(z)?.max(Interval::point(0.0));
+    let mut power = z;
+    let mut sum = z;
+    let mut term = z;
+    // -ln(1-p) = 2 * (z + z³/3 + z⁵/5 + ...), z = p/(2-p).
+    for k in (3..=39).step_by(2) {
+        power = power.mul(z_squared)?;
+        term = power.div_positive(Interval::point(f64::from(k)))?;
+        sum = sum.add(term)?;
+    }
+    // The exact z is at most 1/3. Omitted terms have ratio at most 1/9.
+    let remainder = term.div_positive(Interval::point(8.0))?;
+    sum.add(Interval::new(0.0, remainder.upper.max(0.0))?)?
+        .scale(2.0)
+        .map(|hazard| hazard.max(Interval::point(0.0)))
 }
 
 fn intersection_probability(left: Interval, right: Interval) -> Result<Interval> {

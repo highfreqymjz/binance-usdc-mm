@@ -71,43 +71,123 @@ struct InventoryJump {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct InventoryReviewLaw {
+    source_ns: u64,
+    operating_end_ns: u64,
+    review_end_ns: u64,
+    deadline_seconds: Interval,
     probabilities: Vec<Interval>,
-    timing: Vec<(Interval, Interval)>,
+    timing: Vec<InventoryReviewTiming>,
     reviews_per_second: Interval,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) struct InventoryReviewTiming {
+    pub expected_seconds: Interval,
+    pub support_seconds: Interval,
+    pub at_deadline: bool,
 }
 
 impl InventoryReviewLaw {
     pub(crate) fn new(
-        rows: impl Iterator<Item = (Interval, Interval, Interval)> + Clone,
+        rows: impl Iterator<Item = (Interval, InventoryReviewTiming)> + Clone,
         reviews_per_second: Interval,
+        source_ns: u64,
+        operating_end_ns: u64,
+        review_end_ns: u64,
+        deadline_seconds: Interval,
         work: &mut dyn SolverWork,
     ) -> Result<Arc<Self>> {
         reviews_per_second.validate()?;
-        if reviews_per_second.lower <= 0.0 {
-            return Err("invalid inventory review frequency".into());
+        if reviews_per_second.lower <= 0.0 || review_end_ns <= source_ns || review_end_ns > operating_end_ns {
+            return Err("invalid original inventory review clock or frequency".into());
+        }
+        deadline_seconds.validate()?;
+        if deadline_seconds.lower <= 0.0
+            || deadline_seconds.upper != (review_end_ns - source_ns) as f64 / 1e9
+            || (deadline_seconds.lower != deadline_seconds.upper && review_end_ns != operating_end_ns)
+        {
+            return Err("invalid original inventory review deadline support".into());
         }
         let count = rows.clone().count();
         reserve_solver_buffers(work, &[
             (count, std::mem::size_of::<Interval>()),
-            (count, std::mem::size_of::<(Interval, Interval)>()),
+            (count, std::mem::size_of::<InventoryReviewTiming>()),
             (1, std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>()),
         ])?;
         work.charge(count)?;
         let mut retained = Vec::with_capacity(count);
         let mut timing = Vec::with_capacity(count);
-        for (probability, expected_seconds, support_seconds) in rows {
+        let mut deadline_seen = false;
+        for (probability, row) in rows {
+            let InventoryReviewTiming { expected_seconds, support_seconds, at_deadline } = row;
             expected_seconds.validate()?;
             support_seconds.validate()?;
             if support_seconds.lower < 0.0 || expected_seconds.lower < support_seconds.lower
                 || expected_seconds.upper > support_seconds.upper
+                || support_seconds.upper > deadline_seconds.upper
+                || (at_deadline && (deadline_seen || support_seconds != deadline_seconds
+                    || expected_seconds != deadline_seconds))
             {
                 return Err("invalid original inventory review timing".into());
             }
+            deadline_seen |= at_deadline;
             retained.push(probability);
-            timing.push((expected_seconds, support_seconds));
+            timing.push(row);
         }
         validate_mixture_mass_iter(retained.iter().map(|&p| (p, ())))?;
-        Ok(Arc::new(Self { probabilities: retained, timing, reviews_per_second }))
+        Ok(Arc::new(Self {
+            source_ns, operating_end_ns, review_end_ns, deadline_seconds,
+            probabilities: retained, timing, reviews_per_second,
+        }))
+    }
+
+    pub(crate) fn matches_source(&self, now_ns: u64, operating_end_ns: u64, deadline_seconds: Interval) -> bool {
+        self.source_ns == now_ns && self.operating_end_ns == operating_end_ns
+            && self.deadline_seconds == deadline_seconds
+    }
+
+    pub(crate) fn review_end_ns(&self) -> u64 {
+        self.review_end_ns
+    }
+
+    pub(crate) fn deadline_seconds(&self) -> Interval {
+        self.deadline_seconds
+    }
+
+    pub(crate) fn successor_remaining(&self, row: InventoryReviewTiming) -> Result<Interval> {
+        if self.deadline_seconds.lower != self.deadline_seconds.upper {
+            return Err("regional review law has no single source clock".into());
+        }
+        if row.at_deadline {
+            if row.support_seconds != self.deadline_seconds || row.expected_seconds != self.deadline_seconds {
+                return Err("original review deadline row does not match its committed clock".into());
+            }
+            return Ok(Interval::point((self.operating_end_ns - self.review_end_ns) as f64 / 1e9));
+        }
+        self.regional_successor_remaining(row, self.source_remaining())
+    }
+
+    pub(crate) fn source_remaining(&self) -> Interval {
+        Interval::point((self.operating_end_ns - self.source_ns) as f64 / 1e9)
+    }
+
+    pub(crate) fn covers_source_remaining(&self, remaining: Interval) -> bool {
+        if remaining.upper != self.source_remaining().upper {
+            return false;
+        }
+        if self.review_end_ns == self.operating_end_ns {
+            return remaining == self.deadline_seconds;
+        }
+        remaining.lower >= self.deadline_seconds.upper
+    }
+
+    pub(crate) fn regional_successor_remaining(
+        &self, row: InventoryReviewTiming, remaining: Interval,
+    ) -> Result<Interval> {
+        if row.at_deadline && self.review_end_ns == self.operating_end_ns {
+            return Ok(Interval::point(0.0));
+        }
+        remaining.sub(row.support_seconds)?.clamp(0.0, remaining.upper)
     }
 }
 
@@ -129,13 +209,12 @@ pub(crate) struct InventoryFillExecutionBand {
 }
 
 /// Keep rewards retain their common realized fill coordinate.
-/// Residual-order uncertainty remains in the fixed conditional enclosure.
+/// Residual orders and whole-row risk remain in the fixed enclosure.
 pub(crate) struct InventoryFillReward {
     pub inventory_lots: i64,
     pub mark_change_money: Interval,
     pub execution_bands: Arc<Vec<InventoryFillExecutionBand>>,
     pub fee_slack_per_lot: Interval,
-    pub risk_per_square_lot: Interval,
     pub fixed: ValueVector,
 }
 
@@ -145,18 +224,15 @@ struct InventoryFillScore {
     mark_change_money: Interval,
     execution_bands: Arc<Vec<InventoryFillExecutionBand>>,
     fee_slack_per_lot: Interval,
-    risk_per_square_lot: Interval,
     fixed: Interval,
 }
 
 impl InventoryFillReward {
     fn scored(&self, constraints: &OperatingConstraints) -> Result<InventoryFillScore> {
-        for coefficient in [self.mark_change_money,
-            self.fee_slack_per_lot, self.risk_per_square_lot]
-        {
+        for coefficient in [self.mark_change_money, self.fee_slack_per_lot] {
             coefficient.validate()?;
         }
-        if self.fee_slack_per_lot.lower < 0.0 || self.risk_per_square_lot.lower < 0.0 {
+        if self.fee_slack_per_lot.lower < 0.0 {
             return Err("invalid fill-conditioned reward coefficient".into());
         }
         for band in self.execution_bands.iter() {
@@ -177,7 +253,6 @@ impl InventoryFillReward {
             mark_change_money: self.mark_change_money,
             execution_bands: Arc::clone(&self.execution_bands),
             fee_slack_per_lot: self.fee_slack_per_lot,
-            risk_per_square_lot: self.risk_per_square_lot.scale(constraints.running_risk)?,
             fixed: constraints.score(&self.fixed)?,
         })
     }
@@ -189,16 +264,8 @@ impl InventoryFillScore {
     }
 
     fn evaluate(&self, fill: i64) -> Result<Interval> {
-        let before = i128::from(self.inventory_lots);
-        let after = before + i128::from(fill);
+        let after = i128::from(self.inventory_lots) + i128::from(fill);
         let quantity = Interval::from_integer(i128::from(fill).abs());
-        let low = before.min(after);
-        let high = before.max(after);
-        let nearest = if low <= 0 && high >= 0 { 0 } else { low.abs().min(high.abs()) };
-        let farthest = low.abs().max(high.abs());
-        let exposure = Interval::new(Interval::from_integer(nearest).lower,
-            Interval::from_integer(farthest).upper)?;
-        let risk = exposure.mul(exposure)?.mul(self.risk_per_square_lot)?;
         let slack = quantity.mul(self.fee_slack_per_lot)?.upper;
         let execution = if fill == 0 {
             Interval::point(0.0)
@@ -212,7 +279,7 @@ impl InventoryFillScore {
         Interval::from_integer(after).mul(self.mark_change_money)?
             .add(execution)?
             .add(Interval::new(-slack, slack)?)?
-            .sub(risk)?.add(self.fixed)
+            .add(self.fixed)
     }
 }
 
@@ -561,16 +628,16 @@ impl InventoryReviewScores {
                 if outcome.probability.upper == 0.0 {
                     continue;
                 }
-                let fill_score = outcome.fill_score.map(|index| &self.fill_scores[index]);
-                let delta = continuation.evaluate(origin, outcome.signed_fill_lots, fill_score,
-                    work, continuation_difference)?;
-                let paired = if fill_score.is_some() { delta } else { outcome.score.add(delta)? };
                 let value = if let Some(path_score) = outcome.path_score {
-                    // Both bounds describe this outcome relative to the same origin.
-                    let path = path_score.sub(origin_score)?;
-                    paired.clamp(path.lower, path.upper)
-                        .map_err(|_| "Unknown: command path and paired inventory value disagree")?
-                } else { paired };
+                    // The unresolved whole path already includes the order
+                    // obligations, its later inventory and terminal settlement.
+                    path_score.sub(origin_score)?
+                } else {
+                    let fill_score = outcome.fill_score.map(|index| &self.fill_scores[index]);
+                    let delta = continuation.evaluate(origin, outcome.signed_fill_lots, fill_score,
+                        work, continuation_difference)?;
+                    if fill_score.is_some() { delta } else { outcome.score.add(delta)? }
+                };
                 branches.push((outcome.probability, value));
             }
             let mut value = scratch.interval(branches.iter().copied())?;
@@ -630,33 +697,46 @@ impl InventoryRate {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct InventoryState {
-    pub lots: i64,
+pub struct InventoryState {
+    pub(crate) lots: i64,
     jumps: Vec<InventoryJump>,
-    pub rate: InventoryRate,
-    pub disposal: ValueVector,
-    pub reference_action: Option<ReferenceQuote>,
+    pub(crate) rate: InventoryRate,
+    pub(crate) disposal: ValueVector,
+    pub(crate) reference_action: Option<ReferenceQuote>,
     original_review: Option<Arc<InventoryOriginalReview>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct InventoryOriginalReview {
     law: Arc<InventoryReviewLaw>,
+    /// Source-time domain used to value time-dependent successor obligations.
+    reward_source_remaining: Option<Interval>,
     row_ends: Vec<usize>,
     outcomes: Vec<InventoryReviewOutcome>,
 }
 
 /// Original-kernel residuals on the frozen publication market cut. This
-/// diagnostic does not certify future market states or the terminal region.
+/// diagnostic includes a terminal deadline when this review reaches T. It
+/// does not certify the terminal region across future market states.
 #[derive(Debug, Clone, Serialize)]
 pub struct InventoryRenewalResidual {
     pub policy_sha256: String,
-    pub inventory_values_sha256: String,
+    pub provisional_inventory_values_sha256: String,
     pub remaining_seconds: Interval,
+    pub review_end_ns: u64,
+    pub terminal_deadline_probability: Interval,
     pub inventory_lots: (i64, i64),
     pub expected_review_seconds: Interval,
     pub residual: ValueVector,
     pub residual_per_second: ValueVector,
+}
+
+struct InventoryResidualEvaluation {
+    review_end_ns: u64,
+    terminal_deadline_probability: Interval,
+    expected_review_seconds: Interval,
+    residual: ValueVector,
+    residual_per_second: ValueVector,
 }
 
 /// A passive quote selected for one inventory coordinate by the Learner.
@@ -682,10 +762,41 @@ pub struct ReferenceQuote {
 pub(crate) struct InventoryReviewOutcome {
     pub probability: Interval,
     pub signed_fill_lots: (i64, i64),
+    /// Net fill support at any intermediate cut, when established by the
+    /// original execution branch. Includes both the origin and successor.
+    pub signed_fill_prefix_lots: Option<(i64, i64)>,
     pub reward: ValueVector,
     pub path_score: Option<Interval>,
     /// Whole-path wealth already includes every successor contribution.
-    pub path_value: Option<ValueVector>,
+    pub path_value: Option<Arc<InventoryReviewPath>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct InventoryReviewPath {
+    pub remaining_seconds: Interval,
+    pub per_second: ValueVector,
+    pub before_end_jumps: ValueVector,
+    /// Disposal and the initial request are included once.
+    pub fixed: ValueVector,
+}
+
+impl InventoryReviewPath {
+    pub(crate) fn evaluate(&self, remaining: Interval) -> Result<ValueVector> {
+        remaining.validate()?;
+        if remaining.lower < self.remaining_seconds.lower || remaining.upper > self.remaining_seconds.upper {
+            return Err("Unknown: unresolved command path does not cover the review region".into());
+        }
+        let value = self.per_second.scale(remaining)?.add(&self.fixed)?;
+        if remaining.upper == 0.0 {
+            return Ok(value);
+        }
+        let jumps = if remaining.lower == 0.0 {
+            self.before_end_jumps.hull(&ValueVector::zero())?
+        } else {
+            self.before_end_jumps.clone()
+        };
+        value.add(&jumps)
+    }
 }
 
 pub(crate) struct InventoryReviewRow {
@@ -715,10 +826,11 @@ impl InventoryState {
         let row_ends = (1..=rewards.len()).collect();
         let outcomes = rewards.into_iter().map(|reward| InventoryReviewOutcome {
             probability: Interval::point(1.0), signed_fill_lots: (0, 0), reward,
+            signed_fill_prefix_lots: Some((0, 0)),
             path_score: None, path_value: None,
         }).collect();
         self.original_review = Some(Arc::new(InventoryOriginalReview {
-            law: Arc::clone(law), row_ends, outcomes,
+            law: Arc::clone(law), reward_source_remaining: None, row_ends, outcomes,
         }));
         Ok(())
     }
@@ -756,6 +868,7 @@ impl InventoryState {
         lattice: &std::ops::RangeInclusive<i64>,
         rows: &[InventoryReviewRow],
         law: &Arc<InventoryReviewLaw>,
+        reward_source_remaining: Interval,
         disposal: ValueVector,
         constraints: Option<&OperatingConstraints>,
         work: &mut dyn SolverWork,
@@ -961,7 +1074,9 @@ impl InventoryState {
                 outcomes.extend(row.outcomes.iter().cloned());
                 row_ends.push(outcomes.len());
             }
-            Some(Arc::new(InventoryOriginalReview { law: Arc::clone(law), row_ends, outcomes }))
+            Some(Arc::new(InventoryOriginalReview {
+                law: Arc::clone(law), reward_source_remaining: Some(reward_source_remaining), row_ends, outcomes,
+            }))
         } else { None };
         Ok(Self { lots, jumps, rate, disposal, reference_action: None, original_review })
     }
@@ -1371,14 +1486,13 @@ pub struct InventoryBoundary {
     pub model_error: ValueVector,
 }
 
-pub(crate) struct InventoryPolicy {
+pub struct InventoryPolicy {
     states: Vec<InventoryState>,
     maximum_step_seconds: f64,
     poisson_tail_tolerance: f64,
     maximum_solver_work: usize,
     time_value_tolerance: ValueVector,
     funding: Vec<InventoryFunding>,
-    model_error: ValueVector,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1418,8 +1532,14 @@ impl<'a> InventoryQuery<'a> {
     fn evaluate_with_work(
         &mut self, inventory: (i64, i64), remaining: Interval, work: &mut dyn SolverWork,
     ) -> Result<ValueVector> {
-        let (start, end) = self.values.covered_indices(inventory)?;
         let (points, bands) = self.values.time_slices(remaining)?;
+        self.evaluate_slices_with_work(inventory, points, bands, work)
+    }
+
+    fn evaluate_slices_with_work(
+        &mut self, inventory: (i64, i64), points: Range<usize>, bands: Range<usize>, work: &mut dyn SolverWork,
+    ) -> Result<ValueVector> {
+        let (start, end) = self.values.covered_indices(inventory)?;
         let lots = start..end + 1;
         let mut result = None;
         for (is_band, times) in [(false, points), (true, bands)] {
@@ -1438,6 +1558,53 @@ impl<'a> InventoryQuery<'a> {
             }
         }
         result.ok_or_else(|| "Unknown: inventory query has no time coverage".into())
+    }
+
+    /// Each successor-time segment adds only the cash already settled at that
+    /// time. The branch's prefix inventory support bounds the cash at each atom.
+    fn successor_through_funding(
+        &mut self, inventory: (i64, i64), prefix_inventory: (i64, i64), next: Interval,
+        funding: &[InventoryFunding], source_remaining_lower: Option<f64>, work: &mut dyn SolverWork,
+    ) -> Result<ValueVector> {
+        let (first, last) = self.values.covered_indices(prefix_inventory)?;
+        let mut upper = next.upper;
+        let mut settled = Interval::point(0.0);
+        let mut envelope = None;
+        for cash in funding.iter().rev() {
+            work.charge(1)?;
+            let atom = cash.remaining_seconds;
+            if atom < upper {
+                let (mut points, bands) = self.values.time_slices(Interval::new(atom, upper)?)?;
+                // At the atom itself the cash has settled. The open segment
+                // before it uses H with the atom still in the future.
+                if self.values.nodes.get(points.start) != Some(&atom) {
+                    return Err("Unknown: Funding atom missing from the inventory value grid".into());
+                }
+                points.start += 1;
+                let mut value = self.evaluate_slices_with_work(inventory, points, bands, work)?;
+                value.profit = value.profit.add(settled)?;
+                include_hull(&mut envelope, &value)?;
+                upper = atom;
+            }
+            let mut payments = cash.cash_by_state.get(first..=last)
+                .ok_or("Unknown: Funding has no cash bounds for the branch's inventory at settlement")?
+                .iter().copied();
+            work.charge(last - first + 1)?;
+            let payment = payments.next().ok_or("empty Funding inventory support")?;
+            let mut payment = payments.fold(payment, Interval::hull);
+            if source_remaining_lower.is_some_and(|lower| lower <= atom) {
+                // A source after settlement has already booked this cash.
+                // Some sources in this region can lie on either side of it.
+                payment = payment.hull(Interval::point(0.0));
+            }
+            settled = settled.add(payment)?;
+        }
+        let mut value = self.evaluate_with_work(inventory, Interval::new(next.lower, upper)?, work)?;
+        value.profit = value.profit.add(settled)?;
+        match envelope {
+            Some(before_atoms) => before_atoms.hull(&value),
+            None => Ok(value),
+        }
     }
 
     fn tile(
@@ -1671,7 +1838,6 @@ impl InventoryBoundary {
             maximum_solver_work: self.maximum_solver_work,
             time_value_tolerance: self.time_value_tolerance.clone(),
             funding,
-            model_error: self.model_error.clone(),
         };
         policy.validate()?;
         Ok(policy)
@@ -1709,6 +1875,11 @@ impl InventoryBoundary {
 }
 
 impl InventoryPolicy {
+    /// Selected geometry by inventory lot. An empty quote means the waiting
+    /// policy at that coordinate.
+    pub fn selected_quotes(&self) -> impl ExactSizeIterator<Item = (i64, Option<&ReferenceQuote>)> + '_ {
+        self.states.iter().map(|state| (state.lots, state.reference_action.as_ref()))
+    }
     fn validate(&self) -> Result<()> {
         self.states.iter().try_for_each(|state| state.validate_in(&self.states))
     }
@@ -1861,7 +2032,7 @@ impl InventoryPolicy {
             return Err("inventory reference alternatives do not match the state lattice".into());
         }
         let coordinates = self.states.iter().map(|state| state.lots).collect::<Vec<_>>();
-        self.improve_reference(horizon, remaining, constraints, work,
+        self.improve_reference(horizon, remaining, constraints, work, |_, _, _| Ok((ValueVector::zero(), ())),
             |state, selected, offset, _| {
                 if let Some(selected) = selected {
                     return Ok((vec![selected.clone()], None));
@@ -1872,19 +2043,20 @@ impl InventoryPolicy {
                 Ok((alternatives[index][offset..end].to_vec(),
                     (end < alternatives[index].len()).then_some(end)))
             })
-            .map(|(policy, values, _)| (policy, values))
+            .map(|(policy, values, _, _)| (policy, values))
     }
 
-    pub(crate) fn improve_reference(
+    pub(crate) fn improve_reference<T>(
         mut self,
         horizon: f64,
         remaining: Interval,
         constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
+        model_error_for_policy: impl FnOnce(&Self, &InventoryValues, &mut dyn SolverWork) -> Result<(ValueVector, T)>,
         mut scan: impl FnMut(
             &InventoryState, Option<&InventoryState>, usize, &mut dyn SolverWork,
         ) -> Result<(Vec<InventoryState>, Option<usize>)>,
-    ) -> Result<(Self, InventoryValues, Vec<bool>)> {
+    ) -> Result<(Self, InventoryValues, Vec<bool>, T)> {
         remaining.validate()?;
         if remaining.lower < 0.0 || remaining.upper <= 0.0 || remaining.upper > horizon
         {
@@ -2005,15 +2177,16 @@ impl InventoryPolicy {
                 changes.push((index, winner));
             }
         }
-        if changes.is_empty() {
-            return Ok((self, values, possibly_positive));
-        }
         drop(value_at);
         drop(query);
         drop(scored_values);
-        drop(values);
-        reserve_solver_items::<Option<InventoryState>>(work, self.states.len())?;
-        let mut replaced = vec![None; self.states.len()];
+        let unchanged = changes.is_empty();
+        let initial_values = if unchanged { Some(values) } else { None };
+        let mut replaced = Vec::new();
+        if !unchanged {
+            reserve_solver_items::<Option<InventoryState>>(work, self.states.len())?;
+            replaced.resize_with(self.states.len(), || None);
+        }
         for (index, action) in changes {
             let mut complete = if matches!(action.rate, InventoryRate::Scalar { .. }) {
                 let (mut rows, next) = scan(&self.states[index], Some(&action), 0, work)?;
@@ -2036,7 +2209,25 @@ impl InventoryPolicy {
             let waiting = std::mem::replace(&mut self.states[index], complete);
             replaced[index] = Some(waiting);
         }
-        let values = self.solve(horizon, &[remaining.lower, remaining.upper], work)?;
+        let mut values = match initial_values {
+            Some(values) => values,
+            None => self.solve(horizon, &[remaining.lower, remaining.upper], work)?,
+        };
+        // The selected policy's semigroup enclosure is the residual operand.
+        // Apply model error before rechecking any action on that policy.
+        let (model_error, provisional) = model_error_for_policy(&self, &values, work)?;
+        let model_error = model_error.hull(&ValueVector::zero())?;
+        if unchanged && model_error == ValueVector::zero() {
+            return Ok((self, values, possibly_positive, provisional));
+        }
+        if model_error != ValueVector::zero() {
+            for row in values.points.iter_mut().chain(&mut values.bands) {
+                work.charge(row.len())?;
+                for value in row {
+                    *value = value.add(&model_error)?;
+                }
+            }
+        }
         let (points, bands) = values.time_slices(remaining)?;
         let slices = points.len().checked_add(bands.len()).ok_or("inventory query work overflow")?;
         // Policy improvement changes H at every coordinate. Rebind both the
@@ -2045,7 +2236,8 @@ impl InventoryPolicy {
         for index in 0..self.states.len() {
             let mut comparison_scratch = InventoryComparisonScratch::default();
             possibly_positive[index] = false;
-            let waiting = replaced[index].as_ref().unwrap_or(&self.states[index]);
+            let original = replaced.get(index).and_then(Option::as_ref);
+            let waiting = original.unwrap_or(&self.states[index]);
             work.charge(slices)?;
             let origin_score = values.score_at_slices(index, points.clone(), bands.clone(), constraints)?;
             reserve_solver_items::<[(i64, Interval); 4]>(work, self.states.len())?;
@@ -2065,10 +2257,13 @@ impl InventoryPolicy {
                 })
             };
             let selected = &self.states[index];
-            let improvement = if replaced[index].is_some() {
+            let improvement = if original.is_some() {
                 let value = compare(selected, waiting, None, work)?;
                 if value.lower <= 0.0 {
-                    return Err("Unknown: selected reference lacks positive advantage under final inventory values".into());
+                    return Err(format!(
+                        "Unknown: selected reference at inventory {} lacks positive final advantage per second [{}, {}] with cumulative model error {:?}",
+                        selected.lots, value.lower, value.upper, model_error,
+                    ));
                 }
                 possibly_positive[index] = true;
                 Some(value)
@@ -2111,7 +2306,7 @@ impl InventoryPolicy {
                 quote.ranking_margin_per_second = margin.filter(|value| value.lower > 0.0);
             }
         }
-        Ok((self, values, possibly_positive))
+        Ok((self, values, possibly_positive, provisional))
     }
 
     pub(crate) fn reference_actions(&self) -> Vec<Option<ReferenceQuote>> {
@@ -2123,12 +2318,53 @@ impl InventoryPolicy {
     /// whole-horizon certificate additionally needs future-state, endpoint,
     /// Funding and zero-time coverage from the original operator.
     pub(crate) fn renewal_residual(
-        &self, values: &InventoryValues, remaining: Interval, work: &mut dyn SolverWork,
+        &self, values: &InventoryValues, source_ns: u64, operating_end_ns: u64,
+        verified_identity: Option<(String, String)>, work: &mut dyn SolverWork,
     ) -> Result<InventoryRenewalResidual> {
+        let duration_ns = operating_end_ns.checked_sub(source_ns)
+            .ok_or("Unknown: original review source follows the operating end")?;
+        let remaining = Interval::point(duration_ns as f64 / 1e9);
+        let evaluated = self.evaluate_renewal_residual(&self.states, values, remaining, Some((source_ns, operating_end_ns)), work)?;
+        let (policy_sha256, provisional_inventory_values_sha256) = match verified_identity {
+            Some(identity) => identity,
+            None => {
+                let policy_sha256 = self.original_review_policy_sha256(values.horizon, work)?;
+                values.admit_fingerprint(work)?;
+                (policy_sha256, crate::joint::controller::fingerprint(values)?)
+            }
+        };
+        Ok(InventoryRenewalResidual {
+            policy_sha256, provisional_inventory_values_sha256, remaining_seconds: remaining,
+            review_end_ns: evaluated.review_end_ns,
+            terminal_deadline_probability: evaluated.terminal_deadline_probability,
+            inventory_lots: (*values.lots.first().ok_or("empty residual inventory lattice")?,
+                *values.lots.last().ok_or("empty residual inventory lattice")?),
+            expected_review_seconds: evaluated.expected_review_seconds,
+            residual: evaluated.residual,
+            residual_per_second: evaluated.residual_per_second,
+        })
+    }
+
+    /// Bound residual per second over a continuous remaining-time region,
+    /// conditional on the retained original review rows enclosing the actual
+    /// operator throughout that region. Row applicability is a separate
+    /// evidence requirement and cannot be inferred from this calculation.
+    pub(crate) fn renewal_residual_rate_for_region(
+        &self, states: &[InventoryState], values: &InventoryValues, remaining_seconds: Interval,
+        work: &mut dyn SolverWork,
+    ) -> Result<ValueVector> {
+        Ok(self.evaluate_renewal_residual(states, values, remaining_seconds, None, work)?.residual_per_second)
+    }
+
+    fn evaluate_renewal_residual(
+        &self, states: &[InventoryState], values: &InventoryValues, remaining: Interval, at_cut: Option<(u64, u64)>,
+        work: &mut dyn SolverWork,
+    ) -> Result<InventoryResidualEvaluation> {
         remaining.validate()?;
+        work.charge(states.len())?;
         if remaining.lower <= 0.0 || remaining.upper > values.horizon
-            || self.states.len() != values.lots.len()
-            || self.states.iter().zip(&values.lots).any(|(state, lots)| state.lots != *lots)
+            || states.len() != values.lots.len()
+            || states.iter().zip(&values.lots).any(|(state, lots)| state.lots != *lots)
         {
             return Err("Unknown: original review residual lacks inventory/time coverage".into());
         }
@@ -2137,11 +2373,38 @@ impl InventoryPolicy {
         let mut residual = None;
         let mut residual_per_second = None;
         let mut expected_review_seconds: Option<Interval> = None;
-        for state in &self.states {
+        let mut review_end_ns = None;
+        let mut terminal_deadline_probability: Option<Interval> = None;
+        let funding_search_cost = (usize::BITS - self.funding.len().leading_zeros()) as usize;
+        work.charge(funding_search_cost)?;
+        let after_last_atom = self.funding.partition_point(|cash| match at_cut {
+            Some((source_ns, _)) => cash.settlement_ns > source_ns,
+            None => cash.remaining_seconds < remaining.upper,
+        });
+        let future_funding = &self.funding[..after_last_atom];
+        for state in states {
             work.reserve(0)?;
             let review = state.original_review.as_ref()
                 .ok_or("Unknown: selected policy lacks its original review rewards")?;
+            if review.reward_source_remaining.is_some_and(|covered| {
+                covered.lower > remaining.lower || covered.upper < remaining.upper
+            }) {
+                return Err("Unknown: original review successor obligations do not cover the source-time region".into());
+            }
             let law = &review.law;
+            let terminal_deadline = law.review_end_ns == law.operating_end_ns;
+            if let Some((source_ns, operating_end_ns)) = at_cut {
+                if law.source_ns != source_ns || law.operating_end_ns != operating_end_ns
+                    || law.deadline_seconds.lower != law.deadline_seconds.upper
+                {
+                    return Err("Unknown: original review rewards and unresolved path values belong to a different operating cut".into());
+                }
+            } else if !law.covers_source_remaining(remaining) {
+                return Err("Unknown: original review clock does not cover the residual source-time region".into());
+            }
+            if review_end_ns.replace(law.review_end_ns).is_some_and(|prior| prior != law.review_end_ns) {
+                return Err("Unknown: selected policy does not share one original review deadline".into());
+            }
             if review.row_ends.len() != law.probabilities.len()
                 || law.timing.len() != law.probabilities.len()
                 || review.row_ends.last().copied() != Some(review.outcomes.len())
@@ -2176,7 +2439,7 @@ impl InventoryPolicy {
                     .ok_or("original review residual work overflow")?)?;
             }
             let duration = scratch.interval(law.probabilities.iter().copied()
-                .zip(law.timing.iter().map(|&(expected, _)| expected)))?;
+                .zip(law.timing.iter().map(|row| row.expected_seconds)))?;
             if duration.lower <= 0.0 {
                 return Err("Unknown: original review residual needs separate zero-time fact accounting".into());
             }
@@ -2184,29 +2447,35 @@ impl InventoryPolicy {
             let mut public_values = Vec::with_capacity(law.probabilities.len());
             let mut conditional_values = Vec::with_capacity(maximum_outcomes);
             let mut start = 0;
-            for ((&probability, &(_, support)), &end) in law.probabilities.iter()
+            let mut terminal_probability = Interval::point(0.0);
+            for ((&probability, &timing), &end) in law.probabilities.iter()
                 .zip(&law.timing).zip(&review.row_ends)
             {
                 let outcomes = &review.outcomes[start..end];
                 start = end;
                 if probability.upper == 0.0 { continue }
-                if support.upper > remaining.lower {
-                    return Err("Unknown: original review residual needs the terminal-truncated review kernel".into());
+                if timing.at_deadline && terminal_deadline {
+                    terminal_probability = probability;
+                } else if timing.at_deadline && remaining.lower == law.deadline_seconds.upper {
+                    // The fixed horizon reaches T only at the lower
+                    // endpoint of the source-time region.
+                    terminal_probability = probability.hull(Interval::point(0.0));
                 }
-                let next = remaining.sub(support)?.clamp(0.0, values.horizon)?;
-                work.charge(self.funding.len())?;
-                if self.funding.iter().any(|cash| {
-                    cash.remaining_seconds >= next.lower && cash.remaining_seconds < remaining.upper
-                }) {
-                    return Err("Unknown: original review residual needs Funding-atom coverage".into());
-                }
+                let next = if at_cut.is_some() {
+                    law.successor_remaining(timing)?
+                } else {
+                    law.regional_successor_remaining(timing, remaining)?
+                };
+                work.charge(funding_search_cost)?;
+                let first_atom = future_funding.partition_point(|cash| cash.remaining_seconds < next.lower);
+                let funding = &future_funding[first_atom..];
                 conditional_values.clear();
                 for outcome in outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0) {
                     work.charge(1)?;
                     let value = if let Some(path) = &outcome.path_value {
                         // This branch already contains its complete remaining
                         // path value, including unresolved execution obligations.
-                        path.clone()
+                        path.evaluate(remaining)?
                     } else {
                         let inventory = (
                             state.lots.checked_add(outcome.signed_fill_lots.0)
@@ -2214,7 +2483,23 @@ impl InventoryPolicy {
                             state.lots.checked_add(outcome.signed_fill_lots.1)
                                 .ok_or("original review inventory overflow")?,
                         );
-                        outcome.reward.add(&query.evaluate_with_work(inventory, next, work)?)?
+                        let successor = if funding.is_empty() {
+                            query.evaluate_with_work(inventory, next, work)?
+                        } else {
+                            let (low, high) = outcome.signed_fill_prefix_lots
+                                .ok_or("Unknown: original review needs inventory-at-Funding evidence")?;
+                            if low > outcome.signed_fill_lots.0.min(0) || high < outcome.signed_fill_lots.1.max(0) {
+                                return Err("invalid original review fill prefix support".into());
+                            }
+                            let prefix_inventory = (
+                                state.lots.checked_add(low).ok_or("Funding prefix inventory overflow")?,
+                                state.lots.checked_add(high).ok_or("Funding prefix inventory overflow")?,
+                            );
+                            query.successor_through_funding(
+                                inventory, prefix_inventory, next, funding, at_cut.is_none().then_some(remaining.lower), work,
+                            )?
+                        };
+                        outcome.reward.add(&successor)?
                     };
                     conditional_values.push((outcome.probability, value));
                 }
@@ -2236,43 +2521,63 @@ impl InventoryPolicy {
             include_hull(&mut residual, &delta)?;
             include_hull(&mut residual_per_second, &rate)?;
             expected_review_seconds = Some(expected_review_seconds.map_or(duration, |prior| prior.hull(duration)));
+            terminal_deadline_probability = Some(terminal_deadline_probability
+                .map_or(terminal_probability, |prior| prior.hull(terminal_probability)));
         }
-        let policy_sha256 = self.original_review_policy_sha256(values.horizon, work)?;
-        values.admit_fingerprint(work)?;
-        let inventory_values_sha256 = crate::joint::controller::fingerprint(values)?;
-        Ok(InventoryRenewalResidual {
-            policy_sha256, inventory_values_sha256, remaining_seconds: remaining,
-            inventory_lots: (*values.lots.first().ok_or("empty residual inventory lattice")?,
-                *values.lots.last().ok_or("empty residual inventory lattice")?),
+        Ok(InventoryResidualEvaluation {
+            review_end_ns: review_end_ns.ok_or("empty original review deadline")?,
+            terminal_deadline_probability: terminal_deadline_probability.ok_or("empty original review residual")?,
             expected_review_seconds: expected_review_seconds.ok_or("empty original review residual")?,
             residual: residual.ok_or("empty original review residual")?,
             residual_per_second: residual_per_second.ok_or("empty original review residual")?,
         })
     }
 
+    pub(crate) fn renewal_region_rows_sha256(
+        &self, states: &[InventoryState], operating_end_ns: u64, work: &mut dyn SolverWork,
+    ) -> Result<String> {
+        work.charge(states.len())?;
+        let action_geometry = |state: &InventoryState| {
+            state.reference_action.as_ref().map(|quote| (quote.side, quote.price_ticks, quote.lots))
+        };
+        if states.len() != self.states.len() || states.iter().zip(&self.states).any(|(region, selected)| {
+            region.lots != selected.lots || action_geometry(region) != action_geometry(selected)
+                || region.original_review.as_ref().is_none_or(|review| review.law.operating_end_ns != operating_end_ns)
+        }) {
+            return Err("Unknown: regional reviews do not cover the selected policy and operating end".into());
+        }
+        Self::original_review_rows_sha256(states, &("renewal-region-rows-v1", operating_end_ns), work)
+    }
+
     pub(crate) fn original_review_policy_sha256(
         &self, horizon: f64, work: &mut dyn SolverWork,
     ) -> Result<String> {
-        work.charge(self.states.len().checked_add(self.funding.len())
-            .ok_or("original review identity work overflow")?)?;
-        reserve_solver_items::<(i64, Option<(i8, i64, i64)>, &ValueVector, &Option<Arc<InventoryOriginalReview>>)>(work, self.states.len())?;
+        work.charge(self.funding.len())?;
+        Self::original_review_rows_sha256(
+            &self.states, &("original-review-policy-v7", &self.funding, horizon), work,
+        )
+    }
+
+    fn original_review_rows_sha256(
+        states: &[InventoryState], identity: &impl Serialize, work: &mut dyn SolverWork,
+    ) -> Result<String> {
+        work.charge(states.len())?;
+        reserve_solver_items::<(i64, Option<(i8, i64, i64)>, &ValueVector, &Option<Arc<InventoryOriginalReview>>)>(work, states.len())?;
         work.reserve(1 << 16)?;
-        for state in &self.states {
+        for state in states {
             let review = state.original_review.as_ref()
                 .ok_or("selected policy lost its original review identity")?;
             work.charge(review.law.probabilities.len().checked_mul(2)
                 .and_then(|units| units.checked_add(review.outcomes.len()))
                 .ok_or("original review identity work overflow")?)?;
         }
-        let geometry = self.states.iter().map(|state| (
+        let geometry = states.iter().map(|state| (
             state.lots,
             state.reference_action.as_ref().map(|quote| (quote.side, quote.price_ticks, quote.lots)),
             &state.disposal,
             &state.original_review,
         )).collect::<Vec<_>>();
-        crate::joint::controller::fingerprint(&(
-            "original-review-policy-v2", geometry, &self.funding, horizon,
-        ))
+        crate::joint::controller::fingerprint(&(identity, geometry))
     }
 
     /// Dyadic scaling and squaring reuses each affine propagation operator.
@@ -2363,10 +2668,6 @@ impl InventoryPolicy {
                 }
             }
             start = end;
-        }
-        let error = self.model_error.hull(&ValueVector::zero())?;
-        for value in result.points.iter_mut().chain(&mut result.bands).flatten() {
-            *value = value.add(&error)?;
         }
         Ok(result)
     }
@@ -2534,6 +2835,22 @@ impl InventoryValues {
         self.covered_indices((*lattice.start(), *lattice.end())).map(|_| ())
     }
 
+    /// Inventory-only jump of one reference value at one clock. A transition
+    /// that keeps the same inventory reuses the very same enclosed operand.
+    pub fn same_time_difference(&self, origin: i64, target: i64, remaining_seconds: f64) -> Result<ValueVector> {
+        let (origin, _) = self.covered_indices((origin, origin))?;
+        let (target, _) = self.covered_indices((target, target))?;
+        let (points, bands) = self.time_slices(Interval::point(remaining_seconds))?;
+        if origin == target {
+            return Ok(ValueVector::zero());
+        }
+        let mut delta = None;
+        for slice in self.points[points].iter().chain(&self.bands[bands]) {
+            include_hull(&mut delta, &slice[target].sub(&slice[origin])?)?;
+        }
+        delta.ok_or_else(|| "Unknown: same-time inventory jump lacks value coverage".into())
+    }
+
     pub(super) fn time_slices(&self, remaining: Interval) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>)> {
         remaining.validate()?;
         if remaining.lower < 0.0 || remaining.upper > self.horizon {
@@ -2562,6 +2879,9 @@ impl InventoryValues {
         &self, origin: usize, target: usize, points: Range<usize>, bands: Range<usize>,
         constraints: &OperatingConstraints,
     ) -> Result<Interval> {
+        if origin == target && (!points.is_empty() || !bands.is_empty()) {
+            return Ok(Interval::point(0.0));
+        }
         let mut delta: Option<Interval> = None;
         for slice in self.points[points].iter().chain(&self.bands[bands]) {
             let scored = constraints.score(&slice[target].sub(&slice[origin])?)?;
@@ -2613,6 +2933,7 @@ mod tests {
             .into_iter().map(|(signed_fill_lots, (lower, upper))| {
                 Ok(InventoryReviewOutcome {
                     signed_fill_lots,
+                    signed_fill_prefix_lots: None,
                     probability: Interval::new(lower, upper)?,
                     reward: ValueVector::zero(),
                     path_score: None, path_value: None,
@@ -2661,7 +2982,6 @@ mod tests {
                 resources: [tolerance; 2],
             },
             funding: Vec::new(),
-            model_error: ValueVector::zero(),
         }
     }
 

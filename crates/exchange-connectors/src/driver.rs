@@ -326,7 +326,7 @@ impl Driver {
     fn note_recovery(&mut self, engine: &Engine, reason: crate::runlog::Reason) {
         use crate::runlog::{Category, Event};
         let service = engine.state().last_service_id;
-        let mut event = Event::new(Category::Recovery, reason).wal_seq(engine.state().sequence);
+        let mut event = Event::new(Category::Recovery, reason).wal_seq(engine.wal_sequence());
         if reason == crate::runlog::Reason::RecoveryStarted {
             self.recovery_round = Some((Instant::now(), service));
         } else if let Some((started, first)) = self.recovery_round.take() {
@@ -346,7 +346,7 @@ impl Driver {
         use crate::runlog::{Category, Event, Reason};
         let service = engine.state().last_service_id;
         let mut event = Event::new(Category::Recovery, Reason::RecoveryAbandoned)
-            .wal_seq(engine.state().sequence)
+            .wal_seq(engine.wal_sequence())
             .detail(reason);
         if let Some((started, first)) = self.recovery_round.take() {
             event = event
@@ -362,7 +362,7 @@ impl Driver {
         use crate::runlog::{Category, Event, Reason};
         self.runlog.emit(
             Event::new(Category::Gate, Reason::DeadmanRenewalLost)
-                .wal_seq(engine.state().sequence)
+                .wal_seq(engine.wal_sequence())
                 .detail(reason),
         );
     }
@@ -376,7 +376,7 @@ impl Driver {
         use crate::runlog::{Category, Event, Reason};
         let reduce = u64::from(tier == mm_core::engine::ExitTier::Reduce);
         let mut event = Event::new(Category::Emergency, Reason::EmergencyPlanPrepared)
-            .wal_seq(engine.state().sequence)
+            .wal_seq(engine.wal_sequence())
             .value("commands", commands as u64)
             .value("reduce_tier", reduce);
         if let Some(residual) = residual {
@@ -580,7 +580,7 @@ impl Driver {
         match result? {
             Some(Outcome::Tripped(reason)) => self.runlog.emit(
                 Event::new(Category::Trip, Reason::ServerClockOutOfBounds)
-                    .wal_seq(engine.state().sequence)
+                    .wal_seq(engine.wal_sequence())
                     .detail(&reason),
             ),
             Some(Outcome::Failed(reason)) => self.runlog.emit(
@@ -881,7 +881,7 @@ impl Driver {
                     crate::runlog::Category::Gate,
                     crate::runlog::Reason::DeadmanRenewalLost,
                 )
-                .wal_seq(engine.state().sequence)
+                .wal_seq(engine.wal_sequence())
                 .detail("renewal skipped: health expires within maximum_admission_ms; refreshing"),
             );
         }
@@ -997,7 +997,7 @@ impl Driver {
         use crate::runlog::{Category, Event};
         let service = engine.state().last_service_id;
         let mut event = Event::new(Category::Recovery, reason)
-            .wal_seq(engine.state().sequence)
+            .wal_seq(engine.wal_sequence())
             .value("light", 1u64);
         if reason == crate::runlog::Reason::RecoveryStarted {
             self.recovery_round = Some((Instant::now(), service));
@@ -1070,7 +1070,7 @@ impl Driver {
                             crate::runlog::Category::Gate,
                             crate::runlog::Reason::RecoveryAbandoned,
                         )
-                        .wal_seq(engine.state().sequence)
+                        .wal_seq(engine.wal_sequence())
                         .detail(&reason),
                     );
                 }
@@ -1764,10 +1764,7 @@ impl Driver {
             // A prepared quote the fee gate no longer admits is withdrawn,
             // never sent.
             mm_core::engine::Work::Withdraw { command_id } => {
-                engine.apply(mm_core::engine::Event::WithdrawUnsent {
-                    command_id,
-                    now_ns: now,
-                })?;
+                engine.withdraw_unsent(command_id, now)?;
                 Ok(crate::session::Step::Progress)
             }
             mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {

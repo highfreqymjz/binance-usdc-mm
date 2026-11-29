@@ -610,6 +610,8 @@ pub struct Entry {
     pub order: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub values: std::collections::BTreeMap<String, i128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -632,6 +634,7 @@ pub struct Event {
     command: Option<u64>,
     order: Option<u64>,
     wal_seq: Option<u64>,
+    state_sequence: Option<u64>,
     values: Vec<(&'static str, i128)>,
     detail: Option<String>,
     hash: Option<String>,
@@ -647,6 +650,7 @@ impl Event {
             command: None,
             order: None,
             wal_seq: None,
+            state_sequence: None,
             values: Vec::new(),
             detail: None,
             hash: None,
@@ -686,6 +690,10 @@ impl Event {
     }
     pub fn wal_seq(mut self, sequence: u64) -> Self {
         self.wal_seq = Some(sequence);
+        self
+    }
+    pub fn state_sequence(mut self, sequence: u64) -> Self {
+        self.state_sequence = Some(sequence);
         self
     }
     pub fn value(mut self, name: &'static str, value: impl Into<i128>) -> Self {
@@ -783,6 +791,7 @@ impl RunLog {
             command: event.command,
             order: event.order,
             wal_seq: event.wal_seq,
+            state_sequence: event.state_sequence,
             values: event
                 .values
                 .into_iter()
@@ -832,7 +841,7 @@ impl RunLog {
             }
         }
         let mut event = Event::new(Category::Fault, reason)
-            .wal_seq(state.sequence)
+            .state_sequence(state.sequence)
             .value("position", state.ledger.position)
             .value("open_orders", open_orders as u64)
             .value("pending_commands", pending_commands)
@@ -992,7 +1001,8 @@ impl Writer {
                         }) {
                             self.shared.truncated_diagnostics.fetch_add(1, Ordering::Relaxed);
                             entry.diagnostic = Some(serde_json::json!({
-                                "engine_sequence": entry.wal_seq,
+                                "state_sequence": entry.state_sequence,
+                                "wal_seq": entry.wal_seq,
                                 "diagnostic_oversize": true,
                             }));
                         }
@@ -1033,6 +1043,7 @@ impl Writer {
                 command: None,
                 order: None,
                 wal_seq: None,
+                state_sequence: None,
                 values: [
                     (
                         "dropped".to_owned(),
@@ -1573,7 +1584,7 @@ impl Watch {
             let mut incident = None;
             for halt in state.halted.difference(&self.halted) {
                 let reason = Reason::from_halt(halt);
-                let mut event = Event::new(Category::Trip, reason).wal_seq(seq);
+                let mut event = Event::new(Category::Trip, reason).state_sequence(seq);
                 if reason == Reason::HaltOther || first {
                     event = event.detail(halt);
                 }
@@ -1588,7 +1599,7 @@ impl Watch {
             for halt in self.halted.difference(&state.halted) {
                 log.emit(
                     Event::new(Category::Trip, Reason::HaltCleared)
-                        .wal_seq(seq)
+                        .state_sequence(seq)
                         .detail(halt),
                 );
             }
@@ -1602,7 +1613,7 @@ impl Watch {
                 Some(r) => Event::new(Category::Book, Reason::BookInvalid).detail(r),
                 None => Event::new(Category::Book, Reason::BookRestored),
             };
-            log.emit(event.wal_seq(seq));
+            log.emit(event.state_sequence(seq));
             self.book_invalid = state.book.invalid.clone();
         }
         if let Some(h) = &state.system_health {
@@ -1623,7 +1634,7 @@ impl Watch {
                         F::Invalid => Reason::FeedInvalid,
                         F::Missing => Reason::FeedMissing,
                     };
-                    let mut event = Event::new(Category::Feed, reason).source(name).wal_seq(seq);
+                    let mut event = Event::new(Category::Feed, reason).source(name).state_sequence(seq);
                     if let Some(r) = &feed.reason {
                         event = event.detail(r);
                     }
@@ -1634,7 +1645,7 @@ impl Watch {
         }
         let (gate, why) = gate_of(state, now_ns);
         if self.gate != Some(gate) {
-            let mut event = Event::new(Category::Gate, gate).wal_seq(seq);
+            let mut event = Event::new(Category::Gate, gate).state_sequence(seq);
             if let Some(why) = why {
                 event = event.detail(why);
             }
@@ -1647,7 +1658,7 @@ impl Watch {
         {
             log.emit(
                 Event::new(Category::Model, Reason::DecisionTaken)
-                    .wal_seq(seq)
+                    .state_sequence(seq)
                     .hash(&record.decision.basis_sha256)
                     .detail(&format!("unknown: {reason}")),
             );
@@ -1664,7 +1675,7 @@ impl Watch {
                 let detail = r.issues.first().map(String::as_str).unwrap_or_default();
                 log.emit(
                     Event::new(Category::Recovery, Reason::RecoveryMismatch)
-                        .wal_seq(seq)
+                        .state_sequence(seq)
                         .value("issues", r.issues.len() as u64)
                         .detail(detail),
                 );
@@ -1722,7 +1733,7 @@ pub fn exit(
         Err(e) => (Reason::ProcessExitError, Some(e)),
     };
     let mut event = Event::new(Category::Process, reason)
-        .wal_seq(state.sequence)
+        .state_sequence(state.sequence)
         .value("dropped_total", log.dropped());
     if let Some(detail) = detail {
         event = event.detail(detail);
@@ -1792,7 +1803,7 @@ pub fn note_step(log: &RunLog, step: &crate::session::Step, state: &mm_core::eng
     };
     let mut event = Event::new(Category::Command, reason)
         .command(outcome.command_id)
-        .wal_seq(state.sequence)
+        .state_sequence(state.sequence)
         .value("sent", u8::from(outcome.sent));
     if let Some(why) = &outcome.uncertainty {
         event = event.detail(why);

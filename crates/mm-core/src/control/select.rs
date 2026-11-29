@@ -290,8 +290,9 @@ impl DesiredState {
 #[serde(rename_all = "snake_case")]
 pub enum EconomicQualification {
     NotApplicable,
-    CertifiedRanking,
+    PositiveMarginalAdvantage,
     PositiveLocalImprovement,
+    CertifiedRanking,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -319,7 +320,8 @@ pub struct Decision {
 }
 impl Decision {
     pub fn requests_learner_refresh(&self) -> bool {
-        self.economic_qualification == EconomicQualification::PositiveLocalImprovement
+        matches!(self.economic_qualification,
+            EconomicQualification::PositiveMarginalAdvantage | EconomicQualification::PositiveLocalImprovement)
     }
 
     pub fn chosen(&self) -> Option<&Evaluated> {
@@ -751,7 +753,7 @@ fn command_transition_with_depth(
     })
 }
 
-/// Assemble the reference rows from one committed cut without sending.
+/// Assemble reference rows under one public market law without sending.
 pub(crate) fn inventory_reference_rows(
     inputs: &ControlInputs<'_>,
     model: &Model,
@@ -759,8 +761,11 @@ pub(crate) fn inventory_reference_rows(
     lattice: &std::ops::RangeInclusive<i64>,
     lots: i64,
     candidates: &[&Candidate],
-    horizon_seconds: f64,
-    waiting_capital: f64,
+    review_end_ns: u64,
+    deadline_seconds: Interval,
+    source_remaining: Interval,
+    terminal_path: Option<&super::snapshot::ContinuationLotBounds>,
+    waiting_capital: Interval,
     disposal: &ValueVector,
     constraints: Option<&super::reward::OperatingConstraints>,
     build_waiting: bool,
@@ -771,9 +776,17 @@ pub(crate) fn inventory_reference_rows(
     if forecast.is_some() && candidates.len() != 1 {
         return Err("a command forecast requires one selected candidate".into());
     }
+    if terminal_path.is_some() && (candidates.len() != 1 || constraints.is_some()
+        || deadline_seconds.lower == deadline_seconds.upper)
+    {
+        return Err("terminal-truncated path evidence requires one original command review over a deadline interval".into());
+    }
     if !build_waiting && candidates.is_empty() {
         return Ok((None, Vec::new()));
     }
+    waiting_capital.validate()?;
+    let horizon_seconds = review_end_ns.checked_sub(inputs.now_ns)
+        .ok_or("reference review deadline precedes its source")? as f64 / 1e9;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
         mark_support_ticks: model.support.mark_ticks_interval()?,
@@ -791,14 +804,20 @@ pub(crate) fn inventory_reference_rows(
         horizon_seconds,
         money_per_lot_tick: inputs.money_per_lot_tick,
         maker_fee_rate: inputs.maker_fee_rate,
-        mark_variance_ticks2_per_second: continuation.mark_variance_ticks2_per_second,
-        capital_money: waiting_capital,
+        mark_variation: continuation.mark_variation()?,
+        capital_money: waiting_capital.upper,
         requests: 0.0,
     };
     if review.is_none() {
-        *review = Some(kernel::InventoryReview::new(&probe, work)?);
+        *review = Some(kernel::InventoryReview::new(
+            &probe, continuation.operating_end_ns, review_end_ns, deadline_seconds, work,
+        )?);
     }
     let review = review.as_mut().ok_or("reference market review unavailable")?;
+    if review.review_end_ns() != review_end_ns {
+        return Err("reference market review reused at a different deadline".into());
+    }
+    review.require_source(&probe, continuation.operating_end_ns, deadline_seconds)?;
     let waiting = build_waiting.then(|| {
         review.waiting_state(lots, waiting_capital, disposal.clone(), constraints, work)
     }).transpose()?;
@@ -821,7 +840,7 @@ pub(crate) fn inventory_reference_rows(
         let state = (|| {
             let command = command_transition_with_depth(inputs, candidate, &mut last_depth)?;
             kernel::command_inventory_state(
-                &command_probe, review, &command, continuation, fee_rounding_scale,
+                &command_probe, review, &command, continuation, source_remaining, terminal_path, fee_rounding_scale,
                 lattice, disposal.clone(), constraints, work, inputs.contract, forecast.as_deref_mut(),
             )
         })();
@@ -835,6 +854,7 @@ pub(crate) fn inventory_reference_rows(
                 alternatives.push(state);
             }
             Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
+            Err(reason) if deadline_seconds.lower != deadline_seconds.upper => return Err(reason),
             Err(reason) if reason.starts_with("Unknown:") => {}
             Err(reason) => return Err(reason),
         }
@@ -916,7 +936,7 @@ pub(crate) fn working_transition(
         let advantage = (|| {
             let transition = command_transition_with_depth(inputs, &candidate, &mut last_depth)?;
             let changed = kernel::command_inventory_state(
-                &command_probe, review, &transition, continuation, fee_rounding_scale, lattice,
+                &command_probe, review, &transition, continuation, Interval::point(remaining.upper), None, fee_rounding_scale, lattice,
                 disposal.clone(), Some(constraints), work, inputs.contract, None,
             )?;
             changed.compare_review_until(&keep, constraints, &mut comparison_scratch, origin_score, work,
@@ -1096,7 +1116,7 @@ fn working_probe<'a>(
         features: &inputs.features, inventory_lots: inputs.inventory_lots, touch: inputs.touch.clone(),
         orders, horizon_seconds: horizon,
         money_per_lot_tick: inputs.money_per_lot_tick, maker_fee_rate: inputs.maker_fee_rate,
-        mark_variance_ticks2_per_second: continuation.mark_variance_ticks2_per_second,
+        mark_variation: continuation.mark_variation()?,
         capital_money, requests: 0.0,
     };
     Ok((probe, fee_rounding_scale))
@@ -1210,21 +1230,24 @@ fn live_action_advantage(
             touch: probe.touch.clone(),
             ..probe
         };
-        let mut review = kernel::InventoryReview::new(&public_probe, &mut work)?;
+        let mut review = kernel::InventoryReview::new(
+            &public_probe, continuation.operating_end_ns, review_ns, Interval::point(horizon), &mut work,
+        )?;
         let keep = review.keeping_state(
             &probe, continuation, fee_scale, &lattice, disposal.clone(), constraints, &mut work,
         )?;
         let probe = KernelInput { requests: 1.0, ..probe };
         let command = command_transition(inputs, candidate)?;
         let action = kernel::command_inventory_state(
-            &probe, &mut review, &command, continuation, fee_scale, &lattice, disposal.clone(),
+            &probe, &mut review, &command, continuation, Interval::point(remaining.upper), None, fee_scale, &lattice, disposal.clone(),
             Some(constraints), &mut work, inputs.contract, Some(&mut forecast),
         )?;
         (keep, action)
     } else {
         let (waiting, alternatives) = inventory_reference_rows(
-            inputs, model, continuation, &lattice, lots, &[candidate], horizon,
-            inputs.capital_money, disposal, Some(constraints), true, &mut None, &mut work, Some(&mut forecast),
+            inputs, model, continuation, &lattice, lots, &[candidate], review_ns,
+            Interval::point(horizon), Interval::point(remaining.upper), None, Interval::point(inputs.capital_money), disposal,
+            Some(constraints), true, &mut None, &mut work, Some(&mut forecast),
         )?;
         let action = alternatives.into_iter().next()
             .ok_or("Unknown: live Post lacks covered execution outcomes")?;
@@ -1259,7 +1282,7 @@ pub(crate) fn follow_reference(
     inventory_decision: &super::snapshot::InventoryDecision,
     transition: Option<&super::snapshot::WorkingTransition>,
     working_keep_applicable: bool,
-    ranking_applicable: bool,
+    published_comparison_applicable: bool,
     quote_legal: impl Fn(&Plan) -> Result<()>,
 ) -> Result<Decision> {
     use super::snapshot::InventoryDecision;
@@ -1373,11 +1396,10 @@ pub(crate) fn follow_reference(
         decision.choice = Choice::Candidate(candidate_index);
         let margin = transition.map(|value| value.ranking_margin_per_second)
             .unwrap_or_else(|| inventory_decision.quote().and_then(|quote| quote.ranking_margin_per_second));
-        decision.economic_qualification = if ranking_applicable
-            && margin.is_some_and(|value| value.lower > 0.0) {
-            EconomicQualification::CertifiedRanking
-        } else {
-            EconomicQualification::PositiveLocalImprovement
+        decision.economic_qualification = match published_comparison_applicable {
+            true if margin.is_some_and(|value| value.lower > 0.0) => EconomicQualification::CertifiedRanking,
+            true => EconomicQualification::PositiveLocalImprovement,
+            false => EconomicQualification::PositiveMarginalAdvantage,
         };
         decision.desired_state = Some(desired);
         Ok(())
@@ -1402,7 +1424,7 @@ pub(crate) fn follow_reference(
                 touch: inputs.touch.clone(), orders, horizon_seconds: horizon,
                 money_per_lot_tick: inputs.money_per_lot_tick,
                 maker_fee_rate: inputs.maker_fee_rate,
-                mark_variance_ticks2_per_second: control.continuation.mark_variance_ticks2_per_second,
+                mark_variation: control.continuation.mark_variation()?,
                 capital_money: inputs.capital_money, requests: 0.0,
             };
             let mut forecast_work = control.continuation.inventory_boundary.maximum_solver_work;
@@ -1483,7 +1505,7 @@ pub(crate) fn identify(
                 money_per_lot_tick: inputs.money_per_lot_tick,
                 maker_fee_rate: inputs.maker_fee_rate,
                 // Only fill events are read from the kernel in this statistic.
-                mark_variance_ticks2_per_second: Interval::point(0.0),
+                mark_variation: super::mark_risk::MarkVariation::ZERO,
                 capital_money: inputs.capital_money,
                 requests: 0.0,
             };

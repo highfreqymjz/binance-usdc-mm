@@ -1,17 +1,19 @@
 //! Immutable operating evidence, prices of constraints and local continuation
 //! bounds, including the Learner-selected inventory reference policy.
 use super::interval::Interval;
-use super::inventory::{InventoryBoundary, InventoryValues, ReferenceQuote};
+use super::inventory::{InventoryBoundary, InventoryPolicy, InventoryReviewPath, InventoryState, InventoryValues, ReferenceQuote, SolverWork, reserve_solver_items};
 use super::kernel::{KernelOrder, RestingAge};
+use super::mark_risk::{MarkVariation, OfficialMarkRiskEvidence};
 use super::model::{Watermark, is_sha256};
 use super::reward::{OperatingConstraints, ValueVector};
+use super::terminal::TerminalExitEvidence;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 32;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 37;
 
-/// Whole-path command value conditional on its unresolved review outcome.
+/// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
 /// through settlement under the independently authorized exit policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,6 +23,8 @@ pub struct ContinuationLotBounds {
     /// bound. An omitted limit certifies a path with no other orders.
     #[serde(deserialize_with = "Option::deserialize")]
     pub maximum_concurrent_lots: Option<u32>,
+    /// Remaining operating time covered by the conditional path law.
+    pub remaining_seconds: Interval,
     pub per_second: ValueVector,
     /// Discrete operating cash flows and resource use before T, including
     /// Funding when applicable. Excludes flows already booked at the cut.
@@ -29,7 +33,11 @@ pub struct ContinuationLotBounds {
 }
 
 impl ContinuationLotBounds {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, maximum_remaining_seconds: f64) -> Result<()> {
+        self.remaining_seconds.validate()?;
+        if self.remaining_seconds.lower < 0.0 || self.remaining_seconds.upper > maximum_remaining_seconds {
+            return Err("command path time support exceeds the continuation horizon".into());
+        }
         for value in [&self.per_second, &self.before_end_jumps, &self.disposal] {
             value.validate()?;
             if value.maker_notional.lower < 0.0
@@ -62,15 +70,84 @@ pub struct RestingOrderBounds {
     pub disposal: ValueVector,
 }
 
-/// Each rate encloses the original conditional review operator throughout one
-/// time region and the complete inventory and market domain of the evidence.
-/// Frozen-cut residual observations cannot supply this evidence.
+/// Independently qualified joint execution values for a provisional solve.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrderContinuationEvidence {
+    pub through: Watermark,
+    pub model_sha256: String,
+    pub authorization_sha256: String,
+    pub valuation_cut_sha256: String,
+    pub joint_path_law_sha256: String,
+    pub operating_end_ns: u64,
+    pub valid_until_ns: u64,
+    pub maximum_gross_lots: u32,
+    pub resting_orders: Vec<RestingOrderBounds>,
+    pub inventory_reference: ValueVector,
+    pub joint_resting_residual: ValueVector,
+    pub pending_command: ContinuationLotBounds,
+    pub uncovered_command: ContinuationLotBounds,
+}
+
+/// Signed rate bound for one settlement on the committed decision clock.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct HorizonFundingSettlement {
+    pub settlement_ns: u64,
+    pub rate: Interval,
+}
+
+/// Conditional settlement schedule and signed rate bounds covering the
+/// valuation interval through the operating end, in reverse settlement order.
+#[derive(Debug, Clone, Serialize)]
+pub struct HorizonFundingEvidence {
+    pub through: Watermark,
+    pub model_sha256: String,
+    pub authorization_sha256: String,
+    pub schedule_sha256: String,
+    pub valuation_cut_sha256: String,
+    pub operating_end_ns: u64,
+    pub valid_until_ns: u64,
+    pub settlements: Vec<HorizonFundingSettlement>,
+}
+
+/// Components produced independently of the reference solve. The core
+/// constructs the terminal inventory vector and rechecks the Funding schedule.
+pub struct ContinuationInputs<'a> {
+    pub official_mark: Option<OfficialMarkRiskEvidence>,
+    pub terminal: Option<(super::terminal::TerminalExitScope, &'a [super::terminal::TerminalExitRow])>,
+    pub orders: Option<OrderContinuationEvidence>,
+    pub funding: Option<HorizonFundingEvidence>,
+    pub maximum_solver_work: usize,
+    pub maximum_step_seconds: f64,
+    pub poisson_tail_tolerance: f64,
+    pub time_value_tolerance: ValueVector,
+}
+
+/// Each digest binds the supplied rows and their time and state-domain witness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RenewalResidualRegion {
+pub struct RenewalReviewRegion {
     pub remaining_seconds: Interval,
     pub original_kernel_evidence_sha256: String,
-    pub residual_per_second: ValueVector,
+}
+
+/// Original operator rows for one remaining-time interval.
+pub struct RenewalRegionRows {
+    pub remaining_seconds: Interval,
+    pub domains: Vec<RenewalDomainRows>,
+}
+
+/// Complete inventory rows enclosing the operator over one market domain.
+/// The coverage witness must cover every reachable state by these domains.
+/// Terminal-truncated laws enclose every window in the time region.
+pub struct RenewalDomainRows {
+    pub domain_evidence_sha256: String,
+    pub states: Vec<InventoryState>,
+}
+
+/// Solver-only input. The serialized region list is derived from these rows.
+pub struct RenewalReviewInputs {
+    pub coverage: RenewalReviewCoverage,
+    pub region_rows: Vec<RenewalRegionRows>,
 }
 
 /// Accumulated error at an exceptional boundary. The evidence covers every
@@ -90,14 +167,31 @@ pub struct RenewalFundingError {
 }
 
 /// Finite-horizon propagation of original-operator residuals. Numerical
-/// semigroup error remains in InventoryValues. This certificate binds the
-/// final policy and final values after the model error has been applied.
+/// semigroup error remains in InventoryValues. Bind the provisional
+/// residual operand and the published policy and corrected values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenewalErrorCertificate {
-    pub original_policy_sha256: String,
     pub inventory_decisions_sha256: String,
     pub inventory_values_sha256: String,
+    pub residual: RenewalResidualEvidence,
+}
+
+/// Original-operator evidence completed before correcting or rescanning H.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalResidualEvidence {
+    pub coverage: RenewalReviewCoverage,
+    /// Rate enclosures in the order of the covered regions.
+    pub residual_per_second: Vec<ValueVector>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalReviewCoverage {
+    pub original_policy_sha256: String,
+    pub provisional_inventory_values_sha256: String,
+    pub continuation_inputs_sha256: String,
     pub market_parameters_sha256: String,
     pub authorization_sha256: String,
     pub valuation_cut_sha256: String,
@@ -112,8 +206,10 @@ pub struct RenewalErrorCertificate {
     pub terminal: RenewalBoundaryError,
     /// Total error over all zero-time changes on the remaining path.
     pub zero_time: RenewalBoundaryError,
+    /// Funding model discrepancies beyond the cash already included in a
+    /// review residual. Each scheduled atom is accounted for exactly once.
     pub funding: Vec<RenewalFundingError>,
-    pub regions: Vec<RenewalResidualRegion>,
+    pub regions: Vec<RenewalReviewRegion>,
 }
 
 impl RenewalBoundaryError {
@@ -125,14 +221,11 @@ impl RenewalBoundaryError {
     }
 }
 
-impl RenewalErrorCertificate {
-    /// Reviews may cross time-region edges, so the global rate enclosure is
-    /// multiplied by the full horizon. Summing region widths would require
-    /// an additional occupation-time argument for crossing reviews.
-    fn cumulative_error(&self, boundary: &InventoryBoundary) -> Result<ValueVector> {
+impl RenewalReviewCoverage {
+    fn validate(&self, boundary: &InventoryBoundary) -> Result<()> {
         if [
-            &self.original_policy_sha256, &self.inventory_decisions_sha256,
-            &self.inventory_values_sha256, &self.market_parameters_sha256,
+            &self.original_policy_sha256, &self.provisional_inventory_values_sha256, &self.market_parameters_sha256,
+            &self.continuation_inputs_sha256,
             &self.authorization_sha256, &self.valuation_cut_sha256,
             &self.state_domain_evidence_sha256, &self.terminal_and_funding_sha256,
         ].into_iter().any(|hash| !is_sha256(hash))
@@ -150,11 +243,9 @@ impl RenewalErrorCertificate {
         }
         self.terminal.validate()?;
         self.zero_time.validate()?;
-        let mut rate = ValueVector::zero();
         let mut remaining = self.terminal_region_seconds;
         for region in &self.regions {
             region.remaining_seconds.validate()?;
-            region.residual_per_second.validate()?;
             if region.remaining_seconds.lower != remaining
                 || region.remaining_seconds.upper <= remaining
                 || region.remaining_seconds.upper > self.maximum_horizon_seconds
@@ -163,27 +254,113 @@ impl RenewalErrorCertificate {
                 return Err("Unknown: renewal residual regions leave a gap or overlap".into());
             }
             remaining = region.remaining_seconds.upper;
-            rate = rate.hull(&region.residual_per_second)?;
         }
         if remaining != self.maximum_horizon_seconds || self.funding.len() != boundary.funding.len() {
             return Err("Unknown: renewal certificate lacks complete time or Funding coverage".into());
         }
-        let zero = ValueVector::zero();
-        let mut error = rate.scale(Interval::point(self.maximum_horizon_seconds))?
-            .add(&self.terminal.error.hull(&zero)?)?
-            .add(&self.zero_time.error.hull(&zero)?)?;
         for (proof, cash) in self.funding.iter().zip(&boundary.funding) {
             proof.contribution.validate()?;
             if proof.settlement_ns != cash.settlement_ns {
                 return Err("Unknown: renewal certificate changes a Funding boundary".into());
             }
+        }
+        Ok(())
+    }
+}
+
+impl RenewalReviewInputs {
+    pub(crate) fn evaluate(
+        mut self, policy: &InventoryPolicy, values: &InventoryValues, boundary: &InventoryBoundary,
+        work: &mut dyn SolverWork,
+    ) -> Result<RenewalResidualEvidence> {
+        if !self.coverage.regions.is_empty() {
+            return Err("Unknown: original review regions must be derived from the supplied rows".into());
+        }
+        let count = self.region_rows.len();
+        work.charge(count)?;
+        reserve_solver_items::<RenewalReviewRegion>(work, count)?;
+        reserve_solver_items::<ValueVector>(work, count)?;
+        let mut residual_per_second = Vec::with_capacity(count);
+        for region in self.region_rows {
+            if region.domains.is_empty() {
+                return Err("Unknown: time region lacks original review rows for reachable market states".into());
+            }
+            work.charge(region.domains.len())?;
+            reserve_solver_items::<(&str, String)>(work, region.domains.len())?;
+            reserve_solver_items::<[u8; 64]>(work, region.domains.len())?;
+            let mut domain_rows = Vec::with_capacity(region.domains.len());
+            let mut rate: Option<ValueVector> = None;
+            for domain in &region.domains {
+                if !is_sha256(&domain.domain_evidence_sha256) {
+                    return Err("Unknown: original review rows lack a regional domain witness".into());
+                }
+                let rows_sha = policy.renewal_region_rows_sha256(
+                    &domain.states, self.coverage.operating_end_ns, work,
+                )?;
+                let domain_rate = policy.renewal_residual_rate_for_region(
+                    &domain.states, values, region.remaining_seconds, work,
+                )?;
+                rate = Some(match rate {
+                    Some(previous) => previous.hull(&domain_rate)?,
+                    None => domain_rate,
+                });
+                domain_rows.push((domain.domain_evidence_sha256.as_str(), rows_sha));
+            }
+            let original_kernel_evidence_sha256 = crate::joint::controller::fingerprint(&(
+                "renewal-review-region-v2", &self.coverage.state_domain_evidence_sha256,
+                region.remaining_seconds, domain_rows,
+            ))?;
+            self.coverage.regions.push(RenewalReviewRegion {
+                remaining_seconds: region.remaining_seconds, original_kernel_evidence_sha256,
+            });
+            residual_per_second.push(rate.ok_or("missing original review residual rate")?);
+        }
+        self.coverage.validate(boundary)?;
+        Ok(RenewalResidualEvidence { coverage: self.coverage, residual_per_second })
+    }
+}
+
+impl RenewalResidualEvidence {
+    /// Reviews may cross time-region edges. Use the rate envelope over the
+    /// whole horizon and include each separately certified exceptional error.
+    pub(crate) fn cumulative_error(&self, boundary: &InventoryBoundary) -> Result<ValueVector> {
+        self.coverage.validate(boundary)?;
+        if self.residual_per_second.len() != self.coverage.regions.len() {
+            return Err("Unknown: renewal residual rate vector does not cover every region".into());
+        }
+        let zero = ValueVector::zero();
+        let rate = self.residual_per_second.iter().try_fold(zero.clone(), |rate, region| {
+            region.validate()?;
+            rate.hull(region)
+        })?;
+        let mut error = rate.scale(Interval::point(self.coverage.maximum_horizon_seconds))?
+            .add(&self.coverage.terminal.error.hull(&zero)?)?
+            .add(&self.coverage.zero_time.error.hull(&zero)?)?;
+        for proof in &self.coverage.funding {
             error = error.add(&proof.contribution.error.hull(&zero)?)?;
         }
         error.hull(&zero)
     }
+}
+
+impl RenewalErrorCertificate {
+    pub(crate) fn seal(
+        residual: RenewalResidualEvidence, values: &InventoryValues, decisions: &[InventoryDecision],
+        work: &mut dyn SolverWork,
+    ) -> Result<Self> {
+        values.admit_fingerprint(work)?;
+        work.charge(decisions.len())?;
+        Ok(Self {
+            inventory_decisions_sha256: crate::joint::controller::fingerprint(&(
+                "renewal-final-inventory-decisions-v1", decisions,
+            ))?,
+            inventory_values_sha256: crate::joint::controller::fingerprint(values)?,
+            residual,
+        })
+    }
 
     fn validate_final_reference(&self, values: &InventoryValues, decisions: &[InventoryDecision]) -> Result<()> {
-        if self.inventory_lots.as_slice() != values.lots()
+        if self.residual.coverage.inventory_lots.as_slice() != values.lots()
             || self.inventory_values_sha256 != crate::joint::controller::fingerprint(values)?
             || self.inventory_decisions_sha256 != crate::joint::controller::fingerprint(&(
                 "renewal-final-inventory-decisions-v1", decisions,
@@ -200,6 +377,10 @@ impl RenewalErrorCertificate {
 #[serde(deny_unknown_fields)]
 pub enum ContinuationApproximation {
     ExactSettledFlat,
+    /// Internal solve input. A draft cannot be serialized, validated for
+    /// publication, or installed by the Trader.
+    #[serde(skip)]
+    ProvisionalRenewal,
     /// The error in InventoryBoundary covers renewal waiting-time and state
     /// transition discrepancies over this entire conditional horizon.
     FrozenRenewal {
@@ -222,7 +403,10 @@ pub struct LocalContinuation {
     pub maximum_remaining_seconds: f64,
     pub maximum_gross_lots: u32,
     pub approximation: ContinuationApproximation,
-    pub mark_variance_ticks2_per_second: Interval,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub official_mark_risk: Option<OfficialMarkRiskEvidence>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub terminal_exit: Option<TerminalExitEvidence>,
     pub inventory_boundary: InventoryBoundary,
     pub resting_orders: Vec<RestingOrderBounds>,
     /// Range of inventory-only values over which the resting-order
@@ -245,31 +429,79 @@ pub struct LocalContinuation {
 }
 
 impl LocalContinuation {
+    pub fn matches_solve_inputs(&self, fresh: &Self) -> Result<bool> {
+        match (&self.approximation, &fresh.approximation) {
+            (ContinuationApproximation::FrozenRenewal { certificate },
+                ContinuationApproximation::ProvisionalRenewal) => {
+                Ok(certificate.residual.coverage.continuation_inputs_sha256 == fresh.renewal_inputs_sha256()?)
+            }
+            (ContinuationApproximation::ExactSettledFlat, ContinuationApproximation::ExactSettledFlat) =>
+                Ok(self == fresh),
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn renewal_inputs_sha256(&self) -> Result<String> {
+        let boundary = &self.inventory_boundary;
+        crate::joint::controller::fingerprint(&(
+            "renewal-continuation-inputs-v1",
+            (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
+                self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots),
+            (&self.official_mark_risk, &self.resting_orders, &self.resting_inventory_reference,
+                &self.pending_command, &self.joint_resting_residual, &self.uncovered_command),
+            (&self.terminal_exit, &boundary.terminal, boundary.maximum_step_seconds, boundary.poisson_tail_tolerance,
+                boundary.maximum_solver_work, &boundary.time_value_tolerance, &boundary.funding),
+        ))
+    }
+
     pub fn validate(&self) -> Result<()> {
-        self.mark_variance_ticks2_per_second.validate()?;
+        self.validate_inputs()?;
+        match &self.approximation {
+            ContinuationApproximation::ProvisionalRenewal =>
+                Err("Unknown: provisional renewal cannot be published".into()),
+            ContinuationApproximation::FrozenRenewal { certificate } => {
+                let coverage = &certificate.residual.coverage;
+                if !is_sha256(&certificate.inventory_decisions_sha256)
+                    || !is_sha256(&certificate.inventory_values_sha256)
+                    || coverage.continuation_inputs_sha256 != self.renewal_inputs_sha256()?
+                    || coverage.maximum_horizon_seconds != self.maximum_remaining_seconds
+                    || coverage.market_parameters_sha256 != self.market_parameters_sha256
+                    || coverage.operating_end_ns != self.operating_end_ns
+                    || certificate.residual.cumulative_error(&self.inventory_boundary)? != self.inventory_boundary.model_error
+                {
+                    return Err("Unknown: renewal certificate differs from the continuation boundary".into());
+                }
+                Ok(())
+            }
+            ContinuationApproximation::ExactSettledFlat => Ok(()),
+        }
+    }
+
+    pub(crate) fn validate_inputs(&self) -> Result<()> {
         if !is_sha256(&self.evidence_sha256)
             || !is_sha256(&self.market_parameters_sha256)
             || self.valid_from_ns >= self.valid_until_ns
             || self.valid_until_ns > self.operating_end_ns
             || !self.maximum_remaining_seconds.is_finite()
             || self.maximum_remaining_seconds <= 0.0
-            || self.mark_variance_ticks2_per_second.lower < 0.0
         {
             return Err("invalid local continuation evidence".into());
         }
         self.inventory_boundary.validate()?;
+        if self.maximum_gross_lots != 0 {
+            self.official_mark_risk.as_ref().ok_or("Unknown: nonflat inventory lacks conditional Official Mark risk")?
+                .validate(&self.market_parameters_sha256, self.valid_from_ns, self.operating_end_ns)?;
+            self.terminal_exit.as_ref().ok_or("Unknown: nonflat inventory lacks authorized terminal exit evidence")?
+                .validate(&self.inventory_boundary.terminal, self.operating_end_ns)?;
+        }
         match &self.approximation {
             ContinuationApproximation::ExactSettledFlat if self.maximum_gross_lots != 0 => {
                 return Err("exact flat continuation has nonzero gross support".into());
             }
-            ContinuationApproximation::FrozenRenewal { certificate } => {
-                if certificate.maximum_horizon_seconds != self.maximum_remaining_seconds
-                    || certificate.market_parameters_sha256 != self.market_parameters_sha256
-                    || certificate.operating_end_ns != self.operating_end_ns
-                    || certificate.cumulative_error(&self.inventory_boundary)? != self.inventory_boundary.model_error
-                {
-                    return Err("Unknown: renewal cumulative error differs from the continuation boundary".into());
-                }
+            ContinuationApproximation::ProvisionalRenewal
+                if self.maximum_gross_lots == 0 || self.inventory_boundary.model_error != ValueVector::zero() =>
+            {
+                return Err("provisional renewal must use a nonzero gross domain and uncorrected boundary".into());
             }
             _ => {}
         }
@@ -282,7 +514,8 @@ impl LocalContinuation {
             && (self.inventory_boundary.terminal.len() != 1
                 || self.inventory_boundary.terminal[0].lots != 0
                 || self.inventory_boundary.terminal[0].disposal != ValueVector::zero()
-                || self.mark_variance_ticks2_per_second != Interval::point(0.0)
+                || self.official_mark_risk.is_some()
+                || self.terminal_exit.is_some()
                 || self.inventory_boundary.model_error != ValueVector::zero()
                 || !self.resting_orders.is_empty()
                 || self.resting_inventory_reference.is_some()
@@ -326,7 +559,7 @@ impl LocalContinuation {
             bounds.disposal.validate()?;
         }
         for bounds in [self.pending_command.as_ref(), self.uncovered_command.as_ref()].into_iter().flatten() {
-            bounds.validate()?;
+            bounds.validate(self.maximum_remaining_seconds)?;
             if bounds.maximum_concurrent_lots.is_some_and(|lots| lots > self.maximum_gross_lots) {
                 return Err("command path concurrency exceeds its certified gross domain".into());
             }
@@ -341,6 +574,14 @@ impl LocalContinuation {
             && (operating_end_ns - now_ns) as f64 / 1e9 <= self.maximum_remaining_seconds
     }
 
+    pub(crate) fn mark_variation(&self) -> Result<MarkVariation> {
+        match &self.official_mark_risk {
+            Some(evidence) => Ok(evidence.variation),
+            None if self.maximum_gross_lots == 0 => Ok(MarkVariation::ZERO),
+            None => Err("Unknown: missing Official Mark risk evidence".into()),
+        }
+    }
+
     pub fn validate_inventory_reference(&self, values: &InventoryValues) -> Result<()> {
         if self.resting_orders.is_empty() && self.joint_resting_residual.is_none()
             && self.pending_command.is_none() && self.uncovered_command.is_none() {
@@ -351,42 +592,72 @@ impl LocalContinuation {
         values.require_reference_envelope(reference)
     }
 
-    pub(crate) fn validate_solved_policy(
-        &self, original_policy_sha256: &str, values: &InventoryValues, decisions: &[InventoryDecision],
-        work: &mut dyn super::inventory::SolverWork,
-    ) -> Result<()> {
-        if let ContinuationApproximation::FrozenRenewal { certificate } = &self.approximation {
-            if certificate.original_policy_sha256 != original_policy_sha256 {
-                return Err("Unknown: renewal certification requires the final original review policy".into());
-            }
-            values.admit_fingerprint(work)?;
-            work.charge(decisions.len())?;
-            certificate.validate_final_reference(values, decisions)?;
+    fn minimum_supported_command_time(&self, now_ns: u64) -> Option<f64> {
+        if !(self.valid_from_ns..self.valid_until_ns).contains(&now_ns) {
+            return None;
         }
-        Ok(())
+        let remaining = self.operating_end_ns.checked_sub(now_ns)? as f64 / 1e9;
+        let pending = self.pending_command.as_ref()?.remaining_seconds;
+        let uncovered = self.uncovered_command.as_ref()?.remaining_seconds;
+        if !pending.contains(remaining) || !uncovered.contains(remaining) {
+            return None;
+        }
+        Some(pending.lower.max(uncovered.lower))
     }
 
     pub fn covers_command_paths(&self, now_ns: u64) -> bool {
-        self.valid_from_ns <= now_ns
-            && now_ns < self.valid_until_ns
-            && (self.operating_end_ns - now_ns) as f64 / 1e9 <= self.maximum_remaining_seconds
-            && self.uncovered_command.is_some()
+        self.minimum_supported_command_time(now_ns).is_some()
     }
 
-    /// Total path value from the action cut through disposal, excluding the initial request.
-    pub(super) fn unresolved_command_path(
-        &self, outstanding: bool, seconds_to_end: Interval, concurrent_lots: u64,
-    ) -> Result<ValueVector> {
-        if seconds_to_end.lower <= 0.0 || seconds_to_end.upper > self.maximum_remaining_seconds {
-            return Err("Unknown: unresolved command outside the certified continuation horizon".into());
+    fn command_paths_valid_until(&self, now_ns: u64) -> Option<u64> {
+        let minimum_remaining = self.minimum_supported_command_time(now_ns)?;
+        let mut first = now_ns.checked_add(1)?;
+        let mut last = self.valid_until_ns.min(self.operating_end_ns);
+        // Find the first excluded clock using the same conversion as the
+        // pointwise gate. The upper endpoint is already exclusive.
+        while first < last {
+            let midpoint = first + (last - first) / 2;
+            let remaining = (self.operating_end_ns - midpoint) as f64 / 1e9;
+            if remaining >= minimum_remaining {
+                first = midpoint + 1;
+            } else {
+                last = midpoint;
+            }
         }
+        (last > now_ns).then_some(last)
+    }
+
+    /// Time support and whole-path cash from the action cut through disposal.
+    pub(super) fn unresolved_command_path(
+        &self, outstanding: bool, concurrent_lots: u64, initial_requests: f64,
+    ) -> Result<InventoryReviewPath> {
         let bounds = if outstanding { &self.pending_command } else { &self.uncovered_command };
         let bounds = bounds.as_ref().ok_or("Unknown: unresolved command lacks conditional path evidence")?;
+        Self::command_path(bounds, concurrent_lots, initial_requests)
+    }
+
+    pub(super) fn terminal_truncated_command_path(
+        &self, bounds: &ContinuationLotBounds, concurrent_lots: u64, initial_requests: f64,
+    ) -> Result<InventoryReviewPath> {
+        bounds.validate(self.maximum_remaining_seconds)?;
+        Self::command_path(bounds, concurrent_lots, initial_requests)
+    }
+
+    fn command_path(
+        bounds: &ContinuationLotBounds, concurrent_lots: u64, initial_requests: f64,
+    ) -> Result<InventoryReviewPath> {
         if concurrent_lots > u64::from(bounds.maximum_concurrent_lots.unwrap_or(0)) {
-            return Err("Unknown: unresolved command path evidence does not cover concurrent orders".into());
+            return Err("Unknown: command path evidence does not cover concurrent orders".into());
         }
-        bounds.per_second.scale(seconds_to_end)?
-            .add(&bounds.before_end_jumps)?.add(&bounds.disposal)
+        let mut fixed = bounds.disposal.clone();
+        let requests = super::reward::REQUESTS;
+        fixed.resources[requests] = fixed.resources[requests].add(Interval::point(initial_requests))?;
+        Ok(InventoryReviewPath {
+            remaining_seconds: bounds.remaining_seconds,
+            per_second: bounds.per_second.clone(),
+            before_end_jumps: bounds.before_end_jumps.clone(),
+            fixed,
+        })
     }
 
     pub(super) fn existing_order_review_value(
@@ -620,19 +891,17 @@ impl ControlSnapshot {
         continuation: &LocalContinuation,
         now_ns: u64,
     ) -> Option<u64> {
-        if model.market.qualification.is_none()
-            || !continuation.covers_command_paths(now_ns)
-            || !model.execution.qualified_at(now_ns)
-        {
+        if model.market.qualification.is_none() || !model.execution.qualified_at(now_ns) {
             return None;
         }
+        let paths_until = continuation.command_paths_valid_until(now_ns)?;
         let commands_until = model.execution.qualification.as_ref()?.valid_until_ns;
         let fills_until = model.execution.fill_cells.iter()
             .filter(|cell| !cell.shared_service || !cell.joint_service_features.is_empty())
             .map(|cell| cell.valid_until_ns)
             .filter(|&until| until > now_ns)
             .max()?;
-        Some(commands_until.min(fills_until).min(continuation.valid_until_ns).min(model.expires_ns))
+        Some(commands_until.min(fills_until).min(paths_until).min(model.expires_ns))
             .filter(|&until| until > now_ns)
     }
 
@@ -652,6 +921,16 @@ impl ControlSnapshot {
             return Err("control snapshot risk eligibility disagrees with its evidence".into());
         }
         self.continuation.validate()?;
+        if self.continuation.official_mark_risk.as_ref().is_some_and(|risk| !self.evidence_through.covers(&risk.through)) {
+            return Err("Unknown: Official Mark risk evidence follows the committed snapshot cut".into());
+        }
+        if self.continuation.terminal_exit.as_ref().is_some_and(|exit| {
+            let scope = &exit.scope;
+            !self.evidence_through.covers(&scope.through) || scope.authorization_sha256 != self.authorization_sha256
+                || scope.model_sha256 != self.model_sha256
+        }) {
+            return Err("Unknown: terminal exit law belongs to another model, authorization or evidence cut".into());
+        }
         if let Some(transition) = self.working_assessment.transition() {
             use super::select::CandidateKind;
             use crate::joint::control::Action;
@@ -700,8 +979,8 @@ impl ControlSnapshot {
         self.inventory_values.validate(&self.continuation.inventory_boundary, self.continuation.maximum_remaining_seconds)?;
         self.continuation.validate_inventory_reference(&self.inventory_values)?;
         if let ContinuationApproximation::FrozenRenewal { certificate } = &self.continuation.approximation {
-            if certificate.authorization_sha256 != self.authorization_sha256
-                || certificate.valuation_cut_sha256 != self.valuation_cut_sha256
+            if certificate.residual.coverage.authorization_sha256 != self.authorization_sha256
+                || certificate.residual.coverage.valuation_cut_sha256 != self.valuation_cut_sha256
             {
                 return Err("Unknown: renewal certificate differs from the snapshot authorization or valuation cut".into());
             }

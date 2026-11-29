@@ -403,15 +403,7 @@ fn run_until(
     {
         return Err("watchdog requires bounded independent emergency storage".into());
     }
-    let emergency_core_exists = emergency_wal
-        .try_exists()
-        .map_err(|e| format!("inspect emergency core WAL: {e}"))?;
-    let resume_emergency = emergency_core_exists;
-    if !resume_emergency {
-        primary_readable(&config, maximum_source_records)?;
-    }
-    storage_ready(&emergency_wal)?;
-    let credentials = crate::auth::Credentials::from_env(config.binding.venue)?;
+    let credentials = crate::auth::Credentials::from_env(config.binding.venue, config.binding.environment)?;
     let primary_execution = config
         .execution
         .as_ref()
@@ -433,6 +425,14 @@ fn run_until(
             .checked_mul(500_000)
             .ok_or("watchdog readiness interval overflow")?,
     )?;
+    let emergency_core_exists = emergency_wal
+        .try_exists()
+        .map_err(|e| format!("inspect emergency core WAL: {e}"))?;
+    let resume_emergency = emergency_core_exists;
+    if !resume_emergency {
+        primary_readable(&config, maximum_source_records)?;
+    }
+    storage_ready(&emergency_wal)?;
     if resume_emergency {
         let state = Engine::inspect_state(
             &emergency_wal,
@@ -440,10 +440,9 @@ fn run_until(
             config.wal_tail_policy,
         )?;
         config.binding.check_state(&state)?;
-        if !state.halted.contains("watchdog_takeover") {
+        if !state.halted.contains(mm_core::engine::WATCHDOG_TAKEOVER_HALT) {
             return Err("emergency ledger has no watchdog takeover identity".into());
         }
-
     }
     let execution = config
         .execution

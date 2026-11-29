@@ -20,6 +20,10 @@ esac
 : "${VENUE:?VENUE is not set (EnvironmentFile /etc/mm/$instance.env)}"
 : "${SYMBOL:?SYMBOL is not set (EnvironmentFile /etc/mm/$instance.env)}"
 ENVIRONMENT=${ENVIRONMENT:-live}
+if [[ $ENVIRONMENT != live ]]; then
+  echo "mm-shadow-run: Shadow requires ENVIRONMENT=live" >&2
+  exit 78
+fi
 root=${MM_STATE_ROOT:-/var/lib/mm}
 bin=${MM_BIN:-/opt/mm/current/bin/exchange-connectors}
 dir=$root/$instance
@@ -80,7 +84,7 @@ if [[ -e $core ]]; then
 fi
 
 # Shadow receives no signing credentials even if an environment file is reused.
-unset BINANCE_API_KEY BINANCE_API_SECRET
+unset BINANCE_API_KEY BINANCE_API_SECRET BINANCE_DEMO_API_KEY BINANCE_DEMO_API_SECRET
 report=$dir/report.json
 set +e
 "$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \

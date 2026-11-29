@@ -121,7 +121,9 @@ impl ExecutionBelief {
             let displayed = covered_depth_lots(book, fact.side, fact.price_atoms, lot);
             // A covered depth update supplies a displayed-queue range.
             // The public book cannot identify the order's exact priority.
-            let ahead = displayed.map(|lots| Interval::new(0.0, lots as f64)).transpose()?;
+            let ahead = displayed.map(|lots| {
+                Interval::point(0.0).hull(Interval::from_integer(i128::from(lots)))
+            });
             let confirmed_resting_since_ns = if fact.resting {
                 Some(self.orders.get(&key)
                     .and_then(|prior| prior.confirmed_resting_since_ns)

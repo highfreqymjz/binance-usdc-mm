@@ -89,36 +89,13 @@ impl MarkLaw {
         lower: i64,
         upper: Option<i64>,
     ) -> Result<f64> {
-        self.interval_mass(offset, lower, upper, false)
-    }
-    /// `quantity_interval_mass` for a partition cell deep in the geometric
-    /// tail: a tail component whose exact value is below the f64 range
-    /// (its rounded product is zero, < 5e-324) counts as 0 instead of
-    /// refusing. The caller drops zero cells; what it omits per cell is
-    /// below 5e-324, far below every mass tolerance of the release. A
-    /// positive bin mass that underflows is still refused.
-    pub fn quantity_interval_mass_below_range(
-        &self,
-        offset: i64,
-        lower: i64,
-        upper: Option<i64>,
-    ) -> Result<f64> {
-        self.interval_mass(offset, lower, upper, true)
-    }
-    fn interval_mass(
-        &self,
-        offset: i64,
-        lower: i64,
-        upper: Option<i64>,
-        tail_below_range: bool,
-    ) -> Result<f64> {
         let mut mass = 0.0;
         self.visit_finite_quantities(offset, lower, upper, |_, _, part| {
             mass += part;
             Ok(())
         })?;
         if let Some((_, part)) = self.geometric_quantity_mass(offset, lower, upper) {
-            if part == 0.0 && !tail_below_range {
+            if part == 0.0 {
                 return Err("positive geometric mark mass underflows".into());
             }
             mass += part;

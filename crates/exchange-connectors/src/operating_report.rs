@@ -6,11 +6,14 @@
 use crate::Result;
 use mm_core::joint::controller::Identity;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Serialize)]
 pub struct Report {
     pub identity: Identity,
+    pub environment: crate::Environment,
+    pub deployment: String,
     pub mandate_sha256: String,
     pub opening_wal_sequence: u64,
     pub opening_chain_sha256: String,
@@ -30,6 +33,7 @@ pub struct Report {
     /// Fees on these fills in 10^-18 settlement units, net of rebates.
     pub booked_trade_fees_18: i128,
     pub booked_gross_execution_cash_18: i128,
+    pub booked_notional_atoms: i128,
     /// Maker notional of fills the venue flagged Maker, money atoms.
     pub maker_notional_atoms: i128,
     pub identification_maker_notional_atoms: i128,
@@ -43,15 +47,22 @@ pub struct Report {
     /// its recomputation from the booked components.
     pub exact_trading_cash_change_18: i128,
     pub recomputed_trading_cash_change_18: i128,
+    /// Peak-to-trough change over qualified Core cuts using the official Mark.
+    pub observed_marked_drawdown_18: Option<i128>,
+    pub observed_marked_drawdown_skipped_cuts: Option<u64>,
     pub booked_funding_receipts: usize,
     pub funding_receipts_without_reported_income_time: usize,
     pub booked_funding_18: i128,
     pub booked_other_trading_cash_receipts: usize,
     pub booked_other_trading_cash_18: i128,
     pub booked_capital_receipts: usize,
+    pub booked_external_capital_18: i128,
     /// Realized rates per elapsed second (final design §14.1), money units.
     pub maker_notional_rate: f64,
     pub net_profit_rate: f64,
+    /// Net trading cash change per unit of recorded turnover, including exits.
+    pub net_profit_per_booked_notional: Option<f64>,
+    /// Net trading cash change per unit of venue-flagged Maker notional.
     pub net_edge_per_notional: Option<f64>,
     pub decisions: usize,
     pub decisions_with_plan: usize,
@@ -60,14 +71,14 @@ pub struct Report {
 }
 
 /// Read the fixed operating period from a verified Core checkpoint.
-pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
+pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Report> {
     let checkpoint = mm_core::checkpoint::load(checkpoint)?;
     let closing_state = &checkpoint.state;
     let contract = &closing_state.config.contract;
-    if contract.identity.instrument != expected_instrument
-        || closing_state.adapter_binding.is_none()
-    {
-        return Err("checkpoint does not match the requested account instrument".into());
+    binding.validate()?;
+    let expected_binding = binding.adapter_fingerprint()?;
+    if closing_state.adapter_binding.as_ref() != Some(&expected_binding) {
+        return Err("checkpoint does not match the requested deployment and account scope".into());
     }
     let projection = &closing_state.operating_ledger;
     let opening = closing_state
@@ -88,6 +99,9 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
         .ok_or("closing WAL anchor is missing")?;
     let opening_sequence = opening_anchor.sequence;
     let closing_sequence = closing_anchor.sequence;
+    if opening_sequence >= closing_sequence || opening.completed_ns >= closing.completed_ns {
+        return Err("operating boundaries are out of order".into());
+    }
     let (exact, recomputed) = projection.reconcile(opening)?;
     if exact != recomputed {
         return Err("exact trading cash change differs from the retained bookings".into());
@@ -100,6 +114,7 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
     let mut booked_fills = 0;
     let mut fees_18 = 0i128;
     let mut gross_18 = 0i128;
+    let mut booked_notional = 0i128;
     let mut maker_notional = 0i128;
     let mut identification_notional = 0i128;
     let mut funding_receipts = 0usize;
@@ -108,41 +123,40 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
     let mut other_receipts = 0usize;
     let mut other_18 = 0i128;
     let mut capital_receipts = 0usize;
+    let mut external_capital_18 = 0i128;
     let mut unresolved = Vec::new();
-    for batch in projection.bookings.values() {
+    // Liquidity and ownership metadata can arrive after the first booking.
+    let mut booked_trade_metadata = BTreeMap::<u64, (i128, Option<bool>, Option<u64>)>::new();
+    for (sequence, batch) in &projection.bookings {
+        if *sequence <= opening_sequence || *sequence > closing_sequence {
+            return Err("operating booking is outside the closing reconciliation range".into());
+        }
         for trade in &batch.trades {
             fees_18 = fees_18
                 .checked_add(trade.fee_delta_18)
                 .ok_or("period fee overflow")?;
             if !trade.newly_booked {
+                if let Some((_, maker, order_id)) = booked_trade_metadata.get_mut(&trade.trade_id) {
+                    *maker = (*maker).or(trade.maker);
+                    *order_id = (*order_id).or(trade.order_id);
+                }
                 continue;
             }
             booked_fills += 1;
             gross_18 = gross_18
                 .checked_add(trade.gross_cash_18)
                 .ok_or("period gross cash overflow")?;
-            match trade.maker {
-                Some(true) => {
-                    maker_fills += 1;
-                    maker_notional = maker_notional
-                        .checked_add(trade.notional_atoms)
-                        .ok_or("Maker notional overflow")?;
-                    if trade
-                        .order_id
-                        .is_some_and(|id| projection.identification_orders.contains(&id))
-                    {
-                        identification_notional = identification_notional
-                            .checked_add(trade.notional_atoms)
-                            .ok_or("identification notional overflow")?;
-                    }
-                }
-                Some(false) => taker_fills += 1,
-                None => unflagged += 1,
+            booked_notional = booked_notional.checked_add(trade.notional_atoms)
+                .ok_or("period notional overflow")?;
+            if booked_trade_metadata.insert(trade.trade_id, (trade.notional_atoms, trade.maker, trade.order_id)).is_some() {
+                return Err("operating ledger contains a duplicate initial trade booking".into());
             }
         }
         for booking in &batch.cash {
             if booking.capital {
                 capital_receipts += 1;
+                external_capital_18 = external_capital_18.checked_add(booking.amount_18)
+                    .ok_or("external capital total overflow")?;
             } else if mm_core::input::is_funding_cash_identity(&booking.identity) {
                 funding_receipts += 1;
                 funding_18 = funding_18
@@ -155,6 +169,20 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
                     .checked_add(booking.amount_18)
                     .ok_or("other cash total overflow")?;
             }
+        }
+    }
+    for (notional, maker, order_id) in booked_trade_metadata.into_values() {
+        match maker {
+            Some(true) => {
+                maker_fills += 1;
+                maker_notional = maker_notional.checked_add(notional).ok_or("Maker notional overflow")?;
+                if order_id.is_some_and(|id| projection.identification_orders.contains(&id)) {
+                    identification_notional = identification_notional.checked_add(notional)
+                        .ok_or("identification notional overflow")?;
+                }
+            }
+            Some(false) => taker_fills += 1,
+            None => unflagged += 1,
         }
     }
     if unflagged > 0 {
@@ -172,7 +200,7 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
     }
     let opened_ns = opening.completed_ns;
     let closed_ns = closing.completed_ns;
-    let elapsed = closed_ns.saturating_sub(opened_ns) as f64 / 1e9;
+    let elapsed = (closed_ns - opened_ns) as f64 / 1e9;
     let atoms_scale = 10_f64.powi(i32::from(decimals));
     let maker_money = maker_notional as f64 / atoms_scale;
     let profit_money = exact as f64 / money_scale;
@@ -183,6 +211,8 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
     };
     Ok(Report {
         identity: closing_state.config.contract.identity.clone(),
+        environment: binding.environment,
+        deployment: binding.deployment.clone(),
         mandate_sha256: mm_core::joint::controller::fingerprint(&closing_state.config.mandate)?,
         opening_wal_sequence: opening_sequence,
         opening_chain_sha256: opening_anchor.chain_sha256.clone(),
@@ -200,6 +230,7 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
         fills_without_liquidity_flag: unflagged,
         booked_trade_fees_18: fees_18,
         booked_gross_execution_cash_18: gross_18,
+        booked_notional_atoms: booked_notional,
         maker_notional_atoms: maker_notional,
         identification_maker_notional_atoms: identification_notional,
         non_identification_maker_notional_atoms: maker_notional - identification_notional,
@@ -208,12 +239,17 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
             .then(|| profit_money / capital_mean_money / elapsed),
         exact_trading_cash_change_18: exact,
         recomputed_trading_cash_change_18: recomputed,
+        observed_marked_drawdown_18: projection.observed_drawdown.as_ref()
+            .map(|drawdown| drawdown.maximum_drawdown_18),
+        observed_marked_drawdown_skipped_cuts: projection.observed_drawdown.as_ref()
+            .map(|drawdown| drawdown.skipped_cuts),
         booked_funding_receipts: funding_receipts,
         funding_receipts_without_reported_income_time: funding_without_time,
         booked_funding_18: funding_18,
         booked_other_trading_cash_receipts: other_receipts,
         booked_other_trading_cash_18: other_18,
         booked_capital_receipts: capital_receipts,
+        booked_external_capital_18: external_capital_18,
         maker_notional_rate: if elapsed > 0.0 {
             maker_money / elapsed
         } else {
@@ -224,6 +260,8 @@ pub fn run(checkpoint: &Path, expected_instrument: &str) -> Result<Report> {
         } else {
             0.0
         },
+        net_profit_per_booked_notional: (booked_notional > 0)
+            .then(|| profit_money / (booked_notional as f64 / atoms_scale)),
         net_edge_per_notional: (maker_money > 0.0).then(|| profit_money / maker_money),
         decisions: projection.decisions,
         decisions_with_plan: projection.decisions_with_plan,
@@ -301,7 +339,13 @@ mod tests {
     fn closed_checkpoint_reports_without_wal_and_rejects_incomplete_bookings() -> TestResult {
         let mut state = State::new(test_config()?)?;
         state.sequence = 4;
-        state.adapter_binding = Some("11".repeat(32));
+        let binding = crate::execution::Binding {
+            venue: crate::Venue::Binance,
+            environment: crate::Environment::Live,
+            contract: state.config.contract.clone(),
+            deployment: "report-test".into(),
+        };
+        state.adapter_binding = Some(binding.adapter_fingerprint()?);
         let cut = |sequence, completed_ns, trading_cash_18, hash| OperatingOpening {
             reconciliation_sha256: "22".repeat(32),
             completed_ns,
@@ -333,11 +377,13 @@ mod tests {
             };
             write(&state)?;
             assert!(!wal.exists());
-            let report = run(&file, "TESTUSDC")?;
+            let report = run(&file, &binding)?;
             assert_eq!(report.exact_trading_cash_change_18, 12);
             assert_eq!(report.recomputed_trading_cash_change_18, 12);
             assert_eq!((report.opening_wal_sequence, report.closing_wal_sequence), (2, 4));
-            assert!(run(&file, "OTHERUSDC").is_err());
+            let mut other = binding.clone();
+            other.contract.identity.instrument = "OTHERUSDC".into();
+            assert!(run(&file, &other).is_err());
 
             let mut later_state = state.clone();
             later_state.sequence = 5;
@@ -348,7 +394,7 @@ mod tests {
             )?;
             std::fs::remove_file(&file)?;
             assert_eq!(
-                serde_json::to_value(run(&later_file, "TESTUSDC")?)?,
+                serde_json::to_value(run(&later_file, &binding)?)?,
                 serde_json::to_value(&report)?,
             );
 
@@ -356,14 +402,14 @@ mod tests {
             batch.cash[0].amount_18 = 11;
             write(&state)?;
             assert_eq!(
-                run(&file, "TESTUSDC").err().unwrap().to_string(),
+                run(&file, &binding).err().unwrap().to_string(),
                 "exact trading cash change differs from the retained bookings",
             );
 
             state.operating_ledger.first_unprojected_sequence = Some(3);
             write(&state)?;
             assert_eq!(
-                run(&file, "TESTUSDC").err().unwrap().to_string(),
+                run(&file, &binding).err().unwrap().to_string(),
                 "operating ledger has a projection gap",
             );
             Ok(())

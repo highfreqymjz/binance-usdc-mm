@@ -791,6 +791,18 @@ impl ReadPosition {
 }
 
 impl RecordReader {
+    /// Read and hash a frame while skipping allocation of its event payload.
+    pub(crate) fn next_cut(&mut self) -> Option<Result<(u64, [u8; 32])>> {
+        self.read_step(|scan| scan.step_with(|bytes, hash| {
+            let link: FrameLink = serde_json::from_slice(bytes).map_err(err)?;
+            Ok(((link.sequence, hash), link.sequence, link.previous_hash))
+        }))
+    }
+
+    pub(crate) fn verified_frame_body(&self) -> &[u8] {
+        &self.scan.frame_bytes
+    }
+
     pub(crate) fn frame_payload_bytes(&self) -> usize {
         self.scan.frame_bytes.len()
     }
@@ -1044,6 +1056,21 @@ impl Journal {
             companion_bytes: 0,
         }
     }
+    /// Publish a complete single-segment takeover WAL without replacing an
+    /// existing emergency ledger. The source file is already durable and locked.
+    pub(crate) fn publish_takeover(&mut self, destination: &Path) -> Result<()> {
+        if self.active != 0 || !self.pending.is_empty() || self.head() != self.durable_head()
+            || directory(&self.path) != directory(destination) || segments(destination)?.len() != 1
+        {
+            return Err("invalid takeover journal publication".into());
+        }
+        std::fs::hard_link(&self.path, destination).map_err(err)?;
+        sync_directory(directory(destination))?;
+        std::fs::remove_file(&self.path).map_err(err)?;
+        self.path = destination.to_path_buf();
+        sync_directory(directory(destination))
+    }
+
     /// A new V2 journal whose chain starts at sequence 1.
     pub fn create(path: &Path, max_record: usize) -> Result<Self> {
         Self::create_at(path, max_record, 1, [0; 32])
@@ -1527,18 +1554,36 @@ impl Journal {
         self.pending_records = 0;
         self.pending_since = None;
     }
-    /// Validate, budget and frame one record onto the pending batch.
+    /// Stage the original JSON bytes of a reader-verified frame. Re-encoding
+    /// its payload can change the digest even when it represents the same event.
+    pub(crate) fn append_verified_frame(&mut self, record: &Record, body: &[u8]) -> Result<()> {
+        let hash: [u8; 32] = Sha256::digest(body).into();
+        if (record.sequence, record.previous_hash) != self.head() || record.frame_hash != hash {
+            return Err("takeover frame does not continue the destination chain".into());
+        }
+        self.stage_frame(body, hash, Class::Routine, false)?;
+        if self.commit_due() {
+            self.commit()?;
+        }
+        Ok(())
+    }
+
     fn stage<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
         self.stage_record(event, class, true)
     }
 
     fn stage_record<T: Serialize>(&mut self, event: &T, class: Class, allow_rotation: bool) -> Result<u64> {
+        let payload = serde_json::to_value(event).map_err(err)?;
+        let bytes = encode(self.next, self.hash, &payload)?;
+        let hash = Sha256::digest(&bytes).into();
+        self.stage_frame(&bytes, hash, class, allow_rotation)
+    }
+
+    fn stage_frame(&mut self, bytes: &[u8], hash: [u8; 32], class: Class, allow_rotation: bool) -> Result<u64> {
         if self.poisoned {
             return Err("journal writer poisoned".into());
         }
-        let payload = serde_json::to_value(event).map_err(err)?;
         let sequence = self.next;
-        let bytes = encode(sequence, self.hash, &payload)?;
         if bytes.len() > self.max_record {
             return Err("record capacity exceeded".into());
         }
@@ -1573,13 +1618,12 @@ impl Journal {
         if rotate {
             self.rotate()?;
         }
-        let hash: [u8; 32] = Sha256::digest(&bytes).into();
         // Each frame is contiguous in the batch, so a crash during the one
         // write leaves complete frames and at most a prefix of one more.
         self.pending.reserve(bytes.len() + FRAMING as usize);
         self.pending
             .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        self.pending.extend_from_slice(&bytes);
+        self.pending.extend_from_slice(bytes);
         self.pending.extend_from_slice(&hash);
         self.pending_records += 1;
         self.pending_since.get_or_insert_with(Instant::now);

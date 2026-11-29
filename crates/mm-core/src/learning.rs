@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 
 /// Horizons (s) of the official-mark maturity after a fill.
 pub const MARKOUT_HORIZONS_S: [u64; 4] = [1, 10, 60, 300];
-/// A capacity breach refuses Learner progress at that Core boundary.
+/// Diagnostic BBO horizons in milliseconds. These never set order lifetimes.
+pub const BBO_MARKOUT_HORIZONS_MS: [u64; 5] = [10, 50, 100, 500, 1_000];
+/// Diagnostic capacity. Overflow emits unavailable observations.
 pub const MAX_PENDING_MARKOUTS: usize = 65_536;
 
 /// A fill waiting for its markouts.
@@ -29,6 +31,15 @@ pub struct PendingMarkout {
     pub filled_lower_ns: Option<u64>,
     /// Horizons not yet matured.
     pub remaining: Vec<u64>,
+    /// Pending BBO horizons in milliseconds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remaining_bbo: Vec<u64>,
+}
+
+pub struct MarkoutSchedule {
+    official_ns: u64,
+    bbo_ns: u64,
+    expiry_ns: u64,
 }
 
 /// Where the exchange's transaction time of a fill lies on the local receive
@@ -66,31 +77,30 @@ pub fn execution_increments(
     event: &Event,
     after: &State,
     pending: &mut Vec<PendingMarkout>,
+    schedule: &mut Option<MarkoutSchedule>,
+    maximum_horizon_error_ns: u64,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     let seq = after.sequence;
     let clock = after.clock_ns;
+    let pending_before = pending.len();
     match event {
-        Event::Restart | Event::ClockDiscontinuity { .. } => {
+        Event::Restart | Event::ClockDiscontinuity { .. } | Event::ModelUnavailable { .. } => {
             let reason = match event {
                 Event::Restart => "restart_without_certified_physical_time_and_market_continuity",
-                _ => "physical_clock_discontinuity",
+                Event::ClockDiscontinuity { .. } => "physical_clock_discontinuity",
+                _ => "market_coverage_unavailable",
             };
             for p in pending.drain(..) {
-                for horizon in p.remaining {
-                    out.push(json!({
-                        "kind": "markout_unavailable", "seq": seq,
-                        "order_id": p.order_id, "trade_id": p.trade_id,
-                        "horizon_s": horizon, "filled_ns": p.filled_ns,
-                        "reason": reason,
-                    }));
-                }
+                unavailable_markouts(seq, p.order_id, p.trade_id, p.filled_ns,
+                                     p.remaining, "official", reason, &mut out);
+                unavailable_markouts(seq, p.order_id, p.trade_id, p.filled_ns,
+                                     p.remaining_bbo, "bbo", reason, &mut out);
             }
         }
         Event::Fill { order_id, trade, .. } => {
             fill_records(before, after, *order_id, trade.id, None, false, pending, &mut out)
         }
-        Event::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
         Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
             if before.source_sequences.get(&frame.source)
                 != after.source_sequences.get(&frame.source) =>
@@ -110,12 +120,41 @@ pub fn execution_increments(
                             &mut out,
                         );
                     }
-                    Fact::OfficialMark(mark) => markout_records(seq, mark, pending, &mut out),
                     _ => {}
                 }
             }
         }
         _ => {}
+    }
+    let mut refreshed = pending_before != pending.len();
+    if refreshed {
+        *schedule = None;
+    }
+    let current = schedule.get_or_insert_with(|| markout_schedule(pending, maximum_horizon_error_ns));
+    if let Some(mark) = after.official_mark.as_ref()
+        && current.official_ns <= mark.receive_ns
+        && before.official_mark.as_ref().is_none_or(|old| old.receive_ns < mark.receive_ns)
+    {
+        markout_records(after, mark.receive_ns, pending, &mut out, Some(mark.price_atoms), None,
+                        maximum_horizon_error_ns);
+        refreshed = true;
+    }
+    if let Some(ticker) = after.last_ticker.as_ref()
+        && current.bbo_ns <= ticker.receive_ns
+        && before.last_ticker.as_ref().is_none_or(|old| old.receive_ns < ticker.receive_ns)
+        && after.public_sources.get(crate::input::PublicStream::BookTicker.source())
+            .is_some_and(|source| !source.identified_gap() && source.last_receive_ns == ticker.receive_ns)
+    {
+        markout_records(after, ticker.receive_ns, pending, &mut out, None, Some(ticker),
+                        maximum_horizon_error_ns);
+        refreshed = true;
+    }
+    if clock > current.expiry_ns {
+        expire_markouts(seq, clock, pending, maximum_horizon_error_ns, &mut out);
+        refreshed = true;
+    }
+    if refreshed {
+        *schedule = Some(markout_schedule(pending, maximum_horizon_error_ns));
     }
     // Keep receipt-time revisions separate from command lifecycle transitions.
     for change in before.commands.diff(&after.commands) {
@@ -243,22 +282,19 @@ fn fill_records(
         "quantity": confirmed.quantity,
         "reduce_only": after.orders.get(&order_id).or_else(|| before.orders.get(&order_id)).map(|order| order.reduce_only),
     }));
-    let Some(filled_ns) = receive_ns else {
-        for horizon in MARKOUT_HORIZONS_S {
-            out.push(json!({
-                "kind": "markout_unavailable", "seq": after.sequence,
-                "order_id": order_id, "trade_id": trade_id,
-                "horizon_s": horizon, "filled_ns": after.clock_ns,
-                "reason": "fill_receive_time_unavailable",
-            }));
-        }
+    if after.model_unavailable.is_some() || after.market.as_ref().is_some_and(|market| market.degraded.is_some()) {
+        unavailable_fill_markouts(after.sequence, order_id, trade_id, receive_ns.unwrap_or(after.clock_ns),
+                                  "market_coverage_unavailable", out);
+        return;
+    }
+    let Some((filled_ns, filled_lower_ns)) = receive_ns.zip(filled_lower_ns) else {
+        unavailable_fill_markouts(after.sequence, order_id, trade_id, receive_ns.unwrap_or(after.clock_ns),
+                                  "fill_time_unqualified", out);
         return;
     };
     if pending.len() >= MAX_PENDING_MARKOUTS {
-        out.push(json!({
-            "kind": "learning_gap", "seq": after.sequence,
-            "trade_id": trade_id, "reason": "pending_markout_capacity_exceeded",
-        }));
+        unavailable_fill_markouts(after.sequence, order_id, trade_id, filled_ns,
+                                  "pending_markout_capacity_exceeded", out);
         return;
     }
     pending.push(PendingMarkout {
@@ -267,49 +303,152 @@ fn fill_records(
         side: confirmed.side,
         price: confirmed.price,
         filled_ns,
-        filled_lower_ns,
+        filled_lower_ns: Some(filled_lower_ns),
         remaining: MARKOUT_HORIZONS_S.to_vec(),
+        remaining_bbo: BBO_MARKOUT_HORIZONS_MS.to_vec(),
     });
 }
 
+fn unavailable_fill_markouts(
+    seq: u64, order_id: u64, trade_id: u64, filled_ns: u64, reason: &str, out: &mut Vec<Value>,
+) {
+    unavailable_markouts(seq, order_id, trade_id, filled_ns, MARKOUT_HORIZONS_S,
+                         "official", reason, out);
+    unavailable_markouts(seq, order_id, trade_id, filled_ns, BBO_MARKOUT_HORIZONS_MS,
+                         "bbo", reason, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unavailable_markouts(
+    seq: u64, order_id: u64, trade_id: u64, filled_ns: u64,
+    horizons: impl IntoIterator<Item = u64>, reference: &str, reason: &str, out: &mut Vec<Value>,
+) {
+    for horizon in horizons {
+        out.push(json!({
+            "kind": "markout_unavailable", "seq": seq,
+            "order_id": order_id, "trade_id": trade_id,
+            "horizon_ms": markout_horizon_ms(reference, horizon), "filled_ns": filled_ns,
+            "reference": reference, "reason": reason,
+        }));
+    }
+}
+
+fn markout_horizon_ms(reference: &str, horizon: u64) -> u64 {
+    if reference == "bbo" { horizon } else { horizon.saturating_mul(1_000) }
+}
+
+fn markout_end(filled_ns: u64, filled_lower_ns: Option<u64>, horizon_ns: u64, tolerance_ns: u64) -> u64 {
+    if filled_ns.checked_add(horizon_ns).is_none() {
+        return 0;
+    }
+    filled_lower_ns.map_or(0, |lower| {
+        lower.saturating_add(horizon_ns).saturating_add(tolerance_ns.min(horizon_ns))
+    })
+}
+
+fn markout_schedule(pending: &[PendingMarkout], tolerance_ns: u64) -> MarkoutSchedule {
+    let mut schedule = MarkoutSchedule { official_ns: u64::MAX, bbo_ns: u64::MAX, expiry_ns: u64::MAX };
+    for p in pending {
+        for (first, scale, due) in [
+            (p.remaining.first(), 1_000_000_000, &mut schedule.official_ns),
+            (p.remaining_bbo.first(), 1_000_000, &mut schedule.bbo_ns),
+        ] {
+            if let Some(horizon) = first {
+                let horizon_ns = horizon.saturating_mul(scale);
+                *due = (*due).min(p.filled_ns.checked_add(horizon_ns).unwrap_or(0));
+                schedule.expiry_ns = schedule.expiry_ns.min(markout_end(
+                    p.filled_ns, p.filled_lower_ns, horizon_ns, tolerance_ns,
+                ));
+            }
+        }
+    }
+    schedule
+}
+
+fn expire_markouts(seq: u64, clock: u64, pending: &mut Vec<PendingMarkout>, tolerance_ns: u64, out: &mut Vec<Value>) {
+    for p in pending.iter_mut() {
+        let PendingMarkout { order_id, trade_id, filled_ns, filled_lower_ns, .. } = *p;
+        for (reference, horizons) in [("official", &mut p.remaining), ("bbo", &mut p.remaining_bbo)] {
+            horizons.retain(|&horizon| {
+                let horizon_ns = markout_horizon_ms(reference, horizon).saturating_mul(1_000_000);
+                if clock <= markout_end(filled_ns, filled_lower_ns, horizon_ns, tolerance_ns) {
+                    return true;
+                }
+                unavailable_markouts(seq, order_id, trade_id, filled_ns,
+                                     [horizon], reference, "markout_cut_expired", out);
+                false
+            });
+        }
+    }
+    pending.retain(|p| !p.remaining.is_empty() || !p.remaining_bbo.is_empty());
+}
+
 fn markout_records(
-    seq: u64,
-    mark: &crate::facts::OfficialMark,
+    state: &State,
+    observed_ns: u64,
     pending: &mut Vec<PendingMarkout>,
     out: &mut Vec<Value>,
+    official_mark: Option<i64>,
+    ticker: Option<&crate::facts::Ticker>,
+    maximum_horizon_error_ns: u64,
 ) {
+    let reference = if ticker.is_some() { "bbo" } else { "official" };
+    let own_display = ticker.and_then(|_| state.own_displayed_bounds().ok());
     for p in pending.iter_mut() {
-        p.remaining.retain(|h| {
-            let Some(due) = h
-                .checked_mul(1_000_000_000)
-                .and_then(|delay| p.filled_ns.checked_add(delay))
-            else {
-                out.push(json!({
-                    "kind": "markout_unavailable", "seq": seq,
-                    "order_id": p.order_id, "trade_id": p.trade_id,
-                    "horizon_s": h, "filled_ns": p.filled_ns,
-                    "reason": "markout_clock_overflow",
-                }));
+        let PendingMarkout { order_id, trade_id, side, price, filled_ns, filled_lower_ns, .. } = *p;
+        let horizons = if ticker.is_some() { &mut p.remaining_bbo } else { &mut p.remaining };
+        horizons.retain(|&horizon| {
+            let horizon_ms = markout_horizon_ms(reference, horizon);
+            let horizon_ns = horizon_ms.saturating_mul(1_000_000);
+            let Some(due) = filled_ns.checked_add(horizon_ns) else {
+                unavailable_markouts(state.sequence, order_id, trade_id, filled_ns,
+                                     [horizon], reference, "markout_clock_overflow", out);
                 return false;
             };
-            if mark.receive_ns < due {
-                return true;
+            let Some(observation_delay_ns) = observed_ns.checked_sub(due) else { return true };
+            let horizon_excess_upper_ns = filled_lower_ns
+                .and_then(|lower| filled_ns.checked_sub(lower))
+                .and_then(|delay| delay.checked_add(observation_delay_ns));
+            let Some(trade) = state.ledger.recorded_trade(trade_id) else {
+                unavailable_markouts(state.sequence, order_id, trade_id, filled_ns,
+                                     [horizon], reference, "trade_identity_unavailable", out);
+                return false;
+            };
+            if !horizon_excess_upper_ns.is_some_and(|delay| delay <= maximum_horizon_error_ns.min(horizon_ns)) {
+                unavailable_markouts(state.sequence, order_id, trade_id, filled_ns,
+                                     [horizon], reference, "horizon_timing_unqualified", out);
+                return false;
             }
+            let contract = &state.config.contract;
+            let fee_bps = trade.fee.and_then(|fee| {
+                let notional = contract.notional(trade.price, trade.quantity).ok()?.unsigned_abs();
+                let scale = 10_f64.powi(i32::from(contract.money_decimals) - 18);
+                (notional > 0).then(|| 1e4 * (fee as f64 + trade.fee_residual as f64 * scale) / notional as f64)
+            });
+            let (mid, exit) = ticker.filter(|t| t.bid > 0 && t.ask >= t.bid)
+                .map_or((None, None), |t| {
+                    let (price, quantity) = if side > 0 { (t.bid, t.bid_quantity) } else { (t.ask, t.ask_quantity) };
+                    let exit = own_display.and_then(|own| {
+                        let own_at_touch = own.get(&(side, price)).copied().unwrap_or(0);
+                        let external = i128::from(quantity).checked_sub(own_at_touch)?;
+                        (external >= i128::from(trade.quantity)).then_some(price)
+                    });
+                    (Some(0.5 * t.bid as f64 + 0.5 * t.ask as f64), exit)
+                });
             out.push(json!({
-                "kind": "markout", "seq": seq,
-                "order_id": p.order_id, "trade_id": p.trade_id,
-                "horizon_s": h, "due_ns": due,
-                "observation_delay_ns": mark.receive_ns - due,
-                "sampling": "first_observed_mark_at_or_after_horizon",
-                // The horizon is counted from the notification's arrival: the
-                // true elapsed time since the fill exceeds it by at most this.
-                "fill_time_lower_ns": p.filled_lower_ns,
-                "horizon_excess_upper_ns": p.filled_lower_ns.map(|lower| p.filled_ns - lower),
-                "mark_receive_ns": mark.receive_ns, "mark_price_atoms": mark.price_atoms,
-                "fill_price": p.price, "side": p.side,
+                "kind": "markout", "seq": state.sequence,
+                "order_id": order_id, "trade_id": trade_id,
+                "horizon_ms": horizon_ms, "due_ns": due, "reference": reference,
+                "observation_delay_ns": observation_delay_ns,
+                "sampling": "first_observed_reference_at_or_after_horizon",
+                "fill_time_lower_ns": filled_lower_ns,
+                "horizon_excess_upper_ns": horizon_excess_upper_ns,
+                "reference_receive_ns": observed_ns, "mark_price_atoms": official_mark,
+                "mid_price_atoms": mid, "exit_bbo_price_atoms": exit, "fill_fee_bps": fee_bps,
+                "fill_price": price, "side": side,
             }));
             false
         });
     }
-    pending.retain(|p| !p.remaining.is_empty());
+    pending.retain(|p| !p.remaining.is_empty() || !p.remaining_bbo.is_empty());
 }

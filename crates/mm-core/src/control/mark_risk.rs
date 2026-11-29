@@ -1,0 +1,121 @@
+//! Enclosures of Official Mark quadratic variation over a stopped review.
+use super::interval::Interval;
+use super::model::{Watermark, is_sha256};
+use super::reward::conditional_interval_mixture;
+use crate::Result;
+use serde::{Deserialize, Serialize};
+
+/// Covered-path variation bounds conditional on each supported review branch,
+/// including its stopping event and any private command result used to score it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum MarkClock {
+    /// The conditional accumulated second-moment density is bounded per second.
+    Continuous { ticks_squared_per_second: Interval },
+    /// The covered clock has at most one initial receipt plus one receipt per
+    /// minimum spacing. Bound each atom conditional on the review branch and
+    /// the clock, including selection on whether that receipt occurs.
+    Discrete { minimum_spacing_ns: u64, conditional_ticks_squared_per_update: Interval },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkVariation {
+    pub clock: MarkClock,
+    /// Uncovered probability conditional on each supported review branch.
+    pub uncovered_mass: Interval,
+    /// Conditional second moment accumulated on the omitted path, bounding
+    /// every review prefix through the horizon of the evidence.
+    pub uncovered_review_ticks_squared: Option<Interval>,
+}
+
+/// Qualification of the Mark variation law over all relevant review
+/// branches through the operating end, from a committed observation cut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfficialMarkRiskEvidence {
+    pub through: Watermark,
+    pub conditional_law_sha256: String,
+    pub future_domain_evidence_sha256: String,
+    pub market_parameters_sha256: String,
+    pub tick_atoms: i64,
+    pub valid_from_ns: u64,
+    pub operating_end_ns: u64,
+    pub variation: MarkVariation,
+}
+
+impl OfficialMarkRiskEvidence {
+    pub(crate) fn validate(&self, market_sha256: &str, valid_from_ns: u64, operating_end_ns: u64) -> Result<()> {
+        self.through.validate()?;
+        if !is_sha256(&self.conditional_law_sha256) || !is_sha256(&self.future_domain_evidence_sha256)
+            || self.market_parameters_sha256 != market_sha256 || self.operating_end_ns != operating_end_ns || self.tick_atoms <= 0
+            || self.valid_from_ns > valid_from_ns || self.valid_from_ns >= self.operating_end_ns
+        {
+            return Err("Unknown: Official Mark law lacks evidence for this market or operating horizon".into());
+        }
+        self.variation.validate()
+    }
+}
+
+impl MarkVariation {
+    pub const ZERO: Self = Self {
+        clock: MarkClock::Continuous { ticks_squared_per_second: Interval { lower: 0.0, upper: 0.0 } },
+        uncovered_mass: Interval { lower: 0.0, upper: 0.0 },
+        uncovered_review_ticks_squared: None,
+    };
+
+    pub fn validate(self) -> Result<()> {
+        let clock_bound = match self.clock {
+            MarkClock::Continuous { ticks_squared_per_second } => ticks_squared_per_second,
+            MarkClock::Discrete { minimum_spacing_ns, conditional_ticks_squared_per_update } => {
+                if minimum_spacing_ns == 0 {
+                    return Err("Unknown: Official Mark discrete clock lacks a minimum receipt spacing".into());
+                }
+                conditional_ticks_squared_per_update
+            }
+        };
+        clock_bound.validate()?;
+        if self.uncovered_mass.probability()? != self.uncovered_mass {
+            return Err("Official Mark uncovered probability is outside [0, 1]".into());
+        }
+        if let Some(omitted) = self.uncovered_review_ticks_squared {
+            omitted.validate()?;
+            if omitted.lower != 0.0 {
+                return Err("Official Mark omitted prefix enclosure must include zero".into());
+            }
+        } else if self.uncovered_mass.upper > 0.0 {
+            return Err("Unknown: Official Mark lacks an omitted-path second moment bound".into());
+        }
+        if clock_bound.lower < 0.0 {
+            return Err("negative Official Mark second moment bound".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_review(self, elapsed_seconds: Interval) -> Result<Interval> {
+        elapsed_seconds.validate()?;
+        if elapsed_seconds.lower < 0.0 {
+            return Err("negative Official Mark review duration".into());
+        }
+        let covered = match self.clock {
+            MarkClock::Continuous { ticks_squared_per_second } =>
+                ticks_squared_per_second.mul(elapsed_seconds)?,
+            MarkClock::Discrete { minimum_spacing_ns, conditional_ticks_squared_per_update } => {
+                let spacing = Interval::from_integer(i128::from(minimum_spacing_ns));
+                let capacity = elapsed_seconds.scale(1e9)?.div_positive(spacing)?.upper.floor();
+                // The first atom can follow the source cut at the same clock.
+                let count = Interval::point(capacity).add(Interval::point(1.0))?;
+                Interval::new(0.0, count.mul(conditional_ticks_squared_per_update)?.upper)?
+            }
+        };
+        if self.uncovered_mass.upper == 0.0 {
+            return Ok(covered.max(Interval::point(0.0)));
+        }
+        let covered_mass = Interval::point(1.0).sub(self.uncovered_mass)?.probability()?;
+        let omitted = self.uncovered_review_ticks_squared.unwrap_or(Interval::point(0.0));
+        Ok(conditional_interval_mixture(&[
+            (covered_mass, covered),
+            (self.uncovered_mass, omitted),
+        ])?.max(Interval::point(0.0)))
+    }
+}

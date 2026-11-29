@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Create or refresh a public Shadow instance using the live exchangeInfo API.
+"""Provision Live Shadow or prepare a separately reviewed Demo Execution config.
 
 usage: mm-mkconfig.py --venue binance --symbol SYMBOL [--bin PATH]
                       --out DIR --replace
                       --server-uncertainty-ms N
                       --exclusive-request-scopes
 
+Demo first install uses --demo-execution-template CONFIG --out DIR with the
+same venue, symbol and runtime options. It reads rules from the Demo environment,
+binds fresh instance paths and writes a config for separate launch authorization.
 The runtime fetches public exchangeInfo using the instance network guard.
 
 Units (price_decimals, quantity_decimals, tick, lot) and limits are derived
@@ -52,8 +55,8 @@ class Refused(Exception):
     pass
 
 
-def read_instruments(binary, venue, symbol, directory):
-    result = subprocess.run([binary, "--venue", venue, "--environment", "live",
+def read_instruments(binary, venue, environment, symbol, directory):
+    result = subprocess.run([binary, "--venue", venue, "--environment", environment,
                              "--symbol", symbol, "query", "instruments", "--state-dir", directory],
                             stdout=subprocess.PIPE, check=False)
     if result.returncode:
@@ -64,7 +67,7 @@ def read_instruments(binary, venue, symbol, directory):
     source = evidence.get("source")
     if (evidence.get("schema") != "mm-query-evidence-v1" or evidence.get("status") != 200
             or evidence.get("accepted") is not True or evidence.get("venue") != venue
-            or evidence.get("environment") != "live" or evidence.get("symbol") != symbol
+            or evidence.get("environment") != environment or evidence.get("symbol") != symbol
             or not isinstance(source, dict) or source.get("method") != "GET"
             or source.get("path") != "/fapi/v1/exchangeInfo" or source.get("authenticated") is not False
             or not re.fullmatch(r"[0-9a-f]{64}", str(source.get("body_sha256")))
@@ -293,7 +296,7 @@ MANDATE_VALUES = {
     "protected_product_atoms", "maximum_loss_product_atoms",
     "experiment_loss_product_atoms", "provenance",
 }
-MANDATE_OPTIONAL = {"max_absolute_quantity_atoms", "operating"}
+MANDATE_OPTIONAL = {"max_absolute_quantity_atoms", "operating", "disposal_cutoff_ns"}
 MANDATE_AUTHORIZATION = {
     "expires_ns", "quote_sides", "max_gross_quantity_atoms", "exit_policy",
 }
@@ -316,6 +319,8 @@ def unapproved_shadow_mandate(value, evaluation_t=None):
         raise Refused("Shadow mandate contains unknown fields or lacks required authorization fields")
     if any(value.get(key) is not None for key in MANDATE_AUTHORIZATION if key != "expires_ns"):
         raise Refused("public Shadow cannot copy or create order/exposure/exit authorization")
+    if value.get("disposal_cutoff_ns") is not None:
+        raise Refused("public Shadow cannot authorize a terminal disposal cutoff")
     if value["expires_ns"] != evaluation_t:
         raise Refused("public Shadow evaluation T must equal the lifecycle T (or be null without lifecycle)")
     if not isinstance(value["provenance"], str) or not value["provenance"].strip():
@@ -540,7 +545,7 @@ def initial_config(policy, venue, symbol, rules, directory):
                 core=dict(core, contract=dict(contract)), status_socket=os.path.join(directory, "status.sock"))
 
 
-def publish_config(directory, config, replace, binary, venue, symbol):
+def publish_config(directory, config, replace, binary, venue, environment, symbol, execution=False):
     target = os.path.join(directory, "config.json")
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".config-", delete=False) as output:
         temp_path = output.name
@@ -548,13 +553,15 @@ def publish_config(directory, config, replace, binary, venue, symbol):
             json.dump(config, output, indent=1)
             output.write("\n")
             output.flush()
-            # The credential-free Learner reads the Trader's public config via group mm.
+            # The credential-free Learner reads the instance config via group mm.
             os.fchmod(output.fileno(), 0o640)
             os.fsync(output.fileno())
-            check = subprocess.run([binary, "--venue", venue, "--environment", "live", "--symbol", symbol,
-                                    "shadow", "--config", temp_path, "--validate-only"], stdout=subprocess.PIPE)
+            command = ["validate-execution", "--config", temp_path] if execution else [
+                "shadow", "--config", temp_path, "--validate-only"]
+            check = subprocess.run([binary, "--venue", venue, "--environment", environment,
+                                    "--symbol", symbol, *command], stdout=subprocess.PIPE)
             if check.returncode:
-                raise Refused("runtime rejected the generated Shadow configuration")
+                raise Refused("runtime rejected the generated configuration")
             if replace:
                 os.replace(temp_path, target)
             else:
@@ -572,22 +579,83 @@ def publish_config(directory, config, replace, binary, venue, symbol):
         os.close(fd)
 
 
+def prepare_demo(args, directory):
+    if args.policy or args.replace or args.server_uncertainty_ms is not None or args.exclusive_request_scopes:
+        raise Refused("Demo uses the reviewed execution template's private timing and request policy")
+    if os.listdir(directory):
+        raise Refused("Demo installation requires an empty instance directory")
+    with open(args.demo_execution_template) as source:
+        config = json.load(source)
+    binding = config["binding"]
+    identity = binding["contract"]["identity"]
+    if (binding["venue"], binding["environment"], identity["instrument"]) != (args.venue, "demo", args.symbol):
+        raise Refused("Demo requires an explicitly scoped Demo execution template")
+    if binding["contract"] != config["core"]["contract"]:
+        raise Refused("template binding and Core contracts differ")
+
+    body, digest = read_instruments(args.bin, args.venue, "demo", args.symbol, directory)
+    rules, (num, den), limits, band, market_rules = binance(body, args.symbol)
+    check_rules(rules)
+    # Amounts in an execution mandate already refer to reviewed atoms. A
+    # difference in exchange units or limits requires a new reviewed template.
+    contract = config["core"]["contract"]
+    version = contract["limits"]["version"]
+    if (contract["limits"] != dict(rules, version=version)
+            or contract.get("market_limits") != (dict(market_rules, version=version) if market_rules is not None else None)
+            or contract.get("price_band") != band
+            or (contract["multiplier_numerator"], contract["multiplier_denominator"]) != (num, den)):
+        raise Refused("reviewed Demo contract differs from Demo exchangeInfo")
+    rebuild_request_limits(config["core"]["requests"], limits)
+
+    instance = os.path.basename(directory)
+    learner = os.path.join("/var/lib/mm-learner", instance)
+    if any(os.path.realpath(path) != path for path in (directory, learner)):
+        raise Refused("Demo state directories cannot resolve through an alias")
+    if os.path.commonpath([directory, learner]) in (directory, learner):
+        raise Refused("Demo Trader and Learner directories must be disjoint")
+    if os.path.exists(learner) and os.listdir(learner):
+        raise Refused("Demo installation requires a fresh Learner directory")
+    config["model_lifecycle"]["learner_directory"] = learner
+    config["model_lifecycle"].pop("directory", None)
+    config["public_learning"]["directory"] = os.path.join(learner, "public")
+    for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
+                            ("status_socket", "status.sock"), ("control_socket", "control.sock")):
+        config[field] = os.path.join(directory, filename)
+    config["execution"]["authority"] = os.path.join(directory, "authority.json")
+    config["runlog"]["directory"] = os.path.join(directory, "runlog")
+    if config.get("storage_budget") is not None:
+        config["storage_budget"]["directory"] = directory
+    if config.get("alerts") is not None:
+        config["alerts"]["file"] = os.path.join(directory, "alerts.jsonl")
+
+    publish_config(directory, config, False, args.bin, args.venue, "demo", args.symbol, execution=True)
+    return {"config": os.path.join(directory, "config.json"), "venue": args.venue,
+            "environment": "demo", "symbol": args.symbol, "instruments_sha256": digest}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--venue", required=True, choices=["binance"])
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--demo-execution-template", help="reviewed full Demo execution config for a new instance")
     ap.add_argument("--policy", help="operating and resource policy for first installation")
     ap.add_argument("--replace", action="store_true", help="overwrite an existing DIR/config.json")
-    ap.add_argument("--server-uncertainty-ms", required=True, type=int,
+    ap.add_argument("--server-uncertainty-ms", type=int,
                     help="operator-declared server clock uncertainty bound, verified at runtime")
-    ap.add_argument("--exclusive-request-scopes", required=True, action="store_true",
+    ap.add_argument("--exclusive-request-scopes", action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
     a = ap.parse_args(argv)
     try:
         target = os.path.join(os.path.abspath(a.out), "config.json")
         out = os.path.abspath(a.out)
+        if a.demo_execution_template:
+            os.makedirs(out, mode=0o750, exist_ok=True)
+            print(json.dumps(prepare_demo(a, out), indent=1))
+            return 0
+        if a.server_uncertainty_ms is None or not a.exclusive_request_scopes:
+            raise Refused("Live Shadow requires --server-uncertainty-ms and --exclusive-request-scopes")
         if a.policy and a.replace:
             raise Refused("first installation cannot replace an existing instance")
         os.makedirs(out, mode=0o750, exist_ok=True)
@@ -605,7 +673,7 @@ def main(argv=None):
             if (c["binding"]["venue"] != a.venue or c["binding"]["environment"] != "live"
                     or c["binding"]["contract"]["identity"]["instrument"] != a.symbol):
                 raise Refused("instance identity differs from the requested live instrument")
-        body, digest = read_instruments(a.bin, a.venue, a.symbol, out)
+        body, digest = read_instruments(a.bin, a.venue, "live", a.symbol, out)
         rules, (num, den), limits, band, market_rules = binance(body, a.symbol)
         check_rules(rules)
         if a.policy:
@@ -679,7 +747,7 @@ def main(argv=None):
             c["alerts"]["file"] = os.path.join(out, "alerts.jsonl")
         public_only(c, "the generated config")
         os.makedirs(out, mode=0o750, exist_ok=True)
-        publish_config(out, c, a.replace, a.bin, a.venue, a.symbol)
+        publish_config(out, c, a.replace, a.bin, a.venue, "live", a.symbol)
     except Refused as e:
         print("mm-mkconfig: refused: %s" % e, file=sys.stderr)
         return 2

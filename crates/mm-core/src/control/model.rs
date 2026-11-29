@@ -26,8 +26,8 @@ impl Watermark {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !is_sha256(&self.chain_sha256) {
-            return Err("watermark lacks a chain hash".into());
+        if self.sequence == 0 || crate::journal::parse_hex(&self.chain_sha256).is_none() {
+            return Err("watermark lacks a valid Core WAL sequence or chain hash".into());
         }
         Ok(())
     }
@@ -413,6 +413,8 @@ pub struct ExecutionEvidence {
     pub through: Watermark,
 }
 
+pub const COMMAND_EVIDENCE_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionQualification {
@@ -423,6 +425,16 @@ pub struct ExecutionQualification {
     pub first_scored_attempt: Watermark,
     pub scored_through: Watermark,
     pub command_effects: Vec<CommandEffectCell>,
+    /// Classification of working orders with no conclusive cumulative fill.
+    /// Omission preserves historical WAL model identities during recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_evidence_version: Option<u32>,
+}
+
+impl ExecutionQualification {
+    pub fn current_command_evidence(&self) -> bool {
+        self.command_evidence_version == Some(COMMAND_EVIDENCE_VERSION)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -442,9 +454,10 @@ pub struct CommandEffectKey {
 #[serde(deny_unknown_fields)]
 pub struct CommandEffectCell {
     pub key: CommandEffectKey,
-    /// Clean accepted, clean rejected, amend cancelled, result outstanding,
-    /// unresolved, and clean Post with at least one millisecond of proven
-    /// resting age at the public cut.
+    /// Terminal Cancel, terminal rejection of a Post, amend cancelled,
+    /// result outstanding, unresolved, and a reserved historical WAL slot.
+    /// For unversioned evidence the first two slots could describe active
+    /// orders and the final slot stored the former timed Post outcome.
     pub probabilities: [Interval; 6],
     pub settled_fills: Vec<CommandFillOutcome>,
 }
@@ -708,7 +721,8 @@ impl ExecutionLaw {
             proof.trained_through.validate()?;
             proof.first_scored_attempt.validate()?;
             proof.scored_through.validate()?;
-            if proof.qualified_at_ns >= proof.valid_until_ns
+            if proof.command_evidence_version.is_some_and(|version| version != COMMAND_EVIDENCE_VERSION)
+                || proof.qualified_at_ns >= proof.valid_until_ns
                 || !is_sha256(&proof.market_parameters_sha256)
                 || proof.trained_through.sequence == 0
                 || proof.first_scored_attempt.sequence <= proof.trained_through.sequence
@@ -740,6 +754,13 @@ impl ExecutionLaw {
                         && cell.probabilities[5].upper != 0.0)
                 {
                     return Err("invalid conditional command effect row".into());
+                }
+                if proof.current_command_evidence()
+                    && ((key.operation != CommandOperation::Cancel && cell.probabilities[0].upper != 0.0)
+                        || (key.operation != CommandOperation::Post && cell.probabilities[1].upper != 0.0)
+                        || cell.probabilities[5].upper != 0.0)
+                {
+                    return Err("uncertified active-order zero-fill probability".into());
                 }
                 if cell.settled_fills.windows(2).any(|pair| pair[0].shape >= pair[1].shape)
                     || cell.settled_fills.iter().any(|fill| {
@@ -821,13 +842,9 @@ impl PartialEq for Model {
     }
 }
 impl Model {
-    /// The publication cut must include the model's training and scoring cuts.
+    /// A validated model bounds its component evidence by its publication cut.
     pub fn evidence_covered_by(&self, cut: &Watermark) -> bool {
         cut.covers(&self.built_through)
-            && cut.covers(&self.market.trained_through)
-            && self.market.qualification.as_ref().is_none_or(|proof| {
-                cut.covers(&proof.scored_through)
-            })
     }
 
     /// Assemble a model; the identity is computed on first use.
@@ -858,6 +875,14 @@ impl Model {
         self.execution.validate()?;
         self.support.validate()?;
         self.built_through.validate()?;
+        if !self.built_through.covers(&self.market.trained_through)
+            || !self.built_through.covers(&self.execution.evidence.through)
+            || self.market.qualification.as_ref().is_some_and(|proof| {
+                !self.built_through.covers(&proof.scored_through)
+            })
+        {
+            return Err("model evidence follows its publication cut".into());
+        }
         if self.market.memory_initialization_bound.as_ref().is_some_and(|bound| {
             !self.built_through.covers(&bound.through)
         }) {
@@ -872,9 +897,7 @@ impl Model {
             return Err("model authorization end precedes its clock origin".into());
         }
         if self.execution.fill_cells.iter().any(|cell| {
-            cell.valid_until_ns > self.expires_ns || cell.scored_through.sequence > self.built_through.sequence
-                || (cell.scored_through.sequence == self.built_through.sequence
-                    && cell.scored_through != self.built_through)
+            cell.valid_until_ns > self.expires_ns || !self.built_through.covers(&cell.scored_through)
         }) {
             return Err("conditional Maker fill law is outside model scope".into());
         }
@@ -882,9 +905,7 @@ impl Model {
             proof.market_parameters_sha256 != self.market.parameters_sha256
                 || proof.qualified_at_ns < self.market.time_origin_ns
                 || proof.valid_until_ns > self.expires_ns
-                || proof.scored_through.sequence > self.built_through.sequence
-                || (proof.scored_through.sequence == self.built_through.sequence
-                    && proof.scored_through != self.built_through)
+                || !self.built_through.covers(&proof.scored_through)
         }) {
             return Err("execution qualification is outside model scope".into());
         }

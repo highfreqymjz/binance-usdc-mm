@@ -160,7 +160,14 @@ enum Mode {
     /// Reconcile the closed operating period recorded in a Core checkpoint.
     OperatingReport {
         #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
         checkpoint: PathBuf,
+    },
+    /// Validate a complete execution config offline without requesting credentials.
+    ValidateExecution {
+        #[arg(long)]
+        config: PathBuf,
     },
 }
 
@@ -543,7 +550,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 *end_time_ms,
             )?;
             let credentials = if private {
-                Some(Credentials::from_env(cli.venue)?)
+                Some(Credentials::from_env(cli.venue, cli.environment)?)
             } else {
                 None
             };
@@ -664,12 +671,26 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Mode::OperatingReport { checkpoint } => {
-            if cli.environment != Environment::Live {
-                return Err("operating report requires a live account scope".into());
+        Mode::OperatingReport { config, checkpoint } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("operating report CLI/config identity mismatch".into());
             }
-            let report = exchange_connectors::operating_report::run(checkpoint, &cli.symbol)?;
+            let report = exchange_connectors::operating_report::run(checkpoint, &config.binding)?;
             write_json(&mut std::io::stdout().lock(), &report)
+        }
+        Mode::ValidateExecution { config } => {
+            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
+            if config.binding.venue != cli.venue
+                || config.binding.environment != cli.environment
+                || config.binding.contract.identity.instrument != cli.symbol
+            {
+                return Err("execution validation CLI/config identity mismatch".into());
+            }
+            config.validate_execution_start()
         }
     }
 }

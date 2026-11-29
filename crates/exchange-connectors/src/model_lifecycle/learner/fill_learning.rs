@@ -605,6 +605,23 @@ impl FillLearning {
         }
     }
 
+    pub(super) fn retention_floor(&self, now_ns: u64, age_ns: u64) -> Option<u64> {
+        let active = self.watching.values().chain(self.awaiting.values().map(|label| &label.origin))
+            .map(|origin| origin.through.sequence);
+        let tracks = self.tracks.values().chain(self.service_tracks.values())
+            .flat_map(|tracks| tracks.values())
+            .filter(|track| track.regime == self.regime && !track.expired(now_ns, age_ns))
+            .flat_map(|track| {
+                [
+                    track.training.through.as_ref(),
+                    track.scoring.first_origin.as_ref(),
+                    track.scoring.through.as_ref(),
+                    track.published.as_ref().map(|cell| &cell.trained_through),
+                ].into_iter().flatten().map(|cut| cut.sequence)
+            });
+        active.chain(tracks).min()
+    }
+
     pub(super) fn qualify(
         &self,
         now_ns: u64,

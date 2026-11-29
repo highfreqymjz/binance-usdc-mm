@@ -33,21 +33,34 @@ ssh "$TARGET_HOST" 'python3 -I - binance-BTCUSDC --seconds 60' < deploy/bin/mm-c
 journalctl -u "mm-shadow@${INSTANCE}" -u "mm-learner@${INSTANCE}" --since "$START_TIME"
 ```
 
-公共 Shadow 首装使用 `mm-mkconfig.py --policy` 指定经营和资源策略，`--out` 指定空实例目录。策略的顶层字段为 `deployment`、`account`、`account_policy`、`exit_reserve_numerator`、`exit_reserve_denominator`、`money_decimals`、`core` 和 `runtime`。`core` 提供经营授权、请求预算和安全策略，`runtime` 提供进程与存储预算。WebSocket 使用经营方显式声明的本地限流窗。公共 Shadow 可在 `core.mandate.operating` 给出经营授权（最终设计 §7.2、§9、§14.1）：利润率底线 `minimum_profit_rate`、运行风险率上限、请求率上限、资本占用上限、损失触及概率上限 `maximum_loss_touch_probability`、各约束影子价格步长与初始约束影子价格、证据窗口长度与最少成交数、复核时长和允许连续未达底线的窗口数。约束影子价格更新为尺度归一化反馈（§9）：另给出各约束影子价格上限 `*_multiplier_cap`、单窗口最大步长 `maximum_multiplier_step` 和信号噪声下界 `signal_noise_floor`，初始约束影子价格不得超过上限。率的单位为结算币每秒（money units），不随 `money_decimals` 换算。缺少 `operating` 时 Learner 只发布模型，Trader 只能保护和识别。模型生命周期与公共学习合同由首装程序生成。Shadow 评价终点为首装后 24 小时，仅用于无发送的有限期计算。规则刷新保留合同、时间原点和已有评价终点，并校验结算与数量精度。控制快照的续值证据与当前限制见[配置及证据](../docs/CONFIG_AND_EVIDENCE_TRUTH.md)。
+公共 Shadow 首装使用 `mm-mkconfig.py --policy` 指定经营和资源策略，`--out` 指定空实例目录。策略的顶层字段为 `deployment`、`account`、`account_policy`、`exit_reserve_numerator`、`exit_reserve_denominator`、`money_decimals`、`core` 和 `runtime`。`core` 提供经营授权、请求预算和安全策略，`runtime` 提供进程与存储预算。WebSocket 使用经营方显式声明的本地限流窗。公共 Shadow 可在 `core.mandate.operating` 给出经营授权（最终设计 §7.2、§9、§14.1）：利润率底线 `minimum_profit_rate`、运行风险率上限、请求率上限、资本占用上限、损失触及概率上限 `maximum_loss_touch_probability`、各约束影子价格步长与初始约束影子价格、证据窗口长度与最少成交数、复核时长和允许连续未达底线的窗口数。约束影子价格更新为尺度归一化反馈（§9）：另给出各约束影子价格上限 `*_multiplier_cap`、单窗口最大步长 `maximum_multiplier_step` 和信号噪声下界 `signal_noise_floor`，初始约束影子价格不得超过上限。利润率用结算币/秒，运行风险率用结算币²/秒，请求率用次数/秒，资本占用用结算币。配置量按这些物理单位解释，不随 `money_decimals` 换算。缺少 `operating` 时 Learner 只发布模型，Trader 只能保护和识别。模型生命周期与公共学习合同由首装程序生成。Shadow 评价终点为首装后 24 小时，仅用于无发送的有限期计算。规则刷新保留合同、时间原点和已有评价终点，并校验结算与数量精度。控制快照的续值证据与当前限制见[配置及证据](../docs/CONFIG_AND_EVIDENCE_TRUTH.md)。
 
 生成器通过同目录下的 `exchange-connectors query instruments` 获取实际交易规则和 REST 请求窗，记录响应 SHA-256，再用 `shadow --validate-only` 校验临时配置。校验通过后才原子发布。公共手续费为 null，保证金档位为空；涉及账户保证金的计算需要真实档位。已有实例在核对 WAL 绑定后使用 `--replace`。源码目录运行时可用 `--bin` 指定二进制。
 
 2 vCPU、约 1.9 GiB 主机的 Learner 单元初始预算为 `MemoryHigh=512M`、`MemoryMax=600M`，包含其子进程。部署后用 `systemctl show mm-learner@实例名 -p MemoryCurrent -p MemoryHigh -p MemoryMax -p ControlGroup` 核对实际生效值。在相应 cgroup 的 `memory.events` 中检查 high、max 和 oom_kill 的增量，同时确认 Learner 消费水位仍在推进。预算调整依据目标机实测。
 
-实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT`。公共 Shadow 不配置交易密钥。经授权的账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`，密钥禁止提现和转账。单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
+实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT`。公共 Shadow 不配置交易密钥。Live 账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`。Demo 使用 `BINANCE_DEMO_API_KEY` 和 `BINANCE_DEMO_API_SECRET`。执行与 watchdog 服务要求在实例环境文件中显式设置 `ENVIRONMENT=live` 或 `ENVIRONMENT=demo`。单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
 
 复用同一个目标、工具链和 `--target-dir` 保存已编译依赖。正式构建使用 Cargo `--release`，打包保留 ELF 的行号信息，核验 ABI 后计算最终 SHA。构建秒数和发布二进制字节数记录在 `build-provenance.json`。
 
-启动或停止 Shadow 时使用 `systemctl start/stop mm-shadow@实例名`。Real 使用对应的 `mm-real@` 单元，并受独立授权约束。两者都拉起同实例的 Learner，停止或重启主单元时联动 Learner。Learner 保留独立的用户、写目录、网络隔离和内存限制。
+启动或停止 Live Shadow 时使用 `systemctl start/stop mm-shadow@实例名`。Demo Execution 和 Live Execution 使用同一个 `mm-real@` 单元模板，各自使用独立授权和 `mm-watchdog@` 实例。两者都拉起同实例的 Learner，停止或重启主单元时联动 Learner。Learner 保留独立的用户、写目录、网络隔离和内存限制。
 
 最终发布包含单写者 Trader、无发送权限的 Learner、独立 watchdog，以及真实查询与只读监控入口。安装器须核验构建 SHA、清单、目标 Linux ABI、配置权限、磁盘空间和服务账户。模型由持续运行的 Learner 实时预热、校准并发布；回放、诊断冻结及离线复算工具不在部署包中。`learner` 进程内运行两个工作器：公共市场 Learner 在检查点提交后写入 `public-committed.json`；控制 Learner 读取该现任候选和 从已提交 Core WAL 派生的自身订单学习事件，校准执行律、按证据窗口更新约束影子价格，核对局部续值与处置包络是否覆盖当前经营切面，并在 `learner_directory/control-publication.json` 原子发布模型及适用的 `ControlSnapshot`，状态写在 `control-learner.json`（WAL 水位、市场样本数、执行成交与延迟样本数、已完成证据窗口数、当前乘子、已发布身份和最近拒绝原因）。Trader 每个生命周期 tick 读取发布：模型须绑定当前合同指纹和授权终点 T，快照须绑定已安装模型和授权指纹，安装为 Core 事件 `InstallModel`/`InstallControl` 持久化，实例目录 `model_lifecycle.json` 记录阶段（bootstrapping / warming / active / degraded / recovering）、安装次数、重形成记忆次数和拒绝原因。快照过期或失效时 Trader 继续保护与核账，不用过期快照新增风险。Trader 和 Learner 使用同一版二进制切换，共用 `mm` 组读取发布文件和留存确认 `retention-v3.json`。上线和升级证据见[运行手册](../docs/OPERATIONS.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
 
 Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real 独立核对授权文件的配置/二进制 SHA、账户、标的、期限和处置范围。授权文件位于 /etc/mm/<instance>.authorization.json，禁止组或其他用户写入。切换发布前先撤险、核账、确认残仓交接并停止旧服务。Trader 和 Learner 分配独立资源与权限，确认 Learner OOM 后 Trader 继续处理事实与保护。启动先恢复有效参数、统计、水位和待成熟真实订单标签，再对缺失或失效部分进行实时预热；模型就绪由证据与动作资格判定，而非固定时长。
+
+## Demo Execution 首装
+
+为 Demo 选择独立的实例名、部署标识和官方 Demo 账户。先准备完整的 Demo 配置模板，其中包含 `binding.environment=demo`、Demo 合约与账户、执行和恢复策略、Learner 策略、明确的订单/损失/资本范围及处置策略。模板中的交易权限、金额和终点由操作员审定。下面的生成器读取 Demo 的 `exchangeInfo`，核对精度和合约限制，生成请求窗和独立状态路径。
+
+```sh
+/opt/mm/current/bin/mm-mkconfig.py --venue binance --symbol "$SYMBOL" \
+  --demo-execution-template "$DEMO_CONFIG_TEMPLATE" --out "/var/lib/mm/$DEMO_INSTANCE"
+```
+
+在目标 Linux 主机上，以可写入该空实例目录且具有正确文件组的服务账户运行生成器。Trader 状态在 `/var/lib/mm/<instance>`，Learner 状态在 `/var/lib/mm-learner/<instance>`，应使用从未运行过的实例目录。生成器离线校验最终配置并原子写入 `config.json`。完成后，按下节为该配置字节和当前发布二进制签署授权，将该实例的环境及凭证写入其独立文件。启动已授权的 Trader，首份 WAL 可读后启动对应的独立 watchdog。正常增险需要 watchdog 就绪和其他现有风险门通过。
+
+Demo 的回执、核账与恢复可用于验收执行链路。Demo 的成交、模型发布和经营报告只归属于 Demo。目标双核主机可先完成 Live Shadow 的观测和停机，再运行 Demo。
 
 ## 当前发布脚本与授权文件
 
@@ -91,7 +104,7 @@ deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION 
 
 v2 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录。安装器在锁内核验清单 SHA、文件摘要、可执行权限与 ELF 架构，复核临时副本后原子发布。切换前必须停止相关服务。目标主机依赖、持久状态恢复和 Shadow 决策须在目标机分别验证。
 
-### Real 启动授权文件
+### Execution 启动授权文件
 
 `/etc/mm/<instance>.authorization.json` 必须为 root 或服务用户控制的普通文件，禁止组/其他用户写入。启动器通过同一 no-follow 文件描述符检查权限并限长读取，拒绝重复、缺失或未知授权字段；配置也须为同等权限的普通文件，SHA 与作用域由同一份已读配置字节计算。启动器把已批准 SHA 传给 Rust 的必填 --approved-config-sha256；Rust 对同一 no-follow 描述符读到的字节先核对 SHA，再解析，拒绝启动器检查后的替换。人工批准后填写以下字段；脚本不会生成授权或默认预算：
 
@@ -100,7 +113,7 @@ v2 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录�
 - `config_sha256`、`binary_sha256`: 实际配置和当前 `exchange-connectors` 文件的 SHA-256，升级后重新批准。
 - `scope`: 对象，且仅包含 `venue`、`environment`、`symbol`、`account`、`exit_policy`，全部与环境及配置一致。
 
-启动许可有效期不能替代 Core 经营合同的绝对 `expires_ns=T`。资本/损失/方向/明确的额外限制/终端 g 等由完整配置哈希及 Core 风险门绑定，运行中遵守 T；授权文件不是当前账户费率/权限证据。Real 不自动重启。Shadow 配置硬拒绝执行能力，并清除 `BINANCE_API_KEY/SECRET` 环境变量。
+Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.disposal_cutoff_ns` 明确终端评价截止 `T_g`，两者为绝对纳秒且 `T ≤ T_g`。终端评价在截止切面保留剩余义务，实际保护发送继续按独立权限和请求时限执行。完整配置哈希绑定这两个时点、资本、损失、方向与退出政策。账户费率和权限由当前账户证据核验。Execution 不自动重启。Shadow 与 Learner 单元清除 Live 和 Demo 两组凭证。
 
 ## 只读状态查询
 

@@ -32,7 +32,7 @@ Type=simple
 User=mm-learner
 Group=mm
 EnvironmentFile=/etc/mm/%i.env
-UnsetEnvironment=BINANCE_API_KEY BINANCE_API_SECRET
+UnsetEnvironment=BINANCE_API_KEY BINANCE_API_SECRET BINANCE_DEMO_API_KEY BINANCE_DEMO_API_SECRET
 Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm
 ExecStart=/bin/sh -c 'exec "$MM_BIN" --venue "$VENUE" --environment "${ENVIRONMENT:-live}" --symbol "$SYMBOL" learner --config "$MM_STATE_ROOT/%i/config.json"'
 KillMode=control-group

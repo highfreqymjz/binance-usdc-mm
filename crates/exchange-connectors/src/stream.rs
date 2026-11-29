@@ -544,7 +544,7 @@ pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Resu
         options.maximum_bytes,
     )?;
     let credentials = if options.private {
-        Some(Credentials::from_env(options.venue)?)
+        Some(Credentials::from_env(options.venue, options.environment)?)
     } else {
         None
     };

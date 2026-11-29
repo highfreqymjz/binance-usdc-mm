@@ -450,7 +450,8 @@ impl Watch {
     pub fn expect_initial(&mut self, halt: &str) {
         self.expected.insert(halt.to_owned());
     }
-    pub fn observe(&mut self, alerts: &Alerts, state: &mm_core::engine::State) {
+    pub fn observe(&mut self, alerts: &Alerts, engine: &mm_core::engine::Engine) {
+        let state = engine.state();
         if !alerts.enabled() || (self.started && state.sequence == self.sequence) {
             return;
         }
@@ -472,7 +473,7 @@ impl Watch {
                 kind,
                 Severity::default_for(kind),
                 halt,
-                Some(state.sequence),
+                Some(engine.wal_sequence()),
                 initial,
             );
         }
@@ -489,7 +490,7 @@ impl Watch {
                     Kind::Reconciliation,
                     Severity::default_for(Kind::Reconciliation),
                     &format!("{} issues: {}", r.issues.len(), r.issues.join(", ")),
-                    Some(state.sequence),
+                    Some(engine.wal_sequence()),
                     initial,
                 );
             }

@@ -56,7 +56,7 @@ impl Binding {
         }
         Ok(())
     }
-    fn adapter_fingerprint(&self) -> Result<String> {
+    pub(crate) fn adapter_fingerprint(&self) -> Result<String> {
         fingerprint(&(
             self.venue,
             self.environment,

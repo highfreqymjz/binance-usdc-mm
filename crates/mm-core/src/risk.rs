@@ -90,6 +90,9 @@ pub struct RiskMandate {
     /// absolute authorization end T (ns).
     #[serde(deserialize_with = "required_nullable")]
     pub expires_ns: Option<u64>,
+    /// Absolute terminal evaluation cut T_g. Protection has its own authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disposal_cutoff_ns: Option<u64>,
     /// Which sides may be quoted (one-sided, two-sided, or neither).
     #[serde(deserialize_with = "required_nullable")]
     pub quote_sides: Option<QuoteSides>,
@@ -305,6 +308,9 @@ impl RiskMandate {
                 })
             || self.experiment_loss_product_atoms > self.maximum_loss_product_atoms
             || self.expires_ns == Some(0)
+            || self.disposal_cutoff_ns.is_some_and(|cutoff| {
+                self.expires_ns.is_none_or(|end| cutoff < end) || self.exit_policy.is_none()
+            })
             || self.max_gross_quantity_atoms.fixed().is_some_and(|g| {
                 g <= 0 || self.max_absolute_quantity_atoms.is_some_and(|net| g < net)
             })
@@ -331,17 +337,18 @@ impl RiskMandate {
         }
         Ok(())
     }
-    /// The mandate states everything new risk needs (§4.3): T, quoted
+    /// The mandate states everything new risk needs (§4.3): T, T_g, quoted
     /// sides, gross and holding limits and the exit policy g.
     pub fn complete(&self) -> Result<()> {
         self.validate()?;
         if self.expires_ns.is_none()
+            || self.disposal_cutoff_ns.is_none()
             || self.quote_sides.is_none_or(|s| !s.bid && !s.ask)
             || self.max_gross_quantity_atoms == GrossQuantityLimit::Unauthorized
             || self.exit_policy.is_none()
         {
             return Err(
-                "risk mandate incomplete (T, quoted sides, gross authorization, exit policy g): no new risk"
+                "risk mandate incomplete (T, T_g, quoted sides, gross authorization, exit policy g): no new risk"
                     .into(),
             );
         }

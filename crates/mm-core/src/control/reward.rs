@@ -13,7 +13,7 @@ pub const CAPITAL_SECONDS: usize = 1;
 pub type ResourceVector = [Interval; RESOURCE_COUNT];
 
 /// A vector of enclosures: Maker notional (money), economic profit
-/// (money), running risk (money²·s as integrated q²v) and the resources
+/// (money), running risk (money², integrated inventory-weighted Mark variance rate) and the resources
 /// of [`RESOURCE_DIMENSIONS`] in their own units.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -287,20 +287,61 @@ impl BinaryMixture {
 
 pub(super) fn validate_mixture_mass_iter<T, I>(branches: I) -> Result<()>
 where
-    I: Iterator<Item = (Interval, T)>,
+    I: Iterator<Item = (Interval, T)> + Clone,
 {
-    let mut mass = Interval::point(0.0);
-    for (probability, _) in branches {
+    let mut lower_mass = Interval::point(0.0);
+    let mut upper_mass = Interval::point(0.0);
+    for (probability, _) in branches.clone() {
         probability.validate()?;
         if probability.lower < 0.0 || probability.upper > 1.0 {
             return Err("invalid conditional branch probability".into());
         }
-        mass = mass.add(probability)?;
+        lower_mass = lower_mass.add(Interval::point(probability.lower))?;
+        upper_mass = upper_mass.add(Interval::point(probability.upper))?;
     }
-    if !mass.contains(1.0) {
+    use std::cmp::Ordering::{Greater, Less};
+    if lower_mass.lower > 1.0 || upper_mass.upper < 1.0
+        || (lower_mass.upper > 1.0
+            && exact_mass_cmp_one(branches.clone().map(|(p, _)| p.lower)) == Greater)
+        || (upper_mass.lower < 1.0
+            && exact_mass_cmp_one(branches.map(|(p, _)| p.upper)) == Less)
+    {
         return Err("conditional branch probabilities cannot sum to one".into());
     }
     Ok(())
+}
+
+/// Compare a sum of validated binary64 probabilities to one exactly.
+fn exact_mass_cmp_one(probabilities: impl Iterator<Item = f64>) -> std::cmp::Ordering {
+    use std::cmp::Ordering::Greater;
+    // Units of 2^-1074 make every probability integral. One occupies bit
+    // 1074, and the first sum above one fits before the next 64-bit limb.
+    const ONE_TOP: u64 = 1 << (1074 - 16 * 64);
+    let mut mass = [0u64; 17];
+    for probability in probabilities.filter(|&p| p != 0.0) {
+        let bits = probability.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as usize;
+        let fraction = bits & ((1 << 52) - 1);
+        let significand = if exponent == 0 { fraction } else { fraction | (1 << 52) };
+        let shift = exponent.saturating_sub(1);
+        let index = shift / 64;
+        let shifted = u128::from(significand) << (shift % 64);
+        let sum = u128::from(mass[index]) + shifted;
+        mass[index] = sum as u64;
+        let mut carry = (sum >> 64) as u64;
+        for limb in &mut mass[index + 1..] {
+            if carry == 0 {
+                break;
+            }
+            let (next, overflow) = limb.overflowing_add(carry);
+            *limb = next;
+            carry = u64::from(overflow);
+        }
+        if mass[16] > ONE_TOP {
+            return Greater;
+        }
+    }
+    mass[16].cmp(&ONE_TOP).then_with(|| mass[..16].iter().any(|&limb| limb != 0).cmp(&false))
 }
 
 fn mixture_component_iter<T, I>(
@@ -366,7 +407,9 @@ fn minimum_mixture_sorted(endpoints: &[(Interval, f64)], suffix_mass: &mut [f64]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingConstraints {
+    /// Settlement currency per currency squared (inverse currency).
     pub running_risk: f64,
+    /// Settlement currency per request, then inverse seconds for capital time.
     pub resources: Vec<f64>,
 }
 impl OperatingConstraints {
