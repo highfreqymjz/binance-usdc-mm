@@ -174,11 +174,6 @@ fn sync_directory(directory: &Path) -> Result<()> {
         .map_err(|e| format!("{}: {e}", directory.display()))
 }
 
-/// A public source whose stream resumed after a hole.
-pub(crate) fn resumed_gap(source: &mm_core::input::PublicCursor) -> bool {
-    source.identified_gap()
-}
-
 pub(crate) fn lower_priority() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 19);
@@ -342,7 +337,7 @@ impl Lifecycle {
                 .system_health
                 .as_ref()
                 .is_none_or(|health| health.book.is_healthy(now_ns))
-            && !state.public_sources.values().any(resumed_gap)
+            && !state.public_sources.values().any(mm_core::input::PublicCursor::identified_gap)
             && state.official_mark.as_ref().is_some_and(|mark| {
                 mark.receive_ns <= now_ns && now_ns - mark.receive_ns <= maximum_market_age_ns
             })
@@ -355,7 +350,7 @@ impl Lifecycle {
     pub fn tick(&mut self, engine: &mut Engine, session: &mut Session, now_ns: u64) -> Result<Vec<Note>> {
         let mut notes = Vec::new();
         let now_ns = now_ns.max(engine.state().clock_ns);
-        // A latched fault ends the epoch once obligations settle.
+        // An irrecoverable posterior ends the epoch once obligations settle.
         if let Some(reason) = Self::unrecoverable(engine.state()) {
             match engine
                 .state()
@@ -395,7 +390,7 @@ impl Lifecycle {
             }
         }
         if engine.state().model.is_none()
-            && engine.state().public_sources.values().any(resumed_gap)
+            && engine.state().public_sources.values().any(mm_core::input::PublicCursor::can_rebase_origin)
         {
             engine.apply(Event::PublicHistoryOrigin { now_ns })?;
         }
@@ -444,7 +439,7 @@ impl Lifecycle {
             return Ok(());
         }
         self.status.publication_lag_records = engine.committed_watermark().0
-            .checked_sub(model.market.trained_through.sequence);
+            .checked_sub(model.built_through.sequence);
         let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());
         match installed {
             None => {
