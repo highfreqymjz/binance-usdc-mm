@@ -646,12 +646,15 @@ pub(crate) fn inventory_reference_rows(
     candidates: &[&Candidate],
     horizon_seconds: f64,
     waiting_capital: f64,
-    command_capital_upper: f64,
     disposal: &ValueVector,
     constraints: Option<&super::reward::OperatingConstraints>,
     review: &mut Option<kernel::InventoryReviewKernel>,
     work: &mut dyn SolverWork,
+    mut forecast: Option<&mut Option<FillMoments>>,
 ) -> Result<(InventoryState, Vec<InventoryState>)> {
+    if forecast.is_some() && candidates.len() != 1 {
+        return Err("a command forecast requires one selected candidate".into());
+    }
     let fee_rounding_scale = inputs.contract.fee_schedule.as_ref()
         .filter(|fees| fees.usable_at(inputs.now_ns / 1_000_000))
         .ok_or("Unknown: reference cycle lacks a current fee schedule")?.rounding_scale;
@@ -684,7 +687,7 @@ pub(crate) fn inventory_reference_rows(
     }
     let review = review.as_mut().ok_or("reference market review unavailable")?;
     let waiting = review.waiting_state(lots, waiting_capital, disposal.clone(), constraints, work)?;
-    let command_probe = KernelInput { capital_money: command_capital_upper, requests: 1.0, ..probe };
+    let command_probe = KernelInput { requests: 1.0, ..probe };
     reserve_solver_items::<InventoryState>(work, candidates.len())?;
     let mut alternatives = Vec::new();
     // A pending order command or execution report that cannot be assigned to
@@ -701,7 +704,7 @@ pub(crate) fn inventory_reference_rows(
         let command = command_transition(inputs, candidate)?;
         match kernel::command_inventory_state(
             &command_probe, review, &command, continuation, fee_rounding_scale,
-            lattice, disposal.clone(), constraints, work,
+            lattice, disposal.clone(), constraints, work, inputs.contract, forecast.as_deref_mut(),
         ) {
             Ok(mut state) => {
                 if let CandidateKind::Post { side, price_ticks, lots: quote_lots } = &candidate.kind {
@@ -784,7 +787,7 @@ pub(crate) fn working_transition(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let (probe, fee_rounding_scale) = working_probe(inputs, model, continuation, target, horizon)?;
+    let (probe, fee_rounding_scale) = working_probe(inputs, model, continuation, horizon)?;
     let keep = review.keeping_state(&probe, continuation, fee_rounding_scale, lattice, disposal.clone(), constraints, work)?;
     let command_probe = KernelInput { requests: 1.0, ..probe };
     let origin_index = values.lots().binary_search(&inputs.inventory_lots)
@@ -813,7 +816,7 @@ pub(crate) fn working_transition(
         }
         let transition = command_transition(inputs, &candidate)?;
         let changed = match kernel::command_inventory_state(
-            &command_probe, review, &transition, continuation, fee_rounding_scale, lattice, disposal.clone(), Some(constraints), work,
+            &command_probe, review, &transition, continuation, fee_rounding_scale, lattice, disposal.clone(), Some(constraints), work, inputs.contract, None,
         ) {
             Ok(state) => state,
             Err(reason) if reason.starts_with("Unknown:") => continue,
@@ -841,31 +844,30 @@ pub(crate) fn working_transition(
 
 fn working_probe<'a>(
     inputs: &'a ControlInputs<'_>, model: &'a Model, continuation: &LocalContinuation,
-    target: Option<&ReferenceQuote>, horizon: f64,
+    horizon: f64,
 ) -> Result<(KernelInput<'a>, u8)> {
     let fee_rounding_scale = inputs.contract.fee_schedule.as_ref()
         .filter(|fees| fees.usable_at(inputs.now_ns / 1_000_000))
         .ok_or("Unknown: working transition lacks a current fee schedule")?.rounding_scale;
+    let orders = resting_orders(inputs)?;
+    let mark_support = Interval::new(model.support.minimum_mark_ticks as f64, model.support.maximum_mark_ticks as f64)?;
+    let gross_lots = orders.iter().try_fold(inputs.inventory_lots.unsigned_abs(), |gross, order| {
+        gross.checked_add(order.remaining_lots.unsigned_abs()).ok_or("working capital quantity overflow")
+    })?;
+    let quoted_price = orders.iter().map(|order| order.price_ticks).max().unwrap_or(0);
+    let capital_money = kernel::gross_capital_money(inputs.contract, mark_support, quoted_price, gross_lots)?;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
-        mark_support_ticks: Interval::new(model.support.minimum_mark_ticks as f64, model.support.maximum_mark_ticks as f64)?,
+        mark_support_ticks: mark_support,
         law: &model.market, execution: &model.execution,
         memory_h: &inputs.memory_h, memory_error_by_decay: &inputs.memory_error_by_decay,
         features: &inputs.features, inventory_lots: inputs.inventory_lots, touch: inputs.touch.clone(),
-        orders: resting_orders(inputs)?, horizon_seconds: horizon,
+        orders, horizon_seconds: horizon,
         money_per_lot_tick: inputs.money_per_lot_tick, maker_fee_rate: inputs.maker_fee_rate,
         mark_variance_ticks2_per_second: continuation.mark_variance_ticks2_per_second,
-        capital_money: inputs.capital_money, requests: 0.0,
+        capital_money, requests: 0.0,
     };
-    let worst_price = probe.orders.iter()
-        .fold(model.support.maximum_mark_ticks, |worst, order| worst.max(order.price_ticks))
-        .max(target.map_or(0, |quote| quote.price_ticks))
-        .checked_mul(inputs.tick_atoms).ok_or("working transition capital price overflow")?;
-    let gross = i64::from(continuation.maximum_gross_lots).checked_mul(inputs.lot_atoms)
-        .ok_or("working transition capital quantity overflow")?;
-    let capital = inputs.contract.required_margin(inputs.contract.notional(worst_price, gross)?)? as f64
-        / 10_f64.powi(i32::from(inputs.contract.money_decimals));
-    Ok((KernelInput { capital_money: capital.next_up(), ..probe }, fee_rounding_scale))
+    Ok((probe, fee_rounding_scale))
 }
 
 fn post_candidate(side: i8, price: i64, lots: i64, order_id: u64, command_id: u64) -> Candidate {
@@ -942,8 +944,8 @@ fn supported_reference_post(
 
 fn live_action_advantage(
     inputs: &ControlInputs<'_>, model: &Model, control: &super::snapshot::ControlSnapshot,
-    candidate: &Candidate, target: Option<&ReferenceQuote>, working: bool, review_ns: u64, horizon: f64,
-) -> Result<Interval> {
+    candidate: &Candidate, working: bool, review_ns: u64, horizon: f64,
+) -> Result<(Interval, Option<FillMoments>)> {
     let continuation = &control.continuation;
     let boundary = &continuation.inventory_boundary;
     let values = &control.inventory_values;
@@ -962,8 +964,9 @@ fn live_action_advantage(
     let lattice = first..=last;
     let disposal = &boundary.terminal[terminal].disposal;
     let constraints = &control.constraints;
+    let mut forecast = None;
     let (baseline, action) = if working {
-        let (probe, fee_scale) = working_probe(inputs, model, continuation, target, horizon)?;
+        let (probe, fee_scale) = working_probe(inputs, model, continuation, horizon)?;
         let public_probe = KernelInput {
             orders: Vec::new(),
             touch: probe.touch.clone(),
@@ -977,14 +980,13 @@ fn live_action_advantage(
         let command = command_transition(inputs, candidate)?;
         let action = kernel::command_inventory_state(
             &probe, &mut review, &command, continuation, fee_scale, &lattice, disposal.clone(),
-            Some(constraints), &mut work,
+            Some(constraints), &mut work, inputs.contract, Some(&mut forecast),
         )?;
         (keep, action)
     } else {
-        let (probe, _) = working_probe(inputs, model, continuation, target, horizon)?;
         let (waiting, alternatives) = inventory_reference_rows(
             inputs, model, continuation, &lattice, lots, &[candidate], horizon,
-            inputs.capital_money, probe.capital_money, disposal, Some(constraints), &mut None, &mut work,
+            inputs.capital_money, disposal, Some(constraints), &mut None, &mut work, Some(&mut forecast),
         )?;
         let action = alternatives.into_iter().next()
             .ok_or("Unknown: live Post lacks covered execution outcomes")?;
@@ -994,7 +996,7 @@ fn live_action_advantage(
         .ok_or("live action difference allocation overflow")?)?;
     let mut paired_deltas = std::collections::HashMap::<i64, Interval>::new();
     let mut comparison_scratch = InventoryComparisonScratch::default();
-    action.compare_review(&baseline, constraints, &mut comparison_scratch, &mut work, |successor, work| {
+    let score = action.compare_review(&baseline, constraints, &mut comparison_scratch, &mut work, |successor, work| {
         if let Some(&delta) = paired_deltas.get(&successor) {
             return Ok(delta);
         }
@@ -1004,7 +1006,8 @@ fn live_action_advantage(
         let delta = values.paired_score_difference(origin, successor_index, points.clone(), bands.clone(), constraints)?;
         paired_deltas.insert(successor, delta);
         Ok(delta)
-    })
+    })?;
+    Ok((score, forecast))
 }
 
 /// Translate the published reference only within its covered order state.
@@ -1130,8 +1133,8 @@ pub(crate) fn follow_reference(
             return Err("published command differs from its desired transition".into());
         }
         quote_legal(&plan)?;
-        let score = live_action_advantage(
-            inputs, model, control, &candidate, target, !working.orders.is_empty(), review_ns, horizon,
+        let (score, command_fill_forecast) = live_action_advantage(
+            inputs, model, control, &candidate, !working.orders.is_empty(), review_ns, horizon,
         )?;
         if score.lower <= 0.0 {
             return Err("published action lacks a positive live advantage lower bound".into());
@@ -1141,7 +1144,7 @@ pub(crate) fn follow_reference(
         decision.evaluated.push(Evaluated {
             candidate, value: None, score,
             elapsed_seconds, rows: 0, resting_forecasts: Vec::new(),
-            command_fill_forecast: None, reference_fifo_value: None,
+            command_fill_forecast, reference_fifo_value: None,
         });
         Ok(())
     })();

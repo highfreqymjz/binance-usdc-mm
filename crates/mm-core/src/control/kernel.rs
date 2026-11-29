@@ -426,11 +426,44 @@ impl InventoryReviewKernel {
     }
 }
 
+/// Upper bound on margin for the orders and inventory exposed in a review.
+pub(super) fn gross_capital_money(
+    contract: &crate::contracts::Contract, mark_support: Interval, quoted_price: i64, gross_lots: u64,
+) -> Result<f64> {
+    let units = contract.units();
+    // The control Mark is floored to ticks. Include the remainder of
+    // the upper tick when bounding margin in exchange price atoms.
+    let mark_ticks = (mark_support.upper.ceil() as i128).checked_add(1)
+        .ok_or("capital Mark price overflow")?;
+    let price_ticks = mark_ticks.max(i128::from(quoted_price));
+    let price_atoms = price_ticks.checked_mul(i128::from(units.tick))
+        .and_then(|price| i64::try_from(price).ok()).ok_or("capital price overflow")?;
+    let quantity_atoms = i64::try_from(i128::from(gross_lots) * i128::from(units.lot))
+        .map_err(|_| "capital quantity overflow")?;
+    let margin = contract.required_margin(contract.notional(price_atoms, quantity_atoms)?)?;
+    let scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
+        .ok_or("capital money scale overflow")?;
+    Ok(Interval::from_integer(margin).div_positive(Interval::from_integer(scale))?.upper)
+}
+
+fn mix_command_forecast(
+    branches: &[(Interval, [Interval; 3])], scratch: &mut MixtureScratch,
+) -> Result<[Interval; 3]> {
+    let moment = |index: usize, scratch: &mut MixtureScratch| {
+        scratch.interval(branches.iter().map(|(mass, moments)| (*mass, moments[index])))
+    };
+    Ok([moment(0, scratch)?, moment(1, scratch)?, moment(2, scratch)?])
+}
+
+fn command_fill_moments(minimum: i64, maximum: i64, mark_change: Interval) -> Result<[Interval; 3]> {
+    let probability = Interval::new(f64::from(u8::from(minimum > 0)), f64::from(u8::from(maximum > 0)))?;
+    let lots = Interval::from_integer(i128::from(minimum)).hull(Interval::from_integer(i128::from(maximum)));
+    Ok([probability, lots, lots.mul(mark_change)?])
+}
+
 /// Build a common public-review cycle for one passive command and the
-/// other executable orders. Conditional command probabilities are shared
-/// with Trader; concurrent fills are bounded jointly by physical capacity.
-/// The caller must account for every outstanding obligation and supply an
-/// upper bound on margin occupied throughout the cycle in capital_money.
+/// other executable orders. The optional forecast measures the command's
+/// target order only, including both generations of an amendment.
 pub(crate) fn command_inventory_state(
     input: &KernelInput<'_>,
     review: &mut InventoryReviewKernel,
@@ -441,6 +474,8 @@ pub(crate) fn command_inventory_state(
     disposal: ValueVector,
     constraints: Option<&super::reward::OperatingConstraints>,
     work: &mut dyn SolverWork,
+    contract: &crate::contracts::Contract,
+    forecast: Option<&mut Option<FillMoments>>,
 ) -> Result<InventoryState> {
     use super::model::{CommandEffect, CommandGeometry, CommandQuote};
 
@@ -465,7 +500,6 @@ pub(crate) fn command_inventory_state(
     let mark = Interval::point(input.touch.mark_ticks as f64);
     let fee_quantum = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
     let origin = Interval::point(input.inventory_lots as f64);
-    let capital = Interval::new(0.0, input.capital_money)?;
     let mut other_bounds = (0i64, 0i64);
     let mut other_notional = Interval::point(0.0);
     let mut other_edge = Interval::point(0.0);
@@ -497,13 +531,26 @@ pub(crate) fn command_inventory_state(
         other_edge = other_edge.add(quantity.scale(f64::from(quote.side))?
             .mul(input.mark_support_ticks.sub(price)?)?)?;
     }
-    if gross_lots.checked_add(other_fee_lots.unsigned_abs()).ok_or("reference gross exposure overflow")?
-        > u64::from(continuation.maximum_gross_lots)
-    {
+    let gross_lots = gross_lots.checked_add(other_fee_lots.unsigned_abs())
+        .ok_or("reference gross exposure overflow")?;
+    if gross_lots > u64::from(continuation.maximum_gross_lots) {
         return Err("Unknown: command review outside the certified gross domain".into());
     }
+    // Old and amended generations share the order's cumulative quantity.
+    // The gross bound counts their maximum once and retains every other order.
+    let quoted_price = previous.into_iter().chain(requested).chain(other_orders.iter().copied())
+        .map(|quote| quote.price_ticks).max().ok_or("missing command capital quote")?;
+    let capital = Interval::new(0.0, gross_capital_money(
+        contract, input.mark_support_ticks, quoted_price, gross_lots,
+    )?)?;
     let other_work = review.rows.len().checked_mul(other_orders.len()).ok_or("command review work overflow")?;
     work.charge(other_work)?;
+    if forecast.is_some() {
+        reserve_solver_items::<(Interval, [Interval; 3])>(work, review.rows.len())?;
+    }
+    let mut row_forecasts = forecast.as_ref().map(|_| Vec::with_capacity(review.rows.len()));
+    let mut outcome_forecasts = Vec::new();
+    let mut forecast_scratch = MixtureScratch::default();
     let reviews = review.rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
         let key = row.command_effect_key(command.operation, geometry, concurrent_orders_sha256);
         // The publication keeps one immutable execution law and receipt cut.
@@ -529,8 +576,15 @@ pub(crate) fn command_inventory_state(
         let remaining = Interval::point(operating_remaining).sub(row.time_support_seconds)?
             .clamp(0.0, operating_remaining)?;
         let capital_seconds = capital.mul(elapsed)?.max(Interval::point(0.0));
-        reserve_solver_items::<InventoryReviewOutcome>(work, cell.outcomes().count())?;
+        let outcome_count = cell.outcomes().count();
+        reserve_solver_items::<InventoryReviewOutcome>(work, outcome_count)?;
+        outcome_forecasts.clear();
+        if row_forecasts.is_some() {
+            reserve_solver_items::<(Interval, [Interval; 3])>(work, outcome_count)?;
+        }
         let outcomes = cell.outcomes().map(|(probability, effect)| {
+            let exact_zero_mark_change = matches!(&effect, CommandEffect::SettledFill(fill)
+                if fill.shape.mark_direction == 0);
             let mark_change = if let CommandEffect::SettledFill(fill) = &effect {
                 let support = row.mark_change_ticks;
                 match fill.shape.mark_direction {
@@ -590,6 +644,12 @@ pub(crate) fn command_inventory_state(
                         target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
                         target.1.checked_add(other_bounds.1).ok_or("reference maximum fill overflow")?,
                     );
+                    if row_forecasts.is_some() {
+                        // Both Marks are floored in the review law. Their
+                        // difference in exchange atoms can differ by one tick.
+                        let mark = row.mark_change_ticks.add(Interval::new(-1.0, 1.0)?)?;
+                        outcome_forecasts.push((probability, command_fill_moments(0, maximum, mark)?));
+                    }
                     return Ok(InventoryReviewOutcome { probability, signed_fill_lots, reward });
                 }
                 CommandEffect::SettledFill(fill) => {
@@ -653,6 +713,15 @@ pub(crate) fn command_inventory_state(
             if minimum < 0 || minimum > maximum {
                 return Err("invalid reference command fill support".into());
             }
+            if row_forecasts.is_some() {
+                let mark = if maximum == 0 || exact_zero_mark_change {
+                    Interval::point(0.0)
+                } else {
+                    // The quantity is observed against the exact official Mark.
+                    mark_change.add(Interval::new(-1.0, 1.0)?)?
+                };
+                outcome_forecasts.push((probability, command_fill_moments(minimum, maximum, mark)?));
+            }
             let target = if order.side > 0 { (minimum, maximum) } else { (-maximum, -minimum) };
             let bounds = (
                 target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
@@ -699,8 +768,15 @@ pub(crate) fn command_inventory_state(
             }.add(&residual)?;
             Ok(InventoryReviewOutcome { probability, signed_fill_lots: bounds, reward })
         }).collect::<Result<Vec<_>>>()?;
+        if let Some(rows) = &mut row_forecasts {
+            rows.push((row.probability, mix_command_forecast(&outcome_forecasts, &mut forecast_scratch)?));
+        }
         Ok(InventoryReviewRow { probability: row.probability, outcomes })
     }).collect::<Result<Vec<_>>>()?;
+    if let Some((output, rows)) = forecast.zip(row_forecasts) {
+        let [probability, lots, lot_mark_ticks] = mix_command_forecast(&rows, &mut forecast_scratch)?;
+        *output = Some(FillMoments { probability, lots, lot_mark_ticks: Some(lot_mark_ticks) });
+    }
     InventoryState::from_review_scored(
         input.inventory_lots, lattice, &reviews, &review.law, disposal, constraints, work,
     )

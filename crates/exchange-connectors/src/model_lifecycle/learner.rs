@@ -332,7 +332,7 @@ pub(crate) fn retention_watermarks(config: &ConfigFile) -> Result<RetentionWater
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v27", policy, binding))
+    fingerprint(&("control-learner-v28", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -784,6 +784,9 @@ struct TerminalDisposalObservation {
     opening_pending_commands: usize,
     opening_mark_receive_ns: Option<u64>,
     opening_wealth_18: Option<i128>,
+    /// Durable attempts from the operating end through closing reconciliation.
+    #[serde(deserialize_with = "Option::deserialize")]
+    disposal_request_attempts: Option<u64>,
     interrupted: bool,
     execution_settled_ns: Option<u64>,
     fees_reconciled_ns: Option<u64>,
@@ -863,6 +866,7 @@ impl TerminalDisposalObservation {
                             .checked_sub(cut.ledger.cash_product_atoms)?;
                         cash.checked_add(marked_position.checked_mul(scale)?)
                     }),
+                disposal_request_attempts: opening.map(|_| 0),
                 interrupted: opening.is_none(),
                 execution_settled_ns: None,
                 fees_reconciled_ns: None,
@@ -876,6 +880,12 @@ impl TerminalDisposalObservation {
             return;
         }
         record.interrupted |= discontinuity;
+        if record.interrupted {
+            record.disposal_request_attempts = None;
+        } else if matches!(event, Event::Attempt { .. }) {
+            record.disposal_request_attempts = record.disposal_request_attempts
+                .and_then(|count| count.checked_add(1));
+        }
         if discontinuity || !after.session_settled() || !after.position_confirmed {
             // A late execution can reopen the portfolio after an earlier flat cut.
             // Only the settled interval reaching the closing reconciliation counts.

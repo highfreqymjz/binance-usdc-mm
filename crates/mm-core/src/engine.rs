@@ -1844,7 +1844,7 @@ impl State {
         work.charge(quote_checks)?;
         reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, quote_checks)?;
         reserve_solver_buffers(&mut work, &[
-            (count, std::mem::size_of::<(f64, f64)>()),
+            (count, std::mem::size_of::<f64>()),
             (count, std::mem::size_of::<(usize, usize, bool)>()),
             (count, std::mem::size_of::<Vec<crate::control::inventory::InventoryState>>()),
             (candidates.len(), std::mem::size_of::<&crate::control::select::Candidate>()),
@@ -1855,7 +1855,6 @@ impl State {
         let mut capital_by_inventory = Vec::with_capacity(count);
         let mut reference_review = None;
         let mark = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("reference mark overflow")?;
-        let worst_open_price = mark.max(base_worst_price);
         let minimum_possible_quote = if contract.limits.max_price > 0 {
             contract.minimum_post_lots(contract.limits.max_price)?
         } else {
@@ -1879,23 +1878,13 @@ impl State {
                     &candidate.plan.commands[0].action,
                 ).is_ok()
             }).collect::<Vec<_>>();
-            let worst_price = legal_quotes.iter().filter_map(|candidate| candidate.plan.commands.first())
-                .try_fold(worst_open_price, |worst, command| -> Result<i64> {
-                    let Some((_, ticks)) = self.quote_side_price(&command.action)? else { return Ok(worst) };
-                    let price = ticks.checked_mul(inputs.tick_atoms).ok_or("reference quote price overflow")?;
-                    Ok(worst.max(price))
-                })?;
             let waiting_quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
                 .map_err(|_| "reference waiting exposure overflow")?;
-            let command_quantity = i64::from(continuation.maximum_gross_lots).checked_mul(inputs.lot_atoms)
-                .ok_or("reference command exposure overflow")?;
             let waiting_capital = contract.required_margin(contract.notional(mark, waiting_quantity)?)?
-                as f64 / money_scale;
-            let command_capital = contract.required_margin(contract.notional(worst_price, command_quantity)?)?
                 as f64 / money_scale;
             let (waiting, choices) = crate::control::select::inventory_reference_rows(
                 &inputs, model, continuation, &lattice, lots, &legal_quotes, horizon, waiting_capital,
-                command_capital, &settlement.terminal[index].disposal, Some(constraints), &mut reference_review, &mut work,
+                &settlement.terminal[index].disposal, Some(constraints), &mut reference_review, &mut work, None,
             )?;
             states.push(waiting);
             let buy_room = i128::from(*lattice.end()) - i128::from(lots) - buy_obligations;
@@ -1903,7 +1892,7 @@ impl State {
             let no_legal_quantity = (!buy_allowed || buy_room < minimum_possible_quote)
                 && (!sell_allowed || sell_room < minimum_possible_quote);
             assessments.push((legal_quotes.len(), choices.len(), no_legal_quantity));
-            capital_by_inventory.push((waiting_capital, command_capital));
+            capital_by_inventory.push(waiting_capital);
             alternatives.push(choices);
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
@@ -1919,11 +1908,11 @@ impl State {
                 }).ok_or("selected reference is outside the enumerated quote domain")?;
                 let index = usize::try_from(i128::from(selected.lots) - i128::from(*lattice.start()))
                     .map_err(|_| "selected reference inventory index overflow")?;
-                let &(waiting_capital, command_capital) = capital_by_inventory.get(index)
+                let &waiting_capital = capital_by_inventory.get(index)
                     .ok_or("selected reference lacks its source capital bounds")?;
                 let (_, mut complete) = crate::control::select::inventory_reference_rows(
                     &inputs, model, continuation, &lattice, selected.lots, &[candidate], horizon,
-                    waiting_capital, command_capital, &selected.disposal, None, &mut reference_review, work,
+                    waiting_capital, &selected.disposal, None, &mut reference_review, work, None,
                 )?;
                 if complete.len() != 1 {
                     return Err("selected reference could not materialize on its source cut".into());

@@ -60,7 +60,7 @@ Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型�
 
 当前格式拒绝缺失必需的事实身份、限流状态、学习充分统计和消费书签。条件成交标签保存精确预测索引并核对条件身份，缺失索引即拒绝读取。学习统计对象拒绝未知字段。Session 由 Core 恢复状态构建。
 
-控制 Learner 检查点使用 control-learner-v27 绑定，保存尝试切面的原始 Mark atoms、命令竞态证据、带交易所时钟区间和同切面订单后继的命令成交标签、未成熟的在簿成交标签、待成熟 Markout、暴露记录及联合校准充分统计。发现合同身份不匹配时拒绝启动。公共 Learner 检查点使用 public-market-checkpoint-v17 绑定。
+控制 Learner 检查点使用 control-learner-v28 绑定，保存尝试切面的原始 Mark atoms、命令竞态证据、带交易所时钟区间和同切面订单后继的命令成交标签、未成熟的在簿成交标签、待成熟 Markout、暴露记录及联合校准充分统计。发现合同身份不匹配时拒绝启动。公共 Learner 检查点使用 public-market-checkpoint-v17 绑定。
 
 Shadow 逐次诊断使用受保留预算约束的 `runlog`，旧 `decisions/` 目录按原运行身份封存。两个 Learner 从 `core-committed.json` 读取已完成 fsync 的 Core 水位，并认证对应 WAL 链。Core 检查点格式 2 保存状态和 WAL 帧书签，写者持锁认证锚定帧后应用后缀。WAL 回收上限严格早于两个 Learner 的持久书签帧，公共 Learner 还须保留候选依赖的最早帧。
 
