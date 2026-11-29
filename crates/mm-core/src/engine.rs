@@ -5771,12 +5771,18 @@ impl State {
                 } else {
                     None
                 };
+                // A service record lives exactly as long as its
+                // `service/{id}` reservation (`RetireRequests`), so the
+                // request budget's reservation bound is its bound; the
+                // order-command bound would refuse clock checks and
+                // reconnects during a busy start-up minute.
+                let maximum = self.requests.budget.maximum_reservations;
                 crate::service::begin(
                     &mut self.services,
                     &mut self.requests,
                     attempt,
                     generation,
-                    self.config.maximum_commands,
+                    maximum,
                 )?;
             }
             Event::ServiceRenewed {

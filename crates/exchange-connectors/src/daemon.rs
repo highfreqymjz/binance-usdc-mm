@@ -2821,10 +2821,17 @@ pub(crate) fn run_stoppable(
                             failures += 1;
                             continue;
                         }
-                        if matches!(record.kind.as_str(), "disconnect" | "private_disconnect")
-                            && let Some(driver) = &mut driver
-                        {
-                            driver.reset_recovery(&mut engine)?;
+                        if matches!(record.kind.as_str(), "disconnect" | "private_disconnect") {
+                            // The worker's reason is not otherwise retained.
+                            eprintln!(
+                                "{} connection {} ended: {}",
+                                record.kind,
+                                record.connection,
+                                record.payload["reason"].as_str().unwrap_or("unspecified")
+                            );
+                            if let Some(driver) = &mut driver {
+                                driver.reset_recovery(&mut engine)?;
+                            }
                         }
                         let raw = record.raw.as_deref().map(str::as_bytes);
                         if decision_shadow {
