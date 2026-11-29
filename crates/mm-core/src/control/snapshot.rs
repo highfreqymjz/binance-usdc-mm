@@ -341,6 +341,8 @@ impl OperatingEligibility {
 #[serde(deny_unknown_fields)]
 pub struct WorkingTransition {
     pub cut_sha256: String,
+    /// The duration of the common review used for both Keep and this action.
+    pub review_duration_ns: u64,
     pub candidate: super::select::Candidate,
     pub advantage_per_second: Interval,
 }
@@ -442,10 +444,12 @@ impl ControlSnapshot {
                 return Err("working transition must contain one command".into());
             };
             if !is_sha256(&transition.cut_sha256)
+                || transition.review_duration_ns == 0
+                || transition.review_duration_ns > self.valid_until_ns - self.published_at_ns
                 || transition.advantage_per_second.lower <= 0.0
                 || transition.candidate.requests != 1
-                || !matches!(command.action, Action::Cancel { .. } | Action::Amend { .. })
-                || transition.candidate.risk_increasing != matches!(command.action, Action::Amend { .. })
+                || !matches!(command.action, Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. })
+                || transition.candidate.risk_increasing != matches!(command.action, Action::Post { .. } | Action::Amend { .. })
             {
                 return Err("invalid published working transition".into());
             }

@@ -314,7 +314,8 @@ impl InventoryReviewKernel {
     pub(crate) fn keeping_state(
         &self, input: &KernelInput<'_>, continuation: &super::snapshot::LocalContinuation,
         fee_rounding_scale: u8, lattice: &std::ops::RangeInclusive<i64>,
-        disposal: ValueVector, work: &mut dyn SolverWork,
+        disposal: ValueVector, constraints: &super::reward::OperatingConstraints,
+        work: &mut dyn SolverWork,
     ) -> Result<InventoryState> {
         if fee_rounding_scale > 18 || input.requests != 0.0 || input.funding_at_horizon.is_some() {
             return Err("invalid Keep review economics".into());
@@ -391,8 +392,8 @@ impl InventoryReviewKernel {
                 }],
             })
         }).collect::<Result<Vec<_>>>()?;
-        InventoryState::from_review(
-            input.inventory_lots, lattice, &rows, self.reviews_per_second, disposal, work,
+        InventoryState::from_review_scored(
+            input.inventory_lots, lattice, &rows, self.reviews_per_second, disposal, Some(constraints), work,
         )
     }
 }

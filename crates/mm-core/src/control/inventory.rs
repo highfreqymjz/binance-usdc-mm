@@ -47,7 +47,7 @@ pub(crate) fn reserve_solver_items<T>(work: &mut dyn SolverWork, count: usize) -
     reserve_solver_buffers(work, &[(count, std::mem::size_of::<T>())])
 }
 
-fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usize, usize)]) -> Result<()> {
+pub(crate) fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usize, usize)]) -> Result<()> {
     let bytes = buffers.iter().try_fold(0usize, |total, &(count, item_bytes)| {
         count.checked_mul(item_bytes).and_then(|bytes| total.checked_add(bytes))
             .ok_or("inventory allocation size overflow")
@@ -64,15 +64,14 @@ struct InventoryJump {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum InventoryRate {
     Vector(ValueVector),
-    /// Ephemeral candidate flow, bound to the shadow prices used to mix it.
-    Scalar { value: Interval, weights: [f64; 3] },
+    /// The same branch rewards mixed before and after scoring.
+    Scored { vector: ValueVector, value: Interval, weights: [f64; 3] },
 }
 
 impl InventoryRate {
-    pub(crate) fn vector(&self) -> Result<&ValueVector> {
+    fn vector(&self) -> &ValueVector {
         match self {
-            Self::Vector(value) => Ok(value),
-            Self::Scalar { .. } => Err("scalar candidate must be materialized before propagation".into()),
+            Self::Vector(value) | Self::Scored { vector: value, .. } => value,
         }
     }
 
@@ -80,7 +79,7 @@ impl InventoryRate {
         constraints.validate()?;
         match self {
             Self::Vector(value) => constraints.score(value),
-            Self::Scalar { value, weights } => {
+            Self::Scored { value, weights, .. } => {
                 if *weights != [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]] {
                     return Err("candidate scalar shadow prices changed".into());
                 }
@@ -138,17 +137,6 @@ impl InventoryState {
     /// Freeze a renewal approximation at the current market cut. Each
     /// transition uses expected occurrences per review divided by expected
     /// review duration. All step rewards enter the running flow once.
-    pub(crate) fn from_review(
-        lots: i64,
-        lattice: &std::ops::RangeInclusive<i64>,
-        rows: &[InventoryReviewRow],
-        reviews_per_second: Interval,
-        disposal: ValueVector,
-        work: &mut dyn SolverWork,
-    ) -> Result<Self> {
-        Self::from_review_scored(lots, lattice, rows, reviews_per_second, disposal, None, work)
-    }
-
     pub(crate) fn from_review_scored(
         lots: i64,
         lattice: &std::ops::RangeInclusive<i64>,
@@ -165,28 +153,35 @@ impl InventoryState {
         reserve_solver_items::<ValueVector>(work, outcome_count.checked_add(rows.len())
             .and_then(|count| count.checked_mul(4)).ok_or("inventory allocation size overflow")?)?;
         let mut scratch = MixtureScratch::default();
-        let rate = if let Some(constraints) = constraints {
-            constraints.validate()?;
-            let mut branches = Vec::new();
-            let scores = rows.iter().map(|row| {
+        let mut rewards = Vec::with_capacity(rows.len());
+        let mut scores = Vec::new();
+        let mut branches = Vec::new();
+        for row in rows {
+            let conditional = row.outcomes.iter().map(|outcome| (outcome.probability, &outcome.reward));
+            rewards.push((row.probability, ValueVector::conditional_mixture_with(conditional, &mut scratch)?));
+            if let Some(constraints) = constraints {
                 branches.clear();
                 for outcome in &row.outcomes {
                     branches.push((outcome.probability, constraints.score(&outcome.reward)?));
                 }
-                Ok((row.probability, scratch.interval(branches.iter().copied())?))
-            }).collect::<Result<Vec<_>>>()?;
-            InventoryRate::Scalar {
-                value: scratch.interval(scores.iter().copied())?.mul(reviews_per_second)?,
+                scores.push((row.probability, scratch.interval(branches.iter().copied())?));
+            }
+        }
+        let vector = ValueVector::conditional_mixture_with(
+            rewards.iter().map(|(probability, reward)| (*probability, reward)), &mut scratch,
+        )?.scale(reviews_per_second)?;
+        let rate = if let Some(constraints) = constraints {
+            let value = scratch.interval(scores.iter().copied())?.mul(reviews_per_second)?;
+            let full_score = constraints.score(&vector)?;
+            if value.upper < full_score.lower || full_score.upper < value.lower {
+                return Err("reference scalar and vector flows disagree".into());
+            }
+            InventoryRate::Scored {
+                vector, value,
                 weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
             }
         } else {
-            let rewards = rows.iter().map(|row| {
-                let conditional = row.outcomes.iter().map(|outcome| (outcome.probability, &outcome.reward));
-                Ok((row.probability, ValueVector::conditional_mixture_with(conditional, &mut scratch)?))
-            }).collect::<Result<Vec<_>>>()?;
-            InventoryRate::Vector(ValueVector::conditional_mixture_with(
-                rewards.iter().map(|(probability, reward)| (*probability, reward)), &mut scratch,
-            )?.scale(reviews_per_second)?)
+            InventoryRate::Vector(vector)
         };
 
         // Between consecutive support endpoints every indicator mixture
@@ -270,13 +265,11 @@ impl InventoryState {
     }
 
     fn validate_in(&self, lattice: &[InventoryState]) -> Result<()> {
-        match &self.rate {
-            InventoryRate::Vector(value) => value.validate()?,
-            InventoryRate::Scalar { value, weights } => {
-                value.validate()?;
-                if weights.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
-                    return Err("invalid candidate scalar shadow prices".into());
-                }
+        self.rate.vector().validate()?;
+        if let InventoryRate::Scored { value, weights, .. } = &self.rate {
+            value.validate()?;
+            if weights.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
+                return Err("invalid candidate scalar shadow prices".into());
             }
         }
         self.disposal.validate()?;
@@ -300,7 +293,7 @@ impl InventoryState {
         origin: &ValueVector,
         mut successor: impl FnMut(i64) -> Result<ValueVector>,
     ) -> Result<ValueVector> {
-        self.jumps.iter().try_fold(self.rate.vector()?.clone(), |flow, jump| {
+        self.jumps.iter().try_fold(self.rate.vector().clone(), |flow, jump| {
             let delta = successor(jump.target_lots)?.sub(origin)?;
             flow.add(&delta.scale(jump.rate_per_second)?)
         })
@@ -541,6 +534,12 @@ impl PoissonWeights {
         let mut terms = Vec::new();
         loop {
             charge(work, 1)?;
+            if terms.len() == terms.capacity() {
+                let capacity = terms.len().checked_mul(2).ok_or("inventory allocation size overflow")?.max(4);
+                reserve_solver_items::<(Interval, Interval)>(work, capacity)?;
+                terms.try_reserve_exact(capacity - terms.len())
+                    .map_err(|error| format!("inventory solver allocation failed: {error}"))?;
+            }
             let holding_count = Interval::point((terms.len() + 1) as f64);
             terms.push((weight, duration.mul(weight)?.div_positive(holding_count)?));
             weight = weight.mul(mean)?.div_positive(holding_count)?.probability()?;
@@ -563,7 +562,7 @@ impl Propagator {
         // Five component orders each retain two endpoint arrays. Mixture
         // scratch may grow geometrically to less than twice the row length.
         reserve_solver_buffers(work, &[
-            (values.len(), std::mem::size_of::<ValueVector>()),
+            (values.len(), std::mem::size_of::<[ValueVector; 2]>()),
             (values.len(), std::mem::size_of::<[(usize, f64); 10]>()),
             (values.len(), std::mem::size_of::<[(Interval, f64); 2]>()),
             (values.len(), std::mem::size_of::<[f64; 2]>()),
@@ -603,7 +602,7 @@ impl Propagator {
         for row in &self.transition {
             validate_mixture_mass_iter(row.iter().map(|&probability| (probability, ())))?;
         }
-        let mut transition = vec![Vec::with_capacity(n); n];
+        let mut transition = (0..n).map(|_| Vec::with_capacity(n)).collect::<Vec<_>>();
         for column in 0..n {
             let ordered = OrderedMixture::new(self.transition.iter().map(|row| row[column]))?;
             for (probabilities, output) in self.transition.iter().zip(&mut transition) {
@@ -722,12 +721,14 @@ impl InventoryPolicy {
         })?;
         // Retain total, current and replacement transition matrices, the
         // sparse generator, three flow arrays and one replacement flow array.
+        // Result collectors can grow geometrically, so allow twice their
+        // logical element storage while old and replacement arrays coexist.
         reserve_solver_buffers(work, &[
-            (matrix_entries, std::mem::size_of::<[Interval; 3]>()),
-            (n, std::mem::size_of::<[Vec<Interval>; 3]>()),
+            (matrix_entries, std::mem::size_of::<[[Interval; 3]; 2]>()),
+            (n, std::mem::size_of::<[[Vec<Interval>; 3]; 2]>()),
             (sparse_entries, std::mem::size_of::<(usize, Interval)>()),
             (n, std::mem::size_of::<Vec<(usize, Interval)>>()),
-            (n, std::mem::size_of::<[ValueVector; 4]>()),
+            (n, std::mem::size_of::<[[ValueVector; 4]; 2]>()),
             (n, std::mem::size_of::<[(Interval, f64); 2]>()),
             (n, std::mem::size_of::<[f64; 2]>()),
         ])?;
@@ -737,10 +738,10 @@ impl InventoryPolicy {
         let stochastic = self.uniformized_rows(intensity)?;
         let weights = PoissonWeights::new(Interval::point(duration), intensity, self.poisson_tail_tolerance, work)?;
         let mut total = vec![vec![zero; n]; n];
-        let mut term_flow = self.states.iter().map(|state| state.rate.vector().cloned()).collect::<Result<Vec<_>>>()?;
+        let mut term_flow = self.states.iter().map(|state| state.rate.vector().clone()).collect::<Vec<_>>();
         let mut cumulative_flow = term_flow.clone();
         let mut flow = vec![ValueVector::zero(); n];
-        let max_rate = self.states.iter().try_fold(ValueVector::zero(), |bound, state| bound.hull(state.rate.vector()?))?;
+        let max_rate = self.states.iter().try_fold(ValueVector::zero(), |bound, state| bound.hull(state.rate.vector()))?;
         let stride = self.states.iter().try_fold(n, |size, state| size.checked_add(state.jumps.len()))
             .and_then(|size| size.checked_mul(n)).ok_or("inventory work overflow")?;
         let mut scratch = MixtureScratch::default();
@@ -791,7 +792,7 @@ impl InventoryPolicy {
             (values.len(), std::mem::size_of::<[(Interval, f64); 2]>()),
             (values.len(), std::mem::size_of::<[f64; 2]>()),
         ])?;
-        let rates = self.states.iter().map(|state| state.rate.vector().cloned()).collect::<Result<Vec<_>>>()?;
+        let rates = self.states.iter().map(|state| state.rate.vector().clone()).collect::<Vec<_>>();
         let hull = |items: &[ValueVector]| items.iter().try_fold(ValueVector::zero(), |bound, value| bound.hull(value));
         let tail_bound = hull(values)?.add(&hull(&rates)?.scale(duration)?)?;
         let mut terminal = values.to_vec();
@@ -840,18 +841,17 @@ impl InventoryPolicy {
         constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<(Self, InventoryValues)> {
-        self.solve_reference_materializing(horizon, remaining, alternatives, constraints, work, |state, _| Ok(state))
+        self.improve_reference(horizon, remaining, alternatives, constraints, work)
             .map(|(policy, values, _)| (policy, values))
     }
 
-    pub(crate) fn solve_reference_materializing(
+    pub(crate) fn improve_reference(
         mut self,
         horizon: f64,
         remaining: Interval,
         alternatives: Vec<Vec<InventoryState>>,
         constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
-        mut materialize: impl FnMut(InventoryState, &mut dyn SolverWork) -> Result<InventoryState>,
     ) -> Result<(Self, InventoryValues, Vec<bool>)> {
         remaining.validate()?;
         if alternatives.len() != self.states.len()
@@ -970,22 +970,7 @@ impl InventoryPolicy {
             return Ok((self, values, possibly_positive));
         }
         for (index, action) in changes {
-            let quote = action.reference_action.clone();
-            let lots = action.lots;
-            let disposal = action.disposal.clone();
-            let jumps = action.jumps.clone();
-            let scalar = action.rate.score(constraints)?;
-            let mut resolved = materialize(action, work)?;
-            resolved.rate.vector()?.validate()?;
-            if resolved.lots != lots || resolved.disposal != disposal || resolved.jumps != jumps {
-                return Err("candidate materialization changed its generator contract".into());
-            }
-            let full_score = resolved.rate.score(constraints)?;
-            if scalar.upper < full_score.lower || full_score.upper < scalar.lower {
-                return Err("candidate materialization disagrees with scalar flow".into());
-            }
-            resolved.reference_action = quote;
-            self.states[index] = resolved;
+            self.states[index] = action;
         }
         let values = self.solve(horizon, &[], work)?;
         Ok((self, values, possibly_positive))
@@ -1026,7 +1011,7 @@ impl InventoryPolicy {
                 let duration = Interval::point(end).sub(Interval::point(start))?;
                 let mut band = Vec::with_capacity(values.len());
                 for (value, state) in values.iter_mut().zip(&self.states) {
-                    let next = value.add(&state.rate.vector()?.scale(duration)?)?;
+                    let next = value.add(&state.rate.vector().scale(duration)?)?;
                     // With no jumps, every attainable path is affine here.
                     band.push(value.hull(&next)?);
                     *value = next;

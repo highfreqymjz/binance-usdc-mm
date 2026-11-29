@@ -4,7 +4,7 @@
 use super::execution::OrderBelief;
 use super::fill::{ConditionalFillForecast, FillContext, FillMoments, OrderForecast};
 use super::interval::Interval;
-use super::inventory::{SolverWork, reserve_solver_items, InventoryQuery, InventoryState, InventoryValues, ReferenceQuote};
+use super::inventory::{SolverWork, reserve_solver_items, reserve_solver_buffers, InventoryQuery, InventoryState, InventoryValues, ReferenceQuote};
 use super::kernel::{self, CommandTransition, KernelInput, KernelOrder, RestingAge};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
@@ -437,10 +437,19 @@ fn identification_prices(
     prices
 }
 
-/// Generate the supported active set and independent identification probes.
-pub(crate) fn active_set(
+/// Generate waiting and new passive quotes for reference or identification.
+pub(crate) fn quote_candidates(
     inputs: &ControlInputs<'_>, model: &Model,
 ) -> Result<Vec<Candidate>> {
+    let mut work = usize::MAX;
+    quote_candidates_with_work(inputs, model, &mut work)
+}
+
+pub(crate) fn quote_candidates_with_work(
+    inputs: &ControlInputs<'_>, model: &Model, work: &mut dyn SolverWork,
+) -> Result<Vec<Candidate>> {
+    work.charge(model.execution.fill_cells.len().checked_add(1).ok_or("candidate enumeration work overflow")?)?;
+    work.reserve(0)?;
     let mut out = vec![Candidate {
         label: "keep".into(),
         kind: CandidateKind::Keep,
@@ -455,34 +464,6 @@ pub(crate) fn active_set(
         command_id += 1;
         id
     };
-    if inputs.cancel_allowed {
-        for order in inputs
-            .orders
-            .iter()
-            .filter(|o| o.resting && !o.command_pending && !inputs.unresolved_order_ids.contains(&o.order_id) && o.remaining_lots > 0)
-        {
-            out.push(Candidate {
-                label: format!("cancel-{}", order.order_id),
-                kind: CandidateKind::Cancel {
-                    order_id: order.order_id,
-                },
-                plan: Plan {
-                    commands: vec![Command {
-                        id: next_command(),
-                        after_ack: Vec::new(),
-                        action: Action::Cancel {
-                            key: OrderKey {
-                                id: order.order_id,
-                                generation: order.generation,
-                            },
-                        },
-                    }],
-                },
-                risk_increasing: false,
-                requests: 1,
-            });
-        }
-    }
     let spread = inputs.touch.spread_ticks();
     // Self-trade guard (final design §14.1): no post or amendment may price
     // across an own order of the other side, resting or pending.
@@ -561,7 +542,11 @@ pub(crate) fn active_set(
             }).map(|context| context.quote.remaining_lots)
                 .max().unwrap_or(0).min(model.support.maximum_order_lots);
             let post_maximum = if inputs.identification_only { minimum } else { shared_maximum };
-            let post_sizes = minimum..=post_maximum.min(max_lots);
+            let post_upper = post_maximum.min(max_lots);
+            let post_count = usize::try_from((i128::from(post_upper) - i128::from(minimum) + 1).max(0))
+                .map_err(|_| "candidate enumeration size overflow")?;
+            admit_candidate_batch(work, out.len(), post_count)?;
+            let post_sizes = minimum..=post_upper;
             for q in post_sizes.filter(|&q| q >= minimum && q <= max_lots) {
                 let atoms = q.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
                 if !inputs.contract.capabilities.post_only
@@ -573,57 +558,23 @@ pub(crate) fn active_set(
                 order_id = order_id.checked_add(1).ok_or("order id overflow")?;
                 out.push(post_candidate(side, price, q, id, next_command()));
             }
-            if inputs.amend_allowed && !inputs.identification_only {
-                for incumbent in inputs.orders.iter().filter(|o| {
-                    o.side == side && o.resting && !o.command_pending && !inputs.unresolved_order_ids.contains(&o.order_id) && o.remaining_lots > 0
-                }) {
-                    let maximum = shared_maximum
-                        .min(max_lots.saturating_add(incumbent.remaining_lots))
-                        .min(model.support.maximum_order_lots.saturating_sub(incumbent.filled_lots));
-                    for lots in 1..=maximum {
-                        if (price == incumbent.price_ticks && lots == incumbent.remaining_lots)
-                            || lots.saturating_sub(incumbent.remaining_lots) > max_lots
-                        {
-                            continue;
-                        }
-                        let total = lots.checked_add(incumbent.filled_lots).ok_or("amendment quantity overflow")?;
-                        let atoms = total.checked_mul(inputs.lot_atoms).ok_or("amendment quantity overflow")?;
-                        if total > model.support.maximum_order_lots
-                            || inputs.contract.limits.check(price_atoms, atoms, false).is_err()
-                        {
-                            continue;
-                        }
-                        out.push(Candidate {
-                            label: format!("amend-{}-{price}-{lots}", incumbent.order_id),
-                            kind: CandidateKind::Amend {
-                                order_id: incumbent.order_id,
-                                price_ticks: price,
-                                total_lots: total,
-                            },
-                            plan: Plan {
-                                commands: vec![Command {
-                                    id: next_command(),
-                                    after_ack: Vec::new(),
-                                    action: Action::Amend {
-                                        key: OrderKey {
-                                            id: incumbent.order_id,
-                                            generation: incumbent.generation,
-                                        },
-                                        new_generation: incumbent.generation.checked_add(1).ok_or("order generation overflow")?,
-                                        price,
-                                        total_lots: total,
-                                    },
-                                }],
-                            },
-                            risk_increasing: true,
-                            requests: 1,
-                        });
-                    }
-                }
-            }
         }
     }
     Ok(out)
+}
+
+/// Admit the quantity search before allocating its plans. The bound includes
+/// vector growth while the existing allocation is still live, one command per
+/// plan, and formatting storage for three signed 64-bit decimal integers.
+fn admit_candidate_batch(work: &mut dyn SolverWork, retained: usize, additional: usize) -> Result<()> {
+    work.charge(additional)?;
+    let capacity = retained.checked_add(additional).ok_or("candidate enumeration size overflow")?;
+    const LABEL_BYTES: usize = "amend-".len() + 3 * "-9223372036854775808".len() + 2;
+    reserve_solver_buffers(work, &[
+        (capacity, std::mem::size_of::<[Candidate; 2]>()),
+        (additional, std::mem::size_of::<Command>()),
+        (additional, std::mem::size_of::<[u8; 2 * LABEL_BYTES]>()),
+    ])
 }
 
 /// The own orders the kernel sees under a candidate.
@@ -788,15 +739,28 @@ pub(crate) fn working_transition(
         return Ok(None);
     }
     let live: Vec<_> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
-    if live.iter().any(|order| !order.resting || order.command_pending || order.reduce_only) {
+    if live.is_empty() || live.iter().any(|order| !order.resting || order.command_pending || order.reduce_only) {
         return Ok(None);
     }
     let retained = live.iter().find(|order| target.is_some_and(|quote| {
         quote.side == order.side && quote.price_ticks == order.price_ticks && quote.lots == order.remaining_lots
     })).map(|order| order.order_id);
-    let candidate_work = live.len().checked_mul(2).ok_or("working transition work overflow")?;
-    work.charge(candidate_work)?;
+    let candidate_work = live.len().checked_mul(2).and_then(|work| work.checked_add(1))
+        .ok_or("working transition work overflow")?;
+    admit_candidate_batch(work, 0, candidate_work)?;
     let mut candidates = Vec::with_capacity(candidate_work);
+    if let Some(quote) = target.filter(|_| retained.is_none())
+        && supported_reference_post(inputs, model, quote.side, quote.price_ticks, quote.lots)?
+    {
+        candidates.push((
+            CandidateKind::Post { side: quote.side, price_ticks: quote.price_ticks, lots: quote.lots },
+            Action::Post {
+                key: OrderKey { id: inputs.next_order_id, generation: 0 },
+                side: quote.side, price: quote.price_ticks, lots: quote.lots,
+            },
+            true,
+        ));
+    }
     for order in live {
         if retained == Some(order.order_id) {
             continue;
@@ -847,7 +811,7 @@ pub(crate) fn working_transition(
     let capital = inputs.contract.required_margin(inputs.contract.notional(worst_price, gross)?)? as f64
         / 10_f64.powi(i32::from(inputs.contract.money_decimals));
     let probe = KernelInput { capital_money: capital.next_up(), ..probe };
-    let keep = review.keeping_state(&probe, continuation, fee_rounding_scale, lattice, disposal.clone(), work)?;
+    let keep = review.keeping_state(&probe, continuation, fee_rounding_scale, lattice, disposal.clone(), constraints, work)?;
     let command_probe = KernelInput { requests: 1.0, ..probe };
     let mut query = InventoryQuery::new(values);
     let origin_lots = inputs.inventory_lots;
@@ -858,7 +822,11 @@ pub(crate) fn working_transition(
     let mut selected: Option<(Candidate, Interval)> = None;
     for (kind, action, risk_increasing) in candidates {
         let candidate = Candidate {
-            label: if risk_increasing { "published-amend".into() } else { "published-cancel".into() },
+            label: match action {
+                Action::Post { .. } => "published-post",
+                Action::Amend { .. } => "published-amend",
+                _ => "published-cancel",
+            }.into(),
             kind, risk_increasing, requests: 1,
             plan: Plan { commands: vec![Command { id: inputs.next_command_id, after_ack: Vec::new(), action }] },
         };
@@ -1042,6 +1010,11 @@ pub(crate) fn follow_reference(
                     return Err("working order requires an applicable published execution transition".into());
                 };
                 let mut candidate = transition.candidate.clone();
+                if let Action::Post { key, side, price, lots } = &candidate.plan.commands[0].action {
+                    if key.id != inputs.next_order_id || !supported_reference_post(inputs, model, *side, *price, *lots)? {
+                        return Err("published working Post outside current quote support".into());
+                    }
+                }
                 candidate.plan.commands[0].id = inputs.next_command_id;
                 (candidate, transition.advantage_per_second)
             }
@@ -1123,10 +1096,7 @@ pub(crate) fn identify(
         omissions.push(("identification-price-domain".into(),
             "interior ticks between structural probe prices are unscored".into()));
     }
-    for candidate in active_set(inputs, model)? {
-        if !matches!(candidate.kind, CandidateKind::Keep | CandidateKind::Post { .. }) {
-            continue;
-        }
+    for candidate in quote_candidates(inputs, model)? {
         let is_post = matches!(candidate.kind, CandidateKind::Post { .. });
         let reserve = if is_post {
             let admitted = if candidate.requests <= inputs.request_headroom {
