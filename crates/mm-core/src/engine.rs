@@ -1714,19 +1714,18 @@ impl State {
             && self.health.is_none()
             && self.safety.health.is_none()
     }
-    /// Wealth the loss limits compare with E_ref: the account's trading
-    /// wealth, or for a conditional public account E_ref plus its change.
-    /// A Core that can send, or has seen its account, is never anchored.
+    /// Wealth the loss limits compare with E_ref: E_ref plus the trading
+    /// wealth. The ledger books every account cash flow since inception
+    /// and `Ledger::trading_wealth` leaves the capital flows out, so a
+    /// funded account starts at trading wealth 0; transfers in or out
+    /// neither widen nor use up the mandate. Before the first account
+    /// reconciliation the ledger is empty and nothing is consumed.
     fn loss_wealth(&self, trading_wealth: i128) -> Result<i128> {
-        if self.conditional_public_account() {
-            self.config
-                .mandate
-                .loss_reference_equity_product_atoms
-                .checked_add(trading_wealth)
-                .ok_or_else(|| "conditional wealth overflow".into())
-        } else {
-            Ok(trading_wealth)
-        }
+        self.config
+            .mandate
+            .loss_reference_equity_product_atoms
+            .checked_add(trading_wealth)
+            .ok_or_else(|| "loss wealth overflow".into())
     }
     /// Loss already consumed at `mark`: it ratchets up and is never
     /// replenished (`Safety::consumed_loss`).
@@ -2800,9 +2799,10 @@ impl State {
         }
         // Trading wealth: transfers in or out neither widen nor use up the
         // mandate (`Ledger::trading_wealth`).
-        let wealth = self
-            .ledger
-            .trading_wealth(h.mark_price, self.config.contract.money_decimals)?;
+        let wealth = self.loss_wealth(
+            self.ledger
+                .trading_wealth(h.mark_price, self.config.contract.money_decimals)?,
+        )?;
         let loss = self
             .config
             .mandate
@@ -2884,7 +2884,7 @@ impl State {
         let disposal_fee = contract.execution_fee_reserve(upper_mark, gross, true, now)?;
         loss = loss.checked_add(exit).and_then(|v| v.checked_add(disposal_fee))
             .ok_or("operating stress disposal cost overflow")?;
-        let wealth = self.ledger.trading_wealth(mark, contract.money_decimals)?;
+        let wealth = self.loss_wealth(self.ledger.trading_wealth(mark, contract.money_decimals)?)?;
         let stressed_wealth = wealth.checked_sub(loss).ok_or("stress wealth overflow")?;
         let current_loss = mandate.loss_reference_equity_product_atoms
             .checked_sub(wealth).ok_or("stress wealth overflow")?.max(0);
