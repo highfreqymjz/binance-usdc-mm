@@ -3226,7 +3226,7 @@ pub(crate) fn run_stoppable(
                     .state()
                     .public_sources
                     .values()
-                    .any(crate::model_lifecycle::resumed_gap)
+                    .any(mm_core::input::PublicCursor::can_rebase_origin)
             {
                 let now_ns = quiet.unwrap_or(0).max(engine.state().clock_ns);
                 engine.apply(Event::PublicHistoryOrigin { now_ns })?;
