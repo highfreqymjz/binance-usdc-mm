@@ -2097,7 +2097,7 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
             engine,
             binding,
             &wire,
-            true,
+            false,
             self.client,
             self.credentials,
             options,

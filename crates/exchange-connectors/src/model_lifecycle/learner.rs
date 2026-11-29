@@ -1238,7 +1238,9 @@ impl AttemptExecution {
         };
         let old = before.orders.get(&key.id)?;
         let new = after.orders.get(&key.id)?;
-        if old.generation != key.generation || old.reduce_only || new.reduce_only {
+        let amended_generation = matches!(&pending.origin.action, Action::Amend { new_generation, .. }
+            if *new_generation == old.generation && *new_generation > key.generation);
+        if (old.generation != key.generation && !amended_generation) || old.reduce_only || new.reduce_only {
             return None;
         }
         let booked = frame.facts.iter().filter_map(|fact| {
@@ -1257,7 +1259,7 @@ impl AttemptExecution {
         let mut filled = 0i64;
         let mut position = before.ledger.position;
         for (order_id, generation, trade) in booked {
-            if order_id != key.id || generation != Some(key.generation)
+            if order_id != key.id || generation != Some(old.generation)
                 || trade.side != old.order.side || trade.quantity <= 0 || trade.maker == Some(false)
                 || !new.order.trades_in(trade.id, trade.id).any(|(_, quantity)| quantity == trade.quantity)
             {
@@ -1298,7 +1300,7 @@ impl AttemptExecution {
                     && receipt.total == new.order.total
                     && receipt.filled == new.order.filled
                     && receipt.terminal == new.order.terminal;
-            let previously_accepted_post = matches!(&pending.origin.action, Action::Post { .. })
+            let previously_accepted_quote = (matches!(&pending.origin.action, Action::Post { .. }) || amended_generation)
                 && receipt.outcome == mm_core::engine::ReceiptOutcome::Accepted
                 && !receipt.terminal
                 && receipt.total == old.order.total
@@ -1310,11 +1312,12 @@ impl AttemptExecution {
                     prior.status == CommandStatus::Confirmed && prior.receipt.as_ref() == Some(receipt)
                 });
             (matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected)
-                && (result_in_frame || previously_accepted_post)
+                && (result_in_frame || previously_accepted_quote)
                 && new.order.pending == Pending::None
                 && receipt.command_id == command_id
                 && after.terminal_reports.get(&key.id).is_none_or(|report| {
-                    report.order == *key && report.total == new.order.total
+                    report.order.id == key.id && report.order.generation == new.generation
+                        && report.total == new.order.total
                         && report.filled == new.order.filled && new.order.terminal
                 }))
                 .then_some(receipt.outcome)
@@ -1333,7 +1336,8 @@ impl AttemptExecution {
             position = position.checked_add(trade.side.checked_mul(trade.quantity)?)?;
             remaining = remaining.checked_sub(trade.quantity)?;
             let mut execution = Self {
-                order: key.clone(), trade: trade.clone(), received_ns: frame.receive_ns,
+                order: mm_core::joint::control::OrderKey { id: key.id, generation: old.generation },
+                trade: trade.clone(), received_ns: frame.receive_ns,
                 execution_time_bounds_ns: trade.execution_ms.and_then(execution_time_bounds_ns),
                 through: through.clone(),
                 inventory_before_atoms, inventory_after_atoms: position, remaining_atoms: remaining,
@@ -1450,20 +1454,35 @@ impl AttemptPublicSample {
         }
         let cutoff = self.attempted_ns.checked_add(cut_lower.min(self.delay_ns))?;
         let mark = fill.mark_before_atoms?;
-        let earlier_post_result = result.clean && key.operation == CommandOperation::Post
+        let amended_generation = matches!(&self.origin.action, Action::Amend { key, new_generation, .. }
+            if fill.order.id == key.id && fill.order.generation == *new_generation && *new_generation > key.generation);
+        let earlier_quote_result = result.clean && (key.operation == CommandOperation::Post || amended_generation)
             && result.outcome == ReceiptOutcome::Accepted
             && result.through.sequence < fill.through.sequence;
+        let fill_start_ns = if amended_generation {
+            let [lower, upper] = result.effect_delay_ns?;
+            if lower > upper || upper > result.receive_delay_ns {
+                return None;
+            }
+            self.attempted_ns.checked_add(upper)?
+        } else {
+            self.attempted_ns
+        };
         let same_frame_result = !result.clean && fill.through == result.through;
-        if self.intervening_cut || !(earlier_post_result || same_frame_result)
+        if self.intervening_cut || !(earlier_quote_result || (same_frame_result && !amended_generation))
             || result.commit_delay_ns >= cut_lower
             || touch.mark_ticks.checked_mul(units.tick) != Some(mark)
             || !fees.usable_at(self.attempted_ns / 1_000_000)
         {
             return None;
         }
-        let quote = key.geometry.previous.or(key.geometry.requested)?;
+        let quote = if amended_generation { key.geometry.requested } else {
+            key.geometry.previous.or(key.geometry.requested)
+        }?;
         let price = match self.origin.action {
             Action::Post { price, .. } if result.outcome == ReceiptOutcome::Accepted =>
+                price.checked_mul(units.tick)?,
+            Action::Amend { price, .. } if amended_generation && result.outcome == ReceiptOutcome::Accepted =>
                 price.checked_mul(units.tick)?,
             Action::Cancel { .. } | Action::Amend { .. }
                 if result.outcome != ReceiptOutcome::Accepted
@@ -1482,7 +1501,7 @@ impl AttemptPublicSample {
             if execution.order != fill.order || !execution.isolated_cut
                 || execution.net_edge_18.is_none() || execution.settled_result != Some(result.outcome)
                 || execution.through.sequence >= self.event_through.sequence
-                || execution.received_ns >= cutoff || !execution.occurred_during(self.attempted_ns, cutoff)
+                || execution.received_ns >= cutoff || !execution.occurred_during(fill_start_ns, cutoff)
                 || execution.mark_before_atoms != Some(mark) || execution.mark_after_atoms != Some(mark)
                 || !fees.usable_at(execution.received_ns / 1_000_000)
                 || trade.price != price || trade.side != i64::from(quote.side)
@@ -1516,7 +1535,7 @@ impl AttemptPublicSample {
         if !terminal && key.operation == CommandOperation::Cancel && result.outcome == ReceiptOutcome::Accepted {
             return None;
         }
-        Some(CommandFillShape { lots, terminal })
+        Some(CommandFillShape { lots, terminal, amended_generation })
     }
 
     fn stratum(&self, units: &mm_core::rules::Units) -> Option<CommandEffectKey> {
@@ -1704,7 +1723,8 @@ impl AttemptPublicEvidence {
             let mut shapes: Vec<_> = train.iter().filter_map(|sample| label(sample)).collect();
             shapes.sort_unstable();
             shapes.dedup();
-            let maximum_fill_lots = stratum.geometry.previous.or(stratum.geometry.requested)?.remaining_lots;
+            let maximum_fill_lots = stratum.geometry.previous.iter().chain(&stratum.geometry.requested)
+                .try_fold(0i64, |lots, quote| lots.checked_add(quote.remaining_lots))?;
             let prediction = effect_bounds(&train, stratum.operation, stratum.end_ns, cells, maximum_fill_lots, &shapes, label).ok()?;
             let observed = effect_bounds(&score, stratum.operation, stratum.end_ns, cells, maximum_fill_lots, &shapes, label).ok()?;
             if prediction.iter().zip(observed).any(|(predicted, actual)| {
@@ -2070,8 +2090,9 @@ impl AttemptPublicEvidence {
                     let eligible = match results_before_event.get(&command_id) {
                         None => !had_execution && before.commands.get(&command_id)
                             .is_some_and(|intent| intent.status == CommandStatus::Attempted),
-                        Some(result) => matches!(&pending.origin.action, Action::Post { .. })
-                            && result.outcome == mm_core::engine::ReceiptOutcome::Accepted,
+                        Some(result) => result.outcome == mm_core::engine::ReceiptOutcome::Accepted
+                            && (matches!(&pending.origin.action, Action::Post { .. })
+                                || (result.clean && matches!(&pending.origin.action, Action::Amend { .. }))),
                     };
                     if eligible && let Some(executions) = AttemptExecution::observe(
                         command_id, pending, before, after, event, watermark(),
@@ -2691,6 +2712,7 @@ struct Status<'a> {
     fill_labels_untracked_at_capacity: u64,
     fill_forecast_errors: &'a fill_learning::ForecastErrors,
     published_fill_cells: usize,
+    funding_history: Option<&'a mm_core::facts::FundingHistory>,
     inventory_exits: &'a InventoryExitStatistics,
     terminal_disposal: Option<&'a TerminalDisposalObservation>,
     published_model: Option<&'a str>,
@@ -3136,6 +3158,7 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 fill_labels_untracked_at_capacity: current.fill_learning.labels_untracked_at_capacity,
                 fill_forecast_errors: &current.fill_learning.forecast_errors,
                 published_fill_cells: model.as_ref().map_or(0, |(model, _)| model.execution.fill_cells.len()),
+                funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
                 inventory_exits: &current.inventory_exits,
                 terminal_disposal: current.terminal_disposal.as_ref(),
                 published_model: current.published.as_ref().map(|p| p.model_sha256.as_str()),

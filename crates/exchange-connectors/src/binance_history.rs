@@ -6,6 +6,7 @@ use crate::{
     hash,
     rest::Response,
 };
+use mm_core::facts::{FundingHistory, FundingRateRange};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -33,6 +34,8 @@ pub struct FundingPager {
     /// following inclusive page. Retaining the whole interval would make a
     /// bounded page cursor consume memory in proportion to history length.
     boundary: BTreeMap<(u64, String), String>,
+    regular: Option<FundingRateRange>,
+    special: Option<FundingRateRange>,
 }
 
 impl FundingPager {
@@ -56,7 +59,19 @@ impl FundingPager {
             evidence_hashes: vec![],
             next_start_ms: since_ms,
             boundary: BTreeMap::new(),
+            regular: None,
+            special: None,
         })
+    }
+
+    pub fn history(&self) -> FundingHistory {
+        FundingHistory {
+            since_ms: self.since_ms,
+            requested_end_ms: self.before_ms,
+            complete: self.complete,
+            regular: self.regular.clone(),
+            special: self.special.clone(),
+        }
     }
 
     pub fn request(&self) -> Result<WireRequest> {
@@ -86,9 +101,6 @@ impl FundingPager {
         let value: Value =
             serde_json::from_slice(&response.body).map_err(|_| "invalid funding history JSON")?;
         let rows = value.as_array().ok_or("missing funding history records")?;
-        if rows.is_empty() {
-            return Err("empty funding history page cannot prove completion".into());
-        }
         if rows.len() > 1000 {
             return Err("funding history page exceeds requested count".into());
         }
@@ -116,13 +128,9 @@ impl FundingPager {
                 return Err("unsupported funding rateType".into());
             }
             let funding_rate = row["fundingRate"].as_str().ok_or("missing fundingRate")?;
-            let funding_rate_value = funding_rate.parse::<f64>().map_err(|_| "invalid fundingRate")?;
-            if !funding_rate_value.is_finite() {
-                return Err("non-finite fundingRate".into());
-            }
+            let rate_atoms = mm_core::wide_atoms(funding_rate, 18)?;
             let mark_price = row["markPrice"].as_str().ok_or("missing funding markPrice")?;
-            let mark_price_value = mark_price.parse::<f64>().map_err(|_| "invalid funding markPrice")?;
-            if !mark_price_value.is_finite() || mark_price_value <= 0.0 {
+            if mm_core::wide_atoms(mark_price, 18)? <= 0 {
                 return Err("invalid funding markPrice".into());
             }
             let identity = (funding_time, rate_type.to_owned());
@@ -147,6 +155,23 @@ impl FundingPager {
                 continue;
             }
             page_identities.insert(identity, digest);
+            let range = if rate_type == "Regular" {
+                &mut next.regular
+            } else {
+                &mut next.special
+            };
+            match range {
+                Some(range) => {
+                    range.settlements = range.settlements.checked_add(1).ok_or("funding count overflow")?;
+                    range.minimum_rate_atoms = range.minimum_rate_atoms.min(rate_atoms);
+                    range.maximum_rate_atoms = range.maximum_rate_atoms.max(rate_atoms);
+                }
+                None => *range = Some(FundingRateRange {
+                    settlements: 1,
+                    minimum_rate_atoms: rate_atoms,
+                    maximum_rate_atoms: rate_atoms,
+                }),
+            }
             output.push(row.clone());
         }
 

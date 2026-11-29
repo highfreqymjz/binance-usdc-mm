@@ -16,6 +16,7 @@ pub enum Fact {
     /// Source identity for the batch; original bytes remain in the evidence WAL.
     PublicObservation(PublicObservation),
     FundingForecast(facts::FundingForecast),
+    FundingHistory(facts::FundingHistory),
     AuthorityObservation(AuthorityObservation),
     OfficialMark(facts::OfficialMark),
     ReferencePrice(facts::OfficialMark),

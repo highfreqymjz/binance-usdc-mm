@@ -13,6 +13,26 @@ pub struct FundingForecast {
     pub event_ms: u64,
     pub receive_ns: u64,
 }
+/// Descriptive evidence from one bounded venue funding history read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingHistory {
+    pub since_ms: u64,
+    pub requested_end_ms: u64,
+    pub complete: bool,
+    pub regular: Option<FundingRateRange>,
+    pub special: Option<FundingRateRange>,
+}
+
+/// Exact rates in 10^-18 units. Historical extrema do not bound future rates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingRateRange {
+    pub settlements: u64,
+    pub minimum_rate_atoms: i128,
+    pub maximum_rate_atoms: i128,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfficialMark {

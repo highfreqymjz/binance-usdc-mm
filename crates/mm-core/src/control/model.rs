@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 20;
+pub const MODEL_SCHEMA_VERSION: u32 = 21;
 
 /// Minimum resting age certified by the timed Post outcome.
 pub const TIMED_POST_MINIMUM_AGE_NS: u64 = 1_000_000;
@@ -476,6 +476,7 @@ impl CommandEffectCell {
 pub struct CommandFillShape {
     pub lots: i64,
     pub terminal: bool,
+    pub amended_generation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -692,14 +693,20 @@ impl ExecutionLaw {
                 {
                     return Err("invalid conditional command effect row".into());
                 }
-                let fill_quote = key.geometry.previous.or(key.geometry.requested)
-                    .ok_or("command effect lacks a fill quote")?;
                 if cell.settled_fills.windows(2).any(|pair| pair[0].shape >= pair[1].shape)
                     || cell.settled_fills.iter().any(|fill| {
                         let shape = fill.shape;
-                        shape.lots <= 0
-                            || shape.lots > fill_quote.remaining_lots
-                            || (!shape.terminal && shape.lots == fill_quote.remaining_lots)
+                        let quote = if shape.amended_generation && key.operation == CommandOperation::Amend {
+                            key.geometry.requested
+                        } else if !shape.amended_generation {
+                            key.geometry.previous.or(key.geometry.requested)
+                        } else {
+                            None
+                        };
+                        shape.lots <= 0 || quote.is_none_or(|quote| {
+                            shape.lots > quote.remaining_lots
+                                || (!shape.terminal && shape.lots == quote.remaining_lots)
+                        })
                             || fill.fee_rounding_scale > 18
                     })
                 {

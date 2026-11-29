@@ -37,11 +37,11 @@ impl Kind {
             .ok_or("missing service request costs")?
             .clone();
         if let Kind::QueryWeighted { weight } = self {
-            if weight == 0 {
-                return Err("zero endpoint request weight".into());
-            }
             for dimension in requests.budget.limits.keys() {
                 if dimension.starts_with("x-mbx-used-weight-") {
+                    if weight == 0 {
+                        continue;
+                    }
                     costs
                         .entry(dimension.clone())
                         .and_modify(|cost| *cost = (*cost).max(weight))

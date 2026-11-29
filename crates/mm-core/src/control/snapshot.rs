@@ -1,5 +1,5 @@
 //! Immutable operating evidence, prices of constraints and local continuation
-//! bounds. The publication carries no policy table or candidate decision.
+//! bounds, including the Learner-selected inventory reference policy.
 use super::interval::Interval;
 use super::inventory::{InventoryBoundary, InventoryValues, ReferenceQuote};
 use super::kernel::{KernelOrder, RestingAge};
@@ -176,21 +176,20 @@ impl LocalContinuation {
             && self.uncovered_command.is_some()
     }
 
-    pub(super) fn resting_order_value(
-        &self, order: &KernelOrder, minimum: i64, maximum: i64, remaining: Interval,
+    pub(super) fn existing_order_review_value(
+        &self, order: &KernelOrder, remaining: Interval,
+        elapsed_ns: std::ops::RangeInclusive<u64>,
     ) -> Result<(ValueVector, u64)> {
-        if minimum < 0 || maximum < minimum || maximum > order.remaining_lots {
-            return Err("invalid resting order residual range".into());
-        }
-        if maximum == 0 {
-            return Ok((ValueVector::zero(), u64::MAX));
-        }
         let age = match order.resting_age {
             RestingAge::Entry => 0,
             RestingAge::Confirmed(age) => age,
             RestingAge::Unknown => return Err("Unknown: order lacks a confirmed resting clock".into()),
         };
-        self.resting_order_value_at_ages(order, minimum, maximum, remaining, age..=age)
+        let youngest = age.checked_add(*elapsed_ns.start()).ok_or("review resting age overflow")?;
+        let oldest = age.checked_add(*elapsed_ns.end()).ok_or("review resting age overflow")?;
+        self.resting_order_value_at_ages(
+            order, order.remaining_lots, order.remaining_lots, remaining, youngest..=oldest,
+        )
     }
 
     pub(super) fn resting_order_value_at_ages(

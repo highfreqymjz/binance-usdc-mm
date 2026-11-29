@@ -18,6 +18,42 @@ use std::collections::{BTreeMap, VecDeque};
 const MAX_DIAGNOSTIC_EXPOSURES: usize = 4_096;
 const MAX_CALIBRATION_TRACKS_PER_LAW: usize = 4_096;
 
+// Integer counts remain exact even after they exceed the binary64 mantissa.
+fn count_interval(count: u64) -> Interval {
+    let rounded = count as f64;
+    let integer = rounded as u128;
+    Interval {
+        lower: if integer > u128::from(count) { rounded.next_down() } else { rounded },
+        upper: if integer < u128::from(count) { rounded.next_up() } else { rounded },
+    }
+}
+
+fn count_probability(exact: u64, possible: u64, samples: u64, radius: f64) -> mm_core::Result<Interval> {
+    if exact > possible || possible > samples || samples == 0 {
+        return Err("invalid conditional evidence counts".into());
+    }
+    Interval::new(count_interval(exact).lower, count_interval(possible).upper)?
+        .div_positive(count_interval(samples))?
+        .add(Interval::new(-radius, radius)?)?
+        .probability()
+}
+
+fn confidence_radius(samples: u64, prefix: Option<u64>, estimates: f64) -> f64 {
+    if samples == 0 || prefix == Some(0) {
+        return f64::INFINITY;
+    }
+    let log_inverse_weight = |count| {
+        let n = count_interval(count).upper;
+        (n.ln().next_up() + (n + 1.0).next_up().ln().next_up()).next_up()
+    };
+    let family = (4.0 * estimates).next_up();
+    let log = ((family / COVERAGE_MISSES).next_up().ln().next_up()
+        + log_inverse_weight(samples)).next_up();
+    let log = (log + prefix.map_or(0.0, log_inverse_weight)).next_up();
+    let denominator = (2.0 * count_interval(samples).lower).next_down();
+    (log / denominator).next_up().sqrt().next_up()
+}
+
 // Keep JSON object keys at the persistence boundary. Online observations
 // compare the structured service key directly, without allocating a string.
 mod calibration_tracks {
@@ -774,26 +810,20 @@ impl ServiceCheck {
         Self { samples: 0, positive: 0, unknown: 0, predicted_sum: Interval::point(0.0) }
     }
 
-    fn observe(&mut self, predicted: Interval, filled: Option<bool>) -> mm_core::Result<()> {
-        self.predicted_sum = self.predicted_sum.add(predicted)?;
+    fn observe(&mut self, predicted: Interval, filled: Option<bool>) {
         self.samples += 1;
         self.positive += u64::from(filled == Some(true));
         self.unknown += u64::from(filled.is_none());
-        Ok(())
+        self.predicted_sum = self.predicted_sum.add(predicted).unwrap_or(Interval {
+            lower: 0.0, upper: count_interval(self.samples).upper,
+        });
     }
 
     fn consistent(&self, training_samples: u64) -> bool {
-        let n = self.samples as f64;
-        let prefix = training_samples as f64;
         let checks = 6.0 * (2.0 * i64::BITS as f64 + 1.0) + i64::BITS as f64;
-        let log_weight = (4.0 * checks / COVERAGE_MISSES).ln()
-            + n.ln() + (n + 1.0).ln() + prefix.ln() + (prefix + 1.0).ln();
-        let radius = (log_weight / (2.0 * n)).sqrt();
-        let observed = Interval::new(self.positive as f64, (self.positive + self.unknown) as f64)
-            .and_then(|sum| sum.div_positive(Interval::point(n)))
-            .and_then(|mean| mean.add(Interval::new(-radius, radius)?))
-            .and_then(Interval::probability);
-        let predicted = self.predicted_sum.div_positive(Interval::point(n))
+        let radius = confidence_radius(self.samples, Some(training_samples), checks);
+        let observed = count_probability(self.positive, self.positive + self.unknown, self.samples, radius);
+        let predicted = self.predicted_sum.div_positive(count_interval(self.samples))
             .and_then(Interval::probability);
         matches!((observed, predicted), (Ok(observed), Ok(predicted))
             if observed.lower <= predicted.upper && predicted.lower <= observed.upper)
@@ -803,7 +833,7 @@ impl ServiceCheck {
         // These sums summarize the sequence of frozen prospective forecasts.
         // Each new scoring split starts fresh conditional checks.
         self.predicted_sum = self.predicted_sum.add(other.predicted_sum)
-            .unwrap_or(Interval { lower: 0.0, upper: (self.samples + other.samples) as f64 });
+            .unwrap_or(Interval { lower: 0.0, upper: count_interval(self.samples + other.samples).upper });
         self.samples += other.samples;
         self.positive += other.positive;
         self.unknown += other.unknown;
@@ -930,6 +960,9 @@ impl SufficientStatistics {
                 self.structural_unknown += u64::from(outcome.is_none());
             }
         }
+        if shared_service {
+            return;
+        }
         if let Some(outcome) = outcome {
             self.positive += u64::from(outcome.filled_lots > 0);
 
@@ -969,20 +1002,14 @@ impl SufficientStatistics {
         for (index, cell) in label.key.context.service_feature_cells().into_iter().enumerate() {
             let key = index as u16 * 256 + cell;
             let check = self.service_checks.entry(key).or_insert_with(ServiceCheck::new);
-            if check.observe(predicted, outcome.map(|outcome| outcome.filled_lots > 0)).is_err() {
-                // A broad sum preserves uncertainty if floating-point
-                // accumulation exceeds its representable range.
-                check.predicted_sum = Interval { lower: 0.0, upper: check.samples as f64 };
-            }
+            check.observe(predicted, outcome.map(|outcome| outcome.filled_lots > 0));
         }
         for ((minimum, _), &tail) in label.key.quantity_bands().into_iter().skip(1)
             .zip(&forecast.structural_fill_tails)
         {
             let Ok(predicted) = calibrate_hazard_tail(tail, rate) else { continue; };
             let check = self.service_tail_checks.entry(minimum).or_insert_with(ServiceCheck::new);
-            if check.observe(predicted, outcome.map(|outcome| outcome.filled_lots >= minimum)).is_err() {
-                check.predicted_sum = Interval { lower: 0.0, upper: check.samples as f64 };
-            }
+            check.observe(predicted, outcome.map(|outcome| outcome.filled_lots >= minimum));
         }
     }
 
@@ -1051,16 +1078,8 @@ impl SufficientStatistics {
         // Two tails and two splits for each quantity probability and Mark
         // numerator, plus price match and fill given price in this cell.
         let estimates = 3.0 * self.outcomes.len() as f64 + 2.0;
-        // The inverse weights telescope over positive sample counts. Each
-        // scoring series also spends its share indexed by its frozen prefix.
-        let log_inverse_weight = |count: u64| {
-            let n = count as f64;
-            n.ln() + (n + 1.0).ln()
-        };
-        let log = (4.0 * estimates / COVERAGE_MISSES).ln()
-            + log_inverse_weight(samples)
-            + frozen_training_samples.map_or(0.0, log_inverse_weight);
-        (log / (2.0 * samples as f64)).sqrt()
+        // Spend a summable weight over sample counts and frozen prefixes.
+        confidence_radius(samples, frozen_training_samples, estimates)
     }
 
     fn fill_rate_log_multiplier(&self, frozen_training_samples: u64) -> Option<Interval> {
@@ -1072,14 +1091,10 @@ impl SufficientStatistics {
         {
             return None;
         }
-        let n = Interval::point(samples as f64);
+        let n = count_interval(samples);
         let radius = self.calibration_radius(samples, (frozen_training_samples > 0).then_some(frozen_training_samples));
-        let observed = Interval::new(
-            self.structural_positive as f64,
-            (self.structural_positive + self.structural_unknown) as f64,
-        ).ok()?.div_positive(n).ok()?;
-        let target = observed.add(Interval::new(-radius, radius).ok()?).ok()?
-            .probability().ok()?;
+        let target = count_probability(self.structural_positive,
+            self.structural_positive + self.structural_unknown, samples, radius).ok()?;
         // Either endpoint at the probability boundary leaves an unbounded
         // log-rate confidence set. Finite publication then awaits evidence.
         if target.lower <= 0.0 || target.upper >= 1.0 {
@@ -1088,7 +1103,7 @@ impl SufficientStatistics {
         let mean_probability = |log_multiplier: f64| -> Option<Interval> {
             let total = self.structural_hazard_buckets.values()
                 .try_fold(Interval::point(0.0), |sum, bucket| {
-                    sum.add(bucket.probability(log_multiplier)?.scale(bucket.samples as f64)?)
+                    sum.add(bucket.probability(log_multiplier)?.mul(count_interval(bucket.samples))?)
                 }).ok()?;
             total.div_positive(n).ok()?.probability().ok()
         };
@@ -1156,12 +1171,9 @@ impl SufficientStatistics {
         let possible = statistics.possible.saturating_add(censored_from_lower_bands);
         let marks = statistics.marks.saturating_sub(censored_in_band.marks);
         let mark_sum = statistics.mark_sum - censored_in_band.mark_sum;
-        let n = self.samples as f64;
+        let n = count_interval(self.samples);
         let radius = self.calibration_radius(self.samples, frozen_training_samples);
-        let probability = Interval {
-            lower: (exact as f64 / n - radius).next_down().max(0.0),
-            upper: (possible as f64 / n + radius).next_up().min(1.0),
-        };
+        let probability = count_probability(exact, possible, self.samples, radius)?;
         let mark = if probability.lower == 0.0 {
             support
         } else {
@@ -1171,9 +1183,9 @@ impl SufficientStatistics {
             // An unobserved product can be zero (a different fill amount)
             // or the Mark move at the corresponding fill amount.
             let sum = Interval::point(mark_sum)
-                .add(product_support.scale(missing as f64)?)?;
+                .add(product_support.mul(count_interval(missing))?)?;
             let spread = product_support.width() * radius;
-            let numerator = sum.scale(1.0 / n)?.add(Interval::new(-spread, spread)?)?;
+            let numerator = sum.div_positive(n)?.add(Interval::new(-spread, spread)?)?;
             numerator.div_positive(probability)?.clamp(support.lower, support.upper)?
         };
         Ok((probability, mark))
@@ -1183,7 +1195,6 @@ impl SufficientStatistics {
         if self.price_matches == 0 {
             return None;
         }
-        let n = self.price_matches as f64;
         // Each censored same-price print increments possible for every
         // positive lot count. Count that uncertainty once.
         let one_lot = self.outcomes.get(1)?;
@@ -1192,10 +1203,7 @@ impl SufficientStatistics {
             return None;
         }
         let radius = self.calibration_radius(self.price_matches, frozen_training_samples);
-        Some(Interval {
-            lower: (self.positive as f64 / n - radius).next_down().max(0.0),
-            upper: (possible as f64 / n + radius).next_up().min(1.0),
-        })
+        count_probability(self.positive, possible, self.price_matches, radius).ok()
     }
 
     fn fill_tail(
@@ -1224,12 +1232,8 @@ impl SufficientStatistics {
         if possible > self.samples || self.samples == 0 {
             return None;
         }
-        let n = self.samples as f64;
         let margin = self.calibration_radius(self.samples, frozen_training_samples);
-        Some(Interval {
-            lower: (exact as f64 / n - margin).next_down().max(0.0),
-            upper: (possible as f64 / n + margin).next_up().min(1.0),
-        })
+        count_probability(exact, possible, self.samples, margin).ok()
     }
 
     fn merge(&mut self, other: &Self) {
@@ -1301,16 +1305,17 @@ impl CalibrationTrack {
     fn new(label: &PendingLabel, shared_service: bool) -> Self {
         let mut context = label.key.context;
         context.quote.remaining_lots = 1;
+        let key = if shared_service { label.key.service_key() } else { label.key };
         Self {
-            key: label.key,
+            key,
             shared_service,
             conditional_context: Some(context),
             frozen_service_rate: None,
             service_fit_samples: 0,
             regime: label.origin.regime,
             mark_support: label.origin.mark_support,
-            training: SufficientStatistics::new(label.key),
-            scoring: SufficientStatistics::new(label.key),
+            training: SufficientStatistics::new(key),
+            scoring: SufficientStatistics::new(key),
             published: None,
         }
     }
@@ -1343,7 +1348,7 @@ impl CalibrationTrack {
         if previous.is_some_and(|cut| cut.sequence >= label.origin.through.sequence) {
             return;
         }
-        if label.key.context.quote.remaining_lots > self.key.context.quote.remaining_lots {
+        if !self.shared_service && label.key.context.quote.remaining_lots > self.key.context.quote.remaining_lots {
             let previous = self.key;
             self.key.context.quote.remaining_lots = label.key.context.quote.remaining_lots;
             self.training.extend_support(previous, self.key);
@@ -1428,13 +1433,12 @@ impl CalibrationTrack {
             });
         }
         let price_bounds = |statistics: &SufficientStatistics, training_samples| {
-            let n = statistics.samples as f64;
-            let mean = statistics.price_matches as f64 / n;
             let margin = statistics.calibration_radius(statistics.samples, training_samples);
-            Interval { lower: (mean - margin).next_down().max(0.0), upper: (mean + margin).next_up().min(1.0) }
+            count_probability(statistics.price_matches, statistics.price_matches,
+                statistics.samples, margin).ok()
         };
-        let trained_price = price_bounds(training, None);
-        let scored_price = price_bounds(scored, frozen_training_samples);
+        let trained_price = price_bounds(training, None)?;
+        let scored_price = price_bounds(scored, frozen_training_samples)?;
         if trained_price.upper < scored_price.lower || scored_price.upper < trained_price.lower {
             return None;
         }

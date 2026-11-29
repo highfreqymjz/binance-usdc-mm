@@ -415,8 +415,8 @@ pub(crate) fn command_inventory_state(
                 }
                 CommandEffect::Rejected => {
                     let successor = previous.ok_or("Unknown: rejected command lacks prior order")?;
-                    let (value, _) = continuation.resting_order_value(
-                        successor, 0, successor.remaining_lots, remaining,
+                    let (value, _) = continuation.existing_order_review_value(
+                        successor, remaining, key.start_ns..=key.end_ns,
                     )?;
                     (0, 0, all_prices, value)
                 }
@@ -427,35 +427,43 @@ pub(crate) fn command_inventory_state(
                     return Err("Unknown: unresolved command lacks a joint review successor".into());
                 }
                 CommandEffect::SettledFill(fill) => {
+                    let fill_order = if fill.shape.amended_generation {
+                        requested.ok_or("settled amendment lacks a requested order")?
+                    } else {
+                        order
+                    };
                     let fee_rate = fill.maker_fee_millibp as f64 / crate::contracts::FEE_RATE_DENOMINATOR as f64;
                     if fee_rate != input.maker_fee_rate || fill.fee_rounding_scale != fee_rounding_scale {
                         return Err("Unknown: reference command fill fee differs from the current schedule".into());
                     }
-                    if fill.shape.lots <= 0 || fill.shape.lots > order.remaining_lots
-                        || (!fill.shape.terminal && fill.shape.lots == order.remaining_lots)
+                    if fill_order.side != order.side
+                        || fill.shape.lots <= 0 || fill.shape.lots > fill_order.remaining_lots
+                        || (!fill.shape.terminal && fill.shape.lots == fill_order.remaining_lots)
                     {
                         return Err("invalid settled reference command fill quantity".into());
                     }
                     let continuation_value = if fill.shape.terminal {
                         ValueVector::zero()
                     } else {
-                        let mut residual = order.clone();
+                        let mut residual = fill_order.clone();
                         residual.remaining_lots = residual.remaining_lots
                             .checked_sub(fill.shape.lots)
                             .ok_or("settled reference fill exceeds order quantity")?;
-                        let (value, _) = if command.operation == super::model::CommandOperation::Post {
+                        let (value, _) = if command.operation == super::model::CommandOperation::Post
+                            || fill.shape.amended_generation
+                        {
                             continuation.resting_order_value_at_ages(
                                 &residual, residual.remaining_lots, residual.remaining_lots, remaining,
                                 0..=key.end_ns,
                             )?
                         } else {
-                            continuation.resting_order_value(
-                                &residual, 0, residual.remaining_lots, remaining,
+                            continuation.existing_order_review_value(
+                                &residual, remaining, key.start_ns..=key.end_ns,
                             )?
                         };
                         value
                     };
-                    (fill.shape.lots, fill.shape.lots, Interval::point(order.price_ticks as f64), continuation_value)
+                    (fill.shape.lots, fill.shape.lots, Interval::point(fill_order.price_ticks as f64), continuation_value)
                 }
             };
             if minimum < 0 || minimum > maximum {

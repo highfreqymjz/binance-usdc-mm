@@ -735,7 +735,9 @@ impl Recovery {
                             .map_err(|e| e.to_string())?
                             .as_bytes(),
                         ),
-                        facts: vec![],
+                        facts: vec![mm_core::input::Fact::FundingHistory(
+                            self.funding_pager.as_ref().ok_or("missing recovery funding pager")?.history(),
+                        )],
                     })))?;
                 }
                 if let Some(strategy_until) = strategy_valid_until_ns {

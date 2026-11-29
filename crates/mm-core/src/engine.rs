@@ -855,6 +855,8 @@ pub struct State {
     pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
     #[serde(deserialize_with = "required_option")]
     pub funding_forecast: Option<crate::facts::FundingForecast>,
+    #[serde(deserialize_with = "required_option")]
+    pub funding_history: Option<crate::facts::FundingHistory>,
     pub authority_sources: BTreeMap<String, crate::input::AuthorityObservation>,
     pub authority_faults: BTreeMap<String, String>,
     #[serde(deserialize_with = "required_option")]
@@ -1243,6 +1245,7 @@ impl State {
             source_epochs: BTreeMap::new(),
             public_sources: BTreeMap::new(),
             funding_forecast: None,
+            funding_history: None,
             authority_sources: BTreeMap::new(),
             authority_faults: BTreeMap::new(),
             official_mark: None,
@@ -4846,6 +4849,20 @@ impl State {
                             Event::AuthorityObservation(value.clone())
                         }
                         Fact::FundingForecast(value) => Event::FundingForecast(value.clone()),
+                        Fact::FundingHistory(value) => {
+                            if frame.source != "recovery/history"
+                                || frame.facts.len() != 1
+                                || value.requested_end_ms != frame.sequence
+                                || value.since_ms > value.requested_end_ms
+                                || [&value.regular, &value.special].into_iter().flatten().any(|range| {
+                                    range.settlements == 0 || range.minimum_rate_atoms > range.maximum_rate_atoms
+                                })
+                            {
+                                return Err("invalid funding history recovery evidence".into());
+                            }
+                            self.funding_history = Some(value.clone());
+                            continue;
+                        }
                         Fact::ReferencePrice(price) => Event::ReferencePrice(price.clone()),
                         Fact::OfficialMark(mark) => {
                             if mark.receive_ns != frame.receive_ns {
