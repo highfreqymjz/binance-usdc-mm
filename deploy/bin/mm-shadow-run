@@ -84,7 +84,7 @@ if [[ -e $core ]]; then
 fi
 
 # Shadow receives no signing credentials even if an environment file is reused.
-unset BINANCE_API_KEY BINANCE_API_SECRET BINANCE_DEMO_API_KEY BINANCE_DEMO_API_SECRET
+unset BINANCE_API_KEY BINANCE_API_SECRET
 report=$dir/report.json
 set +e
 "$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \

@@ -19,10 +19,10 @@ case $instance in
 esac
 : "${VENUE:?VENUE is not set (EnvironmentFile /etc/mm/$instance.env)}"
 : "${SYMBOL:?SYMBOL is not set (EnvironmentFile /etc/mm/$instance.env)}"
-case ${ENVIRONMENT:-} in
-  live | demo) ;;
-  *) echo "execution requires ENVIRONMENT=live or ENVIRONMENT=demo" >&2; exit 78 ;;
-esac
+if [[ ${ENVIRONMENT:-} != live ]]; then
+  echo "execution requires ENVIRONMENT=live" >&2
+  exit 78
+fi
 root=${MM_STATE_ROOT:-/var/lib/mm}
 bin=${MM_BIN:-/opt/mm/current/bin/exchange-connectors}
 seconds=${MM_WATCHDOG_SECONDS:-}

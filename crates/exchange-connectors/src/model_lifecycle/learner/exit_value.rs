@@ -1,0 +1,349 @@
+//! Conditional liquidity adjustment for inventory carried at the local cut.
+use super::*;
+use mm_core::control::{
+    reward::ValueVector,
+    terminal::{TerminalExitOutcome, TerminalExitRow, TerminalExitScope, TerminalRemainder},
+};
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct ExitLearning {
+    open: Option<ExitEpisode>,
+    recent: VecDeque<ExitEpisode>,
+    evicted_at_ns: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExitEpisode {
+    started_ns: u64,
+    ended_ns: u64,
+    position: i64,
+    market: Option<String>,
+    exit_policy: Option<String>,
+    rule_version: Option<u64>,
+    depth: Option<mm_core::engine::TerminalDisposalDepth>,
+    opening_wealth: Option<i128>,
+    adjustment: Option<ValueVector>,
+    cost: ValueVector,
+    interrupted: bool,
+}
+
+impl ExitLearning {
+    pub(super) fn observe(&mut self, before: &State, after: &State, event: &Event) {
+        use mm_core::joint::control::Action;
+        let attempt = match event {
+            Event::Attempt { command_id, .. } => {
+                after.commands.get(command_id).map(|i| &i.command.action)
+            }
+            _ => None,
+        };
+        if self.open.is_none() && matches!(attempt, Some(Action::Reduce { .. })) {
+            let depth = attempt
+                .and_then(|action| {
+                    before
+                        .terminal_reduction_depth_at(
+                            action,
+                            after.clock_ns,
+                            before
+                                .config
+                                .price_band_gate
+                                .maximum_mark_age_ms
+                                .checked_mul(1_000_000)?,
+                        )
+                        .ok()
+                })
+                .map(|(d, _)| d);
+            self.open = Some(ExitEpisode {
+                started_ns: after.clock_ns,
+                ended_ns: after.clock_ns,
+                position: before.ledger.position,
+                market: before
+                    .model
+                    .as_ref()
+                    .map(|m| m.market.parameters_sha256.clone()),
+                exit_policy: before.config.mandate.exit_policy.clone(),
+                rule_version: Some(before.config.contract.identity.rules_version),
+                opening_wealth: TerminalDisposalObservation::observed_wealth(
+                    before,
+                    before.position_confirmed,
+                    before.official_mark.as_ref(),
+                ),
+                depth,
+                adjustment: None,
+                cost: ValueVector::zero(),
+                interrupted: before.active_orders().any(|(id, _)| !matches!(event, Event::Attempt { command_id, .. } if id == command_id))
+                    || before.pending_commands().any(|(id, _)| !matches!(event, Event::Attempt { command_id, .. } if id == *command_id))
+                    || before.unsettled_terminal_reports().next().is_some(),
+            });
+        }
+        let Some(sample) = self.open.as_mut() else {
+            return;
+        };
+        let dt = after.clock_ns.saturating_sub(before.clock_ns);
+        sample.interrupted |= sample.exit_policy.is_none()
+            || sample.exit_policy != after.config.mandate.exit_policy
+            || sample.rule_version != Some(after.config.contract.identity.rules_version)
+            || before.ledger.new_cash_ids(&after.ledger).any(mm_core::input::is_funding_cash_identity)
+            || before.funding_forecast.as_ref().zip(after.funding_forecast.as_ref())
+                .is_some_and(|(a,b)| a.next_funding_ms != b.next_funding_ms)
+            || after.clock_ns < before.clock_ns
+            || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || attempt.is_some_and(|a| !matches!(a, Action::Reduce { .. }))
+            || before.ledger.position.unsigned_abs() < after.ledger.position.unsigned_abs()
+            || (after.ledger.position != 0
+                && after.ledger.position.signum() != sample.position.signum());
+        let update = (|| -> Result<()> {
+            let contract = &before.config.contract;
+            let scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
+            if before.ledger.position != 0 {
+                let mark = before
+                    .official_mark
+                    .as_ref()
+                    .ok_or("missing opening Mark")?;
+                let next = after.official_mark.as_ref().ok_or("missing closing Mark")?;
+                let maximum = before
+                    .config
+                    .price_band_gate
+                    .maximum_mark_age_ms
+                    .saturating_mul(1_000_000);
+                if before
+                    .clock_ns
+                    .checked_sub(mark.receive_ns)
+                    .is_none_or(|age| age > maximum)
+                    || after
+                        .clock_ns
+                        .checked_sub(next.receive_ns)
+                        .is_none_or(|age| age > maximum)
+                {
+                    return Err("stale exit Mark".into());
+                }
+                let quantity = before
+                    .ledger
+                    .position
+                    .checked_abs()
+                    .ok_or("exit position overflow")?;
+                let opening = contract.notional(mark.price_atoms, quantity)?;
+                let change = contract
+                    .notional(next.price_atoms, quantity)?
+                    .checked_sub(opening)
+                    .ok_or("exit risk overflow")?;
+                let movement = Interval::from_integer(change).div_positive(scale)?;
+                sample.cost.running_risk = sample
+                    .cost
+                    .running_risk
+                    .add(movement.mul(movement)?.max(Interval::point(0.0)))?;
+                let margin = Interval::from_integer(contract.required_margin(opening)?)
+                    .div_positive(scale)?;
+                sample.cost.resources[CAPITAL_SECONDS] = sample.cost.resources[CAPITAL_SECONDS]
+                    .add(
+                        margin.mul(
+                            Interval::from_integer(i128::from(dt))
+                                .div_positive(Interval::point(1e9))?,
+                        )?,
+                    )?;
+            }
+            if attempt.is_some() {
+                sample.cost.resources[REQUESTS] =
+                    sample.cost.resources[REQUESTS].add(Interval::point(1.0))?;
+            }
+            Ok(())
+        })();
+        sample.interrupted |= update.is_err();
+        if !after.session_settled() || !after.position_confirmed || after.ledger.missing_fees() != 0
+        {
+            return;
+        }
+        let Some(mut sample) = self.open.take() else {
+            return;
+        };
+        sample.ended_ns = after.clock_ns;
+        sample.adjustment = (|| {
+            if sample.interrupted {
+                return None;
+            }
+            let cash = after
+                .ledger
+                .exact_trading_cash_ratio(after.config.contract.money_decimals)
+                .ok()?
+                .0;
+            let realized = Interval::from_integer(cash.checked_sub(sample.opening_wealth?)?)
+                .div_positive(Interval::point(1e18))
+                .ok()?;
+            let mut value = sample.cost.clone();
+            value.profit = realized
+                .sub(sample.depth.as_ref()?.marked_wealth_change)
+                .ok()?;
+            Some(value)
+        })();
+        if self.recent.len() >= 8192 {
+            self.evicted_at_ns = self.recent.pop_front().map(|s| s.started_ns);
+        }
+        self.recent.push_back(sample);
+    }
+
+    pub(super) fn rows(
+        &self,
+        state: &State,
+        model: &Model,
+        through: &Watermark,
+        end: u64,
+        mandate: &OperatingAuthorization,
+    ) -> Result<(TerminalExitScope, Vec<TerminalExitRow>)> {
+        let (lattice, _) = state.funded_continuation_domain(state.clock_ns, model.support.maximum_inventory_lots)?;
+        let opening_mark = state.official_mark_support_money_per_lot(model)?;
+        let start = state
+            .clock_ns
+            .saturating_sub((mandate.evidence_window_seconds * 1e9) as u64);
+        if self.evicted_at_ns.is_some_and(|ns| ns >= start) {
+            return Err("exit evidence window truncated".into());
+        }
+        let cutoff = state
+            .config
+            .mandate
+            .disposal_cutoff_ns
+            .ok_or("missing authorized exit cutoff")?;
+        let count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
+            .map_err(|_| "exit inventory lattice exceeds address space")?;
+        let bytes = count
+            .checked_mul(
+                std::mem::size_of::<TerminalExitRow>() + std::mem::size_of::<TerminalExitOutcome>(),
+            )
+            .ok_or("exit valuation allocation overflow")?;
+        super::super::resource_pressure::check_solver_memory(bytes)?;
+        let comparable = |sample: &ExitEpisode| {
+            sample.started_ns >= start && sample.exit_policy == state.config.mandate.exit_policy
+                && sample.rule_version == Some(state.config.contract.identity.rules_version)
+                && sample.market.as_ref() == Some(&model.market.parameters_sha256)
+        };
+        let mut by_position = BTreeMap::<i64, Vec<&ExitEpisode>>::new();
+        for sample in self.recent.iter().filter(|sample| comparable(sample)) {
+            by_position.entry(sample.position).or_default().push(sample);
+        }
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count)
+            .map_err(|_| "exit lattice allocation refused")?;
+        for lots in lattice {
+            let zero = Interval::point(0.0);
+            let remainder = if lots == 0 {
+                TerminalRemainder::SettledFlat
+            } else {
+                let depth =
+                    state.reference_exit_depth(lots, model.support.maximum_market_age_ns)?;
+                let matches = |sample: &ExitEpisode| {
+                    sample.position == depth.opening_position_atoms
+                        && comparable(sample)
+                };
+                if self.open.as_ref().is_some_and(matches) {
+                    return Err("unresolved comparable exit trajectory".into());
+                }
+                let mut observations = Vec::new();
+                for sample in by_position
+                    .get(&depth.opening_position_atoms)
+                    .into_iter()
+                    .flatten()
+                {
+                    let prior = sample.depth.as_ref().ok_or("censored pre-attempt depth")?;
+                    let same_kind = matches!((&prior.action, &depth.action),
+                        (mm_core::joint::control::Action::Reduce { limit: a, lots: aq, .. },
+                         mm_core::joint::control::Action::Reduce { limit: b, lots: bq, .. })
+                        if a.is_some() == b.is_some() && aq == bq);
+                    if !same_kind
+                        || prior.displayed_fill_atoms != depth.displayed_fill_atoms
+                        || prior.fee_schedule_sha256 != depth.fee_schedule_sha256
+                    {
+                        continue;
+                    }
+                    if sample.ended_ns.saturating_sub(sample.started_ns)
+                        > cutoff.saturating_sub(end)
+                    {
+                        return Err("exit trajectory exceeds authorized disposal time".into());
+                    }
+                    observations.push(
+                        sample
+                            .adjustment
+                            .as_ref()
+                            .ok_or("censored comparable exit trajectory")?,
+                    );
+                }
+                let mut value = scored_exit_value(&observations, mandate.minimum_window_fills)?;
+                value.profit = value.profit.add(depth.marked_wealth_change)?;
+                TerminalRemainder::Outstanding(Some(value))
+            };
+            rows.push(TerminalExitRow {
+                inventory_lots: lots,
+                opening_mark_money_per_lot: opening_mark,
+                outcomes: vec![TerminalExitOutcome {
+                    probability: Interval::point(1.0),
+                    net_fill_lots: (0, 0),
+                    closing_mark_money_per_lot: opening_mark,
+                    mark_change_money_per_lot: zero,
+                    gross_trade_cash: zero,
+                    fees: zero,
+                    funding: zero,
+                    other_trading_cash: zero,
+                    operating_costs: zero,
+                    maker_notional: zero,
+                    running_risk: zero,
+                    requests: zero,
+                    capital_seconds: zero,
+                    remainder,
+                }],
+            });
+        }
+        Ok((
+            TerminalExitScope {
+                through: through.clone(),
+                model_sha256: model.sha256()?,
+                authorization_sha256: fingerprint(&state.config.mandate)?,
+                operating_end_ns: end,
+                disposal_cutoff_ns: cutoff,
+                conditional_exit_law_sha256: fingerprint(&(
+                    "local-retained-inventory-exit-v1",
+                    through,
+                    end,
+                    &rows,
+                ))?,
+            },
+            rows,
+        ))
+    }
+}
+
+/// Split by time, fit each component on the earlier half, then calibrate its
+/// prediction interval from absolute out-of-sample errors at matching geometry.
+fn scored_exit_value(values: &[&ValueVector], minimum: u64) -> Result<ValueVector> {
+    let (train, score) = values.split_at(values.len() / 2);
+    let rank = ((score.len() + 1) * 95).div_ceil(100);
+    if train.len() < usize::try_from(minimum).unwrap_or(usize::MAX).max(2) || rank > score.len() {
+        return Err("insufficient forward exit calibration".into());
+    }
+    let component = |get: fn(&ValueVector) -> Interval, positive: bool| -> Result<Interval> {
+        let mut mean = Interval::point(0.0);
+        for value in train {
+            mean = mean.add(get(value))?;
+        }
+        mean = mean.div_positive(Interval::from_integer(train.len() as i128))?;
+        let mut errors = score
+            .iter()
+            .map(|v| {
+                let gap = get(v).sub(mean)?;
+                Ok(gap.lower.abs().max(gap.upper.abs()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        errors.sort_by(f64::total_cmp);
+        let interval = mean.add(Interval::new(-errors[rank - 1], errors[rank - 1])?)?;
+        if positive {
+            Ok(interval.max(Interval::point(0.0)))
+        } else {
+            Ok(interval)
+        }
+    };
+    Ok(ValueVector {
+        maker_notional: Interval::point(0.0),
+        profit: component(|v| v.profit, false)?,
+        running_risk: component(|v| v.running_risk, true)?,
+        resources: [
+            component(|v| v.resources[REQUESTS], true)?,
+            component(|v| v.resources[CAPITAL_SECONDS], true)?,
+        ],
+    })
+}

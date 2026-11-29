@@ -31,7 +31,7 @@ use std::{
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 126;
+pub const STATE_VERSION: u32 = 127;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -909,6 +909,27 @@ pub struct VenueSweep {
     pub algo_checked_ns: Option<u64>,
 }
 #[derive(Debug, Clone, Default)]
+struct OrderIndexes {
+    active: imbl::OrdSet<u64>,
+    terminal_pending: imbl::OrdSet<u64>,
+}
+
+impl OrderIndexes {
+    fn update(&mut self, id: u64, order: Option<&ManagedOrder>) {
+        if order.is_some_and(|managed| !managed.order.terminal) {
+            self.active.insert(id);
+        } else {
+            self.active.remove(&id);
+        }
+        if order.is_some_and(|managed| managed.order.terminal && managed.order.pending != Pending::None) {
+            self.terminal_pending.insert(id);
+        } else {
+            self.terminal_pending.remove(&id);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct PendingCommandIndex {
     ids: imbl::OrdSet<u64>,
     by_order: imbl::OrdMap<u64, imbl::OrdSet<u64>>,
@@ -985,6 +1006,30 @@ impl OwnDisplayedIndex {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityWatermarks {
+    command: u64,
+    order: u64,
+}
+
+impl IdentityWatermarks {
+    fn note(&mut self, command: &Command) {
+        self.command = self.command.max(command.id);
+        if let Some(id) = Self::new_order(command) {
+            self.order = self.order.max(id);
+        }
+    }
+
+    fn new_order(command: &Command) -> Option<u64> {
+        match &command.action {
+            Action::Post { key, .. } => Some(key.id),
+            Action::Reduce { .. } => Some(command.id),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -1027,13 +1072,15 @@ pub struct State {
     pub book: crate::facts::Book,
     pub orders: imbl::OrdMap<u64, ManagedOrder>,
     #[serde(skip)]
-    active_order_ids: OnceLock<imbl::OrdSet<u64>>,
+    order_indexes: OnceLock<OrderIndexes>,
     #[serde(skip)]
     own_displayed: OnceLock<Result<OwnDisplayedIndex>>,
     pub terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     #[serde(skip)]
     unsettled_terminal_ids: OnceLock<imbl::OrdSet<u64>>,
     pub commands: imbl::OrdMap<u64, Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity_watermarks: Option<IdentityWatermarks>,
     /// Derived from the durable command table. A decoded checkpoint rebuilds it once.
     #[serde(skip)]
     pending_command_index: OnceLock<PendingCommandIndex>,
@@ -1426,11 +1473,12 @@ impl State {
             ledger,
             book,
             orders: imbl::OrdMap::new(),
-            active_order_ids: OnceLock::from(imbl::OrdSet::new()),
+            order_indexes: OnceLock::from(OrderIndexes::default()),
             own_displayed: OnceLock::from(Ok(OwnDisplayedIndex::default())),
             terminal_reports: imbl::OrdMap::new(),
             unsettled_terminal_ids: OnceLock::from(imbl::OrdSet::new()),
             commands: imbl::OrdMap::new(),
+            identity_watermarks: Some(IdentityWatermarks::default()),
             pending_command_index: OnceLock::from(PendingCommandIndex::default()),
             health: None,
             system_health: None,
@@ -1826,6 +1874,11 @@ impl State {
         Ok(obligations)
     }
 
+    pub fn executable_order_quantity(&self) -> Result<i64> {
+        let (low, high) = self.reachable_inventory_from(&self.execution_obligations()?)?;
+        high.checked_sub(low).ok_or_else(|| "joint order quantity overflow".into())
+    }
+
     fn reachable_inventory_from(&self, obligations: &BTreeMap<u64, OwnDisplay>) -> Result<(i64, i64)> {
         let mut buy = 0i128;
         let mut sell = 0i128;
@@ -1853,6 +1906,24 @@ impl State {
         self.inventory_lattice_from(
             now_ns, maximum_inventory_lots, maximum_gross_lots, account.reachable, account.margin,
         )
+    }
+
+    /// Use the reconciled funded lattice and all executable obligations to size the
+    /// local path domain. This is evidence for valuation, never a new allocation.
+    pub fn funded_continuation_domain(&self, now_ns: u64, model_limit: i64)
+        -> Result<(std::ops::RangeInclusive<i64>, u32)> {
+        let supported = u32::try_from(model_limit.min(i64::from(u32::MAX)))
+            .map_err(|_| "invalid inventory support")?;
+        let lattice = self.inventory_lattice(now_ns, model_limit, supported)?;
+        let inventory = lattice.start().unsigned_abs().max(lattice.end().unsigned_abs());
+        let lot = self.config.contract.units().lot;
+        let outstanding = self.executable_order_quantity()?;
+        if lot <= 0 || outstanding < 0 || outstanding % lot != 0 {
+            return Err("order portfolio is outside the funded lot lattice".into());
+        }
+        let gross = inventory.checked_add((outstanding / lot) as u64)
+            .ok_or("funded gross support overflow")?.min(u64::from(supported));
+        Ok((lattice, gross as u32))
     }
 
     fn inventory_lattice_from(
@@ -1938,11 +2009,25 @@ impl State {
     pub fn terminal_reduction_depth_at(
         &self, action: &Action, now_ns: u64, maximum_age_ns: u64,
     ) -> Result<(TerminalDisposalDepth, Option<TerminalSweepEvidence>)> {
+        self.reduction_depth_for_position(action, now_ns, maximum_age_ns, self.ledger.position)
+    }
+
+    /// Mark a reference inventory with the same venue order rules as protection.
+    /// The inventory reference starts with no working orders.
+    pub fn reference_exit_depth(&self, lots: i64, maximum_age_ns: u64) -> Result<TerminalDisposalDepth> {
+        let position = lots.checked_mul(self.config.contract.units().lot).ok_or("reference inventory overflow")?;
+        let (action, _) = self.reduce_for_available(self.clock_ns, -position.signum() as i8,
+            position.checked_abs().ok_or("reference inventory overflow")?).map_err(str::to_owned)?;
+        self.reduction_depth_for_position(&action, self.clock_ns, maximum_age_ns, position).map(|(depth, _)| depth)
+    }
+
+    fn reduction_depth_for_position(&self, action: &Action, now_ns: u64, maximum_age_ns: u64,
+        position: i64) -> Result<(TerminalDisposalDepth, Option<TerminalSweepEvidence>)> {
         use crate::control::interval::Interval;
         let Action::Reduce { side, lots, limit } = action else {
             return Err("terminal depth action is not a reduction".into());
         };
-        if now_ns < self.clock_ns || i64::from(*side) != -self.ledger.position.signum() || *lots <= 0 {
+        if now_ns < self.clock_ns || i64::from(*side) != -position.signum() || *lots <= 0 {
             return Err("Unknown: terminal depth request does not reduce the pre-attempt position".into());
         }
         let mark = self.official_mark.as_ref().ok_or("Unknown: terminal depth lacks Official Mark")?;
@@ -1957,7 +2042,7 @@ impl State {
             .ok_or("Unknown: terminal depth lacks an eligible signed fee schedule")?;
         fees.validate()?;
         let quantity = lots.checked_mul(contract.units().lot).ok_or("terminal depth quantity overflow")?;
-        if quantity.unsigned_abs() > self.ledger.position.unsigned_abs() {
+        if quantity.unsigned_abs() > position.unsigned_abs() {
             return Err("Unknown: terminal depth request exceeds the pre-attempt position".into());
         }
         let limit_atoms = limit.map(|price| price.checked_mul(contract.units().tick)
@@ -1992,14 +2077,14 @@ impl State {
         let edge = marked.checked_sub(notional)
             .and_then(|value| value.checked_mul(i128::from(*side)))
             .ok_or("terminal depth marked wealth overflow")?;
-        let remaining = self.ledger.position.checked_add(i64::from(*side).checked_mul(sweep.filled)
+        let remaining = position.checked_add(i64::from(*side).checked_mul(sweep.filled)
             .ok_or("terminal depth fill overflow")?).ok_or("terminal depth residual position overflow")?;
         Ok((TerminalDisposalDepth {
             book_epoch: self.book.epoch, book_sequence: self.book.sequence,
             book_receive_ns: self.book.receive_ns, mark_receive_ns: mark.receive_ns,
             mark_price_atoms: mark.price_atoms,
             fee_schedule_sha256: crate::joint::controller::fingerprint(fees)?, action: action.clone(),
-            opening_position_atoms: self.ledger.position, displayed_fill_atoms: sweep.filled,
+            opening_position_atoms: position, displayed_fill_atoms: sweep.filled,
             remaining_position_atoms: remaining, unfilled_request_atoms: quantity - sweep.filled,
             fees: fee,
             cash_change: gross.mul(Interval::point(-f64::from(*side)))?.sub(fee)?,
@@ -2013,6 +2098,7 @@ impl State {
     pub fn local_continuation_from_facts(
         &self, model: &Model, now_ns: u64, through: &crate::control::model::Watermark,
         inputs: crate::control::snapshot::ContinuationInputs<'_>,
+        started: std::time::Instant,
         check_solver_resources: fn(usize) -> Result<()>,
     ) -> Result<crate::control::snapshot::LocalContinuation> {
         use crate::control::{
@@ -2026,10 +2112,16 @@ impl State {
         if now_ns != self.clock_ns || !model.evidence_covered_by(through) {
             return Err("Unknown: continuation must start at the committed account and model evidence cut".into());
         }
-        let maximum_gross_lots = u32::try_from(model.support.maximum_inventory_lots)
-            .map_err(|_| "Unknown: inventory support exceeds continuation gross representation")?;
-        let lattice = self.inventory_lattice(now_ns, model.support.maximum_inventory_lots, maximum_gross_lots)?;
-        let end = model.expires_ns;
+        let (lattice, maximum_gross_lots) = self.funded_continuation_domain(now_ns, model.support.maximum_inventory_lots)?;
+        let end = if lattice == (0..=0) && self.confirmed_flat_disposal(now_ns) {
+            model.expires_ns
+        } else {
+            let end = inputs.funding.as_ref().map_err(Clone::clone)?.operating_end_ns;
+            if end <= now_ns || end > self.conditional_review_end(model, now_ns)? {
+                return Err("Unknown: Funding horizon exceeds current local coverage".into());
+            }
+            end
+        };
         let remaining = end.checked_sub(now_ns).filter(|&duration| duration > 0)
             .ok_or("Unknown: continuation operating horizon has elapsed")? as f64 / 1e9;
         let account = self.reconciled(now_ns)?;
@@ -2038,24 +2130,21 @@ impl State {
             return Err("Unknown: no continuation validity remains at the committed account cut".into());
         }
         if lattice != (0..=0) || !self.confirmed_flat_disposal(now_ns) {
+            let funding_refusal = inputs.funding.as_ref().err().cloned();
             let missing = [
-                (inputs.official_mark.is_none(), "conditional Official Mark risk"),
-                (inputs.terminal.is_none(), "authorized conditional terminal exit law"),
-                (inputs.orders.is_none(), "joint resting and command path law"),
-                (inputs.funding.is_none(), "complete horizon Funding schedule"),
-                (inputs.solver.is_none(), "numerical solve budget"),
+                (inputs.official_mark.is_err(), inputs.official_mark.as_ref().err().map_or("conditional Official Mark risk", String::as_str)),
+                (inputs.terminal.is_err(), inputs.terminal.as_ref().err().map_or("authorized conditional terminal exit law", String::as_str)),
+                (inputs.orders.is_err(), inputs.orders.as_ref().err().map_or("joint resting and command path law", String::as_str)),
             ];
-            let missing_evidence = || {
-                let components = missing.iter().filter_map(|&(absent, name)| absent.then_some(name))
-                    .collect::<Vec<_>>().join(", ");
-                format!("Unknown: inventory {}..={} lacks {components}", lattice.start(), lattice.end())
-            };
-            let (Some(mark), Some((exit, rows)), Some(orders), Some(funding_scope)) =
-                (inputs.official_mark, inputs.terminal, inputs.orders, inputs.funding)
+            let missing = missing.iter().filter_map(|&(absent, name)| absent.then_some(name.to_owned())).collect::<Vec<_>>();
+            let (Ok(mark), Ok((exit, rows)), Ok(orders), Ok(funding_scope), solver) =
+                (inputs.official_mark, inputs.terminal, inputs.orders, inputs.funding, inputs.solver)
             else {
-                return Err(missing_evidence());
+                let components = missing.iter().map(String::as_str)
+                    .chain(funding_refusal.as_deref()).collect::<Vec<_>>().join(", ");
+                return Err(format!("Unknown: inventory {}..={} lacks {components}", lattice.start(), lattice.end()));
             };
-            let solver = inputs.solver.ok_or("Unknown: nonflat continuation lacks a numerical solve budget")?;
+            solver.validate()?;
             let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(model, now_ns)?;
             let valid_until_ns = valid_until_ns
                 .min(forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns))
@@ -2086,22 +2175,29 @@ impl State {
             {
                 return Err("Unknown: horizon Funding evidence does not match the valuation or operating horizon".into());
             }
-            let valid_until_ns = valid_until_ns.min(orders.valid_until_ns).min(funding_scope.valid_until_ns);
+            if funding_scope.first_excluded_earliest_ns <= end {
+                return Err("Unknown: Funding calendar does not exclude another settlement through the operating end".into());
+            }
+            let valid_until_ns = valid_until_ns.min(orders.valid_until_ns).min(funding_scope.valid_until_ns)
+                .min(funding_scope.settlements.last().map_or(end, |next| next.earliest_ns));
             if valid_until_ns <= now_ns {
                 return Err("Unknown: continuation order or Funding evidence has expired".into());
             }
-            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources);
-            let (funding, funding_evidence_sha) = if end < earliest_ns && clock.valid_until_ns.is_some_and(|until| end < until) {
-                let expected = Self::no_settlement_schedule_sha(through, forecast, clock, earliest_ns, end)?;
-                if !funding_scope.settlements.is_empty() || funding_scope.schedule_sha256 != expected {
+            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, std::time::Duration::from_nanos(valid_until_ns - now_ns))?;
+            let funding = if end < earliest_ns && clock.valid_until_ns.is_some_and(|until| end < until) {
+                let expected = Self::no_settlement_schedule_sha(through, forecast, clock, (earliest_ns, latest_ns), end)?;
+                if !funding_scope.settlements.is_empty() || funding_scope.first_excluded_earliest_ns != earliest_ns
+                    || funding_scope.schedule_sha256 != expected
+                {
                     return Err("Unknown: empty Funding horizon does not match the committed next settlement".into());
                 }
-                (Vec::new(), crate::joint::controller::fingerprint(&funding_scope)?)
+                Vec::new()
             } else {
-                if earliest_ns != latest_ns || clock.valid_until_ns.is_none_or(|until| end >= until) {
+                if clock.valid_until_ns.is_none_or(|until| end >= until) {
                     return Err("Unknown: inventory propagation lacks a certified Funding clock over the operating horizon".into());
                 }
-                let next = funding_scope.settlements.last().filter(|next| next.settlement_ns == earliest_ns)
+                let next = funding_scope.settlements.last()
+                    .filter(|next| next.earliest_ns > now_ns && next.earliest_ns <= earliest_ns && next.latest_ns >= latest_ns)
                     .ok_or("Unknown: horizon Funding evidence lacks the next official settlement")?;
                 let forecast_rate = forecast.rate_interval()?;
                 if next.rate.lower > forecast_rate.lower || next.rate.upper < forecast_rate.upper {
@@ -2117,29 +2213,36 @@ impl State {
                     (cash_count, std::mem::size_of::<Interval>()),
                 ])?;
                 work.reserve(1 << 16)?;
-                let evidence_sha = crate::joint::controller::fingerprint(&funding_scope)?;
                 let mut previous = None;
                 let mut funding = Vec::with_capacity(count);
-                for settlement in funding_scope.settlements {
-                    if settlement.settlement_ns < earliest_ns || settlement.settlement_ns > end
-                        || previous.is_some_and(|time| settlement.settlement_ns >= time)
-                    {
-                        return Err("Unknown: horizon Funding settlements must be distinct, ordered and within the operating horizon".into());
+                for settlement in &funding_scope.settlements {
+                    if !crate::control::model::is_sha256(&settlement.rate_evidence_sha256) {
+                        return Err("Unknown: a Funding settlement lacks independent signed rate evidence".into());
                     }
-                    previous = Some(settlement.settlement_ns);
+                    if settlement.earliest_ns <= now_ns || settlement.earliest_ns > settlement.latest_ns
+                        || settlement.latest_ns > end
+                        || previous.is_some_and(|time| settlement.latest_ns >= time)
+                    {
+                        return Err("Unknown: Funding windows must be disjoint, ordered and within the operating horizon".into());
+                    }
+                    previous = Some(settlement.earliest_ns);
                     let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, settlement.rate)?;
                     let cash_by_state = lattice.clone().map(|lots| {
                         cash_per_long_lot.mul(Interval::from_integer(i128::from(lots)))
                     }).collect::<Result<Vec<_>>>()?;
                     funding.push(InventoryFunding {
-                        settlement_ns: settlement.settlement_ns,
-                        remaining_seconds: (end - settlement.settlement_ns) as f64 / 1e9,
+                        earliest_ns: settlement.earliest_ns,
+                        earliest_remaining_seconds: (end - settlement.earliest_ns) as f64 / 1e9,
+                        settlement_ns: settlement.latest_ns,
+                        remaining_seconds: (end - settlement.latest_ns) as f64 / 1e9,
                         cash_by_state,
                     });
                 }
-                (funding, evidence_sha)
+                funding
             };
-            let (terminal_exit, terminal) = crate::control::terminal::TerminalExitEvidence::evaluate(exit, rows, lattice.clone(), &mut work)?;
+            let (terminal_exit, terminal) = crate::control::terminal::TerminalExitEvidence::evaluate(
+                exit, rows, lattice.clone(), self.official_mark_support_money_per_lot(model)?, &mut work,
+            )?;
             let boundary = InventoryBoundary {
                 terminal, funding, model_error: ValueVector::zero(),
                 maximum_step_seconds: solver.maximum_step_seconds,
@@ -2148,15 +2251,16 @@ impl State {
                 time_value_tolerance: solver.time_value_tolerance,
             };
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
-                "continuation-facts-v1", through, &cut_sha, &mark, &terminal_exit, &orders,
-                &funding_evidence_sha, &boundary, now_ns, valid_until_ns,
+                "continuation-facts-v2", through, &cut_sha, &mark, &terminal_exit, &orders,
+                &funding_scope, &boundary, now_ns, valid_until_ns,
             ))?;
             let continuation = LocalContinuation {
                 evidence_sha256, market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
-                maximum_remaining_seconds: remaining, maximum_gross_lots,
+                maximum_remaining_seconds: remaining, maximum_gross_lots, maximum_order_portfolio_lots: orders.maximum_order_portfolio_lots,
                 approximation: ContinuationApproximation::ProvisionalRenewal,
                 official_mark_risk: Some(mark), terminal_exit: Some(terminal_exit), inventory_boundary: boundary,
+                funding_evidence: Some(funding_scope),
                 resting_orders: orders.resting_orders, resting_inventory_reference: Some(orders.inventory_reference),
                 pending_command: Some(orders.pending_command), joint_resting_residual: Some(orders.joint_resting_residual),
                 uncovered_command: Some(orders.uncovered_command),
@@ -2186,9 +2290,9 @@ impl State {
             ))?,
             market_parameters_sha256: model.market.parameters_sha256.clone(),
             operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
-            maximum_remaining_seconds: remaining, maximum_gross_lots: 0,
+            maximum_remaining_seconds: remaining, maximum_gross_lots: 0, maximum_order_portfolio_lots: 0,
             approximation: ContinuationApproximation::ExactSettledFlat,
-            official_mark_risk: None, terminal_exit: None, inventory_boundary: boundary,
+            official_mark_risk: None, terminal_exit: None, funding_evidence: None, inventory_boundary: boundary,
             resting_orders: Vec::new(), resting_inventory_reference: None,
             pending_command: None, joint_resting_residual: None, uncovered_command: None,
         };
@@ -2233,13 +2337,9 @@ impl State {
         constraints: &crate::control::reward::OperatingConstraints,
         review_seconds: f64,
         certified_until_ns: u64,
+        started: std::time::Instant,
         check_solver_resources: fn(usize) -> Result<()>,
         renewal_residual: &mut Option<Result<crate::control::inventory::InventoryRenewalResidual>>,
-        certify: impl FnOnce(
-            &crate::control::inventory::InventoryPolicy,
-            &crate::control::inventory::InventoryValues,
-            &mut dyn crate::control::inventory::SolverWork,
-        ) -> Result<crate::control::snapshot::RenewalReviewInputs>,
     ) -> Result<(
         Option<crate::control::snapshot::LocalContinuation>,
         crate::control::inventory::InventoryValues,
@@ -2248,19 +2348,21 @@ impl State {
     )> {
         use crate::control::inventory::{ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
         use crate::control::snapshot::{
-            ContinuationApproximation, InventoryDecision, RenewalErrorCertificate,
-            RenewalReviewCoverage, RenewalReviewInputs,
+            ContinuationApproximation, InventoryDecision,
         };
         use crate::joint::controller::fingerprint;
         check_solver_resources(0)?;
         let provisional_renewal = match &continuation.approximation {
-            ContinuationApproximation::FrozenRenewal { .. } =>
+            ContinuationApproximation::FrozenRenewal { .. } | ContinuationApproximation::LocalReview { .. } =>
                 return Err("Unknown: inventory solve requires fresh provisional inputs".into()),
             ContinuationApproximation::ProvisionalRenewal => true,
             ContinuationApproximation::ExactSettledFlat => false,
         };
         continuation.validate_inputs()?;
         self.check_model_contract(model)?;
+        if model.execution.has_legacy_fill_evidence() {
+            return Err("Unknown: inventory solve requires native Maker fill requalification".into());
+        }
         through.validate()?;
         if now_ns != self.clock_ns || !model.evidence_covered_by(through)
             || continuation.official_mark_risk.as_ref().is_some_and(|risk| !through.covers(&risk.through))
@@ -2272,9 +2374,10 @@ impl State {
             && (exit.scope.model_sha256 != model.sha256()?
                 || exit.scope.authorization_sha256 != fingerprint(&self.config.mandate)?
                 || Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns
+                || exit.opening_mark_money_per_lot != self.official_mark_support_money_per_lot(model)?
                 || !through.covers(&exit.scope.through))
         {
-            return Err("Unknown: terminal exit evidence does not apply to the current model, authorization or WAL cut".into());
+            return Err("Unknown: terminal exit evidence does not cover the current model, authorization, opening Mark domain or WAL cut".into());
         }
         if !continuation.applies(&model.market.parameters_sha256, model.expires_ns, now_ns) {
             return Err("Unknown: inventory continuation does not cover the model and current cut".into());
@@ -2299,7 +2402,7 @@ impl State {
         let lattice = self.inventory_lattice_from(
             now_ns, model.support.maximum_inventory_lots, continuation.maximum_gross_lots, account.reachable, account.margin,
         )?;
-        if certified_until_ns <= now_ns || certified_until_ns > continuation.operating_end_ns {
+        if certified_until_ns <= now_ns || certified_until_ns > continuation.valid_until_ns {
             return Err("invalid inventory reference certification window".into());
         }
         let remaining = crate::control::interval::Interval::new(
@@ -2318,7 +2421,8 @@ impl State {
         let contract = &self.config.contract;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
         let settlement = &continuation.inventory_boundary;
-        let mut work = ResourceLimitedWork::new(settlement.maximum_solver_work, check_solver_resources);
+        let mut work = ResourceLimitedWork::new(settlement.maximum_solver_work, check_solver_resources, started,
+            std::time::Duration::from_nanos(certified_until_ns - now_ns))?;
         let count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
             .map_err(|_| "inventory lattice exceeds solver budget")?;
         work.charge(count)?;
@@ -2399,44 +2503,17 @@ impl State {
                 let policy_sha = policy.original_review_policy_sha256(continuation.maximum_remaining_seconds, work)?;
                 provisional.admit_fingerprint(work)?;
                 let values_sha = fingerprint(provisional)?;
-                let certification = (|| {
-                    work.charge(continuation.resting_orders.len())?;
-                    let review_inputs = certify(policy, provisional, work)?;
-                    work.charge(provisional.lots().len())?;
-                    reserve_solver_items::<i64>(work, provisional.lots().len())?;
-                    let coverage = RenewalReviewCoverage {
-                        original_policy_sha256: policy_sha.clone(),
-                        provisional_inventory_values_sha256: values_sha.clone(),
-                        continuation_inputs_sha256: continuation.renewal_inputs_sha256()?,
-                        market_parameters_sha256: continuation.market_parameters_sha256.clone(),
-                        authorization_sha256: fingerprint(&self.config.mandate)?,
-                        valuation_cut_sha256: valuation_cut_sha256.clone(),
-                        state_domain_evidence_sha256: review_inputs.state_domain_evidence_sha256,
-                        terminal_and_funding_sha256: fingerprint(&(
-                            "renewal-terminal-and-funding-v1", &settlement.terminal, &settlement.funding,
-                        ))?,
-                        operating_end_ns: continuation.operating_end_ns,
-                        maximum_horizon_seconds: continuation.maximum_remaining_seconds,
-                        inventory_lots: provisional.lots().to_vec(),
-                        terminal_region_seconds: review_inputs.terminal_region_seconds,
-                        terminal: review_inputs.terminal,
-                        zero_time: review_inputs.zero_time,
-                        funding: review_inputs.funding,
-                        regions: Vec::new(),
-                    };
-                    let evidence = RenewalReviewInputs::evaluate(
-                        coverage, review_inputs.region_rows, policy, provisional, settlement, work,
-                    )?;
-                    let error = evidence.cumulative_error(settlement)?;
-                    Ok::<_, String>((evidence, error))
-                })();
-                *renewal_residual = Some(policy.renewal_residual(
+                let diagnostic = policy.renewal_residual(
                     provisional, now_ns, continuation.operating_end_ns, inputs.inventory_lots,
-                    if certification.is_err() { waiting_rows } else { &[] },
-                    Some((policy_sha, values_sha)), work,
-                ));
-                let (proof, error) = certification?;
-                Ok((error.clone(), Some((proof, error))))
+                    waiting_rows, Some((policy_sha.clone(), values_sha.clone())), work,
+                )?;
+                // One stopped review, with the fitted semigroup as its common
+                // continuation. Do not extrapolate this residual to mandate expiry.
+                if diagnostic.review_end_ns != review_end_ns { return Err("local residual deadline mismatch".into()); }
+                let residual = diagnostic.residual.clone();
+                let error = residual.hull(&crate::control::reward::ValueVector::zero())?;
+                *renewal_residual = Some(Ok(diagnostic));
+                Ok((error, Some((policy_sha, values_sha, residual))))
             },
             |waiting, selected, offset, work| {
                 let lots = waiting.lots;
@@ -2524,17 +2601,20 @@ impl State {
                     None => InventoryDecision::Unknown,
                 }
             }).collect::<Vec<_>>();
-        let certified = proof.map(|(proof, error)| -> Result<_> {
-            let final_policy_sha = policy.original_review_policy_sha256(
-                continuation.maximum_remaining_seconds, &mut work,
-            )?;
-            if final_policy_sha != proof.coverage.original_policy_sha256 {
-                return Err("Unknown: final reference policy differs from the residual-certified policy".into());
+        let certified = proof.map(|(policy_sha256, provisional_values_sha256, residual)| -> Result<_> {
+            if policy.original_review_policy_sha256(continuation.maximum_remaining_seconds, &mut work)? != policy_sha256 {
+                return Err("selected local policy changed during the final rescan".into());
             }
-            let certificate = RenewalErrorCertificate::seal(proof, &values, &decisions, &mut work)?;
+            values.admit_fingerprint(&mut work)?;
+            work.charge(decisions.len())?;
             let mut certified = continuation.clone();
-            certified.inventory_boundary.model_error = error;
-            certified.approximation = ContinuationApproximation::FrozenRenewal { certificate: Box::new(certificate) };
+            certified.inventory_boundary.model_error = residual.hull(&crate::control::reward::ValueVector::zero())?;
+            certified.approximation = ContinuationApproximation::LocalReview {
+                review_end_ns,
+                inputs_sha256: continuation.renewal_inputs_sha256()?,
+                cut_sha256: valuation_cut_sha256.clone(), policy_sha256, provisional_values_sha256,
+                values_sha256: fingerprint(&values)?, decisions_sha256: fingerprint(&decisions)?, residual,
+            };
             Ok(certified)
         }).transpose()?;
         let continuation = certified.as_ref().unwrap_or(continuation);
@@ -2836,6 +2916,43 @@ impl State {
             None => (h.equity, self.config.contract.required_margin(notional)?),
         })
     }
+    /// Import the complete identity history once when restoring a checkpoint
+    /// that predates durable watermarks. Deferred and abandoned Posts count.
+    pub fn restore_identity_watermarks(&mut self) {
+        if self.identity_watermarks.is_none() {
+            let mut ids = IdentityWatermarks {
+                command: 0,
+                order: self.orders.keys().next_back().copied().unwrap_or(0),
+            };
+            for intent in self.commands.values() {
+                ids.note(&intent.command);
+            }
+            self.identity_watermarks = Some(ids);
+        }
+    }
+
+    pub fn next_command_id(&self) -> Result<u64> {
+        let ids = self.identity_watermarks.ok_or("identity watermarks unavailable")?;
+        // A protective Reduce uses its command ID as its order ID.
+        ids.command.max(ids.order).checked_add(1).ok_or_else(|| "command id overflow".into())
+    }
+
+    fn next_order_id(&self) -> Result<u64> {
+        self.identity_watermarks.ok_or("identity watermarks unavailable")?.order
+            .checked_add(1).ok_or_else(|| "order id overflow".into())
+    }
+
+    fn check_new_identities(&self, plan: &Plan) -> Result<()> {
+        let mut ids = self.identity_watermarks.ok_or("identity watermarks unavailable")?;
+        for command in &plan.commands {
+            if command.id <= ids.command || IdentityWatermarks::new_order(command).is_some_and(|id| id <= ids.order) {
+                return Err("command or new order identity is below the durable allocation frontier".into());
+            }
+            ids.note(command);
+        }
+        Ok(())
+    }
+
     /// Side-effect-free FSM/prefix compilation for the controller. Does not
     /// admit a send, consume a request token or mutate the authoritative state.
     pub fn preview_plan(&self, plan: &Plan, now_ns: u64, expires_ns: u64) -> Result<Self> {
@@ -2899,6 +3016,7 @@ impl State {
                 index.note_command(command);
                 index.insert(command.id, order_id);
             }
+            self.identity_watermarks.as_mut().ok_or("identity watermarks unavailable")?.note(command);
             self.commands.insert(
                 command.id,
                 Intent {
@@ -3028,13 +3146,28 @@ impl State {
     fn check_control_binding(&self, model: &Model, snapshot: &ControlSnapshot) -> Result<()> {
         snapshot.validate()?;
         self.check_official_mark_risk_units(&snapshot.continuation)?;
-        if snapshot.continuation.terminal_exit.as_ref().is_some_and(|exit| {
-            Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns
-        }) {
-            return Err("Unknown: terminal exit evidence uses a different authorized disposal cutoff".into());
+        if let Some(exit) = &snapshot.continuation.terminal_exit {
+            if Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns {
+                return Err("Unknown: terminal exit evidence uses a different authorized disposal cutoff".into());
+            }
+            if exit.opening_mark_money_per_lot != self.official_mark_support_money_per_lot(model)? {
+                return Err("Unknown: terminal exit evidence uses a different opening Official Mark domain".into());
+            }
         }
         if snapshot.model_sha256 != model.sha256()? {
             return Err("control snapshot belongs to another model".into());
+        }
+        if let Some(funding) = &snapshot.continuation.funding_evidence {
+            let boundary = &snapshot.continuation.inventory_boundary;
+            for (settlement, cash) in funding.settlements.iter().zip(&boundary.funding) {
+                let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, settlement.rate)?;
+                for (terminal, published) in boundary.terminal.iter().zip(&cash.cash_by_state) {
+                    let lots = crate::control::interval::Interval::from_integer(i128::from(terminal.lots));
+                    if *published != cash_per_long_lot.mul(lots)? {
+                        return Err("Unknown: Funding cash differs from its signed rate and inventory support".into());
+                    }
+                }
+            }
         }
         if snapshot.authorization_sha256
             != crate::joint::controller::fingerprint(&self.config.mandate)?
@@ -3074,6 +3207,14 @@ impl State {
         Ok(())
     }
 
+    fn has_model_input_gap(&self) -> bool {
+        let needs_reference = self.model.as_ref().is_some_and(|model| {
+            model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
+        });
+        self.public_sources.iter().any(|(source, cursor)| cursor.identified_gap()
+            && (needs_reference || source != crate::input::PublicStream::ReferenceBookTicker.source()))
+    }
+
     /// Official eligibility and execution safety for a quote, rechecked at
     /// activation and send. Economic action selection belongs to the controller.
     pub(crate) fn check_model_available(&self) -> Result<()> {
@@ -3084,10 +3225,7 @@ impl State {
         {
             return Err(format!("ModelUnavailable: {reason}"));
         }
-        if self
-            .public_sources
-            .values()
-            .any(|source| source.identified_gap())
+        if self.has_model_input_gap()
         {
             return Err("ModelUnavailable: public observation history gap".into());
         }
@@ -3107,10 +3245,7 @@ impl State {
         if self.market.is_none() || self.model_unavailable.is_some() {
             return Ok(());
         }
-        let gap = self
-            .public_sources
-            .values()
-            .any(|source| source.identified_gap());
+        let gap = self.has_model_input_gap();
         let book_invalid = self.book.invalid.is_some();
         let own = self.own_displayed_index()?.totals.clone();
         let reference = self.reference_imbalance(now_ns, model.support.maximum_market_age_ns);
@@ -3168,7 +3303,7 @@ impl State {
         if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
             && self.reference_imbalance(now_ns, support.maximum_market_age_ns).is_none()
         {
-            return Err("BTCUSDT reference ticker outside the model freshness".into());
+            return Err("reference market ticker outside the model freshness".into());
         }
         let touch = self.external_touch()?;
         let spread = touch.spread_ticks();
@@ -3180,14 +3315,12 @@ impl State {
         }
         Ok(())
     }
-    /// Fresh BTCUSDT futures top-of-book quantity imbalance.
+    /// Fresh reference futures top-of-book quantity imbalance.
     pub fn reference_imbalance(&self, now_ns: u64, maximum_age_ns: u64) -> Option<f64> {
         use crate::input::PublicStream;
-        let (ticker, stream) = if self.config.contract.identity.instrument == "BTCUSDT" {
-            (self.last_ticker.as_ref()?, PublicStream::BookTicker)
-        } else {
-            (self.last_reference_ticker.as_ref()?, PublicStream::ReferenceBookTicker)
-        };
+        self.config.contract.identity.reference_market.as_ref()?;
+        let ticker = self.last_reference_ticker.as_ref()?;
+        let stream = PublicStream::ReferenceBookTicker;
         let cursor = self.public_sources.get(stream.source())?;
         if cursor.identified_gap() || cursor.last_receive_ns != ticker.receive_ns {
             return None;
@@ -3252,7 +3385,7 @@ impl State {
         if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
             && self.reference_imbalance(now_ns, age).is_none()
         {
-            return Err("BTCUSDT reference ticker outside the model freshness".into());
+            return Err("reference market ticker outside the model freshness".into());
         }
         let memory_error_by_decay = model.market.memory_error_at(self.model_since_ns, now_ns)?;
         let touch = self.external_touch()?;
@@ -3328,22 +3461,8 @@ impl State {
             model.expires_ns
         };
         let seconds_to_expiry = expiry_ns.saturating_sub(now_ns) as f64 / 1e9;
-        let next_command_id = self
-            .commands
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("command id overflow")?;
-        let next_order_id = self
-            .orders
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("order id overflow")?;
+        let next_command_id = self.next_command_id()?;
+        let next_order_id = self.next_order_id()?;
         Ok(ControlInputs {
             now_ns,
             inventory_lots,
@@ -3419,10 +3538,8 @@ impl State {
         let contract = &self.config.contract;
         let units = contract.units();
         let (bid, ask) = self.passive_touch_atoms(now_ns)?;
-        let first_id = self.orders.keys().next_back().copied().unwrap_or(0)
-            .checked_add(1).ok_or("diagnostic order id overflow")?;
-        let first_command_id = self.commands.keys().next_back().copied().unwrap_or(0)
-            .checked_add(1).ok_or("diagnostic command id overflow")?;
+        let first_id = self.next_order_id()?;
+        let first_command_id = self.next_command_id()?;
         let bounds = self.venue_quote_bounds_atoms(now_ns)?;
         let mut proposals = Vec::with_capacity(2);
         let tick = i128::from(units.tick);
@@ -3477,7 +3594,8 @@ impl State {
     }
 
     /// Resolve the current published action or identification probe at this cut.
-    pub fn decide(&self, now_ns: u64, send_authorized: bool) -> Result<DecisionRecord> {
+    pub fn decide(&self, now_ns: u64, send_authorized: bool, check_solver_resources: fn(usize) -> Result<()>) -> Result<DecisionRecord> {
+        let started = std::time::Instant::now();
         let model = self.model.as_ref().ok_or("no installed model")?;
         self.check_model_contract(model)?;
         self.check_model_available()?;
@@ -3489,6 +3607,9 @@ impl State {
             .is_some_and(|proof| !proof.current_command_evidence())
         {
             return Err("Unknown: command execution evidence requires requalification".into());
+        }
+        if scope.is_none() && model.execution.has_legacy_fill_evidence() {
+            return Err("Unknown: Maker fill evidence requires native trade requalification".into());
         }
         let market = self.market.as_ref().ok_or("no market state")?;
         let account = self.control_account_cut(now_ns)?;
@@ -3516,7 +3637,11 @@ impl State {
             let control = self.economic_control(now_ns)?;
             let economic_eligible = control.eligibility.allows_economic_action();
             let inventory_decision = control.inventory_decision(inputs.inventory_lots)?;
-            let deadline = control.valid_until_ns.min(model.expires_ns)
+            let review_limit = match &control.continuation.approximation {
+                crate::control::snapshot::ContinuationApproximation::LocalReview { review_end_ns, .. } => *review_end_ns,
+                _ => control.valid_until_ns,
+            };
+            let deadline = review_limit.min(control.valid_until_ns).min(model.expires_ns)
                 .min(inputs.funding_review_limit_ns.saturating_sub(1));
             let working_transition = if let Some(transition) = control.working_assessment.transition()
                 && economic_eligible
@@ -3546,6 +3671,8 @@ impl State {
                 review_ns,
                 inventory_decision,
                 working_transition.map(|(transition, _)| transition),
+                started,
+                check_solver_resources,
                 matches!(&control.working_assessment,
                     crate::control::snapshot::WorkingAssessment::Keep { cut_sha256, review_duration_ns }
                     if *cut_sha256 == self.working_transition_cut()?
@@ -3630,7 +3757,7 @@ impl State {
         {
             return None;
         }
-        let ready = self.control.as_ref().is_some_and(|control| {
+        let ready = self.economic_control(now_ns).is_ok_and(|control| {
             let value = &control.continuation;
             value.applies(&model.market.parameters_sha256, model.expires_ns, now_ns)
                 && model.execution.has_live_fill_evidence(now_ns)
@@ -3641,6 +3768,19 @@ impl State {
 
     fn economic_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
         let control = self.control.as_deref().ok_or("Unknown: no published local continuation evidence")?;
+        if let crate::control::snapshot::ContinuationApproximation::LocalReview { cut_sha256, .. } = &control.continuation.approximation
+            && *cut_sha256 != self.working_transition_cut()? {
+            return Err("Unknown: conditional review source facts changed".into());
+        }
+        self.current_publication(now_ns)
+    }
+
+    fn current_publication(&self, now_ns: u64) -> Result<&ControlSnapshot> {
+        let control = self.control.as_deref().ok_or("Unknown: no published continuation")?;
+        if let crate::control::snapshot::ContinuationApproximation::LocalReview { review_end_ns, .. } = &control.continuation.approximation
+            && now_ns >= *review_end_ns {
+            return Err("Unknown: local review expired".into());
+        }
         if !control.covers(now_ns) {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
@@ -3657,7 +3797,7 @@ impl State {
         )
     }
 
-    fn current_inventory_funding(&self, model: &Model, now_ns: u64)
+    pub fn current_inventory_funding(&self, model: &Model, now_ns: u64)
         -> Result<(&crate::facts::FundingForecast, &crate::input::AuthorityObservation, (u64, u64))>
     {
         let forecast = self.funding_forecast.as_ref()
@@ -3683,67 +3823,122 @@ impl State {
 
     fn no_settlement_schedule_sha(
         through: &crate::control::model::Watermark, forecast: &crate::facts::FundingForecast,
-        clock: &crate::input::AuthorityObservation, earliest_ns: u64, operating_end_ns: u64,
+        clock: &crate::input::AuthorityObservation, next_window_ns: (u64, u64), operating_end_ns: u64,
     ) -> Result<String> {
         crate::joint::controller::fingerprint(&(
-            "funding-before-next-official-settlement-v2", through, forecast, clock, earliest_ns, operating_end_ns,
+            "funding-before-next-official-settlement-v3", through, forecast, clock, next_window_ns, operating_end_ns,
         ))
     }
 
-    /// The next official settlement is outside the operating interval at
-    /// this cut. An in-horizon settlement needs independent rate evidence.
+    /// Positive review coverage in a prospectively scored execution stratum
+    /// is a ceiling. Candidate valuation still requires its own cell.
+    pub fn conditional_review_end(&self, model: &Model, now: u64) -> Result<u64> {
+        use crate::control::kernel::EventTag;
+        let proof = model.execution.qualification.as_ref().filter(|proof|
+            proof.current_command_evidence() && model.execution.qualified_at(now))
+            .ok_or("Unknown: no current prospective command review qualification")?;
+        let duration = proof.command_effects.iter().filter(|cell| cell.key.event == EventTag::Horizon)
+            .map(|cell| cell.key.end_ns).max().ok_or("Unknown: no scored complete review horizon")?;
+        let account = self.reconciled(now)?;
+        let (forecast, clock, _) = self.current_inventory_funding(model, now)?;
+        let model_end = model.economic_valid_until(now).ok_or("Unknown: no current economic model horizon")?;
+        let end = now.saturating_add(duration).min(model_end)
+            .min(self.config.mandate.expires_ns.ok_or("missing operating mandate end")?)
+            .min(account.valid_until_ns).min(account.public_valid_until_ns).min(account.private_valid_until_ns)
+            .min(account.strategy_valid_until_ns)
+            .min(clock.valid_until_ns.unwrap_or(now).saturating_sub(1))
+            .min(forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns));
+        if end <= now { return Err("Unknown: no positive local evaluation horizon".into()); }
+        Ok(end)
+    }
+
+    /// Covers one scored regular settlement, or stops before the next official window.
     pub fn funding_horizon_from_facts(
         &self, model: &Model, through: &crate::control::model::Watermark,
-    ) -> Result<Option<crate::control::snapshot::HorizonFundingEvidence>> {
+        prediction: Option<&crate::facts::LocalFundingPrediction>,
+    ) -> Result<crate::control::snapshot::HorizonFundingEvidence> {
         let now_ns = self.clock_ns;
-        let operating_end_ns = model.expires_ns;
-        if operating_end_ns <= now_ns || !model.evidence_covered_by(through)
-            || self.funding_history.as_ref().is_none_or(|history| !history.complete)
-        {
-            return Ok(None);
+        let mut operating_end_ns = self.conditional_review_end(model, now_ns)?;
+        if operating_end_ns <= now_ns || !model.evidence_covered_by(through) {
+            return Err("Funding valuation on a live horizon at a committed model evidence cut".into());
         }
-        let (forecast, clock, (earliest_ns, _)) = match self.current_inventory_funding(model, now_ns) {
-            Ok(facts) => facts,
-            Err(_) => return Ok(None),
-        };
-        if earliest_ns <= operating_end_ns || clock.valid_until_ns.is_none_or(|until| operating_end_ns >= until) {
-            return Ok(None);
+        if self.funding_history.as_ref().is_none_or(|history| !history.complete) {
+            return Err("complete Funding settlement history".into());
+        }
+        let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(model, now_ns)
+            .map_err(|reason| reason.strip_prefix("Unknown: ").unwrap_or(&reason).to_owned())?;
+        let mut settlements = Vec::new();
+        let mut first_excluded = earliest_ns;
+        if earliest_ns <= operating_end_ns {
+            if let Some(prediction) = prediction.filter(|p| p.target_ms == forecast.next_funding_ms
+                && p.following_ms > p.target_ms && crate::control::model::is_sha256(&p.evidence_sha256)
+                && self.funding_history.as_ref().is_some_and(|h| h.special.is_none()
+                    && h.latest_regular.is_some_and(|latest| p.target_ms.checked_sub(latest.settlement_ms)
+                        == p.following_ms.checked_sub(p.target_ms))))
+                && let Some((following, _)) = clock.exchange_clock_bounds_ns(prediction.following_ms)
+                && latest_ns < following && latest_ns <= operating_end_ns
+            {
+                prediction.rate.validate()?;
+                first_excluded = following;
+                operating_end_ns = operating_end_ns.min(following - 1);
+                settlements.push(crate::control::snapshot::HorizonFundingSettlement {
+                    earliest_ns, latest_ns, rate: prediction.rate.hull(forecast.rate_interval()?),
+                    rate_evidence_sha256: prediction.evidence_sha256.clone(),
+                });
+            } else {
+                operating_end_ns = earliest_ns.checked_sub(1).ok_or("Funding clock underflow")?;
+            }
+        }
+        if clock.valid_until_ns.is_none_or(|until| operating_end_ns >= until) {
+            return Err("official clock proof covering Funding through the operating end".into());
         }
         let valid_until_ns = forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns)
             .min(operating_end_ns);
         if valid_until_ns <= now_ns {
-            return Ok(None);
+            return Err("Funding forecast with positive remaining validity".into());
         }
-        Ok(Some(crate::control::snapshot::HorizonFundingEvidence {
+        Ok(crate::control::snapshot::HorizonFundingEvidence {
             through: through.clone(),
             model_sha256: model.sha256()?,
             authorization_sha256: crate::joint::controller::fingerprint(&self.config.mandate)?,
-            schedule_sha256: Self::no_settlement_schedule_sha(through, forecast, clock, earliest_ns, operating_end_ns)?,
+            schedule_sha256: if settlements.is_empty() {
+                Self::no_settlement_schedule_sha(through, forecast, clock, (earliest_ns, latest_ns), operating_end_ns)?
+            } else {
+                crate::joint::controller::fingerprint(&("local-regular-funding-calendar-v1", through,
+                    &self.funding_history, forecast, clock, &settlements, first_excluded, operating_end_ns))?
+            },
+            first_excluded_earliest_ns: first_excluded,
             valuation_cut_sha256: self.working_transition_cut()?,
             operating_end_ns,
             valid_until_ns,
-            settlements: Vec::new(),
-        }))
+            settlements,
+        })
     }
 
     fn inventory_funding_cash_per_long_lot(
         &self, model: &Model, rate: crate::control::interval::Interval,
     ) -> Result<crate::control::interval::Interval> {
+        rate.validate()?;
+        self.official_mark_support_money_per_lot(model)?.mul(rate)?.scale(-1.0)
+    }
+
+    pub fn official_mark_support_money_per_lot(
+        &self, model: &Model,
+    ) -> Result<crate::control::interval::Interval> {
         use crate::control::interval::Interval;
 
-        rate.validate()?;
         let contract = &self.config.contract;
         let units = contract.units();
         let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
-            .ok_or("Funding money scale overflow")?;
+            .ok_or("Official Mark money scale overflow")?;
         let minimum_mark = i128::from(model.support.minimum_mark_ticks) * i128::from(units.tick);
-        // The market support is expressed in floored ticks, while the venue
-        // settles Funding using the official Mark in exchange price atoms.
+        // Market support uses floored ticks. Valuation uses all Official
+        // Mark price atoms in those ticks, including the last partial tick.
         let maximum_mark = (i128::from(model.support.maximum_mark_ticks) + 1) * i128::from(units.tick) - 1;
         let mark = Interval::from_integer(minimum_mark).hull(Interval::from_integer(maximum_mark));
         let money = Interval::from_integer(contract.notional(1, units.lot)?)
             .div_positive(Interval::from_integer(money_scale))?;
-        mark.mul(money)?.mul(rate)?.scale(-1.0)
+        mark.mul(money)
     }
 
     fn check_inventory_funding_at(
@@ -3771,16 +3966,22 @@ impl State {
         if clock.valid_until_ns.is_none_or(|until| continuation.operating_end_ns >= until) {
             return Err("Unknown: Funding clock proof does not cover the operating horizon".into());
         }
+        if let Some(scope) = &continuation.funding_evidence
+            && !scope.settlements.is_empty() {
+            let expected = crate::joint::controller::fingerprint(&("local-regular-funding-calendar-v1", &scope.through,
+                &self.funding_history, forecast, clock, &scope.settlements, scope.first_excluded_earliest_ns, scope.operating_end_ns))?;
+            if scope.schedule_sha256 != expected {
+                return Err("Unknown: settlement forecast, clock or calendar changed since valuation".into());
+            }
+        }
         let next = boundary.funding.iter()
             .filter(|cash| cash.settlement_ns > now_ns).min_by_key(|cash| cash.settlement_ns);
         if earliest_ns > continuation.operating_end_ns {
             if next.is_some() { return Err("Unknown: published Funding precedes the official next settlement".into()); }
             return Ok(());
         }
-        if earliest_ns != latest_ns {
-            return Err("Unknown: inventory Funding requires a certified settlement node".into());
-        }
-        let cash = next.filter(|cash| cash.settlement_ns == earliest_ns)
+        let cash = next.filter(|cash| cash.earliest_ns > now_ns
+            && cash.earliest_ns <= earliest_ns && cash.settlement_ns >= latest_ns)
             .ok_or("Unknown: inventory continuation lacks the next Funding boundary")?;
         let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, forecast.rate_interval()?)?;
         let mut inventory = inventory.into_iter().peekable();
@@ -4522,7 +4723,7 @@ impl State {
             }
             let certificate = intent.decision_certificate.as_ref()
                 .ok_or("economic cancel lacks its publication certificate")?;
-            let control = self.economic_control(now_ns)?;
+            let control = self.current_publication(now_ns)?;
             if now_ns >= certificate.expires_ns
                 || control.sha256()? != certificate.basis_sha256
                 || !control.eligibility.allows_economic_action()
@@ -4556,6 +4757,9 @@ impl State {
         {
             return Err("command execution evidence requires requalification".into());
         }
+        if needs_evidence && self.model.as_ref().is_some_and(|model| model.execution.has_legacy_fill_evidence()) {
+            return Err("Maker fill evidence requires native trade requalification".into());
+        }
         Ok(())
     }
     fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<()> {
@@ -4587,7 +4791,7 @@ impl State {
             }
             // Ordinary operating risk: the snapshot's eligibility must still
             // hold and be the one the decision was taken under.
-            let control = self.economic_control(now_ns)?;
+            let control = self.current_publication(now_ns)?;
             if control.sha256()? != certificate.basis_sha256 {
                 return Err("operating intent was decided under another control snapshot".into());
             }
@@ -4798,13 +5002,10 @@ impl State {
     /// Protection requests retain their own authorization and deadlines.
     pub fn risk_send_deadline_ns(&self) -> Result<u64> {
         let model = self.model.as_ref().ok_or("no installed model for new risk")?;
-        Ok(model.expires_ns)
+        Ok(model.expires_ns.min(self.config.mandate.expires_ns.ok_or("missing new-risk authorization end")?))
     }
     fn session_expired(&self, now: u64) -> Result<bool> {
-        let Some(model) = &self.model else {
-            return Ok(false);
-        };
-        Ok(now >= model.expires_ns)
+        Ok(self.config.mandate.expires_ns.is_some_and(|end| now >= end))
     }
     fn terminal_report_unsettled(&self, id: u64, report: &TerminalReport) -> bool {
         self.orders.get(&id).is_none_or(|managed| {
@@ -4964,6 +5165,12 @@ impl State {
             let reserved = i64::try_from(order.size).map_err(|_| "execution_quantity_overflow")?;
             available = available.saturating_sub(reserved);
         }
+        self.reduce_for_available(now, side as i8, available)
+    }
+
+    fn reduce_for_available(&self, now: u64, side: i8, available: i64)
+        -> std::result::Result<(Action, i64), &'static str>
+    {
         let contract = &self.config.contract;
         let caps = &contract.capabilities;
         let lot = contract.units().lot;
@@ -4971,7 +5178,6 @@ impl State {
         if whole(available) <= 0 {
             return Err("below_one_lot_or_covered_by_own_orders");
         }
-        let side = side as i8;
         // Preferred: an IOC limit at the observed touch. It is executable now
         // and can never fill worse than that price; a market order cannot
         // bound slippage, so it is used only when no limit exit is possible.
@@ -5152,26 +5358,23 @@ impl State {
         }
         Ok(Some((exit, Plan { commands })))
     }
-    fn active_order_ids(&self) -> &imbl::OrdSet<u64> {
-        self.active_order_ids.get_or_init(|| {
-            self.orders
-                .iter()
-                .filter_map(|(&id, order)| (!order.order.terminal).then_some(id))
-                .collect()
+    fn order_indexes(&self) -> &OrderIndexes {
+        self.order_indexes.get_or_init(|| {
+            let mut indexes = OrderIndexes::default();
+            for (&id, order) in &self.orders {
+                indexes.update(id, Some(order));
+            }
+            indexes
         })
     }
 
+    fn active_order_ids(&self) -> &imbl::OrdSet<u64> {
+        &self.order_indexes().active
+    }
+
     fn refresh_order_indexes(&mut self, id: u64) {
-        if let Some(active) = self.active_order_ids.get_mut() {
-            if self
-                .orders
-                .get(&id)
-                .is_some_and(|order| !order.order.terminal)
-            {
-                active.insert(id);
-            } else {
-                active.remove(&id);
-            }
+        if let Some(indexes) = self.order_indexes.get_mut() {
+            indexes.update(id, self.orders.get(&id));
         }
         if self.unsettled_terminal_ids.get().is_some() {
             let unsettled = self
@@ -5204,6 +5407,22 @@ impl State {
         self.active_order_ids()
             .iter()
             .map(|id| (id, &self.orders[id]))
+    }
+
+    /// Orders requiring a venue lookup when omitted from a recovery window.
+    pub fn recovery_order_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        let indexes = self.order_indexes();
+        indexes.active.iter().chain(indexes.terminal_pending.iter()).copied()
+    }
+
+    /// Compare committed order facts while excluding the command's target order.
+    pub fn other_orders_unchanged(&self, after: &Self, target: u64) -> bool {
+        use imbl::ordmap::DiffItem;
+
+        self.orders.diff(&after.orders).all(|change| match change {
+            DiffItem::Add(id, _) | DiffItem::Remove(id, _) => *id == target,
+            DiffItem::Update { old: (id, _), .. } => *id == target,
+        })
     }
 
     fn pending_command_index(&self) -> &PendingCommandIndex {
@@ -6114,10 +6333,7 @@ impl State {
                 }
                 if self.market.is_some()
                     && self.model_unavailable.is_none()
-                    && self
-                        .public_sources
-                        .values()
-                        .any(|source| source.identified_gap())
+                    && self.has_model_input_gap()
                 {
                     self.apply_inner(&Event::ModelUnavailable {
                         reason:
@@ -6299,7 +6515,7 @@ impl State {
                     || ticker.bid_quantity <= 0 || ticker.ask_quantity <= 0
                     || self.last_reference_ticker.as_ref().is_some_and(|old| old.receive_ns > ticker.receive_ns)
                 {
-                    return Err("invalid or backward BTCUSDT reference ticker".into());
+                    return Err("invalid or backward reference market ticker".into());
                 }
                 self.clock(ticker.receive_ns)?;
                 self.last_reference_ticker = Some(ticker.clone());
@@ -6730,14 +6946,7 @@ impl State {
                 }
                 let first = match plan.commands.first() {
                     Some(command) => command.id,
-                    None => self
-                        .commands
-                        .keys()
-                        .next_back()
-                        .copied()
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .ok_or("command id overflow")?,
+                    None => self.next_command_id()?,
                 };
                 let expected_exit = self.protective_exit_plan(*now_ns, first)?;
                 let (expected, derived) = expected_exit.ok_or("no emergency is latched")?;
@@ -7300,7 +7509,22 @@ impl State {
                 if trade.side != order.order.side {
                     return Err("execution side mismatch".into());
                 }
-                let booked_delta = self.ledger.trade(trade.clone())?;
+                if trade.managed_order_id.is_some_and(|id| id != *order_id) {
+                    return Err("fill evidence identifies a different managed order".into());
+                }
+                let mut booked = trade.clone();
+                if let Some(old) = self.ledger.recorded_trade(trade.id)
+                    && old.managed_order_id.is_none()
+                    && !order.order.has_trade(trade.id)
+                {
+                    // A duplicate of a legacy trade can enrich its owner
+                    // only when the order history independently agrees.
+                    booked.managed_order_id = None;
+                    if old.native_trade_id.is_none() {
+                        booked.native_trade_id = None;
+                    }
+                }
+                let booked_delta = self.ledger.trade(booked)?;
                 let current_generation = *generation == Some(order.generation);
                 if current_generation {
                     if booked_delta != 0 || order.order.has_trade(trade.id) {
@@ -7935,6 +8159,9 @@ pub fn snapshot_publication_cuts(snapshot: &ControlSnapshot) -> Vec<&crate::cont
     }
     if let Some(terminal) = &snapshot.continuation.terminal_exit {
         cuts.push(&terminal.scope.through);
+    }
+    if let Some(funding) = &snapshot.continuation.funding_evidence {
+        cuts.push(&funding.through);
     }
     cuts
 }
@@ -8842,6 +9069,11 @@ impl Engine {
     }
 
     fn commit_from(&mut self, mut event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
+        match &event {
+            Event::Prepare { plan, .. } | Event::SafeExit { plan, .. } => self.state.check_new_identities(plan)?,
+            Event::Decision { record, .. } => self.state.check_new_identities(&record.plan)?,
+            _ => {}
+        }
         if let Event::Attempt { command_id, .. } = &event {
             let intent = self.state.commands.get(command_id).ok_or("missing durable command")?;
             self.state.check_current_command_evidence(intent)?;
@@ -9046,8 +9278,8 @@ impl Engine {
     /// installed snapshot, the chosen plan is prepared when `send_authorized`
     /// and the eligibility or identification scope admit it, and the record
     /// is durable before any send. Returns the committed record.
-    pub fn decide(&mut self, now_ns: u64, send_authorized: bool) -> Result<DecisionRecord> {
-        let record = self.state.decide(now_ns, send_authorized)?;
+    pub fn decide(&mut self, now_ns: u64, send_authorized: bool, check_solver_resources: fn(usize) -> Result<()>) -> Result<DecisionRecord> {
+        let record = self.state.decide(now_ns, send_authorized, check_solver_resources)?;
         self.apply(Event::Decision {
             record: Box::new(record.clone()),
             now_ns,
@@ -9076,15 +9308,7 @@ impl Engine {
                 now_ns,
             })?;
         }
-        let id = self
-            .state
-            .commands
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("command id overflow")?;
+        let id = self.state.next_command_id()?;
         if let Work::ProtectiveCancel { plan, expires_ns } = self.next_work(now_ns, id)? {
             self.apply(Event::Prepare {
                 plan,

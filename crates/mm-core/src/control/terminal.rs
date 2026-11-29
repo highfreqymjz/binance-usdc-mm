@@ -97,11 +97,42 @@ impl TerminalExitOutcome {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TerminalExitRow {
-    /// The inventory-only reference at T. Carried orders are valued in the
-    /// separate joint residual; exit execution generates its own obligations.
+    /// Inventory at the beginning of the conditional path.
     pub inventory_lots: i64,
     pub opening_mark_money_per_lot: Interval,
     pub outcomes: Vec<TerminalExitOutcome>,
+}
+
+impl TerminalExitRow {
+    pub(super) fn conditional_value(
+        &self, opening_mark_domain: Interval, scratch: &mut MixtureScratch,
+        work: &mut dyn SolverWork,
+    ) -> Result<ValueVector> {
+        self.opening_mark_money_per_lot.validate()?;
+        if self.opening_mark_money_per_lot.lower <= 0.0
+            || self.opening_mark_money_per_lot.lower > opening_mark_domain.lower
+            || self.opening_mark_money_per_lot.upper < opening_mark_domain.upper
+        {
+            return Err("Unknown: terminal exit row must cover the opening Official Mark domain".into());
+        }
+        let count = self.outcomes.len();
+        let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
+        work.charge(count.checked_mul(16 * (levels as usize + 1)).ok_or("terminal exit work overflow")?)?;
+        reserve_solver_items::<(Interval, ValueVector)>(work, count)?;
+        let outcomes = self.outcomes.iter().map(|outcome| {
+            let p = outcome.probability;
+            if p.probability()? != p {
+                return Err("invalid terminal exit probability".into());
+            }
+            let value = if p.upper > 0.0 {
+                outcome.value(self.inventory_lots, self.opening_mark_money_per_lot)?
+            } else {
+                ValueVector::zero()
+            };
+            Ok((p, value))
+        }).collect::<Result<Vec<_>>>()?;
+        ValueVector::conditional_mixture_with(outcomes.iter().map(|(p, value)| (*p, value)), scratch)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +163,7 @@ impl TerminalExitScope {
 #[serde(deny_unknown_fields)]
 pub struct TerminalExitEvidence {
     pub scope: TerminalExitScope,
+    pub opening_mark_money_per_lot: Interval,
     conditional_rows_sha256: String,
     terminal_values_sha256: String,
 }
@@ -141,10 +173,17 @@ impl TerminalExitEvidence {
     /// Every positive-mass outcome must have a self-financing value or a
     /// bounded residual. Unobserved and failed outcomes retain their mass.
     pub fn evaluate(
-        scope: TerminalExitScope, rows: &[TerminalExitRow], lattice: std::ops::RangeInclusive<i64>,
+        scope: TerminalExitScope,
+        rows: &[TerminalExitRow],
+        lattice: std::ops::RangeInclusive<i64>,
+        opening_mark_domain: Interval,
         work: &mut dyn SolverWork,
     ) -> Result<(Self, Vec<InventoryTerminal>)> {
         scope.validate()?;
+        opening_mark_domain.validate()?;
+        if opening_mark_domain.lower <= 0.0 {
+            return Err("Unknown: terminal exit lacks positive opening Official Mark support".into());
+        }
         work.charge(rows.len())?;
         if rows.is_empty() || !rows.iter().map(|row| row.inventory_lots).eq(lattice) {
             return Err("Unknown: terminal exit law does not cover the inventory lattice".into());
@@ -154,32 +193,29 @@ impl TerminalExitEvidence {
         let mut values = Vec::with_capacity(rows.len());
         let mut scratch = MixtureScratch::default();
         for row in rows {
-            row.opening_mark_money_per_lot.validate()?;
-            if row.opening_mark_money_per_lot.lower <= 0.0 {
-                return Err("Unknown: terminal exit lacks a positive opening Official Mark".into());
+            // At T the inventory reference starts without passive orders.
+            // The authorized exit may leave inventory or reduce it to flat.
+            let flatten = row.inventory_lots.checked_neg().ok_or("terminal inventory overflow")?;
+            let reduce_only = (flatten.min(0), flatten.max(0));
+            work.charge(row.outcomes.len())?;
+            if row.outcomes.iter().any(|outcome| outcome.probability.upper > 0.0
+                && (outcome.net_fill_lots.0 < reduce_only.0
+                    || outcome.net_fill_lots.1 > reduce_only.1
+                    || outcome.maker_notional != Interval::point(0.0)
+                    || matches!(&outcome.remainder, TerminalRemainder::Outstanding(Some(value))
+                        if value.maker_notional != Interval::point(0.0))))
+            {
+                return Err("Unknown: terminal exit exceeds the authorized reduce-only inventory path".into());
             }
-            let count = row.outcomes.len();
-            let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
-            work.charge(count.checked_mul(16 * (levels as usize + 1)).ok_or("terminal exit work overflow")?)?;
-            reserve_solver_items::<(Interval, ValueVector)>(work, count)?;
-            let outcomes = row.outcomes.iter().map(|outcome| {
-                let p = outcome.probability;
-                if p.probability()? != p {
-                    return Err("invalid terminal exit probability".into());
-                }
-                let value = if p.upper > 0.0 {
-                    outcome.value(row.inventory_lots, row.opening_mark_money_per_lot)?
-                } else {
-                    ValueVector::zero()
-                };
-                Ok((p, value))
-            }).collect::<Result<Vec<_>>>()?;
-            let disposal = ValueVector::conditional_mixture_with(outcomes.iter().map(|(p, value)| (*p, value)), &mut scratch)?;
+            let disposal = row.conditional_value(opening_mark_domain, &mut scratch, work)?;
             values.push(InventoryTerminal { lots: row.inventory_lots, disposal });
         }
         let evidence = Self {
-            conditional_rows_sha256: fingerprint(&("terminal-exit-policy-rows-v2", &scope, rows))?,
-            terminal_values_sha256: fingerprint(&("terminal-exit-values-v1", &values))?,
+            conditional_rows_sha256: fingerprint(&(
+                "terminal-exit-reduce-only-rows-v1", &scope, opening_mark_domain, rows,
+            ))?,
+            terminal_values_sha256: fingerprint(&("terminal-exit-reduce-only-values-v1", opening_mark_domain, &values))?,
+            opening_mark_money_per_lot: opening_mark_domain,
             scope,
         };
         Ok((evidence, values))
@@ -187,8 +223,12 @@ impl TerminalExitEvidence {
 
     pub(crate) fn validate(&self, values: &[InventoryTerminal], operating_end_ns: u64) -> Result<()> {
         self.scope.validate()?;
+        self.opening_mark_money_per_lot.validate()?;
         if self.scope.operating_end_ns != operating_end_ns || !is_sha256(&self.conditional_rows_sha256)
-            || self.terminal_values_sha256 != fingerprint(&("terminal-exit-values-v1", values))?
+            || self.opening_mark_money_per_lot.lower <= 0.0
+            || self.terminal_values_sha256 != fingerprint(&(
+                "terminal-exit-reduce-only-values-v1", self.opening_mark_money_per_lot, values,
+            ))?
         {
             return Err("Unknown: terminal exit evidence differs from the continuation terminal values or deadline".into());
         }

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Start one Real Run (ExecStart of mm-real@.service): Demo or Live account execution.
+# Start one Real Run (ExecStart of mm-real@.service): authorized Live account execution.
 # The instance config requires model_lifecycle (the independent control
 # Learner whose published model and control snapshot the Trader installs),
 # execution (private feed + durable-before-send) and an operating or
 # identification authorization in core.mandate. Credentials come only from
-# /etc/mm/INSTANCE.env (BINANCE_API_KEY/SECRET for Live, BINANCE_DEMO_API_KEY/SECRET for Demo).
+# /etc/mm/INSTANCE.env (BINANCE_API_KEY and BINANCE_API_SECRET).
 #
 # usage: mm-real-run INSTANCE
-#   environment (from /etc/mm/INSTANCE.env): VENUE, SYMBOL, ENVIRONMENT (live or demo),
+#   environment (from /etc/mm/INSTANCE.env): VENUE, SYMBOL, ENVIRONMENT=live,
 #               optional TAIL_POLICY (strict | repair-torn, used only with --resume)
 #   MM_BIN (default /opt/mm/current/bin/exchange-connectors), MM_STATE_ROOT (default /var/lib/mm)
 #
@@ -21,10 +21,10 @@ case $instance in
 esac
 : "${VENUE:?VENUE is not set (EnvironmentFile /etc/mm/$instance.env)}"
 : "${SYMBOL:?SYMBOL is not set (EnvironmentFile /etc/mm/$instance.env)}"
-case ${ENVIRONMENT:-} in
-  live | demo) ;;
-  *) echo "execution requires ENVIRONMENT=live or ENVIRONMENT=demo" >&2; exit 78 ;;
-esac
+if [[ ${ENVIRONMENT:-} != live ]]; then
+  echo "execution requires ENVIRONMENT=live" >&2
+  exit 78
+fi
 root=${MM_STATE_ROOT:-/var/lib/mm}
 bin=${MM_BIN:-/opt/mm/current/bin/exchange-connectors}
 dir=$root/$instance

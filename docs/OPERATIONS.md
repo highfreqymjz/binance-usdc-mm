@@ -56,15 +56,15 @@ Learner 两个工作器在 `learner` 进程内读取 `core-committed.json` 并�
 ```sh
 cargo build --locked --release -p exchange-connectors
 BIN=target/release/exchange-connectors
-$BIN --venue binance --environment live --symbol BTCUSDC query server-time --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol BTCUSDC query instruments --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol BTCUSDC query book --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol BTCUSDC query mark --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" query server-time --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" query instruments --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" query book --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" query mark --state-dir /tmp/mm-check
 ```
 
 对实际输出逐项记录：
 
-- [ ] `exchangeInfo` 恰好识别目标 `TRADING/PERPETUAL` USDC 线性产品，`PRICE_FILTER`、`LOT_SIZE`、`MIN_NOTIONAL`、支持的订单类型/TIF/价格限制/订单数和请求窗口都从**实际响应**读取；如果字段缺失，则阻断依赖该字段的动作。
+- [ ] `exchangeInfo` 恰好识别目标 `TRADING/PERPETUAL` 以 USDT 或 USDC 报价且同币种结算的线性永续，`PRICE_FILTER`、`LOT_SIZE`、`MIN_NOTIONAL`、支持的订单类型/TIF/价格限制/订单数和请求窗口都从**实际响应**读取；如果字段缺失，则阻断依赖该字段的动作。
 - [ ] `serverTime` 与本机收发边界能够约束时钟偏差，交易所毫秒精度不当作精确单向网络延迟。
 - [ ] 快照 `lastUpdateId` 与 depth 增量序列、`pu`、epoch 桥接严格连续；缺口使 Book 失效而不是静默接下去。BBO 来自有效订单簿，bookTicker 不覆盖缺口。
 - [ ] `aggTrade` 与 `markPrice` 确实收到目标数据类型，记录连接来源和时间；不能因为订阅成功就声称后续标记完整。ordinary/RPI 相关数量字段保留正确语义。
@@ -113,6 +113,8 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 切换前留存累计真实 Maker 成交额、净财富、参考权益、风险触及、当前快照身份与未结义务。Shadow 按事件水位测量积压、P99/P99.9、完成决策数、选中/Unknown/拒绝比例与拒绝原因。识别订单单独标记。正式经营按授权期对账成交额、成本和退出后的累计净利润。
 
 允许报价的执行服务须配置 `model_lifecycle` 和 `core.mandate.operating`（或仅识别时的 `identification`）。仅执行紧急保护的服务可单独运行。
+
+非零库存求解沿用实例的单记录字节预算作为每轮求解的工作单位上限，每次分配继续检查主机与 cgroup 余量。复核时长约束传播步长，账本货币原子约束利润精度，请求和资本占用分别使用请求数与货币秒。预算耗尽时保留 Unknown。
 
 `operating-report` 使用实例配置核对检查点的环境、账户和部署绑定，并在报告中列出环境与部署标识。它读取包含平仓关账切面的当前 Core 检查点，关账后的轮转检查点也保留该切面。开账早于 T，关账在 T 或之后发起。启用 Core 检查点时，新的关账切面触发下一次检查点写入。从 WAL 恢复出尚未入检查点的关账切面也会触发写入。报告从检查点内的成交、费用、Funding 和现金记录重算精确交易现金差，并输出两处 WAL 锚点、资本占用、决策和命令尝试计数。资本占用按 Core 应用时钟累积。新开账期间报告观察到的资本中性盯市回撤。纳入计算的切面须确认仓位且费用完整，持仓时还须有时效合格的官方 Mark。报告单列跳过的切面数，包含重启和时钟中断。缺少开账基准时两个字段均为空。连续市场路径的最大回撤仍需独立取证。有敞口的时间段缺少标记价、投影有缺口或现金差额不一致时拒绝输出。每单位账本成交额净收益以包含退出成交的全部账本成交额为分母。Maker 名义成交额按关账前取得的交易所标记统计，合并同一成交身份的迟到标记和订单归属，并单列识别单与非识别单。自成交双边归因仍待核验，合格 Maker 成交率为 NotVerified。
 

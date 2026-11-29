@@ -5,7 +5,7 @@ use crate::{
     execution::Binding,
     market::MarketAdapter,
     model_lifecycle::Policy as LifecyclePolicy,
-    private::{self, FillRegistry},
+    private,
 };
 use mm_core::{
     engine::{DecisionRecord, Engine, Event, Receipt, ReceiptOutcome, Work},
@@ -27,7 +27,6 @@ pub struct Session {
     private_epoch: u64,
     last_private_connection: Option<u32>,
     market: MarketAdapter,
-    fills: FillRegistry,
     last_managed_trade_ms: Option<u64>,
     /// The lifecycle's protection policy for the installed model.
     model: Option<ModelConfig>,
@@ -291,7 +290,6 @@ impl Session {
                 .ok_or("private ingress epoch overflow")?,
             last_private_connection: None,
             market,
-            fills: FillRegistry::default(),
             last_managed_trade_ms: None,
             model: None,
             decision_shadow: false,
@@ -571,14 +569,7 @@ impl Session {
             }
             now_ns >= state.decision_review_at(now_ns)?
         } else {
-            let id = state
-                .commands
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or("command id overflow")?;
+            let id = state.next_command_id()?;
             matches!(engine.next_work(now_ns, id), Ok(Work::Decide { .. }))
         };
         if !due || now_ns >= engine.state().risk_send_deadline_ns()? {
@@ -587,7 +578,7 @@ impl Session {
         let started = std::time::Instant::now();
         crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
         let sequence = engine.state().sequence;
-        let result = engine.decide(now_ns, !self.decision_shadow);
+        let result = engine.decide(now_ns, !self.decision_shadow, crate::model_lifecycle::resource_pressure::check_solver_memory);
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut note = DecisionNote {
             sequence,
@@ -870,13 +861,7 @@ impl Session {
         let observation = self.market.observation(&packet).map(|mut observation| {
             observation.connection = connection;
             observation.sampled_receive_ns = sampled_receive_ns;
-            observation.environment = connection.map(|_| {
-                match self.binding.environment {
-                    crate::Environment::Live => "live",
-                    crate::Environment::Demo => "demo",
-                }
-                .into()
-            });
+            observation.environment = connection.map(|_| self.binding.environment.as_str().into());
             observation
         });
         if let Ok(observation) = &observation {
@@ -1077,7 +1062,7 @@ impl Session {
         receive_ns: u64,
     ) -> Result<private::FillBatch> {
         let v = evidence.raw.get("data").unwrap_or(&evidence.raw);
-        let mut batch = self.fills.stage(&self.binding, state, evidence)?;
+        let mut batch = private::stage_fills(&self.binding, state, &evidence.fills)?;
         // Keep the terminal in the very same canonical/WAL transaction as
         // its last TRADE. The joint law consumes one notification, not two
         // independent hazards; the ledger still books only the actual fill.
@@ -1295,7 +1280,6 @@ impl Session {
         let private::FillBatch {
             facts,
             external,
-            new_identities,
             requires_account_refresh: terminal_generation_unknown,
         } = self.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = v["e"].as_str();
@@ -1411,7 +1395,6 @@ impl Session {
             .is_some_and(|(s, h)| *s == sequence && *h == evidence_hash);
         if committed {
             // A post-commit model or health error cannot roll back the facts.
-            self.fills.commit(new_identities);
             self.last_managed_trade_ms = last_managed_trade_ms;
             self.last_private_transport_ns = receive_ns;
         }
@@ -1509,10 +1492,11 @@ impl Session {
         }
         Ok(sequence)
     }
-    pub fn apply_history(
+    pub(crate) fn apply_history(
         &mut self,
         engine: &mut Engine,
-        evidence: &crate::private::PrivateEvidence,
+        fills: &[private::Fill],
+        evidence_hash: &str,
         mut extra: Vec<mm_core::input::Fact>,
         now_ns: u64,
     ) -> Result<u64> {
@@ -1520,9 +1504,8 @@ impl Session {
         let private::FillBatch {
             mut facts,
             external,
-            new_identities,
             ..
-        } = self.fills.stage(&self.binding, engine.state(), evidence)?;
+        } = private::stage_fills(&self.binding, engine.state(), fills)?;
         let carried_facts = !extra.is_empty();
         extra.retain(|fact| match fact {
             mm_core::input::Fact::Cash {
@@ -1534,7 +1517,7 @@ impl Session {
             } => engine.state().ledger.recorded_cash(id) != Some((*delta, *residual, *capital)),
             _ => true,
         });
-        if carried_facts && extra.is_empty() && evidence.fills.is_empty() {
+        if carried_facts && extra.is_empty() && fills.is_empty() {
             return Ok(engine.state().sequence);
         }
         facts.extend(extra);
@@ -1546,7 +1529,7 @@ impl Session {
             .map_or(Ok(1), |s| {
                 s.0.checked_add(1).ok_or("history sequence overflow")
             })?;
-        let result = self.apply_frame(
+        let sequence = self.apply_frame(
             engine,
             Frame {
                 epoch: 1,
@@ -1557,24 +1540,12 @@ impl Session {
                 receive_ns: now_ns,
                 wall_time_ns: 0,
                 exchange_time_ns: None,
-                evidence_hash: evidence.evidence_hash.clone(),
+                evidence_hash: evidence_hash.to_owned(),
                 facts,
             },
             now_ns,
             false,
-        );
-        let committed =
-            engine
-                .state()
-                .source_sequences
-                .get(source)
-                .is_some_and(|(accepted, hash)| {
-                    *accepted == sequence && *hash == evidence.evidence_hash
-                });
-        if committed {
-            self.fills.commit(new_identities);
-        }
-        let sequence = result?;
+        )?;
         // As on the stream: the reconciliation that follows decides whether
         // the account still agrees with the ledger.
         let sequence = if external > 0 {

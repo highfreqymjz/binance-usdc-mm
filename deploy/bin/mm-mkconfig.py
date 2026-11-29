@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
-"""Provision Live Shadow or prepare a separately reviewed Demo Execution config.
+"""Provision public Shadow or an independently authorized Live execution instance.
 
 usage: mm-mkconfig.py --venue binance --symbol SYMBOL [--bin PATH]
-                      --out DIR --replace
+                      --out DIR (--policy PATH | --live-policy PATH | --replace)
                       --server-uncertainty-ms N
                       --exclusive-request-scopes
 
-Demo first install uses --demo-policy POLICY --out DIR with the same venue,
-symbol and runtime options, an explicit server clock bound, and exclusive
-request scopes. The installer derives the contract's venue fields, request
-budget, runtime and learning configuration for separate launch authorization.
-An existing reviewed --demo-execution-template CONFIG can also be used.
 The runtime fetches public exchangeInfo using the instance network guard.
 
 Units (price_decimals, quantity_decimals, tick, lot) and limits are derived
@@ -24,9 +19,7 @@ exactly from Binance rules, the same way the service checks them
            lists none); rateLimits -> capacities
            of the x-mbx-* budget dimensions.
 Refused: the contract is absent, listed twice, not trading, or a value is not an
-exact decimal on the grid. Refused as well, before and after: anything that is not a
-public shadow (private, execution, control_socket, or any
-order capability). WAL, stop file, runlog and alerts paths are placed under DIR.
+exact decimal on the grid. Shadow provisioning refuses private transport and execution capabilities. WAL, stop file, runlog and alerts paths are placed under DIR.
 The public generator leaves account fee_schedule null. Account-specific rates require an authenticated observation.
 The public Shadow mandate can carry the operating authorization (profit-rate
 floor, resource rates, multiplier steps, review horizon, ρ_max) the control
@@ -57,25 +50,28 @@ class Refused(Exception):
     pass
 
 
-def read_instruments(binary, venue, environment, symbol, directory):
-    result = subprocess.run([binary, "--venue", venue, "--environment", environment,
-                             "--symbol", symbol, "query", "instruments", "--state-dir", directory],
+def read_evidence(binary, venue, symbol, directory, query, path, private=False, extra=(), symbol_scoped=True):
+    result = subprocess.run([binary, "--venue", venue, "--environment", "live",
+                             "--symbol", symbol, "query", query, "--state-dir", directory, *extra],
                             stdout=subprocess.PIPE, check=False)
     if result.returncode:
-        raise Refused(f"instruments query exited with status {result.returncode}")
-    evidence = json.loads(result.stdout, parse_float=D)
-    if not isinstance(evidence, dict):
-        raise Refused("invalid instruments query evidence")
-    source = evidence.get("source")
-    if (evidence.get("schema") != "mm-query-evidence-v1" or evidence.get("status") != 200
-            or evidence.get("accepted") is not True or evidence.get("venue") != venue
-            or evidence.get("environment") != environment or evidence.get("symbol") != symbol
-            or not isinstance(source, dict) or source.get("method") != "GET"
-            or source.get("path") != "/fapi/v1/exchangeInfo" or source.get("authenticated") is not False
+        raise Refused(f"{query} query exited with status {result.returncode}")
+    evidence = json.loads(result.stdout)
+    source = evidence.get("source") if isinstance(evidence, dict) else None
+    if (not isinstance(source, dict) or evidence.get("schema") != "mm-query-evidence-v1"
+            or evidence.get("status") != 200 or evidence.get("accepted") is not True
+            or evidence.get("venue") != venue or evidence.get("environment") != "live"
+            or evidence.get("symbol") != symbol or source.get("method") != "GET"
+            or source.get("path") != path or source.get("authenticated") is not private
             or not re.fullmatch(r"[0-9a-f]{64}", str(source.get("body_sha256")))
-            or not isinstance(evidence.get("payload"), dict)):
-        raise Refused("instruments evidence does not match the requested public API read")
-    return evidence["payload"], source["body_sha256"]
+            or (private and symbol_scoped and source.get("parameters", {}).get("symbol") != symbol)):
+        raise Refused(f"{query} evidence differs from the requested read")
+    return evidence
+
+
+def read_instruments(binary, venue, symbol, directory):
+    evidence = read_evidence(binary, venue, symbol, directory, "instruments", "/fapi/v1/exchangeInfo")
+    return evidence["payload"], evidence["source"]["body_sha256"]
 
 
 def decimals_of(value, what):
@@ -134,16 +130,39 @@ def one(items, symbol, key):
     return found[0]
 
 
+def linear_assets(row):
+    base, quote = row.get("baseAsset"), row.get("quoteAsset")
+    if "contractSize" in row and decimals_of(row["contractSize"], "contractSize")[0] != 1:
+        raise Refused("nonunit contractSize is unsupported")
+    if not (isinstance(base, str) and base and quote in ("USDT", "USDC")
+            and base != quote and row.get("marginAsset") == quote
+            and row.get("symbol") == base + quote and row.get("contractType") == "PERPETUAL"
+            and row.get("underlyingType") == "COIN" and row.get("status") == "TRADING"):
+        raise Refused("unsupported linear perpetual: %s" % row.get("symbol"))
+    return base, quote
+
+
+def market_identity(body, symbol):
+    rows = body["symbols"]
+    base, quote = linear_assets(one(rows, symbol, "symbol"))
+    references = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("baseAsset") != base or row.get("symbol") == symbol:
+            continue
+        try:
+            rules, *_ = binance(body, row["symbol"])
+            check_rules(rules)
+        except (Refused, KeyError, TypeError):
+            continue
+        references.append({"symbol": row["symbol"], "units": rules["units"]})
+    if len(references) > 1:
+        raise Refused("ambiguous reference instrument")
+    return {"settlement_currency": quote, "reference_market": next(iter(references), None)}
+
+
 def binance(body, symbol):
     s = one(body.get("symbols") or [], symbol, "symbol")
-    if s.get("contractType") != "PERPETUAL":
-        raise Refused("%s contractType is %s, not PERPETUAL" % (symbol, s.get("contractType")))
-    if s.get("status") != "TRADING":
-        raise Refused("%s status is %s, not TRADING" % (symbol, s.get("status")))
-    if s.get("quoteAsset") != "USDC" or s.get("marginAsset") != "USDC":
-        raise Refused("%s is not a USDC-margined USDC contract" % symbol)
-    if s.get("underlyingType") not in (None, "COIN"):
-        raise Refused("%s underlyingType %s is not COIN" % (symbol, s.get("underlyingType")))
+    linear_assets(s)
     filters = s.get("filters") or []
 
     def get(name, required=True):
@@ -523,7 +542,7 @@ def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):
             "server_uncertainty_ms": server_uncertainty_ms}
 
 
-def initial_config(policy, venue, symbol, rules, directory):
+def initial_config(policy, venue, symbol, rules, directory, identity):
     required = {"deployment", "account", "account_policy", "exit_reserve_numerator",
                 "exit_reserve_denominator", "money_decimals", "core", "runtime"}
     if not isinstance(policy, dict) or set(policy) != required:
@@ -544,7 +563,7 @@ def initial_config(policy, venue, symbol, rules, directory):
     contract = {key: policy[key] for key in ("money_decimals", "account_policy",
                 "exit_reserve_numerator", "exit_reserve_denominator")}
     contract.update(identity={"venue": venue, "instrument": symbol, "account": policy["account"],
-                              "settlement_currency": "USDC", "rules_version": 1,
+                              **identity, "rules_version": 1,
                               "model_version": 1, "mandate_version": 1},
                     capabilities=caps, maintenance=[], fee_schedule=None, limits=dict(rules, version=1))
     return dict(runtime, private=False, binding={"venue": venue, "environment": "live",
@@ -552,7 +571,7 @@ def initial_config(policy, venue, symbol, rules, directory):
                 core=dict(core, contract=dict(contract)), status_socket=os.path.join(directory, "status.sock"))
 
 
-def publish_config(directory, config, replace, binary, venue, environment, symbol, execution=False):
+def publish_config(directory, config, replace, binary, venue, symbol, execution=False):
     target = os.path.join(directory, "config.json")
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".config-", delete=False) as output:
         temp_path = output.name
@@ -565,7 +584,7 @@ def publish_config(directory, config, replace, binary, venue, environment, symbo
             os.fsync(output.fileno())
             command = ["validate-execution", "--config", temp_path] if execution else [
                 "shadow", "--config", temp_path, "--validate-only"]
-            check = subprocess.run([binary, "--venue", venue, "--environment", environment,
+            check = subprocess.run([binary, "--venue", venue, "--environment", "live",
                                     "--symbol", symbol, *command], stdout=subprocess.PIPE)
             if check.returncode:
                 raise Refused("runtime rejected the generated configuration")
@@ -586,56 +605,69 @@ def publish_config(directory, config, replace, binary, venue, environment, symbo
         os.close(fd)
 
 
-def demo_execution_mode(mandate):
-    if not isinstance(mandate, dict):
-        raise Refused("Demo mandate must be a reviewed risk scope")
-    operating = mandate.get("operating") is not None
-    identification = mandate.get("identification") is not None
-    if operating == identification:
-        raise Refused("Demo requires exactly one operating or identification mandate")
+def live_initial_config(policy, args, rules, multiplier, band, market_rules, directory, identity):
+    required = {"deployment", "account", "account_policy", "account_product_access_confirmed", "money_decimals",
+                "quantity_decimals", "exit_reserve_numerator", "exit_reserve_denominator",
+                "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale"}
+    if not isinstance(policy, dict) or set(policy) != required:
+        raise Refused("Live policy requires " + ", ".join(sorted(required)))
+    if policy["account_product_access_confirmed"] is not True:
+        raise Refused("account product eligibility must be confirmed")
+    mandate = policy["mandate"]
+    if not (mandate.get("operating") or mandate.get("identification")):
+        raise Refused("missing Live risk mandate")
     end = mandate.get("expires_ns")
     cutoff = mandate.get("disposal_cutoff_ns")
     if type(end) is not int or type(cutoff) is not int or not time.time_ns() < end <= cutoff <= U64:
-        raise Refused("Demo requires a future operating end and an explicit disposal cutoff at or after that end")
-    return "economic" if operating else "diagnostic"
-
-
-def demo_initial_config(policy, args, rules, multiplier, band, market_rules, directory):
-    required = {"deployment", "account", "account_policy", "maintenance", "money_decimals",
-                "quantity_decimals", "exit_reserve_numerator", "exit_reserve_denominator",
-                "capabilities", "mandate", "account_inception_ms", "mode"}
-    if not isinstance(policy, dict) or not required <= policy.keys() or policy.keys() - required - {"fee_schedule"}:
-        raise Refused("Demo policy requires " + ", ".join(sorted(required)) + "; optional fee_schedule")
-    for field in ("deployment", "account"):
-        if not isinstance(policy[field], str) or not policy[field].strip():
-            raise Refused(f"Demo {field} must be explicitly identified")
-    mandate = policy["mandate"]
-    if policy["mode"] != demo_execution_mode(mandate):
-        raise Refused("Demo mode must match its mandate: diagnostic for identification or economic for operating")
+        raise Refused("Live policy requires reviewed operating and disposal deadlines")
     units = rules["units"]
     money = policy["money_decimals"]
     if (type(money) is not int
             or not units["price_decimals"] + units["quantity_decimals"] <= money <= 18
             or type(policy["quantity_decimals"]) is not int
             or policy["quantity_decimals"] != units["quantity_decimals"]):
-        raise Refused("Demo mandate and maintenance must use reviewed money and quantity atom scales")
+        raise Refused("Live mandate and maintenance must use reviewed money and quantity atom scales")
     inception = policy["account_inception_ms"]
     if type(inception) is not int or not 0 < inception < time.time_ns() // 1_000_000:
-        raise Refused("Demo account inception must be an explicit earlier exchange time in milliseconds")
+        raise Refused("Live account inception must be an explicit earlier exchange time in milliseconds")
 
-    contract = {key: policy[key] for key in ("money_decimals", "account_policy", "maintenance",
+    read = (args.bin, args.venue, args.symbol, directory)
+    account = read_evidence(*read, "account-config", "/fapi/v1/accountConfig", True, symbol_scoped=False)["payload"]
+    if account.get("canTrade") is not True or account.get("multiAssetsMargin") is not False or account.get("dualSidePosition") is not False:
+        raise Refused("Live requires a trade-enabled single-asset one-way account")
+    rows = read_evidence(*read, "symbol-config", "/fapi/v1/symbolConfig", True)["payload"]
+    observed = one(rows, args.symbol, "symbol")
+    auto_add = observed.get("isAutoAddMargin")
+    if observed.get("marginType") != "ISOLATED" or not (auto_add is False or auto_add == "false"):
+        raise Refused("Live requires isolated margin with automatic margin addition disabled")
+    if type(observed.get("leverage")) is not int or observed["leverage"] <= 0:
+        raise Refused("account leverage missing")
+    observed_policy = {"leverage": observed["leverage"], "margin_mode": "isolated",
+                       "position_mode": "one_way", "auto_add_margin": False}
+    if observed_policy != policy["account_policy"]:
+        raise Refused("actual account settings differ from the authorized leverage or margin policy")
+    commission = read_evidence(*read, "commission", "/fapi/v1/commissionRate", True)
+    tiers = read_evidence(*read, "leverage-bracket", "/fapi/v1/leverageBracket", True,
+                          ("--money-decimals", str(money)))["normalized"]
+    if tiers.get("money_decimals") != money or not tiers.get("maintenance"):
+        raise Refused("missing account maintenance brackets in the authorized settlement scale")
+    contract = {key: policy[key] for key in ("money_decimals", "account_policy",
                                             "exit_reserve_numerator", "exit_reserve_denominator", "capabilities")}
     contract.update(
         identity={"venue": args.venue, "instrument": args.symbol, "account": policy["account"],
-                  "settlement_currency": "USDC", "rules_version": 1, "model_version": 1, "mandate_version": 1},
+                  **identity, "rules_version": 1, "model_version": 1, "mandate_version": 1},
         limits=dict(rules, version=1),
         market_limits=dict(market_rules, version=1) if market_rules is not None else None,
         multiplier_numerator=multiplier[0], multiplier_denominator=multiplier[1],
-        fee_schedule=policy.get("fee_schedule"),
+        maintenance=tiers["maintenance"],
+        fee_schedule=dict(commission["normalized"], venue=args.venue, instrument=args.symbol, account=policy["account"],
+                          fee_currency=identity["settlement_currency"], rounding_scale=policy["fee_rounding_scale"],
+                          effective_ms=commission["source"]["received_at_ms"], expires_ms=None, version=1,
+                          source="commissionRate:" + commission["source"]["body_sha256"], eligible=True),
     )
     if band is not None:
         contract["price_band"] = band
-    # Local defaults for one BTCUSDC instance. The runtime checks request
+    # Local defaults for one instrument. The runtime checks request
     # loads against the observed venue windows and refuses incompatible timing.
     timeout = 300
     configured_requests = {
@@ -651,14 +683,14 @@ def demo_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     return {
         "private": True, "timeout_ms": timeout, "ping_interval_ms": 250, "silence_timeout_ms": 1_500,
         "reconnects": 8, "maximum_record_bytes": 32 << 20, "core_wal_segment_bytes": 128 << 20,
-        "binding": {"venue": args.venue, "environment": "demo", "deployment": policy["deployment"],
+        "binding": {"venue": args.venue, "environment": "live", "deployment": policy["deployment"],
                     "contract": contract},
         "core": {"contract": contract, "mandate": mandate, "maximum_orders": 8,
                  "maximum_commands": 32, "maximum_book_levels": 4_096,
                  "maximum_frame_facts": 8_192, "maximum_sources": 64, "requests": configured_requests,
-                 "safety_policy": {"provenance": "demo-first-install", "health_ttl_ms": 5_000,
+                 "safety_policy": {"provenance": "live-first-install", "health_ttl_ms": 5_000,
                                    "countdown_ms": 30_000, "delivery_budget_ms": 1_000}},
-        "execution": {"owner": "demo-" + os.path.basename(directory), "clock_epoch": policy["deployment"],
+        "execution": {"owner": "live-" + os.path.basename(directory), "clock_epoch": policy["deployment"],
                       "lease_ms": 2_000, "maximum_admission_ms": 350,
                       "recovery": {"inception_ms": inception, "retained_since_ms": inception,
                                    "maximum_pages": 32, "refresh_ms": 2_500, "health_ttl_ms": 5_000,
@@ -668,54 +700,21 @@ def demo_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     }
 
 
-def prepare_demo(args, directory):
-    if args.policy or args.replace:
-        raise Refused("Demo first installation cannot use the Live Shadow policy or replace an instance")
-    if args.demo_policy:
-        if not args.exclusive_request_scopes or args.server_uncertainty_ms is None:
-            raise Refused("Demo policy installation requires --server-uncertainty-ms and --exclusive-request-scopes")
-    elif args.server_uncertainty_ms is not None or args.exclusive_request_scopes:
-        raise Refused("Demo template installation uses the reviewed template's timing and request scopes")
-    if os.listdir(directory):
-        raise Refused("Demo installation requires an empty instance directory")
-    instance = os.path.basename(directory)
-    learner = os.path.join("/var/lib/mm-learner", instance)
-    if any(os.path.realpath(path) != path for path in (directory, learner)):
-        raise Refused("Demo state directories cannot resolve through an alias")
-    if os.path.commonpath([directory, learner]) in (directory, learner):
-        raise Refused("Demo Trader and Learner directories must be disjoint")
-    if os.path.exists(learner) and os.listdir(learner):
-        raise Refused("Demo installation requires a fresh Learner directory")
-    with open(args.demo_policy or args.demo_execution_template) as source:
-        supplied = json.load(source)
-    body, digest = read_instruments(args.bin, args.venue, "demo", args.symbol, directory)
-    rules, (num, den), limits, band, market_rules = binance(body, args.symbol)
+def prepare_live(args, directory):
+    learner = os.path.join("/var/lib/mm-learner", os.path.basename(directory))
+    if os.listdir(directory) or (os.path.exists(learner) and os.listdir(learner)):
+        raise Refused("Live initialization requires fresh Trader and Learner directories")
+    if any(os.path.realpath(path) != path for path in (directory, learner)) or os.path.commonpath([directory, learner]) in (directory, learner):
+        raise Refused("Live Trader and Learner directories must be disjoint and unaliased")
+    with open(args.live_policy) as source:
+        policy = json.load(source)
+    body, digest = read_instruments(args.bin, args.venue, args.symbol, directory)
+    rules, multiplier, limits, band, market = binance(body, args.symbol)
     check_rules(rules)
-    if args.demo_policy:
-        config = demo_initial_config(supplied, args, rules, (num, den), band, market_rules, directory)
-    else:
-        config = supplied
-        binding = config["binding"]
-        identity = binding["contract"]["identity"]
-        if (binding["venue"], binding["environment"], identity["instrument"]) != (args.venue, "demo", args.symbol):
-            raise Refused("Demo requires an explicitly scoped Demo execution template")
-        if binding["contract"] != config["core"]["contract"]:
-            raise Refused("template binding and Core contracts differ")
-        # Monetary and quantity atoms in an existing template are reviewed.
-        contract = config["core"]["contract"]
-        version = contract["limits"]["version"]
-        if (contract["limits"] != dict(rules, version=version)
-                or contract.get("market_limits") != (dict(market_rules, version=version) if market_rules is not None else None)
-                or contract.get("price_band") != band
-                or (contract["multiplier_numerator"], contract["multiplier_denominator"]) != (num, den)):
-            raise Refused("reviewed Demo contract differs from Demo exchangeInfo")
-    mode = demo_execution_mode(config["core"]["mandate"])
+    config = live_initial_config(policy, args, rules, multiplier, band, market, directory, market_identity(body, args.symbol))
     rebuild_request_limits(config["core"]["requests"], limits)
-    if args.demo_policy:
-        config["execution"].update(public_request_policy(
-            config["core"]["requests"]["budget"]["limits"],
-            config["timeout_ms"], args.server_uncertainty_ms))
-
+    config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"],
+                                                      config["timeout_ms"], args.server_uncertainty_ms))
     initialize_public_learning(config, rules, learner, time.time_ns())
     check_learning_contract(config["model_lifecycle"], config["public_learning"])
     timeout = config["timeout_ms"]
@@ -732,10 +731,8 @@ def prepare_demo(args, directory):
     if config.get("alerts") is not None:
         config["alerts"]["file"] = os.path.join(directory, "alerts.jsonl")
 
-    publish_config(directory, config, False, args.bin, args.venue, "demo", args.symbol, execution=True)
-    return {"config": os.path.join(directory, "config.json"), "venue": args.venue,
-            "environment": "demo", "symbol": args.symbol, "instruments_sha256": digest,
-            "mode": mode}
+    publish_config(directory, config, False, args.bin, args.venue, args.symbol, execution=True)
+    return {"config": os.path.join(directory, "config.json"), "symbol": args.symbol, "instruments_sha256": digest}
 
 
 def main(argv=None):
@@ -744,9 +741,7 @@ def main(argv=None):
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
-    demo = ap.add_mutually_exclusive_group()
-    demo.add_argument("--demo-policy", help="reviewed Demo account, accounting and risk policy")
-    demo.add_argument("--demo-execution-template", help="reviewed Demo execution configuration; public learning and state paths are generated")
+    ap.add_argument("--live-policy", help="reviewed Live account and funding authority for a fresh instance")
     ap.add_argument("--policy", help="operating and resource policy for first installation")
     ap.add_argument("--replace", action="store_true", help="overwrite an existing DIR/config.json")
     ap.add_argument("--server-uncertainty-ms", type=int,
@@ -757,9 +752,11 @@ def main(argv=None):
     try:
         target = os.path.join(os.path.abspath(a.out), "config.json")
         out = os.path.abspath(a.out)
-        if a.demo_policy or a.demo_execution_template:
+        if a.live_policy:
+            if a.policy or a.replace or not a.exclusive_request_scopes or not a.server_uncertainty_ms:
+                raise Refused("Live first install needs exclusive request scopes and clock uncertainty")
             os.makedirs(out, mode=0o750, exist_ok=True)
-            print(json.dumps(prepare_demo(a, out), indent=1))
+            print(json.dumps(prepare_live(a, out), indent=1))
             return 0
         if a.server_uncertainty_ms is None or not a.exclusive_request_scopes:
             raise Refused("Live Shadow requires --server-uncertainty-ms and --exclusive-request-scopes")
@@ -780,11 +777,12 @@ def main(argv=None):
             if (c["binding"]["venue"] != a.venue or c["binding"]["environment"] != "live"
                     or c["binding"]["contract"]["identity"]["instrument"] != a.symbol):
                 raise Refused("instance identity differs from the requested live instrument")
-        body, digest = read_instruments(a.bin, a.venue, "live", a.symbol, out)
+        body, digest = read_instruments(a.bin, a.venue, a.symbol, out)
         rules, (num, den), limits, band, market_rules = binance(body, a.symbol)
         check_rules(rules)
+        identity = market_identity(body, a.symbol)
         if a.policy:
-            c = initial_config(policy, a.venue, a.symbol, rules, out)
+            c = initial_config(policy, a.venue, a.symbol, rules, out, identity)
             public_only(c, a.policy)
         timeout = c["timeout_ms"]
         refresh = max(60_000, timeout)
@@ -818,7 +816,8 @@ def main(argv=None):
         if mandate["capital_authorization"]["basis"] == "dedicated_amount":
             mandate["capital_authorization"]["limit_product_atoms"] *= scale
         for contract in (c["binding"]["contract"], c["core"]["contract"]):
-            contract["identity"]["instrument"] = a.symbol
+            if any(contract["identity"].get(key) != value for key, value in identity.items()):
+                raise Refused("market identity changed; existing evidence cannot be rebound")
             version = contract["limits"].get("version", contract["identity"].get("rules_version", 1))
             contract["limits"] = dict(rules, version=version)
             contract["market_limits"] = dict(market_rules, version=version) if market_rules is not None else None
@@ -854,7 +853,7 @@ def main(argv=None):
             c["alerts"]["file"] = os.path.join(out, "alerts.jsonl")
         public_only(c, "the generated config")
         os.makedirs(out, mode=0o750, exist_ok=True)
-        publish_config(out, c, a.replace, a.bin, a.venue, "live", a.symbol)
+        publish_config(out, c, a.replace, a.bin, a.venue, a.symbol)
     except Refused as e:
         print("mm-mkconfig: refused: %s" % e, file=sys.stderr)
         return 2

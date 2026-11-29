@@ -10,7 +10,7 @@ static PRESSURE_COUNTERS: LazyLock<Mutex<BTreeMap<PathBuf, u64>>> =
 
 /// Recheck headroom before solver allocation stages. Current usage includes
 /// the previous publication, retained candidates and concurrent process memory.
-pub(super) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()> {
+pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()> {
     #[cfg(target_os = "linux")]
     {
         if routine_work_should_wait() {

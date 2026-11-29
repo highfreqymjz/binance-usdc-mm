@@ -12,10 +12,10 @@
 
 ## 1. 经营范围与不变量
 
-- 单实例、单交易所，Binance BTCUSDC 为唯一交易合约。BTCUSDC 自身观测和官方 Mark、Index、Funding 构成基础市场核。BTCUSDT BBO 可作为通过 §3.4 验收的只读防御协变量。生产仅有一个报价器，禁止独立 Lead–Lag 策略、跨合约交易腿及独立 Alpha 奖励。共享账户的其他合约事实仍按 §2.2 进入账户风险。
+- 单实例、单交易所，每个实例绑定一个 Binance USDⓈ-M 线性永续交易合约。主合约 自身观测和官方 Mark、Index、Funding 构成基础市场核。参考市场 BBO 可作为通过 §3.4 验收的只读防御协变量。生产仅有一个报价器，禁止独立 Lead–Lag 策略、跨合约交易腿及独立 Alpha 奖励。共享账户的其他合约事实仍按 §2.2 进入账户风险。
 
-BTCUSDT Futures BBO 以独立来源 `public/btcusdt/bookTicker` 进入规范事实。其买卖量失衡使用共同左极限协变量和新鲜度门，Learner 与 Trader 使用同一计算。在相同后到批次上比较完整模型、固定现任参数、泊松参照和 BTCUSDT 权重置零的模型，参考特征的前瞻收益须单独记录。
-- 逐仓、单向持仓、初始杠杆 5×、关闭自动追加保证金；全部实际设置由交易所核验。正常经营只发 post-only Maker；只有独立授权且经实际风险不变量验证的减仓可使用 reduce-only 主动指令。拒绝及部分成交是正常结果，不假设退出必定成功。
+绑定的同基础资产永续 BBO 以独立来源 `public/reference/bookTicker` 进入规范事实。候选由交易所元数据发现，参考盘口使用自身数量与价格格。其买卖量失衡使用共同左极限协变量和新鲜度门，Learner 与 Trader 使用同一计算。在相同后到批次上比较完整模型、固定现任参数、泊松参照和 参考市场 权重置零的模型，参考特征的前瞻收益须单独记录。
+- 逐仓、单向持仓、杠杆与账户实际设置和明确授权一致、关闭自动追加保证金；全部实际设置由交易所核验。正常经营只发 post-only Maker；只有独立授权且经实际风险不变量验证的减仓可使用 reduce-only 主动指令。拒绝及部分成交是正常结果，不假设退出必定成功。
 - 在统计资格、明确授权的风险和交易资源约束内最大化真实自融资净经营财富。成交量只作为诊断和同分排序指标，不产生独立虚拟收益，也不通过利润权重调节改变净利润目标。有限期损失触及概率与账户硬风险独立评估和保护。价差、队列优先权、延迟和资金周转由统一的局部动作价值接口定价。
 - 在小型价格接受者适用域中，自有动作不改变外部市场路径律。自有挂量须从外部深度剔除或纳入可证包络。按实际盘口占比、被动报价规模、主动退出的逐档深度消耗及前瞻校准判定适用域。无法确定容量时停止受影响的增险。
 - 两个长期运行核心：Trader 为唯一权威事实写者、账本写者和发送者；Learner 持续校准、预测精化、局部价值证据核对及发布，无发送权限。独立 watchdog 只保护。Shadow 与 Real 使用同一生产经济路径；发送权限独立隔离。
@@ -54,7 +54,7 @@ Trader 按本地单调接收序号提交真实市场、账户、订单与命令�
 
 REST 用于启动/变更核验、后台核账和按身份查询，不在逐行情同步决策路径执行。市场及账户事实的所需官方资源包括 `/fapi/v1/exchangeInfo`、`/fapi/v1/time`、`/fapi/v1/depth`、`/fapi/v1/premiumIndex`、`/fapi/v3/account`、`/fapi/v3/positionRisk`、`/fapi/v1/accountConfig`、`/fapi/v1/symbolConfig`、`/fapi/v1/leverageBracket`、`/fapi/v1/commissionRate`、`/fapi/v1/openOrders`、`/fapi/v1/openAlgoOrders`、`/fapi/v1/order`、`/fapi/v1/userTrades`、`/fapi/v1/income`、`/fapi/v1/apiTradingStatus`、`/fapi/v1/rateLimit/order`、`/fapi/v1/fundingInfo` 与 `/fapi/v1/fundingRate`。端点是否仍适用、权限、签名、参数、响应字段和权重必须以部署时官方 USDⓈ-M 文档和目标账户响应验收；列入本合同不代表当前代码已接通或账户已有权限。按端点当前查询参数取数并按事实身份去重。当前 `/fapi/v1/income` 使用 `startTime`/`endTime` 查询，不使用已移除的 `page` 参数；`/fapi/v1/userTrades` 仅支持最近 3 个月历史查询。系统长期留存自己的成交、费用及 Funding 核账证据，不以 REST 历史接口充当审计归档。
 
-Binance 当前 REST 语义进一步约束这些查询的解释：`GET /fapi/v1/apiTradingStatus` 是签名的 `USER_DATA` 查询，省略 `symbol` 时按 IP 权重 10 返回各合约指标及 `ACCOUNT` 指标，提供 `symbol` 时权重为 1；只有达到记录阈值的指标才会出现在 `indicators` 中。返回的 `value`、`triggerValue`、`isLocked` 与 `plannedRecoverTime` 是交易所状态证据，不能替代本地逐订单归属的 UFR/ICR 等统计。该接口已接入完整恢复证明与轻量账户健康刷新，响应必须包含布尔型 `isLocked`，锁定或畸形响应阻止健康授予；锁定尚未作为独立持久状态保存，解锁后的解除流程仍需明确并验收。`GET /fapi/v1/rateLimit/order` 是签名的 `USER_DATA` 查询，IP 权重为 1，返回 `rateLimitType`、`interval`、`intervalNum` 和 `limit` 等配置，不是当前已用额度计数；该配置已在完整恢复时解析，并逐维核对本地订单计数预算的时间窗和容量。已用请求计数仍从实际响应头和本地已发送请求事实维护。`GET /fapi/v1/fundingInfo` 返回发生 Funding cap/floor 或周期调整的合约记录，IP 权重为 0。该接口与 `fundingRate` 在 `limit ≤ 200` 时共享每 5 分钟 500 次/IP 配额；`fundingRate` 在 `limit > 200` 时使用独立的每 5 分钟 100 次/IP 配额。空 `fundingInfo` 数组只表示没有被该接口报告的调整记录，不能解释为 BTCUSDC 不存在标准 Funding 规则，标准规则需结合合约信息及实时 Funding 一并确认。`GET /fapi/v1/fundingRate` 的 `startTime` 与 `endTime` 均为包含端点；两者都省略时，交易所只返回最近 200 条，即使请求的 `limit` 为 1000。带时间范围时结果按升序返回，超过 `limit` 时从 `startTime` 起截断。`limit` 默认 100、最大 1000，响应包含 `symbol`、`fundingRate`、`fundingTime`、`markPrice` 和自 2026-07-23 起提供的 `rateType`；其合法值为 `Regular` 与 `Special`，前者是常规 Funding，后者是由股票股息产生的额外 Funding。`Special` 必须按独立类型保留，不得并入常规周期费率的估计；两种类型都只是公开费率/结算时点观测，实际账户现金仍以 `/fapi/v1/income` 的身份化结算记录为准。历史遍历必须按最后一条 `fundingTime` 推进窗口、在边界重叠时按 `(symbol, fundingTime, rateType)` 去重，并显式检测未推进或空页，不能把单次查询当作完整历史。
+Binance 当前 REST 语义进一步约束这些查询的解释：`GET /fapi/v1/apiTradingStatus` 是签名的 `USER_DATA` 查询，省略 `symbol` 时按 IP 权重 10 返回各合约指标及 `ACCOUNT` 指标，提供 `symbol` 时权重为 1；只有达到记录阈值的指标才会出现在 `indicators` 中。返回的 `value`、`triggerValue`、`isLocked` 与 `plannedRecoverTime` 是交易所状态证据，不能替代本地逐订单归属的 UFR/ICR 等统计。该接口已接入完整恢复证明与轻量账户健康刷新，响应必须包含布尔型 `isLocked`，锁定或畸形响应阻止健康授予；锁定尚未作为独立持久状态保存，解锁后的解除流程仍需明确并验收。`GET /fapi/v1/rateLimit/order` 是签名的 `USER_DATA` 查询，IP 权重为 1，返回 `rateLimitType`、`interval`、`intervalNum` 和 `limit` 等配置，不是当前已用额度计数；该配置已在完整恢复时解析，并逐维核对本地订单计数预算的时间窗和容量。已用请求计数仍从实际响应头和本地已发送请求事实维护。`GET /fapi/v1/fundingInfo` 返回发生 Funding cap/floor 或周期调整的合约记录，IP 权重为 0。该接口与 `fundingRate` 在 `limit ≤ 200` 时共享每 5 分钟 500 次/IP 配额；`fundingRate` 在 `limit > 200` 时使用独立的每 5 分钟 100 次/IP 配额。空 `fundingInfo` 数组只表示没有被该接口报告的调整记录，不能解释为 主合约 不存在标准 Funding 规则，标准规则需结合合约信息及实时 Funding 一并确认。`GET /fapi/v1/fundingRate` 的 `startTime` 与 `endTime` 均为包含端点；两者都省略时，交易所只返回最近 200 条，即使请求的 `limit` 为 1000。带时间范围时结果按升序返回，超过 `limit` 时从 `startTime` 起截断。`limit` 默认 100、最大 1000，响应包含 `symbol`、`fundingRate`、`fundingTime`、`markPrice` 和自 2026-07-23 起提供的 `rateType`；其合法值为 `Regular` 与 `Special`，前者是常规 Funding，后者是由股票股息产生的额外 Funding。`Special` 必须按独立类型保留，不得并入常规周期费率的估计；两种类型都只是公开费率/结算时点观测，实际账户现金仍以 `/fapi/v1/income` 的身份化结算记录为准。历史遍历必须按最后一条 `fundingTime` 推进窗口、在边界重叠时按 `(symbol, fundingTime, rateType)` 去重，并显式检测未推进或空页，不能把单次查询当作完整历史。
 
 私有 WebSocket 以一套权威状态机处理 `TRADE_LITE`、`ORDER_TRADE_UPDATE`、`ACCOUNT_UPDATE`、`ACCOUNT_CONFIG_UPDATE`、`MARGIN_CALL` 及 `listenKeyExpired`。Lite 与完整订单更新可先后到达，成交键统一为 `(venue, account, symbol, tradeId)`，同一成交数量只入账一次，迟到费用可按同一身份补齐；REST 回补仍使用同一去重键。账户更新是部分更新，只修改消息明确包含的资产与仓位。`MARGIN_CALL` 是紧急风险事实，不作为及时止损保证。仅依同一连接、同一事件类型明确保证的顺序处理，不能拼造公共流与私有流之间的全局撮合顺序。非目标合约事件不得进入目标策略簿，但合法的其他合约账户变化若影响共享可用资金，必须进入账户风险状态；不能仅因合约不同就重置私有连接。优先使用隔离账户/子账户须以实际授权为准。
 
@@ -106,9 +106,9 @@ $$\partial_{w_i}\ell=1_{e=i}\frac{c_i\sigma_i^-(1-\sigma_i^-)z_{t_1^-}}{\lambda_
 
 ### 3.4 标记与预测资格
 
-可选 BTCUSDT 输入限于轻量 BBO 特征，独立身份、覆盖和接收时钟。只使用决策前已收到的参考信息，统一核可据此调整成交、价格变化和命令竞态的联合预测。以相同真实前瞻样本比较启用及禁用时的公共价格预测，报告信息龄期、CPU 和网络增量。生产启用还须以真实自身订单验证成交条件 Markout、退出或执行质量的净增益。参考缺失或过期时只使用已验证的 BTCUSDC 基础条件律，否则受影响候选降级。参考流无需第二本完整盘口或 Hawkes，也不得写入权威盘口或账本。
+可选 参考市场 输入限于轻量 BBO 特征，独立身份、覆盖和接收时钟。只使用决策前已收到的参考信息，统一核可据此调整成交、价格变化和命令竞态的联合预测。以相同真实前瞻样本比较启用及禁用时的公共价格预测，报告信息龄期、CPU 和网络增量。生产启用还须以真实自身订单验证成交条件 Markout、退出或执行质量的净增益。参考缺失或过期时只使用已验证的 主合约 基础条件律，否则受影响候选降级。参考流无需第二本完整盘口或 Hawkes，也不得写入权威盘口或账本。
 
-公共核为 λ_i(X)F_i(dm|X)，标记包含可识别的数量、价格变化、深度变化、消息年龄及批次上下文。Mark Price 与可成交价分开。BTCUSDC 特征与记忆尺度使用因果接收时间，在相同未来证据上比较时间、标记和价格预测，并检查实际下单延迟之后的 Fill–Markout–Exit。
+公共核为 λ_i(X)F_i(dm|X)，标记包含可识别的数量、价格变化、深度变化、消息年龄及批次上下文。Mark Price 与可成交价分开。主合约 特征与记忆尺度使用因果接收时间，在相同未来证据上比较时间、标记和价格预测，并检查实际下单延迟之后的 Fill–Markout–Exit。
 
 对每个受支持期限 $u$，以决策时已接收信息 $\mathcal F_t$ 发布 $\alpha_t(u)=E[M_{t+u}-M_t\mid\mathcal F_t]$、$v_t(u)=\operatorname{Var}(M_{t+u}-M_t\mid\mathcal F_t)$ 及其不确定性，得到 $P_{\mathrm{theo}}(t,u)=M_t+\alpha_t(u)$。$M$ 在公共预测中为可观察中间价；进入 §8 的经济财富前须使用同一估值口径或显式计入中间价与 Mark 的差异。无条件期限曲线与按动作和成交条件得到的价格预测分别校准。
 
@@ -245,13 +245,17 @@ $$\Delta R_n^{run}=\int_{t_n}^{t_{n+1}}q_{u^-}^2v_u\,du,$$
 
 ### 8.3 真实可达库存格上的有限期续值
 
-Learner 在当前真实可达的有符号整数库存格上计算 $H(q;\theta_t,h)$，$h=T-t$ 为剩余经营时间。慢变量 $\theta_t$ 包括经校准的市场及执行参数、资源和授权条件，按局部冻结或分段处理。每个快照声明共同参考续策 $\pi$ 及其适用域、合法库存后继、各奖励分量和终端处置合同。市场桶、双侧队列及时间无需构造成笛卡尔积。终端 $H(0)$ 按获授权的可执行退出价、可见深度、费用、延迟、Funding、部分成交、失败及残余义务计价。经营终点 $T$ 不晚于独立处置截止 $T_g$；截止后继续核账和告警，发送需有效保护权限或新授权。
+Learner 在当前真实可达的有符号整数库存格上计算 $H(q;\theta_t,h)$，局部终点 $T=t+h$ 受前瞻评分覆盖时长、模型有效期、经营授权、账户健康和官方 Funding 时钟共同限制。没有正的合格时长时，经济比较返回 Unknown。慢变量 $\theta_t$ 包括经校准的市场及执行参数、资源和授权条件，按局部冻结或分段处理。每个快照声明共同参考续策 $\pi$ 及其适用域、合法库存后继、各奖励分量和终端处置合同。市场桶、双侧队列及时间无需构造成笛卡尔积。终端 $H(0)$ 按获授权的可执行退出价、可见深度、费用、延迟、Funding、部分成交、失败及残余义务计价。经营终点 $T$ 不晚于独立处置截止 $T_g$；截止后继续核账和告警，发送需有效保护权限或新授权。
 
-控制 Learner 须从已提交市场、账户与自身执行事实生成局部续值证据。条件 Mark 方差使用适用观测律的单位时间二阶矩，退出边界使用获授权退出路径的价格、容量、费用及失败分支。在簿订单与未决命令按同一队列和命令模型估值，覆盖部分成交后的余量与代际。先核对所有必需分支与误差的适用域，再形成快照。未获得足够证据的库存格或执行分支返回 `Unknown`，即使系统已具备市场模型和成交模型。有效快照的续值复用须重新检查当前切面的模型、授权、库存和 Funding 覆盖。冷启动须具备独立生成新证据的能力。
+控制 Learner 须从已提交市场、账户与自身执行事实生成局部续值证据。条件 Mark 方差使用适用观测律的单位时间二阶矩。退出边界使用获授权退出路径的价格、容量、费用及失败分支。每个库存格的终端行覆盖模型适用域内的全部开盘 Official Mark，使用每手货币金额，并包含最高 tick 内的全部价格原子。从经营终点开始的纯库存处置，任何可能发生的分支都只能保持库存或减仓至零，且不计 Maker 成交额。经营终点前开始的完整经营路径仍可计入符合授权的 Maker 成交。在簿订单与未决命令按同一队列和命令模型估值，覆盖部分成交后的余量与代际。先核对所有必需分支与误差的适用域，再形成快照。未获得足够证据的库存格或执行分支返回 `Unknown`，即使系统已具备市场模型和成交模型。有效快照的续值复用须重新检查当前切面的模型、授权、库存和 Funding 覆盖。冷启动须具备独立生成新证据的能力。
 
 续值组成证据在最终 ControlSnapshot 形成前独立构造。各组成证据分别绑定实际依赖的市场参数、账户授权、经营终点、库存及时间覆盖，复用逐项核对这些依赖。自然资金格仅含零库存且权威账户确认义务全部结清时，可构造 ExactSettledFlat，其终端价值、Mark 风险、Funding 和模型误差均为零。其他库存格要求适用的条件 official-Mark 二次变差、终端退出容量及费用和结算时限、余量及未决路径包络。缺项分别记录原因，公共统计学习继续消费真实事实。
 
-冻结 renewal 生成元的有限期资格使用 FrozenRenewal，绑定独立误差证据身份及最大覆盖期限。复核等待时间分布和状态跳转与 CTMC 的差异必须由适用于整个经营期限的 InventoryBoundary.model_error 向量包络覆盖，并传播到库存续值及经济比较。泊松截断、矩阵传播和时间细分产生的数值误差另行计算。
+普通经济控制使用 LocalReview。在同一来源切面和复核终点下，用实际参考策略的原始复核残差修正临时半群值，重扫策略并绑定最终库存值、动作及原始输入指纹。候选相对保留或等待的优势下界须严格为正，完整排序另需竞争域覆盖。资金授权和发送保护独立复验。
+
+Official Mark 使用条件 QR 预测及留出期误差。缺失私有分支的尾部估计依赖局部平稳的泊松公共到达钟、该钟对私有结果的条件可迁移性，以及 Mark 价格支持域。退出轨迹按可执行深度、仓位、退出类型及费率分组，局部终点保留剩余仓位。联合订单清算时长、请求及 Mark 变差从实际轨迹估计。分量预测区间依赖同条件样本的可交换性，联合覆盖须独立评价。Funding 模型对同一提前量区间的连续规则结算估计下一次费率，实际资金按私有账户事实入账。
+
+更强的全期限资格使用 FrozenRenewal，绑定独立误差证据身份及最大覆盖期限。复核等待时间分布和状态跳转与 CTMC 的差异必须由适用于整个经营期限的 InventoryBoundary.model_error 向量包络覆盖，并传播到库存续值及经济比较。泊松截断、矩阵传播和时间细分产生的数值误差另行计算。
 
 1. **构造库存格。** Learner 从同一个已提交切面的真实余额、可用保证金、交易所 lot size、价格与名义金额规则、授权净及总敞口构造整数格 $\mathcal Q_t=\{q_{\min},\ldots,q_{\max}\}$。当前持仓和未决订单的可达库存变化必须纳入账务及风险检查。已有义务可能超出新增风险的合法域，此时仍保留义务。资金不足以满足最小合法名义金额时，该状态没有合法新增报价。
 2. **构造初始续策。** 在每个库存格点，用当前共享成交模型评价合法报价的即时经济价值和风险。初始参考续策 $\pi^{(0)}$ 可用当前切面重新验证仍适用的上次续策，或合法的等待、库存退出策略。复用既有模型及执行证据。
@@ -278,7 +282,7 @@ $$(LH)(q)=\sum_j\lambda_j^\pi(q)[H(q+j)-H(q)],\qquad H(h)=e^{hL}H(0)+\int_0^h e^
 
 实现以仿射算子 `(P, b)` 表示一段传播，复合为 `(P², Pb+b)`。短段同时满足 `maximum_step_seconds` 和 `ΛΔt ≤ 1`，泊松概率尾及流量一阶矩尾均受 `poisson_tail_tolerance` 约束。长段重复平方复用算子。发布仅保存自适应查询节点、节点值和相邻开区间包络。利用 `H′(h)=exp(hL)(LH(0)+r)` 的分量收缩界构造整段包络，按 `time_value_tolerance` 各奖励分量的绝对经济容差细分。构造、传播、平方及发布共同计入 `maximum_solver_work`，预算耗尽返回 Unknown。
 
-Funding 表逐项绑定 `settlement_ns`、`remaining_seconds=(T-settlement_ns)/1e9` 和按库存状态排列的有符号 `cash_by_state`，按剩余时间递增排列。每个已证实的确切结算点切断传播。确切节点表示该笔现金流已经结算，其较大剩余时间一侧加入该现金流后继续传播。首步到达确切结算点时即时奖励计入现金流，续值查询同一结算后的节点。Learner 和 Trader 使用当前有效的官方时钟证明，将交易所预报的下一结算时间映射到本地单调时钟区间。普通报价复核严格早于最早可能结算时点及该时钟证明到期时点。经营终点严格早于最早可能结算且在时钟证明有效期内时，非零库存路径可使用空 Funding 表。权威确认零库存且全部义务结清的零敞口参考策略，其 Funding 恒为零。跨结算的非零库存续值须同时包络结算时间和现金流。当前确切节点传播在时钟区间无法证实确切节点时返回 Unknown。现金区间须有独立的结算费率证据，当前预报只用于核对。发布和消费使用同一计价函数核对现有边界，Mark 价格采用交易所价格原子，覆盖上边界格点内的非整 tick 余量。经营期限超过下一结算点时，完整表仍须有后续结算证据支持。
+Funding 表逐项绑定结算窗口的两端、对应剩余时间和按库存状态排列的有符号 `cash_by_state`。窗口按剩余时间递增排列且互不重叠。冻结参考传播在窗口末端加入现金，节点值使用结算后的参考值。原始复核奖励只计入复核开始后且在后继时点前或恰在该时点发生的结算，按成交前缀覆盖的库存取现金包络。后继时间支持跨越确定结算点时，按结算点拆分查询。结算后的切片与首步现金配对，结算前的切片由续值覆盖该笔现金，结算节点归入结算后。来源区间同时包含已结算状态时，首步现金区间还须包含零。来源或后继时间支持与非零宽度的结算窗口重叠、且无法确认所处一侧时，原始复核返回 Unknown。实际结算与参考跳点的时差进入原始核对参考值的残差。Learner 和 Trader 使用当前有效的官方时钟证明，将交易所预报的下一结算时间映射到本地单调时钟区间。普通报价复核严格早于最早可能结算时点及该时钟证明到期时点。经营终点严格早于最早可能结算且在时钟证明有效期内时，非零库存路径可使用空 Funding 表。权威确认零库存且全部义务结清的零敞口参考策略，其 Funding 恒为零。现金区间须有独立的结算费率证据，当前预报只用于核对。发布和消费使用同一计价函数核对现有边界，Mark 价格采用交易所价格原子，覆盖上边界格点内的非整 tick 余量。经营期限超过下一结算窗口时，完整表仍须有后续结算证据支持。
 
 库存偏斜由实际格点差 $D^\pm H(q)=H(q\pm1)-H(q)$ 产生。单笔成交时，给定方向 $d=\pm1$，复用 §5.1 的成交尾部概率计算
 
@@ -352,7 +356,7 @@ Learner 按模块增量发布 market law、execution law、参数统计身份、
 
 ## 11. 生命周期、Shadow / Execution 与异步生产流水线
 
-运行组合为 Live Shadow、Demo Execution 和 Live Execution。Live Shadow 使用生产环境公共行情，配置了账户观察时可追加只读账户事实。两种 Execution 使用同一 Trader、Core、Learner、发送围栏与 watchdog。执行授权绑定环境、账户、标的、部署配置、期限和处置权限。Demo 与 Live 分开使用凭证、实例目录、WAL、学习检查点和发布身份。Demo 仅为相应环境形成账户和执行统计资格，Live 的执行及经济资格由 Live 数据建立。
+系统运行 Live Shadow 与 Live Execution。Live Shadow 使用生产环境公共行情，配置了账户观察时可追加只读账户事实。Live Execution 由 Trader、Core、Learner、发送围栏与 watchdog 协同运行。执行授权绑定环境、账户、标的、部署配置、期限和处置权限。执行及经济资格由 Live 数据建立。
 
 Real Identification 独立绑定损失和资金预算、账户、动作域、退出、成本、期限及停止条件。使用确实愿意成交的真实订单，以实际最小合法规模起步。Learner 用预期信息增益或低维 Fisher 近似识别影响报价的未知参数。发单继续受持久化、独立保护和传输围栏约束。预算耗尽、超域或退出条件失效即停止新识别订单，并继续撤险及核账。识别成交单独计量。
 
@@ -407,7 +411,7 @@ ControlSnapshot 至少绑定公共与执行模型身份、统计证据水位、�
 以本地提交 `d1f86306` 为历史迁移基线，实际源码与验收状态以当前工作树和真实证据核对。当前经济报价入口读取库存参考策略快照。`control/kernel.rs` 提供共享执行复核行，`control/inventory.rs` 构造和求解库存策略，`snapshot.rs` 发布策略动作与库存值；Trader 对无活动订单的切面执行已发布的 Post 或等待目标，保留与目标一致的工作订单。Learner 在同一复核点以保留全部确认挂单为基准，逐一评估撤单及符合目标的改单。共同评估净库存后继与队列条件余量，并发布优势下界为正的一个转换。Trader 复验转换所绑定的账户、市场和订单切面。发送前重新核对准备后的盘口、账户及全部在簿订单切面。跨复核周期和无法分辨代际的成交仍待覆盖。实机验收待完成。保留 `joint/hawkes`、市场与执行状态、奖励语义、授权、订单代际、WAL、账本及 Connector。源码落点、未验证证据和迁移状态见[当前实现](IMPLEMENTATION_STATUS.md#当前实现)、[验收清单](MATHEMATICAL_ACCEPTANCE.md)及[Issue 跟踪](IMPLEMENTATION_STATUS.md#issue-跟踪)。
 
 - 交易所合同。以实际 `exchangeInfo`、账户与合约配置、保证金阶梯、费率、Funding、过滤器、请求权重/订单限额、量化交易状态和订单响应核实资格。核实 USDⓈ-M 适用端点与权限，包括 `GET /fapi/v1/apiTradingStatus`、`GET /fapi/v1/rateLimit/order`、`GET /fapi/v1/fundingInfo`、`GET /fapi/v1/fundingRate` 及账户/合约配置端点；核对响应字段、权重、签名权限和实际账户可用性。按官方量化规则解释 UFR、ICR、IFER、DR、BC，特别核对 10 分钟窗口及成交归属条件、ICR 少于 5 秒撤单语义和账户/符号相关阈值，禁止把状态接口误当作全部指标的明细流。REST 核账在后台执行，私有事件按身份增量更新。`GET /fapi/v1/userTrades` 仅支持最近 3 个月查询，必须验收本地成交/现金流长期留存；`/fapi/v1/income` 使用当前时间范围参数，不依赖已移除的 `page` 参数。其他合约的账户变化不得进入目标策略账簿，但若共享可用资金则必须反映其账户影响。
-- 行情与事实。验证 BTCUSDC BBO、深度快照桥接与增量序号、aggTrade 字段/聚合语义、Mark 精度、收据顺序、批次律、缺口降级和恢复。对可选参考特征按 §3.4 验证独立覆盖、证据和降级。
+- 行情与事实。验证 主合约 BBO、深度快照桥接与增量序号、aggTrade 字段/聚合语义、Mark 精度、收据顺序、批次律、缺口降级和恢复。对可选参考特征按 §3.4 验证独立覆盖、证据和降级。
 - 预测与学习。验证连续与批次观测律贯穿拟合、前瞻评分、递推、恢复和生产预测；核对覆盖及真实 Fill–Markout–Exit 生命周期。统计并报告有限盘口撤单联合律、批次条件预测和候选配对积分仍未接通的通道。
 - 控制与保护。验证即时奖励与续值边界一致、Markout 不重复计利、同一参考续策的向量值按当前风险和资源约束口径比较、有限授权终端处置修正有效。核对每个可达库存的合法参考动作随快照发布，Trader 仅消费发布目标，合法策略可执行且拒绝记录具体原因。独立演练可达库存结构性硬约束、post-only、撤改单竞态、reduce-only 拒绝/部分成交、超限、未知命令和崩溃恢复。有限期损失触及概率只在有有效统计/尾部界时报告，并与平均运行风险分开。
 - 持续经营。验证低维库存续值、Funding 条件现金流、经营利润率与成交率控制、终端处置修正和真实净利润报表；检查历史订单、成交身份、命令、缓存、学习文件及故障诊断在长期运行中的安全回收与磁盘有界性。
@@ -432,7 +436,7 @@ ControlSnapshot 至少绑定公共与执行模型身份、统计证据水位、�
 
 | 接口 | 生产输入及输出 |
 |---|---|
-| MarketState::apply | BTCUSDC 权威事实和覆盖变化 → 增量市场坐标、有效通道和依赖水位 |
+| MarketState::apply | 主合约 权威事实和覆盖变化 → 增量市场坐标、有效通道和依赖水位 |
 | ExecutionBelief::condition | 市场/私有事实及命令状态 → 实际残量、代际、条件有效队列及未决义务 |
 | 共享成交矩 | 当前市场、执行后验、共同终点及合法候选 → 成交尾部、数量/价格联合矩、必要联合后继及误差 |
 | Reward::compute | 共同评价区间内的联合结果 → 唯一即时奖励向量、缺失项及误差 |
@@ -475,12 +479,12 @@ Shadow 依据真实行情和交易所最小合法数量生成独立标记的纯�
 
 在簿订单的确认回报只能证明命令结果。复核前缺少成交回报时，在簿分支保留未识别质量。零成交需要在物理复核切面前证实相关命令或订单已经终止且累计成交量不变。已确认至少一笔成交可形成二元正标签。命令窗口内订单仍有剩余时，已观察成交仅给出累计数量下界。精确数量要求已证实终态及全部成交归属，联合价格矩还需终点价格。新发布携带命令证据版本，实时估值与发送要求当前证据版本。历史 WAL 仍按原始模型身份恢复既有义务。
 
-研究指标记录时钟资格内的 Official Mark、Mid 和满足整笔数量的对手方 BBO。Official Mark 保留 1、10、60、300 秒采样，BBO 使用 10、50、100、500、1000 毫秒。两组均为诊断时域。观测延迟加成交时刻不确定性须处于已配置的最大行情龄期及所用采样时域内。BBO 退出价只使用序列有效的所见价格，扣除该价位自有可见挂量上界后须覆盖整笔成交量。换手回报、退出费用、后续 Funding 与库存成本以发生后的账务事实为准。正、负 Markout 及交易费用按各自可用样本计数。已选择动作按 Post、Cancel、Amend 分别对照决策时的单位时间经济优势和目标订单在共同复核终点的成交财富贡献。后者逐笔使用实际成交价与费用，分解为报价价差、终点 Mark 变动和费用。报告相关性及可评分样本数。完整策略级经济评价使用关账账本。反事实排序需要另行授权的可比动作与预先规定的选择概率。Live 的盈亏判断绑定平仓核账切面，并从净利润中排除外部资本流。
+研究指标记录时钟资格内的 Official Mark、Mid 和满足整笔数量的对手方 BBO。Official Mark 保留 1、10、60、300 秒采样，BBO 使用 10、50、100、500、1000 毫秒。两组均为诊断时域。使用在私有回报前已提交的官方时钟证明构造物理成交时刻区间，区间上界受回报接收时间约束。使用成交提交后首个满足条件的行情，且该行情须到达物理成交时刻上界加采样期限之后或恰在该时点。观测延迟加成交时刻区间宽度须处于已配置的最大行情龄期及所用采样时域内。BBO 退出价只使用序列有效的所见价格，扣除该价位自有可见挂量上界后须覆盖整笔成交量。换手回报、退出费用、后续 Funding 与库存成本以发生后的账务事实为准。正、负 Markout 及交易费用按各自可用样本计数。参考流断代或出现已辨识的缺口时，该流尚未成熟的期限记为不可用。已成熟且费用待补的样本按真实成交身份保留，费用入账时补齐净值一次，保留容量耗尽时记录遗漏。已选择动作按 Post、Cancel、Amend 分别对照决策时的单位时间经济优势和目标订单在共同复核终点的成交财富贡献。后者逐笔使用实际成交价与费用，分解为报价价差、终点 Mark 变动和费用。报告相关性及可评分样本数。完整策略级经济评价使用关账账本。反事实排序需要另行授权的可比动作与预先规定的选择概率。Live 的盈亏判断绑定平仓核账切面，并从净利润中排除外部资本流。
 
 ## 15. 理论依据与边界
 
 - [Wu, Rambaldi, Muzy & Bacry, Queue-reactive Hawkes models for the order flow](https://arxiv.org/abs/1901.08938)：队列条件强度与自激；不证明目标合约的接收过程一定服从同一模型。
-- [Albers, Cucuringu, Howison & Shestopaloff, The Market Maker's Dilemma](https://arxiv.org/abs/2502.18625)：真实 Binance Maker 实验支持联合研究成交与成交后收益；不证明本账户或 BTCUSDC 有正 Edge。
+- [Albers, Cucuringu, Howison & Shestopaloff, The Market Maker's Dilemma](https://arxiv.org/abs/2502.18625)：真实 Binance Maker 实验支持联合研究成交与成交后收益；不证明本账户或 主合约 有正 Edge。
 - [Binance USDⓈ-M WebSocket market streams](https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams)：核验分离路由、bookTicker、深度快照桥接及序号、aggTrade/`nq`、Mark 和 RPI 深度流的消息字段与发布机制；账户与风险事实以实际 API 为准。
 - [Binance USDⓈ-M REST market-data API](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)、[account API](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/account) 与 [trade API](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)：核对市场数据、账户、交易、用户限额和 Funding 端点。当前关键条目为 [Get Funding Rate History](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data#get-funding-rate-history)、[Get Funding Rate Info](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data#get-funding-rate-info)、[Futures Trading Quantitative Rules Indicators](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/account#futures-trading-quantitative-rules-indicators) 与 [Query User Rate Limit](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/account#query-user-rate-limit)。目录及适用端点可能随协议版本变化，部署时按当前官方文档与实际权限核验。
 - [Binance USDⓈ-M User Data Streams](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-api/user-data-streams)：核对私有流方法、事件身份及连接管理；不能替代实际账户响应与 REST 核账。

@@ -195,6 +195,7 @@ pub struct OfficialOptions {
     pub policy: Option<OfficialRulesPolicy>,
 }
 pub struct Options {
+    pub reference_market: Option<String>,
     pub broker: Option<Arc<crate::broker::Broker>>,
     pub gate: Option<Arc<AtomicBool>>,
     pub venue: Venue,
@@ -544,7 +545,7 @@ pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Resu
         options.maximum_bytes,
     )?;
     let credentials = if options.private {
-        Some(Credentials::from_env(options.venue, options.environment)?)
+        Some(Credentials::from_env(options.venue)?)
     } else {
         None
     };
@@ -776,12 +777,12 @@ pub fn run_with_clock(
                 let key = result?;
                 let route = cli
                     .venue
-                    .private_websocket_route(cli.environment, Some(&key))?;
+                    .private_websocket_route(Some(&key))?;
                 listen_key = Some(key);
                 vec![route]
             } else {
                 cli.venue
-                    .public_websocket_routes(cli.environment, &cli.symbol)?
+                    .public_websocket_routes(&cli.symbol, cli.reference_market.as_deref())?
             };
             // One session is every route of this worker: any route failing
             // ends them all, and the next attempt starts from a fresh snapshot.

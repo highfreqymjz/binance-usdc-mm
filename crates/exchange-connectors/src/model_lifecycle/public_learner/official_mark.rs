@@ -67,11 +67,16 @@ impl ConditionalMoments {
         Ok(())
     }
 
-    fn coefficients(&self) -> Option<[[f64; RESPONSES]; COORDINATES]> {
+    fn coefficients(&self, reference_disabled: bool) -> Option<[[f64; RESPONSES]; COORDINATES]> {
         if self.rows < COORDINATES as u64 { return None }
         let scale = self.triangular.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
         let mut coefficients = self.transformed;
         for column in (0..COORDINATES).rev() {
+            if column == 2 && reference_disabled {
+                // The instance has no reference stream. This coordinate is structurally zero.
+                coefficients[column] = [0.0; RESPONSES];
+                continue;
+            }
             let diagonal = self.triangular[column][column];
             if diagonal <= scale * f64::EPSILON * COORDINATES as f64 { return None }
             for response in 0..RESPONSES {
@@ -311,6 +316,52 @@ pub(super) struct Status<'a> {
     qualification: &'static str,
 }
 
+/// Local renewal-reward estimate under a stationary marked receipt clock.
+/// The caller separately checks it against prospectively scored command paths.
+pub(in crate::model_lifecycle) fn local_rate(
+    config: &ConfigFile, policy: &PublicLearning, state: &State, parameters: &str,
+    through: &mm_core::control::model::Watermark, minimum: u64,
+) -> Result<(Interval, String)> {
+    let _retention = learner::try_read_retention(&policy.directory)?;
+    let identity = checkpoint_identity(policy, &config.binding)?;
+    let estimates = Learning::restore(&policy.directory, &identity, None)?;
+    estimates.authenticate(config)?;
+    let cut = estimates.through.as_ref().ok_or("Official Mark has no committed QR evidence")?;
+    let scored = mm_core::control::model::Watermark { sequence: cut.sequence, chain_sha256: cut.chain_hash.clone() };
+    let law = estimates.frozen.as_ref().ok_or("Official Mark lacks a frozen QR law")?;
+    let prior = estimates.previous.as_ref().ok_or("Official Mark coverage interrupted")?;
+    let mark = state.official_mark.as_ref().ok_or("missing Official Mark")?;
+    let cursor = state.public_sources.get(mm_core::input::PublicStream::Mark.source())
+        .filter(|cursor| !cursor.identified_gap()).and_then(|cursor| cursor.last.as_ref())
+        .ok_or("Official Mark source lacks continuous observations")?;
+    let scores = &law.prospective;
+    if !through.covers(&scored) || law.parameters_sha256 != parameters || prior.parameters_sha256 != parameters
+        || prior.receive_ns > mark.receive_ns || (prior.receive_ns == mark.receive_ns && prior.price_atoms != mark.price_atoms)
+        || cursor.sampled_receive_ns != Some(mark.receive_ns)
+        || prior.connection != cursor.connection || prior.epoch != cursor.epoch
+        || scores.observations < minimum.max(2) || scores.unsupported_predictions != 0 || scores.censored_intervals != 0
+    {
+        return Err("Official Mark QR coverage, source or held-out evidence unavailable".into());
+    }
+    let current_coordinates = if prior.receive_ns == mark.receive_ns && cut.sequence == through.sequence {
+        prior.coordinates
+    } else {
+        let (basis, coordinates) = coordinates(state, state.clock_ns)?;
+        if basis != parameters { return Err("Official Mark conditioning model changed".into()); }
+        coordinates
+    };
+    let prediction = law.predict(&current_coordinates).ok_or("Official Mark coordinates outside fitted domain")?;
+    // Prediction uncertainty uses held-out RMS errors, in the units of each
+    // response. This is a local statistical band, not a pathwise bound.
+    let band = |i: usize| -> Result<Interval> {
+        let rms = Interval::point(scores.residual_square_sum[i])
+            .div_positive(Interval::from_integer(i128::from(scores.observations)))?.sqrt()?.upper;
+        Interval::point(prediction[i]).add(Interval::new(-rms, rms)?)?.clamp(0.0, f64::MAX)
+    };
+    let rate = band(2)?.div_positive(band(0)?)?;
+    Ok((rate, fingerprint(&("local-mark-qr-rms-v1", scored, law, prior, through, current_coordinates, mark, rate))?))
+}
+
 impl Learning {
     pub(super) fn status(&self) -> Status<'_> {
         let next_update = self.previous.as_ref().zip(self.frozen.as_ref())
@@ -531,7 +582,7 @@ impl Learning {
             && self.frozen.as_ref().is_none_or(|law| {
                 law.prospective.observations.saturating_add(law.prospective.unsupported_predictions) >= policy.scoring_records
             });
-        if ready && let Some(coefficients) = self.moments.coefficients() {
+        if ready && let Some(coefficients) = self.moments.coefficients(self.coordinate_support.is_some_and(|support| support[2] == [0.0, 0.0])) {
             self.complete_score()?;
             let parameters_sha256 = self.parameters_sha256.clone().ok_or("Official-Mark conditioning identity missing")?;
             let coordinate_support = self.coordinate_support.ok_or("Official-Mark training coordinates missing")?;
@@ -673,26 +724,20 @@ impl Learning {
     }
 }
 
-pub(super) fn coordinates(
-    trainer: Option<&(Scored, Parameters)>, receive_ns: u64,
-) -> Result<(String, [f64; COORDINATES])> {
-    let (trainer, _) = trainer.ok_or("Official-Mark awaits the public QR-Hawkes conditioning law")?;
-    let stats = &trainer.score.filter.stats;
-    let parameters = &trainer.candidate.parameters;
-    let mut memory = stats.memory.as_ref().ok_or("Official-Mark public memory is uncovered")?.clone();
-    let time = mm_core::control::model::model_time(trainer.candidate.time_origin_ns, receive_ns)?;
-    // A Mark-only receipt may leave the public event filter at an earlier
-    // time. Decay its memory to this receipt without adding an event or
-    // changing the public likelihood and learning exposure.
-    memory.advance(parameters, time)?;
-    if stats.features.len() != 3 { return Err("Official-Mark public covariate dimension mismatch".into()) }
-    let rates = memory.rates(parameters, &stats.features)?;
-    let mut result = [stats.features[0], stats.features[1], stats.features[2], 0.0, 0.0];
-    for (kind, index) in [(EventKind::ConsumeBid, 3), (EventKind::ConsumeAsk, 4)] {
-        let channel = parameters.channels.iter().position(|channel| channel.kind == kind)
-            .ok_or("Official-Mark public conditioning channel missing")?;
-        result[index] = rates[channel].ln_1p();
-    }
-    if result.iter().any(|x| !x.is_finite()) { return Err("Official-Mark nonfinite public coordinates".into()) }
-    Ok((trainer.candidate.parameters_sha256.clone(), result))
+pub(super) fn coordinates(state: &State, receive_ns: u64) -> Result<(String, [f64; COORDINATES])> {
+    let installed = state.model.as_ref().filter(|model| receive_ns < model.expires_ns
+        && state.model_fault.is_none() && state.model_unavailable.is_none())
+        .ok_or("Official Mark awaits an available installed model")?;
+    let market = state.market.as_ref().filter(|market| market.degraded.is_none())
+        .ok_or("Official Mark current market coordinates unavailable")?;
+    let mut memory = market.memory.clone();
+    memory.advance(&installed.market.parameters,
+        mm_core::control::model::model_time(installed.market.time_origin_ns, receive_ns)?)?;
+    let features: [f64; 3] = market.features.as_slice().try_into().map_err(|_| "Official Mark feature dimension")?;
+    let rates = memory.rates(&installed.market.parameters, &features)?;
+    let channel = |kind| installed.market.parameters.channels.iter().position(|c| c.kind == kind)
+        .and_then(|i| rates.get(i)).map(|r| r.ln_1p()).ok_or("missing Official Mark rate");
+    let result = [features[0], features[1], features[2], channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?];
+    if result.iter().any(|x| !x.is_finite()) { return Err("Official Mark nonfinite public coordinates".into()); }
+    Ok((installed.market.parameters_sha256.clone(), result))
 }

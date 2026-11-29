@@ -223,7 +223,7 @@ impl PublicStream {
             Self::DepthSnapshot | Self::DepthDelta => "public/depth",
             Self::AggregateTrade => "public/aggTrade",
             Self::BookTicker => "public/bookTicker",
-            Self::ReferenceBookTicker => "public/btcusdt/bookTicker",
+            Self::ReferenceBookTicker => "public/reference/bookTicker",
             Self::Mark => "public/markPrice",
         }
     }
@@ -272,7 +272,7 @@ impl PublicObservation {
         if self
             .environment
             .as_deref()
-            .is_some_and(|env| !matches!(env, "live" | "demo"))
+            .is_some_and(|env| env != "live")
         {
             return Err("unknown public environment".into());
         }

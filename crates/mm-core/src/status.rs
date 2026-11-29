@@ -199,8 +199,19 @@ pub struct RetainedFacts {
     pub capital_events: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatingPhase {
+    #[default]
+    Observation,
+    Identification,
+    Operating,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default)]
+    pub phase: OperatingPhase,
     pub model_sha256: Option<String>,
     pub model_epoch: u64,
     pub model_fault: Option<String>,
@@ -301,7 +312,15 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             })
         })
         .transpose()?;
+    let phase = match semantic {
+        StatusSemantic::SafeToAddRisk => OperatingPhase::Operating,
+        StatusSemantic::ExecutionAuthorized if state.halted.is_empty()
+            && state.last_decision.as_ref().is_some_and(|record| record.decision.identification
+                && !matches!(record.decision.choice, Choice::Unknown(_))) => OperatingPhase::Identification,
+        _ => OperatingPhase::Observation,
+    };
     Ok(Status {
+        phase,
         model_sha256: state.model.as_ref().map(|model| model.sha256()).transpose()?,
         model_epoch: state.model_epoch,
         model_fault: state.model_fault.clone(),
@@ -336,7 +355,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             "public/markPrice",
         ]
         .into_iter()
-        .chain((state.config.contract.identity.instrument != "BTCUSDT")
+        .chain((state.config.contract.identity.reference_market.is_some())
             .then_some(crate::input::PublicStream::ReferenceBookTicker.source()))
         .filter(|source| !state.public_sources.contains_key(*source))
         .map(str::to_owned)

@@ -494,7 +494,9 @@ impl InventoryReview {
         let gross = input.orders.iter().try_fold(input.inventory_lots.unsigned_abs(), |gross, order| {
             gross.checked_add(order.remaining_lots.unsigned_abs()).ok_or("Keep review gross exposure overflow")
         })?;
-        if gross > u64::from(continuation.maximum_gross_lots) {
+        if input.orders.iter().any(|order| !continuation.covers_order_price(order))
+            || gross > u64::from(continuation.maximum_gross_lots)
+            || gross - input.inventory_lots.unsigned_abs() > u64::from(continuation.maximum_order_portfolio_lots) {
             return Err("Unknown: Keep review outside the certified gross domain".into());
         }
         let seconds_to_end = continuation.operating_end_ns.checked_sub(input.now_ns)
@@ -827,7 +829,9 @@ pub(crate) fn command_inventory_state(
     }
     let gross_lots = gross_lots.checked_add(other_fee_lots.unsigned_abs())
         .ok_or("reference gross exposure overflow")?;
-    if gross_lots > u64::from(continuation.maximum_gross_lots) {
+    if input.orders.iter().chain(requested).any(|order| !continuation.covers_order_price(order))
+        || gross_lots > u64::from(continuation.maximum_gross_lots)
+        || gross_lots - input.inventory_lots.unsigned_abs() > u64::from(continuation.maximum_order_portfolio_lots) {
         return Err("Unknown: command review outside the certified gross domain".into());
     }
     if let Some(produce) = terminal_paths {

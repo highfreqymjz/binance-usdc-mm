@@ -1,7 +1,6 @@
 //! Command uncertainty is separate from exchange order facts.
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Pending {
     None,
@@ -12,6 +11,69 @@ pub enum Pending {
     UnknownCancel,
     UnknownAmend { new_total: i64 },
 }
+/// Most orders finish with zero or one execution. Keep those identities inline.
+/// The serialized map and ordered range queries are identical for all sizes.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum OrderTrades {
+    #[default]
+    Empty,
+    Single(u64, i64),
+    Multiple(imbl::OrdMap<u64, i64>),
+}
+
+impl OrderTrades {
+    fn get(&self, id: u64) -> Option<i64> {
+        match self {
+            Self::Empty => None,
+            Self::Single(key, qty) => (*key == id).then_some(*qty),
+            Self::Multiple(map) => map.get(&id).copied(),
+        }
+    }
+
+    fn range(&self, first: u64, last: u64) -> impl Iterator<Item = (u64, i64)> + '_ {
+        let single = match self {
+            Self::Single(id, qty) if (first..=last).contains(id) => Some((*id, *qty)),
+            _ => None,
+        };
+        let many = match self {
+            Self::Multiple(map) if first <= last => Some(map.range(first..=last)),
+            _ => None,
+        };
+        single.into_iter().chain(many.into_iter().flatten().map(|(&id, &qty)| (id, qty)))
+    }
+
+    fn insert(&mut self, id: u64, qty: i64) {
+        match self {
+            Self::Empty => *self = Self::Single(id, qty),
+            Self::Single(prior, quantity) => {
+                let map = [(*prior, *quantity), (id, qty)].into_iter().collect();
+                *self = Self::Multiple(map);
+            }
+            Self::Multiple(map) => { map.insert(id, qty); }
+        }
+    }
+}
+
+impl Serialize for OrderTrades {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.range(0, u64::MAX))
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderTrades {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let map = imbl::OrdMap::<u64, i64>::deserialize(deserializer)?;
+        Ok(match map.len() {
+            0 => Self::Empty,
+            1 => {
+                let (&id, &qty) = map.iter().next().ok_or_else(|| serde::de::Error::custom("missing execution"))?;
+                Self::Single(id, qty)
+            }
+            _ => Self::Multiple(map),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Order {
     pub side: i64,
@@ -19,7 +81,9 @@ pub struct Order {
     pub filled: i64,
     pub terminal: bool,
     pub pending: Pending,
-    trades: BTreeMap<u64, i64>,
+    // Shared by successive Core cuts. A late or duplicate fill does not copy
+    // the complete execution history of the order.
+    trades: OrderTrades,
 }
 impl Order {
     pub fn new(side: i64, total: i64) -> Result<Self> {
@@ -32,20 +96,20 @@ impl Order {
             filled: 0,
             terminal: false,
             pending: Pending::Place,
-            trades: BTreeMap::new(),
+            trades: OrderTrades::Empty,
         })
     }
     /// Whether this order already recorded the given execution identity.
     pub fn has_trade(&self, id: u64) -> bool {
-        self.trades.contains_key(&id)
+        self.trades.get(id).is_some()
     }
     pub fn trades_in(&self, first: u64, last: u64) -> impl Iterator<Item = (u64, i64)> + '_ {
-        self.trades.range(first..=last).map(|(&id, &quantity)| (id, quantity))
+        self.trades.range(first, last)
     }
 
     pub fn fill(&mut self, id: u64, qty: i64) -> Result<i64> {
-        if let Some(old) = self.trades.get(&id) {
-            return if *old == qty {
+        if let Some(old) = self.trades.get(id) {
+            return if old == qty {
                 Ok(0)
             } else {
                 Err("conflicting trade identity".into())

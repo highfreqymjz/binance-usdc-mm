@@ -14,6 +14,14 @@ pub struct FundingForecast {
     pub receive_ns: u64,
 }
 
+/// A Learner prediction under the observed regular calendar. Never booked.
+pub struct LocalFundingPrediction {
+    pub target_ms: u64,
+    pub following_ms: u64,
+    pub rate: crate::control::interval::Interval,
+    pub evidence_sha256: String,
+}
+
 impl FundingForecast {
     pub fn rate_interval(&self) -> Result<crate::control::interval::Interval> {
         use crate::control::interval::Interval;
@@ -26,6 +34,9 @@ impl FundingForecast {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FundingHistory {
+    /// Symbol-specific adjustment published by fundingInfo at this recovery cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjusted_interval_ms: Option<u64>,
     pub since_ms: u64,
     pub requested_end_ms: u64,
     pub complete: bool,

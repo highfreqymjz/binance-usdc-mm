@@ -169,8 +169,13 @@ def verify_authorization(path, config_path, binary, venue, symbol, environment,
     """Bind explicit approval to the exact config bytes and executable."""
     auth = json.loads(controlled_bytes(path, 65536, "authorization"),
                       object_pairs_hook=unique_object)
-    if not isinstance(auth, dict) or set(auth) != AUTHORIZATION_FIELDS:
+    # Old authorization files may still be needed to unwind real obligations.
+    fields = set(auth) if isinstance(auth, dict) else set()
+    if fields != AUTHORIZATION_FIELDS | {"account_product_access_confirmed"} and not (
+            allow_expired_protection and fields == AUTHORIZATION_FIELDS):
         raise ValueError("authorization has missing or unknown fields")
+    if not allow_expired_protection and auth.get("account_product_access_confirmed") is not True:
+        raise ValueError("Live launch requires explicit confirmation of account and product eligibility")
     if auth["schema"] != "mm-real-adaptive-authorization-v1":
         raise ValueError("unknown Real authorization schema")
     if not isinstance(auth["approved_by"], str) or not auth["approved_by"].strip():
@@ -208,50 +213,14 @@ def verify_authorization(path, config_path, binary, venue, symbol, environment,
             raise ValueError(key + " differs from the approved artifact")
     binding = config["binding"]
     identity = binding["contract"]["identity"]
-    if (venue != "binance" or environment not in ("live", "demo")
+    if (venue != "binance" or environment != "live"
             or (binding["venue"], binding["environment"], identity["instrument"]) != (venue, environment, symbol)):
         raise ValueError("execution config does not match the service environment")
-    if environment == "demo":
-        verify_demo_paths(config, Path(config_path).parent)
-        if not allow_expired_protection and (
-                (mandate.get("operating") is None) == (mandate.get("identification") is None)):
-            raise ValueError("Demo execution requires a single diagnostic or economic mandate")
     expected = {"venue": venue, "environment": environment, "symbol": symbol,
                 "account": identity["account"], "exit_policy": mandate["exit_policy"]}
     if not all(isinstance(v, str) and v.strip() for v in expected.values()) or auth["scope"] != expected:
         raise ValueError("authorization scope differs from account, market or exit policy")
     return auth["config_sha256"]
-
-
-def verify_demo_paths(config, instance):
-    trader = instance.absolute()
-    learner = Path("/var/lib/mm-learner") / instance.name
-    for directory in (trader, learner):
-        if directory.resolve() != directory:
-            raise ValueError("Demo state directories cannot resolve through an alias")
-    if trader == learner or trader in learner.parents or learner in trader.parents:
-        raise ValueError("Demo Trader and Learner directories must be disjoint")
-    optional = (("storage_budget", "directory", trader), ("alerts", "file", trader / "alerts.jsonl"))
-    expected = [
-        (config, "core_wal", trader / "core.wal"),
-        (config, "stop_file", trader / "stop"),
-        (config, "status_socket", trader / "status.sock"),
-        (config, "control_socket", trader / "control.sock"),
-        (config["execution"], "authority", trader / "authority.json"),
-        (config["runlog"], "directory", trader / "runlog"),
-        (config["model_lifecycle"], "learner_directory", learner),
-        (config["public_learning"], "directory", learner / "public"),
-    ]
-    expected.extend((config[section], field, path) for section, field, path in optional
-                    if config.get(section) is not None)
-    if config["model_lifecycle"].get("directory") is not None:
-        raise ValueError("Demo model copies must stay in the instance")
-    for section, field, path in expected:
-        if section[field] != str(path) or path.resolve() != path:
-            raise ValueError(f"Demo requires an instance-local {field}")
-    for path in (trader / "model", trader / "emergency"):
-        if path.resolve() != path:
-            raise ValueError("Demo model and emergency paths cannot resolve through an alias")
 
 
 def main():

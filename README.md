@@ -1,4 +1,4 @@
-# BTCUSDC 自适应高频 Maker 做市系统
+# Binance USDⓈ-M 线性永续做市系统
 
 ## 系统清理原则
 
@@ -18,4 +18,4 @@
 | 运行、发布和恢复 | [操作手册](docs/OPERATIONS.md)、[部署](deploy/README.md) |
 | 验收与真实证据 | [验收](docs/MATHEMATICAL_ACCEPTANCE.md)、[状态](docs/IMPLEMENTATION_STATUS.md) |
 
-生产路径以 BTCUSDC 为唯一交易合约，只用其市场观测与自身订单事实。最终设计 §3.4 允许的可选 BTCUSDT BBO 只读防御特征尚未接线，其启用以真实前瞻净增益验收为前提。Learner 分开校准公共市场律与私有执行律（含结构成交危险率的收缩修正），按依赖发布模型和有限期局部向量价值合同，Trader 本地比较合法动作。放行状态见[分阶段放行](docs/MATHEMATICAL_ACCEPTANCE.md#分阶段放行)。
+每个实例绑定一个交易对、结算资产和账户。同一基础资产的另一合格永续可提供参考 BBO。公共 Learner 在同一批后续观测上比较启用和禁用参考特征的模型，发布时保留两项似然。Shadow 与 Live 共用 Trader、Learner 和风险控制。Live 的状态字段 `phase` 按当前有效决策、授权及保护条件报告 observation、identification 或 operating。Learner 分开校准公共市场律与私有执行律（含结构成交危险率的收缩修正），按依赖发布模型和有限期局部向量价值合同，Trader 本地比较合法动作。放行状态见[分阶段放行](docs/MATHEMATICAL_ACCEPTANCE.md#分阶段放行)。

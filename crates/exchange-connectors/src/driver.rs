@@ -730,15 +730,7 @@ impl Driver {
     /// refused step (e.g. command capacity held by UNKNOWN intents) is left
     /// for recovery to unblock; it must not stop the service mid-exit.
     fn plan_exit(&mut self, engine: &mut Engine, now: u64, bound_only: bool) -> Result<bool> {
-        let id = engine
-            .state()
-            .commands
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("command id overflow")?;
+        let id = engine.state().next_command_id()?;
         let Some((exit, plan)) = engine.state().exit_plan(now, id)? else {
             return Ok(false);
         };
@@ -773,7 +765,7 @@ impl Driver {
     /// observation timer. Ordinary protection runs on the driver clock.
     pub(crate) fn prepare_timed_disposal(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         if !self.account_observation && self.bootstrapped()
-            && engine.state().model.as_ref().is_some_and(|model| now_ns >= model.expires_ns)
+            && engine.state().config.mandate.expires_ns.is_some_and(|end| now_ns >= end)
         {
             self.plan_exit(engine, now_ns, true)?;
         }
@@ -1362,15 +1354,7 @@ impl Driver {
         let now = self.clock.now_ns()?;
         // Protection has its own one-slot worker and never waits for a slow
         // recovery read. Completion is committed only by this writer.
-        let next_id = engine
-            .state()
-            .commands
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("command id overflow")?;
+        let next_id = engine.state().next_command_id()?;
         // Feed health is derived from committed facts when a frame is
         // applied; a recovery committed between frames leaves it describing
         // the account before it. Derive it now, so the scheduler and the
@@ -1651,15 +1635,7 @@ impl Driver {
             .pending_commands()
             .find(|(id, _)| engine.state().safety_sendable(*id, now))
             .map(|(id, _)| id);
-        let id = engine
-            .state()
-            .commands
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("command id overflow")?;
+        let id = engine.state().next_command_id()?;
         let work = safety_command.map_or_else(
             || engine.next_work(now, id),
             |command_id| Ok(mm_core::engine::Work::Submit { command_id }),

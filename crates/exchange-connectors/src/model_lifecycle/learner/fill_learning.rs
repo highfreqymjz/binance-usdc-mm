@@ -2,7 +2,7 @@
 use super::{Event, INVERSE_COVERAGE_MISSES, State, Watermark};
 use mm_core::{
     control::{
-        fill::{ConditionalFillForecast, FillCell, FillCellKey, FillContext, FillOutcome, OrderForecast, SATURATED_LOG_MULTIPLIER, calibrate_hazard_tail},
+        fill::{ConditionalFillForecast, FillCell, FillCellKey, FillContext, FillOutcome, OrderForecast, NATIVE_TRADE_EVIDENCE_VERSION, SATURATED_LOG_MULTIPLIER, calibrate_hazard_tail},
         interval::Interval,
         kernel::ARRIVAL_BOUNDARIES_NS,
         model::MarketSupport,
@@ -109,6 +109,8 @@ struct Origin {
     review_ns: u64,
     mark_ticks: i64,
     origin_filled_atoms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    early_private_trade: Option<(u64, u64)>,
     regime: u64,
     mark_max_age_ns: u64,
     market_parameters_sha256: String,
@@ -129,6 +131,8 @@ struct PendingLabel {
     mark_move_ticks: Option<i64>,
     price_match: bool,
     timing_known: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_transaction_ms: Option<u64>,
     terminal_at_arrival: bool,
 }
 
@@ -144,8 +148,8 @@ impl PendingLabel {
 struct Outcome {
     filled_lots: i64,
     mark_move_ticks: Option<f64>,
-    fee_money_atoms: i128,
-    fee_residual_atoms: i128,
+    fee_money_atoms: Option<i128>,
+    fee_residual_atoms: Option<i128>,
     inventory_delta_lots: i64,
     net_edge_money_atoms: Option<i128>,
 }
@@ -171,6 +175,8 @@ enum ExposureEnd {
 #[serde(deny_unknown_fields)]
 struct Exposure {
     origin: Origin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_trade_evidence_version: Option<u32>,
     ended_ns: u64,
     exposure_ns: u64,
     reason: ExposureEnd,
@@ -244,6 +250,8 @@ pub(super) struct FillLearning {
     service_tracks: BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>,
     exposures: VecDeque<Exposure>,
     pub(super) forecast_errors: ForecastErrors,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) native_fill_forecast_errors: Option<ForecastErrors>,
     pub(super) interrupted_exposures: u64,
     pub(super) settled_labels: u64,
     pub(super) censored_labels: u64,
@@ -260,6 +268,9 @@ impl FillLearning {
     pub(super) fn kept_queue_observations(&self) -> [[KeptQueueObservations; 2]; 2] {
         let mut groups: [[KeptQueueObservations; 2]; 2] = Default::default();
         for exposure in &self.exposures {
+            if exposure.native_trade_evidence_version != Some(NATIVE_TRADE_EVIDENCE_VERSION) {
+                continue;
+            }
             let context = exposure.origin.forecast.context;
             let side = match context.quote.side {
                 1 => 0,
@@ -297,6 +308,7 @@ impl FillLearning {
         let order = state.orders.get(&id).filter(|order| order.generation == origin.forecast.order.generation);
         let ended_ns = state.clock_ns.min(origin.review_ns);
         self.archive(Exposure {
+            native_trade_evidence_version: Some(NATIVE_TRADE_EVIDENCE_VERSION),
             exposure_ns: ended_ns.saturating_sub(origin.started_ns),
             ended_ns,
             pending: order.map(|order| order.order.pending),
@@ -309,10 +321,11 @@ impl FillLearning {
         });
     }
 
-    fn retain(&mut self, label: PendingLabel, outcome: Option<Outcome>, state: &State, through: &Watermark, reason: ExposureEnd, age_ns: u64) {
+    fn retain(&mut self, label: PendingLabel, outcome: Option<Outcome>, state: &State, through: &Watermark, reason: ExposureEnd, age_ns: u64, minimum_fills: u64) {
         if let Some(outcome) = &outcome {
             self.settled_labels = self.settled_labels.saturating_add(1);
-            self.forecast_errors.observe(&label, outcome);
+            self.native_fill_forecast_errors.get_or_insert_with(ForecastErrors::default)
+                .observe(&label, outcome);
         } else {
             self.censored_labels = self.censored_labels.saturating_add(1);
         }
@@ -332,8 +345,9 @@ impl FillLearning {
             }
             if tracks.contains_key(&shared_key) || tracks.len() < MAX_CALIBRATION_TRACKS_PER_LAW {
                 let track = tracks.entry(shared_key).or_insert_with(|| CalibrationTrack::new(&label, false));
-                let minimum_fills = state.config.mandate.identification.as_ref()
-                    .map_or(2, |scope| scope.minimum_fills);
+                if track.native_trade_evidence_version != Some(NATIVE_TRADE_EVIDENCE_VERSION) {
+                    *track = CalibrationTrack::new(&label, false);
+                }
                 track.observe(&label, outcome.as_ref(), through, state.clock_ns, age_ns, minimum_fills);
                 tracked = true;
             }
@@ -348,8 +362,9 @@ impl FillLearning {
             // reference families and is independent of exact quote geometry.
             let track = tracks.entry(label.key.service_key())
                 .or_insert_with(|| CalibrationTrack::new(&label, true));
-            let minimum_fills = state.config.mandate.identification.as_ref()
-                .map_or(2, |scope| scope.minimum_fills);
+            if track.native_trade_evidence_version != Some(NATIVE_TRADE_EVIDENCE_VERSION) {
+                *track = CalibrationTrack::new(&label, true);
+            }
             track.observe(&label, outcome.as_ref(), through, state.clock_ns, age_ns, minimum_fills);
             tracked = true;
         }
@@ -359,6 +374,7 @@ impl FillLearning {
         let order = state.orders.get(&label.origin.forecast.order.id)
             .filter(|order| order.generation == label.origin.forecast.order.generation);
         self.archive(Exposure {
+            native_trade_evidence_version: Some(NATIVE_TRADE_EVIDENCE_VERSION),
             exposure_ns: label.trade.receive_ns.saturating_sub(label.origin.started_ns),
             ended_ns: label.trade.receive_ns,
             pending: order.map(|order| order.order.pending),
@@ -378,26 +394,27 @@ impl FillLearning {
         before: &State,
         event: &Event,
         after: &State,
+        environment: crate::Environment,
     ) {
         let watermark = || Watermark {
             sequence,
             chain_sha256: mm_core::journal::hex(&hash),
         };
-        let age_ns = after
+        let window = after
             .config
             .mandate
             .identification
             .as_ref()
-            .map(|scope| scope.evidence_window_ns)
+            .map(|scope| (scope.evidence_window_ns, scope.minimum_fills))
             .or_else(|| {
                 after
                     .config
                     .mandate
                     .operating
                     .as_ref()
-                    .map(|scope| (scope.evidence_window_seconds * 1e9) as u64)
+                    .map(|scope| ((scope.evidence_window_seconds * 1e9) as u64, scope.minimum_window_fills))
             });
-        let Some(age_ns) = age_ns else { return };
+        let Some((age_ns, minimum_fills)) = window else { return };
         let discontinuity = matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
         let coverage_gap = [
             PublicStream::AggregateTrade,
@@ -414,7 +431,7 @@ impl FillLearning {
         if discontinuity || coverage_gap {
             let reason = if discontinuity { ExposureEnd::ClockDiscontinuity } else { ExposureEnd::CoverageGap };
             for (_, label) in std::mem::take(&mut self.awaiting) {
-                self.retain(label, None, after, &watermark(), reason, age_ns);
+                self.retain(label, None, after, &watermark(), reason, age_ns, minimum_fills);
             }
             for (id, origin) in std::mem::take(&mut self.watching) {
                 self.end_exposure(id, origin, after, reason, &watermark());
@@ -445,7 +462,7 @@ impl FillLearning {
                 .collect();
             for (order, outcome, reason) in mature {
                 if let Some(label) = self.awaiting.remove(&order) {
-                    self.retain(label, outcome, after, &watermark(), reason, age_ns);
+                    self.retain(label, outcome, after, &watermark(), reason, age_ns, minimum_fills);
                 }
             }
         }
@@ -460,14 +477,14 @@ impl FillLearning {
                 .as_ref()
                 .zip(after.last_ticker.as_ref())
                 .is_some_and(|(old, new)| (old.bid, old.ask) != (new.bid, new.ask));
-            let gap_start = trade.and_then(|trade| transaction_lower(before, event, trade));
+            let transaction = trade.and_then(|trade| transaction_lower(before, event, trade, environment));
             let intervening_cut = super::reference_inputs_except_trade_changed(before, after)
                 || before.execution.orders != after.execution.orders;
             let mark = after.official_mark.as_ref();
             let mut arrivals = Vec::new();
             let mut interrupted = Vec::new();
             self.watching.retain(|&id, origin| {
-                let key = &origin.forecast.order;
+                let key = origin.forecast.order.clone();
                 let now = trade.map_or(after.clock_ns, |trade| trade.receive_ns);
                 let old = before.orders.get(&id);
                 let new = after.orders.get(&id);
@@ -477,6 +494,17 @@ impl FillLearning {
                 let overlapping_order = before.execution.orders.values().any(|other| {
                     other.order_id != id && other.side == origin.forecast.context.quote.side
                 });
+                // The private report can precede its public print. The fill
+                // itself invalidates account health, so preserve the frozen
+                // exposure only for a private frame containing this one fill.
+                if trade.is_none() && now < origin.review_ns && !overlapping_order
+                    && old.is_some_and(matches_generation) && new.is_some_and(matches_generation)
+                    && before.halted == after.halted
+                    && let Some(early) = isolated_private_trade(event, &key, origin, before, after)
+                {
+                    origin.early_private_trade = Some(early);
+                    return true;
+                }
                 if now >= origin.review_ns
                     || touch_changed
                     || overlapping_order
@@ -497,6 +525,10 @@ impl FillLearning {
                     };
                     if trade.side != -origin.forecast.context.quote.side
                         || trade.quantity % units.lot != 0
+                        || origin.early_private_trade.is_some_and(|(native, execution_ms)| {
+                            trade.trade_ids != Some((native, native))
+                                || transaction.is_none_or(|(_, public_ms)| execution_ms != public_ms)
+                        })
                     {
                         interrupted.push((id, origin.clone(), ExposureEnd::UnsupportedArrival));
                         return false;
@@ -513,7 +545,7 @@ impl FillLearning {
                         interrupted.push((id, origin.clone(), ExposureEnd::UnsupportedArrival));
                         return false;
                     };
-                    let timing_known = gap_start.is_some_and(|start| origin.started_ns <= start);
+                    let timing_known = transaction.is_some_and(|(start, _)| origin.started_ns <= start);
                     let mark_move_ticks = mark
                         .filter(|mark| {
                             mark.receive_ns <= trade.receive_ns
@@ -524,7 +556,7 @@ impl FillLearning {
                     let price_match =
                         origin.forecast.price_ticks.checked_mul(units.tick) == Some(trade.price);
                     arrivals.push((
-                        key.clone(),
+                        key,
                         PendingLabel {
                             origin: origin.clone(),
                             key: cell.key,
@@ -533,13 +565,14 @@ impl FillLearning {
                             mark_move_ticks,
                             price_match,
                             timing_known,
+                            public_transaction_ms: transaction.map(|(_, time)| time),
                             terminal_at_arrival: old.is_some_and(|order| order.order.terminal),
                         },
                     ));
                     return false;
                 }
                 let exposed = new.is_some_and(|order| {
-                    matches_generation(order) && !order.order.terminal
+                    matches_generation(order) && (!order.order.terminal || origin.early_private_trade.is_some())
                 });
                 if !exposed {
                     interrupted.push((id, origin.clone(), ExposureEnd::CommandOrGenerationChange));
@@ -551,7 +584,7 @@ impl FillLearning {
             }
             for (order, label) in arrivals {
                 if let Some(outcome) = settle(after, &order, &label, units.lot) {
-                    self.retain(label, outcome, after, &watermark(), ExposureEnd::PublicArrival, age_ns);
+                    self.retain(label, outcome, after, &watermark(), ExposureEnd::PublicArrival, age_ns, minimum_fills);
                 } else {
                     self.awaiting.insert(order.id, label);
                 }
@@ -625,6 +658,7 @@ impl FillLearning {
                 review_ns: record.review_ns,
                 mark_ticks: mark.price_atoms / units.tick,
                 origin_filled_atoms: order.order.filled,
+                early_private_trade: None,
                 regime,
                 mark_max_age_ns: model.support.maximum_market_age_ns,
                 market_parameters_sha256: model.market.parameters_sha256.clone(),
@@ -680,7 +714,43 @@ impl FillLearning {
     }
 }
 
-fn transaction_lower(state: &State, event: &Event, trade: &PublicTrade) -> Option<u64> {
+fn isolated_private_trade(
+    event: &Event, key: &OrderKey, origin: &Origin, before: &State, after: &State,
+) -> Option<(u64, u64)> {
+    let Event::EvidenceApplied { frame, .. } = event else { return None };
+    if !matches!(frame.source.as_str(), "private/TRADE_LITE" | "private/ORDER_TRADE_UPDATE") {
+        return None;
+    }
+    let [Fact::Fill { order_id, generation, trade }, rest @ ..] = frame.facts.as_slice() else {
+        return None;
+    };
+    if *order_id != key.id || *generation != Some(key.generation)
+        || !(rest.is_empty() || matches!(rest, [Fact::OrderTerminal { order, status, receipt: None, .. }]
+            if order == key && status == "FILLED"))
+        || trade.maker == Some(false) || trade.quantity <= 0
+        || trade.side != i64::from(origin.forecast.context.quote.side)
+        || origin.forecast.price_ticks.checked_mul(after.config.contract.units().tick) != Some(trade.price)
+    {
+        return None;
+    }
+    let identity = (trade.native_trade_id?, trade.execution_ms?);
+    let previous = before.orders.get(order_id)?;
+    let current = after.orders.get(order_id)?;
+    if current.order.filled.checked_sub(origin.origin_filled_atoms)? != trade.quantity
+        || !current.order.has_trade(trade.id)
+        || match origin.early_private_trade {
+            Some(early) => early != identity || previous.order.filled != current.order.filled,
+            None => previous.order.filled != origin.origin_filled_atoms || previous.order.has_trade(trade.id),
+        }
+    {
+        return None;
+    }
+    Some(identity)
+}
+
+fn transaction_lower(
+    state: &State, event: &Event, trade: &PublicTrade, environment: crate::Environment,
+) -> Option<(u64, u64)> {
     if !trade.trade_ids.is_some_and(|(first, last)| first == last) {
         return None;
     }
@@ -692,19 +762,21 @@ fn transaction_lower(state: &State, event: &Event, trade: &PublicTrade) -> Optio
         return None;
     }
     let clock = state.authority_sources.get("/fapi/v1/time")?;
+    let environment = environment.as_str();
     frame.facts.iter().find_map(|fact| match fact {
         Fact::PublicObservation(observation)
             if observation.stream == PublicStream::AggregateTrade
                 && !observation.historical
+                && observation.environment.as_deref() == Some(environment)
                 && observation.native_sequence == Some(trade.trade_id) =>
         {
             let sampled_ns = observation.sampled_receive_ns?;
             if sampled_ns > trade.receive_ns {
                 return None;
             }
-            clock
-                .exchange_transaction_time_range(observation.transaction_ms?, sampled_ns)
-                .map(|(lo, _)| lo)
+            let transaction_ms = observation.transaction_ms?;
+            clock.exchange_transaction_time_range(transaction_ms, sampled_ns)
+                .map(|(lo, _)| (lo, transaction_ms))
         }
         _ => None,
     })
@@ -717,15 +789,15 @@ fn settle(
     label: &PendingLabel,
     lot: i64,
 ) -> Option<Option<Outcome>> {
-    if !label.timing_known {
+    let Some(public_transaction_ms) = label.public_transaction_ms.filter(|_| label.timing_known) else {
         return Some(None);
-    }
+    };
     let order = state.orders.get(&key.id)?;
     if order.generation != key.generation {
         return Some(None);
     }
     let (first, last) = label.trade.trade_ids?;
-    if first == 0 || first > last {
+    if first == 0 || first != last {
         return Some(None);
     }
     if state.terminal_reports.get(&key.id).is_some_and(|report| {
@@ -745,41 +817,57 @@ fn settle(
         return Some(Some(Outcome {
             filled_lots: 0,
             mark_move_ticks: label.mark_move_ticks.map(|ticks| ticks as f64),
-            fee_money_atoms: 0,
-            fee_residual_atoms: 0,
+            fee_money_atoms: Some(0),
+            fee_residual_atoms: Some(0),
             inventory_delta_lots: 0,
             net_edge_money_atoms: Some(0),
         }));
     }
+    let mut before_arrival = 0i64;
+    let mut matched_fill = None;
+    for (id, quantity) in order.order.trades_in(0, u64::MAX) {
+        let fill = state.ledger.recorded_trade(id)?;
+        let Some(native_id) = fill.native_trade_id else {
+            // A later authoritative duplicate can supply missing metadata.
+            return None;
+        };
+        if fill.quantity != quantity || fill.side != order.order.side {
+            return Some(None);
+        }
+        let execution_ms = fill.execution_ms?;
+        if native_id == first {
+            if execution_ms != public_transaction_ms || matched_fill.replace(fill).is_some() {
+                return Some(None);
+            }
+        } else if execution_ms < public_transaction_ms {
+            before_arrival = before_arrival.checked_add(quantity)?;
+        } else if execution_ms == public_transaction_ms {
+            // Distinct executions in one reported millisecond have no
+            // independently established order at this observation cut.
+            return Some(None);
+        }
+    }
     // A singleton whose own ledger quantity covers the entire public print
     // can settle before the rest of the order leaves the book.
-    let identified_full_print = first == last && order.order.trades_in(first, last)
-        .any(|(_, quantity)| quantity == label.trade.quantity);
-    if !identified_full_print && (!order.order.terminal || order.order.pending != Pending::None) {
+    if matched_fill.is_none() && (!order.order.terminal || order.order.pending != Pending::None) {
         return None;
     }
-    let before_arrival = order.order.trades_in(0, first.saturating_sub(1))
-        .try_fold(0i64, |total, (_, quantity)| total.checked_add(quantity))?;
     if before_arrival != label.origin.origin_filled_atoms {
         return Some(None);
     }
     let mut outcome = Outcome {
         filled_lots: 0,
         mark_move_ticks: label.mark_move_ticks.map(|ticks| ticks as f64),
-        fee_money_atoms: 0,
-        fee_residual_atoms: 0,
+        fee_money_atoms: Some(0),
+        fee_residual_atoms: Some(0),
         inventory_delta_lots: 0,
         net_edge_money_atoms: None,
     };
-    for (id, quantity) in order.order.trades_in(first, last) {
-        // Native aggregate endpoints establish membership. An interior ID
-        // needs additional exchange evidence to be attributed.
-        if (id != first && id != last) || quantity % lot != 0 {
+    if let Some(fill) = matched_fill {
+        if fill.quantity != label.trade.quantity || fill.quantity % lot != 0 {
             return Some(None);
         }
-        let fill = state.ledger.recorded_trade(id)?;
         if fill.maker == Some(false)
-            || fill.quantity != quantity
             || fill.price != label.trade.price
             || fill.side != i64::from(label.origin.forecast.context.quote.side)
         {
@@ -788,9 +876,9 @@ fn settle(
         if fill.maker != Some(true) {
             return None;
         }
-        outcome.filled_lots = outcome.filled_lots.checked_add(quantity / lot)?;
-        outcome.fee_money_atoms = outcome.fee_money_atoms.checked_add(fill.fee?)?;
-        outcome.fee_residual_atoms = outcome.fee_residual_atoms.checked_add(fill.fee_residual)?;
+        outcome.filled_lots = fill.quantity / lot;
+        outcome.fee_money_atoms = fill.fee;
+        outcome.fee_residual_atoms = fill.fee.map(|_| fill.fee_residual);
     }
     if outcome.filled_lots > label.key.maximum_lots() || outcome.filled_lots > label.trade.quantity / lot {
         return Some(None);
@@ -807,7 +895,7 @@ fn settle(
         state.config.contract.notional(units.tick, lot).ok()?
             .checked_mul(i128::from(outcome.inventory_delta_lots))?
             .checked_mul(ticks)?
-            .checked_sub(outcome.fee_money_atoms)
+            .checked_sub(outcome.fee_money_atoms?)
     });
     Some(Some(outcome))
 }
@@ -1405,6 +1493,8 @@ impl SufficientStatistics {
 struct CalibrationTrack {
     key: FillCellKey,
     shared_service: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_trade_evidence_version: Option<u32>,
     #[serde(deserialize_with = "Option::deserialize")]
     conditional_context: Option<FillContext>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1425,6 +1515,7 @@ impl CalibrationTrack {
         Self {
             key,
             shared_service,
+            native_trade_evidence_version: Some(NATIVE_TRADE_EVIDENCE_VERSION),
             conditional_context: Some(context),
             frozen_service_rate: None,
             service_fit_samples: 0,
@@ -1595,6 +1686,7 @@ impl CalibrationTrack {
         }
         Some(FillCell {
             key: self.key, shared_service: false,
+            native_trade_evidence_version: self.native_trade_evidence_version,
             service_feature_cells: std::array::from_fn(|_| Vec::new()),
             joint_service_features: Vec::new(),
             outcomes, price_match, fill_tails,
@@ -1641,6 +1733,7 @@ impl CalibrationTrack {
         Some(FillCell {
             key: self.key.service_key(),
             shared_service: true,
+            native_trade_evidence_version: self.native_trade_evidence_version,
             joint_service_features,
             service_feature_cells: std::array::from_fn(|index| {
                 scored.service_checks.keys().filter_map(|&key| {
@@ -1665,6 +1758,9 @@ impl CalibrationTrack {
     }
 
     fn publish(&self, minimum_fills: u64, support: &MarketSupport) -> Option<FillCell> {
+        if self.native_trade_evidence_version != Some(NATIVE_TRADE_EVIDENCE_VERSION) {
+            return None;
+        }
         if !self.shared_service && self.conditional_context.is_none() {
             return None;
         }

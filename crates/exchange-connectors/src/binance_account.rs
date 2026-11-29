@@ -393,7 +393,13 @@ pub(crate) fn symbol_mode(binding: &Binding, symbol_config_raw: &[u8]) -> Result
     if row["marginType"] != margin {
         return Err(format!("account policy requires {margin} margin on the bound symbol"));
     }
-    if row["isAutoAddMargin"] != policy.auto_add_margin {
+    let auto_add = match &row["isAutoAddMargin"] {
+        Value::Bool(value) => Some(*value),
+        Value::String(value) if value == "false" => Some(false),
+        Value::String(value) if value == "true" => Some(true),
+        _ => None,
+    };
+    if auto_add != Some(policy.auto_add_margin) {
         return Err("account auto-add margin differs from the account policy".into());
     }
     let leverage = row["leverage"]

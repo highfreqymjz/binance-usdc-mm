@@ -28,15 +28,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod official_mark;
+pub(super) mod official_mark;
 
 const SNAPSHOT: &str = "public-state-v7.json.gz";
 const WINDOW_FORMAT: &str = "public-runs-v4";
-const BATCH_OBSERVATION: &str = "covered-marked-counts-btcusdt-v2";
+const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v3";
 const STATUS: &str = "public-learner.json";
 const COMMITTED: &str = "public-committed.json";
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 16;
+const CANDIDATE_VERSION: u32 = 17;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -113,12 +113,12 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v2", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v3", policy, binding))
 }
 
 fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
     mm_core::joint::controller::fingerprint(&(
-        "public-market-checkpoint-v17",
+        "public-market-checkpoint-v18",
         binding,
         policy.time_origin_ns,
         &policy.schema,
@@ -170,7 +170,8 @@ pub struct ProspectiveEvidence {
     pub count_calibration: Option<CountCalibration>,
     pub candidate_log_likelihood: f64,
     pub reference_log_likelihood: f64,
-    pub without_btcusdt_log_likelihood: f64,
+    pub with_reference_market_log_likelihood: f64,
+    pub without_reference_market_log_likelihood: f64,
     pub poisson_parameters_sha256: String,
     /// Frozen training-count baseline scored on the same observations.
     pub poisson_parameters: Parameters,
@@ -391,7 +392,7 @@ struct PoissonReference {
 struct Challenge {
     scored: Scored,
     incumbent_reference: ProspectiveScore,
-    without_btcusdt: Scored<PoissonReference>,
+    without_reference_market: Scored<PoissonReference>,
     poisson_reference: Scored<PoissonReference>,
     collected_start: u64,
     scoring_origin_time: f64,
@@ -399,7 +400,7 @@ struct Challenge {
     poisson_training_events: Vec<u64>,
 }
 
-fn without_btcusdt(mut parameters: Parameters) -> Parameters {
+fn without_reference_market(mut parameters: Parameters) -> Parameters {
     for channel in &mut parameters.channels {
         if let Some(weight) = channel.weights.get_mut(2) {
             *weight = 0.0;
@@ -665,7 +666,7 @@ impl PublicState {
         if let Some(challenge) = &mut self.challenger {
             challenge.scored.score.interrupt(None);
             challenge.incumbent_reference.interrupt(None);
-            challenge.without_btcusdt.score.interrupt(None);
+            challenge.without_reference_market.score.interrupt(None);
             challenge.poisson_reference.score.interrupt(None);
         }
         Ok(())
@@ -727,8 +728,8 @@ impl PublicState {
             gate.end("receive_clock_regressed");
         }
         // The Core journal holds no original wire bytes: canonical identity.
-        let piece = gate.push_public(state, batch, core_trade_clock_rejected)?;
         let warming_up = self.incumbent.is_none();
+        let piece = gate.push_public(state, batch, core_trade_clock_rejected, !warming_up)?;
         let coverage_open = gate.has_open_run();
         if let Some(piece) = piece {
             if !piece.continues || self.run_serial == 0 {
@@ -781,8 +782,8 @@ impl PublicState {
                     batch.record_sequence,
                     None,
                 );
-                challenge.without_btcusdt.score.observe(
-                    &challenge.without_btcusdt.candidate.parameters,
+                challenge.without_reference_market.score.observe(
+                    &challenge.without_reference_market.candidate.parameters,
                     &event,
                     ordinal,
                     batch.record_sequence,
@@ -814,7 +815,7 @@ impl PublicState {
         }
         if batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
             let mark_coordinates = if coverage_open {
-                official_mark::coordinates(self.trainer.as_ref(), receive_ns)
+                official_mark::coordinates(state, receive_ns)
             } else {
                 Err("Official-Mark public conditioning coverage is closed".into())
             };
@@ -1180,8 +1181,12 @@ impl PublicState {
                         }
                         || !evidence.candidate_log_likelihood.is_finite()
                         || !evidence.reference_log_likelihood.is_finite()
-                        || !evidence.without_btcusdt_log_likelihood.is_finite()
-                        || evidence.candidate_log_likelihood <= evidence.without_btcusdt_log_likelihood
+                        || !evidence.with_reference_market_log_likelihood.is_finite()
+                        || evidence.candidate_log_likelihood != evidence.with_reference_market_log_likelihood.max(evidence.without_reference_market_log_likelihood)
+                        || !evidence.without_reference_market_log_likelihood.is_finite()
+                        || (candidate.parameters.channels.iter().any(|c| c.weights[2] != 0.0)
+                            && evidence.candidate_log_likelihood <= evidence.without_reference_market_log_likelihood)
+                        || evidence.candidate_log_likelihood < evidence.without_reference_market_log_likelihood
                         || !evidence.poisson_log_likelihood.is_finite()
                         || evidence.candidate_log_likelihood <= evidence.poisson_log_likelihood
                         || evidence.candidate_log_likelihood <= evidence.reference_log_likelihood
@@ -1224,11 +1229,11 @@ impl PublicState {
                     ONLINE_CLOCK,
                     *sequence,
                 )?;
-                let ablated = &challenge.without_btcusdt;
+                let ablated = &challenge.without_reference_market;
                 if fingerprint(&ablated.candidate.parameters)?
-                    != fingerprint(&without_btcusdt(candidate.parameters.clone()))?
+                    != fingerprint(&without_reference_market(candidate.parameters.clone()))?
                 {
-                    return Err("public challenger BTCUSDT ablation identity mismatch".into());
+                    return Err("public challenger reference market ablation identity mismatch".into());
                 }
                 ablated.score.filter.validate_checkpoint(&ablated.candidate.parameters, ONLINE_CLOCK, *sequence)?;
                 challenge
@@ -1627,6 +1632,9 @@ fn fit(
         .parameters
         .take()
         .ok_or_else(|| format!("public Hawkes fit: {} ({})", fit.status, fit.note))?;
+    // This fit only saw the reference-free warmup window. Fix its inactive weight
+    // before seeding the online estimator that can subsequently learn a reference effect.
+    let parameters = without_reference_market(parameters);
     let (Some(held_out), Some(poisson)) = (
         fit.holdout_log_likelihood,
         fit.holdout_poisson_log_likelihood,
@@ -1703,14 +1711,6 @@ fn fit(
             failure: None,
         },
     })
-}
-
-fn candidate_path(directory: &Path, candidate: &MarketCandidate) -> PathBuf {
-    directory.join(format!(
-        "market-candidate-{:020}-{}.json",
-        candidate.trained_through.sequence,
-        &candidate.parameters_sha256[..16]
-    ))
 }
 
 pub(super) fn lock_checkpoint(directory: &Path) -> Result<fs::File> {
@@ -1815,7 +1815,6 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             match outcome {
                 Ok(mut trainer) => {
                     let candidate = &trainer.candidate;
-                    publish_json(&candidate_path(directory, candidate), candidate)?;
                     let learned = candidate.parameters.clone();
                     trainer.score.filter.enable_learning(&learned);
                     current.last_decision = Some(format!(
@@ -1883,9 +1882,12 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     .candidate;
                 let reference = &challenge.incumbent_reference;
                 let incumbent_gain = reference.log_likelihood();
-                let challenger_gain = challenge.scored.score.log_likelihood();
-                let ablated = &challenge.without_btcusdt.score;
+                let full_gain = challenge.scored.score.log_likelihood();
+                let ablated = &challenge.without_reference_market.score;
                 let ablated_gain = ablated.log_likelihood();
+                let use_reference = full_gain > ablated_gain;
+                let selected = if use_reference { &challenge.scored.score } else { ablated };
+                let challenger_gain = selected.log_likelihood();
                 let poisson = &challenge.poisson_reference.score;
                 let poisson_gain = poisson.log_likelihood();
                 let scored_events: u64 = challenge
@@ -1897,7 +1899,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     .iter()
                     .map(|c| c.events)
                     .sum();
-                let candidate_stats = &challenge.scored.score.filter.stats;
+                let candidate_stats = &selected.filter.stats;
                 let comparable = |filter: &OnlineFilter, failed: bool| {
                     let stats = &filter.stats;
                     !failed
@@ -1924,6 +1926,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     None => rescaling.is_some_and(|(mean, error)| rescaled_mean_calibrated(mean, error)),
                 };
                 let usable = challenge.scored.score.failure.is_none()
+                    && comparable(&challenge.scored.score.filter, challenge.scored.score.failure.is_some())
                     && comparable(&reference.filter, reference.failure.is_some())
                     && comparable(&poisson.filter, poisson.failure.is_some())
                     && comparable(&ablated.filter, ablated.failure.is_some())
@@ -1936,20 +1939,25 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         .all(f64::is_finite);
                 let batches = candidate_stats.count_calibration.as_ref().map(|counts| counts.batches);
                 let verdict = format!(
-                    "challenger {} against candidate {} on {} later scored events ({} unsupported): log-likelihood {challenger_gain:.3} against incumbent {incumbent_gain:.3} and Poisson {poisson_gain:.3}, BTCUSDT coefficient zeroed {ablated_gain:.3}, count batches {batches:?}, calibrated {calibrated}",
+                    "challenger {} against candidate {} on {} later scored events ({} unsupported): log-likelihood {challenger_gain:.3} against incumbent {incumbent_gain:.3} and Poisson {poisson_gain:.3}, full model {full_gain:.3}, reference market coefficient zeroed {ablated_gain:.3}, count batches {batches:?}, calibrated {calibrated}",
                     challenge.scored.candidate.parameters_sha256,
                     incumbent.parameters_sha256,
                     scored_events,
                     challenge.scored.score.filter.stats.unsupported_events,
                 );
                 if usable && challenger_gain > incumbent_gain && challenger_gain > poisson_gain
-                    && challenger_gain > ablated_gain
+                    && full_gain.is_finite()
                 {
                     let (sequence, hash, _) = current
                         .position
                         .as_ref()
                         .ok_or("scored candidate has no WAL cut")?;
                     let mut scored = challenge.scored;
+                    if !use_reference {
+                        scored.candidate.parameters = challenge.without_reference_market.candidate.parameters;
+                        scored.candidate.parameters_sha256 = fingerprint(&scored.candidate.parameters)?;
+                        scored.score = challenge.without_reference_market.score;
+                    }
                     let CandidateEvidence::Online(OnlineEvidence {
                         exposure_seconds, ..
                     }) = &scored.candidate.evidence
@@ -1973,7 +1981,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         count_calibration: scored.score.filter.stats.count_calibration.clone(),
                         candidate_log_likelihood: challenger_gain,
                         reference_log_likelihood: incumbent_gain,
-                        without_btcusdt_log_likelihood: ablated_gain,
+                        with_reference_market_log_likelihood: full_gain,
+                        without_reference_market_log_likelihood: ablated_gain,
                         poisson_parameters_sha256: poisson.filter.stats.parameters_sha256.clone(),
                         poisson_parameters: challenge.poisson_reference.candidate.parameters,
                         poisson_training_events: challenge.poisson_training_events,
@@ -1982,10 +1991,6 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     });
                     // advance authenticated the scoring suffix before applying
                     // it. Restored branches were verified before consuming new facts.
-                    publish_json(
-                        &candidate_path(directory, &scored.candidate),
-                        &scored.candidate,
-                    )?;
                     current.incumbent = Some(Incumbent {
                         candidate: scored.candidate,
                     });
@@ -2102,11 +2107,11 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     filter.prospective_from(&incumbent.candidate.parameters, ONLINE_CLOCK)?;
                 let challenger_filter =
                     filter.prospective_from(&candidate.parameters, ONLINE_CLOCK)?;
-                let ablated = without_btcusdt(candidate.parameters.clone());
+                let ablated = without_reference_market(candidate.parameters.clone());
                 let ablated_filter = filter.prospective_from(&ablated, ONLINE_CLOCK)?;
                 current.challenger = Some(Challenge {
                     poisson_training_events,
-                    without_btcusdt: Scored {
+                    without_reference_market: Scored {
                         candidate: PoissonReference { parameters: ablated },
                         score: ProspectiveScore::from_seed(ablated_filter, &seed.score),
                     },

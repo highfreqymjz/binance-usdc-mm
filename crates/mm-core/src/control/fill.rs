@@ -157,10 +157,15 @@ pub(super) struct ProjectedFill {
     pub outcome: FillOutcome,
 }
 
+/// Prospective labels rooted in matching venue-native public and private identities.
+pub const NATIVE_TRADE_EVIDENCE_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillCell {
     pub key: FillCellKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_trade_evidence_version: Option<u32>,
     /// Shared structural service correction. Conditional price and Mark
     /// estimates are consumed only from a separately qualified local cell.
     pub shared_service: bool,
@@ -282,7 +287,8 @@ impl FillCell {
         self.first_scored_at.validate()?;
         self.scored_through.validate()?;
         let context = self.key.context;
-        if self.key.arrival_band > ARRIVAL_BOUNDARIES_NS.len()
+        if self.native_trade_evidence_version.is_some_and(|version| version != NATIVE_TRADE_EVIDENCE_VERSION)
+            || self.key.arrival_band > ARRIVAL_BOUNDARIES_NS.len()
             || self.key.end_ns
                 <= self
                     .key

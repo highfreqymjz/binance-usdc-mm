@@ -346,6 +346,7 @@ pub struct Recovery {
     /// Plan position of each pager in flight.
     pager_slots: Vec<usize>,
     funding_pager: Option<FundingPager>,
+    adjusted_funding_interval_ms: Option<u64>,
 }
 /// Private source cursors (kernel frame counts) of `state`, excluding the
 /// recovery's own history source.
@@ -423,6 +424,7 @@ impl Recovery {
             history_hashes: BTreeMap::new(),
             pager_slots: vec![],
             funding_pager: None,
+            adjusted_funding_interval_ms: None,
         })
     }
     /// This cycle uses still-valid canonical exchangeInfo evidence. The
@@ -616,38 +618,29 @@ impl Recovery {
                         reason: reason.into(),
                     })?;
                 }
-                let mut fills = binance_history_facts::fills(binding, &self.fill_rows, &clients)?;
+                let (mut fills, trade_history_hash) = binance_history_facts::fills(binding, &self.fill_rows, &clients)?;
                 attribute_known_trades(binding, engine.state(), &mut fills)?;
                 let extra = binance_history_facts::cash(binding, &self.cash_rows)?;
                 let bound = engine.state().config.maximum_frame_facts;
                 if bound == 0 {
                     return Err("zero recovery fact bound".into());
                 }
-                for chunk in fills.fills.chunks(bound) {
-                    let mut batch = fills.clone();
-                    batch.fills = chunk.to_vec();
-                    session.apply_history(engine, &batch, vec![], now)?;
+                for chunk in fills.chunks(bound) {
+                    session.apply_history(engine, chunk, &trade_history_hash, vec![], now)?;
                 }
-                let mut empty = fills.clone();
-                empty.fills.clear();
                 if !extra.is_empty() {
                     let cash_rows = serde_json::to_vec(&self.cash_rows).map_err(|e| e.to_string())?;
-                    let cash = crate::private::PrivateEvidence {
-                        fills: vec![],
-                        orders: vec![],
-                        raw: Value::Null,
-                        evidence_hash: crate::hash(&cash_rows),
-                    };
+                    let cash_history_hash = crate::hash(&cash_rows);
                     for group in extra.chunk_by(|left, right| {
                         left.is_funding_cash() == right.is_funding_cash()
                     }) {
                         for chunk in group.chunks(bound) {
-                            session.apply_history(engine, &cash, chunk.to_vec(), now)?;
+                            session.apply_history(engine, &[], &cash_history_hash, chunk.to_vec(), now)?;
                         }
                     }
                 }
-                if fills.fills.is_empty() && extra.is_empty() {
-                    session.apply_history(engine, &empty, vec![], now)?;
+                if fills.is_empty() && extra.is_empty() {
+                    session.apply_history(engine, &[], &trade_history_hash, vec![], now)?;
                 }
                 // Final order statuses are applied only when the accumulated
                 // individual execution records agree with cumulative evidence.
@@ -735,7 +728,10 @@ impl Recovery {
                             .as_bytes(),
                         ),
                         facts: vec![mm_core::input::Fact::FundingHistory(
-                            self.funding_pager.as_ref().ok_or("missing recovery funding pager")?.history(),
+                            mm_core::facts::FundingHistory {
+                                adjusted_interval_ms: self.adjusted_funding_interval_ms,
+                                ..self.funding_pager.as_ref().ok_or("missing recovery funding pager")?.history()
+                            },
                         )],
                     })))?;
                 }
@@ -816,6 +812,7 @@ impl Recovery {
                 }
                 queries.push((Query::ApiTradingStatus, None));
                 queries.push((Query::OrderRateLimit, None));
+                queries.push((Query::FundingInfo, None));
                 let done =
                     match read_wave(engine, binding, io, &queries, &mut self.proof, |_| false) {
                         Ok(done) => done,
@@ -840,13 +837,13 @@ impl Recovery {
                         &answered(&self.proof, mode_at + 1)?.body,
                     )?;
                 }
-                let status_at = queries.len() - 2;
+                let status_at = queries.len() - 3;
                 if self.proof.get(status_at).is_some_and(Option::is_some)
                     && binance_account::api_trading_status(&answered(&self.proof, status_at)?.body)?
                 {
                     return Err("Binance account quantitative-trading status is locked".into());
                 }
-                let order_limits_at = queries.len() - 1;
+                let order_limits_at = queries.len() - 2;
                 if self.proof.get(order_limits_at).is_some_and(Option::is_some) {
                     let order_limits = crate::binance_request_load::parse_order_rate_limits(
                         &answered(&self.proof, order_limits_at)?.body,
@@ -859,6 +856,15 @@ impl Recovery {
                 if !done {
                     return Ok(());
                 }
+                let info = answered(&self.proof, queries.len() - 1)?;
+                let rows: Vec<serde_json::Value> = serde_json::from_slice(&info.body).map_err(|e| e.to_string())?;
+                let mut matching = rows.iter().filter(|row| row["symbol"].as_str() == Some(&binding.contract.identity.instrument));
+                self.adjusted_funding_interval_ms = matching.next().map(|row| {
+                    row["fundingIntervalHours"].as_u64().filter(|hours| *hours > 0)
+                        .and_then(|hours| hours.checked_mul(3_600_000)).ok_or("invalid adjusted Funding interval")
+                }).transpose()?;
+                if matching.next().is_some() { return Err("duplicate Funding adjustment for bound symbol".into()); }
+                self.hashes.push(crate::hash(&info.body));
                 let mut at = 0;
                 if self.read_rules {
                     let r = answered(&self.proof, at)?;
@@ -1914,11 +1920,10 @@ fn lookup_candidates(
         .filter_map(|o| o.client_id.clone())
         .collect();
     let mut out = Vec::new();
-    for (id, managed) in &state.orders {
-        if managed.order.terminal && managed.order.pending == mm_core::orders::Pending::None {
-            continue;
-        }
-        let client_id = binding.client_id(*id)?;
+    let mut ids: Vec<_> = state.recovery_order_ids().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let client_id = binding.client_id(id)?;
         if !seen.contains(&client_id) {
             out.push(client_id);
         }
@@ -1938,26 +1943,35 @@ fn config_updates(state: &mm_core::engine::State) -> u64 {
 }
 /// Binance trade history names only the exchange order id. A re-read trade
 /// whose order predates the window is attributed through the core order that
-/// already recorded that execution identity; anything else stays unattributed
-/// and fails closed in the fill registry.
+/// already recorded that execution identity. Ledger rows from before owner
+/// attribution use the retained order executions until a re-read enriches them.
 fn attribute_known_trades(
     binding: &Binding,
     state: &mm_core::engine::State,
-    evidence: &mut crate::private::PrivateEvidence,
+    fills: &mut [crate::private::Fill],
 ) -> Result<()> {
-    let mut owners = BTreeMap::new();
-    let mut unattributed = Vec::new();
-    for fill in evidence.fills.iter_mut().filter(|f| f.client_id.is_none()) {
+    let mut legacy_owners = BTreeMap::new();
+    let mut legacy_fills = Vec::new();
+    for fill in fills.iter_mut().filter(|fill| fill.client_id.is_none()) {
         let (trade, _) = crate::private::trade_identity(binding, &fill.symbol, &fill.external_id)?;
-        owners.insert(trade, None);
-        unattributed.push((trade, fill));
+        let Some(booked) = state.ledger.recorded_trade(trade) else { continue };
+        let native_id = crate::private::native_trade_id(&fill.external_id)?;
+        if booked.native_trade_id.is_some_and(|id| id != native_id) {
+            return Err("conflicting native trade identity in history".into());
+        }
+        if let Some(id) = booked.managed_order_id {
+            if state.orders.get(&id).is_some_and(|order| order.order.has_trade(trade)) {
+                fill.client_id = Some(binding.client_id(id)?);
+            }
+        } else {
+            legacy_owners.insert(trade, None);
+            legacy_fills.push((trade, fill));
+        }
     }
-    if let Some(((&first, _), (&last, _))) = owners.first_key_value().zip(owners.last_key_value()) {
-        // Walk retained executions once for this history batch. Only the
-        // requested identities get an entry in the temporary owner map.
+    if let Some(((&first, _), (&last, _))) = legacy_owners.first_key_value().zip(legacy_owners.last_key_value()) {
         for (&id, managed) in &state.orders {
             for (trade, _) in managed.order.trades_in(first, last) {
-                if let Some(owner) = owners.get_mut(&trade)
+                if let Some(owner) = legacy_owners.get_mut(&trade)
                     && owner.replace(id).is_some()
                 {
                     return Err("execution recorded on several core orders".into());
@@ -1965,8 +1979,8 @@ fn attribute_known_trades(
             }
         }
     }
-    for (trade, fill) in unattributed {
-        if let Some(id) = owners[&trade] {
+    for (trade, fill) in legacy_fills {
+        if let Some(id) = legacy_owners[&trade] {
             fill.client_id = Some(binding.client_id(id)?);
         }
     }

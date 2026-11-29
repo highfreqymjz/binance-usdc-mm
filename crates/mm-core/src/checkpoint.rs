@@ -5,7 +5,7 @@
 //! `previous_hash` of record `sequence + 1`). It lives next to the journal as
 //! `<journal>.ckpt<sequence, 20 digits>`:
 //!
-//! `BMMCKP01 | u32 LE header length | header JSON | state JSON | SHA-256 of all before`
+//! `BMMCKP01 | u32 LE header length | header JSON | zlib state JSON | SHA-256 of all before`
 //!
 //! The header requires `engine::STATE_VERSION`, the structure of the state it
 //! holds. A checkpoint of another structure version is
@@ -28,12 +28,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
 const MAGIC: &[u8; 8] = b"BMMCKP01";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Larger checkpoint files are refused before they are read.
 pub const MAXIMUM_BYTES: u64 = 1 << 30;
 
@@ -116,11 +116,40 @@ fn ready(state: &State) -> [bool; 2] {
     ]
 }
 
+struct HashedBody<W> {
+    sink: W,
+    hash: Sha256,
+    size: u64,
+    limit: u64,
+}
+
+impl<W: Write> Write for HashedBody<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.limit - self.size {
+            return Err(io::Error::other("checkpoint state exceeds its size bound"));
+        }
+        let count = self.sink.write(bytes)?;
+        self.hash.update(&bytes[..count]);
+        self.size += count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.sink.flush() }
+}
+
+fn serialize_body<W: Write>(state: &State, sink: W, limit: u64) -> Result<HashedBody<W>> {
+    let mut body = HashedBody { sink, hash: Sha256::new(), size: 0, limit };
+    let mut buffered = BufWriter::with_capacity(1 << 16, &mut body);
+    serde_json::to_writer(&mut buffered, state).map_err(err)?;
+    buffered.flush().map_err(err)?;
+    drop(buffered);
+    Ok(body)
+}
+
 /// SHA-256 over the state's serialization and the readiness it does not
 /// deserialize: equal digests mean equal kernel states.
 pub fn digest(state: &State) -> Result<String> {
-    let mut hasher = Sha256::new();
-    hasher.update(serde_json::to_vec(state).map_err(err)?);
+    let mut hasher = serialize_body(state, io::sink(), u64::MAX)?.hash;
     hasher.update(ready(state).map(u8::from));
     Ok(hex(&hasher.finalize()))
 }
@@ -170,32 +199,36 @@ pub fn encode(
     chain_hash: [u8; 32],
     wal_position: Option<crate::journal::ReadPosition>,
 ) -> Result<Vec<u8>> {
-    let body = serde_json::to_vec(state).map_err(err)?;
+    let encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let body = serialize_body(state, encoder, MAXIMUM_BYTES)?;
+    let compressed = body.sink.finish().map_err(err)?;
     let header = Header {
         version: VERSION,
         sequence,
         chain_hash: hex(&chain_hash),
         state_sequence: state.sequence,
-        state_bytes: body.len() as u64,
-        state_sha256: hex(&Sha256::digest(&body)),
+        state_bytes: body.size,
+        state_sha256: hex(&body.hash.finalize()),
         requests_ready: ready(state),
         state_version: crate::engine::STATE_VERSION,
         wal_position,
     };
     let head = serde_json::to_vec(&header).map_err(err)?;
-    let mut bytes = Vec::with_capacity(body.len() + head.len() + 44);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&u32::try_from(head.len()).map_err(err)?.to_le_bytes());
-    bytes.extend_from_slice(&head);
-    bytes.extend_from_slice(&body);
+    let total = compressed.len().checked_add(head.len()).and_then(|v| v.checked_add(44))
+        .filter(|v| *v as u64 <= MAXIMUM_BYTES).ok_or("compressed checkpoint exceeds recovery bound")?;
+    let mut bytes = compressed;
+    let offset = 12 + head.len();
+    let payload_len = bytes.len();
+    bytes.try_reserve_exact(total - payload_len).map_err(err)?;
+    bytes.resize(total - 32, 0);
+    bytes.copy_within(..payload_len, offset);
+    bytes[..8].copy_from_slice(MAGIC);
+    bytes[8..12].copy_from_slice(&u32::try_from(head.len()).map_err(err)?.to_le_bytes());
+    bytes[12..offset].copy_from_slice(&head);
     let checksum = Sha256::digest(&bytes);
     bytes.extend_from_slice(&checksum);
-    // Never write what cannot be read back as this exact state. The frame
-    // around the body was computed from it on the lines above, so only the
-    // body is read back: it must parse and re-encode to the same bytes
-    // (`parse_state`), which with the readiness carried by the header is
-    // what equal `digest`s mean. The state is not serialized again for that.
-    let decoded = parse_state(&header, &body).map_err(|refusal| refusal.to_string())?;
+    // Verify the compressed representation before it can become a recovery anchor.
+    let (_, decoded) = decode_checked(&bytes).map_err(|refusal| refusal.to_string())?;
     if ready(&decoded) != ready(state) {
         return Err("kernel state does not survive a checkpoint round trip".into());
     }
@@ -211,7 +244,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, State)> {
 /// version apart from a damaged one.
 pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refusal> {
     let invalid = |reason: &str| Refusal::Invalid(reason.into());
-    if bytes.len() < 44 || &bytes[..8] != MAGIC {
+    if bytes.len() as u64 > MAXIMUM_BYTES || bytes.len() < 44 || &bytes[..8] != MAGIC {
         return Err(invalid("checkpoint schema mismatch"));
     }
     let (content, checksum) = bytes.split_at(bytes.len() - 32);
@@ -224,12 +257,27 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
         .get(12..12 + length)
         .ok_or_else(|| invalid("checkpoint header length out of bounds"))?;
     let header: Header = serde_json::from_slice(head).map_err(|e| invalid(&err(e)))?;
-    let body = &content[12 + length..];
-    if header.version != VERSION
-        || header.state_bytes != body.len() as u64
-        || parse_hex(&header.chain_hash).is_none()
-        || header.state_sha256 != hex(&Sha256::digest(body))
-    {
+    let payload = &content[12 + length..];
+    if header.state_bytes > MAXIMUM_BYTES || parse_hex(&header.chain_hash).is_none() {
+        return Err(invalid("checkpoint header exceeds bounds or lacks its chain hash"));
+    }
+    let reader = || -> Box<dyn Read + '_> {
+        if header.version == 2 { Box::new(payload) }
+        else { Box::new(flate2::bufread::ZlibDecoder::new(payload)) }
+    };
+    let mut verified = HashedBody { sink: io::sink(), hash: Sha256::new(), size: 0, limit: header.state_bytes };
+    match header.version {
+        2 => verified.write_all(payload).map_err(|e| invalid(&err(e)))?,
+        VERSION => {
+            let mut decoder = flate2::bufread::ZlibDecoder::new(payload);
+            io::copy(&mut decoder, &mut verified).map_err(|e| invalid(&err(e)))?;
+            if decoder.total_in() != payload.len() as u64 {
+                return Err(invalid("incomplete or trailing checkpoint payload"));
+            }
+        }
+        _ => return Err(invalid("unsupported checkpoint encoding")),
+    }
+    if verified.size != header.state_bytes || header.state_sha256 != hex(&verified.hash.finalize()) {
         return Err(invalid("checkpoint header disagrees with its state"));
     }
     // Intact (checksummed) but of another structure: never parsed.
@@ -240,16 +288,16 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
             expected: crate::engine::STATE_VERSION,
         });
     }
-    let state = parse_state(&header, body)?;
+    let decoded = serde_json::from_reader(BufReader::with_capacity(1 << 16, reader())).map_err(|e| invalid(&err(e)))?;
+    let state = parse_state(&header, decoded, BufReader::with_capacity(1 << 16, reader()))?;
     Ok((header, state))
 }
 
 /// The state of a checkpoint body whose frame and digests are already
 /// verified: parsed, given the readiness the header carries, and required
 /// to re-encode to the very bytes it was parsed from.
-fn parse_state(header: &Header, body: &[u8]) -> std::result::Result<State, Refusal> {
+fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::result::Result<State, Refusal> {
     let invalid = |reason: &str| Refusal::Invalid(reason.into());
-    let mut state: State = serde_json::from_slice(body).map_err(|e| invalid(&err(e)))?;
     [
         state.requests.budget.ready,
         std::sync::Arc::make_mut(&mut state.config)
@@ -287,19 +335,40 @@ fn parse_state(header: &Header, body: &[u8]) -> std::result::Result<State, Refus
             && projection.closing.as_ref().and_then(|cut| cut.wal_anchor.as_ref())
                 .is_none_or(|anchor| sequence <= anchor.sequence)
     };
-    if projection.bookings.keys().any(|sequence| !in_operating_range(*sequence))
-        || projection.first_unprojected_sequence.is_some_and(|sequence| !in_operating_range(sequence))
+    projection.visit_bookings(|sequence, _| {
+        if in_operating_range(sequence) { Ok(()) } else { Err("financial booking outside operating range".into()) }
+    }).map_err(Refusal::Invalid)?;
+    if projection.first_unprojected_sequence.is_some_and(|sequence| !in_operating_range(sequence))
     {
         return Err(invalid("checkpoint financial projection lies outside its operating WAL range"));
     }
     // Anything the state does not deserialize faithfully shows up here.
-    if serde_json::to_vec(&state).map_err(|e| invalid(&err(e)))? != body
+    struct Compare<R>(R);
+    impl<R: BufRead> Write for Compare<R> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let available = self.0.fill_buf()?;
+            let count = available.len().min(bytes.len());
+            if available[..count] != bytes[..count] || count == 0 && !bytes.is_empty() {
+                return Err(io::Error::other("checkpoint canonical state differs"));
+            }
+            self.0.consume(count);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut comparable = Compare(body);
+    let mut buffered = BufWriter::with_capacity(1 << 16, &mut comparable);
+    serde_json::to_writer(&mut buffered, &state).map_err(|e| invalid(&err(e)))?;
+    buffered.flush().map_err(|e| invalid(&err(e)))?;
+    drop(buffered);
+    if !comparable.0.fill_buf().map_err(|e| invalid(&err(e)))?.is_empty()
         || state.sequence != header.state_sequence
     {
         return Err(invalid(
             "checkpoint state does not reproduce its stored bytes",
         ));
     }
+    state.restore_identity_watermarks();
     Ok(state)
 }
 

@@ -127,8 +127,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     let mut unresolved = Vec::new();
     // Liquidity and ownership metadata can arrive after the first booking.
     let mut booked_trade_metadata = BTreeMap::<u64, (i128, Option<bool>, Option<u64>)>::new();
-    for (sequence, batch) in &projection.bookings {
-        if *sequence <= opening_sequence || *sequence > closing_sequence {
+    projection.visit_bookings(|sequence, batch| {
+        if sequence <= opening_sequence || sequence > closing_sequence {
             return Err("operating booking is outside the closing reconciliation range".into());
         }
         for trade in &batch.trades {
@@ -170,7 +170,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
                     .ok_or("other cash total overflow")?;
             }
         }
-    }
+        Ok(())
+    })?;
     for (notional, maker, order_id) in booked_trade_metadata.into_values() {
         match maker {
             Some(true) => {

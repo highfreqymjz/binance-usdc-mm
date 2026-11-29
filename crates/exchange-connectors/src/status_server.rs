@@ -187,6 +187,7 @@ pub(crate) fn publish(
             // A status computation failure is itself diagnostic: record it as
             // an unavailable snapshot rather than fabricating health.
             let status = status::Status {
+                phase: status::OperatingPhase::Observation,
                 model_sha256: None,
                 model_epoch: 0,
                 model_fault: Some(reason.clone()),
@@ -214,6 +215,7 @@ pub(crate) fn publish(
                     venue: String::new(),
                     account: String::new(),
                     instrument: String::new(),
+                    reference_market: None,
                     settlement_currency: String::new(),
                     rules_version: 0,
                     model_version: 0,

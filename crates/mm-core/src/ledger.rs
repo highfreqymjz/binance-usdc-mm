@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 pub struct Trade {
     pub symbol: String,
     pub id: u64,
+    /// Venue's unscoped execution sequence. The ledger's key is still the
+    /// account-scoped identity above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_trade_id: Option<u64>,
+    /// Managed order identified by the canonical fill evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_order_id: Option<u64>,
     pub side: i64,
     pub quantity: i64,
     pub price: i64,
@@ -228,6 +235,12 @@ impl Ledger {
             if matches!((old.execution_ms, t.execution_ms), (Some(a), Some(b)) if a != b) {
                 return Err("conflicting trade execution time".into());
             }
+            if matches!((old.native_trade_id, t.native_trade_id), (Some(a), Some(b)) if a != b) {
+                return Err("conflicting native trade identity".into());
+            }
+            if matches!((old.managed_order_id, t.managed_order_id), (Some(a), Some(b)) if a != b) {
+                return Err("conflicting managed trade order".into());
+            }
             if let (Some(a), Some(b)) = (old.fee, t.fee)
                 && (a != b || old.fee_residual != t.fee_residual)
             {
@@ -236,7 +249,11 @@ impl Ledger {
             let mut merged = old.clone();
             merged.maker = old.maker.or(t.maker);
             merged.execution_ms = old.execution_ms.or(t.execution_ms);
-            let changed = merged.maker != old.maker || merged.execution_ms != old.execution_ms;
+            merged.native_trade_id = old.native_trade_id.or(t.native_trade_id);
+            merged.managed_order_id = old.managed_order_id.or(t.managed_order_id);
+            let changed = merged.maker != old.maker || merged.execution_ms != old.execution_ms
+                || merged.native_trade_id != old.native_trade_id
+                || merged.managed_order_id != old.managed_order_id;
             if merged.fee.is_none()
                 && let Some(fee) = t.fee
             {
@@ -523,6 +540,8 @@ mod tests {
         let mut trade = Trade {
             symbol: "TEST".into(),
             id: 17,
+            native_trade_id: None,
+            managed_order_id: None,
             side: 1,
             quantity: 2,
             price: 3,

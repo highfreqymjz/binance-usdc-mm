@@ -3,6 +3,8 @@
 //! execution law, updates constraint prices on completed windows and publishes
 //! the model and local operating contract for the Trader.
 mod fill_learning;
+mod exit_value;
+mod order_value;
 
 use super::*;
 use crate::daemon::ConfigFile;
@@ -438,6 +440,7 @@ pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
 }
 
 pub(super) fn restore_replay_request_readiness(state: &mut State, [live, configured]: [bool; 2]) {
+    state.restore_identity_watermarks();
     state.requests.budget.ready = live;
     Arc::make_mut(&mut state.config).requests.budget.ready = configured;
 }
@@ -622,6 +625,17 @@ struct ExecutionStatistics {
     markouts: [MarkoutStatistics; mm_core::learning::MARKOUT_HORIZONS_S.len()],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bbo_markouts: Option<[BboMarkoutStatistics; mm_core::learning::BBO_MARKOUT_HORIZONS_MS.len()]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    markouts_awaiting_fee: BTreeMap<u64, Vec<(MarkoutSeries, f64)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    markout_fee_capacity_omissions: Option<u64>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum MarkoutSeries {
+    Official(usize),
+    Mid(usize),
+    DisplayedExit(usize),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -652,26 +666,87 @@ struct MarkoutBps {
 }
 
 impl MarkoutBps {
-    fn observe(&mut self, price: Option<f64>, record: &serde_json::Value) {
+    fn observe(&mut self, price: Option<f64>, record: &serde_json::Value) -> Option<f64> {
         let observation = price.zip(record["fill_price"].as_i64())
             .zip(record["side"].as_i64())
             .filter(|&((_, fill), side)| fill > 0 && matches!(side, -1 | 1));
         let Some(((price, fill), side)) = observation else {
             self.unavailable = self.unavailable.saturating_add(1);
-            return;
+            return None;
         };
         let gross_bps = 1e4 * side as f64 * (price - fill as f64) / fill as f64;
         self.observed = self.observed.saturating_add(1);
         self.gross_bps_sum += gross_bps;
-        if let Some(fee_bps) = record["fill_fee_bps"].as_f64() {
-            self.fee_observed = self.fee_observed.saturating_add(1);
-            self.after_fill_fee_bps_sum += gross_bps - fee_bps;
-        }
+        Some(gross_bps)
+    }
+
+    fn book_fee(&mut self, gross_bps: f64, fee_bps: f64) {
+        self.fee_observed = self.fee_observed.saturating_add(1);
+        self.after_fill_fee_bps_sum += gross_bps - fee_bps;
     }
 }
 
+fn markout_fee_bps(contract: &mm_core::contracts::Contract, trade: &mm_core::ledger::Trade) -> Option<f64> {
+    let fee = trade.fee?;
+    let notional = contract.notional(trade.price, trade.quantity).ok()?;
+    let residual_scale = 10_f64.powi(i32::from(contract.money_decimals) - i32::from(mm_core::RESIDUAL_DECIMALS));
+    Some(1e4 * (fee as f64 + trade.fee_residual as f64 * residual_scale) / notional as f64)
+}
+
 impl ExecutionStatistics {
-    fn consume(&mut self, record: &serde_json::Value) {
+    fn markout_series(&mut self, series: MarkoutSeries) -> Option<&mut MarkoutBps> {
+        match series {
+            MarkoutSeries::Official(i) => Some(self.markouts.get_mut(i)?.official_bps.get_or_insert_with(Default::default)),
+            MarkoutSeries::Mid(i) => Some(&mut self.bbo_markouts.get_or_insert_with(Default::default).get_mut(i)?.mid_bps),
+            MarkoutSeries::DisplayedExit(i) => Some(&mut self.bbo_markouts.get_or_insert_with(Default::default).get_mut(i)?.displayed_exit_bps),
+        }
+    }
+
+    fn observe_markout(
+        &mut self, series: MarkoutSeries, price: Option<f64>, record: &serde_json::Value, state: &State,
+    ) {
+        let Some(gross_bps) = self.markout_series(series).and_then(|stats| stats.observe(price, record)) else {
+            return;
+        };
+        let Some(trade) = record["trade_id"].as_u64().and_then(|id| state.ledger.recorded_trade(id)) else {
+            return;
+        };
+        if let Some(fee_bps) = markout_fee_bps(&state.config.contract, trade) {
+            if let Some(stats) = self.markout_series(series) {
+                stats.book_fee(gross_bps, fee_bps);
+            }
+        } else if trade.fee.is_none() {
+            if self.markouts_awaiting_fee.len() >= mm_core::learning::MAX_PENDING_MARKOUTS
+                && !self.markouts_awaiting_fee.contains_key(&trade.id)
+            {
+                let omitted = self.markout_fee_capacity_omissions.get_or_insert(0);
+                *omitted = omitted.saturating_add(1);
+            } else {
+                self.markouts_awaiting_fee.entry(trade.id).or_default().push((series, gross_bps));
+            }
+        }
+    }
+
+    fn settle_markout_fees(&mut self, before: &State, after: &State) {
+        if self.markouts_awaiting_fee.is_empty() {
+            return;
+        }
+        for (previous, trade) in before.ledger.trade_changes(&after.ledger) {
+            if previous.is_none_or(|old| old.fee.is_some()) || trade.fee.is_none() {
+                continue;
+            }
+            let Some(fee_bps) = markout_fee_bps(&after.config.contract, trade) else { continue };
+            if let Some(samples) = self.markouts_awaiting_fee.remove(&trade.id) {
+                for (series, gross_bps) in samples {
+                    if let Some(stats) = self.markout_series(series) {
+                        stats.book_fee(gross_bps, fee_bps);
+                    }
+                }
+            }
+        }
+    }
+
+    fn consume(&mut self, record: &serde_json::Value, state: &State) {
         let kind = record["kind"].as_str().unwrap_or("");
         let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
         match kind {
@@ -793,17 +868,17 @@ impl ExecutionStatistics {
                     let Some(index) = mm_core::learning::BBO_MARKOUT_HORIZONS_MS.iter()
                         .position(|&horizon| horizon_ms == Some(horizon))
                     else { return };
-                    let statistics = &mut self.bbo_markouts.get_or_insert_with(Default::default)[index];
-                    statistics.mid_bps.observe(record["mid_price_atoms"].as_f64(), record);
-                    statistics.displayed_exit_bps.observe(record["exit_bbo_price_atoms"].as_f64(), record);
+                    self.observe_markout(MarkoutSeries::Mid(index), record["mid_price_atoms"].as_f64(), record, state);
+                    self.observe_markout(
+                        MarkoutSeries::DisplayedExit(index), record["exit_bbo_price_atoms"].as_f64(), record, state,
+                    );
                     return;
                 }
                 let Some(index) = mm_core::learning::MARKOUT_HORIZONS_S.iter()
                     .position(|&horizon| horizon_ms == Some(horizon * 1_000))
                 else { return };
+                self.observe_markout(MarkoutSeries::Official(index), record["mark_price_atoms"].as_f64(), record, state);
                 let statistics = &mut self.markouts[index];
-                statistics.official_bps.get_or_insert_with(MarkoutBps::default)
-                    .observe(record["mark_price_atoms"].as_f64(), record);
                 if let (Some(mark), Some(fill), Some(side)) = (
                     record["mark_price_atoms"].as_i64(),
                     record["fill_price"].as_i64(),
@@ -2265,6 +2340,8 @@ struct AttemptPublicSample {
     review_mark: Option<mm_core::facts::OfficialMark>,
     /// Quadratic variation on the observed receipt clock, in price atoms squared.
     review_mark_variation_atoms2: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_mark_receipts: Option<u64>,
     matched_result: Option<AttemptPublicResult>,
     first_execution: Option<AttemptExecution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2453,13 +2530,13 @@ impl AttemptOrigin {
         let origin = self.portfolio.as_ref()?;
         let snapshot = state.control.as_ref()?;
         let snapshot_sha256 = self.inventory_snapshot_sha256.as_ref()?;
-        if !state.position_confirmed || state.clock_ns > endpoint_ns || !snapshot.covers(endpoint_ns)
+        if !state.position_confirmed || state.clock_ns > endpoint_ns || (endpoint_ns < snapshot.published_at_ns || endpoint_ns > snapshot.valid_until_ns)
             || state.config.mandate.expires_ns != Some(snapshot.expires_ns)
             || *snapshot_sha256 != snapshot.sha256().ok()?
         {
             return None;
         }
-        let remaining = snapshot.expires_ns.checked_sub(endpoint_ns)?;
+        let remaining = snapshot.continuation.operating_end_ns.checked_sub(endpoint_ns)?;
         let basis = origin.accounting_basis?;
         let lot = basis.lot_atoms;
         if Some(basis) != AttemptAccountingBasis::capture(state) || lot <= 0
@@ -2540,6 +2617,9 @@ struct AttemptMarkPath {
     epoch: u64,
     connection: Option<u32>,
     variation_atoms2: u128,
+    /// Counts accepted frames in WAL order, including equal receive times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipts: Option<u64>,
 }
 
 impl AttemptMarkPath {
@@ -2560,12 +2640,13 @@ impl AttemptMarkPath {
             epoch: source.epoch,
             connection: source.connection,
             variation_atoms2: 0,
+            receipts: Some(0),
         })
     }
 
     fn advance(
         &mut self, state: &State, committed_mark: bool, clock_ns: u64, maximum_age_ns: u64,
-    ) -> Option<u128> {
+    ) -> Option<(u128, Option<u64>)> {
         let (mark, source) = Self::current(state)?;
         if source.epoch != self.epoch || source.connection != self.connection {
             return None;
@@ -2576,12 +2657,16 @@ impl AttemptMarkPath {
             }
             let change = (i128::from(mark.price_atoms) - i128::from(self.price_atoms)).unsigned_abs();
             self.variation_atoms2 = self.variation_atoms2.checked_add(change.checked_mul(change)?)?;
+            if let Some(receipts) = &mut self.receipts {
+                *receipts = receipts.checked_add(1)?;
+            }
             self.price_atoms = mark.price_atoms;
             self.receive_ns = mark.receive_ns;
         } else if mark.price_atoms != self.price_atoms || mark.receive_ns != self.receive_ns {
             return None;
         }
-        (clock_ns.checked_sub(self.receive_ns)? <= maximum_age_ns).then_some(self.variation_atoms2)
+        (clock_ns.checked_sub(self.receive_ns)? <= maximum_age_ns)
+            .then_some((self.variation_atoms2, self.receipts))
     }
 }
 
@@ -2714,8 +2799,7 @@ impl AttemptExecution {
             && before.last_public_trade == after.last_public_trade
             && before.ledger.trade_count().checked_add(trades.len()) == Some(after.ledger.trade_count())
             && before.ledger.cash_event_count() == after.ledger.cash_event_count()
-            && before.orders.iter().filter(|(id, _)| **id != key.id)
-                .eq(after.orders.iter().filter(|(id, _)| **id != key.id));
+            && before.other_orders_unchanged(after, key.id);
         let count = trades.len();
         let mut position = before.ledger.position;
         let mut remaining = new.order.total.checked_sub(old.order.filled)?;
@@ -2817,6 +2901,9 @@ struct AttemptMarkObservations {
     uncovered: u64,
     observed_ticks_squared: f64,
     covered_seconds: f64,
+    receipt_count_covered_reviews: u64,
+    receipt_count_covered_seconds: f64,
+    observed_receipts: u128,
 }
 
 #[derive(Serialize)]
@@ -2825,6 +2912,93 @@ struct CommandReviewMarkObservations {
     /// Each index selects an outcome in the published execution cell.
     training: Vec<(usize, AttemptMarkObservations)>,
     scoring: Vec<(usize, AttemptMarkObservations)>,
+}
+
+fn local_mark_risk(
+    config: &ConfigFile, public: &super::public_learner::PublicLearning,
+    state: &State, model: &Model, through: &Watermark, end: u64,
+    minimum: u64, observations: &[CommandReviewMarkObservations],
+) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
+    use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
+    let (mut rate, law) = super::public_learner::official_mark::local_rate(config, public, state,
+        &model.market.parameters_sha256, through, minimum)?;
+    let proof = model.execution.qualification.as_ref().ok_or("missing execution qualification")?;
+    if observations.is_empty() || observations.len() != proof.command_effects.len() {
+        return Err("no matching scored command Mark strata".into());
+    }
+    let mut omitted = None::<Interval>;
+    let mark_width = Interval::from_integer(i128::from(model.support.maximum_mark_ticks)
+        - i128::from(model.support.minimum_mark_ticks) + 1);
+    let square_span = mark_width.mul(mark_width)?;
+    for (branch, cell) in observations.iter().zip(&proof.command_effects) {
+        if branch.key != cell.key { return Err("command Mark stratum mismatch".into()); }
+        for (index, probability) in cell.probabilities.iter().chain(cell.settled_fills.iter().map(|fill| &fill.probability)).enumerate() {
+            if probability.upper == 0.0 { continue; }
+            let moment = |rows: &[(usize, AttemptMarkObservations)]| -> Result<Interval> {
+                let (_, sample) = rows.iter().find(|(outcome, _)| *outcome == index)
+                    .ok_or("unobserved conditional Mark outcome")?;
+                if sample.covered < minimum.max(2) || sample.uncovered != 0 || sample.covered_seconds <= 0.0 {
+                    return Err("conditional Mark outcome has insufficient continuous exposure".into());
+                }
+                Interval::point(sample.observed_ticks_squared).div_positive(Interval::point(sample.covered_seconds))
+            };
+            let (Ok(train), Ok(scored)) = (moment(&branch.training), moment(&branch.scoring)) else {
+                // For unobserved private outcomes the local model assumes that
+                // the public receipt count conditional on this event stratum has
+                // the same Poisson exposure clock. Keep the entire branch mass.
+                let receipts = |samples: &[(usize, AttemptMarkObservations)]| -> Result<(f64, f64, f64)> {
+                    let mut count = 0_u128;
+                    let mut exposure = 0.0;
+                    for (_, obs) in samples {
+                        if obs.uncovered != 0 || obs.receipt_count_covered_reviews != obs.covered {
+                            return Err("Unknown: censored Official Mark receipt count".into());
+                        }
+                        count = count.checked_add(obs.observed_receipts).ok_or("Mark count overflow")?;
+                        exposure += obs.receipt_count_covered_seconds;
+                    }
+                    if exposure <= 0.0 || !exposure.is_finite() { return Err("missing Mark clock exposure".into()); }
+                    // Invert the one-sided Poisson lower-tail Chernoff bound.
+                    let limit = (20.0_f64).ln();
+                    let n = count as f64;
+                    Ok((n, exposure, ((n + limit + (limit*limit + 2.0*n*limit).sqrt())/exposure).next_up()))
+                };
+                let (n1, t1, upper1) = receipts(&branch.training)?;
+                let (n2, t2, upper2) = receipts(&branch.scoring)?;
+                // Under a common Poisson clock the first count, conditional on the
+                // total, is binomial with success probability t1/(t1+t2).
+                let n = n1 + n2;
+                if n > 0.0 {
+                    let expected1 = n * (t1 / (t1 + t2));
+                    let expected2 = n * (t2 / (t1 + t2));
+                    let term = |count: f64, expected: f64| if count == 0.0 { 0.0 } else { count * (count / expected).ln() };
+                    let divergence = term(n1, expected1) + term(n2, expected2);
+                    if !divergence.is_finite() || divergence > 40.0_f64.ln() {
+                        return Err("Unknown: forward receipt counts reject the shared Mark clock".into());
+                    }
+                }
+                let intensity = upper1.max(upper2);
+                let seconds = Interval::from_integer(i128::from(end.checked_sub(state.clock_ns)
+                    .ok_or("Mark window elapsed")?)).div_positive(Interval::point(1e9))?;
+                let bound = Interval::new(0.0, square_span.mul(seconds)?.scale(intensity)?.upper)?;
+                omitted = Some(omitted.map_or(bound, |previous| previous.hull(bound)));
+                continue;
+            };
+            // Retain the observed forward discrepancy in the conditional
+            // second-moment rate in addition to the QR prediction uncertainty.
+            let gap = train.sub(scored)?;
+            let width = gap.lower.abs().max(gap.upper.abs());
+            rate = rate.hull(train.hull(scored).add(Interval::new(-width, width)?)?.clamp(0.0, f64::MAX)?);
+        }
+    }
+    Ok(OfficialMarkRiskEvidence {
+        through: through.clone(), conditional_law_sha256: law,
+        future_domain_evidence_sha256: fingerprint(&("local-stationary-qr-branch-rates-v1",
+            &proof.scored_through, state.working_transition_cut()?, observations, end))?,
+        market_parameters_sha256: model.market.parameters_sha256.clone(),
+        tick_atoms: state.config.contract.units().tick, valid_from_ns: state.clock_ns, operating_end_ns: end,
+        variation: MarkVariation { clock: MarkClock::Continuous { ticks_squared_per_second: rate },
+            uncovered_mass: Interval::new(0.0, if omitted.is_some() { 1.0 } else { 0.0 })?, uncovered_review_ticks_squared: omitted },
+    })
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -3314,10 +3488,15 @@ impl AttemptPublicEvidence {
                 let tick_atoms = window.units.tick as f64;
                 for &(sample, shape) in samples {
                     let outcome = &mut moments[sample.effect_index(shape, &shapes)];
-                    if let Some(atoms2) = sample.review_mark_variation_atoms2.filter(|_| tick_atoms > 0.0) {
+                    if let Some(atoms2) = sample.review_mark_variation_atoms2.filter(|_| tick_atoms > 0.0 && (sample.delay_ns > 0 || sample.review_mark_receipts == Some(0))) {
                         outcome.covered += 1;
                         outcome.observed_ticks_squared += atoms2 as f64 / tick_atoms.powi(2);
                         outcome.covered_seconds += sample.delay_ns as f64 / 1e9;
+                        if let Some(receipts) = sample.review_mark_receipts {
+                            outcome.receipt_count_covered_reviews += 1;
+                            outcome.receipt_count_covered_seconds += sample.delay_ns as f64 / 1e9;
+                            outcome.observed_receipts += u128::from(receipts);
+                        }
                     } else {
                         outcome.uncovered += 1;
                     }
@@ -3479,6 +3658,7 @@ impl AttemptPublicEvidence {
                     event_delay_bounds_ns: None,
                     review_mark: None,
                     review_mark_variation_atoms2: None,
+                    review_mark_receipts: None,
                     matched_result: self.results_before_event.remove(&command_id),
                     first_execution: pending.first_execution,
                     following_executions: pending.following_executions,
@@ -3783,7 +3963,7 @@ impl AttemptPublicEvidence {
         let contiguous = predecessor().is_some();
         self.pending.retain(|&command_id, pending| {
             let PendingPublicAttempt { operation, attempted_ns: attempted, deadline_ns: deadline, .. } = *pending;
-            let review_mark_variation_atoms2 = if contiguous {
+            let mark_path_observation = if contiguous {
                 pending.mark_path.as_mut().and_then(|path| {
                     if clock >= deadline {
                         path.advance(before, false, deadline, maximum_mark_age_ns)
@@ -3794,9 +3974,11 @@ impl AttemptPublicEvidence {
             } else {
                 None
             };
-            if review_mark_variation_atoms2.is_none() {
+            if mark_path_observation.is_none() {
                 pending.mark_path = None;
             }
+            let (review_mark_variation_atoms2, review_mark_receipts) = mark_path_observation
+                .map_or((None, None), |(variation, receipts)| (Some(variation), receipts));
             let had_execution = pending.first_execution.is_some();
             let had_result = results_before_event.contains_key(&command_id);
             let mut recorded_execution = false;
@@ -3894,6 +4076,7 @@ impl AttemptPublicEvidence {
                     event_delay_bounds_ns: Some((delay_ns, delay_ns)),
                     review_mark,
                     review_mark_variation_atoms2,
+                    review_mark_receipts,
                     matched_result: results_before_event.remove(&command_id),
                     first_execution: pending.first_execution.take(),
                     following_executions: std::mem::take(&mut pending.following_executions),
@@ -3937,6 +4120,7 @@ impl AttemptPublicEvidence {
                     .filter(|mark| mark.receive_ns <= clock)
                     .cloned(),
                 review_mark_variation_atoms2,
+                review_mark_receipts,
                 matched_result: results_before_event.remove(&command_id),
                 first_execution: pending.first_execution.take(),
                 following_executions: std::mem::take(&mut pending.following_executions),
@@ -4022,9 +4206,7 @@ fn clean_command_cut(
     } else {
         filled
     };
-    if before.orders.iter().filter(|(id, _)| **id != key.id)
-        .ne(after.orders.iter().filter(|(id, _)| **id != key.id))
-    {
+    if !before.other_orders_unchanged(after, key.id) {
         return false;
     }
     let Some(order) = after.orders.get(&key.id) else { return false; };
@@ -4083,6 +4265,8 @@ struct FundingForecastCalibration {
     matched: u64,
     skipped_unlabelled: u64,
     latest: Option<FundingForecastPair>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    scored: VecDeque<FundingForecastPair>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -4092,7 +4276,7 @@ struct CommittedFundingForecast {
     forecast: mm_core::facts::FundingForecast,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FundingForecastPair {
     forecast: CommittedFundingForecast,
@@ -4102,11 +4286,52 @@ struct FundingForecastPair {
 }
 
 impl FundingForecastCalibration {
+    /// Conditional one-settlement prediction. The rank interval assumes
+    /// exchangeable forecast errors at the same lead and regular cadence.
+    fn prediction(&self, state: &State, minimum: u64) -> Option<mm_core::facts::LocalFundingPrediction> {
+        let forecast = state.funding_forecast.as_ref()?;
+        let history = state.funding_history.as_ref()?;
+        let last = history.latest_regular?;
+        if !history.complete || history.special.is_some() || self.latest.as_ref()?.actual != last {
+            return None;
+        }
+        let cadence = forecast.next_funding_ms.checked_sub(last.settlement_ms).filter(|d| *d > 0)?;
+        if history.adjusted_interval_ms.is_some_and(|interval| interval != cadence) { return None; }
+        let lead = forecast.next_funding_ms.checked_sub(forecast.event_ms)?;
+        let mut errors = Vec::new();
+        let mut expected = last.settlement_ms;
+        for pair in self.latest.iter().chain(self.scored.iter().rev()) {
+            if pair.actual.settlement_ms != expected || expected < history.since_ms
+                || expected > history.requested_end_ms { break; }
+            expected = match expected.checked_sub(cadence) { Some(previous) => previous, None => break };
+            let old = &pair.forecast.forecast;
+            let old_lead = old.next_funding_ms.checked_sub(old.event_ms)?;
+            if old_lead.checked_ilog2() == lead.checked_ilog2() {
+                errors.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
+            }
+        }
+        // Absolute split-conformal score, 95% marginal prediction interval.
+        let rank = ((errors.len() + 1) * 95).div_ceil(100);
+        if errors.len() < usize::try_from(minimum).ok()? || rank > errors.len() { return None; }
+        errors.sort_by(f64::total_cmp);
+        let radius = errors[rank - 1];
+        let rate = forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?;
+        Some(mm_core::facts::LocalFundingPrediction {
+            target_ms: forecast.next_funding_ms,
+            following_ms: forecast.next_funding_ms.checked_add(cadence)?,
+            rate, evidence_sha256: fingerprint(&("regular-cadence-lead-band-conformal-95-v1",
+                history, forecast, self.latest.as_ref()?, &self.scored, rate)).ok()?,
+        })
+    }
+
     fn observe(&mut self, sequence: u64, hash: &[u8; 32], before: &State, after: &State) -> Result<()> {
         let watermark = || Watermark { sequence, chain_sha256: mm_core::journal::hex(hash) };
         if let Some(forecast) = &after.funding_forecast
             && before.funding_forecast.as_ref() != Some(forecast)
             && forecast.event_ms < forecast.next_funding_ms
+            && after.model.as_deref().is_some_and(|m| after.current_inventory_funding(m, after.clock_ns).is_ok())
+            && after.funding_history.as_ref().and_then(|h| h.latest_regular)
+                .is_none_or(|last| last.settlement_ms < forecast.next_funding_ms)
             && self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < forecast.next_funding_ms)
         {
             if self.current.as_ref().is_some_and(|current| {
@@ -4134,6 +4359,10 @@ impl FundingForecastCalibration {
         let actual_rate = Interval::from_integer(actual.rate_atoms)
             .div_positive(Interval::from_integer(1_000_000_000_000_000_000))?;
         let actual_less_forecast_rate = actual_rate.sub(forecast.forecast.rate_interval()?)?;
+        if let Some(previous) = self.latest.take() {
+            if self.scored.len() >= 256 { self.scored.pop_front(); }
+            self.scored.push_back(previous);
+        }
         self.latest = Some(FundingForecastPair {
             forecast: (*forecast).clone(), actual_through: watermark(), actual, actual_less_forecast_rate,
         });
@@ -4166,6 +4395,10 @@ struct LearnerState {
     attempt_public_evidence: AttemptPublicEvidence,
     windows: OperatingWindows,
     inventory_exits: InventoryExitStatistics,
+    #[serde(default)]
+    exit_value: exit_value::ExitLearning,
+    #[serde(default)]
+    order_value: order_value::OrderLearning,
     #[serde(default)]
     funding_forecast_calibration: FundingForecastCalibration,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -4259,6 +4492,8 @@ impl LearnerState {
         let attempt_public_evidence = &mut self.attempt_public_evidence;
         let fill_learning = &mut self.fill_learning;
         let inventory_exits = &mut self.inventory_exits;
+        let exit_value = &mut self.exit_value;
+        let order_value = &mut self.order_value;
         let funding_forecast_calibration = &mut self.funding_forecast_calibration;
         let terminal_disposal = &mut self.terminal_disposal;
         let latest_zero_time_observation = &mut self.latest_zero_time_observation;
@@ -4269,16 +4504,19 @@ impl LearnerState {
                 before, event, after, pending_markouts, markout_schedule, maximum_horizon_error_ns,
             );
             for record in &records {
-                execution.consume(record);
+                execution.consume(record, after);
             }
+            execution.settle_markout_fees(before, after);
             if let Event::Decision { record, .. } = event {
                 *refresh_request_wal_sequence = record.decision.requests_learner_refresh().then_some(sequence);
             } else if after.last_decision.is_none() {
                 *refresh_request_wal_sequence = None;
             }
             attempt_public_evidence.observe(sequence, hash, previous, before, event, after);
-            fill_learning.observe(sequence, hash, before, event, after);
+            fill_learning.observe(sequence, hash, before, event, after, config.binding.environment);
             inventory_exits.observe(before, after, event);
+            exit_value.observe(before, after, event);
+            order_value.observe(before, after, event);
             funding_forecast_calibration.observe(sequence, &hash, before, after)?;
             TerminalDisposalObservation::observe(terminal_disposal, sequence, hash, previous, before, after, event);
             if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
@@ -4362,7 +4600,8 @@ fn market_law(
         count_calibration: p.count_calibration.clone(),
         candidate_log_likelihood: p.candidate_log_likelihood,
         reference_log_likelihood: p.reference_log_likelihood,
-        without_btcusdt_log_likelihood: p.without_btcusdt_log_likelihood,
+        with_reference_market_log_likelihood: p.with_reference_market_log_likelihood,
+        without_reference_market_log_likelihood: p.without_reference_market_log_likelihood,
         scored_through: Watermark {
             sequence: p.scored_through.sequence,
             chain_sha256: p.scored_through.chain_hash.clone(),
@@ -4375,7 +4614,9 @@ fn market_law(
         parameters_sha256: candidate.parameters_sha256.clone(),
         features: vec![
             MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels },
-            MarketFeature::ReferenceImbalance,
+            if candidate.parameters.channels.iter().any(|c| c.weights.get(2).is_some_and(|w| *w != 0.0)) {
+                MarketFeature::ReferenceImbalance
+            } else { MarketFeature::DisabledReference },
         ],
         trained_through: Watermark {
             sequence: candidate.trained_through.sequence,
@@ -4717,6 +4958,8 @@ struct Status<'a> {
     execution_fills: u64,
     core_history_counts: Option<CoreHistoryCounts>,
     pending_markouts: usize,
+    markout_trades_awaiting_fee: usize,
+    markout_fee_capacity_omissions: u64,
     markout_horizons_s: &'a [u64],
     markouts: &'a [MarkoutStatistics],
     bbo_markout_horizons_ms: &'a [u64],
@@ -4780,8 +5023,10 @@ struct Status<'a> {
     pending_fill_labels: usize,
     fill_diagnostic_exposures_evicted: u64,
     fill_labels_untracked_at_capacity: u64,
+    /// Retained pre-migration scores. Current labels have a separate accumulator.
     fill_forecast_errors: &'a fill_learning::ForecastErrors,
-    /// Buy, sell. Within each side, zero and positive queue-ahead upper bound.
+    native_fill_forecast_errors: Option<&'a fill_learning::ForecastErrors>,
+    /// Current attribution only. Buy, sell, each with zero and positive queue-ahead groups.
     kept_queue_observations: [[fill_learning::KeptQueueObservations; 2]; 2],
     published_fill_cells: usize,
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
@@ -5075,14 +5320,29 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             let mut snapshot = last_snapshot.cloned();
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
-            let continuation = authorization.zip(current.position.as_ref()).map(|(_, (seq, hash, state))| {
+            let solve_started = std::time::Instant::now();
+            let continuation = authorization.zip(current.position.as_ref()).map(|(authorization, (seq, hash, state))| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
+                let funding_prediction = current.funding_forecast_calibration.prediction(state, authorization.minimum_window_fills);
+                let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
+                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
+                    current.exit_value.rows(state, m, &through, scope.operating_end_ns, authorization));
+                let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)|
+                    current.order_value.evidence(state, m, &through, funding.as_ref().map_err(Clone::clone)?, rows, authorization));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
-                    funding: state.funding_horizon_from_facts(m, &through)?,
-                    ..Default::default()
+                    official_mark: funding.as_ref().map_err(Clone::clone).and_then(|scope|
+                        local_mark_risk(config, public, state, m, &through, scope.operating_end_ns, authorization.minimum_window_fills,
+                            &command_review_mark_observations)),
+                    terminal: terminal.as_ref().map(|(scope, rows)| (scope.clone(), rows.as_slice())).map_err(Clone::clone),
+                    orders,
+                    funding,
+                    solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review(
+                        authorization, state.config.contract.money_decimals, usize::try_from(MAX_PUBLICATION_BYTES)
+                            .map_err(|_| "control publication exceeds address space")?,
+                    )?,
                 };
                 state.local_continuation_from_facts(
-                    m, state.clock_ns, &through, inputs, super::resource_pressure::check_solver_memory,
+                    m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
                 ).map(Arc::new)
             }).transpose();
             let continuation = match continuation {
@@ -5092,7 +5352,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     // its own parameters, mandate, horizon and time apply.
                     let reusable = last_snapshot.filter(|previous| {
                         let prior = &previous.continuation;
-                        previous.authorization_sha256 == authorization_sha256
+                        matches!(&fresh.approximation, mm_core::control::snapshot::ContinuationApproximation::ExactSettledFlat)
+                            && previous.authorization_sha256 == authorization_sha256
                             && matches!(&prior.approximation, mm_core::control::snapshot::ContinuationApproximation::ExactSettledFlat)
                             && prior.market_parameters_sha256 == fresh.market_parameters_sha256
                             && prior.operating_end_ns == fresh.operating_end_ns
@@ -5132,7 +5393,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         constraint_infeasible: false,
                     };
                     let evidence_until_ns = statistical_until
-                        .unwrap_or_else(|| m.expires_ns.min(continuation.valid_until_ns))
+                        .unwrap_or(m.expires_ns)
+                        .min(continuation.valid_until_ns)
                         .min(continuation.operating_end_ns);
                     let refresh_ns = ((authorization.review_seconds * 1e9).ceil() as u64).max(1);
                     let valid_until_ns = evidence_until_ns.min(now_ns.saturating_add(refresh_ns.saturating_mul(2)));
@@ -5177,8 +5439,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         let mut residual = None;
                         let result = state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
-                            valid_until_ns, super::resource_pressure::check_solver_memory, &mut residual,
-                            |_, _, _| Err("Unknown: original review law lacks full future state, time, terminal, Funding and zero-time coverage".into()),
+                            valid_until_ns, solve_started, super::resource_pressure::check_solver_memory, &mut residual,
                         );
                         if let Some(result) = residual {
                             let residual = result.as_ref().ok();
@@ -5467,6 +5728,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     missing_fees: state.ledger.missing_fees(),
                 }),
                 pending_markouts: current.pending_markouts.len(),
+                markout_trades_awaiting_fee: current.execution.markouts_awaiting_fee.len(),
+                markout_fee_capacity_omissions: current.execution.markout_fee_capacity_omissions.unwrap_or(0),
                 markout_horizons_s: &mm_core::learning::MARKOUT_HORIZONS_S,
                 markouts: &current.execution.markouts,
                 bbo_markout_horizons_ms: &mm_core::learning::BBO_MARKOUT_HORIZONS_MS,
@@ -5554,6 +5817,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 fill_diagnostic_exposures_evicted: current.fill_learning.diagnostic_exposures_evicted,
                 fill_labels_untracked_at_capacity: current.fill_learning.labels_untracked_at_capacity,
                 fill_forecast_errors: &current.fill_learning.forecast_errors,
+                native_fill_forecast_errors: current.fill_learning.native_fill_forecast_errors.as_ref(),
                 kept_queue_observations: current.fill_learning.kept_queue_observations(),
                 published_fill_cells: model.as_ref().map_or(0, |(model, _)| model.execution.fill_cells.len()),
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),

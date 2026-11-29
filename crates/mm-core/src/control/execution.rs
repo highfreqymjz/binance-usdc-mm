@@ -157,7 +157,7 @@ impl ExecutionBelief {
 /// The public level bounds displayed external size from above. The private
 /// resting quantity is an upper bound on our visible size, and its presence
 /// in this particular public update is not established.
-pub(crate) fn covered_depth_lots(
+pub fn covered_depth_lots(
     book: &Book,
     side: i8,
     price_atoms: i64,

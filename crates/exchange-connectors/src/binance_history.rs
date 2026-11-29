@@ -69,6 +69,7 @@ impl FundingPager {
 
     pub fn history(&self) -> FundingHistory {
         FundingHistory {
+            adjusted_interval_ms: None,
             since_ms: self.since_ms,
             requested_end_ms: self.before_ms,
             complete: self.complete,

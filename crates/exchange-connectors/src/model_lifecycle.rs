@@ -6,7 +6,7 @@
 pub mod learner;
 pub mod public_learner;
 mod evidence_checkpoint;
-mod resource_pressure;
+pub(crate) mod resource_pressure;
 
 use crate::{
     Result,
@@ -66,6 +66,7 @@ pub struct Policy {
     pub directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ModelRecovery>,
+
 }
 impl Policy {
     pub fn validate(&self) -> Result<()> {

@@ -397,8 +397,7 @@ impl MarketAdapter {
         Ok(Fact::BookSnapshot(s))
     }
     fn is_reference_ticker(&self, payload: &Value) -> bool {
-        self.identity.instrument != "BTCUSDT"
-            && payload["s"].as_str() == Some("BTCUSDT")
+        self.identity.reference_market.as_ref().is_some_and(|reference| payload["s"].as_str() == Some(reference.symbol.as_str()))
             && matches!(payload["e"].as_str(), Some("bookTicker") | None)
             && payload["u"].is_u64()
     }
@@ -408,7 +407,7 @@ impl MarketAdapter {
         v: &Value,
         receive_ns: u64,
     ) -> std::result::Result<Vec<Fact>, Reject> {
-        // Binance USDC perpetual public streams.
+        // Binance USDⓈ-M perpetual public streams.
         // Depth snapshot (REST) carries lastUpdateId/bids/asks.
         if let Some(seq) = v["lastUpdateId"].as_u64() {
             let bids = self.levels(&v["bids"])?;
@@ -494,14 +493,14 @@ impl MarketAdapter {
         let is_book_ticker = v.get("u").is_some_and(|v| v.is_u64())
             && v.get("s").is_some_and(|v| v.as_str().is_some());
         if is_book_ticker {
-            if self.is_reference_ticker(v) {
-                // Reference atoms have a dedicated fixed scale. They never
+            if let Some(reference) = self.identity.reference_market.as_ref().filter(|_| self.is_reference_ticker(v)) {
+                // Reference atoms use the reference instrument grid. They never
                 // enter the order book, quantity grid or execution ledger.
                 let ticker = Ticker {
-                    bid: frame(decimal(&v["b"], 8))?,
-                    bid_quantity: frame(decimal(&v["B"], 8))?,
-                    ask: frame(decimal(&v["a"], 8))?,
-                    ask_quantity: frame(decimal(&v["A"], 8))?,
+                    bid: frame(decimal(&v["b"], reference.units.price_decimals))?,
+                    bid_quantity: frame(decimal(&v["B"], reference.units.quantity_decimals))?,
+                    ask: frame(decimal(&v["a"], reference.units.price_decimals))?,
+                    ask_quantity: frame(decimal(&v["A"], reference.units.quantity_decimals))?,
                     receive_ns,
                 };
                 return Ok(vec![Fact::ReferenceTicker(ticker)]);

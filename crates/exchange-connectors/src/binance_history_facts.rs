@@ -3,7 +3,7 @@ use crate::{
     Result, decimal,
     execution::Binding,
     hash,
-    private::{Fill, Order, PrivateEvidence},
+    private::{Fill, Order},
 };
 use mm_core::input::Fact;
 use serde_json::Value;
@@ -18,8 +18,8 @@ pub fn fills(
     binding: &Binding,
     rows: &[Value],
     order_clients: &std::collections::BTreeMap<String, String>,
-) -> Result<PrivateEvidence> {
-    let mut fills = Vec::new();
+) -> Result<(Vec<Fill>, String)> {
+    let mut fills = Vec::with_capacity(rows.len());
     let scale = binding.contract.units();
     let raw = serde_json::to_vec(rows).map_err(|e| e.to_string())?;
     let evidence_hash = hash(&raw);
@@ -57,12 +57,7 @@ pub fn fills(
         }
         fills.push(fill);
     }
-    Ok(PrivateEvidence {
-        fills,
-        orders: vec![],
-        raw: serde_json::from_slice(&raw).map_err(|e| e.to_string())?,
-        evidence_hash,
-    })
+    Ok((fills, evidence_hash))
 }
 pub fn orders(binding: &Binding, rows: &[Value]) -> Result<Vec<Order>> {
     let mut out = std::collections::BTreeMap::new();

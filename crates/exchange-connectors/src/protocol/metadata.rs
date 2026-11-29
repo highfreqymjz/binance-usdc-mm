@@ -62,15 +62,28 @@ pub fn compile(bytes: &[u8], symbol: &str, version: u64) -> Result<Instrument> {
     if found.next().is_some() {
         return Err("duplicate symbol".into());
     }
-    if str_field(s, "contractType")? != "PERPETUAL"
-        || str_field(s, "marginAsset")? != "USDC"
-        || str_field(s, "quoteAsset")? != "USDC"
+    if let Some(size) = s.get("contractSize") {
+        let text = match size {
+            Value::String(text) => text.clone(),
+            Value::Number(value) => value.to_string(),
+            _ => return Err("invalid contractSize".into()),
+        };
+        if wide_atoms(&text, 18)? != 10_i128.pow(18) {
+            return Err("unsupported nonunit contractSize".into());
+        }
+    }
+    let base = str_field(s, "baseAsset")?;
+    let quote = str_field(s, "quoteAsset")?;
+    if base.is_empty() || base == quote || symbol.strip_suffix(quote) != Some(base)
+        || str_field(s, "contractType")? != "PERPETUAL"
+        || str_field(s, "marginAsset")? != quote
+        || !matches!(quote, "USDT" | "USDC")
     {
         return Err("unsupported contract settlement".into());
     }
     if s.get("underlyingType")
         .and_then(Value::as_str)
-        .is_some_and(|t| t != "COIN")
+        != Some("COIN")
     {
         return Err("unsupported underlying".into());
     }

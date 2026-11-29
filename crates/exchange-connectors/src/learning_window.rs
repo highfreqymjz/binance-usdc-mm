@@ -1,4 +1,4 @@
-//! The public receipt gate of the public market Learner: committed BTCUSDC
+//! The public receipt gate of the public market Learner: committed instrument
 //! aggregate trades on covered, continuous receive-time runs, each with the
 //! depth-imbalance covariate the queue-reactive baseline binds. Nothing here
 //! names capital, a horizon or an exit: the window qualifies no action.
@@ -204,13 +204,14 @@ impl Assembler {
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
         core_trade_clock_rejected: bool,
+        with_reference: bool,
     ) -> Result<Option<PublicPiece>> {
         let frame = batch.frame;
         let observation = frame.facts.iter().find_map(|fact| match fact {
             mm_core::input::Fact::PublicObservation(value) => Some(value),
             _ => None,
         });
-        let sample = match self.accept(state, batch) {
+        let sample = match self.accept(state, batch, with_reference) {
             Ok(sample) => sample,
             Err(reason) => {
                 self.end(&reason);
@@ -265,6 +266,7 @@ impl Assembler {
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
+        with_reference: bool,
     ) -> Result<Option<(f64, f64, [f64; 2], bool)>> {
         let frame = batch.frame;
         if let Some(reason) = &batch.training_exclusion {
@@ -336,8 +338,13 @@ impl Assembler {
         self.last_time = Some(time);
         let imbalance = depth_imbalance(&state.book, self.spec.imbalance_levels, own)?
             .ok_or("traded market depth imbalance unavailable")?;
-        let reference = state.reference_imbalance(frame.receive_ns, self.spec.maximum_market_age_ns)
-            .ok_or("BTCUSDT reference ticker unavailable")?;
+        let reference = if with_reference && state.config.contract.identity.reference_market.is_some() {
+            state.reference_imbalance(frame.receive_ns, self.spec.maximum_market_age_ns)
+                .ok_or("reference market ticker unavailable")?
+        } else {
+            // Baseline training omits the reference coordinate.
+            0.0
+        };
         let continues = self.public_start.is_some();
         let start = *self.public_start.get_or_insert(time);
         if !continues {

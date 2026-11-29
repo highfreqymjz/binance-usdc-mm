@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 23;
+pub const MODEL_SCHEMA_VERSION: u32 = 24;
 
 /// Minimum resting age certified by the timed Post outcome.
 pub const TIMED_POST_MINIMUM_AGE_NS: u64 = 1_000_000;
@@ -47,6 +47,7 @@ pub enum MarketFeature {
     /// levels per side, without own orders: (bid − ask) / (bid + ask).
     DepthImbalance { levels: usize },
     ReferenceImbalance,
+    DisabledReference,
 }
 
 /// Prospective evidence of the market law on real observations after it was
@@ -65,7 +66,8 @@ pub struct MarketQualification {
     pub count_calibration: Option<crate::joint::hawkes::batch::CountCalibration>,
     pub candidate_log_likelihood: f64,
     pub reference_log_likelihood: f64,
-    pub without_btcusdt_log_likelihood: f64,
+    pub with_reference_market_log_likelihood: f64,
+    pub without_reference_market_log_likelihood: f64,
     pub scored_through: Watermark,
 }
 
@@ -173,7 +175,7 @@ impl MarketMemoryInitialization {
     }
 }
 
-/// The public market law: the BTCUSDC aggressor stream as a marked
+/// The public market law: the traded instrument’s aggressor stream as a marked
 /// queue-reactive Hawkes process (final design §3). Channel order follows
 /// `parameters.channels`; the Trader looks a side up by its kind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -229,6 +231,12 @@ impl MarketLaw {
         if self.channel_for_aggressor(1).is_err() || self.channel_for_aggressor(-1).is_err() {
             return Err("market law lacks an aggressor channel".into());
         }
+        for (index, feature) in self.features.iter().enumerate() {
+            if *feature == MarketFeature::DisabledReference
+                && self.parameters.channels.iter().any(|channel| channel.weights.get(index) != Some(&0.0)) {
+                return Err("disabled reference has a nonzero weight".into());
+            }
+        }
         self.trained_through.validate()?;
         if let Some(q) = &self.qualification {
             q.scored_through.validate()?;
@@ -236,8 +244,14 @@ impl MarketLaw {
                 || q.exposure_seconds < 0.0
                 || !q.candidate_log_likelihood.is_finite()
                 || !q.reference_log_likelihood.is_finite()
-                || !q.without_btcusdt_log_likelihood.is_finite()
-                || q.candidate_log_likelihood <= q.without_btcusdt_log_likelihood
+                || !q.with_reference_market_log_likelihood.is_finite()
+                || q.candidate_log_likelihood != q.with_reference_market_log_likelihood.max(q.without_reference_market_log_likelihood)
+                || !q.without_reference_market_log_likelihood.is_finite()
+                || q.candidate_log_likelihood <= q.reference_log_likelihood
+                || (!self.features.contains(&MarketFeature::ReferenceImbalance)
+                    && q.candidate_log_likelihood != q.without_reference_market_log_likelihood)
+                || (self.features.contains(&MarketFeature::ReferenceImbalance)
+                    && q.candidate_log_likelihood <= q.without_reference_market_log_likelihood)
                 || q.count_calibration.as_ref().is_some_and(|counts| {
                     !counts.is_calibrated()
                         || counts.channels.len() != self.parameters.channels.len()
@@ -652,6 +666,12 @@ fn required_execution_qualification<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ExecutionLaw {
+    /// Historical payloads remain readable for WAL recovery, while current
+    /// decisions require cells produced under the native attribution rule.
+    pub(crate) fn has_legacy_fill_evidence(&self) -> bool {
+        self.fill_cells.first().is_some_and(|cell| cell.native_trade_evidence_version.is_none())
+    }
+
     pub fn has_live_fill_evidence(&self, now_ns: u64) -> bool {
         self.fill_cells.iter().any(|cell| now_ns < cell.valid_until_ns
             && (!cell.shared_service || !cell.joint_service_features.is_empty()))
@@ -710,9 +730,10 @@ impl ExecutionLaw {
         }
         self.evidence.through.validate()?;
         if self.fill_cells.windows(2).any(|cells| {
-            (cells[0].shared_service, cells[0].key) >= (cells[1].shared_service, cells[1].key)
+            cells[0].native_trade_evidence_version != cells[1].native_trade_evidence_version
+                || (cells[0].shared_service, cells[0].key) >= (cells[1].shared_service, cells[1].key)
         }) {
-            return Err("conditional Maker fill cells are duplicated or unsorted".into());
+            return Err("conditional Maker fill cells have mixed attribution versions, are duplicated or are unsorted".into());
         }
         for cell in &self.fill_cells {
             cell.validate(&self.evidence.through)?;
@@ -842,6 +863,19 @@ impl PartialEq for Model {
     }
 }
 impl Model {
+    /// Last possible economic use of this model at this cut. Individual
+    /// candidates still require the matching fill and command cells.
+    pub fn economic_valid_until(&self, now_ns: u64) -> Option<u64> {
+        self.market.qualification.as_ref()?;
+        if !self.execution.qualified_at(now_ns) { return None; }
+        let commands = self.execution.qualification.as_ref()?.valid_until_ns;
+        let fills = self.execution.fill_cells.iter()
+            .filter(|cell| !cell.shared_service || !cell.joint_service_features.is_empty())
+            .map(|cell| cell.valid_until_ns).max()?;
+        let end = self.expires_ns.min(commands).min(fills);
+        (now_ns < end).then_some(end)
+    }
+
     /// A validated model bounds its component evidence by its publication cut.
     pub fn evidence_covered_by(&self, cut: &Watermark) -> bool {
         cut.covers(&self.built_through)

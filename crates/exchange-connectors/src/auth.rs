@@ -12,12 +12,8 @@ impl Credentials {
         }
         Ok(Self { key, secret })
     }
-    pub fn from_env(venue: crate::Venue, environment: crate::Environment) -> Result<Self> {
-        let venue = venue.name().to_uppercase();
-        let prefix = match environment {
-            crate::Environment::Live => venue,
-            crate::Environment::Demo => format!("{venue}_DEMO"),
-        };
+    pub fn from_env(venue: crate::Venue) -> Result<Self> {
+        let prefix = venue.name().to_uppercase();
         let key = std::env::var(format!("{prefix}_API_KEY"))
             .map_err(|_| "API key environment variable missing")?;
         let secret = std::env::var(format!("{prefix}_API_SECRET"))

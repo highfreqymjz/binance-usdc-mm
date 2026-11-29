@@ -9,7 +9,6 @@ use mm_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fill {
     pub external_id: String,
@@ -242,91 +241,64 @@ pub(crate) fn scoped_trade_identity(
         .map_err(|_| "fill identifier overflow")?;
     Ok((id, identity))
 }
-/// Persist this registry with adapter checkpoints, or rebuild from the raw
-/// archive before resuming. Colliding external IDs fail closed, never dedupe.
-#[derive(Default, Clone, Serialize, Deserialize)]
-pub struct FillRegistry {
-    ids: BTreeMap<u64, String>,
+pub(crate) fn native_trade_id(external_id: &str) -> Result<u64> {
+    let id: u64 = external_id.parse().map_err(|_| "invalid Binance trade ID")?;
+    if id.to_string() != external_id {
+        return Err("noncanonical Binance trade ID".into());
+    }
+    Ok(id)
 }
 
 pub(crate) struct FillBatch {
     pub(crate) facts: Vec<Fact>,
     pub(crate) external: usize,
-    pub(crate) new_identities: BTreeMap<u64, String>,
     pub(crate) requires_account_refresh: bool,
 }
 
-impl FillRegistry {
-    /// Classify the batch without changing the identity registry. External
-    /// executions require account reconciliation. An execution in the local
-    /// namespace for an unknown order is an evidence error.
-    pub(crate) fn stage(
-        &self,
-        binding: &Binding,
-        state: &State,
-        evidence: &PrivateEvidence,
-    ) -> Result<FillBatch> {
-        binding.check_state(state)?;
-        let mut new_identities = BTreeMap::new();
-        let mut facts = Vec::new();
-        let mut external = 0usize;
-        for f in &evidence.fills {
-            let Some(id) = f
-                .client_id
-                .as_deref()
-                .and_then(|c| binding.order_id(c).ok())
-            else {
-                external = external
-                    .checked_add(1)
-                    .ok_or("external fill count overflow")?;
-                continue;
-            };
-            if !state.orders.contains_key(&id) {
-                return Err("unknown managed order; reconciliation required".into());
-            }
-            let (trade_id, identity) = trade_identity(binding, &f.symbol, &f.external_id)?;
-            match self
-                .ids
-                .get(&trade_id)
-                .or_else(|| new_identities.get(&trade_id))
-            {
-                Some(old) if old != &identity => {
-                    return Err("external fill identity collision".into());
-                }
-                Some(_) => {}
-                None => {
-                    new_identities.insert(trade_id, identity);
-                }
-            }
-            facts.push(Fact::Fill {
-                order_id: id,
-                generation: order_generation(state, id, f.event_ms, Some((f.side, f.price))),
-                trade: Trade {
-                    symbol: f.symbol.clone(),
-                    id: trade_id,
-                    side: f.side,
-                    quantity: f.quantity,
-                    price: f.price,
-                    maker: f.maker,
-                    execution_ms: Some(f.event_ms),
-                    fee: f.fee,
-                    fee_residual: f.fee_residual,
-                },
-            });
+/// Classify managed fills for atomic booking. The Core ledger checks native
+/// identity and order ownership when the same scoped trade key is seen again.
+pub(crate) fn stage_fills(
+    binding: &Binding,
+    state: &State,
+    fills: &[Fill],
+) -> Result<FillBatch> {
+    binding.check_state(state)?;
+    let mut facts = Vec::new();
+    let mut external = 0usize;
+    for fill in fills {
+        let Some(id) = fill.client_id.as_deref().and_then(|client| binding.order_id(client).ok())
+        else {
+            external = external.checked_add(1).ok_or("external fill count overflow")?;
+            continue;
+        };
+        if !state.orders.contains_key(&id) {
+            return Err("unknown managed order; reconciliation required".into());
         }
-        Ok(FillBatch {
-            facts,
-            external,
-            new_identities,
-            requires_account_refresh: false,
-        })
+        let native_id = native_trade_id(&fill.external_id)?;
+        let (trade_id, _) = trade_identity(binding, &fill.symbol, &fill.external_id)?;
+        facts.push(Fact::Fill {
+            order_id: id,
+            generation: order_generation(state, id, fill.event_ms, Some((fill.side, fill.price))),
+            trade: Trade {
+                symbol: fill.symbol.clone(),
+                id: trade_id,
+                native_trade_id: Some(native_id),
+                managed_order_id: Some(id),
+                side: fill.side,
+                quantity: fill.quantity,
+                price: fill.price,
+                maker: fill.maker,
+                execution_ms: Some(fill.event_ms),
+                fee: fill.fee,
+                fee_residual: fill.fee_residual,
+            },
+        });
     }
-
-    pub(crate) fn commit(&mut self, new_identities: BTreeMap<u64, String>) {
-        for (id, identity) in new_identities {
-            self.ids.insert(id, identity);
-        }
-    }
+    Ok(FillBatch {
+        facts,
+        external,
+        requires_account_refresh: false,
+    })
 }
 
 /// At an exchange millisecond boundary, all generations in the amendment

@@ -251,7 +251,7 @@ impl Client {
         )
     }
     /// `new` over a given transport. Requests still go to
-    /// `venue.rest_host(environment)`; only resolution and trust roots come
+    /// `venue.rest_host()`; only resolution and trust roots come
     /// from `transport`.
     pub(crate) fn with_transport(
         venue: Venue,
@@ -285,7 +285,7 @@ impl Client {
     /// Session management only; never submits, changes or cancels orders.
     pub fn binance_listen_key(&self, c: &Credentials, existing: Option<&str>) -> Result<String> {
         self.egress.check()?;
-        let host = self.venue.rest_host(self.environment);
+        let host = self.venue.rest_host();
         let url = format!("https://{host}/fapi/v1/listenKey");
         let response = if existing.is_some() {
             self.agent
@@ -355,9 +355,9 @@ impl Client {
         &self,
         wall: &dyn Fn() -> Result<u64>,
     ) -> Result<(Response, u64, u64)> {
-        let (wire, _) = self.query_wire(Query::ServerTime, "BTCUSDC", None)?;
+        let parameters = BTreeMap::new();
         let sent = wall()?;
-        let response = self.request(&wire.method, &wire.path, &wire.parameters, None, sent)?;
+        let response = self.request("GET", "/fapi/v1/time", &parameters, None, sent)?;
         let received = wall()?;
         Ok((response, sent, received))
     }
@@ -521,9 +521,7 @@ impl Client {
     /// and the signature is computed over this same encoded string: Binance
     /// appends `timestamp`, `recvWindow` and finally `signature`
     /// (general-info, SIGNED endpoints). The endpoint specifications declare
-    /// every parameter `in: query` and define no request body. Whether the
-    /// live venue accepts these placements is unverified; only a demo or live
-    /// account can settle it.
+    /// every parameter `in: query` and define no request body.
     pub(crate) fn signed_parts(
         &self,
         _path: &str,
@@ -558,7 +556,7 @@ impl Client {
         // After a compliance signal nothing leaves this process, cancels included.
         self.egress.check()?;
         let (encoded, headers) = self.signed_parts(path, params, credentials, timestamp_ms)?;
-        let host = self.venue.rest_host(self.environment);
+        let host = self.venue.rest_host();
         let url = format!(
             "https://{}{}{}{}",
             host,

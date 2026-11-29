@@ -41,7 +41,13 @@ pub enum Venue {
 #[serde(rename_all = "snake_case")]
 pub enum Environment {
     Live,
-    Demo,
+}
+impl Environment {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+        }
+    }
 }
 impl Venue {
     pub(crate) fn execution_adapter(self) -> &'static dyn ExecutionAdapter {
@@ -52,11 +58,8 @@ impl Venue {
     pub fn name(self) -> &'static str {
         "binance"
     }
-    pub fn rest_host(self, env: Environment) -> &'static str {
-        match env {
-            Environment::Live => "fapi.binance.com",
-            Environment::Demo => "demo-fapi.binance.com",
-        }
+    pub fn rest_host(self) -> &'static str {
+        "fapi.binance.com"
     }
     /// Public market-data WebSocket connections of one stream worker, in
     /// connect order. Binance USDⓈ-M serves high-frequency book data on the
@@ -66,19 +69,23 @@ impl Venue {
     /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams>
     pub fn public_websocket_routes(
         self,
-        env: Environment,
         symbol: &str,
+        reference_market: Option<&str>,
     ) -> Result<Vec<(&'static str, String)>> {
         validate_symbol(symbol)?;
         let s = symbol.to_ascii_lowercase();
-        let reference = if s == "btcusdt" { "" } else { "/btcusdt@bookTicker" };
+        let reference = if let Some(reference) = reference_market {
+            validate_symbol(reference)?;
+            if reference.eq_ignore_ascii_case(symbol) { return Err("self reference market".into()); }
+            format!("/{}@bookTicker", reference.to_ascii_lowercase())
+        } else { String::new() };
         Ok(vec![
             (
-                self.websocket_host(env),
+                self.websocket_host(),
                 format!("/public/stream?streams={s}@depth@100ms/{s}@bookTicker{reference}"),
             ),
             (
-                self.websocket_host(env),
+                self.websocket_host(),
                 format!("/market/stream?streams={s}@aggTrade/{s}@markPrice@1s"),
             ),
         ])
@@ -88,7 +95,6 @@ impl Venue {
     /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Connect>
     pub fn private_websocket_route(
         self,
-        env: Environment,
         listen_key: Option<&str>,
     ) -> Result<(&'static str, String)> {
         let key = listen_key.ok_or("missing Binance listen key")?;
@@ -97,16 +103,13 @@ impl Venue {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            Ok((self.websocket_host(env), format!("/private/ws/{key}")))
+            Ok((self.websocket_host(), format!("/private/ws/{key}")))
         } else {
             Err("invalid Binance listen key".into())
         }
     }
-    fn websocket_host(self, env: Environment) -> &'static str {
-        match env {
-            Environment::Live => "fstream.binance.com",
-            Environment::Demo => "demo-fstream.binance.com",
-        }
+    fn websocket_host(self) -> &'static str {
+        "fstream.binance.com"
     }
 }
 pub fn validate_symbol(s: &str) -> Result<()> {

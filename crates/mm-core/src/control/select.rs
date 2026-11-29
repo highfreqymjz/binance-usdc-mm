@@ -1260,7 +1260,7 @@ fn reference_fill_keys(context: FillContext) -> impl Iterator<Item = super::fill
 
 fn live_action_advantage(
     inputs: &ControlInputs<'_>, model: &Model, control: &super::snapshot::ControlSnapshot,
-    candidate: &Candidate, working: bool, review_ns: u64, horizon: f64,
+    candidate: &Candidate, working: bool, review_ns: u64, horizon: f64, work: &mut dyn SolverWork,
 ) -> Result<(Interval, Option<FillMoments>, Option<Interval>)> {
     let continuation = &control.continuation;
     let boundary = &continuation.inventory_boundary;
@@ -1276,7 +1276,6 @@ fn live_action_advantage(
         .map(|remaining| remaining as f64 / 1e9).ok_or("live action review exceeds operating horizon");
     let remaining = Interval::new(remaining_at(review_ns)?, remaining_at(inputs.now_ns)?)?;
     let (points, bands) = values.time_slices(remaining)?;
-    let mut work = boundary.maximum_solver_work;
     let lattice = first..=last;
     let disposal = &boundary.terminal[terminal].disposal;
     let constraints = &control.constraints;
@@ -1289,36 +1288,36 @@ fn live_action_advantage(
             ..probe
         };
         let mut review = kernel::InventoryReview::new(
-            &public_probe, continuation.operating_end_ns, review_ns, Interval::point(horizon), &mut work,
+            &public_probe, continuation.operating_end_ns, review_ns, Interval::point(horizon), work,
         )?;
         let keep = review.keeping_state(
-            &probe, continuation, fee_scale, &lattice, disposal.clone(), constraints, &mut work,
+            &probe, continuation, fee_scale, &lattice, disposal.clone(), constraints, work,
         )?;
         let probe = KernelInput { requests: 1.0, ..probe };
         let command = command_transition(inputs, candidate)?;
         let action = kernel::command_inventory_state(
             &probe, &mut review, &command, continuation, Interval::point(remaining.upper), None, fee_scale, &lattice, disposal.clone(),
-            Some(constraints), &mut work, inputs.contract, Some(&mut forecast),
+            Some(constraints), work, inputs.contract, Some(&mut forecast),
         )?;
         (keep, action)
     } else {
         let (waiting, alternatives) = inventory_reference_rows(
             inputs, model, continuation, &lattice, lots, &[candidate], review_ns,
             Interval::point(horizon), Interval::point(remaining.upper), None, Interval::point(inputs.capital_money), disposal,
-            Some(constraints), true, &mut None, &mut work, Some(&mut forecast),
+            Some(constraints), true, &mut None, work, Some(&mut forecast),
         )?;
         let action = alternatives.into_iter().next()
             .ok_or("Unknown: live Post lacks covered execution outcomes")?;
         (waiting.ok_or("live Post lacks a waiting baseline")?, action)
     };
-    reserve_solver_items::<(i64, Interval)>(&mut work, values.lots().len().checked_mul(4)
+    reserve_solver_items::<(i64, Interval)>(work, values.lots().len().checked_mul(4)
         .ok_or("live action difference allocation overflow")?)?;
     let mut paired_deltas = std::collections::HashMap::<i64, Interval>::new();
     let mut comparison_scratch = InventoryComparisonScratch::default();
     work.charge(points.len().saturating_add(bands.len()))?;
     let origin_score = values.score_at_slices(origin, points.clone(), bands.clone(), constraints)?;
     let (score, inventory_jump_advantage) = action.compare_review(
-        &baseline, constraints, &mut comparison_scratch, origin_score, &mut work,
+        &baseline, constraints, &mut comparison_scratch, origin_score, work,
         |successor, work| {
             if let Some(&delta) = paired_deltas.get(&successor) {
                 return Ok(delta);
@@ -1342,6 +1341,8 @@ pub(crate) fn follow_reference(
     review_ns: u64,
     inventory_decision: &super::snapshot::InventoryDecision,
     transition: Option<&super::snapshot::WorkingTransition>,
+    started: std::time::Instant,
+    check_solver_resources: fn(usize) -> Result<()>,
     working_keep_applicable: bool,
     published_comparison_applicable: bool,
     quote_legal: impl Fn(&Plan) -> Result<()>,
@@ -1350,6 +1351,10 @@ pub(crate) fn follow_reference(
     let working = DesiredState::at_cut(inputs);
     let horizon = review_ns.checked_sub(inputs.now_ns).filter(|elapsed| *elapsed > 0)
         .ok_or("published reference review deadline has elapsed")? as f64 / 1e9;
+    let lifetime = std::time::Duration::from_nanos(review_ns.min(control.valid_until_ns).saturating_sub(inputs.now_ns));
+    let mut work = super::inventory::ResourceLimitedWork::new(
+        control.continuation.inventory_boundary.maximum_solver_work, check_solver_resources, started, lifetime,
+    )?;
     let elapsed_seconds = Interval::new(0.0, horizon)?;
     let mut decision = Decision {
         now_ns: inputs.now_ns,
@@ -1444,7 +1449,7 @@ pub(crate) fn follow_reference(
         }
         quote_legal(&plan)?;
         let (score, command_fill_forecast, inventory_jump_advantage_per_second) = live_action_advantage(
-            inputs, model, control, &candidate, !working.orders.is_empty(), review_ns, horizon,
+            inputs, model, control, &candidate, !working.orders.is_empty(), review_ns, horizon, &mut work,
         )?;
         let candidate_index = decision.evaluated.len();
         decision.evaluated.push(Evaluated {
@@ -1455,6 +1460,7 @@ pub(crate) fn follow_reference(
         if score.lower <= 0.0 {
             return Err("published action lacks a positive live advantage lower bound".into());
         }
+        work.charge(0)?;
         decision.choice = Choice::Candidate(candidate_index);
         let margin = transition.map(|value| value.ranking_margin_per_second)
             .unwrap_or_else(|| inventory_decision.quote().and_then(|quote| quote.ranking_margin_per_second));
@@ -1489,8 +1495,8 @@ pub(crate) fn follow_reference(
                 mark_variation: control.continuation.mark_variation()?,
                 capital_money: inputs.capital_money, requests: 0.0,
             };
-            let mut forecast_work = control.continuation.inventory_boundary.maximum_solver_work;
-            let rows = kernel::InventoryReviewKernel::new(&probe)?.fill_forecast_rows(&probe, &mut forecast_work)?;
+            work.charge(1)?;
+            let rows = kernel::InventoryReviewKernel::new(&probe)?.fill_forecast_rows(&probe, &mut work)?;
             let forecasts = (0..probe.orders.len())
                 .map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
                 .collect::<Result<Vec<_>>>()?;
@@ -1503,6 +1509,11 @@ pub(crate) fn follow_reference(
             }
             Err(reason) => decision.omissions.push(("resting-forecast".into(), reason.to_string())),
         }
+    }
+    if matches!(decision.choice, Choice::Candidate(_)) && let Err(reason) = work.charge(0) {
+        decision.choice = Choice::Unknown(reason);
+        decision.desired_state = None;
+        decision.economic_qualification = EconomicQualification::NotApplicable;
     }
     Ok(decision)
 }

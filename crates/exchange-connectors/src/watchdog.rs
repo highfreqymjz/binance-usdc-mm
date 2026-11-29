@@ -403,7 +403,7 @@ fn run_until(
     {
         return Err("watchdog requires bounded independent emergency storage".into());
     }
-    let credentials = crate::auth::Credentials::from_env(config.binding.venue, config.binding.environment)?;
+    let credentials = crate::auth::Credentials::from_env(config.binding.venue)?;
     let primary_execution = config
         .execution
         .as_ref()

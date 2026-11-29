@@ -27,20 +27,30 @@ impl SolverWork for usize {
 /// Each buffer admission uses current headroom, including retained old snapshots.
 pub struct ResourceLimitedWork {
     remaining: usize,
+    deadline: std::time::Instant,
     check: fn(usize) -> Result<()>,
 }
 
 impl ResourceLimitedWork {
-    pub fn new(maximum: usize, check: fn(usize) -> Result<()>) -> Self {
-        Self { remaining: maximum, check }
+    pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
+        let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
+        Ok(Self { remaining: maximum, deadline, check })
+    }
+
+    fn check_time(&self) -> Result<()> {
+        if std::time::Instant::now() >= self.deadline {
+            return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
+        }
+        Ok(())
     }
 }
 
 impl SolverWork for ResourceLimitedWork {
     fn remaining(&self) -> usize { self.remaining }
     fn constrain(&mut self, maximum: usize) { self.remaining = self.remaining.min(maximum); }
-    fn charge(&mut self, amount: usize) -> Result<()> { self.remaining.charge(amount) }
+    fn charge(&mut self, amount: usize) -> Result<()> { self.check_time()?; self.remaining.charge(amount) }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
+        self.check_time()?;
         (self.check)(additional_bytes)
             .map_err(|reason| format!("Unknown: inventory solver resource admission stopped: {reason}"))
     }
@@ -61,6 +71,20 @@ pub(crate) fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usiz
             .ok_or("inventory allocation size overflow")
     })?;
     work.reserve(bytes)
+}
+
+pub(super) fn validate_solver_settings(
+    maximum_work: usize, maximum_step: f64, poisson_tail: f64, tolerance: &ValueVector,
+) -> Result<()> {
+    tolerance.validate()?;
+    if maximum_work == 0 || !maximum_step.is_finite() || maximum_step <= 0.0
+        || !(0.0 < poisson_tail && poisson_tail < 1.0)
+        || [tolerance.maker_notional, tolerance.profit, tolerance.running_risk].iter()
+            .chain(&tolerance.resources).any(|bound| bound.lower != 0.0 || bound.upper <= 0.0)
+    {
+        return Err("invalid inventory solver budget or numerical tolerance".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1497,11 +1521,13 @@ impl InventoryState {
     }
 }
 
-/// A settlement at T - remaining_seconds, conditional on inventory at settlement.
+/// A settlement window with a frozen reference jump at its latest endpoint.
 /// cash_by_state contains signed money amounts in the policy's state order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryFunding {
+    pub earliest_ns: u64,
+    pub earliest_remaining_seconds: f64,
     pub settlement_ns: u64,
     pub remaining_seconds: f64,
     pub cash_by_state: Vec<Interval>,
@@ -1571,7 +1597,7 @@ impl<'a> InventoryQuery<'a> {
         self.evaluate_with_work(inventory, remaining, &mut work)
     }
 
-    fn evaluate_with_work(
+    pub(super) fn evaluate_with_work(
         &mut self, inventory: (i64, i64), remaining: Interval, work: &mut dyn SolverWork,
     ) -> Result<ValueVector> {
         let (points, bands) = self.values.time_slices(remaining)?;
@@ -1602,31 +1628,34 @@ impl<'a> InventoryQuery<'a> {
         result.ok_or_else(|| "Unknown: inventory query has no time coverage".into())
     }
 
-    /// Each successor-time segment adds only the cash already settled at that
-    /// time. The branch's prefix inventory support bounds the cash at each atom.
+    /// Split the successor query at each frozen cash jump. Review cash is
+    /// paired only with the successor slices that exclude that future cash.
     fn successor_through_funding(
         &mut self, inventory: (i64, i64), prefix_inventory: (i64, i64), next: Interval,
-        funding: &[InventoryFunding], source_remaining_lower: Option<f64>, work: &mut dyn SolverWork,
+        funding: &[InventoryFunding], source: Interval, work: &mut dyn SolverWork,
     ) -> Result<ValueVector> {
         let (first, last) = self.values.covered_indices(prefix_inventory)?;
-        let mut upper = next.upper;
         let mut settled = Interval::point(0.0);
-        let mut envelope = None;
+        let mut result = None;
+        let mut upper = next.upper;
         for cash in funding.iter().rev() {
             work.charge(1)?;
-            let atom = cash.remaining_seconds;
-            if atom < upper {
-                let (mut points, bands) = self.values.time_slices(Interval::new(atom, upper)?)?;
-                // At the atom itself the cash has settled. The open segment
-                // before it uses H with the atom still in the future.
-                if self.values.nodes.get(points.start) != Some(&atom) {
-                    return Err("Unknown: Funding atom missing from the inventory value grid".into());
-                }
+            let boundary = cash.remaining_seconds;
+            if cash.earliest_ns < cash.settlement_ns
+                && ((source.lower <= cash.earliest_remaining_seconds && source.upper > boundary)
+                    || (next.lower <= cash.earliest_remaining_seconds && next.upper > boundary))
+            {
+                return Err("Unknown: original review overlaps an uncertain Funding boundary".into());
+            }
+            if upper > boundary {
+                let (mut points, bands) = self.values.time_slices(Interval::new(boundary, upper)?)?;
+                // The boundary node is post-settlement. Only the open band
+                // above it includes this cash in the frozen continuation.
                 points.start += 1;
                 let mut value = self.evaluate_slices_with_work(inventory, points, bands, work)?;
                 value.profit = value.profit.add(settled)?;
-                include_hull(&mut envelope, &value)?;
-                upper = atom;
+                include_hull(&mut result, &value)?;
+                upper = boundary;
             }
             let mut payments = cash.cash_by_state.get(first..=last)
                 .ok_or("Unknown: Funding has no cash bounds for the branch's inventory at settlement")?
@@ -1634,19 +1663,16 @@ impl<'a> InventoryQuery<'a> {
             work.charge(last - first + 1)?;
             let payment = payments.next().ok_or("empty Funding inventory support")?;
             let mut payment = payments.fold(payment, Interval::hull);
-            if source_remaining_lower.is_some_and(|lower| lower <= atom) {
-                // A source after settlement has already booked this cash.
-                // Some sources in this region can lie on either side of it.
+            if source.lower <= cash.earliest_remaining_seconds {
+                // Some source cuts are already on the settled side.
                 payment = payment.hull(Interval::point(0.0));
             }
             settled = settled.add(payment)?;
         }
         let mut value = self.evaluate_with_work(inventory, Interval::new(next.lower, upper)?, work)?;
         value.profit = value.profit.add(settled)?;
-        match envelope {
-            Some(before_atoms) => before_atoms.hull(&value),
-            None => Ok(value),
-        }
+        include_hull(&mut result, &value)?;
+        result.ok_or_else(|| "Unknown: Funding successor lacks time coverage".into())
     }
 
     fn tile(
@@ -1868,6 +1894,8 @@ impl InventoryBoundary {
                     .ok_or_else(|| "Unknown: authorized Funding does not cover the live inventory lattice".into())
             }).collect::<Result<Vec<_>>>()?;
             Ok(InventoryFunding {
+                earliest_ns: settlement.earliest_ns,
+                earliest_remaining_seconds: settlement.earliest_remaining_seconds,
                 settlement_ns: settlement.settlement_ns,
                 remaining_seconds: settlement.remaining_seconds,
                 cash_by_state,
@@ -1887,30 +1915,32 @@ impl InventoryBoundary {
 
     pub(super) fn validate(&self) -> Result<()> {
         self.model_error.validate()?;
-        self.time_value_tolerance.validate()?;
-        let tolerance = &self.time_value_tolerance;
+        validate_solver_settings(
+            self.maximum_solver_work, self.maximum_step_seconds, self.poisson_tail_tolerance,
+            &self.time_value_tolerance,
+        )?;
         if self.terminal.is_empty()
-            || !self.maximum_step_seconds.is_finite() || self.maximum_step_seconds <= 0.0
-            || !(0.0 < self.poisson_tail_tolerance && self.poisson_tail_tolerance < 1.0)
-            || self.maximum_solver_work == 0
             || self.terminal.windows(2).any(|pair| pair[0].lots >= pair[1].lots)
-            || [tolerance.maker_notional, tolerance.profit, tolerance.running_risk].iter()
-                .chain(&tolerance.resources).any(|bound| bound.lower != 0.0 || bound.upper <= 0.0)
         {
             return Err("invalid inventory boundary evidence".into());
         }
         for state in &self.terminal {
             state.disposal.validate()?;
         }
-        let mut previous = -1.0;
+        let mut previous: Option<&InventoryFunding> = None;
         for funding in &self.funding {
             if !funding.remaining_seconds.is_finite() || funding.remaining_seconds < 0.0
-                || funding.remaining_seconds <= previous || funding.cash_by_state.len() != self.terminal.len()
+                || !funding.earliest_remaining_seconds.is_finite()
+                || funding.earliest_remaining_seconds < funding.remaining_seconds
+                || funding.earliest_ns > funding.settlement_ns
+                || previous.is_some_and(|later| funding.settlement_ns >= later.earliest_ns
+                    || funding.remaining_seconds <= later.earliest_remaining_seconds)
+                || funding.cash_by_state.len() != self.terminal.len()
             {
                 return Err("invalid inventory Funding schedule".into());
             }
             for cash in &funding.cash_by_state { cash.validate()?; }
-            previous = funding.remaining_seconds;
+            previous = Some(funding);
         }
         Ok(())
     }
@@ -2555,7 +2585,7 @@ impl InventoryPolicy {
                     law.regional_successor_remaining(timing, remaining)?
                 };
                 work.charge(funding_search_cost)?;
-                let first_atom = future_funding.partition_point(|cash| cash.remaining_seconds < next.lower);
+                let first_atom = future_funding.partition_point(|cash| cash.earliest_remaining_seconds < next.lower);
                 let funding = &future_funding[first_atom..];
                 conditional_values.clear();
                 for outcome in outcomes.iter().filter(|outcome| outcome.probability.upper > 0.0) {
@@ -2584,7 +2614,7 @@ impl InventoryPolicy {
                                 state.lots.checked_add(high).ok_or("Funding prefix inventory overflow")?,
                             );
                             query.successor_through_funding(
-                                inventory, prefix_inventory, next, funding, at_cut.is_none().then_some(remaining.lower), work,
+                                inventory, prefix_inventory, next, funding, remaining, work,
                             )?
                         };
                         outcome.reward.add(&successor)?
@@ -3117,6 +3147,7 @@ mod tests {
         let mut cash_by_state = vec![Interval::point(2.0); policy.states.len()];
         cash_by_state[0] = Interval::point(-7.0);
         policy.funding.push(InventoryFunding {
+            earliest_ns: 250_000_000, earliest_remaining_seconds: funding_time,
             settlement_ns: 250_000_000, remaining_seconds: funding_time, cash_by_state,
         });
         let mut work = 1_000_000usize;
@@ -3256,6 +3287,8 @@ mod tests {
         let mut policy = policy();
         policy.states[0].rate = InventoryRate::Vector(profit(5.0));
         policy.funding.push(InventoryFunding {
+            earliest_ns: 1,
+            earliest_remaining_seconds: 36_000.0,
             settlement_ns: 1,
             remaining_seconds: 36_000.0,
             cash_by_state: vec![Interval::point(3.0); 2],

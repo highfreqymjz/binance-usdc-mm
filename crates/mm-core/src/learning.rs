@@ -1,7 +1,7 @@
 //! Execution statistics and pending markouts derived from committed Core events.
 use crate::{
     engine::{Event, State},
-    input::Fact,
+    input::{Fact, PublicStream},
 };
 use imbl::ordmap::DiffItem;
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,8 @@ pub struct PendingMarkout {
     pub trade_id: u64,
     pub side: i64,
     pub price: i64,
-    /// Receive time of the fill's private notification: the latest the fill
-    /// can have happened, and the instant every horizon is counted from.
+    /// Latest possible physical execution time. Every horizon is counted
+    /// from this bound so the entire fill-time interval precedes the markout.
     pub filled_ns: u64,
     /// Earliest the fill can have happened on the same clock, from the
     /// exchange's own transaction time and the verified clock-offset bounds.
@@ -40,35 +40,6 @@ pub struct MarkoutSchedule {
     official_ns: u64,
     bbo_ns: u64,
     expiry_ns: u64,
-}
-
-/// Where the exchange's transaction time of a fill lies on the local receive
-/// clock: its earliest instant, given the verified bounds of the exchange
-/// clock's offset to the local wall clock. The notification's receive time
-/// is the upper end. Without a current clock proof, or with an exchange time
-/// that would follow the receipt, nothing is claimed.
-pub fn fill_instant_lower(
-    state: &State,
-    exchange_time_ns: Option<u64>,
-    receive_ns: u64,
-) -> Option<u64> {
-    const ENDPOINT: &str = "/fapi/v1/time";
-    if state.authority_faults.contains_key(ENDPOINT) {
-        return None;
-    }
-    let proof = state.authority_sources.get(ENDPOINT)?;
-    if receive_ns < proof.receive_ns || proof.valid_until_ns.is_none_or(|until| receive_ns >= until) {
-        return None;
-    }
-    // offset = exchange clock − local wall clock, within [lower, upper] ms.
-    let (_, upper_ms) = proof.clock_offset_ms?;
-    let wall_anchor = i128::from(proof.wall_time_ns?);
-    let receive_anchor = i128::from(proof.receive_ns);
-    // Local wall time of the transaction is at least exchange − upper offset;
-    // the exchange stamp is the start of its millisecond.
-    let wall = i128::from(exchange_time_ns?) - i128::from(upper_ms) * 1_000_000;
-    let lower = u64::try_from(receive_anchor + (wall - wall_anchor)).ok()?;
-    (lower <= receive_ns).then_some(lower)
 }
 
 /// Emit the increments consumed by the control Learner at this Core cut.
@@ -126,14 +97,58 @@ pub fn execution_increments(
         }
         _ => {}
     }
-    let mut refreshed = pending_before != pending.len();
+    let interrupted_reference = |stream: PublicStream| {
+        let source = stream.source();
+        before.public_sources.get(source).is_some_and(|previous| {
+            after.public_sources.get(source).is_none_or(|current| {
+                current.epoch != previous.epoch
+                    || (!previous.identified_gap() && current.identified_gap())
+            })
+        })
+    };
+    let official_interrupted = interrupted_reference(PublicStream::Mark);
+    let bbo_interrupted = interrupted_reference(PublicStream::BookTicker);
+    if official_interrupted || bbo_interrupted {
+        for p in pending.iter_mut() {
+            for (interrupted, reference, horizons) in [
+                (official_interrupted, "official", &mut p.remaining),
+                (bbo_interrupted, "bbo", &mut p.remaining_bbo),
+            ] {
+                if interrupted {
+                    unavailable_markouts(seq, p.order_id, p.trade_id, p.filled_ns,
+                                         horizons.drain(..), reference, "reference_continuity_interrupted", &mut out);
+                }
+            }
+        }
+        pending.retain(|p| !p.remaining.is_empty() || !p.remaining_bbo.is_empty());
+    }
+    let mut refreshed = pending_before != pending.len() || official_interrupted || bbo_interrupted;
     if refreshed {
         *schedule = None;
     }
     let current = schedule.get_or_insert_with(|| markout_schedule(pending, maximum_horizon_error_ns));
+    let applied_reference = |stream: PublicStream, receive_ns| {
+        let source = stream.source();
+        let frame = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) if frame.source == source => frame,
+            _ => return false,
+        };
+        let has_price = frame.facts.iter().any(|fact| match (stream, fact) {
+            (PublicStream::Mark, Fact::OfficialMark(mark)) => mark.receive_ns == receive_ns,
+            (PublicStream::BookTicker, Fact::Ticker(ticker)) => ticker.receive_ns == receive_ns,
+            _ => false,
+        });
+        has_price && after.public_sources.get(source).is_some_and(|cursor| {
+            !cursor.identified_gap()
+                && cursor.last_receive_ns == receive_ns
+                && before.public_sources.get(source).is_none_or(|previous| {
+                    previous.accepted_sha256 != cursor.accepted_sha256
+                })
+        })
+    };
     if let Some(mark) = after.official_mark.as_ref()
         && current.official_ns <= mark.receive_ns
-        && before.official_mark.as_ref().is_none_or(|old| old.receive_ns < mark.receive_ns)
+        && applied_reference(PublicStream::Mark, mark.receive_ns)
     {
         markout_records(after, mark.receive_ns, pending, &mut out, Some(mark.price_atoms), None,
                         maximum_horizon_error_ns);
@@ -141,9 +156,7 @@ pub fn execution_increments(
     }
     if let Some(ticker) = after.last_ticker.as_ref()
         && current.bbo_ns <= ticker.receive_ns
-        && before.last_ticker.as_ref().is_none_or(|old| old.receive_ns < ticker.receive_ns)
-        && after.public_sources.get(crate::input::PublicStream::BookTicker.source())
-            .is_some_and(|source| !source.identified_gap() && source.last_receive_ns == ticker.receive_ns)
+        && applied_reference(PublicStream::BookTicker, ticker.receive_ns)
     {
         markout_records(after, ticker.receive_ns, pending, &mut out, None, Some(ticker),
                         maximum_horizon_error_ns);
@@ -268,14 +281,16 @@ fn fill_records(
     if before.ledger.recorded_trade(trade_id).is_some() {
         return;
     }
-    // The fill's physical instant is an interval on the receive clock: it
-    // ends at the notification's arrival, and starts at the exchange's own
-    // transaction time when a current clock proof places that time locally.
-    // A markout counted from the arrival alone would book the notification's
-    // delay as price impact; the interval states how much of it is unknown.
-    let exchange_time_ns = confirmed.execution_ms.and_then(|ms| ms.checked_mul(1_000_000));
-    let filled_lower_ns = receive_ns.filter(|_| notification)
-        .and_then(|received| fill_instant_lower(after, exchange_time_ns, received));
+    // Use a clock proof already committed before the private notification.
+    // The transaction interval's upper end is capped by the actual receipt.
+    const CLOCK_ENDPOINT: &str = "/fapi/v1/time";
+    let execution_interval = (|| {
+        if !notification || before.authority_faults.contains_key(CLOCK_ENDPOINT) {
+            return None;
+        }
+        before.authority_sources.get(CLOCK_ENDPOINT)?
+            .exchange_transaction_time_range(confirmed.execution_ms?, receive_ns?)
+    })();
     out.push(json!({
         "kind": "fill",
         "order_id": order_id,
@@ -287,7 +302,7 @@ fn fill_records(
                                   "market_coverage_unavailable", out);
         return;
     }
-    let Some((filled_ns, filled_lower_ns)) = receive_ns.zip(filled_lower_ns) else {
+    let Some((filled_lower_ns, filled_ns)) = execution_interval else {
         unavailable_fill_markouts(after.sequence, order_id, trade_id, receive_ns.unwrap_or(after.clock_ns),
                                   "fill_time_unqualified", out);
         return;
@@ -297,16 +312,29 @@ fn fill_records(
                                   "pending_markout_capacity_exceeded", out);
         return;
     }
-    pending.push(PendingMarkout {
-        order_id,
-        trade_id,
-        side: confirmed.side,
-        price: confirmed.price,
-        filled_ns,
-        filled_lower_ns: Some(filled_lower_ns),
-        remaining: MARKOUT_HORIZONS_S.to_vec(),
-        remaining_bbo: BBO_MARKOUT_HORIZONS_MS.to_vec(),
-    });
+    let covered_horizons = |stream: PublicStream, reference: &str, horizons: &[u64], out: &mut Vec<Value>| {
+        if after.public_sources.get(stream.source()).is_some_and(|cursor| cursor.identified_gap()) {
+            unavailable_markouts(after.sequence, order_id, trade_id, filled_ns,
+                                 horizons.iter().copied(), reference, "reference_continuity_interrupted", out);
+            Vec::new()
+        } else {
+            horizons.to_vec()
+        }
+    };
+    let remaining = covered_horizons(PublicStream::Mark, "official", &MARKOUT_HORIZONS_S, out);
+    let remaining_bbo = covered_horizons(PublicStream::BookTicker, "bbo", &BBO_MARKOUT_HORIZONS_MS, out);
+    if !remaining.is_empty() || !remaining_bbo.is_empty() {
+        pending.push(PendingMarkout {
+            order_id,
+            trade_id,
+            side: confirmed.side,
+            price: confirmed.price,
+            filled_ns,
+            filled_lower_ns: Some(filled_lower_ns),
+            remaining,
+            remaining_bbo,
+        });
+    }
 }
 
 fn unavailable_fill_markouts(
@@ -419,12 +447,6 @@ fn markout_records(
                                      [horizon], reference, "horizon_timing_unqualified", out);
                 return false;
             }
-            let contract = &state.config.contract;
-            let fee_bps = trade.fee.and_then(|fee| {
-                let notional = contract.notional(trade.price, trade.quantity).ok()?.unsigned_abs();
-                let scale = 10_f64.powi(i32::from(contract.money_decimals) - 18);
-                (notional > 0).then(|| 1e4 * (fee as f64 + trade.fee_residual as f64 * scale) / notional as f64)
-            });
             let (mid, exit) = ticker.filter(|t| t.bid > 0 && t.ask >= t.bid)
                 .map_or((None, None), |t| {
                     let (price, quantity) = if side > 0 { (t.bid, t.bid_quantity) } else { (t.ask, t.ask_quantity) };
@@ -440,11 +462,11 @@ fn markout_records(
                 "order_id": order_id, "trade_id": trade_id,
                 "horizon_ms": horizon_ms, "due_ns": due, "reference": reference,
                 "observation_delay_ns": observation_delay_ns,
-                "sampling": "first_observed_reference_at_or_after_horizon",
-                "fill_time_lower_ns": filled_lower_ns,
+                "sampling": "first_eligible_reference_after_fill_commit_and_physical_horizon",
+                "fill_time_lower_ns": filled_lower_ns, "fill_time_upper_ns": filled_ns,
                 "horizon_excess_upper_ns": horizon_excess_upper_ns,
                 "reference_receive_ns": observed_ns, "mark_price_atoms": official_mark,
-                "mid_price_atoms": mid, "exit_bbo_price_atoms": exit, "fill_fee_bps": fee_bps,
+                "mid_price_atoms": mid, "exit_bbo_price_atoms": exit,
                 "fill_price": price, "side": side,
             }));
             false

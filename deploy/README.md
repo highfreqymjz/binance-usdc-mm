@@ -39,33 +39,15 @@ journalctl -u "mm-shadow@${INSTANCE}" -u "mm-learner@${INSTANCE}" --since "$STAR
 
 2 vCPU、约 1.9 GiB 主机的 Learner 单元初始预算为 `MemoryHigh=512M`、`MemoryMax=600M`，包含其子进程。部署后用 `systemctl show mm-learner@实例名 -p MemoryCurrent -p MemoryHigh -p MemoryMax -p ControlGroup` 核对实际生效值。在相应 cgroup 的 `memory.events` 中检查 high、max 和 oom_kill 的增量，同时确认 Learner 消费水位仍在推进。预算调整依据目标机实测。
 
-实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT`。公共 Shadow 不配置交易密钥。Live 账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`。Demo 使用 `BINANCE_DEMO_API_KEY` 和 `BINANCE_DEMO_API_SECRET`。执行与 watchdog 服务要求在实例环境文件中显式设置 `ENVIRONMENT=live` 或 `ENVIRONMENT=demo`。单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
+实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT`。公共 Shadow 不配置交易密钥。Live 账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`。执行与 watchdog 服务要求在实例环境文件中显式设置 `ENVIRONMENT=live`。单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
 
 复用同一个目标、工具链和 `--target-dir` 保存已编译依赖。正式构建使用 Cargo `--release`，打包保留 ELF 的行号信息，核验 ABI 后计算最终 SHA。构建秒数和发布二进制字节数记录在 `build-provenance.json`。
 
-启动或停止 Live Shadow 时使用 `systemctl start/stop mm-shadow@实例名`。Demo Execution 和 Live Execution 使用同一个 `mm-real@` 单元模板，各自使用独立授权和 `mm-watchdog@` 实例。两者都拉起同实例的 Learner，停止或重启主单元时联动 Learner。Learner 保留独立的用户、写目录、网络隔离和内存限制。
+启动或停止 Live Shadow 时使用 `systemctl start/stop mm-shadow@实例名`。Live Execution 使用 `mm-real@` 单元模板、独立启动授权和对应的 `mm-watchdog@` 实例，并拉起同实例的 Learner，停止或重启主单元时联动 Learner。Learner 保留独立的用户、写目录、网络隔离和内存限制。
 
 最终发布包含单写者 Trader、无发送权限的 Learner、独立 watchdog，以及真实查询与只读监控入口。安装器须核验构建 SHA、清单、目标 Linux ABI、配置权限、磁盘空间和服务账户。模型由持续运行的 Learner 实时预热、校准并发布；回放、诊断冻结及离线复算工具不在部署包中。`learner` 进程内运行两个工作器：公共市场 Learner 在检查点提交后写入 `public-committed.json`；控制 Learner 读取该现任候选和 从已提交 Core WAL 派生的自身订单学习事件，校准执行律、按证据窗口更新约束影子价格，核对局部续值与处置包络是否覆盖当前经营切面，并在 `learner_directory/control-publication.json` 原子发布模型及适用的 `ControlSnapshot`，状态写在 `control-learner.json`（WAL 水位、市场样本数、执行成交与延迟样本数、已完成证据窗口数、当前乘子、已发布身份和最近拒绝原因）。Trader 每个生命周期 tick 读取发布：模型须绑定当前合同指纹和授权终点 T，快照须绑定已安装模型和授权指纹，安装为 Core 事件 `InstallModel`/`InstallControl` 持久化，实例目录 `model_lifecycle.json` 记录阶段（bootstrapping / warming / active / degraded / recovering）、安装次数、重形成记忆次数和拒绝原因。快照过期或失效时 Trader 继续保护与核账，不用过期快照新增风险。Trader 和 Learner 使用同一版二进制切换，共用 `mm` 组读取发布文件和留存确认 `retention-v3.json`。上线和升级证据见[运行手册](../docs/OPERATIONS.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
 
 Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real 独立核对授权文件的配置/二进制 SHA、账户、标的、期限和处置范围。授权文件位于 /etc/mm/<instance>.authorization.json，禁止组或其他用户写入。切换发布前先撤险、核账、确认残仓交接并停止旧服务。Trader 和 Learner 分配独立资源与权限，确认 Learner OOM 后 Trader 继续处理事实与保护。启动先恢复有效参数、统计、水位和待成熟真实订单标签，再对缺失或失效部分进行实时预热；模型就绪由证据与动作资格判定，而非固定时长。
-
-## Demo Execution 首装
-
-为 Demo 选择独立实例名、部署标识和官方 Demo 账户。首装策略包含 `mode`、`deployment`、`account`、`account_inception_ms`、`account_policy`、`maintenance`、`money_decimals`、`quantity_decimals`、`exit_reserve_numerator`、`exit_reserve_denominator`、`capabilities` 和 `mandate`。如已有经核对的账户费率，可提供 `fee_schedule`。策略中的金额、手数和保证金档位采用明确审定的原子精度。生成器拒绝精度与 Demo 规则不符的策略。
-
-`mode=diagnostic` 使用识别授权的预算和复核范围收集真实执行证据。`mode=economic` 使用经营授权并通过现有统计、资金、风险和退出资格门。每个 Demo 实例的一次启动只接受其中一类授权，完整模板也采用这一规则。两种模式均需独立运行授权、未来的经营终点和明确的处置截止。
-
-```sh
-/opt/mm/current/bin/mm-mkconfig.py --venue binance --symbol "$SYMBOL" \
-  --demo-policy "$DEMO_POLICY" --out "/var/lib/mm/$DEMO_INSTANCE" \
-  --server-uncertainty-ms "$DEMO_CLOCK_BOUND_MS" --exclusive-request-scopes
-```
-
-生成器读取 Demo `exchangeInfo`，生成合约的交易所字段和请求窗，以及用于单实例的恢复、WAL、公共学习与 Learner 配置。运行时校验生成的请求负载和恢复时序。公共学习从本实例的新时间原点开始，经营期限沿用审定的 Demo 授权。已有审定的完整执行配置也可通过 `--demo-execution-template` 首装。
-
-在目标 Linux 主机上，以可写入该空实例目录且具有正确文件组的服务账户运行生成器。Trader 状态在 `/var/lib/mm/<instance>`，Learner 状态在 `/var/lib/mm-learner/<instance>`，应使用从未运行过的实例目录。生成器离线校验最终配置并原子写入 `config.json`。完成后，按下节为该配置字节和当前发布二进制签署授权，将该实例的环境及凭证写入其独立文件。启动已授权的 Trader，首份 WAL 可读后启动对应的独立 watchdog。正常增险需要 watchdog 就绪和其他现有风险门通过。
-
-Demo 的回执、核账与恢复可用于验收执行链路。Demo 的成交、模型发布和经营报告只归属于 Demo。目标双核主机可先完成 Live Shadow 的观测和停机，再运行 Demo。
 
 ## 当前发布脚本与授权文件
 
@@ -116,9 +98,10 @@ v2 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录�
 - `schema` 必须为 `mm-real-adaptive-authorization-v1`，配置必须包含 `model_lifecycle`；`approved_by` 为真实批准者。
 - `approved_at`、`expires_at`: 带 UTC offset 的 ISO 8601 时间，启动时必须处于有效区间。
 - `config_sha256`、`binary_sha256`: 实际配置和当前 `exchange-connectors` 文件的 SHA-256，升级后重新批准。
+- `account_product_access_confirmed` 必须为布尔值 true，由批准者核对账户、所在地及产品准入后填写。
 - `scope`: 对象，且仅包含 `venue`、`environment`、`symbol`、`account`、`exit_policy`，全部与环境及配置一致。
 
-Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.disposal_cutoff_ns` 明确终端评价截止 `T_g`，两者为绝对纳秒且 `T ≤ T_g`。终端评价在截止切面保留剩余义务，实际保护发送继续按独立权限和请求时限执行。完整配置哈希绑定这两个时点、资本、损失、方向与退出政策。账户费率和权限由当前账户证据核验。Execution 不自动重启。Shadow 与 Learner 单元清除 Live 和 Demo 两组凭证。
+Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.disposal_cutoff_ns` 明确终端评价截止 `T_g`，两者为绝对纳秒且 `T ≤ T_g`。终端评价在截止切面保留剩余义务，实际保护发送继续按独立权限和请求时限执行。完整配置哈希绑定这两个时点、资本、损失、方向与退出政策。账户费率和权限由当前账户证据核验。Execution 不自动重启。Shadow 与 Learner 单元清除 Live API 凭证。
 
 ## 只读状态查询
 
@@ -200,6 +183,18 @@ Trader 与 Learner 全程并行，后者不持有交易发送权限。监控须�
 
 使用[分阶段放行](../docs/MATHEMATICAL_ACCEPTANCE.md#分阶段放行)记录实测负载、事件率、延迟分位、积压与资源占用。阶段回执绑定构建、模式、配置、模型和 WAL 水位。Real Identification 与 Real Operating 各自核对有效发送及处置授权，再启用对应阶段。文档中的 CPU 时间估算仅用于制定测量预算。
 
-目标机记录突发及持续输入率、峰值积压、最老未消费事实龄期、WAL 提交与保护发送尾延迟、积压回落时间以及长期 RSS 和磁盘占用。背压下先限速 Learner 和后台任务、完整消费有效事实。增险 Attempt 等待 Core WAL 异步持久回执并在发送前复验。纯撤单复用已持久化的准备记录，减仓保留发送前持久化。预持久化保护计划复用与过载合并仍待接通。BTCUSDT 参考特征的前瞻消融与资源占用待目标机取证。
+目标机记录突发及持续输入率、峰值积压、最老未消费事实龄期、WAL 提交与保护发送尾延迟、积压回落时间以及长期 RSS 和磁盘占用。背压下先限速 Learner 和后台任务、完整消费有效事实。增险 Attempt 等待 Core WAL 异步持久回执并在发送前复验。纯撤单复用已持久化的准备记录，减仓保留发送前持久化。预持久化保护计划复用与过载合并仍待接通。同基础资产参考市场特征的前瞻消融与资源占用待目标机取证。
 
 每次 Shadow 绑定干净源码 SHA、二进制与配置摘要、模型与控制快照身份、启动和结束水位。按同一连续窗口记录输入及消费速率、积压趋势、CPU/steal、RSS、磁盘、端到端延迟分位数、完成决策数及选出动作/Unknown/拒绝的比例、快照资格四项、Learner 发布耗时与发布年龄。核对发送计数为零。另行记录重启后安装的模型与快照、未决命令与学习水位。当前发布分支的东京持续运行、重启恢复和真实账户证据分别按冻结的运行身份登记，状态见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。现场证据按 [#238](https://github.com/highfreqymjz/binance-usdc-mm/issues/238) 跟踪，联合核代码进度见 [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96)。历史吞吐与当前未验收项见[实现状态](../docs/IMPLEMENTATION_STATUS.md#issue-跟踪)。
+
+
+### Live 实例配置
+
+在全新的实例目录中生成配置。此步骤执行公开规则和已签名的只读查询，完成后输出配置路径。启动服务另需绑定配置和二进制摘要的授权文件。
+
+```bash
+mm-mkconfig.py --venue binance --symbol "$SYMBOL" --out "$INSTANCE_DIR" \
+  --live-policy "$POLICY" --server-uncertainty-ms "$CLOCK_BOUND_MS" --exclusive-request-scopes
+```
+
+策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`quantity_decimals`、`fee_rounding_scale`、`exit_reserve_numerator` 和 `exit_reserve_denominator`。资金、期限、处置时限及经营或识别授权由账户负责人填写。生成器核对账户实际杠杆、逐仓和单向模式，读取账户费率和分档保证金。Trader 恢复时再核对账户、仓位和真实订单。更换交易对使用独立实例目录，并先完成原实例义务交接。

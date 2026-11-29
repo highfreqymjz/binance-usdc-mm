@@ -1202,8 +1202,6 @@ impl GroupCommitConfig {
 pub struct Report {
     pub environment: crate::Environment,
     pub deployment: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub demo_execution_mode: Option<&'static str>,
     /// Incomplete final Core records dropped on resume.
     pub repaired_tails: Vec<TornTail>,
     pub clean_shutdown: bool,
@@ -1319,9 +1317,6 @@ impl ConfigFile {
     }
     /// Shared fence for public and authenticated decision Shadow.
     pub fn validate_shadow_fence(&self) -> Result<()> {
-        if self.binding.environment != crate::Environment::Live {
-            return Err("Shadow requires the live market environment".into());
-        }
         if self.execution.is_some() || self.control_socket.is_some() {
             return Err("Decision Shadow requires no execution or control socket".into());
         }
@@ -1365,11 +1360,6 @@ impl ConfigFile {
             || (self.core.mandate.operating.is_none() && self.core.mandate.identification.is_none())
         {
             return Err("execution requires a primary sender, private evidence, a control socket, a runlog and an operating or identification mandate".into());
-        }
-        if self.binding.environment == crate::Environment::Demo
-            && self.core.mandate.operating.is_some() && self.core.mandate.identification.is_some()
-        {
-            return Err("Demo execution requires a single diagnostic or economic mandate".into());
         }
         Ok(())
     }
@@ -1619,6 +1609,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// A finite duration stops the service after the interval. None runs until stop_file appears.
 pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
     config.validate_execution_scope()?;
+    // Sibling deployments share the account/IP request scopes and may see the same
+    // available collateral. Keep the lock for the entire ordinary sender lifetime.
+    let instance = state_dir(&config).canonicalize().map_err(|error| error.to_string())?;
+    let root = instance.parent().ok_or("Live instance has no state root")?;
+    let sender_slot = std::fs::File::open(root).map_err(|error| error.to_string())?;
+    sender_slot.try_lock().map_err(|error| format!("cannot acquire the single Live sender slot: {error}"))?;
     run_claimed(config, resume, duration, None, false)
 }
 /// Run the no-send decision diagnostic with the configured evidence sources.
@@ -1672,7 +1668,7 @@ impl VenueIo {
                         timeout,
                         maximum_bytes,
                     )?,
-                    credentials: crate::auth::Credentials::from_env(binding.venue, binding.environment)?,
+                    credentials: crate::auth::Credentials::from_env(binding.venue)?,
                     probe: crate::driver::ClockProbe::system(),
                 })
             }),
@@ -1715,14 +1711,7 @@ pub fn exit_work_pending(state: &mm_core::engine::State, now_ns: u64) -> Result<
     {
         return Ok(true);
     }
-    let next = state
-        .commands
-        .keys()
-        .next_back()
-        .copied()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or("command id overflow")?;
+    let next = state.next_command_id()?;
     Ok(state
         .exit_plan(now_ns, next)?
         .is_some_and(|(_, plan)| !plan.commands.is_empty()))
@@ -2146,6 +2135,7 @@ pub(crate) fn run_stoppable(
         }
         let tx = tx.clone();
         let options = stream::Options {
+            reference_market: config.binding.contract.identity.reference_market.as_ref().map(|r| r.symbol.clone()),
             broker: broker.clone(),
             gate: Some(gate.clone()),
             venue: config.binding.venue,
@@ -3412,9 +3402,6 @@ pub(crate) fn run_stoppable(
         Ok(Report {
             environment: config.binding.environment,
             deployment: config.binding.deployment.clone(),
-            demo_execution_mode: (config.binding.environment == crate::Environment::Demo
-                && !decision_shadow && !config.execution.as_ref().is_some_and(|execution| execution.emergency_only))
-                .then(|| if config.core.mandate.operating.is_some() { "economic" } else { "diagnostic" }),
             repaired_tails,
             clean_shutdown,
             decision_shadow_no_send: decision_shadow,

@@ -1,4 +1,4 @@
-//! `MarketState::apply` (final design §14.2): the BTCUSDC public market
+//! `MarketState::apply` (final design §14.2): the traded instrument’s public market
 //! coordinates the Trader keeps from its authoritative facts — the analytic
 //! Hawkes memory of the aggressor stream, the baseline covariates, the touch
 //! and the coverage of all of them. Shared by every candidate of a decision;
@@ -102,10 +102,11 @@ impl MarketState {
         for feature in &law.features {
             match feature {
                 MarketFeature::Intercept => features.push(1.0),
+                MarketFeature::DisabledReference => features.push(0.0),
                 MarketFeature::ReferenceImbalance => match reference_imbalance {
                     Some(value) => features.push(value),
                     None => {
-                        self.degraded = Some("BTCUSDT reference ticker unavailable".into());
+                        self.degraded = Some("reference market ticker unavailable".into());
                         return Ok(None);
                     }
                 },

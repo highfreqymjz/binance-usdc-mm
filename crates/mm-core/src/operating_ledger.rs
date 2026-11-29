@@ -5,6 +5,22 @@ use crate::{
     input::Fact,
 };
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::io::{Read, Write};
+
+const BLOCK_BATCHES: usize = 32;
+const BLOCK_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BookingBlock {
+    last: u64,
+    bytes: u64,
+    sha256: String,
+    data: String,
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +63,8 @@ pub struct ObservedDrawdown {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingLedger {
+    #[serde(default, skip_serializing_if = "imbl::OrdMap::is_empty")]
+    sealed_bookings: imbl::OrdMap<u64, std::sync::Arc<BookingBlock>>,
     pub bookings: imbl::OrdMap<u64, BookingBatch>,
     pub first_unprojected_sequence: Option<u64>,
     pub closing: Option<crate::engine::OperatingOpening>,
@@ -60,6 +78,73 @@ pub struct OperatingLedger {
 }
 
 impl OperatingLedger {
+    // Seal an old prefix. Oversized individual batches stay intact in the hot map.
+    // They retain their original WAL sequence and do not change the deduplication ledger.
+    fn seal_prefix(&mut self) -> Result<()> {
+        if self.bookings.len() < 2 * BLOCK_BATCHES { return Ok(()); }
+        let previous = self.sealed_bookings.get_max().map(|(_, block)| block.last);
+        let mut rows = Vec::new();
+        let mut total = 0usize;
+        for (&sequence, batch) in self.bookings.range((previous.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                std::ops::Bound::Unbounded)).take(BLOCK_BATCHES) {
+            let count = batch.trades.len().saturating_add(batch.cash.len());
+            if count > 256 {
+                if rows.is_empty() { continue; }
+                break;
+            }
+            total = total.saturating_add(count);
+            if total > 512 { break; }
+            rows.push((sequence, batch));
+        }
+        if rows.is_empty() { return Ok(()); }
+        let raw = serde_json::to_vec(&rows).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > BLOCK_BYTES { return Ok(()); }
+        let mut writer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        writer.write_all(&raw).map_err(|e| e.to_string())?;
+        let data = STANDARD.encode(writer.finish().map_err(|e| e.to_string())?);
+        let first = rows[0].0;
+        let last = rows[rows.len() - 1].0;
+        let keys: Vec<_> = rows.into_iter().map(|(key, _)| key).collect();
+        self.sealed_bookings.insert(first, std::sync::Arc::new(BookingBlock {
+            last, bytes: raw.len() as u64, sha256: crate::journal::hex(&sha2::Sha256::digest(&raw)), data,
+        }));
+        for key in keys { self.bookings.remove(&key); }
+        Ok(())
+    }
+
+    pub fn visit_bookings(&self, mut visit: impl FnMut(u64, &BookingBatch) -> Result<()>) -> Result<()> {
+        let mut hot = self.bookings.iter().peekable();
+        let mut prior = None;
+        for (&first, block) in &self.sealed_bookings {
+            while hot.peek().is_some_and(|(key, _)| **key < first) {
+                let (&key, batch) = hot.next().expect("peeked");
+                visit(key, batch)?;
+            }
+            if block.bytes > BLOCK_BYTES || block.data.len() as u64 > BLOCK_BYTES * 2
+                || first > block.last || prior.is_some_and(|end| end >= first)
+                || hot.peek().is_some_and(|(key, _)| **key <= block.last) {
+                return Err("overlapping or oversized financial history block".into());
+            }
+            let wire = STANDARD.decode(&block.data).map_err(|e| e.to_string())?;
+            let mut decoder = flate2::bufread::ZlibDecoder::new(wire.as_slice());
+            let mut raw = Vec::new();
+            decoder.by_ref().take(block.bytes + 1).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+            if raw.len() as u64 != block.bytes || decoder.total_in() != wire.len() as u64
+                || crate::journal::hex(&sha2::Sha256::digest(&raw)) != block.sha256 {
+                return Err("financial history block content mismatch".into());
+            }
+            let rows: Vec<(u64, BookingBatch)> = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            if rows.len() > BLOCK_BATCHES || rows.first().map(|r| r.0) != Some(first)
+                || rows.last().map(|r| r.0) != Some(block.last) || rows.windows(2).any(|r| r[0].0 >= r[1].0) {
+                return Err("financial history block sequence mismatch".into());
+            }
+            for (key, batch) in rows { visit(key, &batch)?; }
+            prior = Some(block.last);
+        }
+        for (&key, batch) in hot { visit(key, batch)?; }
+        Ok(())
+    }
+
     /// Reconcile a closed period using only the retained bookings and boundaries.
     pub fn reconcile(&self, opening: &crate::engine::OperatingOpening) -> Result<(i128, i128)> {
         let closing = self.closing.as_ref().ok_or("operating close is missing")?;
@@ -70,22 +155,17 @@ impl OperatingLedger {
             .trading_cash_18
             .checked_sub(opening.trading_cash_18)
             .ok_or("operating cash difference overflow")?;
-        let recomputed = self
-            .bookings
-            .values()
-            .try_fold(0_i128, |total, batch| {
-                let total = batch.trades.iter().try_fold(total, |total, trade| {
-                    total
-                        .checked_add(trade.gross_cash_18)?
-                        .checked_sub(trade.fee_delta_18)
-                })?;
-                batch
-                    .cash
-                    .iter()
-                    .filter(|cash| !cash.capital)
-                    .try_fold(total, |total, cash| total.checked_add(cash.amount_18))
-            })
-            .ok_or("operating cash recomputation overflow")?;
+        let mut recomputed = 0_i128;
+        self.visit_bookings(|_, batch| {
+            for trade in &batch.trades {
+                recomputed = recomputed.checked_add(trade.gross_cash_18)
+                    .and_then(|total| total.checked_sub(trade.fee_delta_18)).ok_or("operating trade cash overflow")?;
+            }
+            for cash in batch.cash.iter().filter(|cash| !cash.capital) {
+                recomputed = recomputed.checked_add(cash.amount_18).ok_or("operating cash overflow")?;
+            }
+            Ok(())
+        })?;
         Ok((exact, recomputed))
     }
 
@@ -105,6 +185,10 @@ impl OperatingLedger {
         match collect() {
             Ok(batch) if !batch.trades.is_empty() || !batch.cash.is_empty() => {
                 self.bookings.insert(sequence, batch);
+                if self.bookings.len() % BLOCK_BATCHES == 0 {
+                    // Compression is optional. An encoding failure leaves the original prefix intact.
+                    let _ = self.seal_prefix();
+                }
             }
             Ok(_) => {}
             Err(_) => {

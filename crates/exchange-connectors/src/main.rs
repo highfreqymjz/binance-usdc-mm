@@ -16,7 +16,7 @@ use std::{
 struct Cli {
     #[arg(long, value_enum)]
     venue: Venue,
-    #[arg(long, value_enum, default_value = "demo")]
+    #[arg(long, value_enum)]
     environment: Environment,
     #[arg(long)]
     symbol: String,
@@ -550,7 +550,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 *end_time_ms,
             )?;
             let credentials = if private {
-                Some(Credentials::from_env(cli.venue, cli.environment)?)
+                Some(Credentials::from_env(cli.venue)?)
             } else {
                 None
             };
