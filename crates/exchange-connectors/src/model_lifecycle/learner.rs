@@ -791,6 +791,23 @@ struct TerminalDisposalObservation {
 }
 
 impl TerminalDisposalObservation {
+    /// Reconciled, capital-neutral cash change from the pre-end marked cut
+    /// through flat settlement, in ledger money atoms. The cut and the Mark
+    /// must both be recent enough to describe the terminal opening state.
+    fn realized_change(&self, maximum_age_ns: u64) -> Option<i128> {
+        if self.interrupted || self.opening_cut_ns >= self.operating_end_ns
+            || self.operating_end_ns.checked_sub(self.opening_mark_receive_ns?)? > maximum_age_ns
+        {
+            return None;
+        }
+        let settled = self.execution_settled_ns?;
+        let reconciled = self.fees_reconciled_ns?;
+        if settled < self.operating_end_ns || reconciled < settled {
+            return None;
+        }
+        self.closing_trading_cash_atoms?.checked_sub(self.opening_wealth_atoms?)
+    }
+
     fn observe(observation: &mut Option<Self>, before: &State, after: &State, event: &Event) {
         let Some(end) = after.config.mandate.expires_ns else {
             return;
@@ -2713,6 +2730,7 @@ struct Status<'a> {
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
     inventory_exits: &'a InventoryExitStatistics,
     terminal_disposal: Option<&'a TerminalDisposalObservation>,
+    terminal_disposal_realized_change_atoms: Option<i128>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
     last_refusal: Option<&'a str>,
@@ -3159,6 +3177,10 @@ pub fn serve(config: &ConfigFile, poll: Duration) -> Result<()> {
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
                 inventory_exits: &current.inventory_exits,
                 terminal_disposal: current.terminal_disposal.as_ref(),
+                terminal_disposal_realized_change_atoms: current.terminal_disposal.as_ref()
+                    .and_then(|observation| observation.realized_change(
+                        config.core.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?,
+                    )),
                 published_model: current.published.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: current.published.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
                 last_refusal: current.last_refusal.as_deref(),
