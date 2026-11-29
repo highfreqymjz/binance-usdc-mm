@@ -29,7 +29,7 @@ pub struct OrderBelief {
     /// still pending or unknown is reachable exposure, not a resting quote).
     pub resting: bool,
     /// First local confirmation of this resting generation.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub confirmed_resting_since_ns: Option<u64>,
     /// A cancel or amendment of this order is unresolved.
     pub command_pending: bool,

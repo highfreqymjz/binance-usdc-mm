@@ -124,8 +124,7 @@ struct Origin {
 struct PendingLabel {
     origin: Origin,
     key: FillCellKey,
-    #[serde(default)]
-    conditional_index: Option<usize>,
+    conditional_index: usize,
     trade: PublicTrade,
     mark_move_ticks: Option<i64>,
     price_match: bool,
@@ -135,14 +134,8 @@ struct PendingLabel {
 
 impl PendingLabel {
     fn prediction(&self) -> Option<&ConditionalFillForecast> {
-        if let Some(index) = self.conditional_index {
-            return self.origin.forecast.conditional.get(index).filter(|row| row.key == self.key);
-        }
-        // Older evidence has no quantity-branch identity. A unique matching
-        // row remains identifiable. Ambiguous rows retain their real label.
-        let mut matching = self.origin.forecast.conditional.iter().filter(|row| row.key == self.key);
-        let row = matching.next()?;
-        matching.next().is_none().then_some(row)
+        self.origin.forecast.conditional.get(self.conditional_index)
+            .filter(|row| row.key == self.key)
     }
 }
 
@@ -238,9 +231,7 @@ pub(super) struct FillLearning {
     pub(super) interrupted_exposures: u64,
     pub(super) settled_labels: u64,
     pub(super) censored_labels: u64,
-    #[serde(default)]
     pub(super) diagnostic_exposures_evicted: u64,
-    #[serde(default)]
     pub(super) labels_untracked_at_capacity: u64,
 }
 
@@ -493,7 +484,7 @@ impl FillLearning {
                         PendingLabel {
                             origin: origin.clone(),
                             key: cell.key,
-                            conditional_index: Some(conditional_index),
+                            conditional_index,
                             trade: trade.clone(),
                             mark_move_ticks,
                             price_match,
@@ -760,12 +751,33 @@ fn settle(
     Some(Some(outcome))
 }
 
+// Historical scalar sums remain diagnostic evidence. A missing enclosure
+// retains the full supported Mark sum until new prospectively scored evidence
+// supplies an outward-rounded accumulator.
+fn merged_mark_bounds(
+    left: Option<Interval>, left_marks: u64, right: Option<Interval>, right_marks: u64,
+) -> Option<Interval> {
+    let left = left.or((left_marks == 0).then_some(Interval::point(0.0)))?;
+    let right = right.or((right_marks == 0).then_some(Interval::point(0.0)))?;
+    left.add(right).ok()
+}
+
+fn supported_mark_sum(bounds: Option<Interval>, marks: u64, support: Interval) -> mm_core::Result<Interval> {
+    let supported = support.mul(count_interval(marks))?;
+    match bounds {
+        Some(bounds) => bounds.clamp(supported.lower, supported.upper),
+        None => Ok(supported),
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct OutcomeStatistics {
     exact: u64,
     possible: u64,
     marks: u64,
     mark_sum: f64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    mark_sum_bounds: Option<Interval>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -773,6 +785,8 @@ struct RightCensoredQuantity {
     samples: u64,
     marks: u64,
     mark_sum: f64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    mark_sum_bounds: Option<Interval>,
 }
 
 // IEEE exponent buckets bound storage independently of label history. Each
@@ -862,13 +876,9 @@ struct SufficientStatistics {
     structural_hazard_upper_sum: f64,
     structural_hazard_samples: u64,
     structural_positive: u64,
-    #[serde(default)]
     structural_unknown: u64,
-    #[serde(default)]
     service_checks: BTreeMap<u16, ServiceCheck>,
-    #[serde(default)]
     service_tail_checks: BTreeMap<i64, ServiceCheck>,
-    #[serde(default)]
     structural_hazard_buckets: BTreeMap<u16, HazardBucket>,
 }
 
@@ -911,6 +921,8 @@ impl SufficientStatistics {
             if let Some(target) = outcomes.get_mut(expanded_index) {
                 target.exact += statistics.exact;
                 target.possible += statistics.possible;
+                target.mark_sum_bounds = merged_mark_bounds(target.mark_sum_bounds, target.marks,
+                    statistics.mark_sum_bounds, statistics.marks);
                 target.marks += statistics.marks;
                 target.mark_sum += statistics.mark_sum;
             }
@@ -973,6 +985,8 @@ impl SufficientStatistics {
                 statistics.exact += 1;
                 statistics.possible += 1;
                 if let Some(mark) = outcome.mark_move_ticks {
+                    statistics.mark_sum_bounds = merged_mark_bounds(statistics.mark_sum_bounds, statistics.marks,
+                        Some(Interval::point(mark)), 1);
                     statistics.marks += 1;
                     statistics.mark_sum += mark;
                 }
@@ -982,6 +996,8 @@ impl SufficientStatistics {
                 let censored = self.right_censored_quantities.entry(order_lots).or_default();
                 censored.samples += 1;
                 if let Some(mark) = outcome.mark_move_ticks {
+                    censored.mark_sum_bounds = merged_mark_bounds(censored.mark_sum_bounds, censored.marks,
+                        Some(Interval::point(mark)), 1);
                     censored.marks += 1;
                     censored.mark_sum += mark;
                 }
@@ -1151,26 +1167,42 @@ impl SufficientStatistics {
         Interval::new(lower.next_down(), upper.next_up()).ok()
     }
 
-    fn bounds(&self, key: FillCellKey, lots: usize, support: Interval, frozen_training_samples: Option<u64>) -> mm_core::Result<(Interval, Interval)> {
-        let (lower, upper) = key.quantity_bands()[lots];
-        let statistics = &self.outcomes[lots];
-        let censored_in_band = self.right_censored_quantities.iter()
-            .filter(|(quantity, _)| lower <= **quantity && **quantity <= upper && **quantity < key.maximum_lots())
-            .map(|(_, censored)| censored)
-            .fold(RightCensoredQuantity::default(), |mut total, censored| {
-                total.samples += censored.samples;
-                total.marks += censored.marks;
-                total.mark_sum += censored.mark_sum;
-                total
-            });
-        let censored_from_lower_bands: u64 = self.right_censored_quantities.iter()
-            .filter(|(quantity, _)| **quantity < lower && **quantity < key.maximum_lots())
-            .map(|(_, censored)| censored.samples)
-            .sum();
+    fn bounds(
+        &self, key: FillCellKey, bands: &[(i64, i64)], support: Interval,
+        frozen_training_samples: Option<u64>,
+    ) -> mm_core::Result<Vec<(Interval, Interval)>> {
+        if self.outcomes.len() != bands.len() {
+            return Err("fill statistics do not cover the quantity bands".into());
+        }
+        let mut censored = self.right_censored_quantities.range(..key.maximum_lots()).peekable();
+        let mut censored_from_lower_bands = 0;
+        let mut bounds = Vec::with_capacity(bands.len());
+        for (&(_, upper), statistics) in bands.iter().zip(&self.outcomes) {
+            let mut in_band = RightCensoredQuantity::default();
+            while let Some((_, source)) = censored.next_if(|entry| *entry.0 <= upper) {
+                in_band.samples += source.samples;
+                in_band.mark_sum_bounds = merged_mark_bounds(
+                    in_band.mark_sum_bounds, in_band.marks, source.mark_sum_bounds, source.marks,
+                );
+                in_band.marks += source.marks;
+            }
+            bounds.push(self.band_bounds(
+                statistics, &in_band, censored_from_lower_bands, support, frozen_training_samples,
+            )?);
+            censored_from_lower_bands += in_band.samples;
+        }
+        Ok(bounds)
+    }
+
+    fn band_bounds(
+        &self, statistics: &OutcomeStatistics, censored_in_band: &RightCensoredQuantity,
+        censored_from_lower_bands: u64, support: Interval, frozen_training_samples: Option<u64>,
+    ) -> mm_core::Result<(Interval, Interval)> {
         let exact = statistics.exact.saturating_sub(censored_in_band.samples);
         let possible = statistics.possible.saturating_add(censored_from_lower_bands);
         let marks = statistics.marks.saturating_sub(censored_in_band.marks);
-        let mark_sum = statistics.mark_sum - censored_in_band.mark_sum;
+        let mark_sum = supported_mark_sum(statistics.mark_sum_bounds, statistics.marks, support)?
+            .sub(supported_mark_sum(censored_in_band.mark_sum_bounds, censored_in_band.marks, support)?)?;
         let n = count_interval(self.samples);
         let radius = self.calibration_radius(self.samples, frozen_training_samples);
         let probability = count_probability(exact, possible, self.samples, radius)?;
@@ -1182,9 +1214,8 @@ impl SufficientStatistics {
                 .ok_or("Mark observations exceed possible outcomes")?;
             // An unobserved product can be zero (a different fill amount)
             // or the Mark move at the corresponding fill amount.
-            let sum = Interval::point(mark_sum)
-                .add(product_support.mul(count_interval(missing))?)?;
-            let spread = product_support.width() * radius;
+            let sum = mark_sum.add(product_support.mul(count_interval(missing))?)?;
+            let spread = (product_support.width().next_up() * radius).next_up();
             let numerator = sum.div_positive(n)?.add(Interval::new(-spread, spread)?)?;
             numerator.div_positive(probability)?.clamp(support.lower, support.upper)?
         };
@@ -1271,12 +1302,16 @@ impl SufficientStatistics {
         for (target, source) in self.outcomes.iter_mut().zip(&other.outcomes) {
             target.exact += source.exact;
             target.possible += source.possible;
+            target.mark_sum_bounds = merged_mark_bounds(target.mark_sum_bounds, target.marks,
+                source.mark_sum_bounds, source.marks);
             target.marks += source.marks;
             target.mark_sum += source.mark_sum;
         }
         for (&quantity, source) in &other.right_censored_quantities {
             let target = self.right_censored_quantities.entry(quantity).or_default();
             target.samples += source.samples;
+            target.mark_sum_bounds = merged_mark_bounds(target.mark_sum_bounds, target.marks,
+                source.mark_sum_bounds, source.marks);
             target.marks += source.marks;
             target.mark_sum += source.mark_sum;
         }
@@ -1286,13 +1321,11 @@ impl SufficientStatistics {
 #[derive(Serialize, Deserialize)]
 struct CalibrationTrack {
     key: FillCellKey,
-    #[serde(default)]
     shared_service: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     conditional_context: Option<FillContext>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     frozen_service_rate: Option<Interval>,
-    #[serde(default)]
     service_fit_samples: u64,
     regime: u64,
     mark_support: Interval,
@@ -1416,10 +1449,13 @@ impl CalibrationTrack {
         if scored.joint_squared_error > scored.zero_joint_squared_error {
             return None;
         }
-        let mut outcomes = Vec::with_capacity(training.outcomes.len());
-        for (band, (lower, upper)) in self.key.quantity_bands().into_iter().enumerate() {
-            let (probability, mark) = training.bounds(self.key, band, self.mark_support, None).ok()?;
-            let (observed, observed_mark) = scored.bounds(self.key, band, self.mark_support, frozen_training_samples).ok()?;
+        let bands = self.key.quantity_bands();
+        let trained = training.bounds(self.key, &bands, self.mark_support, None).ok()?;
+        let scored_bounds = scored.bounds(self.key, &bands, self.mark_support, frozen_training_samples).ok()?;
+        let mut outcomes = Vec::with_capacity(bands.len());
+        for (((lower, upper), (probability, mark)), (observed, observed_mark)) in
+            bands.into_iter().zip(trained).zip(scored_bounds)
+        {
             if probability.lower > observed.upper || observed.lower > probability.upper
                 || mark.lower > observed_mark.upper || observed_mark.lower > mark.upper
             {

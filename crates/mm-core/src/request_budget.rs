@@ -108,9 +108,7 @@ impl Default for ThrottlePolicy {
 const MAXIMUM_THROTTLE_DOUBLINGS: u32 = 32;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestBudget {
-    #[serde(default)]
     pub token_buckets: BTreeMap<String, TokenBucket>,
-    #[serde(default)]
     pub token_states: BTreeMap<String, TokenState>,
     pub version: u64,
     pub last_serial: u64,
@@ -121,10 +119,8 @@ pub struct RequestBudget {
     pub latest_server_lower_ms: u64,
     pub blocked_until_ms: u64,
     /// Cooldown of a rate limit without `Retry-After` (`ThrottlePolicy`).
-    #[serde(default)]
     pub throttle: ThrottlePolicy,
     /// Rate-limited responses since the last successful one after a cooldown.
-    #[serde(default)]
     pub throttle_streak: u32,
     #[serde(skip_deserializing)]
     pub ready: bool,

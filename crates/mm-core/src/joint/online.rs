@@ -30,12 +30,9 @@ pub struct ProjectedNaturalGradient {
     pub information_factors: Vec<Vec<f64>>,
     /// Dirichlet sufficient masses for the mark categories, including the
     /// geometric tail as the final category for each channel.
-    #[serde(default)]
     pub mark_category_mass: Vec<Vec<f64>>,
     /// Beta sufficient masses for the geometric-tail success probability.
-    #[serde(default)]
     pub mark_tail_success_mass: Vec<f64>,
-    #[serde(default)]
     pub mark_tail_failure_mass: Vec<f64>,
 }
 impl ProjectedNaturalGradient {
@@ -313,7 +310,6 @@ pub struct ChannelStats {
     /// Σ ln λ_c at this channel's events (left limits).
     pub log_intensity: f64,
     /// Σ ln f_c(mark | pre-event state) for supported events.
-    #[serde(default)]
     pub log_mark_probability: f64,
     /// ∫ λ_c dt over the covered intervals.
     pub compensator: f64,
@@ -370,28 +366,23 @@ pub struct OnlineStats {
     /// previous time, with no exposure.
     pub reordered: u64,
     /// Live Hawkes state required to continue the covered interval after restart.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub memory: Option<Memory>,
     /// Baseline features in force, including the intercept.
-    #[serde(default)]
     pub features: Vec<f64>,
     /// Predictable rates before the first change at the current time.
-    #[serde(default)]
     pub left_rates: Vec<f64>,
     /// Events at the initial boundary seed memory without contributing a score.
-    #[serde(default)]
     pub at_initial_boundary: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub estimator: Option<ProjectedNaturalGradient>,
     /// Log multiplicity correction for unordered marks sharing one observed
     /// endpoint. The correction is accumulated incrementally so separately
     /// delivered records at the same endpoint have the same batch law.
-    #[serde(default)]
     pub unordered_batch_log_factorial: f64,
     /// Endpoint and per-channel mark multiplicities for the open batch.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub batch_time: Option<f64>,
-    #[serde(default)]
     pub batch_marks: Vec<Vec<(i64, u64)>>,
     /// Present for the covered count observation contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -478,9 +469,7 @@ struct LearningInterval {
     start_memory: Memory,
     features: Vec<f64>,
     counts: Vec<u64>,
-    #[serde(default)]
     mark_counts: Vec<Vec<u64>>,
-    #[serde(default)]
     tail_excess: Vec<u64>,
 }
 impl OnlineFilter {

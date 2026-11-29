@@ -189,10 +189,8 @@ pub struct FillCell {
     pub key: FillCellKey,
     /// Shared structural service correction. Conditional price and Mark
     /// estimates are consumed only from a separately qualified local cell.
-    #[serde(default)]
     pub shared_service: bool,
     /// Prospectively covered dyadic feature cells of the shared service law.
-    #[serde(default)]
     pub service_feature_cells: [Vec<u16>; 6],
     /// Indexed by the cell's quantity bands. The zero band includes unmatched prices.
     pub outcomes: Vec<FillOutcome>,
@@ -226,6 +224,7 @@ impl FillCell {
     pub(super) fn outcomes_with_service_for_bands(
         &self,
         structural_tails: &[Interval],
+        physical_tails: &[Interval],
         service_rate: Option<Interval>,
         quantity_cell_mass: f64,
         maximum_lots: i64,
@@ -238,6 +237,7 @@ impl FillCell {
         let count = bands.len();
         if bands.last().map(|band| band.1) != Some(maximum_lots)
             || structural_tails.len() != count.saturating_sub(1)
+            || physical_tails.len() != structural_tails.len()
         {
             return None;
         }
@@ -264,11 +264,15 @@ impl FillCell {
             else { on_quantity_row(self.price_match)? };
         let mut tails = Vec::with_capacity(count + 1);
         tails.push(Interval::point(1.0));
-        for &tail in structural_tails {
+        for (&tail, &physical) in structural_tails.iter().zip(physical_tails) {
             let calibrated = match service_rate.or(self.fill_rate_log_multiplier) {
                 Some(rate) => calibrate_hazard_tail(tail, rate).ok()?,
                 None => tail,
             };
+            // Calibration changes effective FIFO service, while a fill of k
+            // lots still requires at least k lots of public traded volume.
+            // A contradictory calibration has no qualified projection.
+            let calibrated = calibrated.clamp(0.0, physical.upper).ok()?;
             tails.push(intersection_probability(calibrated, price).ok()?);
         }
         tails.push(Interval::point(0.0));
@@ -392,14 +396,14 @@ impl FillCell {
         }) {
             return Err("invalid structural fill-rate correction".into());
         }
-        let mark_support = self.outcomes.iter().fold(Interval::point(0.0), |support, outcome| {
-            support.hull(outcome.mark_move_ticks)
-        });
-        if self.outcomes_with_service_for_bands(
-            &self.fill_tails, self.fill_rate_log_multiplier, 1.0, self.key.maximum_lots(), mark_support,
-            &quantity_bands,
-        ).is_none() {
-            return Err("conditional fill tails and quantity atoms are inconsistent".into());
+        // These are empirical tails. Check the feasible suffix mass against
+        // the empirical atoms directly, without calibrating them a second time.
+        let mut suffix = Interval::point(0.0);
+        for (index, outcome) in self.outcomes.iter().enumerate().rev() {
+            let required = index.checked_sub(1).map_or(Interval::point(1.0), |tail| self.fill_tails[tail]);
+            suffix = suffix.add(outcome.probability)?
+                .clamp(required.lower, required.upper)
+                .map_err(|_| "conditional fill tails and quantity atoms are inconsistent".to_string())?;
         }
         Ok(())
     }
@@ -485,7 +489,7 @@ impl FillMoments {
 pub struct ConditionalFillForecast {
     pub key: FillCellKey,
     /// Public quantity branch fixed at the forecast cut.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub trade_lot_support: Option<(i64, Option<i64>)>,
     pub moments: FillMoments,
     /// Uncalibrated FIFO service tails for this public-arrival row, aligned

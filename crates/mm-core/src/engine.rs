@@ -223,7 +223,7 @@ pub struct Intent {
     pub receipt: Option<Receipt>,
     pub request_serial: Option<u64>,
     pub previous_price: Option<i64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub economic_cancel_filled: Option<i64>,
 }
 fn required_attempted_ns<'de, D: serde::Deserializer<'de>>(
@@ -925,7 +925,6 @@ pub struct State {
     #[serde(deserialize_with = "required_option")]
     pub protective_cancel_ttl_ns: Option<u64>,
     /// Model epochs installed on this journal (`InstallModel`).
-    #[serde(default)]
     pub model_epoch: u64,
     pub safety: crate::safety::Safety,
     /// The venue sweep of the current stop (final design §13.2: freeze new
@@ -956,7 +955,7 @@ pub struct State {
     pub last_public_trade: Option<crate::facts::PublicTrade>,
     #[serde(deserialize_with = "required_option")]
     pub last_ticker: Option<crate::facts::Ticker>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub last_reference_ticker: Option<crate::facts::Ticker>,
     /// The ledger position agreed with a complete account snapshot and no
     /// trip, timeout, restart or rule change has cast doubt on it since.
@@ -2807,6 +2806,11 @@ impl State {
     /// Tie the next published settlement to the current official forecast.
     /// The schedule encloses the cash over the whole certified mark domain.
     pub fn check_inventory_funding(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        let history = self.funding_history.as_ref()
+            .ok_or("Unknown: Funding history evidence unavailable")?;
+        if !history.complete {
+            return Err("Unknown: Funding history evidence is incomplete".into());
+        }
         let forecast = self.funding_forecast.as_ref().ok_or("Unknown: Funding forecast unavailable")?;
         let until = forecast.next_funding_ms.checked_sub(forecast.event_ms)
             .and_then(|duration| duration.checked_mul(1_000_000))
@@ -7881,7 +7885,6 @@ pub enum Work {
     },
     Emergency {
         plan: Plan,
-        #[serde(default)]
         exit: SafeExit,
     },
     /// Durable protection resumed after pending commands have resolved.

@@ -307,6 +307,67 @@ impl InventoryReviewKernel {
         rate.validate()?;
         Ok(InventoryState::waiting(lots, rate, disposal))
     }
+
+    /// Keep a single confirmed order through the same public review used
+    /// to value its command alternatives.
+    pub(crate) fn keeping_state(
+        &self, input: &KernelInput<'_>, continuation: &super::snapshot::LocalContinuation,
+        fee_rounding_scale: u8, lattice: &std::ops::RangeInclusive<i64>,
+        disposal: ValueVector, work: &mut usize,
+    ) -> Result<InventoryState> {
+        let [order] = input.orders.as_slice() else {
+            return Err("Unknown: Keep review requires one confirmed resting order".into());
+        };
+        let RestingAge::Confirmed(age) = order.resting_age else {
+            return Err("Unknown: Keep review lacks a confirmed resting clock".into());
+        };
+        if !matches!(order.side, -1 | 1) || order.remaining_lots <= 0 || fee_rounding_scale > 18
+            || input.requests != 0.0 || input.funding_at_horizon.is_some()
+        {
+            return Err("invalid Keep review economics".into());
+        }
+        let gross = input.inventory_lots.unsigned_abs().checked_add(order.remaining_lots.unsigned_abs())
+            .ok_or("Keep review gross exposure overflow")?;
+        if gross > u64::from(continuation.maximum_gross_lots) {
+            return Err("Unknown: Keep review outside the certified gross domain".into());
+        }
+        let seconds_to_end = continuation.operating_end_ns.checked_sub(input.now_ns)
+            .ok_or("Unknown: Keep review is past the operating endpoint")? as f64 / 1e9;
+        let fee_quantum = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
+        let rows = evaluate(input)?;
+        *work = work.checked_sub(rows.len()).ok_or("inventory solver budget exhausted")?;
+        let rows = rows.into_iter().filter(|row| row.probability.upper > 0.0).map(|row| {
+            let filled = fill_total_bounds(&input.orders, &row.fills, row.service_lots_upper)?;
+            let signed_fill_lots = if order.side > 0 { filled } else { (-filled.1, -filled.0) };
+            let remaining = Interval::point(seconds_to_end).sub(row.time_support_seconds)?;
+            if remaining.lower < 0.0 || remaining.upper > continuation.maximum_remaining_seconds {
+                return Err("Unknown: Keep successor time outside continuation evidence".into());
+            }
+            let elapsed_ns = row.time_support_seconds.scale(1e9)?;
+            let youngest = age.checked_add(elapsed_ns.lower.floor() as u64)
+                .ok_or("Keep review resting age overflow")?;
+            let oldest = age.checked_add(elapsed_ns.upper.ceil() as u64)
+                .ok_or("Keep review resting age overflow")?;
+            let (residual, _) = continuation.resting_order_value_at_ages(
+                order, order.remaining_lots - filled.1, order.remaining_lots - filled.0,
+                remaining, youngest..=oldest,
+            )?;
+            let mut reward = row.reward;
+            let fee_slack = Interval::point(filled.1 as f64).scale(fee_quantum)?.upper;
+            reward.profit = reward.profit.add(Interval::new(-fee_slack, fee_slack)?)?;
+            Ok(InventoryReviewRow {
+                probability: row.probability,
+                outcomes: vec![InventoryReviewOutcome {
+                    probability: Interval::point(1.0),
+                    signed_fill_lots,
+                    reward: reward.add(&residual)?,
+                }],
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        InventoryState::from_review(
+            input.inventory_lots, lattice, &rows, self.reviews_per_second, disposal, work,
+        )
+    }
 }
 
 /// Build a common public-review cycle for one passive command and the
@@ -383,10 +444,16 @@ pub(crate) fn command_inventory_state(
         let elapsed = row.time_support_seconds;
         let operating_remaining = continuation.operating_end_ns.checked_sub(input.now_ns)
             .ok_or("Unknown: reference command is past the operating endpoint")? as f64 / 1e9;
-        let remaining = Interval::point(operating_remaining).sub(row.time_support_seconds)?;
-        if remaining.lower < 0.0 || remaining.upper > continuation.maximum_remaining_seconds {
+        if operating_remaining > continuation.maximum_remaining_seconds
+            || row.time_support_seconds.lower < 0.0
+            || row.time_support_seconds.upper > operating_remaining
+        {
             return Err("Unknown: command successor time outside continuation evidence".into());
         }
+        // Both operands are covered before intersecting the outward-rounded
+        // subtraction with the physical remaining-time domain.
+        let remaining = Interval::point(operating_remaining).sub(row.time_support_seconds)?
+            .clamp(0.0, operating_remaining)?;
         let capital_seconds = capital.mul(elapsed)?.max(Interval::point(0.0));
         let outcomes = cell.outcomes().map(|(probability, effect)| {
             let (minimum, maximum, price, continuation_value) = match effect {
@@ -422,9 +489,23 @@ pub(crate) fn command_inventory_state(
                 }
                 CommandEffect::OldGenerationTerminated => (0, 0, all_prices, ValueVector::zero()),
                 CommandEffect::Outstanding | CommandEffect::Unresolved => {
-                    // A whole-path value bound does not identify the review
-                    // cut's inventory successor or its one-cycle reward.
-                    return Err("Unknown: unresolved command lacks a joint review successor".into());
+                    if input.orders.len() != usize::from(previous.is_some()) {
+                        return Err("Unknown: unresolved command lacks a multi-order joint review successor".into());
+                    }
+                    // The old and requested generations share one cumulative
+                    // fill count, so the obligations are alternatives.
+                    let maximum = order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots));
+                    let absolute_exposure = input.inventory_lots.unsigned_abs()
+                        .checked_add(maximum.unsigned_abs()).ok_or("unresolved command exposure overflow")?;
+                    if maximum <= 0 || absolute_exposure > u64::from(continuation.maximum_gross_lots) {
+                        return Err("Unknown: unresolved command outside the certified gross domain".into());
+                    }
+                    let mut reward = continuation.unresolved_command_review_reward(
+                        matches!(effect, CommandEffect::Outstanding), Interval::point(operating_remaining),
+                    )?;
+                    reward.resources[REQUESTS] = reward.resources[REQUESTS].add(Interval::point(input.requests))?;
+                    let signed_fill_lots = if order.side > 0 { (0, maximum) } else { (-maximum, 0) };
+                    return Ok(InventoryReviewOutcome { probability, signed_fill_lots, reward });
                 }
                 CommandEffect::SettledFill(fill) => {
                     let fill_order = if fill.shape.amended_generation {
@@ -684,8 +765,17 @@ impl Evaluator {
                             let tails = shared_service_tails(
                                 &mut self.service_tails, key, marks, bands,
                             )?;
+                            // Ahead volume can disappear through cancellation.
+                            // Total traded volume remains a necessary condition
+                            // for filling the quote, irrespective of that motion.
+                            let physical_key = ServiceTailKey::new(channel, cell.quantity_support,
+                                cell.probability.lower, Interval::point(0.0), Interval::point(1.0));
+                            let physical_tails = shared_service_tails(
+                                &mut self.service_tails, physical_key, marks, bands,
+                            )?;
                             evidence.outcomes_with_service_for_bands(
-                                &tails, service_rate, cell.probability.lower, maximum, mark_support, bands,
+                                &tails, &physical_tails, service_rate, cell.probability.lower,
+                                maximum, mark_support, bands,
                             )
                                 .map(|outcomes| (*order, outcomes))
                         } else {

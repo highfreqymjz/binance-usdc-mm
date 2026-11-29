@@ -4,7 +4,7 @@
 use super::execution::OrderBelief;
 use super::fill::{ConditionalFillForecast, FillContext, FillMoments, OrderForecast};
 use super::interval::Interval;
-use super::inventory::InventoryState;
+use super::inventory::{InventoryQuery, InventoryState, InventoryValues, ReferenceQuote};
 use super::kernel::{self, CommandTransition, KernelInput, KernelOrder, RestingAge};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
@@ -769,6 +769,88 @@ pub(crate) fn inventory_reference_rows(
         }
     }
     Ok((waiting, alternatives))
+}
+
+/// Evaluate the command needed to move one confirmed working order toward
+/// the inventory target. The comparison stays on the Learner's cut.
+pub(crate) fn working_transition(
+    inputs: &ControlInputs<'_>, model: &Model, continuation: &LocalContinuation,
+    constraints: &super::reward::OperatingConstraints, lattice: &std::ops::RangeInclusive<i64>,
+    values: &InventoryValues, target: Option<&ReferenceQuote>, horizon: f64, remaining: Interval,
+    disposal: &ValueVector, review: &mut kernel::InventoryReviewKernel, work: &mut usize,
+    legal: impl Fn(&Plan) -> Result<()>,
+) -> Result<Option<(Candidate, Interval)>> {
+    if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty() || inputs.request_headroom == 0
+        || inputs.funding.is_some_and(|(seconds, _)| seconds <= horizon)
+    {
+        return Ok(None);
+    }
+    let mut live = inputs.orders.iter().filter(|order| order.remaining_lots > 0);
+    let Some(order) = live.next() else { return Ok(None); };
+    if live.next().is_some() || !order.resting || order.command_pending {
+        return Ok(None);
+    }
+    let key = OrderKey { id: order.order_id, generation: order.generation };
+    let (kind, action, risk_increasing) = match target {
+        Some(quote) if quote.side == order.side => {
+            if !inputs.amend_allowed || (quote.price_ticks == order.price_ticks && quote.lots == order.remaining_lots) {
+                return Ok(None);
+            }
+            let total_lots = order.filled_lots.checked_add(quote.lots).ok_or("amend total overflow")?;
+            let new_generation = order.generation.checked_add(1).ok_or("amend generation overflow")?;
+            (
+                CandidateKind::Amend { order_id: key.id, price_ticks: quote.price_ticks, total_lots },
+                Action::Amend { key, new_generation, price: quote.price_ticks, total_lots },
+                true,
+            )
+        }
+        _ if inputs.cancel_allowed => (CandidateKind::Cancel { order_id: key.id }, Action::Cancel { key }, false),
+        _ => return Ok(None),
+    };
+    let candidate = Candidate {
+        label: if risk_increasing { "published-amend".into() } else { "published-cancel".into() },
+        kind, risk_increasing, requests: 1,
+        plan: Plan { commands: vec![Command { id: inputs.next_command_id, after_ack: Vec::new(), action }] },
+    };
+    if legal(&candidate.plan).is_err() {
+        return Ok(None);
+    }
+    let transition = command_transition(inputs, &candidate)?;
+    let fee_rounding_scale = inputs.contract.fee_schedule.as_ref()
+        .filter(|fees| fees.usable_at(inputs.now_ns / 1_000_000))
+        .ok_or("Unknown: working transition lacks a current fee schedule")?.rounding_scale;
+    let probe = KernelInput {
+        now_ns: inputs.now_ns,
+        mark_support_ticks: Interval::new(model.support.minimum_mark_ticks as f64, model.support.maximum_mark_ticks as f64)?,
+        law: &model.market, execution: &model.execution,
+        memory_h: &inputs.memory_h, memory_error_by_decay: &inputs.memory_error_by_decay,
+        features: &inputs.features, inventory_lots: inputs.inventory_lots, touch: inputs.touch.clone(),
+        orders: resting_orders(inputs)?, horizon_seconds: horizon, funding_at_horizon: None,
+        money_per_lot_tick: inputs.money_per_lot_tick, maker_fee_rate: inputs.maker_fee_rate,
+        mark_variance_ticks2_per_second: continuation.mark_variance_ticks2_per_second,
+        capital_money: inputs.capital_money, requests: 0.0,
+    };
+    let keep = review.keeping_state(&probe, continuation, fee_rounding_scale, lattice, disposal.clone(), work)?;
+    let worst_price = probe.orders.iter().chain(transition.requested.iter())
+        .fold(model.support.maximum_mark_ticks, |worst, order| worst.max(order.price_ticks))
+        .checked_mul(inputs.tick_atoms).ok_or("working transition capital price overflow")?;
+    let gross = i64::from(continuation.maximum_gross_lots).checked_mul(inputs.lot_atoms)
+        .ok_or("working transition capital quantity overflow")?;
+    let capital = inputs.contract.required_margin(inputs.contract.notional(worst_price, gross)?)? as f64
+        / 10_f64.powi(i32::from(inputs.contract.money_decimals));
+    let command_probe = KernelInput { capital_money: capital.next_up(), requests: 1.0, ..probe };
+    let changed = kernel::command_inventory_state(
+        &command_probe, review, &transition, continuation, fee_rounding_scale, lattice, disposal.clone(), work,
+    )?;
+    let mut query = InventoryQuery::new(values);
+    let origin_lots = inputs.inventory_lots;
+    let mut score_at = |lots| {
+        *work = work.checked_sub(1).ok_or("inventory solver budget exhausted")?;
+        constraints.score(&query.evaluate((lots, lots), remaining)?)
+    };
+    let origin = score_at(origin_lots)?;
+    let advantage = changed.advantage_rate(&keep, origin, constraints, score_at)?;
+    Ok((advantage.lower > 0.0).then_some((candidate, advantage)))
 }
 
 fn post_candidate(side: i8, price: i64, lots: i64, order_id: u64, command_id: u64) -> Candidate {

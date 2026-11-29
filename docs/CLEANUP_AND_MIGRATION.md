@@ -82,3 +82,5 @@ Shadow 逐次诊断使用受保留预算约束的 `runlog`，旧 `decisions/` �
 2026 年 11 月 28 日本地晚间只读核对东京主机。b18 Shadow 与 Learner 仍运行 e82a98ac 发布，Learner 仍使用 `learner-evidence`。live-policy Shadow 运行 717750de 发布，所选发布为 7bed7dd9。实例目录约 12 GB，Learner 目录约 3.5 GB，发布目录约 495 MB。这些是目录总占用，逐文件可释放范围尚待核账与统计交接确认。
 
 现场退出条件包括核对每个活动进程的实际发布与状态目录，交接旧 Learner 的充分统计、待成熟标签及消费水位，验证当前格式的 Trader 与两个 Learner 跨重启续读，再释放符合回收条件的历史段和退役发布。当前源码的恢复、核账及长期留存验收继续登记为 NotVerified。
+
+使用当前只读观察脚本核对 live-policy Shadow 时，脚本确认实际运行 ELF 与所选发布不一致，结果为 `unverified`。该窗口尚未进入水位推进、模型资格及资源观测，需先完成发布与进程身份对齐。

@@ -393,9 +393,9 @@ struct PublicState {
     /// does not read it back from its own encoding (as a Core checkpoint
     /// carries it in its header), and a replay continued from a state
     /// without it refuses the next exclusive-window record.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     requests_ready: Option<[bool; 2]>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     wal_position: Option<mm_core::journal::ReadPosition>,
     /// Binds the candidates verified at this checkpoint to its physical cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]

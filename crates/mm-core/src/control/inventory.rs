@@ -201,7 +201,7 @@ impl InventoryState {
         })
     }
 
-    fn advantage_rate(
+    pub(super) fn advantage_rate(
         &self,
         incumbent: &Self,
         origin: Interval,

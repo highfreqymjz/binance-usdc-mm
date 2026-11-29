@@ -129,7 +129,7 @@ impl PublicEvent {
 pub struct PublicRun {
     pub start: f64,
     /// Last observed covariate at the left edge after trimming.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub start_covariates: Option<[f64; 2]>,
     /// Largest known pre-sort trade time before the retained receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,7 +161,6 @@ pub struct Assembler {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     public_start: Option<f64>,
     /// The ingress epoch of the newest accepted receipt of each source.
-    #[serde(default)]
     epoch_by_source: BTreeMap<String, u64>,
 }
 

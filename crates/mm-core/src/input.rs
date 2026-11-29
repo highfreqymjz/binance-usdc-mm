@@ -334,7 +334,6 @@ pub struct PublicCursor {
     pub gap: Option<PublicGap>,
     /// Exact recent native ids known to be missing. A wider gap cannot be
     /// certified from the retained identity window and needs external history.
-    #[serde(default)]
     pub missing_native_sequences: std::collections::BTreeSet<u64>,
     /// Persistent collections: Core copies its whole state for every
     /// transaction, and these two hold the identity window of every source.
@@ -343,7 +342,6 @@ pub struct PublicCursor {
     /// SHA-256 chain over every identity this cursor accepted, in order:
     /// `H(previous || event id || 0 || payload hash)`. It names the window
     /// above (and the history before it) without serializing 256 entries.
-    #[serde(default)]
     pub accepted_sha256: String,
 }
 pub const PUBLIC_IDENTITY_WINDOW: usize = 256;

@@ -143,7 +143,7 @@ pub struct Safety {
     pub renewal: Option<Renewal>,
     /// The latest confirmed renewal; `armed` is measured from it, so a
     /// lost later attempt never shortens or extends the armed window.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub confirmed: Option<Renewal>,
     pub renewal_generation: u64,
     pub reservations: OrdMap<String, Reservation>,
@@ -157,7 +157,6 @@ pub struct Safety {
     /// when it did. A cycle closes when its order is terminal and the
     /// position is flat; its realized loss is then charged to the
     /// experiment budget and its reservation released.
-    #[serde(default)]
     pub identification_cycles: OrdMap<String, (u64, i128)>,
 }
 impl Safety {

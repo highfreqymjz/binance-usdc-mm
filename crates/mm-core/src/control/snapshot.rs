@@ -8,7 +8,7 @@ use super::reward::{OperatingConstraints, ValueVector};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 25;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 26;
 
 /// Bounds on all components attributable to one lot under the continuation
 /// policy, conditional on the full successor state anywhere in the certified
@@ -97,10 +97,10 @@ pub struct LocalContinuation {
     /// absent-quote reference) when all outstanding obligations are restored
     /// to the reduced model. Jointly certified for every admitted quote in
     /// this domain, including changes in queue service and exit value.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub pending_quote_effect: Option<ValueVector>,
-    /// Total policy value from the action cut when its first cut cannot be
-    /// allocated to a clean command result or public event.
+    /// Total policy value from the action cut, excluding the initial request,
+    /// when its first cut cannot be allocated to a clean result or public event.
     #[serde(deserialize_with = "Option::deserialize")]
     pub uncovered_command: Option<ContinuationLotBounds>,
 }
@@ -174,6 +174,23 @@ impl LocalContinuation {
             && now_ns < self.valid_until_ns
             && (self.operating_end_ns - now_ns) as f64 / 1e9 <= self.maximum_remaining_seconds
             && self.uncovered_command.is_some()
+    }
+
+    /// Reward and order residual for an unresolved single-order command review.
+    /// The path starts at the action cut, so subtract inventory continuation
+    /// at the review successor before assigning the path to the review reward.
+    pub(super) fn unresolved_command_review_reward(
+        &self, outstanding: bool, seconds_to_end: Interval,
+    ) -> Result<ValueVector> {
+        if seconds_to_end.lower <= 0.0 || seconds_to_end.upper > self.maximum_remaining_seconds {
+            return Err("Unknown: unresolved command outside the certified continuation horizon".into());
+        }
+        let bounds = if outstanding { &self.pending_command } else { &self.uncovered_command };
+        let bounds = bounds.as_ref().ok_or("Unknown: unresolved command lacks conditional path evidence")?;
+        let reference = self.resting_inventory_reference.as_ref()
+            .ok_or("Unknown: unresolved command lacks a certified successor inventory value range")?;
+        bounds.per_second.scale(seconds_to_end)?
+            .add(&bounds.before_end_jumps)?.add(&bounds.disposal)?.sub(reference)
     }
 
     pub(super) fn existing_order_review_value(
@@ -306,6 +323,14 @@ impl OperatingEligibility {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WorkingTransition {
+    pub cut_sha256: String,
+    pub candidate: super::select::Candidate,
+    pub advantage_per_second: Interval,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlSnapshot {
     #[serde(skip)]
     pub sha256_cache: std::sync::OnceLock<String>,
@@ -322,6 +347,7 @@ pub struct ControlSnapshot {
     /// Learner-selected reference action for each inventory coordinate,
     /// in the same order as `inventory_values.lots`. `None` means wait.
     pub inventory_actions: Vec<Option<ReferenceQuote>>,
+    pub working_transition: Option<WorkingTransition>,
     pub constraints: OperatingConstraints,
     pub eligibility: OperatingEligibility,
 }
@@ -379,6 +405,22 @@ impl ControlSnapshot {
             return Err("control snapshot risk eligibility disagrees with its evidence".into());
         }
         self.continuation.validate()?;
+        if let Some(transition) = &self.working_transition {
+            use crate::joint::control::Action;
+            transition.advantage_per_second.validate()?;
+            let [command] = transition.candidate.plan.commands.as_slice() else {
+                return Err("working transition must contain one command".into());
+            };
+            if !is_sha256(&transition.cut_sha256)
+                || transition.advantage_per_second.lower <= 0.0
+                || transition.candidate.requests != 1
+                || !matches!(command.action, Action::Cancel { .. } | Action::Amend { .. })
+                || transition.candidate.risk_increasing != matches!(command.action, Action::Amend { .. })
+            {
+                return Err("invalid published working transition".into());
+            }
+            transition.candidate.plan.validate()?;
+        }
         self.inventory_values.validate(&self.continuation.inventory_boundary, self.continuation.maximum_remaining_seconds)?;
         self.continuation.validate_inventory_reference(&self.inventory_values)?;
         if self.inventory_actions.len() != self.inventory_values.lots().len()

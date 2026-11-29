@@ -471,9 +471,7 @@ fn execution_quantiles(samples: &VecDeque<f64>) -> Option<Interval> {
 struct CommandEffectObservations {
     rejected: u64,
     /// One timing observation per command, including later exchange-time evidence.
-    #[serde(default)]
     accepted_by_command: BTreeMap<u64, Option<[u64; 2]>>,
-    #[serde(default)]
     terminated_by_command: BTreeMap<u64, Option<[u64; 2]>>,
 }
 
@@ -1384,7 +1382,7 @@ impl AttemptExecution {
 struct AttemptPublicResult {
     receive_delay_ns: u64,
     commit_delay_ns: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     effect_delay_ns: Option<[u64; 2]>,
     clean: bool,
     outcome: mm_core::engine::ReceiptOutcome,
