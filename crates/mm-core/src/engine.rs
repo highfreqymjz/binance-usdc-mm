@@ -7767,6 +7767,16 @@ struct PublicationVerification {
     worker: std::thread::JoinHandle<Result<()>>,
 }
 
+/// Frames after the newest checkpoint that a recovery bound check has
+/// authenticated: where they end and how many there are.
+#[derive(Clone, Debug)]
+pub struct RecoveryBound {
+    checkpoint: Option<PathBuf>,
+    position: crate::journal::ReadPosition,
+    cut: (u64, [u8; 32]),
+    records: usize,
+}
+
 pub struct Engine {
     state: Arc<State>,
     journal: Journal,
@@ -9380,26 +9390,70 @@ impl Engine {
         policy: TailPolicy,
         maximum_records: usize,
     ) -> Result<()> {
-        let mut reader = None;
-        for (_, candidate) in crate::checkpoint::list(path)? {
-            if let Ok(checkpoint) = crate::checkpoint::load(&candidate)
-                && let Ok(anchored) = Self::recovery_reader(path, max_record, policy, Some(&checkpoint))
+        Self::advance_recovery_bound(path, max_record, policy, maximum_records, None).map(|_| ())
+    }
+
+    /// `verify_recovery_bound`, continued from the frames a previous check
+    /// already authenticated while the newest checkpoint is the same file.
+    /// A repeated check then reads only the frames appended since, instead of
+    /// every frame after a checkpoint that can be minutes old.
+    pub fn advance_recovery_bound(
+        path: &Path,
+        max_record: usize,
+        policy: TailPolicy,
+        maximum_records: usize,
+        prior: Option<RecoveryBound>,
+    ) -> Result<RecoveryBound> {
+        let candidates = crate::checkpoint::list(path)?;
+        let newest = candidates.first().map(|(_, candidate)| candidate.clone());
+        if let Some(prior) = prior
+            && prior.checkpoint == newest
+            && let Ok(reader) = Journal::reader_after_position_with_policy(
+                path,
+                max_record,
+                policy,
+                prior.position,
+                prior.cut,
+            )
+        {
+            return Self::count_recovery_bound(reader, prior.checkpoint, prior.records, maximum_records);
+        }
+        let mut anchored = None;
+        for (_, candidate) in &candidates {
+            if let Ok(checkpoint) = crate::checkpoint::load(candidate)
+                && let Ok(reader) = Self::recovery_reader(path, max_record, policy, Some(&checkpoint))
             {
-                reader = Some(anchored);
+                anchored = Some((Some(candidate.clone()), reader));
                 break;
             }
         }
-        let reader = match reader {
-            Some(reader) => reader,
-            None => Self::recovery_reader(path, max_record, policy, None)?,
+        let (checkpoint, reader) = match anchored {
+            Some(anchored) => anchored,
+            None => (None, Self::recovery_reader(path, max_record, policy, None)?),
         };
-        for (index, record) in reader.enumerate() {
-            if index >= maximum_records {
+        Self::count_recovery_bound(reader, checkpoint, 0, maximum_records)
+    }
+
+    fn count_recovery_bound(
+        mut reader: crate::journal::RecordReader,
+        checkpoint: Option<PathBuf>,
+        mut records: usize,
+        maximum_records: usize,
+    ) -> Result<RecoveryBound> {
+        while let Some(frame) = reader.next_cut() {
+            frame?;
+            records = records.checked_add(1).ok_or("recovery bound overflow")?;
+            if records > maximum_records {
                 return Err("primary WAL exceeds watchdog takeover bound".into());
             }
-            record?;
         }
-        Ok(())
+        let (next, hash) = reader.head();
+        Ok(RecoveryBound {
+            checkpoint,
+            position: reader.read_position(),
+            cut: (next.checked_sub(1).ok_or("journal head underflow")?, hash),
+            records,
+        })
     }
 
     /// Reconstruct the last verified state without taking a writer lock or

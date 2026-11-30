@@ -282,10 +282,21 @@ impl PreflightWorker {
         std::thread::Builder::new()
             .name("watchdog-preflight".into())
             .spawn(move || {
+                // Frames already authenticated after the same checkpoint are
+                // not read again: a full read from a ten-minute-old checkpoint
+                // outlasted the proof's lease on Tokyo Live and withdrew a
+                // live watchdog's readiness.
+                let mut bound = None;
                 while let Ok(preflight) = requests.recv() {
-                    let checked =
-                        primary_within_bound(&source, maximum_record_bytes, maximum_records)
-                            .and_then(|()| storage_ready(&emergency_wal));
+                    let checked = Engine::advance_recovery_bound(
+                        &source,
+                        maximum_record_bytes,
+                        mm_core::journal::TailPolicy::RepairTorn,
+                        maximum_records,
+                        bound.take(),
+                    )
+                    .map(|advanced| bound = Some(advanced))
+                    .and_then(|()| storage_ready(&emergency_wal));
                     if results.send((preflight, checked)).is_err() {
                         break;
                     }

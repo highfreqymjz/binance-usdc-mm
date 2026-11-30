@@ -1376,7 +1376,15 @@ impl Driver {
         let protection_pending = self.protection.write_pending();
         let watchdog_ready = !self.account_observation
             && !protection_pending
-            && self.watchdog_ready().is_ok();
+            && match self.watchdog_ready() {
+                Ok(()) => true,
+                Err(reason) => {
+                    if self.watchdog_seen && !engine.state().halted.contains("watchdog_unavailable") {
+                        eprintln!("watchdog unavailable: {reason}");
+                    }
+                    false
+                }
+            };
         // A watchdog seen ready again lets the next complete reconciliation
         // release a `watchdog_unavailable` latched by a transient miss; one
         // that stays unavailable keeps it, and with it every new risk off.
