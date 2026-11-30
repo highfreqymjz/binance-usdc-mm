@@ -7552,9 +7552,19 @@ impl State {
                         booked.native_trade_id = None;
                     }
                 }
+                // Booked to the ledger for this very order while the order
+                // could not take it (a reduce fill seen before its generation
+                // was known): the order still owes the execution.
+                let owed = self.ledger.lookup_trade(trade.id)?
+                    .is_some_and(|old| old.managed_order_id == Some(*order_id))
+                    && !order.order.has_trade(trade.id);
                 let booked_delta = self.ledger.trade(booked)?;
                 let current_generation = *generation == Some(order.generation);
-                if current_generation {
+                if current_generation && owed && booked_delta == 0 {
+                    order.order.fill(trade.id, trade.quantity)?;
+                    order.order.close_if_filled();
+                    self.refresh_order_indexes(*order_id);
+                } else if current_generation {
                     if booked_delta != 0 || order.order.has_trade(trade.id) {
                         let position_delta = order.order.fill(trade.id, trade.quantity)?;
                         order.order.close_if_filled();
