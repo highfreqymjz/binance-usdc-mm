@@ -144,16 +144,25 @@ pub struct Lifecycle {
 }
 
 /// `model_lifecycle.json` next to `status.json`, rewritten on change.
+/// Counters and ages move on every Trader turn; rewriting the file each
+/// turn (about 125 renames a second on Tokyo) contended with the Core WAL
+/// fsyncs. A change of phase, epoch or identity is written at once, any
+/// other change at most once per `STATUS_INTERVAL`.
 struct StatusWriter {
     path: PathBuf,
     last: Option<String>,
+    last_key: Option<String>,
+    written: Option<std::time::Instant>,
 }
+const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 impl StatusWriter {
     fn open(state_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_dir).map_err(|e| format!("{}: {e}", state_dir.display()))?;
         Ok(Self {
             path: state_dir.join("model_lifecycle.json"),
             last: None,
+            last_key: None,
+            written: None,
         })
     }
     fn publish(&mut self, status: &Status) {
@@ -163,9 +172,27 @@ impl StatusWriter {
         if self.last.as_deref() == Some(text.as_str()) {
             return;
         }
+        let key = serde_json::to_string(&(
+            &status.phase,
+            status.epoch,
+            &status.model_sha256,
+            &status.control_sha256,
+            &status.control_eligibility,
+            &status.published_model_sha256,
+            &status.published_control_sha256,
+            &status.refusal,
+            status.send_authorized,
+        ))
+        .ok();
+        let due = self.written.is_none_or(|at| at.elapsed() >= STATUS_INTERVAL);
+        if key == self.last_key && !due {
+            return;
+        }
         let tmp = self.path.with_extension("json.partial");
         if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &self.path).is_ok() {
             self.last = Some(text);
+            self.last_key = key;
+            self.written = Some(std::time::Instant::now());
         }
     }
 }
