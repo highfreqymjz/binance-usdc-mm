@@ -306,6 +306,15 @@ pub(crate) fn stage_fills(
 pub(crate) fn order_generation(
     state: &State, order_id: u64, event_ms: u64, execution: Option<(i64, i64)>,
 ) -> Option<u64> {
+    // A reduce order is created by its own Reduce command (same id) and is
+    // never amended: its one generation is the order's. Without this its
+    // fills booked to the ledger but never to the order, and the reduce's
+    // receipt then waited for them for good.
+    if state.commands.get(&order_id).is_some_and(|intent| {
+        matches!(intent.command.action, Action::Reduce { .. })
+    }) {
+        return state.orders.get(&order_id).map(|order| order.generation);
+    }
     let mut first_generation = None;
     let mut amendments = Vec::new();
     for intent in state.order_generation_commands(order_id) {
