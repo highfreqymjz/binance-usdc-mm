@@ -84,8 +84,6 @@ if len(config_bytes) > 16 * 1024 * 1024 or hashlib.sha256(config_bytes).hexdiges
     sys.exit("config bytes changed after authorization")
 c = json.loads(config_bytes)
 problems = []
-if c.get("private") is not True:
-    problems.append("private is not true")
 if not isinstance(c.get("execution"), dict):
     problems.append("execution is required for Real")
 if c.get("control_socket") is None:

@@ -464,10 +464,6 @@ impl Lifecycle {
             self.status.refusal = Some("published model binds another authorization end".into());
             return Ok(());
         }
-        if model.execution.qualification.as_ref().is_some_and(|proof| !proof.current_command_evidence()) {
-            self.status.refusal = Some("published command evidence requires requalification".into());
-            return Ok(());
-        }
         self.status.publication_lag_records = engine.committed_watermark().0
             .checked_sub(model.built_through.sequence);
         let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());

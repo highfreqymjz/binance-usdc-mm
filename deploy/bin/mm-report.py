@@ -421,8 +421,7 @@ def main(argv=None):
     last_report = read_json(os.path.join(run, "report.json"))
     s = {
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "run": dict(ident, directory=run, private=config.get("private"),
-                    execution=config.get("execution") is not None),
+        "run": dict(ident, directory=run),
         "runlog": runlog_summary(runlog_dir, runlog_events),
         "storage": storage(run, config),
         "runtime": runtime_summary(run, status, last_report, runlog_events[1]),

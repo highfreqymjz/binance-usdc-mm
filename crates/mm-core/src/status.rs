@@ -155,10 +155,7 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
         && state.config.mandate.operating.as_ref().is_some_and(|authorization| {
             authorization.maximum_loss_touch_probability.is_none()
         })
-        && state.model.as_ref().is_some_and(|model| {
-            model.execution.qualified_at(now_ns)
-                && model.execution.qualification.as_ref().is_some_and(|proof| proof.current_command_evidence())
-        })
+        && state.model.as_ref().is_some_and(|model| model.execution.qualified_at(now_ns))
         && record.certificate.as_ref().is_some_and(|certificate| {
             certificate.risk_increasing && now_ns < certificate.expires_ns
         })
@@ -335,13 +332,9 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         model_outages: state.model_outages,
         market_degraded: state.market.as_ref().and_then(|market| market.degraded.clone()),
         market_trades: state.market.as_ref().map(|market| market.trades),
-        execution_qualified: state.model.as_ref().map(|model| {
-            model.execution.qualified_at(now_ns)
-                && model.execution.qualification.as_ref().is_some_and(|proof| proof.current_command_evidence())
-        }),
+        execution_qualified: state.model.as_ref().map(|model| model.execution.qualified_at(now_ns)),
         execution_qualification_valid_until_ns: state.model.as_ref()
             .and_then(|model| model.execution.qualification.as_ref())
-            .filter(|proof| proof.current_command_evidence())
             .map(|proof| proof.valid_until_ns),
         control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,
         control_valid_until_ns: state.control.as_ref().map(|control| control.valid_until_ns),
@@ -407,8 +400,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         deadman_armed: safety.armed(),
         consumed_loss: safety.consumed_loss,
         consumed_experiment: safety.consumed_experiment,
-        reserved_experiment: safety.reservations.values().try_fold(0_i128, |sum, reservation|
-            sum.checked_add(reservation.experiment).ok_or("experiment reserve total overflow"))?,
+        reserved_experiment: safety.reserved_experiment()?,
         identification_intervals_open: usize::from(!safety.identification_cycles.is_empty()),
         identification_exit_reserve: state.identification_exit_reserve(now_ns),
         recovery_issues: state.recovery.as_ref().map_or_else(

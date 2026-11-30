@@ -492,7 +492,7 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
         "command_costs": {"ws_connect": {"ws-connect-local": 1}, "ws_message": {"ws-message-local": 1}},
     }
     return {
-        "private": True, "timeout_ms": timeout, "ping_interval_ms": 390, "silence_timeout_ms": 1_500,
+        "timeout_ms": timeout, "ping_interval_ms": 390, "silence_timeout_ms": 1_500,
         "reconnects": 8, "maximum_record_bytes": 32 << 20, "core_wal_segment_bytes": 128 << 20,
         "binding": {"venue": args.venue, "environment": "live", "deployment": policy["deployment"],
                     "contract": contract},

@@ -13,7 +13,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 43;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 44;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -297,14 +297,15 @@ impl LocalContinuation {
     pub(crate) fn renewal_inputs_sha256(&self) -> Result<String> {
         let boundary = &self.inventory_boundary;
         let original_inputs = (
-            "renewal-continuation-inputs-v2",
+            "renewal-continuation-inputs-v3",
             (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
                 self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
             (&self.clearance_branches, &self.clearance_scopes, &self.official_mark_risk, &self.resting_orders, &self.resting_inventory_reference,
                 &self.pending_command, &self.joint_resting_residual, &self.uncovered_command),
             (&self.terminal_exit, &self.funding_evidence, &boundary.terminal,
                 boundary.maximum_step_seconds, boundary.poisson_tail_tolerance,
-                boundary.maximum_solver_work, &boundary.time_value_tolerance, &boundary.funding),
+                boundary.maximum_solver_work, boundary.maximum_command_attempts,
+                &boundary.time_value_tolerance, &boundary.funding),
         );
         if self.scored_order_lots.is_empty() {
             return crate::joint::controller::fingerprint(&original_inputs);
@@ -716,13 +717,13 @@ impl ControlSnapshot {
         };
         let now = inputs.now_ns;
         let room = end.checked_sub(now)?.min(transition.review_duration_ns);
-        if room == transition.review_duration_ns { return now.checked_add(room); }
         let proof = model.execution.qualification.as_ref()?;
         let scope = super::select::working_command_scope(inputs, &transition.candidate).ok()?;
         let duration = proof.command_effects.iter().filter(|cell|
             (cell.key.operation, cell.key.geometry, cell.key.concurrent_orders_sha256) == scope
                 && cell.key.event == super::kernel::EventTag::Horizon && cell.key.end_ns > 0
-                && cell.key.end_ns <= room && cell.key.start_ns == cell.key.end_ns)
+                && cell.key.end_ns <= room && cell.key.start_ns == cell.key.end_ns
+                && now.saturating_add(cell.key.end_ns) < cell.valid_until_ns)
             .map(|cell| cell.key.end_ns).max()?;
         now.checked_add(duration)
     }
@@ -861,5 +862,12 @@ impl ControlSnapshot {
     }
     pub fn covers(&self, now_ns: u64) -> bool {
         self.schema_version == SNAPSHOT_SCHEMA_VERSION && now_ns >= self.published_at_ns && now_ns < self.valid_until_ns
+    }
+
+    pub(crate) fn review_expired(&self, now_ns: u64) -> bool {
+        matches!(
+            &self.continuation.approximation,
+            ContinuationApproximation::LocalReview { review_end_ns, .. } if now_ns >= *review_end_ns
+        )
     }
 }

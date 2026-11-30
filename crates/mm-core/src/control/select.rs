@@ -399,7 +399,7 @@ fn order_forecast(input: &KernelInput<'_>, rows: &[kernel::StepRow], index: usiz
         let moments = row.fill_moments(index, order.remaining_lots, &mut scratch)?;
         if let Some(key) = row.fill_key(input, index)? {
             if row.has_calibrated_execution_for(index) {
-                let evidence = input.execution.fill_cell(key, input.now_ns)
+                let evidence = input.execution.fill_cell(key, input.fill_evidence_through_ns())
                     .ok_or("calibrated row has no current fill evidence")?;
                 evidence_until_ns = evidence_until_ns.min(evidence.valid_until_ns);
             }
@@ -454,19 +454,12 @@ fn fill_parameter_information(
     if support.lower == support.upper {
         return Ok((0.0, Interval::point(0.0)));
     }
-    let mut law = (*input.execution).clone();
-    law.service_fraction = Interval::point(support.lower);
-    let low_input = KernelInput {
-        execution: &law,
-        ..(*input).clone()
-    };
-    let low = review_kernel.matched_fill_probability(&low_input, order, work)?;
-    law.service_fraction = Interval::point(support.upper);
-    let high_input = KernelInput {
-        execution: &law,
-        ..(*input).clone()
-    };
-    let high = review_kernel.matched_fill_probability(&high_input, order, work)?;
+    let low = review_kernel.matched_fill_probability(
+        input, order, Interval::point(support.lower), work,
+    )?;
+    let high = review_kernel.matched_fill_probability(
+        input, order, Interval::point(support.upper), work,
+    )?;
     let difference = high.sub(low)?;
     let reverse_difference = low.sub(high)?;
     let separation = difference.lower.max(reverse_difference.lower).max(0.0);
@@ -1598,6 +1591,7 @@ pub(crate) fn identify(
     let mut evaluated = Vec::new();
     let mut omissions = Vec::new();
     let mut best = None;
+    let mut best_post = None;
     let mut shared_kernel = None;
     let mut evaluation = super::inventory::ResourceLimitedWork::new(
         maximum_solver_work, check_solver_resources, started, lifetime.min(maximum_solver_time),
@@ -1711,47 +1705,56 @@ pub(crate) fn identify(
                 (0.0, Interval::point(0.0))
             };
             let score = if reserve == 0 { gain } else { gain / reserve as f64 };
-            let rank = (reserve == 0, score);
-            let should_retain = !is_post
-                || (score > 0.0 && score.is_finite() && best.is_none_or(|current| rank > current));
+            let should_retain = !is_post || (score > 0.0 && score.is_finite());
             if !should_retain {
                 return Ok((gain, gain_bounds, 0, Vec::new()));
             }
+            if is_post {
+                return Ok((gain, gain_bounds, 0, Vec::new()));
+            }
             let rows = review_kernel.fill_forecast_rows(&probe, &mut evaluation)?;
-            let forecasts = if is_post {
-                vec![order_forecast(&probe, &rows, probe.orders.len() - 1)?.0]
-            } else {
-                (0..probe.orders.len())
-                    .map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
-                    .collect::<Result<Vec<_>>>()?
-            };
+            let forecasts = (0..probe.orders.len())
+                .map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
+                .collect::<Result<Vec<_>>>()?;
             Ok((gain, gain_bounds, rows.len(), forecasts))
         })();
         match result {
             Ok((gain, gain_bounds, rows, resting_forecasts)) => {
+                evaluated_count += 1;
                 let score = if reserve == 0 { gain } else { gain / reserve as f64 };
                 let score_bounds = if reserve == 0 { gain_bounds }
                     else { gain_bounds.scale(1.0 / reserve as f64)? };
                 let rank = (reserve == 0, score);
-                evaluated_count += 1;
                 if is_post {
-                    if score <= 0.0 || !score.is_finite() || best.is_some_and(|current| rank <= current) {
+                    if score <= 0.0 || !score.is_finite() {
                         continue;
                     }
-                    best = Some(rank);
-                    evaluated.truncate(1);
+                    if best_post.as_ref().is_none_or(|(current, _)| rank > *current) {
+                        best_post = Some((rank, Evaluated {
+                            candidate,
+                            value: None,
+                            score: score_bounds,
+                            elapsed_seconds: Interval::new(0.0, horizon_seconds)?,
+                            rows,
+                            resting_forecasts,
+                            command_fill_forecast: None,
+                            inventory_jump_advantage_per_second: None,
+                            reference_fifo_value: None,
+                        }));
+                    }
+                } else {
+                    evaluated.push(Evaluated {
+                        candidate,
+                        value: None,
+                        score: score_bounds,
+                        elapsed_seconds: Interval::new(0.0, horizon_seconds)?,
+                        rows,
+                        resting_forecasts,
+                        command_fill_forecast: None,
+                        inventory_jump_advantage_per_second: None,
+                        reference_fifo_value: None,
+                    });
                 }
-                evaluated.push(Evaluated {
-                    candidate,
-                    value: None,
-                    score: score_bounds,
-                    elapsed_seconds: Interval::new(0.0, horizon_seconds)?,
-                    rows,
-                    resting_forecasts,
-                    command_fill_forecast: None,
-                    inventory_jump_advantage_per_second: None,
-                    reference_fifo_value: None,
-                });
             }
             Err(reason) if !is_post => return Err(format!("Unknown: identification Keep baseline: {reason}")),
             Err(reason) if solver_resource_exhausted(&reason) => {
@@ -1762,6 +1765,43 @@ pub(crate) fn identify(
             }
             Err(reason) => omit(candidate.label.clone(), reason),
         }
+    }
+    if let Some((rank, mut evaluated_post)) = best_post {
+        let candidate = &evaluated_post.candidate;
+        let forecast = (|| -> Result<(usize, OrderForecast)> {
+            let resting = resting_orders(inputs)?;
+            let orders = command_transition(inputs, candidate)?.requested_at_cut(&resting)?;
+            if orders.is_empty() {
+                return Err("selected identification Post has no forecast orders".into());
+            }
+            let probe = KernelInput {
+                now_ns: inputs.now_ns,
+                mark_support_ticks: model.support.mark_ticks_interval()?,
+                law: &model.market,
+                execution: &model.execution,
+                memory_h: &inputs.memory_h,
+                memory_error_by_decay: &inputs.memory_error_by_decay,
+                features: &inputs.features,
+                inventory_lots: inputs.inventory_lots,
+                touch: inputs.touch.clone(),
+                orders,
+                horizon_seconds,
+                money_per_lot_tick: inputs.money_per_lot_tick,
+                maker_fee_rate: inputs.maker_fee_rate,
+                mark_variation: super::mark_risk::MarkVariation::ZERO,
+                capital_money: inputs.capital_money,
+                requests: 0.0,
+            };
+            let review_kernel = shared_kernel.as_mut()
+                .ok_or("identification review kernel was not initialized")?;
+            let rows = review_kernel.fill_forecast_rows(&probe, &mut evaluation)?;
+            let forecast = order_forecast(&probe, &rows, probe.orders.len() - 1)?.0;
+            Ok((rows.len(), forecast))
+        })()?;
+        evaluated_post.rows = forecast.0;
+        evaluated_post.resting_forecasts.push(forecast.1);
+        best = Some(rank);
+        evaluated.push(evaluated_post);
     }
     if best.is_none() && let Some((reach, trace)) = IDENTIFICATION_PROBE_TRACE.with(|trace| trace.borrow_mut().take()) {
         omit("identification-information".into(), format!(

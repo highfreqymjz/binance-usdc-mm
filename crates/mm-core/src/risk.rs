@@ -345,6 +345,12 @@ impl RiskMandate {
 
     pub fn exposure(&self, lo: i64, hi: i64) -> Result<()> {
         self.validate()?;
+        self.exposure_with_validated_mandate(lo, hi)
+    }
+
+    /// Check an exposure interval after the caller has validated this
+    /// immutable mandate at the enclosing operation boundary.
+    pub(crate) fn exposure_with_validated_mandate(&self, lo: i64, hi: i64) -> Result<()> {
         if lo > hi
             || self.exceeds_net_limit(i128::from(lo).abs())
             || self.exceeds_net_limit(i128::from(hi).abs())

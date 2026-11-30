@@ -265,17 +265,18 @@ impl Contract {
         let total = fee_units.checked_mul(i128::from(quantity)).ok_or("execution fee overflow")?;
         ratio_ceil(total, coarser, finer)
     }
-    pub fn required_margin(&self, notional: i128) -> Result<i128> {
+    pub(crate) fn margin_requirement(&self, notional: i128) -> Result<i128> {
         let (numerator, denominator) = self.initial_margin_rate();
         let initial = ratio_ceil(notional, numerator, denominator)?;
         let maintenance = crate::risk::maintenance(notional, &self.maintenance)?;
-        initial
-            .max(maintenance)
-            .checked_add(ratio_ceil(
-                notional,
-                self.exit_reserve_numerator,
-                self.exit_reserve_denominator,
-            )?)
+        Ok(initial.max(maintenance))
+    }
+    pub(crate) fn exit_reserve(&self, notional: i128) -> Result<i128> {
+        ratio_ceil(notional, self.exit_reserve_numerator, self.exit_reserve_denominator)
+    }
+    pub fn required_margin(&self, notional: i128) -> Result<i128> {
+        self.margin_requirement(notional)?
+            .checked_add(self.exit_reserve(notional)?)
             .ok_or_else(|| "margin reserve overflow".into())
     }
 }
@@ -287,11 +288,7 @@ impl Contract {
     /// open position must keep.
     pub fn maintenance_and_exit(&self, notional: i128) -> Result<i128> {
         crate::risk::maintenance(notional, &self.maintenance)?
-            .checked_add(ratio_ceil(
-                notional,
-                self.exit_reserve_numerator,
-                self.exit_reserve_denominator,
-            )?)
+            .checked_add(self.exit_reserve(notional)?)
             .ok_or_else(|| "margin reserve overflow".into())
     }
 }

@@ -415,10 +415,7 @@ fn run_until(
         return Err("watchdog requires bounded independent emergency storage".into());
     }
     let credentials = crate::auth::Credentials::from_env(config.binding.venue)?;
-    let primary_execution = config
-        .execution
-        .as_ref()
-        .ok_or("watchdog requires explicit execution/fencing policy")?;
+    let primary_execution = &config.execution;
     if primary_execution.emergency_only {
         return Err("watchdog requires the primary configuration".into());
     }
@@ -459,10 +456,7 @@ fn run_until(
             return Err("emergency ledger has no watchdog takeover identity".into());
         }
     }
-    let execution = config
-        .execution
-        .as_mut()
-        .ok_or("watchdog requires explicit execution/fencing policy")?;
+    let execution = &mut config.execution;
     execution.owner = format!("{}/watchdog", execution.owner);
     execution.emergency_only = true;
     let owner = execution.owner.clone();

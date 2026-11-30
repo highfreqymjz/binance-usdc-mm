@@ -166,8 +166,7 @@ pub struct ConfigFile {
     /// endpoint is served; `exchange-connectors status --socket` cannot connect.
     #[serde(default)]
     pub status_socket: Option<PathBuf>,
-    #[serde(default)]
-    pub execution: Option<crate::driver::Config>,
+    pub execution: crate::driver::Config,
     /// Discardable diagnostics log; never read back, never part of recovery.
     #[serde(default)]
     pub runlog: Option<crate::runlog::Config>,
@@ -198,7 +197,6 @@ pub struct ConfigFile {
     /// A connection ready for at least this long clears that count.
     #[serde(default = "default_reconnect_reset_after_ms")]
     pub reconnect_reset_after_ms: u64,
-    pub private: bool,
     /// Interval between client WebSocket pings; on a quiet market the pong is
     /// the only evidence that the connection is alive, so the feed health TTL
     /// (`core.safety_policy.health_ttl_ms`) must exceed it.
@@ -331,16 +329,12 @@ fn absolute_clock_base(previous_ns: u64, wall_time_ns: u64) -> Result<u64> {
 pub struct OverloadConfig {
     pub maximum: u32,
     pub window_ms: u64,
-    /// Public records waiting longer than this are a backlog to shed. With
-    /// execution the delivery deadline (`recovery.health_ttl_ms`) applies.
-    pub maximum_backlog_ms: u64,
 }
 impl Default for OverloadConfig {
     fn default() -> Self {
         Self {
             maximum: 3,
             window_ms: 300_000,
-            maximum_backlog_ms: 5_000,
         }
     }
 }
@@ -879,8 +873,7 @@ impl ConfigFile {
     }
 
     fn validate_execution_scope(&self) -> Result<()> {
-        if !self.private
-            || self.execution.as_ref().is_none_or(|execution| execution.emergency_only)
+        if self.execution.emergency_only
             || self.control_socket.is_none()
             || self.runlog.is_none()
             || (self.core.mandate.operating.is_none() && self.core.mandate.identification.is_none())
@@ -903,15 +896,11 @@ impl ConfigFile {
                 .as_millis(),
         )?;
         self.core.requests.budget.validate_throttle()?;
-        if self
-            .execution
-            .as_ref()
-            .is_some_and(|e| e.clock_check_interval_ms == 0)
-        {
+        if self.execution.clock_check_interval_ms == 0 {
             return Err("execution.clock_check_interval_ms must be positive".into());
         }
-        if self.public_overload.window_ms == 0 || self.public_overload.maximum_backlog_ms == 0 {
-            return Err("public_overload window_ms and maximum_backlog_ms must be positive".into());
+        if self.public_overload.window_ms == 0 {
+            return Err("public_overload window_ms must be positive".into());
         }
         if self.clock_jump.maximum_skew_ms < 100
             || self.clock_jump.maximum_loop_gap_ms <= self.clock_jump.maximum_skew_ms
@@ -990,22 +979,18 @@ impl ConfigFile {
         }
         // A service that can hold orders must be able to leave; refuse to
         // start rather than discover the missing capability in an emergency.
-        if let Some(execution) = &self.execution {
-            self.core.contract.validate_safe_exit()?;
-            deadman_request_load(&self.core)?;
-            if !self.private {
-                return Err("execution requires private evidence".into());
-            }
-            if !execution.emergency_only && self.model_lifecycle.is_none() {
-                return Err("execution that may quote requires the economic Learner model lifecycle".into());
-            }
-            validate_execution_freshness(
-                execution,
-                self.public_learning.as_ref().map(|public| public.maximum_market_age_ns),
-            )?;
-            execution.recovery.validate()?;
-            validate_execution_timing(self, execution)?;
+        let execution = &self.execution;
+        self.core.contract.validate_safe_exit()?;
+        deadman_request_load(&self.core)?;
+        if !execution.emergency_only && self.model_lifecycle.is_none() {
+            return Err("execution that may quote requires the economic Learner model lifecycle".into());
         }
+        validate_execution_freshness(
+            execution,
+            self.public_learning.as_ref().map(|public| public.maximum_market_age_ns),
+        )?;
+        execution.recovery.validate()?;
+        validate_execution_timing(self, execution)?;
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
             || self.queue_capacity == 0
@@ -1234,7 +1219,7 @@ pub(crate) fn run_stoppable(
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
-    let scheduler = config.execution.as_ref();
+    let execution = &config.execution;
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
@@ -1363,8 +1348,6 @@ pub(crate) fn run_stoppable(
         &crate::hash(&serde_json::to_vec(&config).unwrap_or_default()),
         &[
             ("resume", i128::from(resume)),
-            ("private", i128::from(config.private)),
-            ("execution", i128::from(config.execution.is_some())),
         ],
     );
     if runlog_guard.is_none() && config.runlog.is_some() {
@@ -1470,13 +1453,11 @@ pub(crate) fn run_stoppable(
         .map_err(|e| e.to_string())?;
     // Nothing may reach the venue during a persisted rate-limit cooldown,
     // and the driver's startup requests are outside the request budget.
-    if let Some(execution) = scheduler {
-        crate::driver::refuse_while_cooling_down(
-            engine.state().requests.budget.blocked_until_ms,
-            wall() / 1_000_000,
-            execution.server_uncertainty_ms,
-        )?;
-    }
+    crate::driver::refuse_while_cooling_down(
+        engine.state().requests.budget.blocked_until_ms,
+        wall() / 1_000_000,
+        execution.server_uncertainty_ms,
+    )?;
     // A stop requested during startup (SIGTERM/SIGINT through
     // `stop_requested`) is taken at every remaining startup step, not only
     // once the service loop runs: from the first step that sees it no venue
@@ -1486,16 +1467,15 @@ pub(crate) fn run_stoppable(
     // right after it.
     let startup_stop = || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst));
     let mut startup_interrupted = startup_stop();
-    let mut driver = scheduler.cloned()
-        .filter(|_| !startup_interrupted)
-        .map(|c| {
+    let mut driver = (!startup_interrupted)
+        .then(|| {
             let link = io.link(
                 &config.binding,
                 Duration::from_millis(config.timeout_ms),
                 config.maximum_record_bytes,
             )?;
             crate::driver::Driver::with_claim(
-                c,
+                execution.clone(),
                 &config.binding,
                 origin,
                 base_ns,
@@ -1516,15 +1496,11 @@ pub(crate) fn run_stoppable(
     startup_interrupted |= startup_stop();
     let gate = Arc::new(AtomicBool::new(false));
     let (budget_tx, budget_rx) = mpsc::sync_channel(config.maximum_batch_records);
-    let broker = if scheduler.is_some() {
-        Some(crate::broker::Broker::new(
-            budget_tx,
-            Duration::from_millis(config.timeout_ms),
-            &engine.state().requests,
-        ))
-    } else {
-        None
-    };
+    let broker = crate::broker::Broker::new(
+        budget_tx,
+        Duration::from_millis(config.timeout_ms),
+        &engine.state().requests,
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel(config.queue_capacity);
     let mut workers = Vec::new();
@@ -1542,14 +1518,14 @@ pub(crate) fn run_stoppable(
     ];
     for private in [false, true] {
         startup_interrupted |= startup_stop();
-        if (private && !config.private) || startup_interrupted {
+        if startup_interrupted {
             continue;
         }
         let tx = tx.clone();
         let options = stream::Options {
             reference_market: config.binding.contract.identity.reference_market.as_ref().map(|r| r.symbol.clone()),
             broker: broker.clone(),
-            gate: Some(gate.clone()),
+            gate: gate.clone(),
             venue: config.binding.venue,
             environment: config.binding.environment,
             symbol: config.binding.contract.identity.instrument.clone(),
@@ -1661,10 +1637,7 @@ pub(crate) fn run_stoppable(
         config.public_overload.maximum,
         Duration::from_millis(config.public_overload.window_ms),
     );
-    let backlog_ns = scheduler
-        .map_or(config.public_overload.maximum_backlog_ms, |e| {
-            e.recovery.health_ttl_ms
-        })
+    let backlog_ns = execution.recovery.health_ttl_ms
         .checked_mul(1_000_000)
         .ok_or("backlog bound overflow")?;
     // A fatal stop first sends what the kernel's emergency plan allows,
@@ -1724,7 +1697,7 @@ pub(crate) fn run_stoppable(
                 engine.apply(Event::Trip {
                     reason: "compliance_halt".into(),
                 })?;
-                report_input_fault(&runlog, &alerts, engine.state(), config.private, notice);
+                report_input_fault(&runlog, &alerts, engine.state(), true, notice);
                 failures += 1;
                 return Err(
                     "compliance halt; service stopped and restart is refused until the halt file is cleared"
@@ -1764,12 +1737,7 @@ pub(crate) fn run_stoppable(
                     eprintln!("stop requested during startup; no connection was opened");
                     Duration::ZERO
                 } else {
-                    Duration::from_millis(
-                        config
-                            .execution
-                            .as_ref()
-                            .map_or(config.timeout_ms, |e| e.recovery.maximum_cycle_ms),
-                    )
+                    Duration::from_millis(execution.recovery.maximum_cycle_ms)
                 };
                 shutdown_deadline = Some(
                     Instant::now()
@@ -1783,7 +1751,6 @@ pub(crate) fn run_stoppable(
                 clean_shutdown = shutdown_is_clean(
                     engine.state(),
                     shutdown_started_ns.unwrap_or(u64::MAX),
-                    config.execution.is_some(),
                     driver.as_ref().is_none_or(|d| d.quiescent()),
                 );
                 if clean_shutdown || Instant::now() >= deadline {
@@ -1836,11 +1803,9 @@ pub(crate) fn run_stoppable(
                 })?;
                 // Private evidence is never shed; the connection is replaced
                 // and the account reconciled before anything is sent again.
-                if config.private {
-                    session.disconnect(&mut engine, true)?;
-                    if let Some(connection) = private_connection {
-                        restart_private.request(connection);
-                    }
+                session.disconnect(&mut engine, true)?;
+                if let Some(connection) = private_connection {
+                    restart_private.request(connection);
                 }
                 if let Some(driver) = &mut driver {
                     driver.reset_clock_epoch(&mut engine)?;
@@ -2104,8 +2069,7 @@ pub(crate) fn run_stoppable(
                             );
                             continue;
                         }
-                        if let Some(execution) = scheduler
-                            && record.kind.starts_with("private")
+                        if record.kind.starts_with("private")
                             && now.saturating_sub(record.receive_ns)
                                 > execution
                                     .recovery
@@ -2497,7 +2461,7 @@ pub(crate) fn run_stoppable(
                         }
             };
             let serving = shutdown_deadline.is_none()
-                && !config.execution.as_ref().is_some_and(|e| e.emergency_only);
+                && !execution.emergency_only;
             // The quiet point of this turn, if it is one: the queue is drained
             // and no stamped frame precedes the ceiling.
             let mut quiet = None;
@@ -2690,11 +2654,9 @@ pub(crate) fn run_stoppable(
         engine.apply(Event::BookInvalid {
             reason: "service_stopped".into(),
         })?;
-        if config.private {
-            engine.apply(Event::Trip {
-                reason: "private_connection_lost".into(),
-            })?;
-        }
+        engine.apply(Event::Trip {
+            reason: "private_connection_lost".into(),
+        })?;
         watch.observe(&runlog, engine.state(), engine.state().clock_ns);
         alert_watch.observe(&alerts, &engine);
         // Final order state transitions and stop-exit records are evidence too.
@@ -2870,12 +2832,9 @@ fn resume_after_stop(
             // first complete reconciliation of this run establishes them
             // (orders, fills, cash and position), after which new risk may
             // resume (§12); until then the halt holds every new risk off.
-            let reconciled = config.private || config.execution.is_some();
-            let reason = if latched && reconciled {
+            let reason = if latched {
                 session.set_clear_shutdown_on_reconcile(true);
                 format!("{reason}; {SHUTDOWN_HALT} cleared by the first complete reconciliation")
-            } else if latched {
-                format!("{reason}; {SHUTDOWN_HALT} stays latched")
             } else {
                 reason
             };
@@ -3274,7 +3233,6 @@ pub fn shutdown_is_flat(state: &mm_core::engine::State) -> bool {
 pub fn shutdown_is_clean(
     state: &mm_core::engine::State,
     started_ns: u64,
-    funded: bool,
     workers_quiescent: bool,
 ) -> bool {
     // A funded stop also swept the venue (both cancel-alls confirmed in
@@ -3292,10 +3250,7 @@ pub fn shutdown_is_clean(
     shutdown_is_flat(state)
         && state.ledger.missing_fees() == 0
         && workers_quiescent
-        && (!funded
-            || (swept
-                && state
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|r| r.issues.is_empty() && r.completed_ns >= started_ns)))
+        && swept
+        && state.recovery.as_ref()
+            .is_some_and(|r| r.issues.is_empty() && r.completed_ns >= started_ns)
 }

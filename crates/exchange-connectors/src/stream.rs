@@ -67,8 +67,8 @@ pub struct Record {
 }
 pub struct Options {
     pub reference_market: Option<String>,
-    pub broker: Option<Arc<crate::broker::Broker>>,
-    pub gate: Option<Arc<AtomicBool>>,
+    pub broker: Arc<crate::broker::Broker>,
+    pub gate: Arc<AtomicBool>,
     pub venue: Venue,
     pub environment: Environment,
     pub symbol: String,
@@ -395,11 +395,7 @@ pub fn run_with_clock(
         // Wait for the gate to open, event-driven: bounded kernel wait instead of a
         // fixed-interval busy sleep. The gate AtomicBool cannot be registered with
         // mio, so we poll with a bounded timeout and re-check.
-        while options
-            .gate
-            .as_ref()
-            .is_some_and(|gate| !gate.load(Ordering::Relaxed))
-        {
+        while !options.gate.load(Ordering::Relaxed) {
             if options.stop.load(Ordering::Relaxed) || elapsed() >= deadline {
                 return Ok(());
             }

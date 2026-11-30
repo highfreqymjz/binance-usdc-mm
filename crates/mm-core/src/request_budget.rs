@@ -119,8 +119,10 @@ pub struct RequestBudget {
     pub last_serial: u64,
     pub limits: BTreeMap<String, Limit>,
     pub protected: Costs,
-    pub usage: BTreeMap<String, BTreeMap<u64, Usage>>,
-    pub reservations: BTreeMap<String, Reservation>,
+    pub usage: imbl::OrdMap<String, imbl::OrdMap<u64, Usage>>,
+    pub reservations: imbl::OrdMap<String, Reservation>,
+    #[serde(skip)]
+    retirement_index: imbl::OrdSet<(u64, u64, String)>,
     pub latest_server_lower_ms: u64,
     pub blocked_until_ms: u64,
     /// Cooldown of a rate limit without `Retry-After` (`ThrottlePolicy`).
@@ -161,8 +163,9 @@ impl RequestBudget {
             last_serial: 0,
             limits,
             protected: Costs::new(),
-            usage: BTreeMap::new(),
-            reservations: BTreeMap::new(),
+            usage: imbl::OrdMap::new(),
+            reservations: imbl::OrdMap::new(),
+            retirement_index: imbl::OrdSet::new(),
             latest_server_lower_ms: 0,
             blocked_until_ms: 0,
             throttle: ThrottlePolicy::default(),
@@ -171,6 +174,15 @@ impl RequestBudget {
             maximum_reservations,
             maximum_windows,
         })
+    }
+    /// Validate the full persisted accounting graph at a recovery boundary.
+    /// Ordinary transactions maintain these relations incrementally.
+    pub(crate) fn validate_restored(&mut self) -> Result<()> {
+        self.validate_accounting()?;
+        self.retirement_index = self.reservations.iter()
+            .filter_map(|(id, reservation)| Self::retirement_key(&self.limits, id, reservation).transpose())
+            .collect::<Result<_>>()?;
+        Ok(())
     }
     fn validate_accounting(&self) -> Result<()> {
         validate_limits(self.version, &self.limits)?;
@@ -289,11 +301,33 @@ impl RequestBudget {
         Ok(())
     }
     fn transact<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        self.validate_accounting()?;
+        // Persistent maps make this snapshot constant-time in the retained
+        // request history. Mutations copy only the affected tree paths, while
+        // the staged value preserves all-or-nothing transaction semantics.
         let mut next = self.clone();
         let result = action(&mut next)?;
         *self = next;
         Ok(result)
+    }
+    fn retirement_key(
+        limits: &BTreeMap<String, Limit>, id: &str, request: &Reservation,
+    ) -> Result<Option<(u64, u64, String)>> {
+        if !id.starts_with("service/")
+            && !matches!(request.state, AttemptState::Resolved | AttemptState::Abandoned)
+        {
+            return Ok(None);
+        }
+        let mut latest_end = 0;
+        for (dimension, starts) in &request.windows {
+            let width = limits.get(dimension).ok_or("unknown request retirement dimension")?.window_ms;
+            for start in starts {
+                let Some(end) = start.checked_add(width) else {
+                    return Ok(None);
+                };
+                latest_end = latest_end.max(end);
+            }
+        }
+        Ok(Some((latest_end, request.serial, id.to_owned())))
     }
     fn windows(&self, dimension: &str, time: TimeRange) -> Result<Vec<u64>> {
         time.validate()?;
@@ -346,17 +380,23 @@ impl RequestBudget {
                 state.updated_ms = time.lower_ms;
             }
         }
-        for (key, windows) in &mut self.usage {
-            let width = self
-                .limits
-                .get(key)
-                .ok_or("unknown retained rate dimension")?
-                .window_ms;
-            windows.retain(|start, _| {
-                start
-                    .checked_add(width)
-                    .is_none_or(|end| end > time.lower_ms)
-            });
+        let expired: Vec<_> = self.usage.iter().map(|(dimension, windows)| {
+            let width = self.limits.get(dimension)
+                .ok_or("unknown retained rate dimension")?.window_ms;
+            let starts = windows.iter().take_while(|(start, _)| {
+                start.checked_add(width).is_some_and(|end| end <= time.lower_ms)
+            }).map(|(start, _)| *start).collect::<Vec<_>>();
+            Ok((dimension.clone(), starts))
+        }).collect::<Result<_>>()?;
+        for (dimension, starts) in expired {
+            if let Some(windows) = self.usage.get_mut(&dimension) {
+                for start in starts {
+                    windows.remove(&start);
+                }
+                if windows.is_empty() {
+                    self.usage.remove(&dimension);
+                }
+            }
         }
         Ok(admitted)
     }
@@ -483,12 +523,11 @@ impl RequestBudget {
             return Ok(true);
         }
         for (dimension, limit) in &self.limits {
-            if self.usage.get(dimension).is_some_and(|windows| {
-                windows.keys().any(|start| {
+            if self.usage.get(dimension).and_then(|windows| windows.iter().next())
+                .is_some_and(|(start, _)| {
                     start.checked_add(limit.window_ms)
                         .is_some_and(|end| end <= admitted.lower_ms)
-                })
-            }) {
+                }) {
                 return Ok(true);
             }
             for start in self.windows(dimension, admitted)? {
@@ -642,19 +681,20 @@ impl RequestBudget {
                 }
                 windows.insert(dimension.clone(), starts);
             }
-            next.reservations.insert(
-                id.into(),
-                Reservation {
-                    serial,
-                    version,
-                    purpose,
-                    interval: time,
-                    costs,
-                    windows,
-                    state: AttemptState::Prepared,
-                    reflected: Default::default(),
-                },
-            );
+            let request = Reservation {
+                serial,
+                version,
+                purpose,
+                interval: time,
+                costs,
+                windows,
+                state: AttemptState::Prepared,
+                reflected: Default::default(),
+            };
+            if let Some(key) = Self::retirement_key(&next.limits, id, &request)? {
+                next.retirement_index.insert(key);
+            }
+            next.reservations.insert(id.into(), request);
             next.last_serial = serial;
             Ok(serial)
         })
@@ -759,7 +799,7 @@ impl RequestBudget {
     /// not exchange order state, and does not refund consumed request capacity.
     pub fn resolve(&mut self, id: &str, serial: u64) -> Result<()> {
         // This transition records certainty only and does not refund capacity.
-        let request = self.reservations.get_mut(id).ok_or("missing request")?;
+        let request = self.reservations.get(id).ok_or("missing request")?;
         if request.serial != serial
             || !matches!(
                 request.state,
@@ -768,39 +808,22 @@ impl RequestBudget {
         {
             return Err("unattempted response".into());
         }
-        request.state = AttemptState::Resolved;
+        let mut resolved = request.clone();
+        resolved.state = AttemptState::Resolved;
+        let retirement = Self::retirement_key(&self.limits, id, &resolved)?;
+        self.reservations.get_mut(id).ok_or("missing request")?.state = AttemptState::Resolved;
+        if let Some(key) = retirement {
+            self.retirement_index.insert(key);
+        }
         Ok(())
-    }
-
-    fn can_retire(
-        limits: &BTreeMap<String, Limit>,
-        lower_ms: u64,
-        id: &str,
-        request: &Reservation,
-    ) -> bool {
-        // Service requests are bounded by their windows even when unknown.
-        // Unresolved order requests continue to carry a transport obligation.
-        (id.starts_with("service/")
-            || matches!(request.state, AttemptState::Resolved | AttemptState::Abandoned))
-            && request.windows.iter().all(|(key, starts)| {
-                limits.get(key).is_some_and(|limit| {
-                    starts.iter().all(|start| {
-                        start
-                            .checked_add(limit.window_ms)
-                            .is_some_and(|end| end <= lower_ms)
-                    })
-                })
-            })
     }
 
     /// Check whether the writer needs to journal request retirement.
     pub fn has_retirable_requests(&self, time: TimeRange) -> Result<bool> {
         time.validate()?;
         let lower_ms = time.lower_ms.max(self.latest_server_lower_ms);
-        Ok(self
-            .reservations
-            .iter()
-            .any(|(id, request)| Self::can_retire(&self.limits, lower_ms, id, request)))
+        Ok(self.retirement_index.iter().next()
+            .is_some_and(|(expires_ms, _, _)| *expires_ms <= lower_ms))
     }
 
     /// Retire identities only after every possible accounting window has ended.
@@ -808,9 +831,14 @@ impl RequestBudget {
     pub(crate) fn retire_expired_requests(&mut self, time: TimeRange) -> Result<()> {
         self.transact(|next| {
             let time = next.advance(time)?;
-            let limits = &next.limits;
-            next.reservations
-                .retain(|id, request| !Self::can_retire(limits, time.lower_ms, id, request));
+            let retired: Vec<_> = next.retirement_index.iter()
+                .take_while(|(expires_ms, _, _)| *expires_ms <= time.lower_ms)
+                .cloned().collect();
+            for (expires_ms, serial, id) in retired {
+                let key = (expires_ms, serial, id);
+                next.reservations.remove(&key.2);
+                next.retirement_index.remove(&key);
+            }
             Ok(())
         })
     }
@@ -1002,9 +1030,12 @@ impl RequestBudget {
     }
     pub fn after_restart(&mut self) {
         self.ready = false;
-        for r in self.reservations.values_mut() {
-            if r.state == AttemptState::Attempted {
-                r.state = AttemptState::Unknown;
+        let attempted: Vec<_> = self.reservations.iter()
+            .filter(|(_, request)| request.state == AttemptState::Attempted)
+            .map(|(id, _)| id.clone()).collect();
+        for id in attempted {
+            if let Some(request) = self.reservations.get_mut(&id) {
+                request.state = AttemptState::Unknown;
             }
         }
     }
@@ -1064,5 +1095,57 @@ impl ManagedRequests {
             budget,
             command_costs,
         })
+    }
+
+    /// Conservative upper bound on command attempts over a finite operating
+    /// interval. Every command must consume a cost in at least one shared
+    /// fixed-window dimension. The bound grants every intersected window its
+    /// full configured capacity, so existing use and non-command traffic only
+    /// make the realized number smaller.
+    pub fn maximum_command_attempts(
+        &self,
+        operating_duration_ms: u64,
+        time_policy: crate::input::AccountingTimePolicy,
+    ) -> Result<u128> {
+        if time_policy.uncertainty_ms == 0
+            || time_policy.timeout_ms == 0
+            || time_policy.admission_ms < time_policy.timeout_ms
+        {
+            return Err("invalid request accounting time policy".into());
+        }
+        let uncertainty = u128::from(time_policy.uncertainty_ms)
+            .checked_mul(2)
+            .ok_or("request clock uncertainty overflow")?;
+        let accounting_span_ms = u128::from(operating_duration_ms)
+            .checked_add(uncertainty)
+            .and_then(|span| span.checked_add(u128::from(time_policy.admission_ms)))
+            .and_then(|span| span.checked_add(u128::from(time_policy.timeout_ms)))
+            .ok_or("request accounting span overflow")?;
+        let command_kinds = ["place", "amend", "cancel", "reduce"];
+        let mut maximum = None::<u128>;
+        for (dimension, limit) in &self.budget.limits {
+            let mut minimum_cost = u64::MAX;
+            let mut shared = true;
+            for kind in command_kinds {
+                let Some(cost) = self.command_costs.get(kind).and_then(|costs| costs.get(dimension)) else {
+                    shared = false;
+                    break;
+                };
+                minimum_cost = minimum_cost.min(*cost);
+            }
+            if !shared {
+                continue;
+            }
+            let windows = accounting_span_ms
+                .div_ceil(u128::from(limit.window_ms))
+                .checked_add(1)
+                .ok_or("request window count overflow")?;
+            let capacity = windows
+                .checked_mul(u128::from(limit.capacity))
+                .ok_or("request window capacity overflow")?;
+            let bound = capacity / u128::from(minimum_cost);
+            maximum = Some(maximum.map_or(bound, |prior| prior.min(bound)));
+        }
+        maximum.ok_or_else(|| "command costs lack a shared fixed-window limit".into())
     }
 }

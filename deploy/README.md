@@ -158,7 +158,7 @@ Trader 与 Learner 全程并行，后者不持有交易发送权限。监控须�
 
 目标机记录突发及持续输入率、峰值积压、最老未消费事实龄期、WAL 提交与保护发送尾延迟、积压回落时间以及长期 RSS 和磁盘占用。背压下先限速 Learner 和后台任务、完整消费有效事实。增险 Attempt 等待 Core WAL 异步持久回执并在发送前复验。纯撤单复用已持久化的准备记录，减仓保留发送前持久化。预持久化保护计划复用与过载合并仍待接通。同基础资产参考市场特征的前瞻消融与资源占用待目标机取证。
 
-东京 Shadow 运行和新版本现场指标没有当前可执行的部署观察入口。保留的历史证据与当前版本的源码状态分开记录；目标机持续运行、重启恢复和真实账户证据均为 `NotVerified`，见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。联合核代码进度见 [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96)。历史吞吐与当前未验收项见[实现状态](../docs/IMPLEMENTATION_STATUS.md#issue-跟踪)。
+当前版本的目标机持续运行、重启恢复和真实账户证据均为 `NotVerified`，见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。联合核代码进度见 [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96)。历史吞吐与当前未验收项见[实现状态](../docs/IMPLEMENTATION_STATUS.md#issue-跟踪)。
 
 
 ### Live 实例配置

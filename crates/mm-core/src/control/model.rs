@@ -7,10 +7,9 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 25;
+pub const MODEL_SCHEMA_VERSION: u32 = 26;
 
 /// Minimum resting age certified by the timed Post outcome.
-pub const TIMED_POST_MINIMUM_AGE_NS: u64 = 1_000_000;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,7 +426,7 @@ pub struct ExecutionEvidence {
     pub through: Watermark,
 }
 
-pub const COMMAND_EVIDENCE_VERSION: u32 = 1;
+pub const COMMAND_NON_FILL_OUTCOMES: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -439,16 +438,6 @@ pub struct ExecutionQualification {
     pub first_scored_attempt: Watermark,
     pub scored_through: Watermark,
     pub command_effects: Vec<CommandEffectCell>,
-    /// Classification of working orders with no conclusive cumulative fill.
-    /// Omission preserves historical WAL model identities during recovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command_evidence_version: Option<u32>,
-}
-
-impl ExecutionQualification {
-    pub fn current_command_evidence(&self) -> bool {
-        self.command_evidence_version == Some(COMMAND_EVIDENCE_VERSION)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -468,17 +457,15 @@ pub struct CommandEffectKey {
 #[serde(deny_unknown_fields)]
 pub struct CommandEffectCell {
     pub key: CommandEffectKey,
+    pub valid_until_ns: u64,
     /// Terminal Cancel, terminal rejection of a Post, amend cancelled,
-    /// result outstanding, unresolved, and a reserved historical WAL slot.
-    /// For unversioned evidence the first two slots could describe active
-    /// orders and the final slot stored the former timed Post outcome.
-    pub probabilities: [Interval; 6],
+    /// result outstanding, and unresolved.
+    pub probabilities: [Interval; COMMAND_NON_FILL_OUTCOMES],
     pub settled_fills: Vec<CommandFillOutcome>,
 }
 
 pub(super) enum CommandEffect<'a> {
     Applied,
-    PostEffectiveBeforeCut,
     Rejected,
     OldGenerationTerminated,
     Outstanding,
@@ -494,7 +481,6 @@ impl CommandEffectCell {
             CommandEffect::OldGenerationTerminated,
             CommandEffect::Outstanding,
             CommandEffect::Unresolved,
-            CommandEffect::PostEffectiveBeforeCut,
         ]).chain(self.settled_fills.iter().map(|fill| {
             (fill.probability, CommandEffect::SettledFill(fill))
         })).filter(|(probability, _)| probability.upper > 0.0)
@@ -735,8 +721,7 @@ impl ExecutionLaw {
             proof.trained_through.validate()?;
             proof.first_scored_attempt.validate()?;
             proof.scored_through.validate()?;
-            if proof.command_evidence_version.is_some_and(|version| version != COMMAND_EVIDENCE_VERSION)
-                || proof.qualified_at_ns >= proof.valid_until_ns
+            if proof.qualified_at_ns >= proof.valid_until_ns
                 || !is_sha256(&proof.market_parameters_sha256)
                 || proof.trained_through.sequence == 0
                 || proof.first_scored_attempt.sequence <= proof.trained_through.sequence
@@ -752,7 +737,13 @@ impl ExecutionLaw {
             {
                 return Err("command effect cells are empty, duplicated or unsorted".into());
             }
+            if proof.command_effects.iter().map(|cell| cell.valid_until_ns).max() != Some(proof.valid_until_ns) {
+                return Err("execution horizon differs from its command cells".into());
+            }
             for cell in &proof.command_effects {
+                if cell.valid_until_ns <= proof.qualified_at_ns {
+                    return Err("invalid command cell evidence horizon".into());
+                }
                 let key = cell.key;
                 key.geometry.validate(key.operation)?;
                 use super::kernel::EventTag;
@@ -764,15 +755,11 @@ impl ExecutionLaw {
                 };
                 if key.end_ns == 0 || !valid_row
                     || (key.operation != CommandOperation::Amend && cell.probabilities[2].upper != 0.0)
-                    || ((key.operation != CommandOperation::Post || key.end_ns < TIMED_POST_MINIMUM_AGE_NS)
-                        && cell.probabilities[5].upper != 0.0)
                 {
                     return Err("invalid conditional command effect row".into());
                 }
-                if proof.current_command_evidence()
-                    && ((key.operation != CommandOperation::Cancel && cell.probabilities[0].upper != 0.0)
-                        || (key.operation != CommandOperation::Post && cell.probabilities[1].upper != 0.0)
-                        || cell.probabilities[5].upper != 0.0)
+                if (key.operation != CommandOperation::Cancel && cell.probabilities[0].upper != 0.0)
+                    || (key.operation != CommandOperation::Post && cell.probabilities[1].upper != 0.0)
                 {
                     return Err("uncertified active-order zero-fill probability".into());
                 }
@@ -861,11 +848,7 @@ impl Model {
     pub fn economic_valid_until(&self, now_ns: u64) -> Option<u64> {
         self.market.qualification.as_ref()?;
         if !self.execution.qualified_at(now_ns) { return None; }
-        let commands = self.execution.qualification.as_ref()?.valid_until_ns;
-        let fills = self.execution.fill_cells.iter()
-            .filter(|cell| !cell.shared_service || !cell.joint_service_features.is_empty())
-            .map(|cell| cell.valid_until_ns).max()?;
-        let end = self.expires_ns.min(commands).min(fills);
+        let end = self.expires_ns.min(self.execution.qualification.as_ref()?.valid_until_ns);
         (now_ns < end).then_some(end)
     }
 

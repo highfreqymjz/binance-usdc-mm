@@ -15,7 +15,7 @@ use mm_core::{
         fill::FillCell,
         market::Touch,
         model::{
-            CommandEffectCell, CommandEffectKey, CommandFillOutcome, CommandFillShape,
+            CommandEffectCell, CommandEffectKey, CommandFillOutcome, CommandFillShape, COMMAND_NON_FILL_OUTCOMES,
             CommandGeometry, CommandOperation, CommandQuote,
             ExecutionEvidence, ExecutionLaw,
             ExecutionQualification, MarketFeature, MarketLaw, MarketQualification,
@@ -189,6 +189,35 @@ fn read_publication(path: &Path) -> Result<Option<Publication>> {
         return Err("published snapshot identity differs from its content".into());
     }
     Ok(Some(published))
+}
+
+#[derive(Deserialize)]
+struct PublicationSchemaInspection {
+    snapshot: Option<SnapshotSchemaInspection>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotSchemaInspection {
+    schema_version: Option<u32>,
+}
+
+/// Old control snapshots are derived publications, not recovery state. Remove
+/// their containing bundle before the Learner reads its current publication so
+/// the current Learner can rebuild it from the authoritative Core and learner
+/// state. The old payload is skipped and never deserialized into current model
+/// or snapshot types.
+fn remove_obsolete_publication(path: &Path) -> Result<()> {
+    let Some(publication) = read_bounded::<PublicationSchemaInspection>(path, MAX_BUNDLE_BYTES)? else {
+        return Ok(());
+    };
+    let schema = publication
+        .snapshot
+        .and_then(|snapshot| snapshot.schema_version);
+    if schema.is_some_and(|version| version < SNAPSHOT_SCHEMA_VERSION) {
+        fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        sync_directory(path.parent().ok_or("publication directory missing")?)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- retention
@@ -3403,7 +3432,7 @@ impl AttemptPublicSample {
 
     fn effect_index(&self, shape: Option<CommandFillShape>, shapes: &[CommandFillShape]) -> usize {
         match shape {
-            Some(shape) => shapes.binary_search(&shape).map_or(4, |index| 6 + index),
+            Some(shape) => shapes.binary_search(&shape).map_or(4, |index| COMMAND_NON_FILL_OUTCOMES + index),
             None => self.effect_without_settled_fill(),
         }
     }
@@ -3442,7 +3471,7 @@ fn effect_bounds(
     let log_family = Interval::from_integer(cells as i128).scale(4.0 * INVERSE_COVERAGE_MISSES)?.ln()?;
     let margin = log_family.add(log_comparisons)?.div_positive(n.scale(2.0)?)?.sqrt()?.upper;
     let deviations = Interval::new(-margin, margin)?;
-    let mut counts = vec![0_u64; 6 + shapes.len()];
+    let mut counts = vec![0_u64; COMMAND_NON_FILL_OUTCOMES + shapes.len()];
     for &(sample, shape) in samples {
         counts[sample.effect_index(shape, shapes)] += 1;
     }
@@ -3450,7 +3479,6 @@ fn effect_bounds(
         if (index == 0 && operation != CommandOperation::Cancel)
             || (index == 1 && operation != CommandOperation::Post)
             || (index == 2 && operation != CommandOperation::Amend)
-            || index == 5
         {
             return Ok(Interval::point(0.0));
         }
@@ -3510,7 +3538,7 @@ impl AttemptPublicEvidence {
         let mut first_scored_attempt: Option<Watermark> = None;
         let mut scored_through: Option<Watermark> = None;
         let mut qualified_at_ns = 0;
-        let mut valid_until_ns = expires_ns;
+        let mut valid_until_ns = 0;
         let mut command_effects = Vec::new();
         let mut mark_observations = Vec::new();
         let cells = groups.len();
@@ -3541,8 +3569,14 @@ impl AttemptPublicEvidence {
             }) {
                 continue;
             }
+            let cell_valid_until_ns = train.iter().chain(&score)
+                .map(|(sample, _)| sample.attempted_ns.saturating_add(window.age_ns))
+                .min()?.min(expires_ns);
+            if cell_valid_until_ns <= window.now_ns {
+                continue;
+            }
             let mark_by_outcome = |samples: &[(&AttemptPublicSample, Option<CommandFillShape>)]| {
-                let mut moments = vec![AttemptMarkObservations::default(); 6 + shapes.len()];
+                let mut moments = vec![AttemptMarkObservations::default(); COMMAND_NON_FILL_OUTCOMES + shapes.len()];
                 let tick_atoms = window.units.tick as f64;
                 for &(sample, shape) in samples {
                     let outcome = &mut moments[sample.effect_index(shape, &shapes)];
@@ -3568,7 +3602,7 @@ impl AttemptPublicEvidence {
                 training: mark_by_outcome(&train),
                 scoring: mark_by_outcome(&score),
             });
-            let settled_fills = shapes.into_iter().zip(prediction[6..].iter().copied())
+            let settled_fills = shapes.into_iter().zip(prediction[COMMAND_NON_FILL_OUTCOMES..].iter().copied())
                 .map(|(shape, probability)| {
                     let fees = fees?;
                     Some(CommandFillOutcome {
@@ -3577,7 +3611,10 @@ impl AttemptPublicEvidence {
                     })
                 }).collect::<Option<Vec<_>>>()?;
             command_effects.push(CommandEffectCell {
-                key: stratum, probabilities: prediction[..6].try_into().ok()?, settled_fills,
+                key: stratum,
+                valid_until_ns: cell_valid_until_ns,
+                probabilities: prediction[..COMMAND_NON_FILL_OUTCOMES].try_into().ok()?,
+                settled_fills,
             });
             for (sample, _) in &train {
                 if trained_through.as_ref().is_none_or(|cut| cut.sequence < sample.retained_through.sequence) {
@@ -3594,8 +3631,8 @@ impl AttemptPublicEvidence {
             }
             for (sample, _) in train.iter().chain(&score) {
                 qualified_at_ns = qualified_at_ns.max(sample.review_deadline_ns);
-                valid_until_ns = valid_until_ns.min(sample.attempted_ns.saturating_add(window.age_ns));
             }
+            valid_until_ns = valid_until_ns.max(cell_valid_until_ns);
         }
         if command_effects.is_empty() || qualified_at_ns >= valid_until_ns || window.now_ns >= valid_until_ns {
             return None;
@@ -3607,7 +3644,6 @@ impl AttemptPublicEvidence {
             first_scored_attempt: first_scored_attempt?,
             scored_through: scored_through?,
             command_effects,
-            command_evidence_version: Some(mm_core::control::model::COMMAND_EVIDENCE_VERSION),
         }, mark_observations))
     }
 
@@ -5084,6 +5120,7 @@ struct Status<'a> {
     markout_evicted_fill_through_ns: Option<u64>,
     retained_window_markouts: Option<BTreeMap<String, WindowMarkoutSummary>>,
     latest_completed_window: Option<&'a CompletedWindow>,
+    operating_profit_rate_target: Option<f64>,
     retained_first_arrival_coverage: Option<fill_learning::ArrivalCoverage>,
     constraints: Option<&'a OperatingConstraints>,
     consecutive_saturated_violations: std::collections::BTreeMap<&'static str, u32>,
@@ -5093,7 +5130,7 @@ struct Status<'a> {
     pending_fill_labels: usize,
     fill_diagnostic_exposures_evicted: u64,
     fill_labels_untracked_at_capacity: u64,
-    /// Retained pre-migration scores. Current labels have a separate accumulator.
+    /// Scores recomputed over retained native-evidence exposures. Newly settled labels use a separate accumulator.
     fill_forecast_errors: &'a fill_learning::ForecastErrors,
     native_fill_forecast_errors: Option<&'a fill_learning::ForecastErrors>,
     /// Current attribution only. Buy, sell, each with zero and positive queue-ahead groups.
@@ -5211,7 +5248,9 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     let adapter_binding = config.binding.adapter_fingerprint()?;
     // Trader can still consume the atomic release even if the Learner
     // stopped before saving the checkpoint that names it.
-    let mut last_publication = read_publication(&directory.join(PUBLICATION_FILE))?.map(Arc::new);
+    let publication_path = directory.join(PUBLICATION_FILE);
+    remove_obsolete_publication(&publication_path)?;
+    let mut last_publication = read_publication(&publication_path)?.map(Arc::new);
     if last_publication.as_ref().is_some_and(|release| release.adapter_binding != adapter_binding) {
         return Err("control release belongs to another deployment or environment".into());
     }
@@ -5562,12 +5601,9 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         }
                     }
                     if !solved_at_cut && let Some(candidate) = snapshot.as_ref() {
-                        let coverage = state.check_inventory_funding(m, candidate, now_ns).and_then(|()| {
-                            let lattice = state.inventory_lattice(
-                                now_ns, m.support.maximum_inventory_lots, continuation.maximum_gross_lots,
-                            )?;
-                            candidate.inventory_values.require_lattice_coverage(&lattice)
-                        });
+                        let coverage = state.inventory_lattice(
+                            now_ns, m.support.maximum_inventory_lots, continuation.maximum_gross_lots,
+                        ).and_then(|lattice| candidate.inventory_values.require_lattice_coverage(&lattice));
                         if let Err(reason) = coverage {
                             snapshot = None;
                             current.last_refusal = Some(format!("inventory lattice: {reason}"));
@@ -5867,6 +5903,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     .filter(|(w, _)| current.execution.markout_window.started_ns.is_some_and(|at| at <= w.start_ns))
                     .map(|(w, (_, _, state))| current.execution.markout_window.summary(state, w)),
                 latest_completed_window: current.windows.completed.last(),
+                operating_profit_rate_target: authorization.map(|scope| scope.minimum_profit_rate),
                 retained_first_arrival_coverage: current.windows.completed.last().map(|w|
                     current.fill_learning.arrival_coverage(w.start_ns, w.end_ns)),
                 constraints: current.constraints.as_ref(),

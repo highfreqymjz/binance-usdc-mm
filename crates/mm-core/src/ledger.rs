@@ -11,7 +11,7 @@ pub struct Trade {
     pub id: u64,
     /// Venue's unscoped execution sequence. The ledger's key is still the
     /// account-scoped identity above.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_option")]
     pub native_trade_id: Option<u64>,
     /// Managed order identified by the canonical fill evidence.
     #[serde(deserialize_with = "required_option")]

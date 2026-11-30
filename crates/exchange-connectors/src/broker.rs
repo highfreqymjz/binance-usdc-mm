@@ -141,16 +141,14 @@ impl Drop for Permit {
         }
     }
 }
-pub fn permit(broker: &Option<Arc<Broker>>, kind: Kind) -> Result<Option<Permit>> {
-    if kind == Kind::WsMessage && let Some(window) = broker.as_ref().and_then(|broker| broker.local_messages.as_ref()) {
+pub fn permit(broker: &Broker, kind: Kind) -> Result<Option<Permit>> {
+    if kind == Kind::WsMessage && let Some(window) = &broker.local_messages {
         window.lock().map_err(|_| "WebSocket message accounting unavailable")?.debit()?;
         return Ok(None);
     }
-    let p = broker.as_ref().map(|b| b.authorize(kind)).transpose()?;
-    if let Some(p) = &p {
-        p.check()?;
-    }
-    Ok(p)
+    let permit = broker.authorize(kind)?;
+    permit.check()?;
+    Ok(Some(permit))
 }
 pub fn finish(permit: Option<Permit>, ok: bool, status: Option<u16>, retry: Option<u64>) {
     if let Some(p) = permit {

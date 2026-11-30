@@ -318,6 +318,33 @@ impl StepRow {
             None => Ok(FillMoments::zero()),
         }
     }
+
+    fn fill_probability(&self, order: usize, scratch: &mut MixtureScratch) -> Result<Interval> {
+        if let Some((target, moments)) = self.shared_fill_moments
+            && target == order
+        {
+            return Ok(moments.probability);
+        }
+        if matches!(self.execution.as_ref(), Some(CalibratedFill::SharedService { order: target }) if *target == order) {
+            return Err("shared FIFO execution lacks its moment prefix".into());
+        }
+        if let Some(CalibratedFill::Projected { order: target, outcomes }) = &self.execution
+            && *target == order
+        {
+            return scratch.interval(outcomes.iter().map(|fill| {
+                let indicator = Interval {
+                    lower: if fill.lots.lower >= 1.0 { 1.0 } else { 0.0 },
+                    upper: if fill.lots.upper >= 1.0 { 1.0 } else { 0.0 },
+                };
+                (fill.outcome.probability, indicator)
+            })).and_then(|moments| moments.probability());
+        }
+        Ok(if self.fills.iter().any(|fill| fill.order == order) {
+            Interval { lower: 0.0, upper: 1.0 }
+        } else {
+            Interval::point(0.0)
+        })
+    }
 }
 
 fn fill_total_bounds(
@@ -943,12 +970,6 @@ pub(crate) fn command_inventory_state(
     let proof = input.execution.qualification.as_ref().filter(|proof| {
         (proof.qualified_at_ns..proof.valid_until_ns).contains(&input.now_ns)
     }).ok_or("Unknown: reference command lacks applicable private execution evidence")?;
-    if source_remaining != anchor {
-        let expiry_remaining = continuation.operating_end_ns.saturating_sub(proof.valid_until_ns) as f64 / 1e9;
-        if source_remaining.lower <= expiry_remaining {
-            return Err("Unknown: private execution law expires within the command source-time region".into());
-        }
-    }
     // Old and amended generations share the order's cumulative quantity.
     // The gross bound counts their maximum once and retains every other order.
     let quoted_price = previous.into_iter().chain(requested).chain(other_orders.iter().copied())
@@ -964,13 +985,17 @@ pub(crate) fn command_inventory_state(
     let mut row_forecasts = forecast.as_ref().map(|_| Vec::with_capacity(review.rows.len()));
     let mut outcome_forecasts = Vec::new();
     let mut forecast_scratch = MixtureScratch::default();
-    let reviews = review.rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
+    let review_end_ns = review.review_end_ns();
+    let rows = &review.rows;
+    let law = &review.law;
+    let command_cells = &mut review.command_cells;
+    let reviews = rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
         let key = row.command_effect_key(command.operation, geometry, concurrent_orders_sha256);
         // One immutable execution law backs this review. Retain only indices
         // into actual evidence, so missing quote geometry cannot grow the cache.
-        let cache_levels = usize::BITS - review.command_cells.len().leading_zeros();
+        let cache_levels = usize::BITS - command_cells.len().leading_zeros();
         work.charge(cache_levels as usize + 1)?;
-        let index = if let Some(&index) = review.command_cells.get(&key) {
+        let index = if let Some(&index) = command_cells.get(&key) {
             index
         } else {
             let evidence_levels = usize::BITS - proof.command_effects.len().leading_zeros();
@@ -979,18 +1004,29 @@ pub(crate) fn command_inventory_state(
                 .map_err(|_| "Unknown: reference command lacks applicable private execution evidence")?;
             reserve_solver_items::<(super::model::CommandEffectKey, usize)>(work, 4)?;
             work.charge(cache_levels as usize + 1)?;
-            review.command_cells.insert(key, index);
+            command_cells.insert(key, index);
             index
         };
         let cell = proof.command_effects.get(index)
             .filter(|cell| cell.key == key)
             .ok_or("Unknown: reference command lacks applicable private execution evidence")?;
+        let covered = if source_remaining == anchor {
+            review_end_ns < cell.valid_until_ns
+        } else if cell.valid_until_ns > continuation.operating_end_ns {
+            true
+        } else {
+            let expiry_remaining = (continuation.operating_end_ns - cell.valid_until_ns) as f64 / 1e9;
+            source_remaining.lower > expiry_remaining + deadline.upper
+        };
+        if !covered {
+            return Err("Unknown: conditional command evidence expires before review completes".into());
+        }
         // Conditioning on a private outcome can change the review duration.
         let elapsed = row.time_support_seconds;
         let remaining = if source_remaining == anchor {
-            review.law.successor_remaining(row.review_timing())?
+            law.successor_remaining(row.review_timing())?
         } else {
-            review.law.regional_successor_remaining(row.review_timing(), source_remaining)?
+            law.regional_successor_remaining(row.review_timing(), source_remaining)?
         };
         let capital_seconds = capital.mul(elapsed)?.max(Interval::point(0.0));
         let review_mark = mark.add(row.mark_change_ticks)?
@@ -1030,37 +1066,15 @@ pub(crate) fn command_inventory_state(
                 row.mark_change_ticks
             };
             let (minimum, maximum, price, continuation_value) = match effect {
-                CommandEffect::Applied if command.operation == super::model::CommandOperation::Cancel => {
+                CommandEffect::Applied => {
                     // A confirmed Cancel has removed the referenced generation.
                     // Its later execution mass is zero. Any fill ordered before
                     // the cancellation is represented by the separate settled
                     // fill outcomes, so no residual-order continuation applies.
                     (0, 0, all_prices, ValueVector::zero())
                 }
-                CommandEffect::Applied | CommandEffect::PostEffectiveBeforeCut => {
-                    let successor = requested.ok_or("Unknown: applied command lacks successor order")?;
-                    let minimum_age = if matches!(effect, CommandEffect::PostEffectiveBeforeCut) {
-                        super::model::TIMED_POST_MINIMUM_AGE_NS
-                    } else {
-                        0
-                    };
-                    let value = if other_orders.is_empty() { continuation.resting_order_value_at_ages(
-                        successor, successor.remaining_lots, successor.remaining_lots, remaining,
-                        minimum_age..=key.end_ns,
-                    )?.0 } else { continuation.joint_resting_residual.clone()
-                        .ok_or("Unknown: concurrent successor orders lack joint continuation")? };
-                    (0, 0, all_prices, value)
-                }
-                CommandEffect::Rejected if command.operation == super::model::CommandOperation::Post => {
-                    (0, 0, all_prices, ValueVector::zero())
-                }
                 CommandEffect::Rejected => {
-                    let successor = previous.ok_or("Unknown: rejected command lacks prior order")?;
-                    let value = if other_orders.is_empty() { continuation.existing_order_review_value(
-                        successor, remaining, key.start_ns..=key.end_ns,
-                    )? } else { continuation.joint_resting_residual.clone()
-                        .ok_or("Unknown: concurrent successor orders lack joint continuation")? };
-                    (0, 0, all_prices, value)
+                    (0, 0, all_prices, ValueVector::zero())
                 }
                 CommandEffect::OldGenerationTerminated => (0, 0, all_prices, ValueVector::zero()),
                 CommandEffect::Outstanding | CommandEffect::Unresolved => {
@@ -1476,13 +1490,13 @@ impl InventoryReviewKernel {
             let Some(CalibratedFill::SharedService { order }) = row.execution.as_ref() else { continue };
             let order = *order;
             let fill_key = row.fill_key(input, order)?.ok_or("calibrated fill has no conditional key")?;
-            let evidence = input.execution.fill_cell(fill_key, input.now_ns)
+            let evidence = input.execution.fill_cell(fill_key, input.fill_evidence_through_ns())
                 .filter(|evidence| evidence.shared_service)
                 .ok_or("shared FIFO execution lacks current service evidence")?;
             let channel = row.aggregate_channel.ok_or("calibrated fill has no aggregate channel")?;
             let service = ServiceTailKey::new(channel,
                 input.orders[order].ahead_lots, input.execution.service_fraction);
-            let rate = input.execution.fill_service_rate(fill_key, input.now_ns)
+            let rate = input.execution.fill_service_rate(fill_key, input.fill_evidence_through_ns())
                 .or(evidence.fill_rate_log_multiplier);
             let key = SharedFillPrefixKey {
                 service, evidence: evidence.key,
@@ -1552,19 +1566,46 @@ impl InventoryReviewKernel {
     }
 
     /// P(the order fills at least one lot by the horizon), using the same
-    /// conditional fill moments and retained execution evidence as economic
-    /// forecasts.
+    /// conditional execution evidence without materializing full fill moments.
     pub(super) fn matched_fill_probability(
-        &mut self, input: &KernelInput<'_>, order: usize, work: &mut dyn SolverWork,
+        &mut self, input: &KernelInput<'_>, order: usize, service_fraction: Interval,
+        work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        let rows = self.fill_forecast_rows(input, work)?;
+        let rows = self.review_rows_at_service(
+            input, input.horizon_seconds, service_fraction, false, work,
+        )?;
         let mut scratch = MixtureScratch::default();
         work.charge(rows.len())?;
         reserve_solver_items::<(Interval, Interval)>(work, rows.len())?;
         let mut probabilities = Vec::with_capacity(rows.len());
         for row in rows.iter().filter(|row| row.probability.upper > 0.0) {
-            let moments = row.fill_moments(order, input.orders[order].remaining_lots, &mut scratch)?;
-            probabilities.push((row.probability, moments.probability));
+            let probability = match row.execution.as_ref() {
+                Some(CalibratedFill::SharedService { order: target }) if *target == order => {
+                    let fill_key = row.fill_key(input, order)?
+                        .ok_or("shared FIFO execution lacks its conditional key")?;
+                    let evidence = input.execution.fill_cell(fill_key, input.fill_evidence_through_ns())
+                        .filter(|evidence| evidence.shared_service)
+                        .ok_or("shared FIFO execution lacks current service evidence")?;
+                    let rate = input.execution.fill_service_rate(fill_key, input.fill_evidence_through_ns())
+                        .or(evidence.fill_rate_log_multiplier);
+                    let channel = row.aggregate_channel
+                        .ok_or("shared FIFO execution lacks its aggregate channel")?;
+                    let service = ServiceTailKey::new(
+                        channel, input.orders[order].ahead_lots, service_fraction,
+                    );
+                    let structural = structural_service_tail(&self.quantity_laws[channel], service, 1)?;
+                    let tail = match rate {
+                        Some(rate) => calibrate_hazard_tail(structural, rate)?,
+                        None => structural,
+                    };
+                    let physical_cap = self.quantity_laws[channel].tail(1)?.upper;
+                    tail.clamp(0.0, physical_cap)
+                        .map_err(|_| "Unknown: shared service contradicts physical quantity support")?
+                        .probability()?
+                }
+                _ => row.fill_probability(order, &mut scratch)?,
+            };
+            probabilities.push((row.probability, probability));
         }
         scratch.interval(probabilities.iter().copied())?.probability()
     }
@@ -1572,11 +1613,22 @@ impl InventoryReviewKernel {
     fn review_rows(
         &mut self, input: &KernelInput<'_>, earliest_deadline: f64, work: &mut dyn SolverWork,
     ) -> Result<Vec<StepRow>> {
+        self.review_rows_at_service(
+            input, earliest_deadline, input.execution.service_fraction, true, work,
+        )
+    }
+
+    fn review_rows_at_service(
+        &mut self, input: &KernelInput<'_>, earliest_deadline: f64,
+        service_fraction: Interval, include_structural_execution: bool,
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<StepRow>> {
         input.validate()?;
         if !self.matches(input) {
             return Err("kernel input does not share the review's market state".into());
         }
         let horizon = input.horizon_seconds;
+        let fill_evidence_through = input.fill_evidence_through_ns();
         work.charge(ARRIVAL_BOUNDARIES_NS.len().checked_add(3)
             .ok_or("review breakpoint work overflow")?)?;
         reserve_solver_items::<f64>(work, ARRIVAL_BOUNDARIES_NS.len().checked_add(3)
@@ -1604,8 +1656,8 @@ impl InventoryReviewKernel {
         reserve_solver_items::<Fill>(work, ladder_capacity)?;
         let bids = Ladder::build(input, 1)?;
         let asks = Ladder::build(input, -1)?;
-        let bid_fills = bids.fill_support(input.execution.service_fraction)?;
-        let ask_fills = asks.fill_support(input.execution.service_fraction)?;
+        let bid_fills = bids.fill_support(service_fraction)?;
+        let ask_fills = asks.fill_support(service_fraction)?;
         let rows_per_segment = self.quantity_laws.len().checked_add(4)
             .ok_or("review row capacity overflow")?;
         let row_capacity = breaks.windows(2).count().checked_mul(rows_per_segment)
@@ -1650,13 +1702,13 @@ impl InventoryReviewKernel {
                     let key = FillCellKey::for_trade(context, Interval::new(a, b)?)?;
                     let maximum = fills.iter().find(|fill| fill.order == *order)
                         .map_or(0, |fill| fill.lots.upper as i64);
-                    if let Some(evidence) = input.execution.fill_cell(key, input.now_ns)
+                    if let Some(evidence) = input.execution.fill_cell(key, fill_evidence_through)
                         && evidence.shared_service
                     {
                         Some(CalibratedFill::SharedService { order: *order })
-                    } else if let Some(evidence) = input.execution.fill_cell(key, input.now_ns) {
-                        let service_rate = input.execution.fill_service_rate(key, input.now_ns);
-                        let key = ServiceTailKey::new(channel, *ahead, input.execution.service_fraction);
+                    } else if let Some(evidence) = input.execution.fill_cell(key, fill_evidence_through) {
+                        let service_rate = input.execution.fill_service_rate(key, fill_evidence_through);
+                        let key = ServiceTailKey::new(channel, *ahead, service_fraction);
                         ensure_quantity_bands(&mut self.quantity_bands, maximum, work)?;
                         let bands = self.quantity_bands.get(&maximum)
                             .ok_or("review quantity bands were not cached")?;
@@ -1685,9 +1737,10 @@ impl InventoryReviewKernel {
                 } else {
                     None
                 };
-                let structural_execution = if let [(order, _, ahead)] = ladder.own.as_slice()
+                let structural_execution = if include_structural_execution
+                    && let [(order, _, ahead)] = ladder.own.as_slice()
                 {
-                    let key = ServiceTailKey::new(channel, *ahead, input.execution.service_fraction);
+                    let key = ServiceTailKey::new(channel, *ahead, service_fraction);
                     let maximum = input.orders[*order].remaining_lots;
                     ensure_quantity_bands(&mut self.quantity_bands, maximum, work)?;
                     let bands = self.quantity_bands.get(&maximum)
@@ -1848,6 +1901,10 @@ impl InventoryReviewKernel {
 }
 
 impl KernelInput<'_> {
+    pub(super) fn fill_evidence_through_ns(&self) -> u64 {
+        self.now_ns.saturating_add((self.horizon_seconds * 1e9).ceil() as u64)
+    }
+
     fn validate(&self) -> Result<()> {
         self.mark_variation.validate()?;
         let p = &self.law.parameters;

@@ -119,12 +119,6 @@ impl Health {
             && self.isolated_equity >= self.maintenance_and_exit
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Reservation {
-    pub loss: i128,
-    pub experiment: i128,
-    pub margin: i128,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Renewal {
     pub generation: u64,
@@ -145,7 +139,8 @@ pub struct Safety {
     #[serde(deserialize_with = "Option::deserialize")]
     pub confirmed: Option<Renewal>,
     pub renewal_generation: u64,
-    pub reservations: OrdMap<String, Reservation>,
+    /// Outstanding disposal cost reserved by identification orders.
+    pub reservations: OrdMap<String, i128>,
     /// Loss already consumed cannot be replenished by a health tick or profits.
     pub consumed_loss: i128,
     pub consumed_experiment: i128,
@@ -268,13 +263,8 @@ impl Safety {
                     < self.policy.countdown_ms - self.policy.delivery_budget_ms
         })
     }
-    pub fn reserve(&mut self, id: &str, reservation: Reservation) -> Result<()> {
-        if id.is_empty()
-            || reservation.loss < 0
-            || reservation.experiment < 0
-            || reservation.margin < 0
-            || reservation.experiment > reservation.loss
-        {
+    pub fn reserve(&mut self, id: &str, reservation: i128) -> Result<()> {
+        if id.is_empty() || reservation < 0 {
             return Err("invalid risk reservation".into());
         }
         if let Some(old) = self.reservations.get(id) {
@@ -297,28 +287,20 @@ impl Safety {
         contingent_loss: i128,
     ) -> Result<()> {
         let h = self.health.as_ref().ok_or("missing account risk evidence")?;
-        let mut loss = self.consumed_loss.max(observed_loss)
-            .checked_add(contingent_loss).ok_or("loss reservation overflow")?;
-        let (mut experiment, mut margin) = (self.consumed_experiment, 0_i128);
-        for r in self.reservations.values() {
-            loss = loss
-                .checked_add(r.loss)
-                .ok_or("loss reservation overflow")?;
-            experiment = experiment
-                .checked_add(r.experiment)
-                .ok_or("experiment reservation overflow")?;
-            margin = margin
-                .checked_add(r.margin)
-                .ok_or("margin reservation overflow")?;
-        }
+        let reserved = self.reserved_experiment()?;
+        let loss = self.consumed_loss.max(observed_loss)
+            .checked_add(contingent_loss).and_then(|loss| loss.checked_add(reserved))
+            .ok_or("loss reservation overflow")?;
+        let experiment = self.consumed_experiment.checked_add(reserved)
+            .ok_or("experiment reservation overflow")?;
         if loss > mandate.maximum_loss_product_atoms
             || experiment > mandate.experiment_loss_product_atoms
-            || margin > h.free_margin
+            || h.free_margin < 0
             || h.isolated_equity < h.maintenance_and_exit
         {
             return Err(format!(
                 "shared loss/experiment/margin budget exceeded: loss {loss}/{} experiment \
-                 {experiment}/{} margin {margin}/{} isolated equity {}/{} over {} reservations",
+                 {experiment}/{} free margin {} isolated equity {}/{} over {} reservations",
                 mandate.maximum_loss_product_atoms,
                 mandate.experiment_loss_product_atoms,
                 h.free_margin,
@@ -328,6 +310,10 @@ impl Safety {
             ));
         }
         Ok(())
+    }
+    pub(crate) fn reserved_experiment(&self) -> Result<i128> {
+        self.reservations.values().try_fold(0_i128, |sum, &reserved|
+            sum.checked_add(reserved).ok_or_else(|| "experiment reserve total overflow".into()))
     }
     pub fn release(&mut self, id: &str) {
         self.reservations.remove(id);

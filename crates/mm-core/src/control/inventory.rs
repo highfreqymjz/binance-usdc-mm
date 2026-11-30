@@ -1548,6 +1548,9 @@ pub struct InventoryBoundary {
     pub maximum_step_seconds: f64,
     pub poisson_tail_tolerance: f64,
     pub maximum_solver_work: usize,
+    /// Upper bound on place, amend, cancel and reduce requests through T,
+    /// derived from fixed-window request caps and the time-accounting envelope.
+    pub maximum_command_attempts: u128,
     /// Absolute permitted time-envelope excess, in each reward's economic units.
     pub time_value_tolerance: ValueVector,
     /// Complete certified Funding schedule for this operating horizon.
