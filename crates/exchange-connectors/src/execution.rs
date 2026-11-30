@@ -281,6 +281,7 @@ pub(crate) fn record_usage(
     engine: &mut Engine,
     response: &Response,
     time: TimeRange,
+    request: Option<String>,
 ) -> Result<()> {
     if let Some(throttle) = response.throttle() {
         engine.apply(Event::RequestThrottled {
@@ -301,7 +302,7 @@ pub(crate) fn record_usage(
         .map(|(name, used)| (name.clone(), *used))
         .collect();
     if !used.is_empty() {
-        engine.apply(Event::RequestObserved { time, used })?;
+        engine.apply(Event::RequestObserved { time, used, request })?;
     }
     Ok(())
 }
@@ -841,7 +842,7 @@ impl AsyncDispatch {
                         command_id: self.id,
                         payload: payload.clone(),
                     })?;
-                    record_usage(engine, &raw, self.accounting_time)?;
+                    record_usage(engine, &raw, self.accounting_time, Some(format!("core/{}", self.id)))?;
                     let uncertainty = if std::time::Instant::now() >= self.completion_deadline {
                         Some("order response arrived outside bounded completion window".into())
                     } else if !raw.complete {

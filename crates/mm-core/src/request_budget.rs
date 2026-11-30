@@ -46,6 +46,11 @@ pub struct Reservation {
     pub costs: Costs,
     pub windows: BTreeMap<String, Vec<u64>>,
     pub state: AttemptState,
+    /// Dimensions whose cost a venue counter reported on this request's own
+    /// response already includes (`observe`): its single possible window
+    /// counts the cost once, in `observed`, instead of again in `attempted`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub reflected: std::collections::BTreeSet<String>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
@@ -214,6 +219,10 @@ impl RequestBudget {
                 || r.version == 0
                 || r.version > self.version
                 || r.windows.len() != r.costs.len()
+                || r.reflected.iter().any(|dimension| {
+                    r.windows.get(dimension).is_none_or(|starts| starts.len() != 1)
+                        || matches!(r.state, AttemptState::Prepared | AttemptState::Abandoned)
+                })
             {
                 return Err("invalid restored request identity/schema".into());
             }
@@ -240,13 +249,18 @@ impl RequestBudget {
                         }
                         AttemptState::Attempted
                         | AttemptState::Unknown
-                        | AttemptState::Resolved => {
+                        | AttemptState::Resolved
+                            if !r.reflected.contains(dimension) =>
+                        {
                             value.1 = value
                                 .1
                                 .checked_add(*cost)
                                 .ok_or("restored attempt overflow")?
                         }
-                        AttemptState::Abandoned => {}
+                        AttemptState::Attempted
+                        | AttemptState::Unknown
+                        | AttemptState::Resolved
+                        | AttemptState::Abandoned => {}
                     }
                 }
             }
@@ -596,6 +610,7 @@ impl RequestBudget {
                     costs,
                     windows,
                     state: AttemptState::Prepared,
+                    reflected: Default::default(),
                 },
             );
             next.last_serial = serial;
@@ -766,7 +781,12 @@ impl RequestBudget {
     /// conservative upper bound that never lowers a debit. Windows already
     /// retired are left alone, and an older `time` than the latest seen is
     /// accepted: responses of concurrent requests arrive in any order.
-    pub fn observe(&mut self, time: TimeRange, used: &BTreeMap<String, u64>) -> Result<()> {
+    pub fn observe(
+        &mut self,
+        time: TimeRange,
+        used: &BTreeMap<String, u64>,
+        request: Option<&str>,
+    ) -> Result<()> {
         self.transact(|next| {
             for (dimension, count) in used {
                 let width = next
@@ -789,6 +809,43 @@ impl RequestBudget {
                         .or_default();
                     usage.observed = usage.observed.max(*count);
                 }
+            }
+            // The venue counts a request in the counter its own response
+            // reports. When that request had one possible window and the
+            // response time lies in it alone, the counter (now a lower bound
+            // of `observed`) includes its cost: keep it out of `attempted`.
+            let Some(id) = request else { return Ok(()) };
+            let Some(reservation) = next.reservations.get(id).cloned() else {
+                return Ok(());
+            };
+            if matches!(reservation.state, AttemptState::Prepared | AttemptState::Abandoned) {
+                return Ok(());
+            }
+            for dimension in used.keys() {
+                let (Some(cost), Some([start])) = (
+                    reservation.costs.get(dimension),
+                    reservation.windows.get(dimension).map(Vec::as_slice),
+                ) else {
+                    continue;
+                };
+                if reservation.reflected.contains(dimension)
+                    || next.windows(dimension, time)?.as_slice() != [*start]
+                {
+                    continue;
+                }
+                let Some(bucket) = next.usage.get_mut(dimension).and_then(|w| w.get_mut(start))
+                else {
+                    continue;
+                };
+                bucket.attempted = bucket
+                    .attempted
+                    .checked_sub(*cost)
+                    .ok_or("reflected attempt accounting underflow")?;
+                next.reservations
+                    .get_mut(id)
+                    .ok_or("missing request")?
+                    .reflected
+                    .insert(dimension.clone());
             }
             Ok(())
         })

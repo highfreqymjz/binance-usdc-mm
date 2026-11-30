@@ -734,6 +734,9 @@ pub enum Event {
     RequestObserved {
         time: crate::request_budget::TimeRange,
         used: std::collections::BTreeMap<String, u64>,
+        /// The budget request whose own response reported `used`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
     },
     ProtectRequests {
         costs: crate::request_budget::Costs,
@@ -6981,7 +6984,9 @@ impl State {
             Event::RequestCounters { time, counters } => {
                 self.requests.budget.reconcile(*time, counters)?
             }
-            Event::RequestObserved { time, used } => self.requests.budget.observe(*time, used)?,
+            Event::RequestObserved { time, used, request } => {
+                self.requests.budget.observe(*time, used, request.as_deref())?
+            }
             Event::ProtectRequests { costs } => self.requests.budget.protect(costs.clone())?,
             Event::RequestCooldown { until_server_ms } => {
                 self.requests.budget.cooldown(*until_server_ms)
