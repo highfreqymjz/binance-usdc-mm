@@ -7271,16 +7271,25 @@ impl State {
                         || receipt.total != expected_total
                         || prior.total != receipt.total
                         || receipt.terminal != prior.terminal
-                        || receipt.effective_ms.is_none()
-                        || prior.effective_ms.is_some_and(|time| Some(time) != receipt.effective_ms)
+                        // The private NEW event (with its effective time) and
+                        // the REST acknowledgement (without one) arrive in
+                        // either order; two stated times must agree.
+                        || prior.effective_ms.zip(receipt.effective_ms).is_some_and(|(a, b)| a != b)
                         || expected_generation.is_some_and(|generation| {
                             order.generation != generation || key.generation >= order.generation
                         })
-                        || expected_generation.is_none_or(|_| order.generation != key.generation)
+                        // A Post's order keeps its generation; an amendment
+                        // is checked against its new generation above.
+                        || (expected_generation.is_none() && order.generation != key.generation)
                         || receipt.filled < prior.filled
                     {
                         return Err("later post or amendment evidence conflicts with confirmed command".into());
                     }
+                    // Keep the effective time an earlier receipt stated.
+                    let receipt = &Receipt {
+                        effective_ms: receipt.effective_ms.or(prior.effective_ms),
+                        ..receipt.clone()
+                    };
                     if receipt.filled > order.order.filled {
                         let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
                         item.receipt = Some(receipt.clone());
