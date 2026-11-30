@@ -1369,6 +1369,10 @@ impl Driver {
         let watchdog_ready = !self.account_observation
             && !protection_pending
             && self.watchdog_ready().is_ok();
+        // A watchdog seen ready again lets the next complete reconciliation
+        // release a `watchdog_unavailable` latched by a transient miss; one
+        // that stays unavailable keeps it, and with it every new risk off.
+        session.set_clear_watchdog_halt_on_reconcile(watchdog_ready && !self.config.emergency_only);
         if watchdog_ready && !self.config.emergency_only {
             self.watchdog_seen = true;
         } else if !watchdog_ready
