@@ -3533,6 +3533,33 @@ fn resume_after_stop(
     use mm_core::engine::SHUTDOWN_HALT;
     let latched = engine.state().halted.contains(SHUTDOWN_HALT);
     let sequence = engine.wal_sequence();
+    // An operator hands a watchdog takeover back by promoting its emergency
+    // ledger to this WAL and writing `handback.json` naming the promoted
+    // WAL's last record. Consumed once; it only lets the first complete
+    // reconciliation clear what the previous process and its takeover left.
+    let marker = state_dir(config).join("handback.json");
+    if marker.exists() {
+        let bytes = std::fs::read(&marker).map_err(|e| format!("{}: {e}", marker.display()))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "handback.json is not JSON")?;
+        if value["schema"] != "mm-handback-v1"
+            || value["last_sequence"].as_u64() != Some(sequence)
+            || !engine.state().halted.contains(mm_core::engine::WATCHDOG_TAKEOVER_HALT)
+        {
+            return Err(format!(
+                "handback.json does not describe this WAL (last record {sequence}) after a watchdog takeover"
+            ));
+        }
+        session.set_clear_takeover_on_reconcile(true);
+        alert_watch.expect_initial(mm_core::engine::WATCHDOG_TAKEOVER_HALT);
+        let consumed = state_dir(config).join(format!("handback.consumed-{sequence}.json"));
+        std::fs::rename(&marker, &consumed).map_err(|e| format!("{}: {e}", marker.display()))?;
+        runlog.emit(
+            Log::new(Category::Process, Reason::ResumeAfterCleanStop)
+                .wal_seq(sequence)
+                .detail("watchdog takeover handed back; cleared by the first complete reconciliation"),
+        );
+    }
     match last_stop {
         Some(mm_core::engine::ServiceStop { sequence: stop_sequence, clean: true }) => {
             let public_only = !config.private && config.execution.is_none();
