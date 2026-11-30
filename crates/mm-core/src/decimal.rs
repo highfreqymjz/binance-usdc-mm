@@ -9,12 +9,22 @@ pub type Result<T> = std::result::Result<T, String>;
 /// Exact decimal in units of `10^-decimals` (i64).
 pub fn scaled(raw: &str, decimals: u8) -> Result<i64> {
     scaled_wide(raw, decimals)
-        .map_err(|_| "decimal overflow".into())
-        .and_then(|n| i64::try_from(n).map_err(|_| "decimal overflow".into()))
+        .and_then(|n| i64::try_from(n).map_err(|_| context("decimal overflow", raw, decimals)))
+}
+
+/// A parse refusal names the offending value and scale: the venue field
+/// that failed is otherwise unidentifiable from the service log.
+fn context(reason: &str, raw: &str, decimals: u8) -> String {
+    let shown: String = raw.chars().take(64).collect();
+    format!("{reason}: {shown:?} at 10^-{decimals}")
 }
 
 /// Exact decimal in units of `10^-decimals` (i128).
 pub fn scaled_wide(raw: &str, decimals: u8) -> Result<i128> {
+    scaled_wide_exact(raw, decimals).map_err(|e| context(&e, raw, decimals))
+}
+
+fn scaled_wide_exact(raw: &str, decimals: u8) -> Result<i128> {
     let (n, shift, negative) = parse(raw, decimals)?;
     let factor = 10i128
         .checked_pow(shift.unsigned_abs())
@@ -35,6 +45,10 @@ pub fn scaled_wide(raw: &str, decimals: u8) -> Result<i128> {
 
 /// `raw` in units of `10^-decimals`, rounded to the nearest unit, tie away from zero.
 pub fn scaled_wide_nearest(raw: &str, decimals: u8) -> Result<i128> {
+    scaled_wide_nearest_exact(raw, decimals).map_err(|e| context(&e, raw, decimals))
+}
+
+fn scaled_wide_nearest_exact(raw: &str, decimals: u8) -> Result<i128> {
     let (n, shift, negative) = parse(raw, decimals)?;
     let factor = 10i128
         .checked_pow(shift.unsigned_abs())
