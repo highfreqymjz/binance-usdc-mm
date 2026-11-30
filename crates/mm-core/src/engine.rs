@@ -10084,6 +10084,25 @@ impl Engine {
         if safety.renewal_due() || !safety.armed() {
             return renewal_work(&safety);
         }
+        // A Maker write is admitted against its originating decision until
+        // its socket handoff (`feedback_review_deadline_ns`). A newer record
+        // taken meanwhile replaced that decision and revoked every such
+        // write before it was sent (Tokyo SOLUSDC Live, 09:16 UTC: decisions
+        // 40 ms apart). Decide again once the attempt has its receipt.
+        if let Some(at_ns) = self
+            .state
+            .pending_commands()
+            .filter(|(_, intent)| {
+                intent.status == CommandStatus::Attempted
+                    && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+            })
+            .map(|(_, intent)| intent.expires_ns)
+            .min()
+        {
+            return Ok(Work::WaitUntil {
+                at_ns: at_ns.min(health.valid_until_ns),
+            });
+        }
         if self.state.model.is_some()
             && (self.state.control.is_some() || self.state.active_identification_scope(now_ns).is_some())
         {
