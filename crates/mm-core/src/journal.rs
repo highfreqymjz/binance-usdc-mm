@@ -1776,8 +1776,21 @@ impl Journal {
         cut: (u64, [u8; 32]),
     ) -> Result<RecordReader> {
         let mut reader = Self::reader_with_policy(path, max_record, policy)?;
-        if !reader.scan.seek_to_cut(position, cut)?
-            || reader.head()
+        // A bookmark names a physical offset. The same chain in another
+        // physical layout (an emergency ledger promoted to the primary WAL
+        // by a handback) no longer matches it: then authenticate the cut by
+        // the chain itself, reading from the first retained frame to it.
+        if !matches!(reader.scan.seek_to_cut(position, cut), Ok(true)) {
+            reader = Self::reader_with_policy(path, max_record, policy)?;
+            while reader.head().0 <= cut.0 {
+                match reader.next_cut() {
+                    Some(Ok(_)) => {}
+                    Some(Err(reason)) => return Err(reason),
+                    None => break,
+                }
+            }
+        }
+        if reader.head()
                 != (
                     cut.0.checked_add(1).ok_or("journal sequence overflow")?,
                     cut.1,
