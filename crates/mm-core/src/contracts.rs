@@ -210,7 +210,15 @@ impl Contract {
     }
 
     pub(crate) fn minimum_post_lots(&self, price: i64) -> Result<i64> {
-        let per_atom = self.notional(price, 1)?;
+        // The venue minimum is in price-atom x quantity-atom units, exactly
+        // as `LimitRules::check` compares it, not in money atoms: with
+        // money_decimals above price + quantity decimals (SOLUSDC at 8 vs
+        // 2 + 2) `notional` is 10^4 larger and gave one lot, which `check`
+        // then refused as below the minimum notional, so no probe formed.
+        let per_atom = i128::from(price);
+        if per_atom <= 0 {
+            return Err("minimum post lots needs a positive price".into());
+        }
         let minimum_notional = self.limits.min_notional_product_atoms;
         let by_notional = if minimum_notional > 0 {
             1 + (minimum_notional - 1) / per_atom
