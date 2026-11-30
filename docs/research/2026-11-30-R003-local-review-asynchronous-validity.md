@@ -68,3 +68,11 @@ A retain exact cut + original duration: zero post-source logical-clock window, r
 4. Keep decision->send fence untouched unless separately proven current exact economic and safety revalidation. No blanket relaxation of prepared_working_cut, no stale send, no modification of authority or WAL.
 5. Minimal acceptance: same source with +1ns clock, unchanged facts, sufficient synthetic mathematical evidence for shorter review => nonempty valid window (actual Rust deterministic test only, not fictitious fills in production); otherwise Unknown. Changed book seq but identical economic features can reuse only with proven domain. Unsupported duration/price/queue, changed order generation, risk breach, funding crossing, expired model => no ordinary send; lower bound <=0 => reject; counterexample single residual and 2B paired error; verify actual Tokyo target age, all rejection stages, residual widths, delay, CPU, positive advantage and actual PnL. No increase of risk or heavy frameworks. Publish docs change only with implementation acceptance.
 Next evidence: current read-only publication/installation/decision/send timestamps and cuts, review_end, chosen duration, time-conditioned command evidence and rejection counters, current reference values/spans and one real matched live kernel comparison; if R-001 still blocks publication record first missing component. No need to rerun public research or full market data. Real model perturbation support, stopped kernel cross-cut certificate and actual economic benefit remain NotVerified.
+
+## 2026-11-30 实现与现场取证
+
+源码 `d97bbe3b2e2bb431cc7f76873db77abc04ab4ece`，分支 `r001-clearance`。
+
+Learner 保留来源切面，Trader 在绝对截止前为实际操作、挂单几何及其他并发单选择有证据的复核时长，并用该时间重新构造 Keep 与动作分支。选择及采用阶段使用同一截止计算。完整排名仅在原切面与原时长有效。成熟执行证据独立于控制发布的新鲜度。
+
+跨时刻 LocalReview 已实现一个可证明的有限域。全库存格均选择等待、官方 Mark 的支持仅有一个价格原子、期间无 Funding、资本时间评分权重为零，并且各库存格的终端值加等待保证金时间均落入既有库存参考包络。此时等待评分仅由同一绝对终点的终端处置决定。生产者与安装端均核对该合同，Trader 核对经济输入摘要并按库存分别计算两个终端评分之差。实际命令、排队、剩余义务和发送前检查保留。一般变化 Mark、非平凡库存报价策略或未经证明的经济输入变化仍要求新来源切面。东京没有控制安装，实机延迟、可复用窗口、优势及收益均为 NotVerified。
