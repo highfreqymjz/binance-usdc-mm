@@ -3595,7 +3595,16 @@ fn resume_after_stop(
                 ),
                 None => "previous run ended without a stop record (crash, kill or error)".into(),
             };
-            let reason = if latched {
+            // A stop that ended with inventory, an unswept venue or an
+            // unresolved request leaves facts only the venue can settle. The
+            // first complete reconciliation of this run establishes them
+            // (orders, fills, cash and position), after which new risk may
+            // resume (§12); until then the halt holds every new risk off.
+            let reconciled = config.private || config.execution.is_some();
+            let reason = if latched && reconciled {
+                session.set_clear_shutdown_on_reconcile(true);
+                format!("{reason}; {SHUTDOWN_HALT} cleared by the first complete reconciliation")
+            } else if latched {
                 format!("{reason}; {SHUTDOWN_HALT} stays latched")
             } else {
                 reason
