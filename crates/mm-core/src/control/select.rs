@@ -495,6 +495,8 @@ fn covered_price_ticks(
     })
 }
 
+/// Book levels nearest the touch that identification probes, per side.
+const IDENTIFICATION_PROBE_LEVELS: usize = 16;
 /// Structural probe prices from covered depth and legal price boundaries.
 fn identification_prices(
     inputs: &ControlInputs<'_>, side: i8, covered: std::ops::RangeInclusive<i64>,
@@ -506,10 +508,21 @@ fn identification_prices(
     let (low, high) = covered.into_inner();
     let tick = inputs.tick_atoms;
     let levels = if side > 0 { &inputs.book.bids } else { &inputs.book.asks };
-    prices.extend([low, high]);
+    // The touch end of the covered range: bids rest below the ask, asks
+    // above the bid. Each probe is a full kernel evaluation on the Trader
+    // loop; every covered level (about 2000 on SOLUSDC depth) took 1.4 s
+    // and stalled the loop. Probes far from the touch carry almost no
+    // information (the chosen one scored 1e-16), so keep the levels
+    // nearest the touch.
+    let touch_end = if side > 0 { high } else { low };
+    prices.insert(touch_end);
     let own_prices = inputs.orders.iter().filter(|order| order.side == side && order.remaining_lots > 0)
         .map(|order| order.price_ticks);
-    for price in levels.keys().map(|atoms| atoms / tick).chain(own_prices) {
+    let mut book_prices: Vec<i64> = levels.keys().map(|atoms| atoms / tick)
+        .filter(|price| (low..=high).contains(price)).collect();
+    book_prices.sort_by_key(|price| (price - touch_end).abs());
+    book_prices.truncate(IDENTIFICATION_PROBE_LEVELS);
+    for price in book_prices.into_iter().chain(own_prices) {
         if (low..=high).contains(&price) {
             prices.insert(price);
             if price > low {
