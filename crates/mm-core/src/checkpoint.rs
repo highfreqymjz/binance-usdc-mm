@@ -431,7 +431,9 @@ pub(crate) fn write(journal: &Path, sequence: u64, bytes: &[u8]) -> Result<PathB
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        // Group-readable like the WAL segments: a Learner without its own
+        // state starts from the newest Core checkpoint.
+        options.mode(0o640);
     }
     let mut file = options.open(&temporary).map_err(err)?;
     file.try_lock()
