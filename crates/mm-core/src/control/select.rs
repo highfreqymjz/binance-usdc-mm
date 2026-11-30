@@ -1555,7 +1555,7 @@ pub(crate) fn identify(
     model: &Model,
     basis_sha256: String,
     review_ns: u64,
-    admitted_reserve: impl Fn(&Plan) -> Result<Option<i128>>,
+    admitted_reserve: impl Fn(&Plan) -> Result<std::result::Result<i128, String>>,
 ) -> Result<Decision> {
     let horizon_seconds = review_ns.checked_sub(inputs.now_ns)
         .filter(|elapsed| *elapsed > 0).ok_or("identification review elapsed")? as f64 / 1e9;
@@ -1593,11 +1593,17 @@ pub(crate) fn identify(
             let admitted = if candidate.requests <= inputs.request_headroom {
                 admitted_reserve(&candidate.plan)?
             } else {
-                None
+                Err(format!(
+                    "request headroom {} below {} requests",
+                    inputs.request_headroom, candidate.requests
+                ))
             };
-            let Some(reserve) = admitted else {
-                omissions.push((candidate.label.clone(), "identification quote gate, authorization or budget".into()));
-                continue;
+            let reserve = match admitted {
+                Ok(reserve) => reserve,
+                Err(reason) => {
+                    omissions.push((candidate.label.clone(), format!("identification refused: {reason}")));
+                    continue;
+                }
             };
             reserve
         } else {

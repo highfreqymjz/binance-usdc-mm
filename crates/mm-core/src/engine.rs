@@ -3628,9 +3628,11 @@ impl State {
             let decision = crate::control::select::identify(
                 &inputs, model, self.decision_basis_sha256(true, now_ns)?, review,
                 |plan| {
-                    let [command] = plan.commands.as_slice() else { return Ok(None); };
-                    if self.quote_gate(&command.action, now_ns).is_err() {
-                        return Ok(None);
+                    let [command] = plan.commands.as_slice() else {
+                        return Ok(Err("plan is not one command".into()));
+                    };
+                    if let Err(reason) = self.quote_gate(&command.action, now_ns) {
+                        return Ok(Err(format!("quote gate: {reason}")));
                     }
                     self.admitted_identification_reserve(plan, now_ns)
                 },
@@ -4015,27 +4017,32 @@ impl State {
     /// one post of the venue's smallest legal size while the execution law
     /// is not identified, inside the scope and funded by the experiment budget.
     fn identification_admits(&self, plan: &Plan, now_ns: u64) -> Result<bool> {
-        Ok(self.admitted_identification_reserve(plan, now_ns)?.is_some())
+        Ok(self.admitted_identification_reserve(plan, now_ns)?.is_ok())
     }
 
-    fn admitted_identification_reserve(&self, plan: &Plan, now_ns: u64) -> Result<Option<i128>> {
+    fn admitted_identification_reserve(
+        &self,
+        plan: &Plan,
+        now_ns: u64,
+    ) -> Result<std::result::Result<i128, String>> {
         if self.active_identification_scope(now_ns).is_none() {
-            return Ok(None);
+            return Ok(Err("identification scope inactive".into()));
         }
         let [command] = plan.commands.as_slice() else {
-            return Ok(None);
+            return Ok(Err("plan is not one command".into()));
         };
         let Action::Post { side, price, lots, .. } = &command.action else {
-            return Ok(None);
+            return Ok(Err("not a post".into()));
         };
         let obligations = self.execution_obligations()?;
         if obligations.len() >= 2 || obligations.values().any(|order| order.side == i64::from(*side)) {
-            return Ok(None);
+            return Ok(Err(format!("{} open obligations, one on this side", obligations.len())));
         }
         let contract = &self.config.contract;
         let (price_atoms, quantity) = self.units(*price, *lots)?;
-        if *lots != contract.minimum_post_lots(price_atoms)? {
-            return Ok(None);
+        let minimum = contract.minimum_post_lots(price_atoms)?;
+        if *lots != minimum {
+            return Ok(Err(format!("{lots} lots is not the minimum legal {minimum}")));
         }
         let reserve = self.identification_reserve(price_atoms, quantity, now_ns)?;
         let mut safety = self.safety.clone();
@@ -4048,7 +4055,10 @@ impl State {
                 margin: 0,
             },
         )?;
-        Ok(safety.check_budget(&self.config.mandate).is_ok().then_some(reserve))
+        Ok(safety
+            .check_budget(&self.config.mandate)
+            .map(|()| reserve)
+            .map_err(|reason| format!("budget with reserve {reserve}: {reason}")))
     }
     /// Worst-case cost of an identification order: its notional at the
     /// contract's exit reserve plus the Maker and Taker fees it can incur.
