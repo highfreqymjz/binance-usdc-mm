@@ -10,6 +10,10 @@ pub struct Response {
     #[serde(default)]
     pub complete: bool,
     pub status: u16,
+    /// Stored as text when the bytes are UTF-8 (every Binance JSON body),
+    /// else as a byte array. A byte array of a 1.2 MB exchangeInfo body is
+    /// a 4 MB WAL record that stalled the Trader for half a second.
+    #[serde(with = "body_bytes")]
     pub body: Vec<u8>,
     pub retry_after_seconds: Option<u64>,
     /// Venue usage counters reported on this response, by lower-case header
@@ -19,6 +23,27 @@ pub struct Response {
     /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info>
     #[serde(default)]
     pub counters: BTreeMap<String, u64>,
+}
+mod body_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        match std::str::from_utf8(body) {
+            Ok(text) => serializer.serialize_str(text),
+            Err(_) => serializer.collect_seq(body),
+        }
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Body {
+        Text(String),
+        Bytes(Vec<u8>),
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        Ok(match Body::deserialize(deserializer)? {
+            Body::Text(text) => text.into_bytes(),
+            Body::Bytes(bytes) => bytes,
+        })
+    }
 }
 /// A rate-limited response (`Response::throttle`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

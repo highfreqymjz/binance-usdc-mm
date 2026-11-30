@@ -722,7 +722,9 @@ def prepare_live(args, directory):
     initialize_public_learning(config, rules, learner, time.time_ns())
     check_learning_contract(config["model_lifecycle"], config["public_learning"])
     timeout = config["timeout_ms"]
-    refresh = max(60_000, timeout)
+    # exchangeInfo is the whole venue (about 1.2 MB) and every read is a
+    # durable Trader evidence record; filters change rarely and by notice.
+    refresh = max(900_000, timeout)
     if config.get("official_rules") is None:
         config["official_rules"] = official_rules_policy(refresh, refresh + 8 * timeout, timeout)
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
