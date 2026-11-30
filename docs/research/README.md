@@ -29,9 +29,9 @@
 - **ChatGPT / Quant Research Lead**：可自行选择下一项未阻塞研究、读代码和文献、计算、找反例、执行最小实验，写入研究记录；在没有交易合同授权时只提出有界建议，禁止写生产 Rust、改资金、降低保护、开启交易。文献注明原文/摘要是否实际读到。数学推导、代码事实和现场证据分列。已有结论未变时链接而非复述。无现场工具权限就提供最小只读取证合同，绝不要求为验证而发单。
 - **Codex / Quant Developer**：读已确定任务和验收，检查共享工作区及 main 差异，不覆盖并发修改；修复一个完整调用链，包括必要迁移、消费者、删除已退出旧路径、定向测试、涉及的回归/恢复和文档。保留现有两 crate、Trader 单写者/发送者、Learner 与 watchdog。可自主选择实现细节，不可自行改变经济目标、数学语义、风险、授权或通过标准。发现反例先记录，必要时退回研究；不要为完成任务造兼容层、占位或沉默降级。未经授权不得部署或发送 Real。
 - **Reviewer（独立上下文/会话）**：按事先判据读取实际 diff 与原始证据，独立找反例，检查样本泄漏、删失/选择偏差、联合量、费用、时间、守恒、发送/恢复和资源。给 PASS / FAIL / INSUFFICIENT EVIDENCE，指出具体路径与最小复现；不得把偏好当缺陷或以 Reviewer 建议另开无关重构。无独立验证不得标作已独立通过。
-- **维护者**：批准经济目标、生产合同、资源/风险/授权及有重大影响的策略变更；常规合同内修复无需每一步询问。对高影响选择保留竞争解释、失败证据及理由，不把 Agent 自信当批准依据。
+- **维护者**：批准经济目标、生产合同、资源/风险/授权及有重大影响的策略变更；常规合同内修复无需每一步询问。对高影响选择先写清维护者的目标/偏好，再分别呈现保留基线与改变方案的最强论据、反证、可量化差别和不可识别项；不把 Agent 自信或同模型共识当批准依据。独立审查先从验收和原始事实形成判断，再看研究员推荐。
 
-角色是任务职责，不新增常驻 Agent 或微服务。必要的独立复核可以由另一个会话完成；不盲目并行修改共享核心或要求每轮重读全仓。非核心独立读取/文献/数学核对可以并行。涉及生产的权限隔离不因 Agent 工作流改变。
+角色是任务职责，不新增常驻 Agent 或微服务。必要的独立复核可以由另一个会话完成；不盲目并行修改共享核心或要求每轮重读全仓。非核心独立读取/文献/数学核对可以并行；重复批量任务先验证一个代表性工作单元的产物与判据，再扩展，避免放大错误。涉及生产的权限隔离不因 Agent 工作流改变。
 
 ### 每次研究/实现交接的最小格式
 
@@ -55,5 +55,8 @@
 - Anthropic, [Demystifying evals for AI agents](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)：判据、真实环境结果、证据可追踪；不等同于生产虚拟成交。
 - OpenAI, [Harness engineering](https://openai.com/index/harness-engineering/)：简短入口、仓库内权威资料、逐层展开、检查不变量、记录失败并减少重复。
 - Anthropic, [Building effective agents](https://www.anthropic.com/research/building-effective-agents)：优先简单可组合工作流；只有收益明确时提高复杂度。
+
+- Anthropic, [How AI agents shape experts’ judgment calls](https://www.anthropic.com/research/agents-judgment-calls)（2026-10-27）：独立判断、保留双方论据与人工重大选择，避免同模型偏好形成假共识；实验结果不是本项目的因果估计。
+- OpenAI, [Research acceleration: The jagged frontier](https://openai.com/index/research-acceleration-jagged-frontier/)（2026-11-18）：按任务类型分配自主性，先验证代表性产物再规模化，衡量有效研究结果而非代码量或 Agent 工时。
 
 上述是面向通用 Agent / 软件研发的公开研究与经验，不证明本交易系统的盈利或具体速度提升。保留本仓库关于单人维护、双核、禁止 CI/回测/模拟市场/虚拟成交和实盘独立授权的现行约束。
