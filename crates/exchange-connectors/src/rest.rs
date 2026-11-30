@@ -138,6 +138,16 @@ pub fn check_binance_clock(offset: (i64, i64), server_uncertainty_ms: u64) -> Re
     }
     Ok(())
 }
+/// Whether a measured offset interval lies wholly outside the clock bound
+/// `check_binance_clock` requires: every offset it admits is out of bounds.
+pub fn binance_clock_outside(offset: (i64, i64), server_uncertainty_ms: u64) -> Result<bool> {
+    let bound = i64::try_from(server_uncertainty_ms).map_err(|_| "uncertainty overflow")?;
+    let (lower, upper) = offset;
+    if lower > upper {
+        return Err("inverted server clock offset interval".into());
+    }
+    Ok(lower > bound || upper < -bound)
+}
 /// What a deadman receipt needs on top of one network round trip before the
 /// kernel sees it: the durable attempt record, the worker thread handing the
 /// response back, and the service loop polling it between ingress batches.

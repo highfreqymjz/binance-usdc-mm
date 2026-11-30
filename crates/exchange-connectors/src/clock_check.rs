@@ -30,6 +30,11 @@ pub const DEFAULT_CLOCK_CHECK_INTERVAL_MS: u64 = 300_000;
 /// Measurements failing in a row (transport, HTTP or admission) after which
 /// the offset counts as unverified.
 pub const MAXIMUM_CLOCK_CHECK_FAILURES: u32 = 3;
+/// Delay before measuring again after a failed measurement. The proof still
+/// held stays valid for one interval; waiting a whole interval per failure
+/// left a restarted Trader without streams for five minutes after one slow
+/// first TLS round trip on Tokyo Live.
+pub const CLOCK_CHECK_RETRY_MS: u64 = 2_000;
 
 /// One server-time response and the local wall times around it.
 pub(crate) struct Measured {
@@ -336,6 +341,23 @@ impl ClockCheck {
                 "clock response superseded by a newer receipt".into(),
             )));
         }
+        // A round trip wider than the bound cannot show the offset inside
+        // it, nor outside: the measurement failed, it is not evidence of a
+        // clock out of bounds. Only an interval wholly outside the bound is.
+        if crate::rest::check_binance_clock(offset, self.uncertainty_ms).is_err()
+            && !crate::rest::binance_clock_outside(offset, self.uncertainty_ms)?
+        {
+            return self
+                .fail(
+                    engine,
+                    format!(
+                        "server clock offset {}..{} ms inconclusive: round trip wider than \
+                         server_uncertainty_ms {}",
+                        offset.0, offset.1, self.uncertainty_ms
+                    ),
+                )
+                .map(Some);
+        }
         let state = engine.state();
         let wall_time_ns = measured.anchor_wall_ns;
         engine.apply(Event::AuthorityObservation(
@@ -375,6 +397,11 @@ impl ClockCheck {
             now_ns: engine.state().clock_ns,
         })?;
         self.failures = self.failures.saturating_add(1);
+        self.next_due = self.next_due.min(
+            Instant::now()
+                .checked_add(Duration::from_millis(CLOCK_CHECK_RETRY_MS))
+                .ok_or("clock retry overflow")?,
+        );
         if self.failures >= MAXIMUM_CLOCK_CHECK_FAILURES {
             return self.trip(
                 engine,
