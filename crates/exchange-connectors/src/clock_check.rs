@@ -298,6 +298,7 @@ impl ClockCheck {
                 engine,
                 response,
                 mm_core::request_budget::TimeRange { lower_ms, upper_ms },
+                Some(format!("service/{id}")),
             )?;
         }
         if engine.state().services.contains_key(&id) {

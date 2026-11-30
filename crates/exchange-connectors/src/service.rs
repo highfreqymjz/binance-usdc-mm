@@ -334,7 +334,12 @@ impl AsyncReads {
                         0,
                     )?;
                     drop(guard);
-                    crate::execution::record_usage(engine, &response, pending.accounting_time)?;
+                    crate::execution::record_usage(
+                        engine,
+                        &response,
+                        pending.accounting_time,
+                        Some(format!("service/{}", pending.id)),
+                    )?;
                     let complete = response.complete
                         && (200..300).contains(&response.status)
                         && serde_json::from_slice::<serde_json::Value>(&response.body)

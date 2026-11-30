@@ -479,7 +479,11 @@ impl PublicRequests {
             })
             .collect::<std::collections::BTreeMap<_, _>>();
         if !used.is_empty() {
-            engine.apply(Event::RequestObserved { time, used })?;
+            engine.apply(Event::RequestObserved {
+                time,
+                used,
+                request: None,
+            })?;
         }
         Ok(())
     }
