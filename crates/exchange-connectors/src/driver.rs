@@ -1321,13 +1321,21 @@ impl Driver {
             .ok_or("bootstrap proof absent")?;
         let budget = &engine.state().requests.budget;
         let mut next_budget = budget.clone();
-        next_budget.open_exclusive_windows(time, proof.exclusive_since_ms)?;
+        // Stream workers sample their ranges on their own threads, a little
+        // after this turn's: open the exclusive (necessarily unused) windows
+        // ahead too, or a later range finds no baseline for its window.
+        let opened = TimeRange {
+            lower_ms: time.lower_ms,
+            upper_ms: time.upper_ms.checked_add(EXCLUSIVE_WINDOW_LOOKAHEAD_MS)
+                .ok_or("exclusive window lookahead overflow")?,
+        };
+        next_budget.open_exclusive_windows(opened, proof.exclusive_since_ms)?;
         if mm_core::joint::controller::fingerprint(&next_budget.usage)?
             != mm_core::joint::controller::fingerprint(&budget.usage)?
             || next_budget.ready != budget.ready
         {
             engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-                time,
+                time: opened,
                 exclusive_since_ms: proof.exclusive_since_ms,
                 proof_hash: mm_core::joint::controller::fingerprint(proof)?,
             })?;
@@ -1775,6 +1783,8 @@ pub(crate) fn defer_uncovered_write(reason: String) -> Result<u64> {
 /// Independent recovery reads in flight at once (`AsyncReads`); each is
 /// still admitted by the request budget on its own.
 pub(crate) const RECOVERY_READS_IN_FLIGHT: usize = 4;
+/// How far past a turn's accounting range its exclusive windows are opened.
+const EXCLUSIVE_WINDOW_LOOKAHEAD_MS: u64 = 2_000;
 /// Pause before a quote write that did not fit its deadlines is retried.
 const WRITE_DEFER_NS: u64 = 10_000_000;
 /// Pause before a renewal the request budget refused is tried again.
@@ -1789,6 +1799,8 @@ pub(crate) fn budget_refused(reason: &str) -> bool {
             | "shared venue token capacity exceeded"
             | "venue throttle/ban cooldown active"
             | "updated counter exceeds remaining capacity"
+            // A range reaching a window not yet opened: refused atomically.
+            | "missing server-counter baseline for possible request window"
     )
 }
 
