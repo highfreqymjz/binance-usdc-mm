@@ -5218,17 +5218,20 @@ impl State {
     }
 
     pub fn working_transition_cut(&self) -> Result<String> {
-        self.working_transition_cut_cache.get_or_init(|| {
-            let execution_signature = self.execution_signature()?;
-            let economic_observation = self.economic_observation()?;
-            self.working_transition_cut_from(&execution_signature, &economic_observation)
-        }).clone()
+        if let Some(cut) = self.working_transition_cut_cache.get() {
+            return cut.clone();
+        }
+        let execution_signature = self.execution_signature()?;
+        let economic_observation = self.economic_observation()?;
+        self.working_transition_cut_from(&execution_signature, &economic_observation)
     }
 
     fn working_transition_cut_from(&self, execution_signature: &str, economic_observation: &str) -> Result<String> {
-        crate::joint::controller::fingerprint(&(
-            execution_signature, economic_observation, SerializeIterator(self.execution.orders.values()),
-        ))
+        self.working_transition_cut_cache.get_or_init(|| {
+            crate::joint::controller::fingerprint(&(
+                execution_signature, economic_observation, SerializeIterator(self.execution.orders.values()),
+            ))
+        }).clone()
     }
 
     fn only_wait_still_admissible(&self, record: &DecisionRecord, now_ns: u64) -> Result<bool> {
