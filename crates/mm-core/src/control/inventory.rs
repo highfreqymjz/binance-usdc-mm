@@ -37,6 +37,12 @@ impl ResourceLimitedWork {
         Ok(Self { remaining: maximum, deadline, check })
     }
 
+    pub(super) fn limit_duration(&mut self, started: std::time::Instant, duration: std::time::Duration) -> Result<()> {
+        let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
+        self.deadline = self.deadline.min(deadline);
+        self.check_time()
+    }
+
     fn check_time(&self) -> Result<()> {
         if std::time::Instant::now() >= self.deadline {
             return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
@@ -1962,11 +1968,6 @@ impl InventoryBoundary {
 }
 
 impl InventoryPolicy {
-    /// Selected geometry by inventory lot. An empty quote means the waiting
-    /// policy at that coordinate.
-    pub fn selected_quotes(&self) -> impl ExactSizeIterator<Item = (i64, Option<&ReferenceQuote>)> + '_ {
-        self.states.iter().map(|state| (state.lots, state.reference_action.as_ref()))
-    }
     fn validate(&self) -> Result<()> {
         self.states.iter().try_for_each(|state| state.validate_in(&self.states))
     }
@@ -2180,10 +2181,10 @@ impl InventoryPolicy {
                 (self.states.len(), std::mem::size_of::<[(i64, Interval); 4]>()),
             ])?;
             let mut paired_deltas = HashMap::<i64, Interval>::new();
-            let mut compare = |left: &InventoryState, right: &InventoryState, best_lower: Option<f64>, work: &mut dyn SolverWork| {
+            let mut compare = |left: &InventoryState, right: &InventoryState, winning_estimate: Option<f64>, work: &mut dyn SolverWork| {
                 let work_units = left.jumps.len().checked_add(right.jumps.len())
                     .and_then(|count| count.checked_add(1)).ok_or("inventory work overflow")?;
-                if let Some(cutoff) = best_lower
+                if let Some(cutoff) = winning_estimate
                     && left.common_review(right, constraints).is_some()
                 {
                     charge(work, work_units)?;
@@ -2238,10 +2239,10 @@ impl InventoryPolicy {
                         return Err("reference action changes inventory or terminal disposal contract".into());
                     }
                     choice.validate_in(&self.states)?;
-                    let best_lower = best.as_ref().map_or(0.0, |(_, score)| score.lower);
-                    let advantage = compare(&choice, incumbent, Some(best_lower), work)?;
+                    let winning_estimate = best.as_ref().map_or(0.0, |(_, score)| score.midpoint());
+                    let advantage = compare(&choice, incumbent, Some(winning_estimate), work)?;
                     possibly_positive[index] |= advantage.upper > 0.0;
-                    if advantage.lower <= 0.0 {
+                    if !super::reward::positive_advantage_admitted(advantage) {
                         continue;
                     }
                     let replace = if let Some((winner, score)) = &best {
@@ -2250,7 +2251,9 @@ impl InventoryPolicy {
                         } else if advantage.upper < score.lower {
                             false
                         } else {
-                            compare(&choice, winner, None, work)?.lower > 0.0
+                            let difference = compare(&choice, winner, None, work)?;
+                            super::reward::positive_advantage_admitted(difference)
+                                || (difference.midpoint() == 0.0 && advantage.lower > score.lower)
                         }
                     } else {
                         true
@@ -2348,9 +2351,9 @@ impl InventoryPolicy {
             let selected = &self.states[index];
             let improvement = if original.is_some() {
                 let value = compare(selected, waiting, None, work)?;
-                if value.lower <= 0.0 {
+                if !super::reward::positive_advantage_admitted(value) {
                     return Err(format!(
-                        "Unknown: selected reference at inventory {} lacks positive final advantage per second [{}, {}] with cumulative model error {:?}",
+                        "Unknown: selected reference at inventory {} lacks a positive final advantage estimate per second [{}, {}] with cumulative model error {:?}",
                         selected.lots, value.lower, value.upper, model_error,
                     ));
                 }
@@ -2398,7 +2401,12 @@ impl InventoryPolicy {
         Ok((self, values, possibly_positive, provisional))
     }
 
-    pub(crate) fn reference_actions(&self) -> Vec<Option<ReferenceQuote>> {
+    pub(crate) fn reference_quote_presence(&self) -> impl Iterator<Item = bool> + '_ {
+        self.states.iter().map(|state| state.reference_action.is_some())
+    }
+
+    #[cfg(test)]
+    fn reference_actions(&self) -> Vec<Option<ReferenceQuote>> {
         self.states.iter().map(|state| state.reference_action.clone()).collect()
     }
 

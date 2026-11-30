@@ -1155,8 +1155,8 @@ impl StopExit for crate::driver::Driver {
         Ok(self.quiescent() && !exit_work_pending(engine.state(), now_ns)?)
     }
 }
-/// Whether emergency exit has a command to plan/send or an approved held
-/// disposal flow to select at `now_ns`.
+/// Whether emergency exit has work to plan/send or a reduction-authorized
+/// residual position that still needs an exit attempt at `now_ns`.
 pub fn exit_work_pending(state: &mm_core::engine::State, now_ns: u64) -> Result<bool> {
     if state
         .commands
@@ -1166,9 +1166,10 @@ pub fn exit_work_pending(state: &mm_core::engine::State, now_ns: u64) -> Result<
         return Ok(true);
     }
     let next = state.next_command_id()?;
-    Ok(state
-        .exit_plan(now_ns, next)?
-        .is_some_and(|(_, plan)| !plan.commands.is_empty()))
+    Ok(state.exit_plan(now_ns, next)?.is_some_and(|(exit, plan)| {
+        !plan.commands.is_empty()
+            || (exit.tier >= mm_core::engine::ExitTier::Reduce && exit.residual_position != 0)
+    }))
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StopExitOutcome {

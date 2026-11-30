@@ -161,12 +161,15 @@ impl OrderLearning {
         let Some(path) = self.open.as_mut() else {
             return;
         };
-        path.cash = path.cash.and_then(|cash| cash.advance(before, after));
+        let mut unexpected_trade = false;
+        path.cash = path.cash.and_then(|cash| cash.advance(before, after, |trade| {
+            unexpected_trade |= trade.maker != Some(true)
+                || !trade.managed_order_id.is_some_and(|id| {
+                    path.managed_ids.as_ref().is_some_and(|ids| ids.binary_search(&id).is_ok())
+                });
+        }));
         path.censored |= path.cash.is_none()
-            || before.ledger.trade_changes(&after.ledger).any(|(_, trade)| {
-                trade.maker != Some(true) || !trade.managed_order_id.is_some_and(|id|
-                    path.managed_ids.as_ref().is_some_and(|ids| ids.binary_search(&id).is_ok()))
-            })
+            || unexpected_trade
             || (!Arc::ptr_eq(&before.config, &after.config)
                 && fingerprint(&after.config.mandate).ok() != path.authorization)
             || before.model.as_ref().map(|m| &m.market.parameters_sha256)

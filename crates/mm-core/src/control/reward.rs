@@ -12,6 +12,11 @@ pub const REQUESTS: usize = 0;
 pub const CAPITAL_SECONDS: usize = 1;
 pub type ResourceVector = [Interval; RESOURCE_COUNT];
 
+/// Use a positive midpoint as estimated advantage while retaining both bounds.
+pub(crate) fn positive_advantage_admitted(advantage: Interval) -> bool {
+    advantage.validate().is_ok() && advantage.midpoint() > 0.0
+}
+
 /// A vector of enclosures: Maker notional (money), economic profit
 /// (money), running risk (money², integrated inventory-weighted Mark variance rate) and the resources
 /// of [`RESOURCE_DIMENSIONS`] in their own units.

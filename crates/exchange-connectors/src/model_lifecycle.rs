@@ -522,6 +522,22 @@ impl Lifecycle {
                 let current_snapshot = snapshot.as_ref().filter(|snapshot| {
                     &snapshot.model_sha256 == model_sha256 && snapshot.covers(now_ns)
                 });
+                if current_snapshot.is_none() {
+                    let current_bundle_is_valid = engine.state().model.as_ref().is_some_and(|installed| {
+                        installed.expires_ns > now_ns
+                            && installed.sha256().is_ok_and(|sha| sha == current)
+                    }) && engine.state().model_cuts_verified()
+                        && engine.state().control_cuts_verified()
+                        && engine.state().control.as_ref().is_some_and(|control| {
+                            control.model_sha256 == current && control.covers(now_ns)
+                        });
+                    if current_bundle_is_valid {
+                        self.status.refusal = Some(
+                            "new model awaits a matching applicable control snapshot; retaining the current bundle".into(),
+                        );
+                        return Ok(());
+                    }
+                }
                 if engine.state().model.as_ref().is_some_and(|installed| {
                     model.market.shares_memory_basis(&installed.market)
                 }) {
@@ -582,6 +598,19 @@ impl Lifecycle {
             }
             Some(_) => {
                 if snapshot.is_none() && let Some(installed) = engine.state().control.as_ref() {
+                    let installed_bundle_is_valid = engine.state().model.as_ref().is_some_and(|model| {
+                        model.expires_ns > now_ns
+                            && model.sha256().is_ok_and(|sha| sha == model_sha256.as_str())
+                    }) && engine.state().model_cuts_verified()
+                        && engine.state().control_cuts_verified()
+                        && installed.model_sha256 == *model_sha256
+                        && installed.covers(now_ns);
+                    if installed_bundle_is_valid {
+                        self.status.refusal = Some(
+                            "publication has no replacement control snapshot; retaining the current bundle".into(),
+                        );
+                        return Ok(());
+                    }
                     let snapshot_sha256 = installed.sha256()?;
                     match engine.apply(Event::WithdrawControl { snapshot_sha256, now_ns }) {
                         Ok(_) => {

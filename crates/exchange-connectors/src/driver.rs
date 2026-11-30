@@ -691,9 +691,6 @@ impl Driver {
         if plan.commands.is_empty() || bound_only {
             return Ok(false);
         }
-        if bound_only && !plan.commands.is_empty() && self.mutation_inflight() {
-            return Ok(false);
-        }
         let admission_ns = self.config.maximum_admission_ms
             .checked_mul(1_000_000).ok_or("admission overflow")?;
         let expires_ns = now

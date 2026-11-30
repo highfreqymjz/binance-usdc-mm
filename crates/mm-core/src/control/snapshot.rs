@@ -2,7 +2,7 @@
 //! bounds, including the Learner-selected inventory reference policy.
 use super::interval::Interval;
 use super::inventory::{
-    InventoryBoundary, InventoryReviewPath, InventoryValues, ReferenceQuote,
+    InventoryBoundary, InventoryReviewPath, InventoryValues,
 };
 use super::kernel::{KernelOrder, RestingAge};
 use super::mark_risk::{MarkVariation, OfficialMarkRiskEvidence};
@@ -13,7 +13,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 46;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 47;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -220,7 +220,7 @@ pub enum ContinuationApproximation {
         policy_sha256: String,
         provisional_values_sha256: String,
         values_sha256: String,
-        decisions_sha256: String,
+        wait_coverage_sha256: String,
         residual: ValueVector,
     },
     /// Internal solve input. A draft cannot be serialized, validated for
@@ -319,12 +319,12 @@ impl LocalContinuation {
             ContinuationApproximation::ProvisionalRenewal =>
                 Err("Unknown: provisional renewal cannot be published".into()),
             ContinuationApproximation::LocalReview { review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, policy_sha256,
-                provisional_values_sha256, values_sha256, decisions_sha256, stationary_wait_inputs, residual } => {
+                provisional_values_sha256, values_sha256, wait_coverage_sha256, stationary_wait_inputs, residual } => {
                 if valuation_inputs_sha256.as_ref().is_some_and(|hash| !is_sha256(hash))
                     || stationary_wait_inputs.as_ref().is_some_and(|hash| !is_sha256(hash))
                     || *review_end_ns <= self.valid_from_ns || *review_end_ns > self.valid_until_ns
                     || self.maximum_gross_lots == 0 || *inputs_sha256 != self.renewal_inputs_sha256()?
-                    || [cut_sha256, policy_sha256, provisional_values_sha256, values_sha256, decisions_sha256]
+                    || [cut_sha256, policy_sha256, provisional_values_sha256, values_sha256, wait_coverage_sha256]
                         .iter().any(|hash| !is_sha256(hash))
                     || residual.hull(&ValueVector::zero())? != self.inventory_boundary.model_error
                 {
@@ -625,56 +625,6 @@ impl LocalContinuation {
     }
 }
 
-/// Model and operating evidence. The sender checks hard safety independently.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkingTransition {
-    pub cut_sha256: String,
-    /// The duration of the common review used for both Keep and this action.
-    pub review_duration_ns: u64,
-    pub candidate: super::select::Candidate,
-    pub advantage_per_second: Interval,
-    /// Minimum certified gap to Keep and every admissible working transition at the source cut.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub ranking_margin_per_second: Option<Interval>,
-}
-
-/// Exhaustive working-order assessment at a particular committed cut.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum WorkingAssessment {
-    Keep { cut_sha256: String, review_duration_ns: u64 },
-    Transition(WorkingTransition),
-    Unknown { reason: String },
-}
-
-impl WorkingAssessment {
-    pub fn transition(&self) -> Option<&WorkingTransition> {
-        match self {
-            Self::Transition(transition) => Some(transition),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InventoryDecision {
-    Post(ReferenceQuote),
-    NoAdmissibleQuote,
-    NoPositiveAdvantage,
-    Unknown,
-}
-
-impl InventoryDecision {
-    pub(crate) fn quote(&self) -> Option<&ReferenceQuote> {
-        match self {
-            Self::Post(quote) => Some(quote),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlSnapshot {
@@ -695,9 +645,8 @@ pub struct ControlSnapshot {
     /// metadata size. Serde writes their contents into the publication.
     pub continuation: std::sync::Arc<LocalContinuation>,
     pub inventory_values: std::sync::Arc<InventoryValues>,
-    /// Learner assessment for each coordinate, in the order of `inventory_values.lots`.
-    pub inventory_decisions: std::sync::Arc<[InventoryDecision]>,
-    pub working_assessment: WorkingAssessment,
+    /// Stationary Wait evidence in inventory lattice order.
+    pub stationary_wait_coverage: std::sync::Arc<[bool]>,
     pub constraints: OperatingConstraints,
 }
 
@@ -707,34 +656,6 @@ impl PartialEq for ControlSnapshot {
     }
 }
 impl ControlSnapshot {
-    /// Select an observed private deadline fitting the current absolute end.
-    /// Every event and outcome is subsequently re-priced on this same clock.
-    pub(crate) fn working_review_end(&self, model: &super::model::Model, inputs: &super::select::ControlInputs<'_>, limit: u64,
-        transition: &WorkingTransition) -> Option<u64> {
-        let end = match &self.continuation.approximation {
-            ContinuationApproximation::LocalReview { review_end_ns, .. } => limit.min(*review_end_ns),
-            _ => limit,
-        };
-        let now = inputs.now_ns;
-        let room = end.checked_sub(now)?.min(transition.review_duration_ns);
-        let proof = model.execution.qualification.as_ref()?;
-        let scope = super::select::working_command_scope(inputs, &transition.candidate).ok()?;
-        let duration = proof.command_effects.iter().filter(|cell|
-            (cell.key.operation, cell.key.geometry, cell.key.concurrent_orders_sha256) == scope
-                && cell.key.event == super::kernel::EventTag::Horizon && cell.key.end_ns > 0
-                && cell.key.end_ns <= room && cell.key.start_ns == cell.key.end_ns
-                && now.saturating_add(cell.key.end_ns) < cell.valid_until_ns)
-            .map(|cell| cell.key.end_ns).max()?;
-        now.checked_add(duration)
-    }
-
-    pub fn inventory_decision(&self, inventory_lots: i64) -> Result<&InventoryDecision> {
-        let index = self.inventory_values.lots().binary_search(&inventory_lots)
-            .map_err(|_| "Unknown: inventory is outside the published reference lattice")?;
-        self.inventory_decisions.get(index)
-            .ok_or_else(|| "control reference action vector is incomplete".into())
-    }
-
     pub fn validate(&self) -> Result<()> {
         self.require_current_schema()?;
         if !is_sha256(&self.model_sha256)
@@ -764,77 +685,18 @@ impl ControlSnapshot {
         }) {
             return Err("Unknown: Funding evidence belongs to another model, authorization or evidence cut".into());
         }
-        if let Some(transition) = self.working_assessment.transition() {
-            use super::select::CandidateKind;
-            use crate::joint::control::Action;
-            transition.advantage_per_second.validate()?;
-            let [command] = transition.candidate.plan.commands.as_slice() else {
-                return Err("working transition must contain one command".into());
-            };
-            let matches_candidate = match (&transition.candidate.kind, &command.action) {
-                (CandidateKind::Post { side, price_ticks, lots }, Action::Post {
-                    side: command_side, price, lots: command_lots, ..
-                }) => side == command_side && price_ticks == price && lots == command_lots,
-                (CandidateKind::Cancel { order_id }, Action::Cancel { key }) => *order_id == key.id,
-                (CandidateKind::Amend { order_id, price_ticks, total_lots }, Action::Amend {
-                    key, price, total_lots: command_lots, ..
-                }) => *order_id == key.id && price_ticks == price && total_lots == command_lots,
-                _ => false,
-            };
-            if !is_sha256(&transition.cut_sha256)
-                || transition.cut_sha256 != self.valuation_cut_sha256
-                || transition.review_duration_ns == 0
-                || transition.review_duration_ns > self.valid_until_ns - self.published_at_ns
-                || transition.advantage_per_second.lower <= 0.0
-                || transition.ranking_margin_per_second.is_some_and(|margin| margin.validate().is_err()
-                    || margin.lower <= 0.0 || margin.lower > transition.advantage_per_second.lower
-                    || margin.upper > transition.advantage_per_second.upper)
-                || transition.candidate.requests != 1
-                || !matches_candidate
-                || transition.candidate.risk_increasing != matches!(command.action, Action::Post { .. } | Action::Amend { .. })
-            {
-                return Err("invalid published working transition".into());
-            }
-            transition.candidate.plan.validate()?;
-        }
-        match &self.working_assessment {
-            WorkingAssessment::Keep { cut_sha256, review_duration_ns } => {
-                if !is_sha256(cut_sha256) || *cut_sha256 != self.valuation_cut_sha256 || *review_duration_ns == 0
-                    || *review_duration_ns > self.valid_until_ns - self.published_at_ns {
-                    return Err("invalid working Keep certificate".into());
-                }
-            }
-            WorkingAssessment::Unknown { reason } if reason.trim().is_empty() => {
-                return Err("working Unknown requires a missing-evidence reason".into());
-            }
-            _ => {}
-        }
         self.inventory_values.validate(&self.continuation.inventory_boundary, self.continuation.maximum_remaining_seconds)?;
         self.continuation.validate_inventory_reference(&self.inventory_values)?;
-        if let ContinuationApproximation::LocalReview { cut_sha256, values_sha256, decisions_sha256, .. } = &self.continuation.approximation {
+        if let ContinuationApproximation::LocalReview { cut_sha256, values_sha256, wait_coverage_sha256, .. } = &self.continuation.approximation {
             if self.published_at_ns != self.continuation.valid_from_ns || cut_sha256 != &self.valuation_cut_sha256
                 || *values_sha256 != crate::joint::controller::fingerprint(&self.inventory_values)?
-                || *decisions_sha256 != crate::joint::controller::fingerprint(&self.inventory_decisions)?
+                || *wait_coverage_sha256 != crate::joint::controller::fingerprint(&self.stationary_wait_coverage)?
             {
-                return Err("local review differs from its source cut, values or decisions".into());
+                return Err("local review differs from its source cut, values or stationary Wait coverage".into());
             }
         }
-        if self.inventory_decisions.len() != self.inventory_values.lots().len()
-            || self.inventory_decisions.iter().zip(self.inventory_values.lots()).any(|(decision, lots)| {
-                decision.quote().is_some_and(|action| {
-                    action.inventory_lots != *lots
-                        || !matches!(action.side, -1 | 1)
-                        || action.price_ticks <= 0
-                        || action.lots <= 0
-                        || action.improvement_per_second.lower <= 0.0
-                        || action.improvement_per_second.validate().is_err()
-                        || action.ranking_margin_per_second.is_some_and(|margin| {
-                            margin.lower <= 0.0 || margin.validate().is_err()
-                        })
-                })
-            })
-        {
-            return Err("control snapshot reference actions do not cover the inventory lattice".into());
+        if self.stationary_wait_coverage.len() != self.inventory_values.lots().len() {
+            return Err("stationary Wait evidence does not cover the inventory lattice".into());
         }
         if !self.continuation.applies(
             &self.continuation.market_parameters_sha256, self.expires_ns, self.published_at_ns,

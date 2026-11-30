@@ -1160,7 +1160,12 @@ impl TerminalCashFlows {
         })
     }
 
-    fn advance(mut self, before: &State, after: &State) -> Option<Self> {
+    fn advance(
+        mut self,
+        before: &State,
+        after: &State,
+        mut observe_trade: impl FnMut(&mm_core::ledger::Trade),
+    ) -> Option<Self> {
         let contract = &after.config.contract;
         if &before.config.contract != contract {
             return None;
@@ -1169,6 +1174,7 @@ impl TerminalCashFlows {
         let factor = 10i128.pow(u32::from(scale));
         let mut net_fill = 0i128;
         for (prior, trade) in before.ledger.trade_changes(&after.ledger) {
+            observe_trade(trade);
             if prior.is_none() {
                 let signed = i128::from(trade.quantity).checked_mul(i128::from(trade.side))?;
                 net_fill = net_fill.checked_add(signed)?;
@@ -1954,7 +1960,7 @@ impl TerminalDisposalObservation {
                 });
             } else {
                 record.cutoff_cash_flows = record.cutoff_cash_flows
-                    .and_then(|flows| flows.advance(before, after));
+                    .and_then(|flows| flows.advance(before, after, |_| {}));
                 if matches!(event, Event::Attempt { .. }) {
                     record.cutoff_request_attempts = record.cutoff_request_attempts
                         .and_then(|count| count.checked_add(1));
@@ -5591,7 +5597,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         None
                     };
                     let solved_at_cut = inventory_values.is_some();
-                    if let Some((certified, inventory_values, inventory_decisions, working_assessment)) = inventory_values {
+                    if let Some((certified, inventory_values, stationary_wait_coverage)) = inventory_values {
                         let publishable = certified.map(Arc::new).or_else(|| {
                             matches!(
                                 &continuation.approximation,
@@ -5612,8 +5618,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                                 review_seconds: authorization.review_seconds,
                                 continuation: publishable,
                                 inventory_values: inventory_values.into(),
-                                inventory_decisions: inventory_decisions.into(),
-                                working_assessment,
+                                stationary_wait_coverage: stationary_wait_coverage.into(),
                                 constraints,
                             });
                         } else {

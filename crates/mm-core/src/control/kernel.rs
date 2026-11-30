@@ -509,11 +509,12 @@ impl InventoryReview {
 
     /// Keep all confirmed orders through the same public review used
     /// to value a command on one of them.
-    pub(crate) fn keeping_state(
+    pub(super) fn keeping_state(
         &mut self, input: &KernelInput<'_>, continuation: &super::snapshot::LocalContinuation,
         fee_rounding_scale: u8, lattice: &std::ops::RangeInclusive<i64>,
         disposal: ValueVector, constraints: &super::reward::OperatingConstraints,
         work: &mut dyn SolverWork,
+        observe_forecast: Option<&mut dyn FnMut(&[StepRow], &mut dyn SolverWork)>,
     ) -> Result<InventoryState> {
         self.require_source(input, continuation.operating_end_ns, Interval::point(input.horizon_seconds))?;
         if fee_rounding_scale > 18 || input.requests != 0.0 {
@@ -535,6 +536,9 @@ impl InventoryReview {
         let row_work = rows.len().checked_mul(input.orders.len().max(1))
             .ok_or("Keep review work overflow")?;
         work.charge(row_work)?;
+        if let Some(observe) = observe_forecast {
+            observe(&rows, work);
+        }
         // Share probability dependencies only after matching the entire ordered
         // public partition. Own fills and rewards belong to the conditional law.
         let public_row = |row: &StepRow| (
@@ -870,9 +874,6 @@ pub(crate) fn command_inventory_state(
         return Err("Unknown: command review outside the certified gross domain".into());
     }
     if let Some(produce) = terminal_paths {
-        if forecast.is_some() {
-            return Err("Unknown: truncated command path does not supply a fill forecast".into());
-        }
         let public_rows = review.rows.iter().filter(|row| row.probability.upper > 0.0);
         let count = public_rows.clone().count();
         let reference = continuation.resting_inventory_reference.as_ref()
@@ -979,10 +980,8 @@ pub(crate) fn command_inventory_state(
     )?)?;
     let other_work = review.rows.len().checked_mul(other_orders.len()).ok_or("command review work overflow")?;
     work.charge(other_work)?;
-    if forecast.is_some() {
-        reserve_solver_items::<(Interval, [Interval; 4])>(work, review.rows.len())?;
-    }
-    let mut row_forecasts = forecast.as_ref().map(|_| Vec::with_capacity(review.rows.len()));
+    let mut row_forecasts = forecast.is_some()
+        .then(|| try_forecast_buffer(work, review.rows.len())).flatten();
     let mut outcome_forecasts = Vec::new();
     let mut forecast_scratch = MixtureScratch::default();
     let review_end_ns = review.review_end_ns();
@@ -1045,12 +1044,14 @@ pub(crate) fn command_inventory_state(
         work.charge(support_count.checked_mul(2).ok_or("command outcome work overflow")?)?;
         let outcome_count = cell.outcomes().count();
         let outcome_capacity = outcome_count.checked_mul(2).ok_or("command outcome allocation overflow")?;
-        reserve_solver_buffers(work, &[
-            (outcome_capacity, std::mem::size_of::<InventoryReviewOutcome>()),
-            (if row_forecasts.is_some() { outcome_capacity } else { 0 },
-                std::mem::size_of::<(Interval, [Interval; 4])>()),
-        ])?;
+        reserve_solver_items::<InventoryReviewOutcome>(work, outcome_capacity)?;
         outcome_forecasts.clear();
+        if row_forecasts.is_some()
+            && outcome_forecasts.capacity() < outcome_count
+            && !try_reserve_forecast(work, &mut outcome_forecasts, outcome_count)
+        {
+            row_forecasts = None;
+        }
         let outcomes = cell.outcomes().map(|(probability, effect)| {
             let exact_zero_mark_change = matches!(&effect, CommandEffect::SettledFill(fill)
                 if fill.shape.mark_direction == 0);
@@ -1097,8 +1098,12 @@ pub(crate) fn command_inventory_state(
                     if row_forecasts.is_some() {
                         // Both Marks are floored in the review law. Their
                         // difference in exchange atoms can differ by one tick.
-                        let mark = row.mark_change_ticks.add(Interval::new(-1.0, 1.0)?)?;
-                        outcome_forecasts.push((probability, command_fill_moments(0, maximum, mark)?));
+                        match row.mark_change_ticks.add(Interval::point(-1.0).hull(Interval::point(1.0)))
+                            .and_then(|mark| command_fill_moments(0, maximum, mark))
+                        {
+                            Ok(moments) => outcome_forecasts.push((probability, moments)),
+                            Err(_) => row_forecasts = None,
+                        }
                     }
                     work.reserve(std::mem::size_of::<InventoryReviewPath>() + 2 * std::mem::size_of::<usize>())?;
                     return Ok(InventoryReviewOutcome {
@@ -1169,13 +1174,17 @@ pub(crate) fn command_inventory_state(
                 return Err("invalid reference command fill support".into());
             }
             if row_forecasts.is_some() {
-                let mark = if maximum == 0 || exact_zero_mark_change {
-                    Interval::point(0.0)
+                let moments = if maximum == 0 || exact_zero_mark_change {
+                    command_fill_moments(minimum, maximum, Interval::point(0.0))
                 } else {
                     // The quantity is observed against the exact official Mark.
-                    mark_change.add(Interval::new(-1.0, 1.0)?)?
+                    mark_change.add(Interval::point(-1.0).hull(Interval::point(1.0)))
+                        .and_then(|mark| command_fill_moments(minimum, maximum, mark))
                 };
-                outcome_forecasts.push((probability, command_fill_moments(minimum, maximum, mark)?));
+                match moments {
+                    Ok(moments) => outcome_forecasts.push((probability, moments)),
+                    Err(_) => row_forecasts = None,
+                }
             }
             let target = if order.side > 0 { (minimum, maximum) } else { (-maximum, -minimum) };
             let bounds = (
@@ -1262,17 +1271,35 @@ pub(crate) fn command_inventory_state(
             })
         }).collect::<Result<Vec<_>>>()?;
         if let Some(rows) = &mut row_forecasts {
-            rows.push((row.probability, mix_command_forecast(&outcome_forecasts, &mut forecast_scratch, work)?));
+            match mix_command_forecast(&outcome_forecasts, &mut forecast_scratch, work) {
+                Ok(moments) => rows.push((row.probability, moments)),
+                Err(_) => row_forecasts = None,
+            }
         }
         Ok(InventoryReviewRow { probability: row.probability, outcomes, fill_reward: None, fill_tails: None })
     }).collect::<Result<Vec<_>>>()?;
-    if let Some((output, rows)) = forecast.zip(row_forecasts) {
-        let [probability, lots, lots_squared, lot_mark_ticks] = mix_command_forecast(&rows, &mut forecast_scratch, work)?;
+    let valuation = InventoryState::from_review_scored(
+        input.inventory_lots, lattice, &reviews, &review.law, source_remaining, disposal, constraints, work,
+    )?;
+    if let Some((output, rows)) = forecast.zip(row_forecasts)
+        && let Ok([probability, lots, lots_squared, lot_mark_ticks]) =
+            mix_command_forecast(&rows, &mut forecast_scratch, work)
+    {
         *output = Some(FillMoments { probability, lots, lots_squared, lot_mark_ticks: Some(lot_mark_ticks) });
     }
-    InventoryState::from_review_scored(
-        input.inventory_lots, lattice, &reviews, &review.law, source_remaining, disposal, constraints, work,
-    )
+    Ok(valuation)
+}
+
+fn try_forecast_buffer(work: &mut dyn SolverWork, count: usize) -> Option<Vec<(Interval, [Interval; 4])>> {
+    let mut buffer = Vec::new();
+    try_reserve_forecast(work, &mut buffer, count).then_some(buffer)
+}
+
+fn try_reserve_forecast(
+    work: &mut dyn SolverWork, buffer: &mut Vec<(Interval, [Interval; 4])>, count: usize,
+) -> bool {
+    reserve_solver_items::<(Interval, [Interval; 4])>(work, count).is_ok()
+        && buffer.try_reserve_exact(count).is_ok()
 }
 
 /// The hazards of one market state, with the first-arrival integrals of
