@@ -1021,13 +1021,20 @@ pub fn run_with_clock(
                 // Binance streams are named in the URL, nothing to subscribe.
                 for link in &mut links {
                     if now.saturating_duration_since(link.last_ping) > tuning.ping_interval {
-                        match send(
-                            &mut link.feed,
-                            tungstenite::Message::Ping(Vec::new().into()),
-                            &options.broker,
-                        ) {
-                            Ok(()) => {}
-                            Err(e) => return Err(format!("websocket ping failed: {e}").into()),
+                        // A ping the writer did not admit in time was never
+                        // sent: skip it and try again next interval. The
+                        // silence timeout still ends a dead connection. On
+                        // Tokyo Live one slow WAL fsync dropped both streams.
+                        match crate::broker::permit(&options.broker, mm_core::service::Kind::WsMessage) {
+                            Ok(ticket) => {
+                                let result = link.feed.send(tungstenite::Message::Ping(Vec::new().into()));
+                                crate::broker::finish(ticket, result.is_ok(), None, None);
+                                if result.is_err() {
+                                    return Err("websocket ping failed: websocket write incomplete; \
+                                        reconnect without replaying mutation".into());
+                                }
+                            }
+                            Err(e) => eprintln!("websocket ping skipped: {e}"),
                         }
                         link.last_ping = time.now();
                     }
