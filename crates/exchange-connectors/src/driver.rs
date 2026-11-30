@@ -1793,10 +1793,10 @@ const RENEWAL_RETRY_NS: u64 = 100_000_000;
 /// shared capacity or tokens exhausted, a throttle cooldown, a counter
 /// update past the capacity.
 pub(crate) fn budget_refused(reason: &str) -> bool {
-    matches!(
+    reason.starts_with("shared venue request capacity exceeded")
+        || matches!(
         reason,
-        "shared venue request capacity exceeded"
-            | "shared venue token capacity exceeded"
+        "shared venue token capacity exceeded"
             | "venue throttle/ban cooldown active"
             | "updated counter exceeds remaining capacity"
             // A range reaching a window not yet opened: refused atomically.
