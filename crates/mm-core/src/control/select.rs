@@ -437,8 +437,24 @@ fn fill_parameter_information(
     };
     let high = review_kernel.matched_fill_probability(&high_input, order)?;
     let separation = high.sub(low)?.lower.max(low.sub(high)?.lower).max(0.0);
+    IDENTIFICATION_PROBE_TRACE.with(|trace| {
+        let mut trace = trace.borrow_mut();
+        let reach = high.sub(low)?.upper.max(low.sub(high)?.upper);
+        if trace.as_ref().is_none_or(|(best, _)| reach > *best) {
+            *trace = Some((reach, format!(
+                "service {:?}..{:?}: fill at lower {:?} at upper {:?}",
+                support.lower, support.upper, low, high)));
+        }
+        Ok::<(), String>(())
+    })?;
     // Pinsker applied to each Bernoulli law against their midpoint mixture.
     Ok(0.5 * separation.powi(2))
+}
+thread_local! {
+    /// The probe with the widest possible fill-probability separation in
+    /// the current identification decision, for its omission record.
+    static IDENTIFICATION_PROBE_TRACE: std::cell::RefCell<Option<(f64, String)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Passive tick range before intersecting it with observed depth.
@@ -1545,6 +1561,7 @@ pub(crate) fn identify(
     let mut best = None;
     let mut shared_kernel = None;
     let mut work = usize::MAX;
+    IDENTIFICATION_PROBE_TRACE.with(|trace| trace.borrow_mut().take());
     let (candidates, complete) = quote_candidates_with_work(inputs, model, &mut work)?;
     if !complete.into_iter().all(|covered| covered) {
         omissions.push(("identification-price-domain".into(),
@@ -1642,6 +1659,10 @@ pub(crate) fn identify(
             }
             Err(reason) => omissions.push((candidate.label.clone(), reason)),
         }
+    }
+    if best.is_none() && let Some((reach, trace)) = IDENTIFICATION_PROBE_TRACE.with(|trace| trace.borrow_mut().take()) {
+        omissions.push(("identification-information".into(), format!(
+            "best separation upper {reach:.3e}; {trace}; probes {}", evaluated.len())));
     }
     let choice = match best {
         Some((index, _)) => Choice::Candidate(index),
