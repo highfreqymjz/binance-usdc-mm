@@ -9478,7 +9478,10 @@ impl Engine {
         if sequence == 0 {
             return Err("causal history cut precedes Core initialization".into());
         }
-        if let Some(gap) = crate::journal::gap(path)? {
+        let gap = crate::journal::gap(path)?;
+        // The first retained frame: above 1 once early segments are reclaimed.
+        let first_retained = Journal::reader(path, max_record)?.head().0;
+        if gap.is_some() || first_retained > 1 {
             // Early segments were reclaimed: a consumer without its own state
             // (a new or rebuilt Learner) starts at the newest Core checkpoint
             // at or before the cut, the same verified state the Core itself
@@ -9521,7 +9524,7 @@ impl Engine {
             }
             return Err(format!(
                 "causal history unavailable: {}{}",
-                gap.describe(path),
+                gap.map_or_else(|| format!("first retained record {first_retained}"), |gap| gap.describe(path)),
                 refusal.map_or(String::new(), |reason| format!("; checkpoint replay: {reason}"))
             ));
         }
