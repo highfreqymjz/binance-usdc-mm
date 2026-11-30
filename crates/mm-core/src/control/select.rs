@@ -609,18 +609,102 @@ fn identification_prices(
 pub(crate) fn quote_candidates_with_work(
     inputs: &ControlInputs<'_>, model: &Model, work: &mut dyn SolverWork,
 ) -> Result<(Vec<Candidate>, [bool; 2])> {
-    admit_candidate_batch(work, 0, 1)?;
-    let mut out = vec![Candidate {
+    let sink = VecCandidateSink { candidates: Vec::new() };
+    let (sink, complete_by_side) = enumerate_quote_candidates_with_work(inputs, model, work, sink)?;
+    Ok((sink.candidates, complete_by_side))
+}
+
+/// Visit Keep first, then each legal, execution-supported quote synchronously
+/// without retaining the candidate domain. The visitor may retain a candidate
+/// only after accounting for that retained storage in its own solver budget.
+/// If this returns an error, enumeration did not complete and no side-coverage
+/// claim is available. On success, `complete_by_side` retains the existing meaning:
+/// element 0 covers bids and element 1 covers asks, and is true only when that
+/// side's legal candidate domain was completely supported.
+pub(crate) fn visit_quote_candidates_with_work(
+    inputs: &ControlInputs<'_>,
+    model: &Model,
+    work: &mut dyn SolverWork,
+    visitor: impl FnMut(&Candidate) -> Result<()>,
+) -> Result<[bool; 2]> {
+    let sink = VisitorCandidateSink { visitor };
+    let (_, complete_by_side) = enumerate_quote_candidates_with_work(inputs, model, work, sink)?;
+    Ok(complete_by_side)
+}
+
+trait QuoteCandidateSink {
+    fn begin(&mut self, work: &mut dyn SolverWork) -> Result<()>;
+    fn admit_batch(&mut self, work: &mut dyn SolverWork, additional: usize) -> Result<()>;
+    fn visit(&mut self, candidate: Candidate) -> Result<()>;
+}
+
+struct VecCandidateSink {
+    candidates: Vec<Candidate>,
+}
+
+impl QuoteCandidateSink for VecCandidateSink {
+    fn begin(&mut self, work: &mut dyn SolverWork) -> Result<()> {
+        self.admit_batch(work, 1)
+    }
+
+    fn admit_batch(&mut self, work: &mut dyn SolverWork, additional: usize) -> Result<()> {
+        admit_candidate_batch(work, self.candidates.len(), additional)?;
+        self.candidates
+            .try_reserve(additional)
+            .map_err(|_| "candidate vector allocation failed".to_owned())
+    }
+
+    fn visit(&mut self, candidate: Candidate) -> Result<()> {
+        self.candidates.push(candidate);
+        Ok(())
+    }
+}
+
+struct VisitorCandidateSink<F> {
+    visitor: F,
+}
+
+impl<F> QuoteCandidateSink for VisitorCandidateSink<F>
+where
+    F: FnMut(&Candidate) -> Result<()>,
+{
+    fn begin(&mut self, work: &mut dyn SolverWork) -> Result<()> {
+        work.charge(1)?;
+        reserve_solver_buffers(work, &[
+            (1, std::mem::size_of::<Candidate>()),
+            (1, std::mem::size_of::<Command>()),
+            (1, 2 * "amend-".len() + 3 * "-9223372036854775808".len() + 2),
+        ])
+    }
+
+    fn admit_batch(&mut self, work: &mut dyn SolverWork, additional: usize) -> Result<()> {
+        work.charge(additional)
+    }
+
+    fn visit(&mut self, candidate: Candidate) -> Result<()> {
+        (self.visitor)(&candidate)
+    }
+}
+
+fn enumerate_quote_candidates_with_work<S: QuoteCandidateSink>(
+    inputs: &ControlInputs<'_>,
+    model: &Model,
+    work: &mut dyn SolverWork,
+    mut sink: S,
+) -> Result<(S, [bool; 2])> {
+    sink.begin(work)?;
+    let keep = Candidate {
         label: "keep".into(),
         kind: CandidateKind::Keep,
         plan: Plan::default(),
         risk_increasing: false,
         requests: 0,
-    }];
+    };
+    sink.visit(keep)?;
     // Index by side > 0, matching the working-order side table.
     let mut complete_by_side = [true; 2];
     if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
-        return Ok((out, complete_by_side));
+        return Ok((sink, complete_by_side));
     }
     for (side, capacity) in [(1i8, inputs.bid_lots), (-1i8, inputs.ask_lots)] {
         let Some(max_lots) = capacity else { continue; };
@@ -673,8 +757,9 @@ pub(crate) fn quote_candidates_with_work(
             if inputs.identification_only {
                 work.charge(1)?;
                 if legal(minimum)? {
-                    admit_candidate_batch(work, out.len(), 1)?;
-                    out.push(post_candidate(side, price, minimum, inputs.next_order_id, inputs.next_command_id));
+                    sink.admit_batch(work, 1)?;
+                    let candidate = post_candidate(side, price, minimum, inputs.next_order_id, inputs.next_command_id);
+                    sink.visit(candidate)?;
                 }
                 continue;
             }
@@ -702,17 +787,18 @@ pub(crate) fn quote_candidates_with_work(
                         let count = usize::try_from(i128::from(last) - i128::from(first) + 1)
                             .map_err(|_| "candidate quantity band exceeds addressable memory")?;
                         work.charge(count)?;
-                        admit_candidate_batch(work, out.len(), count)?;
-                        out.try_reserve(count).map_err(|_| "candidate quantity band allocation failed")?;
-                        out.extend((first..=last).map(|lots| post_candidate(
-                            side, price, lots, inputs.next_order_id, inputs.next_command_id,
-                        )));
+                        sink.admit_batch(work, count)?;
+                        for lots in first..=last {
+                            let candidate = post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id);
+                            sink.visit(candidate)?;
+                        }
                     } else {
                         for lots in first..=last {
                             work.charge(1)?;
                             if legal(lots)? {
-                                admit_candidate_batch(work, out.len(), 1)?;
-                                out.push(post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id));
+                                sink.admit_batch(work, 1)?;
+                                let candidate = post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id);
+                                sink.visit(candidate)?;
                             }
                         }
                     }
@@ -735,8 +821,9 @@ pub(crate) fn quote_candidates_with_work(
                         // satisfy the minimum filters monotonically. Check the end of each hole.
                         if previous < lots - 1 { *complete &= !legal(lots - 1)?; }
                         if legal(lots)? {
-                            admit_candidate_batch(work, out.len(), 1)?;
-                            out.push(post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id));
+                            sink.admit_batch(work, 1)?;
+                            let candidate = post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id);
+                            sink.visit(candidate)?;
                         }
                         previous = lots;
                     }
@@ -747,7 +834,7 @@ pub(crate) fn quote_candidates_with_work(
             }
         }
     }
-    Ok((out, complete_by_side))
+    Ok((sink, complete_by_side))
 }
 
 /// Admit the quantity search before allocating its plans. The bound includes

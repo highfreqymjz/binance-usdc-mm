@@ -76,7 +76,12 @@ fn decision_current(state: &State, record: &DecisionRecord, now_ns: u64) -> Resu
         && record.execution_signature == state.execution_signature()?)
 }
 
-fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
+fn evaluate_semantic_at(
+    state: &State,
+    now_ns: u64,
+    safety: &crate::safety::Safety,
+    last_decision_current: bool,
+) -> StatusSemantic {
     if now_ns < state.clock_ns || state.halted.contains(crate::engine::SHUTDOWN_HALT) {
         return StatusSemantic::ProcessAlive;
     }
@@ -121,11 +126,10 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
             .system_health
             .as_ref()
             .is_some_and(|health| fresh_feed(&health.model, now_ns))
-        && decision_current(state, record, now_ns).unwrap_or(false);
+        && last_decision_current;
     if !model_ok {
         return StatusSemantic::FeedsHealthy;
     }
-    let mut safety = state.safety.clone();
     let execution_ok = state.position_confirmed
         && state.system_health.as_ref().is_some_and(|health| {
             [&health.private, &health.account]
@@ -145,7 +149,6 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
             || state
                 .preview_plan(&record.plan, now_ns, record.review_ns)
                 .is_ok())
-        && safety.tick(now_ns / 1_000_000).is_ok()
         && safety.healthy(state.config.contract.identity.rules_version)
         && safety.armed();
     if !execution_ok {
@@ -280,7 +283,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 .risk_wealth(m.price_atoms, state.config.contract.money_decimals)
         })
         .transpose()?;
-    let semantic = evaluate_semantic_at(state, now_ns);
     let last_decision = state
         .last_decision
         .as_ref()
@@ -311,6 +313,9 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             })
         })
         .transpose()?;
+    let semantic = evaluate_semantic_at(
+        state, now_ns, &safety, last_decision.as_ref().is_some_and(|record| record.current),
+    );
     let phase = match semantic {
         StatusSemantic::SafeToAddRisk => OperatingPhase::Operating,
         StatusSemantic::ExecutionAuthorized if state.halted.is_empty()
