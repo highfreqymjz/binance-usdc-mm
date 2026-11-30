@@ -676,7 +676,11 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
                                      "ws-message-local": {"window_ms": 1_000, "capacity": 32}},
             "token_buckets": {}, "token_states": {}, "last_serial": 0, "protected": {},
             "usage": {}, "reservations": {}, "latest_server_lower_ms": 0, "blocked_until_ms": 0,
-            "throttle": {}, "throttle_streak": 0, "maximum_reservations": 128, "maximum_windows": 8,
+            "throttle": {}, "throttle_streak": 0,
+            # Every venue request and WebSocket message holds a reservation
+            # until all its accounting windows end: one-minute REST/connect
+            # windows and ~12 pings/s on three links exceed 128 at start-up.
+            "maximum_reservations": 4096, "maximum_windows": 8,
         },
         "command_costs": {"ws_connect": {"ws-connect-local": 1}, "ws_message": {"ws-message-local": 1}},
     }
