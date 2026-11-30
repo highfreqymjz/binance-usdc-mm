@@ -629,28 +629,6 @@ fn identification_prices(
     Ok(prices)
 }
 
-/// Visit every price and size on covered depth and retain evidence-backed quotes.
-/// Uncovered geometry or missing fill evidence prevents a ranking certificate.
-pub(crate) fn quote_candidates_with_work(
-    inputs: &ControlInputs<'_>, model: &Model, work: &mut dyn SolverWork,
-) -> Result<(Vec<Candidate>, [bool; 2])> {
-    let mut candidates = Vec::new();
-    reserve_candidate_batch(work, &mut candidates, 1)?;
-    candidates.push(Candidate {
-        label: "keep".into(),
-        kind: CandidateKind::Keep,
-        plan: Plan::default(),
-        risk_increasing: false,
-        requests: 0,
-    });
-    let complete = visit_posts(inputs, model, [false; 2], work, |candidate, work| {
-        reserve_candidate_batch(work, &mut candidates, 1)?;
-        candidates.push(candidate);
-        Ok(())
-    })?;
-    Ok((candidates, complete))
-}
-
 /// Stream executable Post geometries into the caller’s work budget.
 /// Coverage is indexed by side > 0 and is returned only after a complete scan.
 fn visit_posts(
@@ -792,16 +770,6 @@ fn visit_posts(
         }
     }
     Ok(complete_by_side)
-}
-
-fn reserve_candidate_batch(
-    work: &mut dyn SolverWork,
-    candidates: &mut Vec<Candidate>,
-    additional: usize,
-) -> Result<()> {
-    admit_candidate_batch(work, candidates.len(), additional)?;
-    candidates.try_reserve(additional)
-        .map_err(|_| "candidate vector allocation failed".into())
 }
 
 /// Admit the quantity search before allocating its plans. The bound includes
