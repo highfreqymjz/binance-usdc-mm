@@ -1027,7 +1027,7 @@ pub fn run_with_clock(
                             &options.broker,
                         ) {
                             Ok(()) => {}
-                            Err(_) => return Err("websocket ping failed".into()),
+                            Err(e) => return Err(format!("websocket ping failed: {e}").into()),
                         }
                         link.last_ping = time.now();
                     }
