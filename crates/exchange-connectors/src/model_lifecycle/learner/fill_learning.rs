@@ -154,13 +154,14 @@ struct Outcome {
     net_edge_money_atoms: Option<i128>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ExposureEnd {
     PublicArrival,
     Review,
     TouchChange,
     InterveningDecisionCut,
+    OfficialMarkChange,
     CommandOrGenerationChange,
     OverlappingOrders,
     UnsupportedArrival,
@@ -182,6 +183,10 @@ struct Exposure {
     reason: ExposureEnd,
     pending: Option<Pending>,
     observed_filled_atoms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arrival_mark_move_ticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conditional_index: Option<usize>,
     public_trade: Option<PublicTrade>,
     outcome: Option<Outcome>,
     through: Watermark,
@@ -217,7 +222,10 @@ impl ForecastErrors {
         let Some(prediction) = label.prediction() else {
             return;
         };
-        let predicted = prediction.moments;
+        self.score(prediction.moments, outcome);
+    }
+
+    fn score(&mut self, predicted: mm_core::control::fill::FillMoments, outcome: &Outcome) {
         let filled = f64::from(u8::from(outcome.filled_lots > 0));
         let lots = outcome.filled_lots as f64;
         self.samples += 1;
@@ -259,7 +267,73 @@ pub(super) struct FillLearning {
     pub(super) labels_untracked_at_capacity: u64,
 }
 
+/// Retained origins in (start, end], with labels available at the report watermark.
+#[derive(Default, Serialize)]
+pub(super) struct ArrivalCoverage {
+    stops: BTreeMap<ExposureEnd, u64>,
+    pending_origins: usize,
+    singleton_prints: u64,
+    multi_native_prints: u64,
+    unknown_print_ids: u64,
+    zero_mark: u64,
+    nonzero_mark: u64,
+    missing_arrival_mark: u64,
+    censored_arrivals: u64,
+    exact_quantity: u64,
+    no_fill: u64,
+    partial_fill: u64,
+    positive_fill_missing_fee: u64,
+    sum_f_lots: i128,
+    sum_f_squared_lots: Option<i128>,
+    forecast_errors: ForecastErrors,
+    labelled_joint_count: u64,
+    sum_f_arrival_mark_ticks: f64,
+}
+
 impl FillLearning {
+    pub(super) fn arrival_coverage(&self, start: u64, end: u64) -> ArrivalCoverage {
+        let in_window = |origin: &Origin| start < origin.started_ns && origin.started_ns <= end;
+        let mut counts = ArrivalCoverage {
+            pending_origins: self.watching.values().chain(self.awaiting.values().map(|l| &l.origin))
+                .filter(|o| in_window(o)).count(),
+            sum_f_squared_lots: Some(0),
+            ..Default::default()
+        };
+        for exposure in self.exposures.iter().filter(|e| in_window(&e.origin)
+            && e.native_trade_evidence_version == Some(NATIVE_TRADE_EVIDENCE_VERSION)) {
+            *counts.stops.entry(exposure.reason).or_default() += 1;
+            let Some(print) = &exposure.public_trade else { continue };
+            match print.trade_ids {
+                Some((a,b)) if a > 0 && a == b => counts.singleton_prints += 1,
+                Some((a,b)) if a > 0 && a < b => counts.multi_native_prints += 1,
+                _ => counts.unknown_print_ids += 1,
+            }
+            let mark = exposure.arrival_mark_move_ticks.map(|m| m as f64)
+                .or_else(|| exposure.outcome.as_ref()?.mark_move_ticks);
+            match mark {
+                Some(0.0) => counts.zero_mark += 1,
+                Some(_) => counts.nonzero_mark += 1,
+                None => counts.missing_arrival_mark += 1,
+            }
+            let Some(outcome) = &exposure.outcome else { counts.censored_arrivals += 1; continue };
+            if let Some(prediction) = exposure.conditional_index.and_then(|i| exposure.origin.forecast.conditional.get(i)) {
+                counts.forecast_errors.score(prediction.moments, outcome);
+            }
+            let f = i128::from(outcome.filled_lots);
+            counts.exact_quantity += 1;
+            counts.no_fill += u64::from(f == 0);
+            counts.partial_fill += u64::from(f > 0 && outcome.filled_lots < exposure.origin.forecast.context.quote.remaining_lots);
+            counts.positive_fill_missing_fee += u64::from(f > 0 && outcome.fee_money_atoms.is_none());
+            counts.sum_f_lots += f;
+            counts.sum_f_squared_lots = counts.sum_f_squared_lots.and_then(|sum| sum.checked_add(f * f));
+            if let Some(z) = mark {
+                counts.labelled_joint_count += 1;
+                counts.sum_f_arrival_mark_ticks += f as f64 * z;
+            }
+        }
+        counts
+    }
+
     pub(super) fn pending(&self) -> usize {
         self.watching.len() + self.awaiting.len()
     }
@@ -315,6 +389,8 @@ impl FillLearning {
             observed_filled_atoms: order.and_then(|order| order.order.filled.checked_sub(origin.origin_filled_atoms)),
             origin,
             reason,
+            arrival_mark_move_ticks: None,
+            conditional_index: None,
             public_trade: None,
             outcome: None,
             through: through.clone(),
@@ -381,6 +457,8 @@ impl FillLearning {
             observed_filled_atoms: order.and_then(|order| order.order.filled.checked_sub(label.origin.origin_filled_atoms)),
             origin: label.origin,
             reason,
+            arrival_mark_move_ticks: label.mark_move_ticks,
+            conditional_index: Some(label.conditional_index),
             public_trade: Some(label.trade),
             outcome,
             through: through.clone(),
@@ -478,6 +556,8 @@ impl FillLearning {
                 .zip(after.last_ticker.as_ref())
                 .is_some_and(|(old, new)| (old.bid, old.ask) != (new.bid, new.ask));
             let transaction = trade.and_then(|trade| transaction_lower(before, event, trade, environment));
+            let mark_cut = |state: &State| state.official_mark.as_ref().map(|m| (m.price_atoms, m.receive_ns));
+            let official_mark_changed = mark_cut(before) != mark_cut(after);
             let intervening_cut = super::reference_inputs_except_trade_changed(before, after)
                 || before.execution.orders != after.execution.orders;
             let mark = after.official_mark.as_ref();
@@ -514,6 +594,7 @@ impl FillLearning {
                     let reason = if now >= origin.review_ns { ExposureEnd::Review }
                         else if touch_changed { ExposureEnd::TouchChange }
                         else if overlapping_order { ExposureEnd::OverlappingOrders }
+                        else if official_mark_changed { ExposureEnd::OfficialMarkChange }
                         else if intervening_cut { ExposureEnd::InterveningDecisionCut }
                         else { ExposureEnd::CommandOrGenerationChange };
                     interrupted.push((id, origin.clone(), reason));

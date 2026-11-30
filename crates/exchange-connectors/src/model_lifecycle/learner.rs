@@ -622,6 +622,8 @@ struct ExecutionStatistics {
     attempts_total: u64,
     exposure_seconds: f64,
     tracked_orders: u64,
+    #[serde(default)]
+    markout_window: MarkoutWindow,
     markouts: [MarkoutStatistics; mm_core::learning::MARKOUT_HORIZONS_S.len()],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bbo_markouts: Option<[BboMarkoutStatistics; mm_core::learning::BBO_MARKOUT_HORIZONS_MS.len()]>,
@@ -629,6 +631,84 @@ struct ExecutionStatistics {
     markouts_awaiting_fee: BTreeMap<u64, Vec<(MarkoutSeries, f64)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     markout_fee_capacity_omissions: Option<u64>,
+}
+
+/// Diagnostic projection of existing schedule outcomes. The ledger supplies
+/// quantity, side and fees at report time, including authoritative late fees.
+#[derive(Default, Serialize, Deserialize)]
+struct MarkoutWindow {
+    started_ns: Option<u64>,
+    evicted_fill_through_ns: Option<u64>,
+    rows: VecDeque<WindowMarkout>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WindowMarkout {
+    trade_id: u64,
+    fill_upper_ns: u64,
+    horizon_ms: u64,
+    official: bool,
+    price: Option<f64>,
+    displayed_exit: Option<f64>,
+    reason: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+struct WindowMarkoutSummary {
+    observed: u64,
+    unavailable: u64,
+    fee_observed: u64,
+    gross_bps_sum: f64,
+    after_fill_fee_bps_sum: f64,
+    signed_quantity_price_delta_atoms_sum: f64,
+    missing_reasons: BTreeMap<String, u64>,
+}
+
+impl MarkoutWindow {
+    fn observe(&mut self, record: &serde_json::Value) {
+        let Some(trade_id) = record["trade_id"].as_u64() else { return };
+        let Some(fill_upper_ns) = record["fill_time_upper_ns"].as_u64().or(record["filled_ns"].as_u64()) else { return };
+        let Some(horizon_ms) = record["horizon_ms"].as_u64() else { return };
+        let official = record["reference"] == "official";
+        if self.rows.len() >= MAX_FILL_OUTCOMES && let Some(row) = self.rows.pop_front() {
+            self.evicted_fill_through_ns = Some(self.evicted_fill_through_ns.unwrap_or(0).max(row.fill_upper_ns));
+        }
+        self.rows.push_back(WindowMarkout {
+            trade_id, fill_upper_ns, horizon_ms, official,
+            price: record[if official { "mark_price_atoms" } else { "mid_price_atoms" }].as_f64(),
+            displayed_exit: record["exit_bbo_price_atoms"].as_f64(),
+            reason: record["reason"].as_str().map(str::to_owned),
+        });
+    }
+
+    fn summary(&self, state: &State, window: &CompletedWindow) -> BTreeMap<String, WindowMarkoutSummary> {
+        let mut result = BTreeMap::new();
+        for row in self.rows.iter().filter(|r| window.start_ns < r.fill_upper_ns && r.fill_upper_ns <= window.end_ns) {
+            let trade = state.ledger.recorded_trade(row.trade_id);
+            let side = match trade.as_deref().map(|t| t.side) { Some(1) => "buy", Some(-1) => "sell", _ => "unknown" };
+            let observations = [(if row.official { "official" } else { "mid" }, row.price),
+                ("displayed_exit", row.displayed_exit)];
+            for &(reference, price) in &observations[..if row.official { 1 } else { 2 }] {
+                let group = result.entry(format!("{side}/{reference}/{}ms", row.horizon_ms))
+                    .or_insert_with(WindowMarkoutSummary::default);
+                let Some((trade, price)) = trade.as_deref().filter(|t| t.price > 0 && matches!(t.side,-1|1)).zip(price) else {
+                    group.unavailable += 1;
+                    *group.missing_reasons.entry(row.reason.as_deref().unwrap_or("missing_price_or_trade").to_owned()).or_default() += 1;
+                    continue;
+                };
+                let delta = trade.side as f64 * (price - trade.price as f64);
+                let gross = 1e4 * delta / trade.price as f64;
+                group.observed += 1;
+                group.signed_quantity_price_delta_atoms_sum += trade.quantity as f64 * delta;
+                group.gross_bps_sum += gross;
+                if let Some(fee) = markout_fee_bps(&state.config.contract, trade) {
+                    group.fee_observed += 1;
+                    group.after_fill_fee_bps_sum += gross - fee;
+                }
+            }
+        }
+        result
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -863,6 +943,7 @@ impl ExecutionStatistics {
                 }
             }
             "markout" | "markout_unavailable" => {
+                self.markout_window.observe(record);
                 let horizon_ms = record["horizon_ms"].as_u64();
                 if record["reference"].as_str() == Some("bbo") {
                     let Some(index) = mm_core::learning::BBO_MARKOUT_HORIZONS_MS.iter()
@@ -4500,6 +4581,7 @@ impl LearnerState {
         let constraints = &mut self.constraints;
         let mut failure = None;
         let mut visit = |sequence: u64, hash: [u8; 32], _pos, before: &State, event: &Event, after: &State| -> Result<()> {
+            execution.markout_window.started_ns.get_or_insert(before.clock_ns);
             let records = mm_core::learning::execution_increments(
                 before, event, after, pending_markouts, markout_schedule, maximum_horizon_error_ns,
             );
@@ -5021,6 +5103,11 @@ struct Status<'a> {
     amendments_terminated: u64,
     unresolved_attempts: u64,
     windows_completed: usize,
+    markout_window_started_ns: Option<u64>,
+    markout_evicted_fill_through_ns: Option<u64>,
+    retained_window_markouts: Option<BTreeMap<String, WindowMarkoutSummary>>,
+    latest_completed_window: Option<&'a CompletedWindow>,
+    retained_first_arrival_coverage: Option<fill_learning::ArrivalCoverage>,
     constraints: Option<&'a OperatingConstraints>,
     operating_constraints_persistently_violated: Vec<&'static str>,
     joint_fill_labels: u64,
@@ -5811,6 +5898,14 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 amendments_terminated: current.execution.amendments_terminated,
                 unresolved_attempts: current.execution.unresolved_attempts,
                 windows_completed: current.windows.completed.len(),
+                markout_window_started_ns: current.execution.markout_window.started_ns,
+                markout_evicted_fill_through_ns: current.execution.markout_window.evicted_fill_through_ns,
+                retained_window_markouts: current.windows.completed.last().zip(current.position.as_ref())
+                    .filter(|(w, _)| current.execution.markout_window.started_ns.is_some_and(|at| at <= w.start_ns))
+                    .map(|(w, (_, _, state))| current.execution.markout_window.summary(state, w)),
+                latest_completed_window: current.windows.completed.last(),
+                retained_first_arrival_coverage: current.windows.completed.last().map(|w|
+                    current.fill_learning.arrival_coverage(w.start_ns, w.end_ns)),
                 constraints: current.constraints.as_ref(),
                 operating_constraints_persistently_violated: config.core.mandate.operating
                     .as_ref()
