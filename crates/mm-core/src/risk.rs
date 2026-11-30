@@ -24,14 +24,9 @@ impl GrossQuantityLimit {
         matches!(self, Self::AccountResources)
     }
 
-    /// Reserve both sides on account-funded mandates. An explicit gross
-    /// authorization is enforced separately on the same exposure envelope.
-    pub(crate) fn funding_quantity(self, position: i64, low: i64, high: i64) -> Result<i64> {
-        let quantity = if self.from_account() {
-            i128::from(high) - i128::from(low) + i128::from(position).abs()
-        } else {
-            i128::from(low).abs().max(i128::from(high).abs())
-        };
+    /// Gross funding includes each outstanding side and the held inventory.
+    pub(crate) fn funding_quantity(position: i64, low: i64, high: i64) -> Result<i64> {
+        let quantity = i128::from(high) - i128::from(low) + i128::from(position).abs();
         i64::try_from(quantity).map_err(|_| "funding quantity overflow".into())
     }
 
@@ -131,11 +126,11 @@ pub struct OperatingAuthorization {
     pub request_rate_limit: f64,
     /// Upper bound of capital occupancy (money, as margin held).
     pub capital_limit: f64,
-    /// ρ_max: the finite-horizon loss-touch probability bound (final design
-    /// §7.2, §9), reported only against a valid statistical/tail bound.
-    pub maximum_loss_touch_probability: f64,
-    /// Explicit permission to qualify on deterministic price stress instead
-    /// of a statistical loss-touch certificate. Absent requires a certificate.
+    /// Optional hard probability limit. When set, ordinary entry requires a
+    /// valid action-specific finite-horizon bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_loss_touch_probability: Option<f64>,
+    /// Optional authorized deterministic price scenario and incremental limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating_stress: Option<OperatingStress>,
     /// η of each multiplier update (final design §9): the scale-normalised
@@ -161,9 +156,6 @@ pub struct OperatingAuthorization {
     pub minimum_window_fills: u64,
     /// Review horizon of one decision step (s).
     pub review_seconds: f64,
-    /// How many completed windows in a row may miss the profit floor before
-    /// the operating eligibility is withdrawn.
-    pub maximum_missed_windows: u32,
 }
 impl OperatingAuthorization {
     pub fn validate(&self) -> Result<()> {
@@ -172,7 +164,7 @@ impl OperatingAuthorization {
             || !(finite(self.running_risk_rate_limit) && self.running_risk_rate_limit > 0.0)
             || !(finite(self.request_rate_limit) && self.request_rate_limit > 0.0)
             || !(finite(self.capital_limit) && self.capital_limit > 0.0)
-            || !(0.0..=1.0).contains(&self.maximum_loss_touch_probability)
+            || self.maximum_loss_touch_probability.is_some_and(|limit| !(0.0..=1.0).contains(&limit))
             || self.operating_stress.is_some_and(|stress| {
                 !(1..10_000).contains(&stress.price_move_bps)
                     || stress.maximum_incremental_loss_product_atoms <= 0
@@ -198,7 +190,6 @@ impl OperatingAuthorization {
             || !(finite(self.evidence_window_seconds) && self.evidence_window_seconds > 0.0)
             || self.minimum_window_fills == 0
             || !(finite(self.review_seconds) && self.review_seconds > 0.0)
-            || self.maximum_missed_windows == 0
         {
             return Err("invalid operating authorization".into());
         }
@@ -211,25 +202,6 @@ impl OperatingAuthorization {
 pub struct OperatingStress {
     pub price_move_bps: u32,
     pub maximum_incremental_loss_product_atoms: i128,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperatingRiskStatus {
-    #[default]
-    Unqualified,
-    StressPassed,
-    StressLimitExceeded,
-}
-
-impl OperatingRiskStatus {
-    pub fn refusal(self) -> Option<&'static str> {
-        match self {
-            Self::Unqualified => Some("operating risk evidence is unqualified"),
-            Self::StressLimitExceeded => Some("authorized operating stress limit exceeded"),
-            Self::StressPassed => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

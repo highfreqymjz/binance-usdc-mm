@@ -168,16 +168,13 @@ enum ExposureEnd {
     CoverageGap,
     ClockDiscontinuity,
     LabelExpired,
-    // Historical crossing of the former pending-label capacity.
-    Capacity,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Exposure {
     origin: Origin,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    native_trade_evidence_version: Option<u32>,
+    native_trade_evidence_version: u32,
     ended_ns: u64,
     exposure_ns: u64,
     reason: ExposureEnd,
@@ -300,7 +297,7 @@ impl FillLearning {
             ..Default::default()
         };
         for exposure in self.exposures.iter().filter(|e| in_window(&e.origin)
-            && e.native_trade_evidence_version == Some(NATIVE_TRADE_EVIDENCE_VERSION)) {
+            && e.native_trade_evidence_version == NATIVE_TRADE_EVIDENCE_VERSION) {
             *counts.stops.entry(exposure.reason).or_default() += 1;
             let Some(print) = &exposure.public_trade else { continue };
             match print.trade_ids {
@@ -342,7 +339,7 @@ impl FillLearning {
     pub(super) fn kept_queue_observations(&self) -> [[KeptQueueObservations; 2]; 2] {
         let mut groups: [[KeptQueueObservations; 2]; 2] = Default::default();
         for exposure in &self.exposures {
-            if exposure.native_trade_evidence_version != Some(NATIVE_TRADE_EVIDENCE_VERSION) {
+            if exposure.native_trade_evidence_version != NATIVE_TRADE_EVIDENCE_VERSION {
                 continue;
             }
             let context = exposure.origin.forecast.context;
@@ -382,7 +379,7 @@ impl FillLearning {
         let order = state.orders.get(&id).filter(|order| order.generation == origin.forecast.order.generation);
         let ended_ns = state.clock_ns.min(origin.review_ns);
         self.archive(Exposure {
-            native_trade_evidence_version: Some(NATIVE_TRADE_EVIDENCE_VERSION),
+            native_trade_evidence_version: NATIVE_TRADE_EVIDENCE_VERSION,
             exposure_ns: ended_ns.saturating_sub(origin.started_ns),
             ended_ns,
             pending: order.map(|order| order.order.pending),
@@ -421,7 +418,7 @@ impl FillLearning {
             }
             if tracks.contains_key(&shared_key) || tracks.len() < MAX_CALIBRATION_TRACKS_PER_LAW {
                 let track = tracks.entry(shared_key).or_insert_with(|| CalibrationTrack::new(&label, false));
-                if track.native_trade_evidence_version != Some(NATIVE_TRADE_EVIDENCE_VERSION) {
+                if track.native_trade_evidence_version != NATIVE_TRADE_EVIDENCE_VERSION {
                     *track = CalibrationTrack::new(&label, false);
                 }
                 track.observe(&label, outcome.as_ref(), through, state.clock_ns, age_ns, minimum_fills);
@@ -438,7 +435,7 @@ impl FillLearning {
             // reference families and is independent of exact quote geometry.
             let track = tracks.entry(label.key.service_key())
                 .or_insert_with(|| CalibrationTrack::new(&label, true));
-            if track.native_trade_evidence_version != Some(NATIVE_TRADE_EVIDENCE_VERSION) {
+            if track.native_trade_evidence_version != NATIVE_TRADE_EVIDENCE_VERSION {
                 *track = CalibrationTrack::new(&label, true);
             }
             track.observe(&label, outcome.as_ref(), through, state.clock_ns, age_ns, minimum_fills);
@@ -450,7 +447,7 @@ impl FillLearning {
         let order = state.orders.get(&label.origin.forecast.order.id)
             .filter(|order| order.generation == label.origin.forecast.order.generation);
         self.archive(Exposure {
-            native_trade_evidence_version: Some(NATIVE_TRADE_EVIDENCE_VERSION),
+            native_trade_evidence_version: NATIVE_TRADE_EVIDENCE_VERSION,
             exposure_ns: label.trade.receive_ns.saturating_sub(label.origin.started_ns),
             ended_ns: label.trade.receive_ns,
             pending: order.map(|order| order.order.pending),
@@ -1117,9 +1114,6 @@ struct SufficientStatistics {
     lots_squared_error: f64,
     joint_squared_error: f64,
     zero_joint_squared_error: f64,
-    structural_hazard_sum: f64,
-    structural_hazard_lower_sum: f64,
-    structural_hazard_upper_sum: f64,
     structural_hazard_samples: u64,
     structural_positive: u64,
     structural_unknown: u64,
@@ -1139,8 +1133,7 @@ impl SufficientStatistics {
             scored_exact: 0, scored_joint: 0, fill_brier: 0.0,
             lots_squared_error: 0.0, joint_squared_error: 0.0,
             zero_joint_squared_error: 0.0,
-            structural_hazard_sum: 0.0, structural_hazard_lower_sum: 0.0,
-            structural_hazard_upper_sum: 0.0, structural_hazard_samples: 0, structural_positive: 0,
+            structural_hazard_samples: 0, structural_positive: 0,
             structural_unknown: 0,
             service_checks: BTreeMap::new(),
             joint_service_checks: BTreeMap::new(),
@@ -1209,12 +1202,6 @@ impl SufficientStatistics {
                 bucket.samples += 1;
                 bucket.lower_probability = bucket.lower_probability.min(tail.lower);
                 bucket.upper_probability = bucket.upper_probability.max(tail.upper);
-                // The historical sums remain persisted for evidence
-                // continuity. Inversion consumes the bounded histogram.
-                let historical_hazard = |p: f64| -(-p.min(1.0 - f64::EPSILON)).ln_1p();
-                self.structural_hazard_sum += historical_hazard(tail.midpoint());
-                self.structural_hazard_lower_sum += historical_hazard(tail.lower);
-                self.structural_hazard_upper_sum += historical_hazard(tail.upper);
                 self.structural_hazard_samples += 1;
                 self.structural_positive += u64::from(outcome.is_some_and(|outcome| outcome.filled_lots > 0));
                 self.structural_unknown += u64::from(outcome.is_none());
@@ -1355,8 +1342,6 @@ impl SufficientStatistics {
 
     fn fill_rate_log_multiplier(&self, frozen_training_samples: u64) -> Option<Interval> {
         let samples = self.structural_hazard_samples;
-        // A checkpoint containing only historical hazard sums cannot recover
-        // the nonlinear mixture. Its original evidence remains persisted.
         if samples < 2 || self.structural_hazard_buckets.values()
             .map(|bucket| bucket.samples).sum::<u64>() != samples
         {
@@ -1516,9 +1501,6 @@ impl SufficientStatistics {
         self.positive += other.positive;
         self.censored += other.censored;
         self.price_matches += other.price_matches;
-        self.structural_hazard_sum += other.structural_hazard_sum;
-        self.structural_hazard_lower_sum += other.structural_hazard_lower_sum;
-        self.structural_hazard_upper_sum += other.structural_hazard_upper_sum;
         self.structural_hazard_samples += other.structural_hazard_samples;
         self.structural_positive += other.structural_positive;
         self.structural_unknown += other.structural_unknown;
@@ -1574,8 +1556,7 @@ impl SufficientStatistics {
 struct CalibrationTrack {
     key: FillCellKey,
     shared_service: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    native_trade_evidence_version: Option<u32>,
+    native_trade_evidence_version: u32,
     #[serde(deserialize_with = "Option::deserialize")]
     conditional_context: Option<FillContext>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1596,7 +1577,7 @@ impl CalibrationTrack {
         Self {
             key,
             shared_service,
-            native_trade_evidence_version: Some(NATIVE_TRADE_EVIDENCE_VERSION),
+            native_trade_evidence_version: NATIVE_TRADE_EVIDENCE_VERSION,
             conditional_context: Some(context),
             frozen_service_rate: None,
             service_fit_samples: 0,
@@ -1839,7 +1820,7 @@ impl CalibrationTrack {
     }
 
     fn publish(&self, minimum_fills: u64, support: &MarketSupport) -> Option<FillCell> {
-        if self.native_trade_evidence_version != Some(NATIVE_TRADE_EVIDENCE_VERSION) {
+        if self.native_trade_evidence_version != NATIVE_TRADE_EVIDENCE_VERSION {
             return None;
         }
         if !self.shared_service && self.conditional_context.is_none() {

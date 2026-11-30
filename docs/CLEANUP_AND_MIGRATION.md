@@ -16,22 +16,22 @@
 | Learning Store | 源码已删除独立派生日志及其压缩入口。两个 Learner 跟随同一 Core 持久水位。控制 Learner 原子保存执行统计、待成熟 Markout 和消费书签。存量切换与跨重启连续性待目标机验证。 |
 | 经营期 Core 历史 | 经营报告读取支持关账的 Core 检查点，检查点保留账务、资本占用、执行指标和开闭核账切面。全量归档搬移已删除，由已验证的消费者水位决定分段直接回收。 |
 | 故障诊断 | 停机、核账异常及保护计划使用有界 Runlog 记录原因、事实水位、模型身份、敞口和未决义务。诊断故障发出告警。权威持久化失败继续冻结新增风险并执行保护。 |
-| CLI 与部署 | 以 Shadow、Real、Learner、Watchdog、Status、Control、Report 和 Verify 为目标入口。核账查询使用 `query`，人工解除使用 `clear-halt compliance/request-cooldown/operator`，保留每类解除的独立核验条件。三个原独立解除命令及其提示引用已删除。消费者切换后同步删除旧命令、配置、部署引用及过时说明。 |
+| CLI 与部署 | 当前运行入口包括 Real、Learner、Watchdog、Status、Control、Report 和 Verify。Shadow 配置生成器、观察脚本及 systemd 单元已删除。核账查询使用 `query`，人工解除使用 `clear-halt compliance/request-cooldown/operator`，保留每类解除的独立核验条件。三个原独立解除命令及其提示引用已删除。 |
 
-目标机验收使用同一生产 Core，检查公共和账户 Shadow、订单与账务恢复、两个 Learner 的连续水位、留存回收、CPU、内存和决策延迟。各阶段按实际证据登记。
+目标机验收使用同一生产 Core，检查公共行情、账户、订单与账务恢复、两个 Learner 的连续水位、留存回收、CPU、内存和决策延迟。各阶段按实际证据登记。
 
 | 顺序 | 生产迁移 |
 |---|---|
 | 公共市场 | 已接通：单一接收时钟、解析 Hawkes 记忆、公共 Learner 的预热/在线递推/前瞻评分与晋升、`public-committed.json` 发布、Trader 侧 `MarketState` 的记忆推进、协变量刷新、覆盖降级与重形成。公共拟合、前瞻评分和检查点已保存批次证据。局部核复用空批次概率。多事件非空批次的联合后继待接通。 |
 | 自身执行 | 已接通：`ExecutionBelief` 低维条件信念、同价 FIFO 降维、执行律由真实尝试/确认/成交/终态识别。成交查询现可把已发布低阶尾部投影到更大目标数量，训练支持之外的尾部仅保留结构上界及完整 Mark 支持区间。共享结构危险率修正在数量与队列几何之间复用证据，统计资格受训练和前瞻评分均覆盖的联合特征组合限制。条件 Markout、命令生效延迟与多单联合成交仍待完成。已删除：BirthClock 多事件展开、完整物理队列模拟、延迟公共通知状态、逐 lot 预枚举。 |
 | 核与奖励 | 已接通：`control::kernel` 一步转移行（标记 Hawkes 首达、触价迁移、复核与 Funding 截断）与唯一奖励向量 `(ΔV^M, ΔΠ, ΔR^run, Δc)`。已删除：通用 CME/FSP、通用 Bellman 算子、固定期限续行图、精确扩散端点条件化及其误差账本。 |
-| 控制 | 已接通：Learner 按账户切面建立库存格、构造等待与合法参考报价、生成冻结续策生成元与统一奖励流量，调用 `InventoryPolicy::solve` 并做一次有界局部策略改进，逐格发布动作、来源库存格、相对等待策略的单位时间优势区间、库存价值及相邻差值。Trader 查询当前库存动作，在空订单切面用共享执行核复核目标 Post 相对等待的实时优势。已有确认挂单时，Trader 用当前切面复核 Learner 发布的单条新增 Post、撤单或改单相对保留全部挂单的优势。两条路径均执行订单协议和硬风险复核。待完成项包括跨复核周期的订单状态、无法分辨代际的成交、联合执行证据覆盖及端到端 Shadow/Real 验收。 |
+| 控制 | 已接通：Learner 按账户切面建立库存格、构造等待与合法参考报价、生成冻结续策生成元与统一奖励流量，调用 `InventoryPolicy::solve` 并做一次有界局部策略改进，逐格发布动作、来源库存格、相对等待策略的单位时间优势区间、库存价值及相邻差值。Trader 查询当前库存动作，在空订单切面用共享执行核复核目标 Post 相对等待的实时优势。已有确认挂单时，Trader 用当前切面复核 Learner 发布的单条新增 Post、撤单或改单相对保留全部挂单的优势。两条路径均执行订单协议和硬风险复核。待完成项包括跨复核周期的订单状态、无法分辨代际的成交、联合执行证据覆盖及端到端实盘 验收。 |
 | 学习与运行 | 已接通：`learner` 同进程双工作器、`control-learner-v3.json.gz` 检查点、`retention-v3.json` 留存确认、`core_checkpoint` 两处水位、Core 事件 `InstallModel`/`RetireModel`/`InstallControl`/`Decision`/`MarketRecovered`。已删除：`ModelRelease` 格式 46、提案恢复 v87、学习窗口交接、`learner-fit-public-input.json`、`own_orders` 与 `upgrade` 生命周期策略。 |
-| 验收 | 待取得账户 Shadow 的完整决策链证据、Real 识别和经营资格证据。 |
+| 验收 | 待取得完整账户决策链证据、Real 识别和经营资格证据。 |
 
 2026 年 11 月 28 日设计细化（§4 深度/成交重叠、§6 结构成交危险率修正、当时设计中的局部续值包络与终端处置、归一化乘子与 OperatingConstraintInfeasible、§11 识别信息增益与记忆复用、§12 调度与异步 WAL、§14.1 自成交与资本收益）的落地：执行信念对成交与深度共用潜在服务量（覆盖深度给出区间，无覆盖为未知，公共成交不重复扣减）；公共聚合成交数量质量守恒，私有服务比例只作用于同价 FIFO 成交支持；删除成交格倾斜和跨档耗尽推断；快照 schema 11 发布局部向量证据及有效域；乘子按 Proj_D(λ + ηe/√(v+ε)) 更新并记录饱和，饱和且持续违反时暂停当前策略的经营资格，满足恢复条件后重新评估。净利润是唯一经营目标，成交额只用于诊断和同分排序，利润权重调节已删除；识别模式下主动集为最小合法量 Post，按成交参数扰动产生的可分辨预测差异选择；退役 epoch 的 Hawkes 记忆在指数基底、标记映射与通道身份一致时随下一模型复用；主动集拒绝跨越自身对手单的价位，经营报告给出单位时间资本收益，自成交双边归因待核验；增险 Attempt 通过异步 Core WAL 回执后复验，持久化期间暂停检查点、学习发布、分段回收和状态输出。同基础资产参考特征已通过独立行情事实接入，前瞻消融和资源占用待取证。预持久化保护计划复用与过载时同档最终状态合并仍待接通。
 
-切换前停止新增风险并核清真实活动订单、持仓、未决命令、账务和学习水位。Core 128、schema 24 模型、schema 40 快照和当前控制 Learner 检查点只读取当前格式。切换前封存旧发布及检查点，并交接 WAL 水位、执行样本和约束窗口到当前格式。核清及建立当前格式的可恢复状态之前，保留仍承载真实义务的 WAL、账本及统计。真实事实的崩溃恢复使用当前格式的持久增量。
+切换前停止新增风险并核清真实活动订单、持仓、未决命令、账务和学习水位。Core 131、schema 25 模型、schema 43 快照和当前控制 Learner 检查点只读取当前格式。切换前封存旧发布及检查点，并交接 WAL 水位、执行样本和约束窗口到当前格式。核清及建立当前格式的可恢复状态之前，保留仍承载真实义务的 WAL、账本及统计。真实事实的崩溃恢复使用当前格式的持久增量。
 
 ## 接管及退出条件
 
@@ -41,7 +41,7 @@
 | 2. 局部市场与执行 | 真实连续观测、共享服务量、低维私有修正（δ 收缩）与执行删失已接通；公共拟合和评分已使用批次观测律，局部预测使用相同空批次概率。同基础资产参考特征通过前瞻消融评价，非空批次的联合后继待接通。 |
 | 3. 经济求值 | 同一奖励、主动集、有界慢环、低维有限期续值已接通；数值误差与预算按验收核对。 |
 | 4. 发布及清理 | ControlSnapshot 已贯通持久发布、恢复、Trader 求值与发送复验；旧长期图、热路径全候选排序、后台逐决策求值及重复 Artifact 已退出。Trader 实时复核单条已发布动作的经济资格。 |
-| 5. Shadow 和识别 | 待通过目标机、数据、发送围栏及恢复核对，再由独立授权取得自身执行证据。 |
+| 5. 恢复和识别 | 待通过目标机、数据、发送围栏及恢复核对，再由独立授权取得自身执行证据。 |
 | 6. 持续经营 | 待用真实净利润、执行质量和资源证据取得经营放行，并按同一合同持续校准。 |
 
 每段接管后清理其已被替换的入口、类型、配置和报告。旧格式证据按原身份核对。
@@ -52,7 +52,7 @@ Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型�
 
 连接器（`exchange-connectors`）：`session.rs` 把事实送入 Core 并在触发点调用 `Engine::decide`；`daemon.rs` 主循环、生命周期 tick、决策日志与状态发布；`model_lifecycle.rs` 读取 Learner 发布并安装；`model_lifecycle/learner.rs` 控制 Learner；`model_lifecycle/public_learner.rs` 公共 Learner；`learning_window.rs` 公共收据准入；`operating_report.rs` 只读经营期报告；`driver.rs`、`auto_recovery.rs`、`watchdog.rs` 执行、核账与保护。
 
-部署（`deploy/`）：`mm-mkconfig.py` 使用 `--policy` 首装公共 Shadow；`mm-check-shadow.py` 按决策计数与快照状态观察；`mm-report.py` 汇总运行目录；`mm-real-run` 要求 `model_lifecycle.learner_directory` 与经营或识别授权；`mm-release-manifest.py` 只接受 `mm-real-adaptive-authorization-v1` 并核对授权终点在启动许可内。Real 和 watchdog 共用该格式校验，watchdog 允许当前格式授权过期后继续保护已有敞口。目标机切换须先完成当前格式授权及未结义务交接。
+部署（`deploy/`）：`mm-mkconfig.py` 只接受 `--live-policy` 并核验当前账户事实；`mm-report.py` 汇总运行目录；`mm-real-run` 要求 `model_lifecycle.learner_directory` 与经营或识别授权；`mm-release-manifest.py` 只接受 `mm-real-adaptive-authorization-v1` 并核对授权终点在启动许可内。Shadow 配置生成、部署观察脚本与 Shadow systemd 单元已删除。Real 和 watchdog 共用当前授权格式校验，watchdog 允许授权过期后继续保护已有敞口。目标机切换须先完成当前格式授权及未结义务交接。
 
 ## 持久格式切换
 
@@ -60,9 +60,11 @@ Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型�
 
 当前格式拒绝缺失必需的事实身份、限流状态、学习充分统计和消费书签。条件成交标签保存精确预测索引并核对条件身份，缺失索引即拒绝读取。学习统计对象拒绝未知字段。Session 由 Core 恢复状态构建。
 
-控制 Learner 检查点使用 control-learner-v32 绑定，保存尝试切面的原始 Mark atoms、复核终点 Mark 及接收时间、命令竞态证据、带交易所时钟区间和同切面订单后继的命令成交标签、未成熟的在簿成交标签、待成熟 Markout、暴露记录及联合校准充分统计。发现合同身份不匹配时拒绝启动。公共 Learner 检查点使用 public-market-checkpoint-v18 绑定。
+旧逐订单识别结算和起始财富没有当前可用的 Core WAL 迁移器。Core 131 只保留聚合已用额度，无法从旧逐命令收费身份自行证明共同区间起点及交接完整性。旧 Core WAL、检查点及 Learner 统计必须留存，直到基于权威交易所账务和原始订单事实完成可核验交接。Core 127–130 → 131、Model 24 → 25、ControlSnapshot 40–42 → 43 和 Learner v33 → v34 的消费切换均为 `NotVerified`。
 
-Shadow 逐次诊断使用受保留预算约束的 `runlog`，旧 `decisions/` 目录按原运行身份封存。两个 Learner 从 `core-committed.json` 读取已完成 fsync 的 Core 水位，并认证对应 WAL 链。Core 检查点格式 2 保存状态和 WAL 帧书签，写者持锁认证锚定帧后应用后缀。WAL 回收上限严格早于两个 Learner 的持久书签帧。回收时认证每个书签帧和紧接的后继，并要求后继已纳入 Core 写者的 fsync 水位。公共发布的读取、替换和回收通过留存锁协调。控制 Learner 重启时恢复磁盘上的当前发布，并在下一次持久确认中继续保护其证据切面。
+控制 Learner 检查点使用 control-learner-v34 绑定，保存尝试切面的原始 Mark atoms、复核终点 Mark 及接收时间、命令竞态证据、带交易所时钟区间和同切面订单后继的命令成交标签、未成熟的在簿成交标签、待成熟 Markout、暴露记录及联合校准充分统计。发现合同身份不匹配时拒绝启动。公共 Learner 检查点使用 public-market-checkpoint-v18 绑定。
+
+历史 Shadow 的控制器求值、选定动作及拒绝由有界 Runlog 记录，历史部署观测另核对当时交易传输计数。旧 `decisions/` 目录按原运行身份封存。两个 Learner 从 `core-committed.json` 读取已完成 fsync 的 Core 水位，并认证对应 WAL 链。Core 检查点格式 2 保存状态和 WAL 帧书签，写者持锁认证锚定帧后应用后缀。WAL 回收上限严格早于两个 Learner 的持久书签帧。回收时认证每个书签帧和紧接的后继，并要求后继已纳入 Core 写者的 fsync 水位。公共发布的读取、替换和回收通过留存锁协调。控制 Learner 重启时恢复磁盘上的当前发布，并在下一次持久确认中继续保护其证据切面。
 
 两个 Learner 在使用恢复状态参与发布前核对部署绑定、物理书签和 Trader 已提交水位。消费位置与 Trader 水位相同时仍读取锚定帧，并要求两者链哈希相同。公共 Learner 在重新发布候选及消费确认前继续核对 Official Mark 检查点和候选谱系摘要。
 
@@ -77,7 +79,7 @@ Shadow 逐次诊断使用受保留预算约束的 `runlog`，旧 `decisions/` �
 ## 交接顺序
 
 1. 固定公共观测、授权期、真实成交身份和恢复水位。Trader 持久化事实，Learner 按相同身份和连续水位消费，保留充分统计及待成熟标签。
-2. 账户 Shadow 取得官方费率与保证金事实，验证控制 Learner 的库存格、策略改进及快照发布，以及 Trader 对发布动作的订单协议执行，记录各订单分支覆盖、拒绝原因和资源消耗。
+2. 恢复过程取得官方费率与保证金事实，验证控制 Learner 的库存格、策略改进及快照发布，以及 Trader 对发布动作的订单协议执行，记录各订单分支覆盖、拒绝原因和资源消耗。
 3. 按独立识别授权取得真实最小合法量 Post 的尝试、确认、成交与终态，使执行律达到识别样本数。
 4. 快照资格四项成立后，按[验收](MATHEMATICAL_ACCEPTANCE.md)的 Real Operating 条件在完整经营窗口报告净利润率、合格 Maker 名义成交率、资源与延迟。
 

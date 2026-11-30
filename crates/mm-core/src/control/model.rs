@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 24;
+pub const MODEL_SCHEMA_VERSION: u32 = 25;
 
 /// Minimum resting age certified by the timed Post outcome.
 pub const TIMED_POST_MINIMUM_AGE_NS: u64 = 1_000_000;
@@ -666,12 +666,6 @@ fn required_execution_qualification<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ExecutionLaw {
-    /// Historical payloads remain readable for WAL recovery, while current
-    /// decisions require cells produced under the native attribution rule.
-    pub(crate) fn has_legacy_fill_evidence(&self) -> bool {
-        self.fill_cells.first().is_some_and(|cell| cell.native_trade_evidence_version.is_none())
-    }
-
     pub fn has_live_fill_evidence(&self, now_ns: u64) -> bool {
         self.fill_cells.iter().any(|cell| now_ns < cell.valid_until_ns
             && (!cell.shared_service || !cell.joint_service_features.is_empty()))
@@ -730,8 +724,7 @@ impl ExecutionLaw {
         }
         self.evidence.through.validate()?;
         if self.fill_cells.windows(2).any(|cells| {
-            cells[0].native_trade_evidence_version != cells[1].native_trade_evidence_version
-                || (cells[0].shared_service, cells[0].key) >= (cells[1].shared_service, cells[1].key)
+            (cells[0].shared_service, cells[0].key) >= (cells[1].shared_service, cells[1].key)
         }) {
             return Err("conditional Maker fill cells have mixed attribution versions, are duplicated or are unsorted".into());
         }

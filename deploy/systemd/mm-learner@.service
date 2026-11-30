@@ -21,7 +21,7 @@
 #   sudo useradd --system --gid mm --home-dir /var/lib/mm-learner --shell /usr/sbin/nologin mm-learner
 [Unit]
 Description=Learning Core %i (reads the Trader's WAL; no account, no network, no orders)
-PartOf=mm-shadow@%i.service mm-real@%i.service
+PartOf=mm-real@%i.service
 # At most 5 starts in 30 minutes, then the unit stays failed until
 # `systemctl reset-failed`.
 StartLimitIntervalSec=1800

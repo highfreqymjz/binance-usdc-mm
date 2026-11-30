@@ -4,7 +4,7 @@ use crate::{
     Result,
     execution::Binding,
     session::Session,
-    stream::{self, Record},
+    stream,
 };
 use mm_core::{
     engine::{CheckpointPolicy, Config, Engine, Event},
@@ -57,22 +57,11 @@ fn resolved_state_path(path: &Path) -> Result<PathBuf> {
 
 /// Decision notes of this turn into the run log: every record and every
 /// refusal, with the chosen candidate's score and the review it is held to.
-fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, decision_shadow: bool) {
+fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session) {
     use crate::runlog::{Category, Event as Log, Reason};
     use serde_json::json;
     for note in session.take_decision_notes() {
         let log = |reason| Log::new(Category::Model, reason).wal_seq(note.wal_sequence).state_sequence(note.sequence);
-        if let Some(diagnostic) = &note.request_diagnostic {
-            runlog.emit(log(Reason::ShadowRequestEncoded).diagnostic(json!({
-                "engine_sequence": note.sequence,
-                "now_ns": note.now_ns,
-                "elapsed_ns": note.elapsed_ns,
-                "diagnostic_only": true,
-                "request_diagnostic": diagnostic,
-                "trading_sends": crate::rest::TradingSendCounts::default(),
-            })));
-            continue;
-        }
         match &note.record {
             Some(record) => {
                 let chosen = record.decision.chosen();
@@ -102,11 +91,8 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
                         .collect::<Vec<_>>(),
                     "horizon_seconds": record.decision.horizon_seconds,
                     "review_ns": record.review_ns,
-                    "send_authorized": record.send_authorized,
                     "prepared_commands": record.plan.commands.len(),
                     "certificate": record.certificate,
-                    "would_send": !record.send_authorized && chosen.is_some_and(|c| c.candidate.risk_increasing),
-                    "decision_shadow": decision_shadow,
                 });
                 runlog.emit(
                     log(Reason::DecisionTaken)
@@ -182,15 +168,6 @@ pub struct ConfigFile {
     pub status_socket: Option<PathBuf>,
     #[serde(default)]
     pub execution: Option<crate::driver::Config>,
-    /// Explicit authenticated account reads for the no-send Shadow command.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_observation: Option<crate::driver::AccountObservation>,
-    /// Local maximum accepted rule age; the exchange does not promise a TTL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub official_rules: Option<stream::OfficialRulesPolicy>,
-    /// Explicit public request ownership/time bounds for a run without execution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_requests: Option<PublicRequestPolicy>,
     /// Discardable diagnostics log; never read back, never part of recovery.
     #[serde(default)]
     pub runlog: Option<crate::runlog::Config>,
@@ -236,425 +213,6 @@ pub struct ConfigFile {
     /// When the monotonic clock is taken to have missed time (`ClockJumpConfig`).
     #[serde(default)]
     pub clock_jump: ClockJumpConfig,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublicRequestPolicy {
-    pub bootstrap: crate::bootstrap::Policy,
-    pub server_uncertainty_ms: u64,
-}
-/// Read-only admission still belongs to the same durable Core budget.
-/// The initial quiet interval proves exclusive fresh windows; it does not
-/// manufacture a server counter or authorize orders.
-struct PublicRequests {
-    policy: PublicRequestPolicy,
-    proof: crate::bootstrap::Proof,
-    proof_hash: String,
-    timeout_ms: u64,
-    origin: Instant,
-    base_ns: u64,
-    maintenance_ms: Option<u64>,
-    available: bool,
-    bootstrap_pending: bool,
-}
-impl PublicRequests {
-    fn time(&self, wall_ms: u64, dispatch: bool) -> Result<mm_core::request_budget::TimeRange> {
-        let extra = if dispatch {
-            self.timeout_ms
-                .checked_mul(2)
-                .ok_or("public request timing overflow")?
-        } else {
-            0
-        };
-        Ok(mm_core::request_budget::TimeRange {
-            lower_ms: wall_ms.saturating_sub(self.policy.server_uncertainty_ms),
-            upper_ms: wall_ms
-                .checked_add(self.policy.server_uncertainty_ms)
-                .and_then(|now| now.checked_add(extra))
-                .ok_or("public request timing overflow")?,
-        })
-    }
-    fn new(
-        engine: &mut Engine,
-        policy: &PublicRequestPolicy,
-        timeout_ms: u64,
-        origin: Instant,
-        base_ns: u64,
-        wall_ms: u64,
-    ) -> Result<Self> {
-        let time = mm_core::request_budget::TimeRange {
-            lower_ms: wall_ms.saturating_sub(policy.server_uncertainty_ms),
-            upper_ms: wall_ms
-                .checked_add(policy.server_uncertainty_ms)
-                .ok_or("public bootstrap clock overflow")?,
-        };
-        let proof = crate::bootstrap::prepare(engine, &policy.bootstrap, time)?;
-        let bootstrap_pending =
-            time.lower_ms < engine.state().requests.budget.latest_server_lower_ms;
-        if !bootstrap_pending {
-            crate::bootstrap::commit(engine, &proof)?;
-            engine.commit_pending()?;
-        }
-        let proof_hash = mm_core::joint::controller::fingerprint(&proof)?;
-        Ok(Self {
-            policy: policy.clone(),
-            proof,
-            proof_hash,
-            timeout_ms,
-            origin,
-            base_ns,
-            maintenance_ms: None,
-            available: false,
-            bootstrap_pending,
-        })
-    }
-    fn reset(&mut self) {
-        self.bootstrap_pending = true;
-        self.available = false;
-        self.maintenance_ms = None;
-    }
-    fn tick(&mut self, engine: &mut Engine, wall_ms: u64) -> Result<bool> {
-        if self
-            .maintenance_ms
-            .is_none_or(|last| wall_ms < last || wall_ms.saturating_sub(last) >= 100)
-        {
-            self.available = self.refresh(engine, wall_ms)?;
-            self.maintenance_ms = Some(wall_ms);
-        }
-        Ok(self.available
-            && wall_ms.saturating_sub(self.policy.server_uncertainty_ms)
-                >= engine.state().requests.budget.blocked_until_ms)
-    }
-    fn refresh(&mut self, engine: &mut Engine, wall_ms: u64) -> Result<bool> {
-        let time = self.time(wall_ms, true)?;
-        if engine.state().requests.budget.version != self.proof.version {
-            self.reset();
-        }
-        if self.bootstrap_pending {
-            // A wall-clock regression cannot lower the canonical server bound.
-            // Keep admission closed until a valid new quiet interval exists.
-            if time.lower_ms < engine.state().requests.budget.latest_server_lower_ms {
-                return Ok(false);
-            }
-            let proof = crate::bootstrap::prepare(engine, &self.policy.bootstrap, time)?;
-            crate::bootstrap::commit(engine, &proof)?;
-            engine.commit_pending()?;
-            self.proof_hash = mm_core::joint::controller::fingerprint(&proof)?;
-            self.proof = proof;
-            self.bootstrap_pending = false;
-        }
-        if !crate::bootstrap::ready(&self.proof, time) {
-            return Ok(false);
-        }
-        let budget = &engine.state().requests.budget;
-        if budget.version != self.proof.version {
-            return Err("public request rules changed after bootstrap".into());
-        }
-        let mut next = budget.clone();
-        next.open_exclusive_windows(time, self.proof.exclusive_since_ms)?;
-        if mm_core::joint::controller::fingerprint(&next.usage)?
-            != mm_core::joint::controller::fingerprint(&budget.usage)?
-            || next.ready != budget.ready
-        {
-            engine.apply(Event::RequestExclusiveWindows {
-                time,
-                exclusive_since_ms: self.proof.exclusive_since_ms,
-                proof_hash: self.proof_hash.clone(),
-            })?;
-        }
-        let mut next = engine.state().requests.budget.clone();
-        next.retire_completed(time)?;
-        next.retire_service_windows(time)?;
-        if next.reservations.len() != engine.state().requests.budget.reservations.len() {
-            engine.apply(Event::RetireRequests { time })?;
-        }
-        Ok(time.lower_ms >= engine.state().requests.budget.blocked_until_ms)
-    }
-    fn admit(
-        &mut self,
-        engine: &mut Engine,
-        kind: mm_core::service::Kind,
-        wall_ms: u64,
-    ) -> Result<crate::broker::Ticket> {
-        use mm_core::service::Kind;
-        if !matches!(
-            kind,
-            Kind::QueryWeighted { weight: 1 }
-                | Kind::WsConnect
-                | Kind::WsMessage
-                | Kind::PublicRead
-        ) {
-            return Err("public request broker refuses private or mutation capability".into());
-        }
-        let ready = self.refresh(engine, wall_ms)?;
-        if !ready && kind != Kind::WsMessage {
-            return Err("public request bootstrap or cooldown pending".into());
-        }
-        let time = self.time(wall_ms, true)?;
-        if !crate::bootstrap::ready(&self.proof, time) {
-            return Err("public request bootstrap pending".into());
-        }
-        let admitted = Instant::now();
-        let now_ns = self
-            .base_ns
-            .checked_add(
-                u64::try_from(admitted.saturating_duration_since(self.origin).as_nanos())
-                    .map_err(|_| "public request clock overflow")?,
-            )
-            .ok_or("public request clock overflow")?;
-        let id = engine
-            .state()
-            .last_service_id
-            .checked_add(1)
-            .ok_or("public service id overflow")?;
-        engine.apply(Event::ServiceAttempt(mm_core::service::Attempt {
-            id,
-            kind,
-            request_hash: crate::hash(
-                format!("public:{kind:?}:{id}:{}", self.proof_hash).as_bytes(),
-            ),
-            now_ns,
-            accounting_time: time,
-        }))?;
-        // Ticket may reach a socket only after both raw and Core barriers.
-        engine.commit_pending()?;
-        let expires = admitted
-            .checked_add(Duration::from_millis(self.timeout_ms))
-            .ok_or("public ticket expiry overflow")?;
-        Ok(crate::broker::Ticket { id, expires })
-    }
-    fn finish(
-        &mut self,
-        engine: &mut Engine,
-        id: u64,
-        evidence: Option<String>,
-        status: Option<u16>,
-        retry_after: Option<u64>,
-        wall_ms: u64,
-    ) -> Result<()> {
-        if !engine.state().services.contains_key(&id) {
-            return Ok(());
-        }
-        engine.apply(Event::ServiceResult {
-            id,
-            evidence_hash: evidence,
-        })?;
-        let time = self.time(wall_ms, false)?;
-        if matches!(status, Some(418 | 429)) {
-            engine.apply(Event::RequestThrottled {
-                upper_server_ms: time.upper_ms,
-                retry_after_ms: retry_after.map(|seconds| seconds.saturating_mul(1000)),
-                ban: status == Some(418),
-            })?;
-        } else if status.is_some_and(|value| (200..300).contains(&value)) {
-            crate::execution::settle_throttle(engine, time.lower_ms)?;
-        }
-        Ok(())
-    }
-    fn observe(&self, engine: &mut Engine, usage: ObservedUsage) -> Result<()> {
-        if usage.sent_ms > usage.received_ms {
-            return Err("official usage wall time reversed".into());
-        }
-        let time = mm_core::request_budget::TimeRange {
-            lower_ms: usage
-                .sent_ms
-                .saturating_sub(self.policy.server_uncertainty_ms),
-            upper_ms: usage
-                .received_ms
-                .checked_add(self.policy.server_uncertainty_ms)
-                .ok_or("official usage time overflow")?,
-        };
-        let used = usage
-            .counters
-            .into_iter()
-            .filter(|(key, _)| {
-                engine
-                    .state()
-                    .requests
-                    .budget
-                    .limits
-                    .get(key)
-                    .map(|limit| limit.window_ms)
-                    == crate::rest::counter_window_ms(key)
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        if !used.is_empty() {
-            engine.apply(Event::RequestObserved {
-                time,
-                used,
-                request: None,
-            })?;
-        }
-        Ok(())
-    }
-}
-struct ObservedUsage {
-    sent_ms: u64,
-    received_ms: u64,
-    counters: std::collections::BTreeMap<String, u64>,
-}
-/// Commit service completion before the next authorization in the writer FIFO.
-fn persist_official_completion(
-    public: &mut PublicRequests,
-    engine: &mut Engine,
-    record: &Record,
-    wall_ms: u64,
-    minimum_request_ns: u64,
-) -> Result<()> {
-    let authority = record.validate_authority()?;
-    if authority.request_started_ns >= minimum_request_ns {
-        if let Some((sent_ms, received_ms)) = record.payload["sent_ms"]
-            .as_u64()
-            .zip(record.wall_time_ns.map(|ns| ns / 1_000_000))
-        {
-            if sent_ms <= received_ms {
-                public.observe(
-                    engine,
-                    ObservedUsage {
-                        sent_ms,
-                        received_ms,
-                        counters: authority.counters.clone(),
-                    },
-                )?;
-            }
-        }
-    }
-    if let Some(id) = authority.service_id {
-        let response = crate::rest::Response {
-            complete: authority.error.is_none(),
-            status: authority.status.unwrap_or(0),
-            body: record
-                .raw
-                .as_deref()
-                .unwrap_or_default()
-                .as_bytes()
-                .to_vec(),
-            retry_after_seconds: authority.retry_after_seconds,
-            counters: Default::default(),
-        };
-        let throttle = response.throttle();
-        let status = throttle
-            .as_ref()
-            .map(|value| if value.ban { 418 } else { 429 })
-            .or(authority.status);
-        let retry = throttle
-            .as_ref()
-            .and_then(|value| value.retry_after_ms.map(|ms| ms.saturating_add(999) / 1000));
-        let evidence = if authority.error.is_none() {
-            authority.raw_evidence_hash.clone()
-        } else {
-            None
-        };
-        public.finish(engine, id, evidence, status, retry, wall_ms)?;
-    }
-    Ok(())
-}
-fn apply_official_record(
-    config: &ConfigFile,
-    session: &mut Session,
-    engine: &mut Engine,
-    record: &Record,
-    now_ns: u64,
-    minimum_request_ns: u64,
-) -> Result<()> {
-    let authority = match record.validate_authority() {
-        Ok(authority) => authority,
-        Err(reason) => {
-            let endpoint = match record.kind.as_str() {
-                "exchange_rules" => Some("/fapi/v1/exchangeInfo"),
-                "server_time" => Some("/fapi/v1/time"),
-                "official_unavailable" => record
-                    .authority
-                    .as_ref()
-                    .map(|a| a.endpoint.as_str())
-                    .filter(|endpoint| {
-                        matches!(*endpoint, "/fapi/v1/exchangeInfo" | "/fapi/v1/time")
-                    }),
-                _ => None,
-            };
-            if let Some(endpoint) = endpoint {
-                engine.apply(Event::AuthorityUnavailable {
-                    endpoint: endpoint.into(),
-                    reason: reason.clone(),
-                    now_ns,
-                })?;
-            } else {
-                engine.apply(Event::Trip {
-                    reason: "official_evidence_invalid".into(),
-                })?;
-            }
-            return Err(reason);
-        }
-    };
-    if authority.request_started_ns < minimum_request_ns {
-        return Err("official response predates the latest clock discontinuity".into());
-    }
-    let applied = (|| -> Result<()> {
-        let uncertainty = config
-            .public_requests
-            .as_ref()
-            .map(|p| p.server_uncertainty_ms)
-            .or_else(|| config.execution.as_ref().map(|p| p.server_uncertainty_ms))
-            .ok_or("official request accounting policy absent")?;
-        if authority.status.is_some() {
-            let received_ms = record
-                .wall_time_ns
-                .ok_or("official response wall time absent")?
-                / 1_000_000;
-            let sent_ms = record.payload["sent_ms"]
-                .as_u64()
-                .ok_or("official request wall time absent")?;
-            if sent_ms > received_ms {
-                return Err("official request wall time reversed".into());
-            }
-            // Counters and HTTP/API-code throttles are reliably submitted to the
-            // canonical broker before this record and the next authorization.
-        }
-        if let Some(reason) = &authority.error {
-            engine.apply(Event::AuthorityUnavailable {
-                endpoint: authority.endpoint.clone(),
-                reason: reason.clone(),
-                now_ns,
-            })?;
-            return Ok(());
-        }
-        let raw = record
-            .raw
-            .as_ref()
-            .ok_or("official raw response absent")?
-            .as_bytes();
-        let offset = if authority.endpoint == "/fapi/v1/time" {
-            let sent = record.payload["sent_ms"]
-                .as_u64()
-                .ok_or("clock request time absent")?;
-            let received = record.payload["received_ms"]
-                .as_u64()
-                .ok_or("clock receipt time absent")?;
-            let offset = crate::rest::binance_clock_offset(sent, received, raw)?;
-            crate::rest::check_binance_clock(offset, uncertainty)?;
-            Some(offset)
-        } else {
-            None
-        };
-        session.official_at_with_validity(
-            engine,
-            &authority.endpoint,
-            raw,
-            record.receive_ns,
-            record.wall_time_ns,
-            offset,
-            authority.valid_until_ns,
-        )?;
-        Ok(())
-    })();
-    if let Err(reason) = &applied {
-        engine.apply(Event::AuthorityUnavailable {
-            endpoint: authority.endpoint.clone(),
-            reason: reason.clone(),
-            now_ns,
-        })?;
-    }
-    applied
 }
 /// The service clock is monotonic and, on macOS and Linux, stops while the
 /// host sleeps: a backlog read after waking would look fresh. Each loop turn
@@ -996,14 +554,6 @@ pub fn validate_execution_timing(
     config: &ConfigFile,
     execution: &crate::driver::Config,
 ) -> Result<()> {
-    validate_scheduler_timing(config, execution, false)
-}
-
-fn validate_scheduler_timing(
-    config: &ConfigFile,
-    execution: &crate::driver::Config,
-    account_observation: bool,
-) -> Result<()> {
     let admission = execution.maximum_admission_ms;
     let timeout = config.timeout_ms;
     if admission < timeout {
@@ -1021,7 +571,7 @@ fn validate_scheduler_timing(
     }
     let recovery = &execution.recovery;
     let ttl = recovery.health_ttl_ms;
-    if !account_observation && admission >= ttl {
+    if admission >= ttl {
         return Err(format!(
             "execution.maximum_admission_ms ({admission}) is not below \
              execution.recovery.health_ttl_ms ({ttl}): no deadman renewal could complete \
@@ -1047,7 +597,7 @@ fn validate_scheduler_timing(
         .saturating_add(recovery.maximum_cycle_ms.saturating_mul(2))
         .saturating_add(ping)
         .saturating_add(admission.saturating_mul(2));
-    if !account_observation && needed >= ttl {
+    if needed >= ttl {
         return Err(format!(
             "execution.recovery.health_ttl_ms ({ttl}) must exceed recovery.refresh_ms ({}) + \
              2 × recovery.maximum_cycle_ms ({}) + ping_interval_ms ({ping}) + 2 × \
@@ -1078,7 +628,7 @@ fn validate_scheduler_timing(
             ));
         }
     }
-    let interval = (!account_observation).then(|| core.safety_policy.renewal_interval_ms());
+    let interval = Some(core.safety_policy.renewal_interval_ms());
     let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits)?;
     crate::binance_request_load::check_scheduler(&config.binding, recovery, interval, &pools)?;
     // (what, queries each, period): the cycles that start at most once per
@@ -1214,13 +764,10 @@ pub struct Report {
     /// Incomplete final Core records dropped on resume.
     pub repaired_tails: Vec<TornTail>,
     pub clean_shutdown: bool,
-    pub decision_shadow_no_send: bool,
-    pub account_observation: bool,
     pub decisions: u64,
     pub decisions_chosen: u64,
     pub decisions_unknown: u64,
     pub decision_refusals: u64,
-    pub request_diagnostics: crate::session::RequestDiagnosticCounts,
     pub trading_sends: crate::rest::TradingSendCounts,
     pub economic_candidates: u64,
     /// Maximum receive-to-apply lag sampled on admitted ingress.
@@ -1324,34 +871,6 @@ impl ConfigFile {
         }
         Ok(())
     }
-    /// Shared fence for public and authenticated decision Shadow.
-    pub fn validate_shadow_fence(&self) -> Result<()> {
-        if self.execution.is_some() || self.control_socket.is_some() {
-            return Err("Decision Shadow requires no execution or control socket".into());
-        }
-        if self.private != self.account_observation.is_some() {
-            return Err("Shadow private evidence requires an explicit account_observation policy".into());
-        }
-        if !self.private {
-            for caps in [&self.core.contract.capabilities, &self.binding.contract.capabilities] {
-                if caps.post_only || caps.cancel || caps.amend_loses_priority
-                    || caps.reduce_only_limit || caps.reduce_only_market
-                {
-                    return Err("public Shadow requires disabled execution capabilities".into());
-                }
-            }
-        }
-        if self.runlog.is_none() {
-            return Err("Decision Shadow requires a runlog".into());
-        }
-        Ok(())
-    }
-    fn observation_scheduler(&self) -> Option<crate::driver::Config> {
-        self.account_observation.as_ref().map(|policy| {
-            policy.scheduler(state_dir(self).join("account-shadow.authority.json"))
-        })
-    }
-
     pub fn validate_execution_start(&self) -> Result<()> {
         self.validate()?;
         self.validate_execution_scope()?;
@@ -1362,8 +881,6 @@ impl ConfigFile {
     fn validate_execution_scope(&self) -> Result<()> {
         if !self.private
             || self.execution.as_ref().is_none_or(|execution| execution.emergency_only)
-            || self.account_observation.is_some()
-            || self.public_requests.is_some()
             || self.control_socket.is_none()
             || self.runlog.is_none()
             || (self.core.mandate.operating.is_none() && self.core.mandate.identification.is_none())
@@ -1375,19 +892,6 @@ impl ConfigFile {
 
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
-        if let Some(observation) = self.observation_scheduler() {
-            self.validate_shadow_fence()?;
-            if [&self.core_wal, &self.stop_file].iter().any(|path| {
-                same_file(&observation.authority, path)
-            }) {
-                return Err("account Shadow lease path overlaps the instance's evidence or stop path".into());
-            }
-            observation.recovery.validate()?;
-            if observation.clock_check_interval_ms == 0 || observation.server_uncertainty_ms == 0 {
-                return Err("account Shadow requires positive clock-check interval and uncertainty".into());
-            }
-            validate_scheduler_timing(self, &observation, true)?;
-        }
         if let Some(storage) = &self.storage_budget {
             storage.validate()?;
         }
@@ -1399,42 +903,6 @@ impl ConfigFile {
                 .as_millis(),
         )?;
         self.core.requests.budget.validate_throttle()?;
-        if let Some(policy) = self.official_rules {
-            policy.validate(self.timeout_ms)?;
-        }
-        if self.execution.is_none() && self.account_observation.is_none() {
-            if self.binding.contract.fee_schedule.is_some() || self.core.contract.fee_schedule.is_some() {
-                return Err("public observation cannot establish account commission; fee_schedule must be null".into());
-            }
-            self.official_rules
-                .ok_or("public run requires explicit official_rules policy")?;
-            let policy = self
-                .public_requests
-                .as_ref()
-                .ok_or("public run requires explicit public_requests policy")?;
-            if policy.server_uncertainty_ms == 0
-                || policy.bootstrap.transport_drain_ms < self.timeout_ms
-            {
-                return Err("public request uncertainty must be positive and bootstrap drain must cover request timeout".into());
-            }
-            let scopes: std::collections::BTreeSet<_> =
-                policy.bootstrap.exclusive_scopes.iter().cloned().collect();
-            if scopes.len() != policy.bootstrap.exclusive_scopes.len()
-                || scopes != self.core.requests.budget.limits.keys().cloned().collect()
-            {
-                return Err(
-                    "public bootstrap requires exclusive ownership of every request scope".into(),
-                );
-            }
-            for kind in [
-                mm_core::service::Kind::QueryWeighted { weight: 1 },
-                mm_core::service::Kind::WsConnect,
-                mm_core::service::Kind::WsMessage,
-                mm_core::service::Kind::PublicRead,
-            ] {
-                kind.costs(&self.core.requests)?;
-            }
-        }
         if self
             .execution
             .as_ref()
@@ -1624,18 +1092,13 @@ pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Resu
     let root = instance.parent().ok_or("Live instance has no state root")?;
     let sender_slot = std::fs::File::open(root).map_err(|error| error.to_string())?;
     sender_slot.try_lock().map_err(|error| format!("cannot acquire the single Live sender slot: {error}"))?;
-    run_claimed(config, resume, duration, None, false)
-}
-/// Run the no-send decision diagnostic with the configured evidence sources.
-pub fn run_shadow(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
-    run_claimed(config, resume, duration, None, true)
+    run_claimed(config, resume, duration, None)
 }
 pub(crate) fn run_claimed(
     config: ConfigFile,
     resume: bool,
     duration: Option<Duration>,
     claimed: Option<u64>,
-    decision_shadow: bool,
 ) -> Result<Report> {
     // Before anything else: a SIGTERM or SIGINT from here on stops the
     // service the way the stop file does (`signals`).
@@ -1649,7 +1112,6 @@ pub(crate) fn run_claimed(
         &wall_ns,
         Some(crate::signals::requested()),
         VenueIo::production(),
-        decision_shadow,
     )
 }
 /// How the execution driver reaches the venue: its REST client, account
@@ -1661,14 +1123,12 @@ pub(crate) fn run_claimed(
 /// the configured venue through its stream adapter.
 pub(crate) struct VenueIo {
     link: Box<LinkFactory>,
-    public_authorities: bool,
 }
 /// Builds the driver's link for a binding, REST timeout and body bound.
 type LinkFactory = dyn Fn(&Binding, Duration, usize) -> Result<crate::driver::Link>;
 impl VenueIo {
     pub(crate) fn production() -> Self {
         Self {
-            public_authorities: true,
             link: Box::new(|binding, timeout, maximum_bytes| {
                 Ok(crate::driver::Link {
                     client: crate::rest::Client::new(
@@ -1771,23 +1231,11 @@ pub(crate) fn run_stoppable(
     wall: &dyn Fn() -> u64,
     stop_requested: Option<&AtomicBool>,
     io: VenueIo,
-    decision_shadow: bool,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
-    let observation_scheduler = config.observation_scheduler();
-    let account_observation = observation_scheduler.is_some();
-    if account_observation && !decision_shadow {
-        return Err("account_observation is available only through the no-send Shadow command".into());
-    }
-    if account_observation && (injected_exit.is_some() || claimed.is_some()) {
-        return Err("account Shadow cannot use an execution exit or trading authority".into());
-    }
-    let scheduler = config.execution.as_ref().or(observation_scheduler.as_ref());
+    let scheduler = config.execution.as_ref();
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
-    if decision_shadow {
-        config.validate_shadow_fence()?;
-    }
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
     // checkpoint files, append Restart, create Core WALs, or arm egress.
@@ -1881,14 +1329,12 @@ pub(crate) fn run_stoppable(
     // New connections always require new snapshots. An existing trading account
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine)?;
-    session.configure_shadow(decision_shadow, account_observation);
     session.defer_economic_review();
     let mut lifecycle = if let Some(policy) = &config.model_lifecycle {
         let mut lifecycle = crate::model_lifecycle::Lifecycle::start(
             policy.clone(),
             &config.binding,
             &state_dir(&config),
-            decision_shadow,
         )?;
         lifecycle.restore(&engine, &mut session)?;
         Some(lifecycle)
@@ -1900,7 +1346,6 @@ pub(crate) fn run_stoppable(
     // wall interval spent stopped, while a regressed wall cannot rewind WAL.
     let startup_wall_ns = wall();
     let base_ns = absolute_clock_base(engine.state().clock_ns, startup_wall_ns)?;
-    // Shadow can collect evidence before a release is available.
     let model_status = match (engine.state().model.as_ref(), &lifecycle) {
         (Some(model), _) => format!(
             "ModelConfigured {}; decisions require a control snapshot and current facts",
@@ -1920,7 +1365,6 @@ pub(crate) fn run_stoppable(
             ("resume", i128::from(resume)),
             ("private", i128::from(config.private)),
             ("execution", i128::from(config.execution.is_some())),
-            ("account_observation", i128::from(account_observation)),
         ],
     );
     if runlog_guard.is_none() && config.runlog.is_some() {
@@ -1985,20 +1429,6 @@ pub(crate) fn run_stoppable(
         std::time::Duration,
         Option<std::fs::File>,
     )> = None;
-    if decision_shadow && lifecycle.is_some() && engine.state().model.is_none() {
-        runlog.emit(
-            Log::new(Category::Model, Reason::ModelLifecycle)
-                .detail("model lifecycle started without an installed model: waiting for the Learner's publication"),
-        );
-        eprintln!("shadow: {model_status}");
-    }
-    if decision_shadow && lifecycle.is_none() {
-        runlog.emit(
-            Log::new(Category::Model, Reason::GateBlockedModelUnavailable)
-                .detail("ModelUnavailable: shadow has no model lifecycle; read-only collection, no decisions"),
-        );
-        eprintln!("shadow: {model_status}; read-only collection");
-    }
     if let Some(origin) = &resumed_from {
         for reason in &origin.rejected {
             runlog.emit(Log::new(Category::Wal, Reason::CheckpointRejected).detail(reason));
@@ -2074,7 +1504,6 @@ pub(crate) fn run_stoppable(
                 config.core.safety_policy.delivery_budget_ms,
                 claimed,
                 link,
-                account_observation,
             )
         })
         .transpose()?;
@@ -2085,26 +1514,9 @@ pub(crate) fn run_stoppable(
     // Clock measurement is a budgeted, durable driver operation. Observe
     // a stop before connecting streams or beginning that bootstrap.
     startup_interrupted |= startup_stop();
-    let mut public_requests = if scheduler.is_none() && io.public_authorities {
-        Some(PublicRequests::new(
-            &mut engine,
-            config
-                .public_requests
-                .as_ref()
-                .ok_or("public request policy missing")?,
-            config.timeout_ms,
-            origin,
-            base_ns,
-            wall() / 1_000_000,
-        )?)
-    } else {
-        None
-    };
-    let gate = Arc::new(AtomicBool::new(
-        scheduler.is_none() && public_requests.is_none(),
-    ));
+    let gate = Arc::new(AtomicBool::new(false));
     let (budget_tx, budget_rx) = mpsc::sync_channel(config.maximum_batch_records);
-    let broker = if scheduler.is_some() || public_requests.is_some() {
+    let broker = if scheduler.is_some() {
         Some(crate::broker::Broker::new(
             budget_tx,
             Duration::from_millis(config.timeout_ms),
@@ -2122,28 +1534,6 @@ pub(crate) fn run_stoppable(
     // the backlog bound): set by the workers and the service.
     let overload_public = stream::Restart::default();
     let overload_private = stream::Restart::default();
-    if public_requests.is_some() && !startup_interrupted {
-        let options = stream::OfficialOptions {
-            broker: broker.clone().ok_or("public authority broker missing")?,
-            venue: config.binding.venue,
-            environment: config.binding.environment,
-            symbol: config.binding.contract.identity.instrument.clone(),
-            timeout_ms: config.timeout_ms,
-            maximum_bytes: config.maximum_record_bytes,
-            duration,
-            origin,
-            base_ns,
-            stop: stop.clone(),
-            policy: config.official_rules,
-        };
-        let tx = tx.clone();
-        workers.push(std::thread::spawn(move || {
-            let result = stream::run_official(options);
-            if let Err(reason) = result {
-                let _ = tx.send(Err((false, reason)));
-            }
-        }));
-    }
     // Receive stamps read by the public and private stream workers and not
     // yet handed to this thread (see `stream::Options::inflight`).
     let inflight = [
@@ -2264,7 +1654,6 @@ pub(crate) fn run_stoppable(
         wall(),
     );
     let mut clock_jumps = 0u64;
-    let mut authority_minimum_request_ns = base_ns;
     // Latest connections a record came from.
     let mut public_connection: Option<u32> = None;
     let mut private_connection: Option<u32> = None;
@@ -2285,9 +1674,6 @@ pub(crate) fn run_stoppable(
                      session: &mut Session,
                      driver: &mut Option<crate::driver::Driver>,
                      injected: &mut Option<Box<dyn StopExit>>| {
-        if decision_shadow {
-            return;
-        }
         let exit: &mut dyn StopExit = match (driver.as_mut(), injected.as_deref_mut()) {
             (Some(driver), _) => driver,
             (None, Some(exit)) => exit,
@@ -2408,12 +1794,9 @@ pub(crate) fn run_stoppable(
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?;
             if let Some(jump) = clock.turn(mono, wall()) {
                 clock_jumps = clock_jumps.saturating_add(1);
-                authority_minimum_request_ns =
+                let authority_minimum_request_ns =
                     base_ns.checked_add(mono).ok_or("clock reset overflow")?;
                 gate.store(false, Ordering::Relaxed);
-                if let Some(public) = &mut public_requests {
-                    public.reset();
-                }
                 for endpoint in ["/fapi/v1/exchangeInfo", "/fapi/v1/time"] {
                     engine.apply(Event::AuthorityUnavailable {
                         endpoint: endpoint.into(),
@@ -2473,9 +1856,6 @@ pub(crate) fn run_stoppable(
                 };
                 if let Some(driver) = &mut driver {
                     match message {
-                        crate::broker::Message::Official(_) => {
-                            return Err("official public worker routed to private driver".into());
-                        }
                         crate::broker::Message::Authorize { kind, reply } => {
                             let result = driver.admit_stream(&mut engine, kind);
                             if let Err(sent) = reply.send(result)
@@ -2493,80 +1873,7 @@ pub(crate) fn run_stoppable(
                             driver.finish_stream(&mut engine, id, evidence, status, retry_after)?
                         }
                     }
-                } else if let Some(public) = &mut public_requests {
-                    match message {
-                        crate::broker::Message::Official(record) => {
-                            if record.venue != config.binding.venue
-                                || record.environment != config.binding.environment
-                                || record.symbol != config.binding.contract.identity.instrument
-                            {
-                                return Err("foreign official response identity".into());
-                            }
-                            persist_official_completion(
-                                public,
-                                &mut engine,
-                                &record,
-                                wall() / 1_000_000,
-                                authority_minimum_request_ns,
-                            )?;
-                            records = records.checked_add(1).ok_or("record count overflow")?;
-                            let now = base_ns
-                                .checked_add(
-                                    u64::try_from(origin.elapsed().as_nanos())
-                                        .map_err(|_| "service clock overflow")?,
-                                )
-                                .ok_or("service clock overflow")?;
-                            if let Err(reason) = apply_official_record(
-                                &config,
-                                &mut session,
-                                &mut engine,
-                                &record,
-                                now,
-                                authority_minimum_request_ns,
-                            ) {
-                                failures = failures.saturating_add(1);
-                                report_input_fault(&runlog, &alerts, engine.state(), false, reason);
-                            }
-                        }
-
-                        crate::broker::Message::Authorize { kind, reply } => {
-                            let result = public.admit(&mut engine, kind, wall() / 1_000_000);
-                            if let Err(sent) = reply.send(result)
-                                && let Ok(ticket) = sent.0
-                            {
-                                public.finish(
-                                    &mut engine,
-                                    ticket.id,
-                                    None,
-                                    None,
-                                    None,
-                                    wall() / 1_000_000,
-                                )?;
-                            }
-                        }
-                        crate::broker::Message::Complete {
-                            id,
-                            evidence,
-                            status,
-                            retry_after,
-                        } => {
-                            public.finish(
-                                &mut engine,
-                                id,
-                                evidence,
-                                status,
-                                retry_after,
-                                wall() / 1_000_000,
-                            )?;
-                        }
-                    }
                 }
-            }
-            if let Some(public) = &mut public_requests {
-                gate.store(
-                    public.tick(&mut engine, wall() / 1_000_000)?,
-                    Ordering::Relaxed,
-                );
             }
             let now = base_ns
                 .checked_add(
@@ -2599,22 +1906,10 @@ pub(crate) fn run_stoppable(
                     runlog_persistence_errors: runlog.persistence_errors(),
                     last_ingress_lag_ns,
                     maximum_ingress_lag_ns,
-                    public_requests_ready: public_requests
-                        .as_ref()
-                        .map(|_| gate.load(Ordering::Relaxed)),
-                    public_requests_not_before_ms: public_requests
-                        .as_ref()
-                        .filter(|public| !public.bootstrap_pending)
-                        .map(|public| {
-                            public.proof.not_before_ms.max(
-                                engine.state().requests.budget.blocked_until_ms,
-                            )
-                        }),
                     decisions: session.decision_counts().0,
                     decisions_chosen: session.decision_counts().1,
                     decisions_unknown: session.decision_counts().2,
                     decision_refusals: session.decision_counts().3,
-                    request_diagnostics: session.request_diagnostic_counts(),
                     economic_candidates: session.economic_candidates(),
                     trading_sends: driver.as_ref().map_or_else(
                         crate::rest::TradingSendCounts::default,
@@ -2725,9 +2020,7 @@ pub(crate) fn run_stoppable(
                     }
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
-                if let Ok(record) = &received
-                    && record.authority.is_none()
-                {
+                if let Ok(record) = &received {
                     let latest = if record.kind.starts_with("private") {
                         &mut private_connection
                     } else {
@@ -2739,7 +2032,6 @@ pub(crate) fn run_stoppable(
                 // they never entered the service. Private records are kept.
                 if let Ok(record) = &received
                     && !record.kind.starts_with("private")
-                    && record.authority.is_none()
                     && shed_public.is_some_and(|shed| record.connection <= shed)
                 {
                     dropped = dropped.saturating_add(1);
@@ -2749,7 +2041,6 @@ pub(crate) fn run_stoppable(
                 // A successor's record: the shed backlog is behind it.
                 if let Ok(record) = &received
                     && !record.kind.starts_with("private")
-                    && record.authority.is_none()
                 {
                     note_overload(&runlog, &mut overload_pending, overload_dropped);
                 }
@@ -2759,7 +2050,6 @@ pub(crate) fn run_stoppable(
                 // would spend the evidence budget private records need.
                 if let Ok(record) = &received
                     && !record.kind.starts_with("private")
-                    && record.authority.is_none()
                     && (public_stopped || engine.routine_headroom_exhausted())
                 {
                     if !public_stopped {
@@ -2799,13 +2089,10 @@ pub(crate) fn run_stoppable(
                         maximum_ingress_lag_ns = maximum_ingress_lag_ns.max(ingress_lag);
                         last_ingress_lag_ns = Some(ingress_lag);
                         latency.record(Stage::IngressLag, ingress_lag);
-                        if !decision_shadow {
-                            crate::stage_marks::begin_if_idle(ingress_lag);
-                        }
+                        crate::stage_marks::begin_if_idle(ingress_lag);
                         // A public backlog past the bound is an overload: shed
                         // on the next record, as a full queue would be.
                         if !record.kind.starts_with("private")
-                            && record.authority.is_none()
                             && now.saturating_sub(record.receive_ns) > backlog_ns
                         {
                             overload_public.request(record.connection);
@@ -2856,9 +2143,6 @@ pub(crate) fn run_stoppable(
                             }
                         }
                         let raw = record.raw.as_deref().map(str::as_bytes);
-                        if decision_shadow {
-                            crate::stage_marks::begin(ingress_lag);
-                        }
                         let applying = Instant::now();
                         let applied = match record.kind.as_str() {
                             "private_ready" | "private_heartbeat" => session
@@ -2869,16 +2153,6 @@ pub(crate) fn run_stoppable(
                                 .map(|_| ()),
                             "disconnect" => session.disconnect(&mut engine, false),
                             "private_disconnect" => session.disconnect(&mut engine, true),
-                            "exchange_rules" | "server_time" | "official_unavailable" => {
-                                apply_official_record(
-                                    &config,
-                                    &mut session,
-                                    &mut engine,
-                                    &record,
-                                    now,
-                                    authority_minimum_request_ns,
-                                )
-                            }
                             "public" => {
                                 if let Some(raw) = raw {
                                     session
@@ -2924,12 +2198,7 @@ pub(crate) fn run_stoppable(
                             _ => Err("unknown stream record kind".into()),
                         };
                         latency.record_since(Stage::SessionApply, applying);
-                        if decision_shadow {
-                            for (mark, ns) in crate::stage_marks::finish() {
-                                latency.record(Stage::of_mark(mark), ns);
-                            }
-                        }
-                        emit_decision_notes(&runlog, &mut session, decision_shadow);
+                        emit_decision_notes(&runlog, &mut session);
                         if matches!(record.kind.as_str(), "public" | "public_heartbeat")
                             && public_resubscribe_required(engine.state(), record.receive_ns)
                             && restart_public.request(record.connection)
@@ -3266,7 +2535,7 @@ pub(crate) fn run_stoppable(
             }
             if !admission_flushing && let Some(ceiling) = quiet {
                 let reviewed = session.tick_model(&mut engine, ceiling);
-                emit_decision_notes(&runlog, &mut session, decision_shadow);
+                emit_decision_notes(&runlog, &mut session);
                 reviewed?;
             }
             // Without a lifecycle nothing else gives a public source whose
@@ -3443,13 +2712,10 @@ pub(crate) fn run_stoppable(
             deployment: config.binding.deployment.clone(),
             repaired_tails,
             clean_shutdown,
-            decision_shadow_no_send: decision_shadow,
-            account_observation,
             decisions: session.decision_counts().0,
             decisions_chosen: session.decision_counts().1,
             decisions_unknown: session.decision_counts().2,
             decision_refusals: session.decision_counts().3,
-            request_diagnostics: session.request_diagnostic_counts(),
             economic_candidates: session.economic_candidates(),
             trading_sends: driver.as_ref().map_or_else(
                 crate::rest::TradingSendCounts::default,
@@ -3535,7 +2801,7 @@ fn begin_stop(
     Ok(())
 }
 /// Use the preceding run's final Core record to clear an expected shutdown
-/// immediately for public-only services, or after full account reconciliation.
+/// after full account reconciliation.
 /// An unclean ending keeps its halt latched and raises an alert.
 fn resume_after_stop(
     config: &ConfigFile,
@@ -3580,16 +2846,10 @@ fn resume_after_stop(
     }
     match last_stop {
         Some(mm_core::engine::ServiceStop { sequence: stop_sequence, clean: true }) => {
-            let public_only = !config.private && config.execution.is_none();
             let mut event = Log::new(Category::Process, Reason::ResumeAfterCleanStop)
                 .wal_seq(sequence)
                 .value("stop_sequence", stop_sequence);
-            if latched && public_only {
-                match engine.apply(Event::ClearCleanShutdown { stop_sequence }) {
-                    Ok(_) => event = event.value("cleared", 1),
-                    Err(reason) => event = event.value("cleared", 0).detail(&reason),
-                }
-            } else if latched {
+            if latched {
                 session.set_clear_shutdown_on_reconcile(true);
                 alert_watch.expect_initial(SHUTDOWN_HALT);
                 event = event

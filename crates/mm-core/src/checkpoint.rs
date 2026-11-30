@@ -323,7 +323,7 @@ fn decode_reader<R: Read + Seek>(mut source: R, length: u64) -> std::result::Res
         return Err(invalid("checkpoint header exceeds bounds or lacks its chain hash"));
     }
     source.seek(SeekFrom::Start(offset)).map_err(unavailable)?;
-    let mut payload = BufReader::new(CheckpointInput((&mut source).take(payload_len)));
+    let payload = BufReader::new(CheckpointInput((&mut source).take(payload_len)));
     let mut verified = HashedBody { sink: io::sink(), hash: Sha256::new(), size: 0, limit: header.state_bytes };
     let mut decoder = flate2::bufread::ZlibDecoder::new(payload);
     io::copy(&mut decoder, &mut verified).map_err(|e| state_refusal(err(e)))?;
@@ -430,9 +430,7 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
             "checkpoint state does not reproduce its stored bytes",
         ));
     }
-    state.safety.archive_recovered_charges().map_err(state_refusal)?;
     state.operating_ledger.compact_recovered_metrics().map_err(state_refusal)?;
-    state.restore_identity_watermarks();
     state.archive_recovered_terminal_reports().map_err(state_refusal)?;
     state.release_recovered_send_state();
     Ok(state)

@@ -616,7 +616,7 @@ fn run_until(
     config.core_wal = emergency_wal;
     config.control_socket = None;
     let remaining = duration.map(|d| d.saturating_sub(started.elapsed()));
-    let report = crate::daemon::run_claimed(config, true, remaining, Some(term), false)?;
+    let report = crate::daemon::run_claimed(config, true, remaining, Some(term))?;
     Ok(Outcome {
         source_torn_tail,
         took_over: true,

@@ -2386,10 +2386,6 @@ impl InventoryPolicy {
         self.states.iter().map(|state| state.reference_action.clone()).collect()
     }
 
-    pub(crate) fn states(&self) -> &[InventoryState] {
-        &self.states
-    }
-
     /// Evaluate the selected policy against its retained original review law.
     /// Coverage is restricted to this market cut and full review steps. A
     /// whole-horizon certificate additionally needs future-state, endpoint,
@@ -2449,18 +2445,6 @@ impl InventoryPolicy {
             residual_per_second: evaluated.residual_per_second,
             live_post_advantage,
         })
-    }
-
-    /// Bound residual per second over a continuous remaining-time region,
-    /// conditional on the retained original review rows enclosing the actual
-    /// operator throughout that region. Row applicability is a separate
-    /// evidence requirement and cannot be inferred from this calculation.
-    pub(crate) fn renewal_residual_rate_for_region(
-        &self, states: &[InventoryState], values: &InventoryValues, remaining_seconds: Interval,
-        work: &mut dyn SolverWork,
-    ) -> Result<ValueVector> {
-        self.validate_residual_lattice(states, values, work)?;
-        Ok(self.evaluate_renewal_residual(states, values, remaining_seconds, None, None, work)?.residual_per_second)
     }
 
     fn validate_residual_lattice(
@@ -2649,23 +2633,6 @@ impl InventoryPolicy {
             residual_per_second: residual_per_second.ok_or("empty original review residual")?,
             live_original_value,
         })
-    }
-
-    pub(crate) fn renewal_region_rows_sha256(
-        &self, states: &[InventoryState], operating_end_ns: u64, work: &mut dyn SolverWork,
-    ) -> Result<String> {
-        work.charge(states.len())?;
-        let action_geometry = |state: &InventoryState| {
-            state.reference_action.as_ref().map(|quote| (quote.side, quote.price_ticks, quote.lots))
-        };
-        if states.len() != self.states.len() || states.iter().zip(&self.states).any(|(region, selected)| {
-            region.lots != selected.lots || action_geometry(region) != action_geometry(selected)
-                || region.disposal != selected.disposal
-                || region.original_review.as_ref().is_none_or(|review| review.law.operating_end_ns != operating_end_ns)
-        }) {
-            return Err("Unknown: regional reviews differ from the selected policy, terminal value or operating end".into());
-        }
-        Self::original_review_rows_sha256(states, &("renewal-region-rows-v1", operating_end_ns), work)
     }
 
     pub(crate) fn original_review_policy_sha256(

@@ -36,38 +36,6 @@ pub struct Config {
     #[serde(default = "default_clock_check_interval_ms")]
     pub clock_check_interval_ms: u64,
 }
-/// Request scheduling for an account-observation instance. Its lease
-/// serializes read admission locally and never claims a trading authority.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AccountObservation {
-    pub bootstrap: crate::bootstrap::Policy,
-    pub recovery: crate::auto_recovery::Policy,
-    pub clock_epoch: String,
-    pub lease_ms: u64,
-    pub maximum_admission_ms: u64,
-    pub server_uncertainty_ms: u64,
-    #[serde(default = "default_clock_check_interval_ms")]
-    pub clock_check_interval_ms: u64,
-}
-
-impl AccountObservation {
-    pub(crate) fn scheduler(&self, authority: PathBuf) -> Config {
-        Config {
-            bootstrap: self.bootstrap.clone(),
-            recovery: self.recovery.clone(),
-            emergency_only: false,
-            authority,
-            owner: "account-shadow".into(),
-            clock_epoch: self.clock_epoch.clone(),
-            lease_ms: self.lease_ms,
-            maximum_admission_ms: self.maximum_admission_ms,
-            server_uncertainty_ms: self.server_uncertainty_ms,
-            clock_check_interval_ms: self.clock_check_interval_ms,
-        }
-    }
-}
-
 fn default_clock_check_interval_ms() -> u64 {
     crate::clock_check::DEFAULT_CLOCK_CHECK_INTERVAL_MS
 }
@@ -112,7 +80,6 @@ impl MonotonicClock for Clock {
     }
 }
 pub struct Driver {
-    account_observation: bool,
     bootstrap_proof: Option<crate::bootstrap::Proof>,
     bootstrapped: bool,
     recovery: Option<crate::auto_recovery::Recovery>,
@@ -206,7 +173,6 @@ impl Driver {
         delivery_budget_ms: u64,
         claimed: Option<u64>,
         link: Link,
-        account_observation: bool,
     ) -> Result<Self> {
         if config.owner.is_empty()
             || config.clock_epoch.is_empty()
@@ -231,14 +197,6 @@ impl Driver {
         {
             return Err("driver client does not match the binding and timeout".into());
         }
-        if account_observation && claimed.is_some() {
-            return Err("account Shadow cannot consume a claimed trading authority".into());
-        }
-        let client = if account_observation {
-            client.into_reads_only()
-        } else {
-            client
-        };
         // Startup has no network side channel. The first server clock read
         // uses the same durable admission/raw/proof path as periodic checks.
         let mut check = crate::clock_check::ClockCheck::new(
@@ -285,7 +243,6 @@ impl Driver {
         };
         config.recovery.validate()?;
         Ok(Self {
-            account_observation,
             bootstrap_proof: None,
             bootstrapped: false,
             recovery: None,
@@ -390,12 +347,6 @@ impl Driver {
         engine: &mut Engine,
         kind: mm_core::service::Kind,
     ) -> Result<crate::broker::Ticket> {
-        use mm_core::service::Kind;
-        if self.account_observation
-            && !matches!(kind, Kind::WsConnect | Kind::WsMessage | Kind::PublicRead | Kind::ListenKey)
-        {
-            return Err("account Shadow stream broker admits only observation requests".into());
-        }
         if !self.bootstrapped {
             return Err("request budget bootstrap not complete".into());
         }
@@ -403,7 +354,6 @@ impl Driver {
             return Err("initial server clock authority unavailable".into());
         }
         let io = RecoveryTransport {
-            account_observation: self.account_observation,
             client: &self.client,
             credentials: &self.credentials,
             authority: &self.authority,
@@ -599,7 +549,7 @@ impl Driver {
         configuration_hash: String,
         binding: &Binding,
     ) -> Result<()> {
-        if !self.account_observation && !self.config.emergency_only {
+        if !self.config.emergency_only {
             self.watchdog = Some(crate::watchdog::Readiness::new(
                 self.config.authority.clone(),
                 configuration_hash,
@@ -768,7 +718,7 @@ impl Driver {
     /// The reactor supplies the same causal instant used by the drained
     /// observation timer. Ordinary protection runs on the driver clock.
     pub(crate) fn prepare_timed_disposal(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
-        if !self.account_observation && self.bootstrapped()
+        if self.bootstrapped()
             && engine.state().config.mandate.expires_ns.is_some_and(|end| now_ns >= end)
         {
             self.plan_exit(engine, now_ns, true)?;
@@ -1212,7 +1162,7 @@ impl Driver {
         session: &mut Session,
         allow_new_risk: bool,
     ) -> Result<crate::session::Step> {
-        let protection_ready = !self.account_observation && self.protect_requests(engine)?;
+        let protection_ready = self.protect_requests(engine)?;
         if self.dispatch.is_none()
             && !self.protection.write_pending()
             && self.last_renew.elapsed().as_millis() >= u128::from(self.config.lease_ms / 3)
@@ -1324,7 +1274,6 @@ impl Driver {
             .as_ref()
             .ok_or("bootstrap proof absent")?;
         let budget = &engine.state().requests.budget;
-        let mut next_budget = budget.clone();
         // Stream workers sample their ranges on their own threads, a little
         // after this turn's: open the exclusive (necessarily unused) windows
         // ahead too, or a later range finds no baseline for its window.
@@ -1333,11 +1282,7 @@ impl Driver {
             upper_ms: time.upper_ms.checked_add(EXCLUSIVE_WINDOW_LOOKAHEAD_MS)
                 .ok_or("exclusive window lookahead overflow")?,
         };
-        next_budget.open_exclusive_windows(opened, proof.exclusive_since_ms)?;
-        if mm_core::joint::controller::fingerprint(&next_budget.usage)?
-            != mm_core::joint::controller::fingerprint(&budget.usage)?
-            || next_budget.ready != budget.ready
-        {
+        if budget.needs_exclusive_windows(opened, proof.exclusive_since_ms)? {
             engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
                 time: opened,
                 exclusive_since_ms: proof.exclusive_since_ms,
@@ -1357,10 +1302,7 @@ impl Driver {
                 },
             ));
         }
-        let mut next_budget = engine.state().requests.budget.clone();
-        next_budget.retire_completed(time)?;
-        next_budget.retire_service_windows(time)?;
-        if next_budget.reservations.len() != engine.state().requests.budget.reservations.len() {
+        if engine.state().requests.budget.has_retirable_requests(time)? {
             engine.apply(mm_core::engine::Event::RetireRequests { time })?;
         }
         let now = self.clock.now_ns()?;
@@ -1378,8 +1320,7 @@ impl Driver {
         // that lock would mistake our own valid write for watchdog failure;
         // no new request is admitted until its completion below is collected.
         let protection_pending = self.protection.write_pending();
-        let watchdog_ready = !self.account_observation
-            && !protection_pending
+        let watchdog_ready = !protection_pending
             && match self.watchdog_ready() {
                 Ok(()) => true,
                 Err(reason) => {
@@ -1406,9 +1347,7 @@ impl Driver {
                 reason: "watchdog_unavailable".into(),
             })?;
         }
-        let protective_write = if self.account_observation {
-            None
-        } else if let Some(kind) = self.protection.pending_write_kind() {
+        let protective_write = if let Some(kind) = self.protection.pending_write_kind() {
             Some(kind)
         } else {
             match engine.next_work(now, next_id)? {
@@ -1435,8 +1374,7 @@ impl Driver {
         }
         // Safe exit outranks recovery: a prepared cancel/reduce is sent, and
         // the kernel's next emergency step is journaled, before account reads.
-        if !self.account_observation
-            && let Some(step) = self.safe_exit(engine, session, now, time, timestamp)?
+        if let Some(step) = self.safe_exit(engine, session, now, time, timestamp)?
         {
             return Ok(step);
         }
@@ -1489,22 +1427,7 @@ impl Driver {
                 }
             }
             if self.recovery.is_some() || self.refresh.is_some() {
-                let strategy = if self.config.emergency_only || self.account_observation {
-                    Some(
-                        now.checked_add(
-                            self.config
-                                .recovery
-                                .health_ttl_ms
-                                .checked_mul(1_000_000)
-                                .ok_or("strategy TTL overflow")?,
-                        )
-                        .ok_or("strategy TTL overflow")?,
-                    )
-                } else {
-                    engine.state().model.as_ref().map(|a| a.expires_ns)
-                };
                 let mut io = RecoveryTransport {
-                    account_observation: self.account_observation,
                     client: &self.client,
                     credentials: &self.credentials,
                     authority: &self.authority,
@@ -1521,7 +1444,7 @@ impl Driver {
                     reads: Some(&mut self.reads),
                 };
                 if let Some(mut refresh) = self.refresh.take() {
-                    let progress = match refresh.step(engine, session, &mut io, strategy) {
+                    let progress = match refresh.step(engine, session, &mut io) {
                         Ok(progress) => progress,
                         Err(reason)
                             if reason == crate::service::READ_PENDING
@@ -1576,7 +1499,7 @@ impl Driver {
                     return Ok(crate::session::Step::Progress);
                 }
                 let mut recovery = self.recovery.take().ok_or("recovery absent")?;
-                let progress = match recovery.step(engine, session, &mut io, strategy) {
+                let progress = match recovery.step(engine, session, &mut io) {
                     Ok(progress) => progress,
                     Err(reason)
                         if reason == crate::service::READ_PENDING || budget_refused(&reason) =>
@@ -1638,9 +1561,6 @@ impl Driver {
                 }
                 return Ok(crate::session::Step::Progress);
             }
-        }
-        if self.account_observation {
-            return Ok(crate::session::Step::NeedsEvidence(mm_core::engine::Work::Reconcile));
         }
         if self.config.emergency_only
             && engine.state().pending_commands().any(|(_, i)| {
@@ -1899,7 +1819,6 @@ pub(crate) fn deadman_write_fits(
             h.valid_until_ns,
             h.public_valid_until_ns,
             h.private_valid_until_ns,
-            h.strategy_valid_until_ns,
             h.transport_valid_until_ns,
         ]
         .iter()
@@ -1926,7 +1845,6 @@ pub(crate) fn renewal_lost(engine: &Engine, before: Option<u64>, after: Option<u
 }
 
 struct RecoveryTransport<'a> {
-    account_observation: bool,
     exclusive_since_ms: u64,
     proof_hash: String,
     client: &'a Client,
@@ -1974,10 +1892,6 @@ impl RecoveryTransport<'_> {
     }
 }
 impl crate::auto_recovery::Io for RecoveryTransport<'_> {
-    fn observes_only(&self) -> bool {
-        self.account_observation
-    }
-
     fn now_ns(&mut self) -> Result<u64> {
         self.clock.now_ns()
     }

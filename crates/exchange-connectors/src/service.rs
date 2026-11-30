@@ -415,7 +415,6 @@ impl AsyncReads {
                         health.valid_until_ns,
                         health.public_valid_until_ns,
                         health.private_valid_until_ns,
-                        health.strategy_valid_until_ns,
                         health.transport_valid_until_ns,
                     ]
                     .into_iter()

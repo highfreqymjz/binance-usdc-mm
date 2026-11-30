@@ -118,20 +118,6 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
     if fingerprint(&intent.command)? != fingerprint(command)? {
         return Err("changed durable command".into());
     }
-    encode(binding, state, command, false)
-}
-
-/// Encode a diagnostic proposal with the production wire encoder.
-/// The returned value contains no persistence receipt or dispatch authority.
-pub fn preview(binding: &Binding, state: &State, command: &Command) -> Result<WireRequest> {
-    binding.check_state(state)?;
-    if !matches!(command.action, Action::Post { .. }) {
-        return Err("preview only supports passive post diagnostics".into());
-    }
-    encode(binding, state, command, true)
-}
-
-fn encode(binding: &Binding, state: &State, command: &Command, preview_post: bool) -> Result<WireRequest> {
     if let Action::Post { side, price, lots, .. } = &command.action {
         if !matches!(side, -1 | 1) {
             return Err("invalid wire side".into());
@@ -175,7 +161,7 @@ fn encode(binding: &Binding, state: &State, command: &Command, preview_post: boo
             price: limit,
             lots,
         } => {
-            if !caps.post_only && !preview_post {
+            if !caps.post_only {
                 return Err("post-only capability missing".into());
             }
             p.insert("newClientOrderId".into(), binding.client_id(key.id)?);
@@ -410,7 +396,6 @@ pub(crate) fn write_deadline(state: &mm_core::engine::State, id: u64) -> Result<
             h.valid_until_ns,
             h.public_valid_until_ns,
             h.private_valid_until_ns,
-            h.strategy_valid_until_ns,
             h.transport_valid_until_ns,
         ]
         .into_iter()

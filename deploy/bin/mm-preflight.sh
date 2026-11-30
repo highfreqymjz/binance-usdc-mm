@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pre-launch checks of a server for the shadow service, one PASS/FAIL
+# Pre-launch checks of a server for the Real service, one PASS/FAIL
 # line each; exit 1 if any check fails.
 #
 # usage: mm-preflight.sh --required-free-gb N

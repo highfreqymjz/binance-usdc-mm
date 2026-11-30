@@ -461,6 +461,48 @@ impl RequestBudget {
             Ok(())
         })
     }
+
+    /// Check whether opening proven-exclusive counter windows changes the
+    /// persisted usage state. The single writer performs the update only when
+    /// this check succeeds, so callers do not clone and fingerprint the full
+    /// request history on every scheduler turn.
+    pub fn needs_exclusive_windows(
+        &self,
+        time: TimeRange,
+        exclusive_since_ms: u64,
+    ) -> Result<bool> {
+        if !self.ready {
+            return Err("exclusive baseline requires completed conservative bootstrap".into());
+        }
+        time.validate()?;
+        let admitted = TimeRange {
+            lower_ms: time.lower_ms.max(self.latest_server_lower_ms),
+            upper_ms: time.upper_ms.max(self.latest_server_lower_ms),
+        };
+        if self.token_buckets.keys().any(|key| !self.token_states.contains_key(key)) {
+            return Ok(true);
+        }
+        for (dimension, limit) in &self.limits {
+            if self.usage.get(dimension).is_some_and(|windows| {
+                windows.keys().any(|start| {
+                    start.checked_add(limit.window_ms)
+                        .is_some_and(|end| end <= admitted.lower_ms)
+                })
+            }) {
+                return Ok(true);
+            }
+            for start in self.windows(dimension, admitted)? {
+                if start < exclusive_since_ms {
+                    return Err("exclusive window predates quiet boundary".into());
+                }
+                if !self.usage.get(dimension).is_some_and(|windows| windows.contains_key(&start)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// New risk requires room for the whole independent protective plan,
     /// including dimensions the risk request itself does not consume (for
     /// example a zero-weight order still needs IP weight to cancel/reconcile).
@@ -699,7 +741,8 @@ impl RequestBudget {
         })
     }
     pub fn mark_unknown(&mut self, id: &str, serial: u64) -> Result<()> {
-        self.validate_accounting()?;
+        // Attempted, Unknown, and Resolved have identical usage debits, so
+        // changing transport certainty cannot invalidate aggregate accounting.
         let request = self.reservations.get_mut(id).ok_or("missing request")?;
         if request.serial != serial
             || !matches!(
@@ -715,7 +758,7 @@ impl RequestBudget {
     /// Definitive response (success OR rejection) resolves transport ambiguity,
     /// not exchange order state, and does not refund consumed request capacity.
     pub fn resolve(&mut self, id: &str, serial: u64) -> Result<()> {
-        self.validate_accounting()?;
+        // This transition records certainty only and does not refund capacity.
         let request = self.reservations.get_mut(id).ok_or("missing request")?;
         if request.serial != serial
             || !matches!(
@@ -728,52 +771,81 @@ impl RequestBudget {
         request.state = AttemptState::Resolved;
         Ok(())
     }
-    /// Retire rate-request identities only after terminal transport state and
-    /// every possible accounting window has ended. Unknowns stay retained.
+
+    fn can_retire(
+        limits: &BTreeMap<String, Limit>,
+        lower_ms: u64,
+        id: &str,
+        request: &Reservation,
+    ) -> bool {
+        // Service requests are bounded by their windows even when unknown.
+        // Unresolved order requests continue to carry a transport obligation.
+        (id.starts_with("service/")
+            || matches!(request.state, AttemptState::Resolved | AttemptState::Abandoned))
+            && request.windows.iter().all(|(key, starts)| {
+                limits.get(key).is_some_and(|limit| {
+                    starts.iter().all(|start| {
+                        start
+                            .checked_add(limit.window_ms)
+                            .is_some_and(|end| end <= lower_ms)
+                    })
+                })
+            })
+    }
+
+    /// Check whether the writer needs to journal request retirement.
+    pub fn has_retirable_requests(&self, time: TimeRange) -> Result<bool> {
+        time.validate()?;
+        let lower_ms = time.lower_ms.max(self.latest_server_lower_ms);
+        Ok(self
+            .reservations
+            .iter()
+            .any(|(id, request)| Self::can_retire(&self.limits, lower_ms, id, request)))
+    }
+
+    /// Retire identities only after every possible accounting window has ended.
     /// Persistent serials prevent late replies from targeting a reused name.
-    pub fn retire_completed(&mut self, time: TimeRange) -> Result<usize> {
+    pub(crate) fn retire_expired_requests(&mut self, time: TimeRange) -> Result<()> {
         self.transact(|next| {
             let time = next.advance(time)?;
-            let before = next.reservations.len();
-            next.reservations.retain(|_, r| {
-                !matches!(r.state, AttemptState::Resolved | AttemptState::Abandoned)
-                    || r.windows.iter().any(|(key, starts)| {
-                        starts.iter().any(|start| {
-                            start
-                                .checked_add(next.limits[key].window_ms)
-                                .is_none_or(|end| end > time.lower_ms)
-                        })
-                    })
-            });
-            Ok(before - next.reservations.len())
+            let limits = &next.limits;
+            next.reservations
+                .retain(|id, request| !Self::can_retire(limits, time.lower_ms, id, request));
+            Ok(())
         })
     }
-    /// Service-only UNKNOWNs describe bounded reads/session timers, not orders.
-    /// Once every possible accounting window ended their debit is historical;
-    /// globally increasing service generations still reject late callbacks.
-    pub fn retire_service_windows(&mut self, time: TimeRange) -> Result<()> {
+
+    /// Release reservations for commands durably abandoned before transport.
+    /// Attempted requests are never included, so consumed capacity is kept.
+    pub(crate) fn abandon_prepared_commands(&mut self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         self.transact(|next| {
-            let time = next.advance(time)?;
-            let expired: Vec<_> = next
-                .reservations
-                .iter()
-                .filter(|(id, r)| {
-                    id.starts_with("service/")
-                        && r.windows.iter().all(|(key, starts)| {
-                            starts.iter().all(|s| {
-                                s.checked_add(next.limits[key].window_ms)
-                                    .is_some_and(|end| end <= time.lower_ms)
-                            })
-                        })
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in expired {
-                next.reservations.remove(&id);
+            for id in ids {
+                let Some(request) = next.reservations.get(id) else {
+                    continue;
+                };
+                if request.state != AttemptState::Prepared {
+                    continue;
+                }
+                let request = request.clone();
+                for (dimension, cost) in &request.costs {
+                    for start in request.windows.get(dimension).ok_or("missing request windows")? {
+                        if let Some(usage) = next.usage.get_mut(dimension)
+                            .and_then(|windows| windows.get_mut(start))
+                        {
+                            usage.reserved = usage.reserved.checked_sub(*cost)
+                                .ok_or("abandoned request reservation underflow")?;
+                        }
+                    }
+                }
+                next.reservations.remove(id);
             }
             Ok(())
         })
     }
+
     /// A venue usage counter reported on one response (Binance
     /// `X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-10S`, ...). It is the
     /// server's count for the window holding the response, somewhere in

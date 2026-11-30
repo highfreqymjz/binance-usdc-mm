@@ -200,11 +200,6 @@ pub trait Io {
         binding: &Binding,
         pager: &mut FundingPager,
     ) -> Result<()>;
-    /// Expected deadman traffic of this scheduler. Account observers
-    /// share recovery but do not renew the venue protection timer.
-    fn observes_only(&self) -> bool {
-        false
-    }
     fn now_ns(&mut self) -> Result<u64>;
     /// Starts the reads staged by `query`/`page` in this step, after one
     /// commit makes their attempts durable (`service::AsyncReads::launch`).
@@ -452,9 +447,8 @@ impl Recovery {
         engine: &mut Engine,
         session: &mut Session,
         io: &mut impl Io,
-        strategy_valid_until_ns: Option<u64>,
     ) -> Result<Progress> {
-        let result = self.step_reads(engine, session, io, strategy_valid_until_ns);
+        let result = self.step_reads(engine, session, io);
         let launched = io.launch(engine);
         if let Err(reason) = &result
             && reason != crate::service::READ_PENDING
@@ -485,7 +479,6 @@ impl Recovery {
         engine: &mut Engine,
         session: &mut Session,
         io: &mut impl Io,
-        strategy_valid_until_ns: Option<u64>,
     ) -> Result<Progress> {
         let now = io.now_ns()?;
         if now < self.started_ns
@@ -735,31 +728,28 @@ impl Recovery {
                         )],
                     })))?;
                 }
-                if let Some(strategy_until) = strategy_valid_until_ns {
-                    // A slow history/overlap cycle cannot renew the age of
-                    // the configuration facts read at its beginning.
-                    let until = self
-                        .started_ns
-                        .checked_add(
-                            self.policy
-                                .health_ttl_ms
-                                .checked_mul(1_000_000)
-                                .ok_or("health TTL overflow")?,
-                        )
-                        .ok_or("health TTL overflow")?;
-                    grant_health(
-                        engine,
-                        Grant {
-                            now,
-                            until,
-                            mark: self.mark.ok_or("mark absent")?,
-                            account: &after,
-                            public_until,
-                            private_until,
-                            strategy_until,
-                        },
-                    )?;
-                }
+                // A slow history/overlap cycle cannot renew the age of
+                // the configuration facts read at its beginning.
+                let until = self
+                    .started_ns
+                    .checked_add(
+                        self.policy
+                            .health_ttl_ms
+                            .checked_mul(1_000_000)
+                            .ok_or("health TTL overflow")?,
+                    )
+                    .ok_or("health TTL overflow")?;
+                grant_health(
+                    engine,
+                    Grant {
+                        now,
+                        until,
+                        mark: self.mark.ok_or("mark absent")?,
+                        account: &after,
+                        public_until,
+                        private_until,
+                    },
+                )?;
                 self.stage = Stage::Done;
                 Ok(Progress::Recovered)
             }
@@ -876,8 +866,7 @@ impl Recovery {
                             &engine.state().requests,
                         )?;
                         let pools = crate::binance_request_load::pools_from_limits(&limits)?;
-                        let renewal = (!io.observes_only())
-                            .then(|| engine.state().safety.policy.renewal_interval_ms());
+                        let renewal = Some(engine.state().safety.policy.renewal_interval_ms());
                         crate::binance_request_load::check_scheduler(binding, &self.policy, renewal, &pools)?;
                         // Start validity before any request in this cycle. A slow
                         // parallel response cannot extend an older rules reply.
@@ -1260,7 +1249,6 @@ struct Grant<'a> {
     account: &'a binance_account::Observation,
     public_until: u64,
     private_until: u64,
-    strategy_until: u64,
 }
 fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
     let Grant {
@@ -1270,7 +1258,6 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
         account,
         public_until,
         private_until,
-        strategy_until,
     } = grant;
     // Transport freshness is verified by the service driver.
     engine
@@ -1280,9 +1267,6 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
         .ok_or("private transport absent")?;
     if until <= now {
         return Err("account facts expired during recovery".into());
-    }
-    if strategy_until <= now {
-        return Err("model/policy permit expired during recovery".into());
     }
     let version = engine
         .state()
@@ -1300,7 +1284,6 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
         facts_version: version,
         public_valid_until_ns: public_until,
         private_valid_until_ns: private_until,
-        strategy_valid_until_ns: until.min(strategy_until),
         transport_valid_until_ns: public_until.min(private_until),
         book_epoch: engine.state().book.epoch,
         book_sequence: engine.state().book.sequence,
@@ -1335,7 +1318,7 @@ pub fn refresh_refusal(
     if state.handback_sequence.is_some() {
         return Err("watchdog handback requires full reconciliation".into());
     }
-    if state.safety.interval_accounting && state.safety.identification_start_wealth_18.is_some()
+    if state.safety.identification_start_wealth_18.is_some()
         && state.session_settled() {
         return Err("flat identification interval requires complete cash and fill reconciliation".into());
     }
@@ -1493,9 +1476,8 @@ impl Refresh {
         engine: &mut Engine,
         session: &mut Session,
         io: &mut impl Io,
-        strategy_valid_until_ns: Option<u64>,
     ) -> Result<RefreshProgress> {
-        let result = self.step_reads(engine, session, io, strategy_valid_until_ns);
+        let result = self.step_reads(engine, session, io);
         let launched = io.launch(engine);
         // In-flight or budget waits keep the old bounded expiry. Actual
         // failures invalidate the old grant immediately, requiring full
@@ -1529,7 +1511,6 @@ impl Refresh {
         engine: &mut Engine,
         session: &mut Session,
         io: &mut impl Io,
-        strategy_valid_until_ns: Option<u64>,
     ) -> Result<RefreshProgress> {
         let now = io.now_ns()?;
         if now < self.started_ns
@@ -1767,66 +1748,63 @@ impl Refresh {
                         ),
                     );
                 }
-                if let Some(strategy_until) = strategy_valid_until_ns {
-                    let full = engine
-                        .state()
-                        .recovery
-                        .as_ref()
-                        .ok_or("no full reconciliation")?
-                        .completed_ns;
-                    let until = light_health_until(self.started_ns, &self.policy, full)?;
-                    if until <= now {
-                        return Self::escalate(
-                            engine,
-                            "account facts expired during recovery".into(),
-                        );
-                    }
-                    // Bind the grant to the current mode/account/position
-                    // evidence, read interval and full recovery identity.
-                    // Raw responses remain in the existing REST evidence WAL;
-                    // this metadata frame is not a second account snapshot.
-                    let source = "recovery/account_refresh";
-                    let sequence = engine
-                        .state()
-                        .source_sequences
-                        .get(source)
-                        .map_or(Ok(1), |(n, _)| {
-                            n.checked_add(1).ok_or("account refresh sequence overflow")
-                        })?;
-                    let evidence_hash = mm_core::joint::controller::fingerprint(&(
-                        snapshot_hash,
-                        &self.hashes,
-                        &observed.evidence_hashes,
-                        self.started_ns,
+                let full = engine
+                    .state()
+                    .recovery
+                    .as_ref()
+                    .ok_or("no full reconciliation")?
+                    .completed_ns;
+                let until = light_health_until(self.started_ns, &self.policy, full)?;
+                if until <= now {
+                    return Self::escalate(
+                        engine,
+                        "account facts expired during recovery".into(),
+                    );
+                }
+                // Bind the grant to the current mode/account/position
+                // evidence, read interval and full recovery identity.
+                // Raw responses remain in the existing REST evidence WAL;
+                // this metadata frame is not a second account snapshot.
+                let source = "recovery/account_refresh";
+                let sequence = engine
+                    .state()
+                    .source_sequences
+                    .get(source)
+                    .map_or(Ok(1), |(n, _)| {
+                        n.checked_add(1).ok_or("account refresh sequence overflow")
+                    })?;
+                let evidence_hash = mm_core::joint::controller::fingerprint(&(
+                    snapshot_hash,
+                    &self.hashes,
+                    &observed.evidence_hashes,
+                    self.started_ns,
+                    now,
+                    until,
+                    full,
+                ))?;
+                engine.apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
+                    epoch: 1,
+                    run_id: binding.deployment.clone(),
+                    identity: binding.contract.identity.clone(),
+                    source: source.into(),
+                    sequence,
+                    receive_ns: now,
+                    wall_time_ns: 0,
+                    exchange_time_ns: None,
+                    evidence_hash,
+                    facts: vec![],
+                })))?;
+                grant_health(
+                    engine,
+                    Grant {
                         now,
                         until,
-                        full,
-                    ))?;
-                    engine.apply(Event::EvidenceFrame(Box::new(mm_core::input::Frame {
-                        epoch: 1,
-                        run_id: binding.deployment.clone(),
-                        identity: binding.contract.identity.clone(),
-                        source: source.into(),
-                        sequence,
-                        receive_ns: now,
-                        wall_time_ns: 0,
-                        exchange_time_ns: None,
-                        evidence_hash,
-                        facts: vec![],
-                    })))?;
-                    grant_health(
-                        engine,
-                        Grant {
-                            now,
-                            until,
-                            mark: self.mark.ok_or("mark absent")?,
-                            account: &observed,
-                            public_until,
-                            private_until,
-                            strategy_until,
-                        },
-                    )?;
-                }
+                        mark: self.mark.ok_or("mark absent")?,
+                        account: &observed,
+                        public_until,
+                        private_until,
+                    },
+                )?;
                 return Ok(RefreshProgress::Renewed);
             }
             RefreshStage::Done => {
@@ -1960,17 +1938,13 @@ fn config_updates(state: &mm_core::engine::State) -> u64 {
         .get(crate::session::ACCOUNT_CONFIG_SOURCE)
         .map_or(0, |s| s.0)
 }
-/// Binance trade history names only the exchange order id. A re-read trade
-/// whose order predates the window is attributed through the core order that
-/// already recorded that execution identity. Ledger rows from before owner
-/// attribution use the retained order executions until a re-read enriches them.
+/// Binance trade history names only the exchange order id. Resolve it through
+/// the canonical managed-order identity already recorded with the trade.
 fn attribute_known_trades(
     binding: &Binding,
     state: &mm_core::engine::State,
     fills: &mut [crate::private::Fill],
 ) -> Result<()> {
-    let mut legacy_owners = BTreeMap::new();
-    let mut legacy_fills = Vec::new();
     for fill in fills.iter_mut().filter(|fill| fill.client_id.is_none()) {
         let (trade, _) = crate::private::trade_identity(binding, &fill.symbol, &fill.external_id)?;
         let Some(booked) = state.ledger.lookup_trade(trade)? else { continue };
@@ -1978,28 +1952,8 @@ fn attribute_known_trades(
         if booked.native_trade_id.is_some_and(|id| id != native_id) {
             return Err("conflicting native trade identity in history".into());
         }
-        if let Some(id) = booked.managed_order_id {
-            if state.orders.get(&id).is_some_and(|order| order.order.has_trade(trade)) {
-                fill.client_id = Some(binding.client_id(id)?);
-            }
-        } else {
-            legacy_owners.insert(trade, None);
-            legacy_fills.push((trade, fill));
-        }
-    }
-    if let Some(((&first, _), (&last, _))) = legacy_owners.first_key_value().zip(legacy_owners.last_key_value()) {
-        for (&id, managed) in &state.orders {
-            for (trade, _) in managed.order.trades_in(first, last) {
-                if let Some(owner) = legacy_owners.get_mut(&trade)
-                    && owner.replace(id).is_some()
-                {
-                    return Err("execution recorded on several core orders".into());
-                }
-            }
-        }
-    }
-    for (trade, fill) in legacy_fills {
-        if let Some(id) = legacy_owners[&trade] {
+        let id = booked.managed_order_id.ok_or("booked trade lacks canonical managed-order identity")?;
+        if state.orders.get(&id).is_some_and(|order| order.order.has_trade(trade)) {
             fill.client_id = Some(binding.client_id(id)?);
         }
     }

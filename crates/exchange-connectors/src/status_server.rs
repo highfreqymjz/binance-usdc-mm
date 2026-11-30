@@ -10,9 +10,8 @@
 //! recent immutable copy. If no snapshot has been published yet, it reports
 //! `snapshot_not_ready` instead of fabricating a healthy state.
 //!
-//! Socket path convention: `<instance_dir>/status.sock` (Shadow and Real each
-//! bind their own instance directory). `control.sock` remains the separate,
-//! higher-privilege endpoint and is never opened by Shadow.
+//! Socket path convention: `<instance_dir>/status.sock`.
+
 use crate::Result;
 use mm_core::{
     Result as CoreResult,
@@ -49,13 +48,10 @@ pub(crate) struct RuntimeStatus {
     pub runlog_persistence_errors: u64,
     pub last_ingress_lag_ns: Option<u64>,
     pub maximum_ingress_lag_ns: u64,
-    pub public_requests_ready: Option<bool>,
-    pub public_requests_not_before_ms: Option<u64>,
     pub decisions: u64,
     pub decisions_chosen: u64,
     pub decisions_unknown: u64,
     pub decision_refusals: u64,
-    pub request_diagnostics: crate::session::RequestDiagnosticCounts,
     pub trading_sends: crate::rest::TradingSendCounts,
     pub economic_candidates: u64,
 }
@@ -200,7 +196,6 @@ pub(crate) fn publish(
                 control_sha256: None,
                 control_valid_until_ns: None,
                 control_continuation_evidence_sha256: None,
-                control_eligibility: None,
                 control_constraints: None,
                 authority_faults: std::collections::BTreeMap::new(),
                 authority_sources: std::collections::BTreeMap::new(),
@@ -239,9 +234,7 @@ pub(crate) fn publish(
                 consumed_experiment: 0,
                 reserved_experiment: 0,
                 identification_intervals_open: 0,
-                identification_attribution_pending: false,
                 identification_exit_reserve: None,
-                last_identification_comparison: None,
                 recovery_issues: vec!["status_computation_failed".into()],
                 halt_reasons: vec!["status_computation_failed".into()],
                 last_decision: None,

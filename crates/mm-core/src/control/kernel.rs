@@ -374,8 +374,8 @@ impl InventoryReview {
             return Err("invalid inventory review deadline support".into());
         }
         work.reserve(0)?;
-        let mut kernel = InventoryReviewKernel::new(input)?;
-        let mut rows = kernel.review_rows(input, deadline_seconds.lower, None)?;
+        let mut kernel = InventoryReviewKernel::new(input, work)?;
+        let mut rows = kernel.review_rows(input, deadline_seconds.lower, work)?;
         if deadline_seconds.lower != deadline_seconds.upper {
             work.charge(rows.len())?;
             // Over a fixed market law, an arrival bucket gains mass as the
@@ -1312,10 +1312,57 @@ impl ServiceTailKey {
     }
 }
 impl InventoryReviewKernel {
-    pub(super) fn new(input: &KernelInput<'_>) -> Result<Self> {
+    pub(super) fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<Self> {
+        let order_validation_work = input.orders.len()
+            .checked_mul(usize::BITS as usize)
+            .ok_or("kernel order validation work overflow")?;
+        work.charge(order_validation_work)?;
+        reserve_solver_items::<u64>(work, input.orders.len())?;
         input.validate()?;
         let p = &input.law.parameters;
         let n = p.channels.len();
+        let beta_count = p.beta.len();
+        let coefficient_count = n.checked_mul(beta_count)
+            .ok_or("kernel coefficient allocation overflow")?;
+        let memory_values = input.memory_h.iter().try_fold(0usize, |total, row| {
+            total.checked_add(row.len()).ok_or("kernel memory allocation overflow")
+        })?;
+        let excitation_rows = p.excitation.iter().try_fold(0usize, |total, channel| {
+            total.checked_add(channel.len()).ok_or("kernel excitation allocation overflow")
+        })?;
+        let excitation_values = p.excitation.iter().flat_map(|channel| channel.iter())
+            .try_fold(0usize, |total, row| {
+                total.checked_add(row.len()).ok_or("kernel excitation allocation overflow")
+            })?;
+        let weight_values = p.channels.iter().try_fold(0usize, |total, channel| {
+            total.checked_add(channel.weights.len()).ok_or("kernel weight allocation overflow")
+        })?;
+        let mark_bins = p.channels.iter().try_fold(0usize, |total, channel| {
+            total.checked_add(channel.marks.bins.len()).ok_or("kernel mark allocation overflow")
+        })?;
+        let work_units = n.checked_mul(input.features.len())
+            .and_then(|count| count.checked_add(excitation_values))
+            .and_then(|count| count.checked_add(mark_bins))
+            .and_then(|count| count.checked_add(input.orders.len()))
+            .ok_or("kernel construction work overflow")?;
+        work.charge(work_units)?;
+        reserve_solver_buffers(work, &[
+            (n, std::mem::size_of::<Interval>()),
+            (n, std::mem::size_of::<Vec<Interval>>()),
+            (coefficient_count, std::mem::size_of::<Interval>()),
+            (beta_count, std::mem::size_of::<f64>()),
+            (input.features.len(), std::mem::size_of::<f64>()),
+            (input.memory_h.len(), std::mem::size_of::<Vec<f64>>()),
+            (memory_values, std::mem::size_of::<f64>()),
+            (input.memory_error_by_decay.len(), std::mem::size_of::<f64>()),
+            (n, std::mem::size_of::<(f64, Vec<f64>)>()),
+            (weight_values, std::mem::size_of::<f64>()),
+            (p.excitation.len(), std::mem::size_of::<Vec<Vec<f64>>>()),
+            (excitation_rows, std::mem::size_of::<Vec<f64>>()),
+            (excitation_values, std::mem::size_of::<f64>()),
+            (n, std::mem::size_of::<AggregateQuantityLaw>()),
+            (mark_bins, std::mem::size_of::<crate::joint::hawkes::MarkBin>()),
+        ])?;
         let baseline = p.channels.iter().map(|channel| {
             let predictor = channel.weights.iter().zip(input.features).try_fold(
                 Interval::point(0.0),
@@ -1375,11 +1422,42 @@ impl InventoryReviewKernel {
             && p.channels.iter().map(|channel| &channel.marks)
                 .eq(self.quantity_laws.iter().map(|law| &law.marks))
     }
-    fn cache_integrals(&mut self, a: f64, b: f64) -> Result<()> {
+    fn cache_integrals(
+        &mut self, a: f64, b: f64, work: &mut dyn SolverWork,
+    ) -> Result<()> {
         let key = (a.to_bits(), b.to_bits());
         if self.cache.contains_key(&key) {
             return Ok(());
         }
+        let missing_boundaries = [a, b].into_iter()
+            .filter(|time| !self.boundaries.contains_key(&time.to_bits()))
+            .count();
+        let channels = self.hazards.baseline.len();
+        let decays = self.hazards.beta.len();
+        let per_boundary = channels.checked_mul(decays.checked_mul(4)
+            .and_then(|count| count.checked_add(4)).ok_or("hazard work overflow")?)
+            .and_then(|count| count.checked_add(decays.checked_mul(3)?))
+            .and_then(|count| count.checked_add(1))
+            .ok_or("hazard work overflow")?;
+        let work_units = per_boundary.checked_mul(missing_boundaries)
+            .and_then(|count| count.checked_add(channels.checked_mul(decays.checked_mul(2)?)?))
+            .ok_or("hazard work overflow")?;
+        work.charge(work_units)?;
+        if missing_boundaries > 0 {
+            reserve_solver_items::<(u64, HazardBoundary)>(work, missing_boundaries)?;
+        }
+        reserve_solver_items::<((u64, u64), Integrals)>(work, 1)?;
+        let boundary_values = decays.checked_add(channels)
+            .and_then(|count| count.checked_mul(missing_boundaries))
+            .ok_or("hazard boundary allocation overflow")?;
+        let arrival_sources = channels.checked_add(2)
+            .ok_or("hazard integral allocation overflow")?;
+        reserve_solver_buffers(work, &[
+            (boundary_values, std::mem::size_of::<Interval>()),
+            (arrival_sources, std::mem::size_of::<Interval>()),
+            (arrival_sources, std::mem::size_of::<(Interval, Interval)>()),
+            (channels, std::mem::size_of::<(Interval, Interval)>()),
+        ])?;
         for time in [a, b] {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.boundaries.entry(time.to_bits()) {
                 entry.insert(self.hazards.boundary(time)?);
@@ -1393,7 +1471,7 @@ impl InventoryReviewKernel {
     pub(super) fn fill_forecast_rows(
         &mut self, input: &KernelInput<'_>, work: &mut dyn SolverWork,
     ) -> Result<Vec<StepRow>> {
-        let mut rows = self.review_rows(input, input.horizon_seconds, Some(&mut *work))?;
+        let mut rows = self.review_rows(input, input.horizon_seconds, work)?;
         for row in &mut rows {
             let Some(CalibratedFill::SharedService { order }) = row.execution.as_ref() else { continue };
             let order = *order;
@@ -1481,6 +1559,8 @@ impl InventoryReviewKernel {
     ) -> Result<Interval> {
         let rows = self.fill_forecast_rows(input, work)?;
         let mut scratch = MixtureScratch::default();
+        work.charge(rows.len())?;
+        reserve_solver_items::<(Interval, Interval)>(work, rows.len())?;
         let mut probabilities = Vec::with_capacity(rows.len());
         for row in rows.iter().filter(|row| row.probability.upper > 0.0) {
             let moments = row.fill_moments(order, input.orders[order].remaining_lots, &mut scratch)?;
@@ -1490,13 +1570,17 @@ impl InventoryReviewKernel {
     }
 
     fn review_rows(
-        &mut self, input: &KernelInput<'_>, earliest_deadline: f64, mut work: Option<&mut dyn SolverWork>,
+        &mut self, input: &KernelInput<'_>, earliest_deadline: f64, work: &mut dyn SolverWork,
     ) -> Result<Vec<StepRow>> {
         input.validate()?;
         if !self.matches(input) {
             return Err("kernel input does not share the review's market state".into());
         }
         let horizon = input.horizon_seconds;
+        work.charge(ARRIVAL_BOUNDARIES_NS.len().checked_add(3)
+            .ok_or("review breakpoint work overflow")?)?;
+        reserve_solver_items::<f64>(work, ARRIVAL_BOUNDARIES_NS.len().checked_add(3)
+            .ok_or("review breakpoint allocation overflow")?)?;
         let mut breaks: Vec<_> = ARRIVAL_BOUNDARIES_NS.into_iter()
             .map(|ns| ns as f64 / 1e9)
             .filter(|&seconds| seconds < horizon)
@@ -1506,14 +1590,31 @@ impl InventoryReviewKernel {
             breaks.push(earliest_deadline);
         }
         breaks.push(horizon);
+        let sort_work = breaks.len().checked_mul(usize::BITS as usize)
+            .ok_or("review breakpoint sort work overflow")?;
+        work.charge(sort_work)?;
         breaks.sort_by(|a, b| a.partial_cmp(b).expect("finite breakpoints"));
         breaks.dedup();
 
+        let side_orders = input.orders.len();
+        work.charge(side_orders.checked_mul(4).and_then(|count| count.checked_add(1))
+            .ok_or("FIFO ladder work overflow")?)?;
+        let ladder_capacity = side_orders.checked_mul(2).ok_or("FIFO ladder capacity overflow")?;
+        reserve_solver_items::<(usize, i64, Interval)>(work, ladder_capacity)?;
+        reserve_solver_items::<Fill>(work, ladder_capacity)?;
         let bids = Ladder::build(input, 1)?;
         let asks = Ladder::build(input, -1)?;
         let bid_fills = bids.fill_support(input.execution.service_fraction)?;
         let ask_fills = asks.fill_support(input.execution.service_fraction)?;
+        let rows_per_segment = self.quantity_laws.len().checked_add(4)
+            .ok_or("review row capacity overflow")?;
+        let row_capacity = breaks.windows(2).count().checked_mul(rows_per_segment)
+            .and_then(|count| count.checked_add(1))
+            .ok_or("review row capacity overflow")?;
+        reserve_solver_items::<StepRow>(work, row_capacity)?;
         let mut rows = Vec::new();
+        rows.try_reserve_exact(row_capacity)
+            .map_err(|error| format!("review row allocation failed: {error}"))?;
         let reward_base = RewardContext::from_input(input);
         // The modeled arrivals do not identify the change in the official Mark.
         let mark_change = input.mark_support_ticks.sub(Interval::from_integer(i128::from(input.touch.mark_ticks)))?;
@@ -1522,7 +1623,12 @@ impl InventoryReviewKernel {
             if b <= a {
                 continue;
             }
-            self.cache_integrals(a, b)?;
+            let row_work = rows_per_segment.checked_mul(
+                input.orders.len().checked_add(self.quantity_laws.len()).and_then(|count| count.checked_add(1))
+                    .ok_or("review row work overflow")?,
+            ).ok_or("review row work overflow")?;
+            work.charge(row_work)?;
+            self.cache_integrals(a, b, work)?;
             let integrals = &self.cache[&(a.to_bits(), b.to_bits())];
             // Same-price aggregate notifications on each channel.
             for (channel, quantities) in self.quantity_laws.iter().enumerate() {
@@ -1532,8 +1638,13 @@ impl InventoryReviewKernel {
                 if probability.upper <= 0.0 {
                     continue;
                 }
-                let execution = if let Some(work) = work.as_deref_mut()
-                    && let [(order, _, ahead)] = ladder.own.as_slice()
+                if rows.len() == rows.capacity() {
+                    work.charge(1)?;
+                    reserve_solver_items::<StepRow>(work, 1)?;
+                    rows.try_reserve_exact(1)
+                        .map_err(|error| format!("review row allocation failed: {error}"))?;
+                }
+                let execution = if let [(order, _, ahead)] = ladder.own.as_slice()
                 {
                     let context = FillContext::new(&input.touch, &input.orders[*order], &input.law.features, input.features)?;
                     let key = FillCellKey::for_trade(context, Interval::new(a, b)?)?;
@@ -1546,11 +1657,10 @@ impl InventoryReviewKernel {
                     } else if let Some(evidence) = input.execution.fill_cell(key, input.now_ns) {
                         let service_rate = input.execution.fill_service_rate(key, input.now_ns);
                         let key = ServiceTailKey::new(channel, *ahead, input.execution.service_fraction);
-                        let bands = self.quantity_bands.entry(maximum)
-                            .or_insert_with(|| FillCellKey::quantity_bands_through(maximum));
-                        let tails = shared_service_tails(
-                            &mut self.service_tails, key, quantities, bands, work,
-                        )?;
+                        ensure_quantity_bands(&mut self.quantity_bands, maximum, work)?;
+                        let bands = self.quantity_bands.get(&maximum)
+                            .ok_or("review quantity bands were not cached")?;
+                        let tails = shared_service_tails(&mut self.service_tails, key, quantities, bands, work)?;
                         // Ahead volume can disappear through cancellation.
                         // Total traded volume remains a necessary condition
                         // for filling the quote, irrespective of that motion.
@@ -1575,13 +1685,13 @@ impl InventoryReviewKernel {
                 } else {
                     None
                 };
-                let structural_execution = if let Some(work) = work.as_deref_mut()
-                    && let [(order, _, ahead)] = ladder.own.as_slice()
+                let structural_execution = if let [(order, _, ahead)] = ladder.own.as_slice()
                 {
                     let key = ServiceTailKey::new(channel, *ahead, input.execution.service_fraction);
                     let maximum = input.orders[*order].remaining_lots;
-                    let bands = self.quantity_bands.entry(maximum)
-                        .or_insert_with(|| FillCellKey::quantity_bands_through(maximum));
+                    ensure_quantity_bands(&mut self.quantity_bands, maximum, work)?;
+                    let bands = self.quantity_bands.get(&maximum)
+                        .ok_or("review quantity bands were not cached")?;
                     Some((*order, shared_service_tails(&mut self.service_tails, key, quantities, bands, work)?))
                 } else {
                     None
@@ -1608,6 +1718,7 @@ impl InventoryReviewKernel {
                     )?;
                     reward = reward.hull(&conditional)?;
                 }
+                reserve_solver_items::<Fill>(work, fills.len())?;
                 rows.push(StepRow {
                     event: EventTag::AggregateTrade { aggressor },
                     probability,
@@ -1649,6 +1760,12 @@ impl InventoryReviewKernel {
                     if row_probability.upper <= 0.0 {
                         continue;
                     }
+                    if rows.len() == rows.capacity() {
+                        work.charge(1)?;
+                        reserve_solver_items::<StepRow>(work, 1)?;
+                        rows.try_reserve_exact(1)
+                            .map_err(|error| format!("review row allocation failed: {error}"))?;
+                    }
                     let gap = input.touch.next_gap_ticks[side_index];
                     let (bid_after, ask_after) = {
                         let mut bid = input.touch.bid_ticks;
@@ -1689,6 +1806,12 @@ impl InventoryReviewKernel {
             }
         }
         // Nothing by the horizon.
+        if rows.len() == rows.capacity() {
+            work.charge(1)?;
+            reserve_solver_items::<StepRow>(work, 1)?;
+            rows.try_reserve_exact(1)
+                .map_err(|error| format!("review row allocation failed: {error}"))?;
+        }
         let survival = match self.boundaries.get(&horizon.to_bits()) {
             Some(boundary) => boundary.survival,
             None => self.hazards.boundary(horizon)?.survival,
@@ -1947,6 +2070,22 @@ fn shared_service_tails(
         };
         Ok(tail)
     }).collect()
+}
+
+fn ensure_quantity_bands(
+    cache: &mut std::collections::BTreeMap<i64, Vec<(i64, i64)>>,
+    maximum: i64,
+    work: &mut dyn SolverWork,
+) -> Result<()> {
+    if cache.contains_key(&maximum) {
+        return Ok(());
+    }
+    let count = FillCellKey::quantity_band_count(maximum);
+    work.charge(count)?;
+    reserve_solver_items::<(i64, i64)>(work, count)?;
+    reserve_solver_items::<(i64, Vec<(i64, i64)>)>(work, 1)?;
+    cache.insert(maximum, FillCellKey::quantity_bands_through(maximum));
+    Ok(())
 }
 
 /// A public aggregate channel describes one notification with a positive

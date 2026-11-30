@@ -14,13 +14,13 @@ import sys
 REQUIRED = {
     "bin/exchange-connectors", "abi.json", "build-provenance.json",
     *("bin/" + name for name in (
-        "mm-shadow-run", "mm-shadow-stop", "mm-real-run",
+        "mm-real-run",
         "mm-real-stop", "mm-watchdog-run", "mm-watchdog-stop",
         "mm-mkconfig.py", "mm-report.py", "mm-preflight.sh",
         "mm-release-manifest.py", "mm-release-install.sh",
     )),
     *("systemd/" + name for name in (
-        "mm-shadow@.service", "mm-real@.service", "mm-watchdog@.service",
+        "mm-real@.service", "mm-watchdog@.service",
         "mm-learner@.service",
     )),
 }
@@ -90,7 +90,7 @@ def verify(root, expected=None, machine=None, production=False):
     built_at = datetime.datetime.fromisoformat(data["built_at"].replace("Z", "+00:00"))
     if built_at.tzinfo is None:
         raise ValueError("release build timestamp must have an explicit UTC offset")
-    if data.get("schema") != "mm-release-v2":
+    if data.get("schema") != "mm-release-v3":
         raise ValueError("unknown release manifest schema")
     if production and data.get("source_clean") is not True:
         raise ValueError("production release requires a clean committed source tree")

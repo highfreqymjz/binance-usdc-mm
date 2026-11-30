@@ -45,8 +45,7 @@ struct Clearance {
 /// fills. An outstanding result and an accepted resting order have different laws.
 #[derive(Serialize, Deserialize)]
 struct RestingCut {
-    // Older checkpoints lack order lineage and cannot qualify residuals.
-    order_total_lots: Option<i64>,
+    order_total_lots: i64,
     quote: CommandQuote,
     spread: i64,
     price_ticks: i64,
@@ -76,7 +75,7 @@ impl RestingCut {
         queue.validate().ok()?;
         let age_ns = state.clock_ns.checked_sub(order.confirmed_resting_since_ns?)?;
         Some(Self {
-            order_total_lots: Some(order.remaining_lots.checked_add(order.filled_lots)?),
+            order_total_lots: order.remaining_lots.checked_add(order.filled_lots)?,
             quote: CommandQuote::from_ticks(order.side, order.price_ticks, order.remaining_lots, &touch).ok()?,
             spread: touch.spread_ticks(), price_ticks: order.price_ticks, queue, age_ns, position_lots: q / lot,
             opening_wealth_18: TerminalDisposalObservation::observed_wealth(state, true, state.official_mark.as_ref())?,
@@ -193,7 +192,7 @@ impl OrderLearning {
             path.resting = path.cash.and_then(|cash| RestingCut::capture(after, cash));
         }
         if path.partial_resting.is_none() && !path.censored
-            && path.resting.as_ref().is_some_and(|r| r.order_total_lots == Some(r.quote.remaining_lots))
+            && path.resting.as_ref().is_some_and(|r| r.order_total_lots == r.quote.remaining_lots)
             && after.execution.orders.values().any(|o| o.filled_lots > 0 && o.remaining_lots > 0) {
             path.partial_resting = path.cash.and_then(|cash| RestingCut::capture(after, cash));
         }
@@ -377,7 +376,7 @@ impl OrderLearning {
         let mut cells = BTreeMap::new();
         for (path, cut) in samples.iter().copied().chain(open).flat_map(|p|
             p.resting.iter().chain(&p.partial_resting).map(move |cut| (p, cut))) {
-            let Some(total) = cut.order_total_lots else { continue; };
+            let total = cut.order_total_lots;
             if cut.spread != touch.spread_ticks() || !lattice.contains(&cut.position_lots)
                 || cut.quote.remaining_lots > capacity {
                 continue;

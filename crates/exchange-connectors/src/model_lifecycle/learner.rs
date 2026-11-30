@@ -23,7 +23,7 @@ use mm_core::{
             MarketSupport, Model, Watermark,
         },
         reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
-        snapshot::{ControlSnapshot, OperatingEligibility, SNAPSHOT_SCHEMA_VERSION},
+        snapshot::{ControlSnapshot, SNAPSHOT_SCHEMA_VERSION},
     },
     joint::controller::fingerprint,
     risk::OperatingAuthorization,
@@ -432,7 +432,7 @@ pub(crate) fn retention_watermarks(
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v32", policy, binding))
+    fingerprint(&("control-learner-v34", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -440,7 +440,6 @@ pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
 }
 
 pub(super) fn restore_replay_request_readiness(state: &mut State, [live, configured]: [bool; 2]) {
-    state.restore_identity_watermarks();
     state.requests.budget.ready = live;
     Arc::make_mut(&mut state.config).requests.budget.ready = configured;
 }
@@ -2181,7 +2180,6 @@ struct OperatingWindows {
     capital_seconds: f64,
     last_clock_ns: Option<u64>,
     completed: Vec<CompletedWindow>,
-    missed_in_a_row: u32,
     /// Decayed second moment of the risk, request, and capital violations.
     signal_variance: [f64; 3],
     /// Windows in a row each constraint was violated while its multiplier
@@ -2347,11 +2345,6 @@ impl OperatingWindows {
             constraints.running_risk = values[0];
             constraints.resources[REQUESTS] = values[1];
             constraints.resources[CAPITAL_SECONDS] = values[2];
-            if profit_rate < authorization.minimum_profit_rate {
-                self.missed_in_a_row = self.missed_in_a_row.saturating_add(1);
-            } else {
-                self.missed_in_a_row = 0;
-            }
         }
         self.completed.push(CompletedWindow {
             start_ns: start,
@@ -2377,20 +2370,6 @@ impl OperatingWindows {
         self.quadratic_variation = 0.0;
         self.capital_seconds = 0.0;
         Ok(())
-    }
-    fn budget_valid(&self, authorization: &OperatingAuthorization) -> bool {
-        self.completed.iter().any(|w| w.sufficient)
-            && self.missed_in_a_row < authorization.maximum_missed_windows
-            && self.persistently_violated(authorization).next().is_none()
-    }
-
-    fn persistently_violated(
-        &self,
-        authorization: &OperatingAuthorization,
-    ) -> impl Iterator<Item = &'static str> {
-        let limit = authorization.maximum_missed_windows;
-        CONSTRAINTS.into_iter().zip(self.saturated_violations)
-            .filter_map(move |(name, windows)| (windows >= limit).then_some(name))
     }
 }
 
@@ -5107,7 +5086,7 @@ struct Status<'a> {
     latest_completed_window: Option<&'a CompletedWindow>,
     retained_first_arrival_coverage: Option<fill_learning::ArrivalCoverage>,
     constraints: Option<&'a OperatingConstraints>,
-    operating_constraints_persistently_violated: Vec<&'static str>,
+    consecutive_saturated_violations: std::collections::BTreeMap<&'static str, u32>,
     joint_fill_labels: u64,
     joint_fill_censored: u64,
     interrupted_fill_exposures: u64,
@@ -5473,18 +5452,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     chain_sha256: mm_core::journal::hex(hash),
                 };
                 if let Some(constraints) = current.constraints.clone() {
-                    let operating_risk_status = state.operating_risk_status(now_ns);
-                    let statistical_until =
-                        ControlSnapshot::statistical_valid_until(m, continuation, now_ns);
-                    let eligibility = OperatingEligibility {
-                        statistical_scope_valid: statistical_until.is_some(),
-                        operating_budget_valid: current.windows.budget_valid(authorization),
-                        model_risk_valid: operating_risk_status.refusal().is_none(),
-                        operating_risk_status,
-                        constraint_infeasible: false,
-                    };
-                    let evidence_until_ns = statistical_until
-                        .unwrap_or(m.expires_ns)
+                    let evidence_until_ns = m.expires_ns
                         .min(continuation.valid_until_ns)
                         .min(continuation.operating_end_ns);
                     let refresh_ns = ((authorization.review_seconds * 1e9).ceil() as u64).max(1);
@@ -5504,14 +5472,12 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                                             && previous.evidence_through.chain_sha256 != evidence_through.chain_sha256)
                                 })
                             || (now_ns > previous.published_at_ns
-                                && (previous.eligibility != eligibility
-                                    || previous.constraints != constraints
+                                && (previous.constraints != constraints
                                     || previous.valid_until_ns > evidence_until_ns
                                     || now_ns >= previous.published_at_ns.saturating_add(refresh_ns)))
                     });
                     if last_snapshot.is_some_and(|previous| {
                         previous.model_sha256 != *sha
-                            || previous.eligibility != eligibility
                             || previous.constraints != constraints
                             || !same_solve_inputs
                             || previous.authorization_sha256 != authorization_sha256
@@ -5589,7 +5555,6 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                                 inventory_decisions: inventory_decisions.into(),
                                 working_assessment,
                                 constraints,
-                                eligibility,
                             });
                         } else {
                             snapshot = None;
@@ -5609,7 +5574,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         }
                     }
                     if snapshot.is_some() {
-                        current.last_refusal = eligibility.refusal().map(str::to_owned);
+                        current.last_refusal = None;
                     } else if !m.evidence_covered_by(&evidence_through) {
                         current.last_refusal = Some("Unknown: the local operating evidence cut does not cover the model evidence".into());
                     }
@@ -5905,10 +5870,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 retained_first_arrival_coverage: current.windows.completed.last().map(|w|
                     current.fill_learning.arrival_coverage(w.start_ns, w.end_ns)),
                 constraints: current.constraints.as_ref(),
-                operating_constraints_persistently_violated: config.core.mandate.operating
-                    .as_ref()
-                    .map(|authorization| current.windows.persistently_violated(authorization).collect())
-                    .unwrap_or_default(),
+                consecutive_saturated_violations: CONSTRAINTS.into_iter()
+                    .zip(current.windows.saturated_violations).collect(),
                 joint_fill_labels: current.fill_learning.settled_labels,
                 joint_fill_censored: current.fill_learning.censored_labels,
                 interrupted_fill_exposures: current.fill_learning.interrupted_exposures,

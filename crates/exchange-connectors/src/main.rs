@@ -112,22 +112,6 @@ enum Mode {
         #[arg(long)]
         seconds: Option<u64>,
     },
-    /// No-send decision Shadow on public data or explicitly configured account evidence.
-    /// With an installed model and control snapshot it logs every decision,
-    /// otherwise it collects evidence.
-    Shadow {
-        /// Validate the exact service configuration and no-send boundary, then exit.
-        #[arg(long, conflicts_with_all = ["resume", "seconds"])]
-        validate_only: bool,
-        #[arg(long)]
-        config: PathBuf,
-        #[arg(long)]
-        resume: bool,
-        #[arg(long, value_enum, requires = "resume")]
-        tail_policy: Option<TailPolicy>,
-        #[arg(long)]
-        seconds: Option<u64>,
-    },
     /// Public discovery or authenticated read. Secrets come only from environment variables.
     Query {
         #[arg(value_enum)]
@@ -463,45 +447,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                 Err("learner requires a public learning policy".into())
             }
         }
-        Mode::Shadow {
-            validate_only,
-            config,
-            resume,
-            tail_policy,
-            seconds,
-        } => {
-            let mut config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if let Some(policy) = tail_policy {
-                config.wal_tail_policy = (*policy).into();
-            }
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("service CLI/config identity mismatch".into());
-            }
-            if *validate_only {
-                config.validate()?;
-                config.validate_shadow_fence()?;
-                return write_json(
-                    &mut std::io::stdout().lock(),
-                    &serde_json::json!({
-                        "validated": true,
-                        "config_sha256": exchange_connectors::watchdog::configuration_hash(&config)?,
-                        "instrument": config.binding.contract.identity.instrument,
-                        "model_lifecycle_configured": config.model_lifecycle.is_some(),
-                        "transport_enabled": false,
-                        "account_observation": config.account_observation.is_some(),
-                    }),
-                );
-            }
-            let report = exchange_connectors::daemon::run_shadow(
-                config,
-                *resume,
-                seconds.map(Duration::from_secs),
-            )?;
-            write_json(&mut std::io::stdout().lock(), &report)
-        }
         Mode::Status {
             socket: None,
             state_dir,
@@ -762,8 +707,8 @@ fn print_monitor_panel(status: &mm_core::status::Status) {
         status.model_sha256, status.model_epoch
     );
     println!(
-        "  Control        : sha256={:?}  valid_until_ns={:?}  eligibility={:?}",
-        status.control_sha256, status.control_valid_until_ns, status.control_eligibility
+        "  Control        : sha256={:?}  valid_until_ns={:?}",
+        status.control_sha256, status.control_valid_until_ns
     );
     println!("  Market         : degraded={:?}  trades={:?}", status.market_degraded, status.market_trades);
     println!("  Model fault    : {:?}", status.model_fault);

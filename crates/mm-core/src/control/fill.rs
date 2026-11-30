@@ -126,6 +126,10 @@ impl FillCellKey {
         Self::quantity_band_iter(maximum).collect()
     }
 
+    pub(super) fn quantity_band_count(maximum: i64) -> usize {
+        Self::quantity_band_iter(maximum).count()
+    }
+
     fn quantity_band_iter(maximum: i64) -> impl Iterator<Item = (i64, i64)> {
         std::iter::successors((maximum >= 0).then_some(0_i64), move |&lower| {
             if lower == 0 {
@@ -164,8 +168,7 @@ pub const NATIVE_TRADE_EVIDENCE_VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 pub struct FillCell {
     pub key: FillCellKey,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_trade_evidence_version: Option<u32>,
+    pub native_trade_evidence_version: u32,
     /// Shared structural service correction. Conditional price and Mark
     /// estimates are consumed only from a separately qualified local cell.
     pub shared_service: bool,
@@ -287,7 +290,7 @@ impl FillCell {
         self.first_scored_at.validate()?;
         self.scored_through.validate()?;
         let context = self.key.context;
-        if self.native_trade_evidence_version.is_some_and(|version| version != NATIVE_TRADE_EVIDENCE_VERSION)
+        if self.native_trade_evidence_version != NATIVE_TRADE_EVIDENCE_VERSION
             || self.key.arrival_band > ARRIVAL_BOUNDARIES_NS.len()
             || self.key.end_ns
                 <= self

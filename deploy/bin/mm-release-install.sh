@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Install and verify an immutable Linux release, then resume the read-only
-# Shadow instances after an authenticated switch.
+# Install and verify an immutable Linux release.
 # usage: mm-release-install.sh --release DIR [--prefix /opt/mm] [--switch]
 #          [--unit-dir /etc/systemd/system]
 set -euo pipefail
@@ -46,13 +45,13 @@ def require_stopped():
     if not Path('/run/systemd/system').is_dir():
         raise ValueError('activation requires a systemd host; install without --switch for staging')
     result = subprocess.run([
-        'systemctl', 'list-units', 'mm-real@*', 'mm-watchdog@*', 'mm-shadow@*', 'mm-learner@*',
+        'systemctl', 'list-units', 'mm-*@*.service',
         '--state=active,activating,reloading,deactivating', '--no-legend', '--plain', '--no-pager',
     ], check=True, capture_output=True, text=True)
     if result.stdout.strip():
         raise ValueError('stop/reconcile all mm units before switching: ' + result.stdout.strip())
     # A failed unit can still have processes after systemd times out stopping it.
-    unit_pattern = re.compile(r'mm-(real|watchdog|shadow|learner)@[^/]+\.service')
+    unit_pattern = re.compile(r'mm-[a-z-]+@[^/]+\.service')
     for process in Path('/proc').iterdir():
         if not process.name.isdecimal():
             continue
@@ -64,29 +63,6 @@ def require_stopped():
             for group in membership.split(':', 2)[-1].split('/'):
                 if unit_pattern.fullmatch(group):
                     raise ValueError(f'stop/reconcile {group} before switching, PID {process.name} remains')
-
-def enabled_instances(template):
-    prefix = template + '@'
-    # systemctl list-unit-files may omit enabled instances of a template.
-    # Both packaged templates install links under multi-user.target.wants.
-    wanted = units / 'multi-user.target.wants'
-    instances = set()
-    for link in wanted.glob(prefix + '*.service'):
-        if not link.is_symlink():
-            continue
-        instance = link.name[len(prefix):-len('.service')]
-        if instance and subprocess.run(
-            ['systemctl', 'is-enabled', '--quiet', link.name], check=False,
-        ).returncode == 0:
-            instances.add(instance)
-    return instances
-
-def start_instances(template, instances):
-    names = [f'{template}@{instance}.service' for instance in sorted(instances)]
-    if names:
-        subprocess.run(['systemctl', 'start', *names], check=True)
-        for name in names:
-            subprocess.run(['systemctl', 'is-active', '--quiet', name], check=True)
 
 try:
     if platform.system() != 'Linux':
@@ -155,9 +131,7 @@ try:
                     link.unlink()
             sync_dir(prefix)
             subprocess.run(['systemctl', 'daemon-reload'], check=True)
-            shadow = enabled_instances('mm-shadow')
-            start_instances('mm-shadow', shadow)
-            print(f'current -> releases/{identity} shadow_active={len(shadow)}')
+            print(f'current -> releases/{identity}')
 except (OSError, ValueError, subprocess.SubprocessError) as error:
     sys.exit(f'mm-release-install: {error}')
 finally:

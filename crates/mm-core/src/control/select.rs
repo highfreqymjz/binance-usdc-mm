@@ -484,7 +484,8 @@ fn fill_parameter_information(
     // weighted endpoint hypotheses. Probability enclosures remain visible in
     // the reported score interval and do not veto an authorized experiment.
     let estimate = bernoulli_information(low.midpoint(), high.midpoint())?;
-    let lower = (0.5 * separation.powi(2)).min(std::f64::consts::LN_2);
+    let lower = (0.5 * separation.powi(2)).next_down().max(0.0)
+        .min(std::f64::consts::LN_2);
     let upper = [low.lower, low.upper].into_iter()
         .flat_map(|first| [high.lower, high.upper].map(|second| bernoulli_information(first, second)))
         .collect::<Result<Vec<_>>>()?
@@ -493,7 +494,8 @@ fn fill_parameter_information(
         .ok_or("identification information enclosure has no endpoints")?
         .next_up()
         .min(std::f64::consts::LN_2)
-        .max(lower);
+        .max(lower)
+        .max(estimate);
     Ok((estimate, Interval::new(lower, upper)?))
 }
 
@@ -512,7 +514,7 @@ fn bernoulli_information(first: f64, second: f64) -> Result<f64> {
     };
     let information = 0.5 * relative_entropy(first) + 0.5 * relative_entropy(second);
     if information.is_finite() && information >= 0.0 {
-        Ok(information)
+        Ok(information.min(std::f64::consts::LN_2))
     } else {
         Err("invalid Bernoulli information calculation".into())
     }
@@ -967,56 +969,6 @@ pub(crate) fn inventory_reference_rows(
         }
     }
     Ok((waiting, alternatives))
-}
-
-/// Rebuild the selected actions with the original kernel for one independently
-/// qualified market domain. The witness covers market coordinates, fee terms,
-/// review timing and action applicability across the supplied source-time band.
-pub fn renewal_domain_rows(
-    inputs: &ControlInputs<'_>, model: &Model, continuation: &LocalContinuation,
-    policy: &super::inventory::InventoryPolicy,
-    domain_evidence_sha256: String, source_remaining: Interval,
-    review_end_ns: u64, deadline_seconds: Interval,
-    mut truncated_paths: Option<&mut kernel::TerminalCommandPathProducer<'_>>,
-    work: &mut dyn SolverWork,
-) -> Result<super::snapshot::RenewalDomainRows> {
-    if !super::model::is_sha256(&domain_evidence_sha256)
-        || model.market.parameters_sha256 != continuation.market_parameters_sha256
-        || model.expires_ns != continuation.operating_end_ns
-    {
-        return Err("Unknown: regional original review lacks applicable market evidence".into());
-    }
-    source_remaining.validate()?;
-    let selected = policy.states();
-    let first = selected.first().ok_or("regional review has an empty inventory policy")?;
-    let last = selected.last().ok_or("regional review has an empty inventory policy")?;
-    let lattice = first.lots..=last.lots;
-    work.charge(selected.len())?;
-    reserve_solver_items::<InventoryState>(work, selected.len())?;
-    let mark_support = model.support.mark_ticks_interval()?;
-    let mut review = None;
-    let mut states = Vec::with_capacity(selected.len());
-    for state in selected {
-        let waiting_capital = Interval::new(0.0, kernel::gross_capital_money(
-            inputs.contract, mark_support, 0, state.lots.unsigned_abs(),
-        )?)?;
-        let post = state.reference_action.as_ref().map(|quote| {
-            post_candidate(quote.side, quote.price_ticks, quote.lots, inputs.next_order_id, inputs.next_command_id)
-        });
-        let candidates = post.as_ref().map(|post| [post]);
-        let paths = if post.is_some() { truncated_paths.as_deref_mut() } else { None };
-        let (waiting, mut posts) = inventory_reference_rows(
-            inputs, model, continuation, &lattice, state.lots,
-            candidates.as_ref().map_or(&[], |candidate| candidate.as_slice()),
-            review_end_ns, deadline_seconds, source_remaining, paths,
-            waiting_capital, &state.disposal, None, post.is_none(), &mut review, work, None,
-        )?;
-        let rebuilt = if post.is_some() { posts.pop() } else { waiting };
-        states.push(rebuilt.ok_or_else(|| {
-            format!("Unknown: original review lacks the selected action at inventory {}", state.lots)
-        })?);
-    }
-    Ok(super::snapshot::RenewalDomainRows { domain_evidence_sha256, states })
 }
 
 /// Compare one-command steps toward the inventory target against keeping
@@ -1532,7 +1484,7 @@ pub(crate) fn follow_reference(
             }
             [_, ..] => {
                 let Some(transition) = transition else {
-                    if working_keep_applicable && control.eligibility.allows_economic_action() {
+                    if working_keep_applicable {
                         decision.omissions.push(("working-keep".into(),
                             "all legal working transitions were evaluated and none had positive advantage".into()));
                         return Ok(());
@@ -1607,7 +1559,7 @@ pub(crate) fn follow_reference(
                 capital_money: inputs.capital_money, requests: 0.0,
             };
             work.charge(1)?;
-            let rows = kernel::InventoryReviewKernel::new(&probe)?.fill_forecast_rows(&probe, &mut work)?;
+            let rows = kernel::InventoryReviewKernel::new(&probe, &mut work)?.fill_forecast_rows(&probe, &mut work)?;
             let forecasts = (0..probe.orders.len())
                 .map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
                 .collect::<Result<Vec<_>>>()?;
@@ -1726,7 +1678,7 @@ pub(crate) fn identify(
                 resting
             };
             if orders.is_empty() {
-                return Ok((0.0, 0, Vec::new()));
+                return Ok((0.0, Interval::point(0.0), 0, Vec::new()));
             }
             let probe = KernelInput {
                 now_ns: inputs.now_ns,
@@ -1749,17 +1701,29 @@ pub(crate) fn identify(
             };
             let review_kernel = match &mut shared_kernel {
                 Some(kernel) => kernel,
-                slot @ None => slot.insert(kernel::InventoryReviewKernel::new(&probe)?),
+                slot @ None => slot.insert(kernel::InventoryReviewKernel::new(&probe, &mut evaluation)?),
             };
-            let rows = review_kernel.fill_forecast_rows(&probe, &mut evaluation)?;
-            let (gain, gain_bounds, forecasts) = if is_post {
+            let (gain, gain_bounds) = if is_post {
                 let index = probe.orders.len() - 1;
                 let (estimate, bounds) = fill_parameter_information(review_kernel, &probe, index, &mut evaluation)?;
-                (estimate, bounds, vec![order_forecast(&probe, &rows, index)?.0])
+                (estimate, bounds)
             } else {
-                (0.0, Interval::point(0.0),
-                    (0..probe.orders.len()).map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
-                    .collect::<Result<Vec<_>>>()?)
+                (0.0, Interval::point(0.0))
+            };
+            let score = if reserve == 0 { gain } else { gain / reserve as f64 };
+            let rank = (reserve == 0, score);
+            let should_retain = !is_post
+                || (score > 0.0 && score.is_finite() && best.is_none_or(|current| rank > current));
+            if !should_retain {
+                return Ok((gain, gain_bounds, 0, Vec::new()));
+            }
+            let rows = review_kernel.fill_forecast_rows(&probe, &mut evaluation)?;
+            let forecasts = if is_post {
+                vec![order_forecast(&probe, &rows, probe.orders.len() - 1)?.0]
+            } else {
+                (0..probe.orders.len())
+                    .map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
+                    .collect::<Result<Vec<_>>>()?
             };
             Ok((gain, gain_bounds, rows.len(), forecasts))
         })();

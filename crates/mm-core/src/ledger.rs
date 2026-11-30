@@ -14,7 +14,7 @@ pub struct Trade {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_trade_id: Option<u64>,
     /// Managed order identified by the canonical fill evidence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_option")]
     pub managed_order_id: Option<u64>,
     pub side: i64,
     pub quantity: i64,
@@ -45,6 +45,14 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<i128>::deserialize(deserializer)
+}
+
+fn required_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
 }
 pub(crate) fn is_zero(v: &i128) -> bool {
     *v == 0

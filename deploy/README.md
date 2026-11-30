@@ -6,48 +6,21 @@
 
 本项目服务于单人维护、单交易对、双核服务器上的盈利型做市系统。每项复杂度都按三点判断：是否影响真实盈利能力，是否可能造成资金损失、重复下单或无法恢复真实仓位，是否影响模型依据真实数据持续自适应。三项均不受影响的功能应删除或合并。保留最小可靠的权威事实、未决义务、唯一账务入账、学习增量和恢复状态；优先消除重复持久化、重复归档认证、重复诊断、配置与入口。迁移必须先切换并核实实际消费者，不得削弱风险保护或未经授权开启真实交易。历史运行证据保持原样。
 
-本页为当前安装工具与操作接口说明，不是新的数学或授权合同。最终发布、账户 Shadow/Real 隔离、证据交接和验收以[最终设计](../docs/FINAL_SYSTEM_DESIGN.md) §11–13 为准；命令可运行不代表新模型已经实现。下文公共 Shadow 安装路径不具备真实账户资格。
+本页记录当前 Live 配置、发布和只读查询入口，不是新的数学或授权合同。最终发布、真实账户授权、证据交接和验收以[最终设计](../docs/FINAL_SYSTEM_DESIGN.md) §11–13 为准。
 
-## 每一版如何拿到反馈
+## 发布反馈
 
-1. 切换前写下本版要验证的一个现象及比较口径。例如，给定窗口内完成的决策次数，观察选出非基准动作的次数、Unknown 次数和拒绝次数及其占比。记录旧版 SHA、模型与控制快照身份、时间窗和样本数。
-2. 在干净的构建工作树复用上轮的工具链和输出目录。先并排安装可让现役服务继续运行。准备好切换时按下文停止并核账相关服务。使用已启用的 Shadow 实例名，在构建机执行以下命令。macOS 构建机在命令末尾附上下文列出的交叉编译参数。
+当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Learner 状态文件查看。部署前后的实际验证须按[数学验收](../docs/MATHEMATICAL_ACCEPTANCE.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。此工作树没有可执行的东京观察入口，源码或文档记录不能替代现场证据。
 
-```sh
-bash deploy/bin/mm-deploy.sh "$TARGET_HOST" "$BUILD_OUTPUT" \
-  --switch --check-shadow "$INSTANCE" --toolchain "$RUST_VERSION"
-```
+Learner 服务由 `mm-learner@` 单元管理，实际资源占用应在目标机核对对应 cgroup 的 `memory.current`、`memory.peak`、`memory.events` 与 WAL 消费水位。资源预算须依据目标机观测确定。
 
-3. 脚本核验远端发布身份，使用现有构建缓存、差量上传和不可变安装。切换后通过只读状态 socket 验证实例进程身份和启动阶段。稳态观测使用独立的观察窗口。SSH 用户需要读取该 socket 及其进程的 /proc 身份。脚本核对清单与 ELF 的 SHA-256，确认 socket 对端正在运行所选 ELF 并属于 Shadow 单元的 cgroup，在本地 BUILD_OUTPUT/checks/HOST/INSTANCE 下逐次保存 JSON。运行文件和工具链均相同时跳过重新安装，仍执行观察。未启用或已停止的实例需按正常流程启动。
-4. 先读 result、reason 和 first_sequence/last_sequence。水位停滞或输入不完整时查本次 Shadow journal。模型未就绪时查 `control.model_fault`、`control.model_unavailable`、`control.market_degraded`，以及 Learner 状态目录中的 `control-learner.json` 和实例目录中的 `model_lifecycle.json`。`control.control_sha256` 为 null 表示 Trader 尚未安装控制快照；`control.control_continuation_evidence_sha256` 标识当前局部续值，`control.control_eligibility` 记录统计适用域、经营预算与独立风险资格。`halt_reasons` 用于定位保护原因。observed_progress 要求同一运行进程的事实水位推进、观察窗口内无入口丢弃、末次盘口有效且模型可用；`--require-control` 另要求已安装当前有效的局部续值证据。公共 Shadow 缺少官方费率时，决策以 `decision_refused` 计数。安装成功后观察失败会返回非零，并保留已经采集的指标。安装器若在切换过程中失败，部署脚本仍尝试保存所选发布的观察报告，并保留安装错误状态。
-5. 读取同一状态发布窗口的 `metrics`：处理及丢弃的记录数、完成的决策数、选出非基准动作的决策数、Unknown 决策数、决策拒绝数、接收积压延迟采样，以及以完成决策为分母的 `chosen_ratio`、`unknown_ratio` 和以全部决策尝试为分母的 `refusal_ratio`。零分母显示为 JSON null。经营期利润率由 `operating-report` 按两处核账切面给出。报告按交易所标记统计 Maker 成交，合格 Maker 成交率仍待双边归因。用 `--compare` 传入同一实例、同一窗口长度和相同指标口径的上一份 JSON。用 `--require-decision` 要求窗口内至少完成一次决策。
-
-6. 报告的 `last_decision` 记录决策时的状态序号、时钟、复核期限、选择及原因、候选数、发送授权、命令数与识别单标记。`age_at_snapshot_ns` 和 `review_due_at_snapshot` 使用状态快照的单调时钟。有界日志的 `decision_taken` 记录模型与切面身份、所选动作的价值与分数、基准分数，以及评价和遗漏的候选数。`decision_refused` 记录拒绝原因。诊断载荷超限时标记 `diagnostic_oversize`。若 `metrics.runlog_dropped_records` 大于零，用 `metrics.decisions` 读取完成的决策总数。
-7. 在构建机对比两次部署保存的 JSON。先读两轮各自的观察结果和失败原因，再看入口丢弃、每秒决策数、三项比例的差值及两轮的模型/快照身份。两次报告须属于同一实例、同一观察窗口长度和同一指标口径。一轮在采集指标前失败时仍可对照两轮结论，无法计算的差值显示为 `null`。
-
-```sh
-python3 -I deploy/bin/mm-check-shadow.py --compare-reports "$PREVIOUS_REPORT" "$CURRENT_REPORT"
-# 在构建机执行，实例名按实际值替换。目标机无需源码 checkout。
-ssh "$TARGET_HOST" 'python3 -I - binance-BTCUSDC --seconds 60' < deploy/bin/mm-check-shadow.py
-# 在目标机查看对应时间窗；替换实例和开始时间。
-journalctl -u "mm-shadow@${INSTANCE}" -u "mm-learner@${INSTANCE}" --since "$START_TIME"
-```
-
-公共 Shadow 首装使用 `mm-mkconfig.py --policy` 指定经营和资源策略，`--out` 指定空实例目录。策略的顶层字段为 `deployment`、`account`、`account_policy`、`exit_reserve_numerator`、`exit_reserve_denominator`、`money_decimals`、`core` 和 `runtime`。`core` 提供经营授权、请求预算和安全策略，`runtime` 提供进程与存储预算。WebSocket 使用经营方显式声明的本地限流窗。公共 Shadow 可在 `core.mandate.operating` 给出经营授权（最终设计 §7.2、§9、§14.1）：利润率底线 `minimum_profit_rate`、运行风险率上限、请求率上限、资本占用上限、损失触及概率上限 `maximum_loss_touch_probability`、各约束影子价格步长与初始约束影子价格、证据窗口长度与最少成交数、复核时长和允许连续未达底线的窗口数。约束影子价格更新为尺度归一化反馈（§9）：另给出各约束影子价格上限 `*_multiplier_cap`、单窗口最大步长 `maximum_multiplier_step` 和信号噪声下界 `signal_noise_floor`，初始约束影子价格不得超过上限。利润率用结算币/秒，运行风险率用结算币²/秒，请求率用次数/秒，资本占用用结算币。配置量按这些物理单位解释，不随 `money_decimals` 换算。缺少 `operating` 时 Learner 只发布模型，Trader 只能保护和识别。模型生命周期与公共学习合同由首装程序生成。Shadow 评价终点为首装后 24 小时，仅用于无发送的有限期计算。规则刷新保留合同、时间原点和已有评价终点，并校验结算与数量精度。控制快照的续值证据与当前限制见[配置及证据](../docs/CONFIG_AND_EVIDENCE_TRUTH.md)。
-
-生成器通过同目录下的 `exchange-connectors query instruments` 获取实际交易规则和 REST 请求窗，记录响应 SHA-256，再用 `shadow --validate-only` 校验临时配置。校验通过后才原子发布。公共手续费为 null，保证金档位为空；涉及账户保证金的计算需要真实档位。已有实例在核对 WAL 绑定后使用 `--replace`。源码目录运行时可用 `--bin` 指定二进制。
-
-2 vCPU、约 1.9 GiB 主机的 Learner 单元初始预算为 `MemoryHigh=512M`、`MemoryMax=600M`，包含其子进程。部署后用 `systemctl show mm-learner@实例名 -p MemoryCurrent -p MemoryHigh -p MemoryMax -p ControlGroup` 核对实际生效值。在相应 cgroup 的 `memory.events` 中检查 high、max 和 oom_kill 的增量，同时确认 Learner 消费水位仍在推进。预算调整依据目标机实测。
-
-实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT`。公共 Shadow 不配置交易密钥。Live 账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`。执行与 watchdog 服务要求在实例环境文件中显式设置 `ENVIRONMENT=live`。单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
+实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT=live`。Live 账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`。执行与 watchdog 服务要求单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
 
 复用同一个目标、工具链和 `--target-dir` 保存已编译依赖。正式构建使用 Cargo `--release`，打包保留 ELF 的行号信息，核验 ABI 后计算最终 SHA。构建秒数和发布二进制字节数记录在 `build-provenance.json`。
 
-启动或停止 Live Shadow 时使用 `systemctl start/stop mm-shadow@实例名`。Live Execution 使用 `mm-real@` 单元模板、独立启动授权和对应的 `mm-watchdog@` 实例，并拉起同实例的 Learner，停止或重启主单元时联动 Learner。Learner 保留独立的用户、写目录、网络隔离和内存限制。
+Live Execution 使用 `mm-real@` 单元模板、独立启动授权和对应的 `mm-watchdog@` 实例，并拉起同实例的 Learner，停止或重启主单元时联动 Learner。Learner 保留独立的用户、写目录、网络隔离和内存限制。
 
-最终发布包含单写者 Trader、无发送权限的 Learner、独立 watchdog，以及真实查询与只读监控入口。安装器须核验构建 SHA、清单、目标 Linux ABI、配置权限、磁盘空间和服务账户。模型由持续运行的 Learner 实时预热、校准并发布；回放、诊断冻结及离线复算工具不在部署包中。`learner` 进程内运行两个工作器：公共市场 Learner 在检查点提交后写入 `public-committed.json`；控制 Learner 读取该现任候选和 从已提交 Core WAL 派生的自身订单学习事件，校准执行律、按证据窗口更新约束影子价格，核对局部续值与处置包络是否覆盖当前经营切面，并在 `learner_directory/control-publication.json` 原子发布模型及适用的 `ControlSnapshot`，状态写在 `control-learner.json`（WAL 水位、市场样本数、执行成交与延迟样本数、已完成证据窗口数、当前乘子、已发布身份和最近拒绝原因）。Trader 每个生命周期 tick 读取发布：模型须绑定当前合同指纹和授权终点 T，快照须绑定已安装模型和授权指纹，安装为 Core 事件 `InstallModel`/`InstallControl` 持久化，实例目录 `model_lifecycle.json` 记录阶段（bootstrapping / warming / active / degraded / recovering）、安装次数、重形成记忆次数和拒绝原因。快照过期或失效时 Trader 继续保护与核账，不用过期快照新增风险。Trader 和 Learner 使用同一版二进制切换，共用 `mm` 组读取发布文件和留存确认 `retention-v3.json`。上线和升级证据见[运行手册](../docs/OPERATIONS.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
-
-Shadow 使用独立实例目录，关闭命令传输并清除交易密钥。Real 独立核对授权文件的配置/二进制 SHA、账户、标的、期限和处置范围。授权文件位于 /etc/mm/<instance>.authorization.json，禁止组或其他用户写入。切换发布前先撤险、核账、确认残仓交接并停止旧服务。Trader 和 Learner 分配独立资源与权限，确认 Learner OOM 后 Trader 继续处理事实与保护。启动先恢复有效参数、统计、水位和待成熟真实订单标签，再对缺失或失效部分进行实时预热；模型就绪由证据与动作资格判定，而非固定时长。
+最终发布包含单写者 Trader、无发送权限的 Learner、独立 watchdog，以及真实查询与只读监控入口。安装器须核验构建 SHA、清单、目标 Linux ABI、配置权限、磁盘空间和服务账户。模型由持续运行的 Learner 实时预热、校准并发布；回放、诊断冻结及离线复算工具不在部署包中。`learner` 进程内运行两个工作器：公共市场 Learner 在检查点提交后写入 `public-committed.json`；控制 Learner 读取该现任候选和从已提交 Core WAL 派生的自身订单学习事件，校准执行律、按证据窗口更新约束影子价格，核对局部续值与处置包络是否覆盖当前经营切面，并在 `learner_directory/control-publication.json` 原子发布模型及适用的 `ControlSnapshot`，状态写在 `control-learner.json`（WAL 水位、市场样本数、执行成交与延迟样本数、已完成证据窗口数、当前乘子、已发布身份和最近拒绝原因）。Trader 每个生命周期 tick 读取发布：模型须绑定当前合同指纹和授权终点 T，快照须绑定已安装模型和授权指纹，安装为 Core 事件 `InstallModel`/`InstallControl` 持久化，实例目录 `model_lifecycle.json` 记录阶段（bootstrapping / warming / active / degraded / recovering）、安装次数、重形成记忆次数和拒绝原因。快照过期或失效时 Trader 继续保护与核账，不用过期快照新增风险。Trader 和 Learner 使用同一版二进制切换，共用 `mm` 组读取发布文件和留存确认 `retention-v3.json`。上线和升级证据见[运行手册](../docs/OPERATIONS.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
 
 ## 当前发布脚本与授权文件
 
@@ -59,11 +32,11 @@ bash deploy/bin/mm-deploy.sh "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_V
 
 脚本从目标机读取当前发布清单，核验摘要后比较源码提交。工作树须干净。仅文档变化时，构建、上传和安装均跳过。有运行文件变化时，默认将验证后的代码包并排安装，当前服务继续使用原版本。交叉编译时，在同一命令后追加下文的目标和 glibc 参数。
 
-若本次安装需要同时激活，先完成旧发送者隔离、未决命令核账并停止相关服务，然后将 `--switch` 放在输出目录与 `--toolchain` 之间。安装器复核服务状态及单元 cgroup 的残留进程。停止超时时，从 journal 的 shutdown 阶段记录定位主循环、行情 worker、Core 提交或检查点处理，再核清实际进程和状态目录归属。安装器执行 daemon-reload，先启动已启用的 Shadow 实例，再启动与这些实例同名且已启用的 Learner，并逐个核对 active。自动生命周期实例应启用同名 Shadow 和 Learner 单元。若已经并排安装，直接通过安装器切换到已核验的版本目录即可。
+若本次安装需要同时激活，先完成旧发送者隔离、未决命令核账并停止相关服务，然后将 `--switch` 放在输出目录与 `--toolchain` 之间。安装器复核服务状态及单元 cgroup 的残留进程。停止超时时，从 journal 的 shutdown 阶段记录定位主循环、行情 worker、Core 提交或检查点处理，再核清实际进程和状态目录归属。安装器切换当前发布并执行 daemon-reload。Real 实例启动前须取得绑定该发布和配置的启动许可。若已经并排安装，直接通过安装器切换到已核验的版本目录即可。
 
 代码包不携带模型。模型就绪由实时 Learner 发布的版本及 Trader 对当前域的核验确定。
 
-目标机可运行发布包内的 `mm-preflight.sh --required-free-gb N` 核对时钟、磁盘余量、文件描述符、运行时启动及服务用户写入状态目录的能力。`N` 为按检查点写入和消费者积压测量确定的可用空间预算，单位 GiB。持续吞吐、提交延迟和积压在真实 Shadow 验收窗口测量。
+目标机可运行发布包内的 `mm-preflight.sh --required-free-gb N` 核对时钟、磁盘余量、文件描述符、运行时启动及服务用户写入状态目录的能力。`N` 为按检查点写入和消费者积压测量确定的可用空间预算，单位 GiB。持续吞吐、提交延迟和积压在目标机的连续运行窗口测量。
 
 ### 当前版本的不可变发布
 
@@ -89,7 +62,7 @@ deploy/bin/mm-release-build.sh --out /absolute/build-output --toolchain VERSION 
 
 `2.39` 仅是已审计 Ubuntu 24.04 主机的实际 glibc；其他主机须先只读核验，不能把它作为通用默认值。脚本使用 `--locked --offline`，依赖必须已按 Cargo.lock 缓存。构建拒绝未提交或未跟踪源码，构建结束再次核对提交和工作树。`target_triple` 保持标准 Rust triple；Zig 的 glibc 后缀单独记录在 `build-provenance.json`，连同 host、Zig/cargo-zigbuild 版本一起被 manifest 覆盖。`abi.json` 从发布副本中的唯一 ELF 读取 SHA、CPU、动态加载器、全部共享依赖及版本要求，并拒绝超过声明 glibc 上限的符号。
 
-v2 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录。安装器在锁内核验清单 SHA、文件摘要、可执行权限与 ELF 架构，复核临时副本后原子发布。切换前必须停止相关服务。目标主机依赖、持久状态恢复和 Shadow 决策须在目标机分别验证。
+v3 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录。安装器在锁内核验清单 SHA、文件摘要、可执行权限与 ELF 架构，复核临时副本后原子发布。切换前必须停止相关服务。目标主机依赖、持久状态恢复和实盘决策须在目标机分别验证。
 
 ### Execution 启动授权文件
 
@@ -101,7 +74,7 @@ v2 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录�
 - `account_product_access_confirmed` 必须为布尔值 true，由批准者核对账户、所在地及产品准入后填写。
 - `scope`: 对象，且仅包含 `venue`、`environment`、`symbol`、`account`、`exit_policy`，全部与环境及配置一致。
 
-Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.disposal_cutoff_ns` 明确终端评价截止 `T_g`，两者为绝对纳秒且 `T ≤ T_g`。终端评价在截止切面保留剩余义务，实际保护发送继续按独立权限和请求时限执行。完整配置哈希绑定这两个时点、资本、损失、方向与退出政策。账户费率和权限由当前账户证据核验。Execution 不自动重启。Shadow 与 Learner 单元清除 Live API 凭证。
+Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.disposal_cutoff_ns` 明确终端评价截止 `T_g`，两者为绝对纳秒且 `T ≤ T_g`。终端评价在截止切面保留剩余义务，实际保护发送继续按独立权限和请求时限执行。完整配置哈希绑定这两个时点、资本、损失、方向与退出政策。账户费率和权限由当前账户证据核验。Execution 不自动重启。Learner 单元清除 Live API 凭证。
 
 ## 只读状态查询
 
@@ -111,7 +84,7 @@ Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.
 
 ### 单次状态查询
 
-单次查询，连接实例的只读状态 Socket（`<instance>/status.sock`），打印核心状态快照并立即退出。查看器**只能读**，不获得任何控制权限；Shadow 仅开放 status.sock，不开放 control.sock。
+单次查询，连接实例的只读状态 Socket（`<instance>/status.sock`），打印核心状态快照并立即退出。查看器**只能读**，不获得任何控制权限。
 
 ```sh
 /opt/mm/current/bin/exchange-connectors \
@@ -165,9 +138,9 @@ Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.
 | Critical | 未知活动订单且失去核账能力、WAL 不可持久化、独立保护不可用 | 立刻冻结新风险，执行合法保护 |
 | High | 私有源断裂、账户费率失效、重启后状态未核对 | 阻止相关风险动作并通知 |
 | Warning | 尾延迟持续恶化、CPU Burst 额度不足、存储保留时间趋近下限、事故诊断不完整（`incident_diagnostics`） | 提前告警，安排处理 |
-| Info | 发布完成、Shadow 正常启动 | 不主动刷屏，状态查询可见 |
+| Info | 发布完成、Real 正常启动 | 不主动刷屏，状态查询可见 |
 
-决策 Unknown 本身不是故障：区间无法给出相对基准的可证排序时保留 Keep。Shadow 在公共覆盖缺口后出现 `ModelUnavailable` 并在缺少适用的绝对记忆上界时拒绝模型决策是符合预期的状态；但 Real 持有未决订单且保护机制无法正常运行，必须按风险处理。
+决策 Unknown 本身不是故障：区间无法给出相对基准的可证排序时保留 Keep。Trader 在公共覆盖缺口后出现 `ModelUnavailable` 并在缺少适用的绝对记忆上界时拒绝模型决策是符合预期的状态；但 Real 持有未决订单且保护机制无法正常运行，必须按风险处理。
 
 [状态恢复与到期处置](../docs/OPERATIONS.md)
 
@@ -185,7 +158,7 @@ Trader 与 Learner 全程并行，后者不持有交易发送权限。监控须�
 
 目标机记录突发及持续输入率、峰值积压、最老未消费事实龄期、WAL 提交与保护发送尾延迟、积压回落时间以及长期 RSS 和磁盘占用。背压下先限速 Learner 和后台任务、完整消费有效事实。增险 Attempt 等待 Core WAL 异步持久回执并在发送前复验。纯撤单复用已持久化的准备记录，减仓保留发送前持久化。预持久化保护计划复用与过载合并仍待接通。同基础资产参考市场特征的前瞻消融与资源占用待目标机取证。
 
-每次 Shadow 绑定干净源码 SHA、二进制与配置摘要、模型与控制快照身份、启动和结束水位。按同一连续窗口记录输入及消费速率、积压趋势、CPU/steal、RSS、磁盘、端到端延迟分位数、完成决策数及选出动作/Unknown/拒绝的比例、快照资格四项、Learner 发布耗时与发布年龄。核对发送计数为零。另行记录重启后安装的模型与快照、未决命令与学习水位。当前发布分支的东京持续运行、重启恢复和真实账户证据分别按冻结的运行身份登记，状态见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。现场证据按 [#238](https://github.com/highfreqymjz/binance-usdc-mm/issues/238) 跟踪，联合核代码进度见 [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96)。历史吞吐与当前未验收项见[实现状态](../docs/IMPLEMENTATION_STATUS.md#issue-跟踪)。
+东京 Shadow 运行和新版本现场指标没有当前可执行的部署观察入口。保留的历史证据与当前版本的源码状态分开记录；目标机持续运行、重启恢复和真实账户证据均为 `NotVerified`，见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。联合核代码进度见 [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96)。历史吞吐与当前未验收项见[实现状态](../docs/IMPLEMENTATION_STATUS.md#issue-跟踪)。
 
 
 ### Live 实例配置

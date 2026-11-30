@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize one shadow run directory; optionally pack the result bundle.
+"""Summarize one Real run directory; optionally pack the result bundle.
 
 usage: mm-report.py RUN_DIR [--out DIR] [--pack]
 
@@ -23,9 +23,7 @@ import sys
 import tarfile
 import time
 
-# Halts every public shadow latches: nothing has been reconciled (there is
-# no account), and the stop itself.
-EXPECTED_HALTS = {"reconciliation_required", "shutdown_requested"}
+EXPECTED_HALTS = {"shutdown_requested"}
 OVERLOADS = {"reconnect_ingress_overload", "private_ingress_overload", "halt_public_ingress_overload"}
 
 
@@ -142,7 +140,6 @@ def runtime_summary(run, status, last_report, events):
         "control_valid_until_ns": status.get("control_valid_until_ns"),
         "control_continuation_evidence_sha256": status.get("control_continuation_evidence_sha256"),
         "phase": status.get("phase"),
-        "control_eligibility": status.get("control_eligibility"),
         "control_constraints": status.get("control_constraints"),
         "last_decision": status.get("last_decision"),
         "semantic": status.get("semantic"),
@@ -152,13 +149,6 @@ def runtime_summary(run, status, last_report, events):
         "peak_rss_bytes": report.get("peak_rss_bytes"),
         "maximum_ingress_lag_ns": report.get("maximum_ingress_lag_ns"),
         "shed_records": report.get("shed_records"),
-        "decision_shadow_no_send": report.get("decision_shadow_no_send"),
-        "send_fill_zero": (
-            rates["windows"] > 0
-            and report.get("decision_shadow_no_send") is True
-            and rates["sends"] == 0
-            and rates["fills"] == 0
-        ),
         "status_file": os.path.join(run, "status.json"),
         "status_available": bool(status),
     }
@@ -325,13 +315,6 @@ def verdict(s):
     runtime = s.get("runtime") or {}
     if not runtime.get("status_available"):
         reasons.append("status.json unavailable")
-    # A public Shadow has no official fee schedule: its Learner publishes the
-    # model but refuses to solve a snapshot. Only an account-bound run lacks one.
-    if (runtime.get("status_available") and runtime.get("control_sha256") is None
-            and (s["run"].get("execution") or s["run"].get("account_observation"))):
-        reasons.append("no control snapshot installed at the last status")
-    if not runtime.get("send_fill_zero"):
-        reasons.append("Send=0/Fill=0 Shadow evidence incomplete")
     return {"status": "attention" if reasons else "healthy", "reasons": reasons}
 
 
@@ -375,7 +358,6 @@ def markdown(s):
               "| control_valid_until_ns | %s |" % runtime.get("control_valid_until_ns"),
               "| control_continuation_evidence_sha256 | %s |" % runtime.get("control_continuation_evidence_sha256"),
               "| phase | %s |" % runtime.get("phase"),
-              "| control_eligibility | %s |" % json.dumps(runtime.get("control_eligibility"), ensure_ascii=False),
               "| control_constraints | %s |" % json.dumps(runtime.get("control_constraints"), ensure_ascii=False),
               "| last_decision | %s |" % json.dumps(runtime.get("last_decision"), ensure_ascii=False),
               "| semantic | %s |" % runtime.get("semantic"),
@@ -388,8 +370,6 @@ def markdown(s):
               "| ingress batch | %s |" % json.dumps(runtime.get("ingress_batch", {}), ensure_ascii=False),
               "| Send | %s |" % rates.get("sends", 0),
               "| Fill | %s |" % rates.get("fills", 0),
-              "| Send=0 且 Fill=0 | %s |" % runtime.get("send_fill_zero"),
-              "| Shadow no-send 标记 | %s |" % runtime.get("decision_shadow_no_send"),
               "| Peak RSS bytes | %s |" % runtime.get("peak_rss_bytes"),
               "| maximum ingress lag ns | %s |" % runtime.get("maximum_ingress_lag_ns"),
               "| shed_records | %s |" % runtime.get("shed_records")]
@@ -442,8 +422,7 @@ def main(argv=None):
     s = {
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "run": dict(ident, directory=run, private=config.get("private"),
-                    execution=config.get("execution") is not None,
-                    account_observation=config.get("account_observation") is not None),
+                    execution=config.get("execution") is not None),
         "runlog": runlog_summary(runlog_dir, runlog_events),
         "storage": storage(run, config),
         "runtime": runtime_summary(run, status, last_report, runlog_events[1]),

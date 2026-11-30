@@ -126,8 +126,7 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
         return StatusSemantic::FeedsHealthy;
     }
     let mut safety = state.safety.clone();
-    let execution_ok = record.send_authorized
-        && state.position_confirmed
+    let execution_ok = state.position_confirmed
         && state.system_health.as_ref().is_some_and(|health| {
             [&health.private, &health.account]
                 .into_iter()
@@ -148,21 +147,21 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
                 .is_ok())
         && safety.tick(now_ns / 1_000_000).is_ok()
         && safety.healthy(state.config.contract.identity.rules_version)
-        && safety.armed()
-        && safety.check_budget(&state.config.mandate).is_ok();
+        && safety.armed();
     if !execution_ok {
         return StatusSemantic::ModelSupported;
     }
     if !record.decision.identification
+        && state.config.mandate.operating.as_ref().is_some_and(|authorization| {
+            authorization.maximum_loss_touch_probability.is_none()
+        })
         && state.model.as_ref().is_some_and(|model| {
             model.execution.qualified_at(now_ns)
                 && model.execution.qualification.as_ref().is_some_and(|proof| proof.current_command_evidence())
         })
-        && state
-        .control
-        .as_ref()
-        .is_some_and(|control| control.eligibility.allows_economic_action())
-        && state.operating_risk_status(now_ns).refusal().is_none()
+        && record.certificate.as_ref().is_some_and(|certificate| {
+            certificate.risk_increasing && now_ns < certificate.expires_ns
+        })
         && state.halted.is_empty()
     {
         StatusSemantic::SafeToAddRisk
@@ -181,7 +180,6 @@ pub struct DecisionSummary {
     pub chosen: Option<String>,
     pub candidates: usize,
     pub omissions: usize,
-    pub send_authorized: bool,
     pub prepared_commands: usize,
     pub identification: bool,
     pub economic_qualification: crate::control::select::EconomicQualification,
@@ -225,7 +223,6 @@ pub struct Status {
     pub control_sha256: Option<String>,
     pub control_valid_until_ns: Option<u64>,
     pub control_continuation_evidence_sha256: Option<String>,
-    pub control_eligibility: Option<crate::control::snapshot::OperatingEligibility>,
     pub control_constraints: Option<crate::control::reward::OperatingConstraints>,
     pub authority_faults: std::collections::BTreeMap<String, String>,
     pub authority_sources: std::collections::BTreeMap<String, crate::input::AuthorityObservation>,
@@ -258,13 +255,10 @@ pub struct Status {
     pub reserved_experiment: i128,
     #[serde(default)]
     pub identification_intervals_open: usize,
-    #[serde(default)]
-    pub identification_attribution_pending: bool,
     /// Current marked exit cost for the open interval, in product atoms.
     /// Unavailable when the mark or fee schedule is stale.
     #[serde(default)]
     pub identification_exit_reserve: Option<i128>,
-    pub last_identification_comparison: Option<crate::safety::IdentificationComparison>,
     pub recovery_issues: Vec<String>,
     pub halt_reasons: Vec<String>,
     pub last_decision: Option<DecisionSummary>,
@@ -311,7 +305,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                     .map(|evaluated| evaluated.candidate.label.clone()),
                 candidates: record.decision.candidate_count(),
                 omissions: record.decision.omitted_count(),
-                send_authorized: record.send_authorized,
                 prepared_commands: record.plan.commands.len(),
                 economic_qualification: record.decision.economic_qualification,
                 learner_refresh_requested: record.decision.requests_learner_refresh(),
@@ -355,7 +348,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         control_continuation_evidence_sha256: state.control.as_ref()
             .filter(|control| control.covers(now_ns))
             .map(|control| control.continuation.evidence_sha256.clone()),
-        control_eligibility: state.control.as_ref().map(|control| control.eligibility),
         control_constraints: state.control.as_ref().map(|control| control.constraints.clone()),
         authority_faults: state.authority_faults.clone(),
         authority_sources: state.authority_sources.clone(),
@@ -418,10 +410,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         reserved_experiment: safety.reservations.values().try_fold(0_i128, |sum, reservation|
             sum.checked_add(reservation.experiment).ok_or("experiment reserve total overflow"))?,
         identification_intervals_open: usize::from(!safety.identification_cycles.is_empty()),
-        identification_attribution_pending: safety.interval_accounting && !safety.identification_cycles.is_empty()
-            && safety.identification_start_wealth_18.is_none(),
         identification_exit_reserve: state.identification_exit_reserve(now_ns),
-        last_identification_comparison: safety.last_identification_comparison.clone(),
         recovery_issues: state.recovery.as_ref().map_or_else(
             || vec!["reconciliation_required".into()],
             |r| r.issues.clone(),

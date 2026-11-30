@@ -31,16 +31,12 @@ pub struct Session {
     /// The lifecycle's protection policy for the installed model.
     model: Option<ModelConfig>,
     /// Set only by the dedicated daemon entry point, never by service JSON.
-    decision_shadow: bool,
     /// The daemon reviews economics after its ordered ingress batch drains.
     defer_economic_review: bool,
     pending_review_source: Option<String>,
-    account_observation: bool,
     /// Decision notes drained by the daemon into the run log.
     decision_notes: RefCell<Vec<DecisionNote>>,
-    diagnostic_cut: std::cell::Cell<Option<(u64, u64)>>,
     economic_blocker: RefCell<Option<String>>,
-    request_diagnostic_counts: std::cell::Cell<RequestDiagnosticCounts>,
     /// Decisions evaluated, those that chose a candidate, those that ended
     /// Unknown, and evaluations refused before a record was committed.
     decisions: std::cell::Cell<u64>,
@@ -74,32 +70,6 @@ pub struct DecisionNote {
     pub elapsed_ns: u64,
     pub record: Option<DecisionRecord>,
     pub refusal: Option<String>,
-    pub request_diagnostic: Option<RequestDiagnostic>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct RequestDiagnostic {
-    pub proposals: Vec<RequestDiagnosticProposal>,
-    pub proposal_refusal: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct RequestDiagnosticProposal {
-    pub command_id: u64,
-    pub request: Option<crate::execution::WireRequest>,
-    pub admission_refusal: Option<String>,
-    pub encoding_refusal: Option<String>,
-    /// None means the committed private account cannot establish funding.
-    pub funding_refused: Option<bool>,
-    pub funding_unknown_reason: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct RequestDiagnosticCounts {
-    pub encoded_requests: u64,
-    pub funding_refusals: u64,
-    pub proposal_refusals: u64,
-    pub encoding_refusals: u64,
 }
 
 pub(crate) struct LearningReceipt<'a> {
@@ -295,14 +265,10 @@ impl Session {
             market,
             last_managed_trade_ms: None,
             model: None,
-            decision_shadow: false,
             defer_economic_review: false,
             pending_review_source: None,
-            account_observation: false,
             decision_notes: RefCell::new(Vec::new()),
-            diagnostic_cut: std::cell::Cell::new(None),
             economic_blocker: RefCell::new(None),
-            request_diagnostic_counts: std::cell::Cell::new(RequestDiagnosticCounts::default()),
             decisions: std::cell::Cell::new(0),
             economic_candidates: std::cell::Cell::new(0),
             decisions_chosen: std::cell::Cell::new(0),
@@ -313,14 +279,6 @@ impl Session {
             clear_watchdog_halt_on_reconcile: false,
             fee_schedule_expired: None,
         })
-    }
-    fn public_shadow(&self) -> bool {
-        self.decision_shadow && !self.account_observation
-    }
-
-    pub(crate) fn configure_shadow(&mut self, decision_shadow: bool, account_observation: bool) {
-        self.decision_shadow = decision_shadow;
-        self.account_observation = account_observation;
     }
     pub(crate) fn defer_economic_review(&mut self) {
         self.defer_economic_review = true;
@@ -336,10 +294,6 @@ impl Session {
             self.decisions_unknown.get(),
             self.decision_refusals.get(),
         )
-    }
-
-    pub fn request_diagnostic_counts(&self) -> RequestDiagnosticCounts {
-        self.request_diagnostic_counts.get()
     }
 
     /// Live nonbaseline economic candidates evaluated by Trader this session.
@@ -441,7 +395,6 @@ impl Session {
             elapsed_ns: 0,
             record: None,
             refusal: Some(message),
-            request_diagnostic: None,
         });
     }
 
@@ -455,51 +408,6 @@ impl Session {
         now_ns: u64,
         evaluate_economics: bool,
     ) -> Result<()> {
-        if self.decision_shadow && evaluate_economics {
-            let state = engine.state();
-            let cut = (state.book.epoch, state.book.sequence);
-            if self.diagnostic_cut.get() != Some(cut) {
-                self.diagnostic_cut.set(Some(cut));
-                let started = std::time::Instant::now();
-                let diagnostic = match state.diagnostic_posts(now_ns) {
-                    Ok(proposals) => {
-                        let mut diagnostic = RequestDiagnostic {
-                            proposals: Vec::with_capacity(proposals.len()),
-                            proposal_refusal: None,
-                        };
-                        for (command, refusal, funding_refused) in proposals {
-                            let (funding_refused, funding_unknown_reason) = match funding_refused {
-                                Ok(refused) => (Some(refused), None),
-                                Err(reason) => (None, Some(reason)),
-                            };
-                            let (request, encoding_refusal) = match crate::execution::preview(&self.binding, state, &command) {
-                                Ok(request) => (Some(request), None),
-                                Err(reason) => (None, Some(reason)),
-                            };
-                            diagnostic.proposals.push(RequestDiagnosticProposal {
-                                command_id: command.id, request, encoding_refusal,
-                                admission_refusal: refusal, funding_refused, funding_unknown_reason,
-                            });
-                        }
-                        diagnostic
-                    }
-                    Err(reason) => RequestDiagnostic {
-                        proposals: Vec::new(), proposal_refusal: Some(reason),
-                    },
-                };
-                let mut counts = self.request_diagnostic_counts.get();
-                counts.encoded_requests += diagnostic.proposals.iter().filter(|proposal| proposal.request.is_some()).count() as u64;
-                counts.funding_refusals += diagnostic.proposals.iter().filter(|proposal| proposal.funding_refused == Some(true)).count() as u64;
-                counts.proposal_refusals += u64::from(diagnostic.proposal_refusal.is_some());
-                counts.encoding_refusals += diagnostic.proposals.iter().filter(|proposal| proposal.encoding_refusal.is_some()).count() as u64;
-                self.request_diagnostic_counts.set(counts);
-                self.decision_notes.borrow_mut().push(DecisionNote {
-                    sequence: state.sequence, wal_sequence: engine.wal_sequence(), now_ns, trigger: trigger.map(str::to_owned),
-                    elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                    record: None, refusal: None, request_diagnostic: Some(diagnostic),
-                });
-            }
-        }
         let Some(config) = &self.model else {
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: model lifecycle is unavailable");
@@ -521,9 +429,7 @@ impl Session {
             if evaluate_economics {
                 self.record_unknown_with_prefix(engine, trigger, now_ns, "Unknown: ", reason);
             }
-            if !self.decision_shadow {
-                engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
-            }
+            engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
             return Ok(());
         }
         if state.control.is_none() && state.active_identification_scope(now_ns).is_none() {
@@ -532,8 +438,7 @@ impl Session {
             }
             // No valid snapshot: resting orders stay while the independent
             // risk check admits their reachable exposure (§14.3).
-            if !self.decision_shadow
-                && state.active_orders().len() != 0
+            if state.active_orders().len() != 0
                 && state.check_risk(now_ns).is_err()
             {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
@@ -545,9 +450,7 @@ impl Session {
                 self.record_statistical_unknown(engine, trigger, now_ns,
                     &format!("Unknown: authority facts unavailable: {:?}", state.authority_faults));
             }
-            if !self.decision_shadow {
-                engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
-            }
+            engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
             return Ok(());
         }
         let inactive_publication = evaluate_economics
@@ -558,8 +461,7 @@ impl Session {
                 self.record_statistical_unknown(engine, trigger, now_ns,
                     "Unknown: local operating publication expired or not yet active");
             }
-            if !self.decision_shadow
-                && state.active_orders().len() != 0
+            if state.active_orders().len() != 0
                 && state.check_risk(now_ns).is_err()
             {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
@@ -567,22 +469,15 @@ impl Session {
             return Ok(());
         }
         self.economic_blocker.borrow_mut().take();
-        let due = if self.decision_shadow {
-            if self.public_shadow() && !state.public_shadow_halts_clear() {
-                return Ok(());
-            }
-            now_ns >= state.decision_review_at(now_ns)?
-        } else {
-            let id = state.next_command_id()?;
-            matches!(engine.next_work(now_ns, id), Ok(Work::Decide { .. }))
-        };
+        let id = state.next_command_id()?;
+        let due = matches!(engine.next_work(now_ns, id), Ok(Work::Decide { .. }));
         if !due || now_ns >= engine.state().risk_send_deadline_ns()? {
             return Ok(());
         }
         let started = std::time::Instant::now();
         crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
         let sequence = engine.state().sequence;
-        let result = engine.decide(now_ns, !self.decision_shadow, crate::model_lifecycle::resource_pressure::check_solver_memory);
+        let result = engine.decide(now_ns, crate::model_lifecycle::resource_pressure::check_solver_memory);
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut note = DecisionNote {
             sequence,
@@ -592,7 +487,6 @@ impl Session {
             elapsed_ns,
             record: None,
             refusal: None,
-            request_diagnostic: None,
         };
         match result {
             Ok(record) => {
@@ -629,8 +523,7 @@ impl Session {
                 if reason.starts_with("decision does not bind") || reason.starts_with("control snapshot belongs") {
                     engine.apply(Event::ModelFault { reason: reason.clone() })?;
                 }
-                if !self.decision_shadow
-                    && engine.state().active_orders().len() != 0
+                if engine.state().active_orders().len() != 0
                     && engine.state().check_risk(now_ns).is_err()
                 {
                     engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;

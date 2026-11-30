@@ -105,7 +105,6 @@ pub struct Status {
     pub control_sha256: Option<String>,
     pub control_published_ns: Option<u64>,
     pub control_valid_until_ns: Option<u64>,
-    pub control_eligibility: Option<mm_core::control::snapshot::OperatingEligibility>,
     pub continuation_evidence_sha256: Option<String>,
     pub published_model_sha256: Option<String>,
     pub published_control_sha256: Option<String>,
@@ -114,7 +113,6 @@ pub struct Status {
     pub retired_epochs: u64,
     pub market_recoveries: u64,
     pub refusal: Option<String>,
-    pub send_authorized: bool,
     pub bridge_trades: usize,
     pub bridge_oldest_age_ns: Option<u64>,
     pub appended_cuts: usize,
@@ -134,7 +132,6 @@ pub struct Note {
 pub struct Lifecycle {
     policy: Policy,
     directory: PathBuf,
-    shadow: bool,
     status: Status,
     writer: StatusWriter,
     contract_sha256: String,
@@ -177,11 +174,9 @@ impl StatusWriter {
             status.epoch,
             &status.model_sha256,
             &status.control_sha256,
-            &status.control_eligibility,
             &status.published_model_sha256,
             &status.published_control_sha256,
             &status.refusal,
-            status.send_authorized,
         ))
         .ok();
         let due = self.written.is_none_or(|at| at.elapsed() >= STATUS_INTERVAL);
@@ -248,7 +243,7 @@ static LEARNER_DECODED_EVENTS: std::sync::LazyLock<mm_core::engine::DecodedWalEv
     std::sync::LazyLock::new(mm_core::engine::DecodedWalEvents::default);
 
 impl Lifecycle {
-    pub fn start(policy: Policy, binding: &Binding, state_dir: &Path, shadow: bool) -> Result<Self> {
+    pub fn start(policy: Policy, binding: &Binding, state_dir: &Path) -> Result<Self> {
         policy.validate()?;
         let directory = policy
             .directory
@@ -258,7 +253,6 @@ impl Lifecycle {
         Ok(Self {
             policy,
             directory,
-            shadow,
             status: Status {
                 phase: Phase::Bootstrapping,
                 epoch: 0,
@@ -266,7 +260,6 @@ impl Lifecycle {
                 control_sha256: None,
                 control_published_ns: None,
                 control_valid_until_ns: None,
-                control_eligibility: None,
                 continuation_evidence_sha256: None,
                 published_model_sha256: None,
                 published_control_sha256: None,
@@ -275,7 +268,6 @@ impl Lifecycle {
                 retired_epochs: 0,
                 market_recoveries: 0,
                 refusal: None,
-                send_authorized: !shadow,
                 bridge_trades: 0,
                 bridge_oldest_age_ns: None,
                 appended_cuts: 0,
@@ -670,13 +662,11 @@ impl Lifecycle {
         if let Some(control) = &state.control {
             self.status.control_published_ns = Some(control.published_at_ns);
             self.status.control_valid_until_ns = Some(control.valid_until_ns);
-            self.status.control_eligibility = Some(control.eligibility);
             self.status.continuation_evidence_sha256 = control.covers(state.clock_ns)
                 .then(|| control.continuation.evidence_sha256.clone());
         } else {
             self.status.control_published_ns = None;
             self.status.control_valid_until_ns = None;
-            self.status.control_eligibility = None;
             self.status.continuation_evidence_sha256 = None;
         }
         if phase == Phase::Active {
@@ -700,9 +690,6 @@ impl Lifecycle {
         }).transpose()?;
         let control = state.control.as_ref().map(|control| control.sha256()).transpose()?;
         reclaim_copies(&self.directory, model.as_deref(), control.as_deref())
-    }
-    pub fn shadow(&self) -> bool {
-        self.shadow
     }
 }
 
