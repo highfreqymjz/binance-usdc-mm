@@ -3288,7 +3288,17 @@ pub(crate) fn run_stoppable(
             let ticking = Instant::now();
             let tick = driver
                 .as_mut()
-                .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog));
+                .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog))
+                .and_then(|tick| match tick {
+                    // Refused by the request budget before anything was
+                    // recorded or sent: the next turn tries again. Stopping
+                    // here took the Live service down on a busy second.
+                    Err(reason) if crate::driver::budget_refused(&reason) => {
+                        eprintln!("driver step deferred: {reason}");
+                        None
+                    }
+                    other => Some(other),
+                });
             if tick.is_some() {
                 latency.record_since(Stage::DriverTick, ticking);
             }
