@@ -675,10 +675,14 @@ impl Driver {
         };
         match task.recheck(engine.state(), now) {
             Ok(()) => Ok(false),
-            Err(_) => {
+            Err(reason) => {
                 // The async sender and this cancellation race at one atomic
                 // handoff point. Report revocation only if this thread won it.
-                Ok(task.cancel_unsent())
+                let revoked = task.cancel_unsent();
+                if revoked {
+                    eprintln!("unsent write revoked on recheck: {reason}");
+                }
+                Ok(revoked)
             }
         }
     }
