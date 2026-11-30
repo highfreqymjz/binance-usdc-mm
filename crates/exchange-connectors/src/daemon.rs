@@ -95,6 +95,11 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
                     "baseline_score": baseline.score,
                     "candidates": record.decision.evaluated.len(),
                     "omissions": record.decision.omissions.len(),
+                    // Why candidates were left out, bounded: the reason a
+                    // decision sends nothing is otherwise unrecorded.
+                    "omission_reasons": record.decision.omissions.iter().take(4)
+                        .map(|(label, reason)| json!([label, reason.chars().take(200).collect::<String>()]))
+                        .collect::<Vec<_>>(),
                     "horizon_seconds": record.decision.horizon_seconds,
                     "review_ns": record.review_ns,
                     "send_authorized": record.send_authorized,
