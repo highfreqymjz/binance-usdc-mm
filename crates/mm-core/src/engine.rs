@@ -9479,9 +9479,50 @@ impl Engine {
             return Err("causal history cut precedes Core initialization".into());
         }
         if let Some(gap) = crate::journal::gap(path)? {
+            // Early segments were reclaimed: a consumer without its own state
+            // (a new or rebuilt Learner) starts at the newest Core checkpoint
+            // at or before the cut, the same verified state the Core itself
+            // resumes from, and observes the retained records after it.
+            let mut refusal = None;
+            let decoded = decoded_events.ok_or("checkpoint replay needs decoded events")?;
+            for (anchor, candidate) in crate::checkpoint::list(path)? {
+                if anchor > sequence {
+                    continue;
+                }
+                let checkpoint = match crate::checkpoint::load_checked(&candidate) {
+                    Ok(checkpoint) => checkpoint,
+                    Err(reason) => {
+                        refusal = Some(reason.to_string());
+                        continue;
+                    }
+                };
+                let Some(bookmark) = checkpoint.header.wal_position else {
+                    refusal = Some("checkpoint lacks its WAL bookmark".into());
+                    continue;
+                };
+                let hash = checkpoint.chain_hash()?;
+                let state = checkpoint.state;
+                state.pending_command_index();
+                state.active_order_ids();
+                state.unsettled_terminal_ids();
+                let mut at = Some(bookmark);
+                match Self::inspect_history_after_bookmarks(
+                    path, max_record, state, (anchor, hash), sequence, &mut at, decoded, &observes, &mut visit,
+                ) {
+                    Ok((state, actual)) => {
+                        if chain_hash.is_some_and(|expected| expected != actual) {
+                            return Err("causal history cut belongs to a different Core WAL chain".into());
+                        }
+                        *position = at;
+                        return Ok(state);
+                    }
+                    Err(reason) => refusal = Some(reason),
+                }
+            }
             return Err(format!(
-                "causal history unavailable: {}",
-                gap.describe(path)
+                "causal history unavailable: {}{}",
+                gap.describe(path),
+                refusal.map_or(String::new(), |reason| format!("; checkpoint replay: {reason}"))
             ));
         }
         let reader = Journal::reader(path, max_record)?;
