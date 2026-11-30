@@ -1,27 +1,34 @@
-# 仓库协作规则
+# AGENTS — 研发执行入口
 
-## 系统清理原则
+## 目标和权威来源
 
-清理及历史格式退出条件以[迁移清单](docs/CLEANUP_AND_MIGRATION.md)为准；生产数学与行为以[最终设计](docs/FINAL_SYSTEM_DESIGN.md)为准。其他文档说明实施状态、验收证据或运行方式，不另立系统合同。
+单人维护、单交易对、双核资源下，以真实净经济收益为目标。只维护一套生产数学与行为合同：
 
-## 项目事实与恢复顺序
+- [FINAL_SYSTEM_DESIGN](docs/FINAL_SYSTEM_DESIGN.md)：生产规范、数学与不变量。
+- [IMPLEMENTATION_STATUS](docs/IMPLEMENTATION_STATUS.md) 顶部：唯一当前工作、阻塞和下一步；其余为实现/历史证据。
+- [MATHEMATICAL_ACCEPTANCE](docs/MATHEMATICAL_ACCEPTANCE.md)：验收方法；对应 Issue 是交付范围，研究记录是非规范性证据。
+- [README](README.md)：按需寻找参数、迁移和运行文档。
 
-新任务先读本文件与[README](README.md)的文档索引，再读[实现状态](docs/IMPLEMENTATION_STATUS.md)开头的当前工作摘要。只加载该工作关联的最终设计章节、验收条目、研究记录和 Issue；开始修改前检查当前分支、HEAD、工作区差异及证据文件。不得把聊天历史当作唯一项目记录。
+## 每次启动
 
-事实来源按用途区分：`FINAL_SYSTEM_DESIGN.md` 定义生产数学和工程合同；GitHub Issue 定义交付范围与验收；`IMPLEMENTATION_STATUS.md` 记录当前实现、已验证证据和唯一进行中的工作；`MATHEMATICAL_ACCEPTANCE.md` 定义通过证据；`docs/research/` 保存非规范性研究。研究建议只有明确标为已批准且不与系统合同冲突时才可实现。源码、账户事实和运行记录高于叙述性状态，所有未取证项保持 `NotVerified`。
+1. 先读本页和状态页顶部。核对远端 SHA、实际分支/工作区、当前部署身份（无权限则注明未知）。若存在未完成工作，恢复它；仅检查上次基线以来相关 diff。
+2. 按当前任务加载相关合同段、Issue、研究结论及调用链。不要默认读取全部历史/日志/源码；证据不足才扩大范围。Issue 不可读时使用现有合同与本地证据，不猜其正文。
+3. 一次只有一个核心实现写入者和一个活动交付目标；独立文献、数学和只读取证可以并行。保留并发修改，不覆盖他人工作。
 
-## 研究与实现闭环
+## 执行
 
-一次只推进一个核心实现工作单元。先写清可证伪问题、当前基线、影响调用链、决定状态、验收证据和下一步；结合现有代码、研究记录、Issue 与真实观测核对假设。保留反例、否定结果和未知项。结论分为接受、拒绝、暂缓或需维护者决策，并记录重新开启条件。研究不自动授权代码、资金、风险预算或部署变更。
+- **研究（ChatGPT）**：优先真实资金/恢复安全、当前阻塞、净经济价值，再到性能。复用既有证明；对一个可证伪问题做必要的推导、独立计算、文献核对或实际数据分析。比较现状与最小改进，明确证据、反例、限制和重新打开条件。没有证据证明值得改就保留；不得把研究建议当生产合同。记录于对应研究文件或 Issue，不另建重复文档。
+- **实现（Codex）**：已符合合同的修复直接完成；改变经济目标、数学语义、风险或授权必须先得到维护者批准。开始前写清验收和影响范围；完成真实调用链、消费者、必要迁移和退役清理。优先定向检查、复用构建产物和已有验证；遵守维护者当前测试限制，不自动扩大测试或创建框架。未经许可不部署、不发送 Real。
+- **审查（独立 ChatGPT/Claude/Codex 会话）**：先读合同、判据、实际 diff 和原始证据，再看实现者结论。高影响数学、账务、风险、发送、迁移须独立复核。低风险文档/局部修复不强制多 Agent。只报告有证据且影响验收的缺陷，不把偏好或无关优化当阻塞。结论 PASS / FAIL / NotVerified。
 
-实现者只落地已批准的决定，不因实现困难改变数学目标、参数或授权。只做影响范围内的清理，不留已确认退役实现、占位代码或重复路径。按合同执行足够的确定性检查和定向验证，不为测试数量新增测试框架。完成后检查差异、调用者、恢复及账务边界，同步实现状态中的 Issue 验收映射、验收记录和对应研究结论；将未完成项及最小下一步写清楚，确保新会话从仓库可恢复。
+## 结束或换上下文
 
-没有真实主机、账户、权限或运行证据时，不声称实机通过。Real 发送、授权额度、风险预算和生产部署的变化必须先取得明确批准。单人项目中 AI 可在研究、实现和审查视角间切换，但核心实现保持单一写入者，不另建 Agent 编排系统。
+更新状态页顶部的活动任务及对应 Issue/研究记录：基线 SHA、已完成、实际命令/证据链接、未通过项、下一条可执行操作。事实只存一处；不逐轮新增文件或重写合同。区分源码存在、数学/数值验证、目标机证据和真实净收益。未运行不得标为通过。若缺现场证据或审批，记录最小所缺并转做可独立完成的研究；不重复同一无效尝试，不凭猜测改代码。评估效率以已验收交付耗时、重复工作和返工为准，不以代码行数为准。
 
-## 方法参考
+## 不可违反
 
-本工作流借鉴 [OpenAI Harness Engineering](https://openai.com/index/harness-engineering/) 关于把项目状态、计划和验证反馈放在可检查的工程环境中，以及 [Anthropic Research](https://www.anthropic.com/research) 与 [OpenAI News](https://openai.com/news/) 中公开的 Agent/研究实践。它们只指导上下文、研究记录和验证闭环，不授权修改本项目的数学、资金或风险合同。
+共享 main 工作区，提交前核查并同步远端。保留两个 Rust crates、Trader 唯一权威状态/账本写者及发送者、持续 Learner、独立 watchdog。禁止新增 CI、RL、离线策略训练、回测、模拟市场、虚拟成交、常规历史事件回放或 Agent 编排服务。按 [迁移清单](docs/CLEANUP_AND_MIGRATION.md) 在新路径接管并验证恢复/核账/学习后删除退役实现；不得丢失未结义务、已消耗额度、持久增量、学习成果或历史证据。
 
-共享 main 工作区，保留并发修改，提交前核查并同步远端。维持两个 Rust crates、Trader 唯一真实状态/账本写者及发送者、持续 Learner 和独立 watchdog。不得引入 CI、RL、离线策略训练、回测、模拟市场、虚拟成交或常规历史事件回放。Real 发送须独立授权；不得删除未结义务、持久增量或学习成果。
+公共模型按可观察消息建模，不把聚合通知当物理成交，不实时枚举全市场隐藏历史。核对实际账户与规则、整数账务、发送前持久化、去重、风险域和请求预算；禁止同步重型 Trader 求解。合同、授权、参数版本或协议变更同步全部消费者和验收。不得以编译、模型安装、Unknown 或旧版运行记录代替实际通过证据。
 
-变更数学、授权、参数版本或协议时同步消费者和验收。公共模型按可观察消息建模；不得把聚合公共通知当物理成交，或在实时公共过滤中枚举全市场隐藏历史。核对实际账户与规则、整数账务、发送前持久化、去重、风险域和请求预算；禁止同步重型 Trader 求解。未实测标记 NotVerified，不以编译、模型安装或 Unknown 决策替代实机证据。
+方法来源：[OpenAI Harness Engineering](https://openai.com/index/harness-engineering/)、[Anthropic Context Engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)、[Long-running Agents](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents)、[Harness Design](https://www.anthropic.com/research/harness-design-long-running-apps)、[Agent Evals](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)、[OpenAI Research Acceleration](https://openai.com/index/research-acceleration-jagged-frontier/)。只借鉴上下文、增量交付和独立验证方法，不引入额外运行系统。
