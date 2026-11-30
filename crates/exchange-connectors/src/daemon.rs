@@ -3517,6 +3517,8 @@ fn begin_stop(
     }
     Ok(())
 }
+/// Records a resumed run may append before it checks `handback.json`.
+const HANDBACK_START_RECORDS: u64 = 8;
 /// Use the preceding run's final Core record to clear an expected shutdown
 /// immediately for public-only services, or after full account reconciliation.
 /// An unclean ending keeps its halt latched and raises an alert.
@@ -3543,7 +3545,9 @@ fn resume_after_stop(
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| "handback.json is not JSON")?;
         if value["schema"] != "mm-handback-v1"
-            || value["last_sequence"].as_u64() != Some(sequence)
+            // The resumed run appends its start records before this check.
+            || value["last_sequence"].as_u64()
+                .is_none_or(|last| sequence < last || sequence - last > HANDBACK_START_RECORDS)
             || !engine.state().halted.contains(mm_core::engine::WATCHDOG_TAKEOVER_HALT)
         {
             return Err(format!(
