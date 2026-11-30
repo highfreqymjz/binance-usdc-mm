@@ -5116,10 +5116,18 @@ impl State {
     }
     /// Require settled facts before removing the model used by protection.
     pub fn check_model_retirement(&self, now_ns: u64) -> Result<()> {
-        if !self.session_settled() {
-            return Err(
-                "model epoch retirement requires flat inventory and settled execution".into(),
-            );
+        // Inventory may be carried across epochs: the ledger and the
+        // independent protection do not depend on the model, and the next
+        // epoch's publication values the position again (section 9). Requiring
+        // flat inventory left a Trader restarted with a position unable to
+        // retire the epoch its restart gap ended, so no model could ever be
+        // installed to manage that position. Resting orders and unresolved
+        // commands belong to the epoch that chose them and must settle first.
+        if !self.active_order_ids().is_empty()
+            || self.has_unsettled_terminal_reports()
+            || !self.pending_command_index().ids.is_empty()
+        {
+            return Err("model epoch retirement requires settled execution".into());
         }
         if !self.conditional_public_account()
             && (!self.position_confirmed
