@@ -5592,6 +5592,40 @@ impl State {
     /// experiment budget and release its reservation. A function of the
     /// state, so replay settles the same cycles.
     fn settle_identification(&mut self) -> Result<()> {
+        if self.safety.identification_cycles.is_empty() {
+            return Ok(());
+        }
+        // A cycle whose order ended without a fill created no inventory: its
+        // own experiment cost is exactly zero whatever position others left.
+        // Holding it until flat let cancelled probes after one identification
+        // fill exhaust the whole experiment budget (Tokyo SOLUSDC Live, 0.07
+        // SOL held: about 78 unfilled cycles reserving 4.6 of 5 USDC).
+        let unfilled: Vec<String> = self
+            .safety
+            .identification_cycles
+            .iter()
+            .filter(|(_, (command, _))| {
+                self.commands.get(command).is_some_and(|intent| {
+                    !matches!(
+                        intent.status,
+                        CommandStatus::Waiting
+                            | CommandStatus::Prepared
+                            | CommandStatus::Attempted
+                            | CommandStatus::Unknown
+                    ) && Self::target(&intent.command).is_ok_and(|order| {
+                        self.orders.get(&order).is_some_and(|managed| {
+                            managed.order.terminal && managed.order.filled == 0
+                        })
+                    })
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in unfilled {
+            self.safety.charge_experiment(&id, 0)?;
+            self.safety.release(&id);
+            self.safety.identification_cycles.remove(&id);
+        }
         if self.safety.identification_cycles.is_empty()
             || self.ledger.position != 0
             || !self.active_order_ids().is_empty()
