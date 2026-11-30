@@ -1,5 +1,6 @@
-//! Process-independent local authority lease. A short exclusive file lock
-//! serializes the final authority check with each external write callback.
+//! Process-independent local authority lease. An exclusive file lock
+//! serializes every lease rewrite (acquire, renewal) with each external
+//! write callback, which holds the lock shared for its final check.
 //! Primary and watchdog use the same file and never infer ownership from PID.
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,13 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Shared,
+    Exclusive,
+}
+/// Longest wait for another holder's record rewrite (a write and fsync).
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClockSample {
     pub epoch: String,
@@ -92,17 +100,37 @@ impl Authority {
             path: path.to_owned(),
             maximum_bytes,
         };
-        let _ = authority.read_locked()?;
+        let _ = authority.read_with(Lock::Shared, LOCK_WAIT)?;
         Ok(authority)
     }
-    fn read_locked(&self) -> Result<(File, Lease)> {
+    /// Open the record under `lock`. Reads and fenced writes share the
+    /// lock, so the watchdog's polling never refuses the primary's sends
+    /// and neither refuses the other's check; only an acquire or renewal
+    /// (record rewrite and fsync) excludes them. `wait` bounds how long a
+    /// caller whose decision stays conservative under a later read (a
+    /// read, renewal or acquire on an earlier clock sample) waits for a
+    /// rewrite to finish; a fenced write never waits, its deadline was
+    /// computed from the sample it was given.
+    fn read_with(&self, lock: Lock, wait: std::time::Duration) -> Result<(File, Lease)> {
         let mut file = OpenOptions::new()
             .read(true)
-            .write(true)
+            .write(lock == Lock::Exclusive)
             .open(&self.path)
             .map_err(|e| e.to_string())?;
-        file.try_lock()
-            .map_err(|e| format!("authority currently held: {e}"))?;
+        let started = std::time::Instant::now();
+        loop {
+            let attempt = match lock {
+                Lock::Shared => file.try_lock_shared(),
+                Lock::Exclusive => file.try_lock(),
+            };
+            match attempt {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => return Err(format!("authority currently held: {e}")),
+            }
+        }
         let mut bytes = Vec::new();
         (&mut file)
             .take(self.maximum_bytes as u64 + 1)
@@ -148,14 +176,14 @@ impl Authority {
         Ok(())
     }
     pub fn inspect(&self) -> Result<Lease> {
-        let (_file, lease) = self.read_locked()?;
+        let (_file, lease) = self.read_with(Lock::Shared, LOCK_WAIT)?;
         Ok(lease)
     }
     pub fn acquire(&self, owner: &str, clock: &ClockSample, duration_ns: u64) -> Result<Lease> {
         if owner.is_empty() || duration_ns == 0 {
             return Err("invalid fencing owner/duration".into());
         }
-        let (mut file, old) = self.read_locked()?;
+        let (mut file, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
         Self::clock(&old, clock)?;
         if clock.lower_ns < old.valid_until_ns {
             return Err("prior writer lease has not provably expired".into());
@@ -183,7 +211,7 @@ impl Authority {
         clock: &ClockSample,
         duration_ns: u64,
     ) -> Result<Lease> {
-        let (mut file, old) = self.read_locked()?;
+        let (mut file, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
         Self::clock(&old, clock)?;
         if old.owner != owner
             || old.term != term
@@ -213,7 +241,7 @@ impl Authority {
         clock: &ClockSample,
         write_budget_ns: u64,
     ) -> Result<Guard> {
-        let (file, lease) = self.read_locked()?;
+        let (file, lease) = self.read_with(Lock::Shared, std::time::Duration::ZERO)?;
         Self::clock(&lease, clock)?;
         let deadline = clock
             .upper_ns
