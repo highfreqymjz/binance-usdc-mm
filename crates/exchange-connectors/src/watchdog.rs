@@ -418,11 +418,15 @@ fn run_until(
         &config.binding,
         &credentials,
     )?;
+    // Valid for one lease, still capped by the primary lease and the
+    // preflight proof it states. Half a lease (1 s) was shorter than the
+    // observed publication interval plus the primary's write budget, so
+    // the primary judged a live watchdog unavailable about 40% of the time.
     let readiness = ReadinessWriter::start(
         readiness,
         primary_execution
             .lease_ms
-            .checked_mul(500_000)
+            .checked_mul(1_000_000)
             .ok_or("watchdog readiness interval overflow")?,
     )?;
     let emergency_core_exists = emergency_wal
