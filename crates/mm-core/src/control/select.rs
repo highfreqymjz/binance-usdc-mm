@@ -417,6 +417,7 @@ fn fill_parameter_information(
     review_kernel: &mut kernel::InventoryReviewKernel,
     input: &KernelInput<'_>,
     order: usize,
+    work: &mut dyn SolverWork,
 ) -> Result<f64> {
     let support = input.execution.service_fraction;
     if support.lower == support.upper {
@@ -429,13 +430,13 @@ fn fill_parameter_information(
         execution: &law,
         ..(*input).clone()
     };
-    let low = review_kernel.matched_fill_probability(&low_input, order)?;
+    let low = review_kernel.matched_fill_probability(&low_input, order, work)?;
     law.service_fraction = Interval::point(support.upper);
     let high_input = KernelInput {
         execution: &law,
         ..(*input).clone()
     };
-    let high = review_kernel.matched_fill_probability(&high_input, order)?;
+    let high = review_kernel.matched_fill_probability(&high_input, order, work)?;
     let separation = high.sub(low)?.lower.max(low.sub(high)?.lower).max(0.0);
     IDENTIFICATION_PROBE_TRACE.with(|trace| {
         let mut trace = trace.borrow_mut();
@@ -511,6 +512,8 @@ fn covered_price_ticks(
     })
 }
 
+/// Wall time an identification decision may spend in kernel evaluations.
+const IDENTIFICATION_EVALUATION_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 /// Book levels nearest the touch that identification probes, per side.
 const IDENTIFICATION_PROBE_LEVELS: usize = 16;
 /// Structural probe prices from covered depth and legal price boundaries.
@@ -1578,6 +1581,12 @@ pub(crate) fn identify(
             inputs.book.coverage.is_some() && inputs.book.invalid.is_none(),
             inputs.request_headroom, inputs.touch.bid_ticks, inputs.touch.ask_ticks)));
     }
+    // Kernel evaluations run on the Trader loop: bound them in wall time,
+    // anytime. Probes left when it runs out are omitted, the evaluated
+    // ones still compete.
+    let mut evaluation = super::inventory::ResourceLimitedWork::new(
+        usize::MAX, |_| Ok(()), std::time::Instant::now(), IDENTIFICATION_EVALUATION_BUDGET,
+    )?;
     for candidate in candidates {
         let is_post = matches!(candidate.kind, CandidateKind::Post { .. });
         let reserve = if is_post {
@@ -1627,10 +1636,10 @@ pub(crate) fn identify(
                 Some(kernel) => kernel,
                 slot @ None => slot.insert(kernel::InventoryReviewKernel::new(&probe)?),
             };
-            let rows = review_kernel.fill_forecast_rows(&probe, &mut work)?;
+            let rows = review_kernel.fill_forecast_rows(&probe, &mut evaluation)?;
             let (gain, forecasts) = if is_post {
                 let index = probe.orders.len() - 1;
-                (fill_parameter_information(review_kernel, &probe, index)?,
+                (fill_parameter_information(review_kernel, &probe, index, &mut evaluation)?,
                     vec![order_forecast(&probe, &rows, index)?.0])
             } else {
                 (0.0, (0..probe.orders.len()).map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
@@ -1656,6 +1665,12 @@ pub(crate) fn identify(
                     inventory_jump_advantage_per_second: None,
                     reference_fifo_value: None,
                 });
+            }
+            Err(reason) if solver_resource_exhausted(&reason) => {
+                omissions.push(("identification-budget".into(), format!(
+                    "evaluation budget {IDENTIFICATION_EVALUATION_BUDGET:?} spent after {} probes",
+                    evaluated.len())));
+                break;
             }
             Err(reason) => omissions.push((candidate.label.clone(), reason)),
         }

@@ -1465,13 +1465,25 @@ impl InventoryReviewKernel {
         Ok(rows)
     }
 
-    pub(super) fn matched_fill_probability(&mut self, input: &KernelInput<'_>, order: usize) -> Result<Interval> {
+    /// P(the order fills at least one lot by the horizon). A trade row
+    /// contributes its probability times the structural service tail
+    /// P(F >= 1 | ahead, service) = P(M >= (A + 1) / theta) from the public
+    /// trade-quantity law (`structural_service_tail`), the same conditional
+    /// FIFO service the economic rows use. Only a row without that tail
+    /// (several own orders on the side) falls back to its fill support.
+    pub(super) fn matched_fill_probability(
+        &mut self, input: &KernelInput<'_>, order: usize, work: &mut dyn SolverWork,
+    ) -> Result<Interval> {
         let mut total = Interval::point(0.0);
-        for row in self.review_rows(input, input.horizon_seconds, None)? {
-            if let Some(fill) = row.fills.iter().find(|fill| fill.order == order && fill.lots.upper > 0.0) {
-                let lower = if fill.lots.lower > 0.0 { row.probability.lower } else { 0.0 };
-                total = total.add(Interval::new(lower, row.probability.upper)?)?;
-            }
+        for row in self.review_rows(input, input.horizon_seconds, Some(work))? {
+            let Some(fill) = row.fills.iter().find(|fill| fill.order == order && fill.lots.upper > 0.0) else {
+                continue;
+            };
+            let conditional = match row.structural_fill_tails(order) {
+                Some([at_least_one, ..]) => at_least_one.probability()?,
+                _ => Interval::new(if fill.lots.lower > 0.0 { 1.0 } else { 0.0 }, 1.0)?,
+            };
+            total = total.add(row.probability.mul(conditional)?)?;
         }
         total.probability()
     }
