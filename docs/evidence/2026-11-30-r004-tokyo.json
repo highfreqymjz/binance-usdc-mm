@@ -1,0 +1,605 @@
+{
+  "instance": "binance-SOLUSDC-live-e53794c3",
+  "source": "4aa6d7c7c507a0625ca859d443e54a4ca0febf83",
+  "checkpoint_sha256": "5b069e46e8fd5c6dd1bb460fa2aca68ff892f4fffeaa744905b9654674dc051d",
+  "learner_sequence": 3413636,
+  "learner_wal_sha256": "ecf809bea0501dc78765c6f9365cf1ab8f8477ab74f12b0b692f487b709c911c",
+  "clock_ns": 1796043090157915673,
+  "closed_windows": [
+    {
+      "operating_window": {
+        "start_ns": 1796021223270490309,
+        "end_ns": 1796024823270795579,
+        "fills": 0,
+        "maker_rate": 0,
+        "profit_rate": 0,
+        "risk_rate": 0,
+        "request_rate": 0.08361110402112175,
+        "capital_mean": 0,
+        "sufficient": false,
+        "signal_scale": [
+          0,
+          0,
+          0
+        ],
+        "saturated": [
+          false,
+          false,
+          false
+        ]
+      },
+      "ledger_by_exchange_execution_ms": {
+        "maker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "taker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "unknown": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        }
+      },
+      "attempts_by_attempted_ns": {
+        "review_deadline": 16,
+        "intervening_cut": 197,
+        "singleton_print": 36,
+        "touch": 139,
+        "multiple_native_print": 19
+      },
+      "clearance_by_start_ns": {
+        "paths": 194,
+        "censored": 1,
+        "labelled": 193,
+        "sum_realized_wealth_change_18": 0
+      },
+      "labelled_first_arrival": 0,
+      "per_side_horizon_markouts": null,
+      "public_score_same_window": null,
+      "operating_net_edge": null,
+      "stage_cpu": null
+    },
+    {
+      "operating_window": {
+        "start_ns": 1796024823270795579,
+        "end_ns": 1796028423271200075,
+        "fills": 1,
+        "maker_rate": 0.001392805399059941,
+        "profit_rate": -1.6529553698294901e-06,
+        "risk_rate": 1.0344443282142853e-07,
+        "request_rate": 0.03972221775903383,
+        "capital_mean": 1.0028763220067698,
+        "sufficient": false,
+        "signal_scale": [
+          0,
+          0,
+          0
+        ],
+        "saturated": [
+          false,
+          false,
+          false
+        ]
+      },
+      "ledger_by_exchange_execution_ms": {
+        "maker": {
+          "trades": 1,
+          "quantity_atoms": 7,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "taker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "unknown": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        }
+      },
+      "attempts_by_attempted_ns": {
+        "touch": 29,
+        "intervening_cut": 74,
+        "singleton_print": 29,
+        "review_deadline": 4,
+        "multiple_native_print": 16
+      },
+      "clearance_by_start_ns": {
+        "paths": 102,
+        "censored": 2,
+        "labelled": 100,
+        "sum_realized_wealth_change_18": 0
+      },
+      "labelled_first_arrival": 0,
+      "per_side_horizon_markouts": null,
+      "public_score_same_window": null,
+      "operating_net_edge": null,
+      "stage_cpu": null
+    },
+    {
+      "operating_window": {
+        "start_ns": 1796028423271200075,
+        "end_ns": 1796032023273528688,
+        "fills": 0,
+        "maker_rate": 0,
+        "profit_rate": -2.9166647800601327e-06,
+        "risk_rate": 1.72452666229024e-07,
+        "request_rate": 0.3038886923224557,
+        "capital_mean": 1.049743089955461,
+        "sufficient": false,
+        "signal_scale": [
+          0,
+          0,
+          0
+        ],
+        "saturated": [
+          false,
+          false,
+          false
+        ]
+      },
+      "ledger_by_exchange_execution_ms": {
+        "maker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "taker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "unknown": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        }
+      },
+      "attempts_by_attempted_ns": {
+        "review_deadline": 54,
+        "intervening_cut": 683,
+        "touch": 484,
+        "singleton_print": 122,
+        "multiple_native_print": 100
+      },
+      "clearance_by_start_ns": {
+        "paths": 705,
+        "censored": 1,
+        "labelled": 704,
+        "sum_realized_wealth_change_18": 2100000000000000
+      },
+      "labelled_first_arrival": 0,
+      "per_side_horizon_markouts": null,
+      "public_score_same_window": null,
+      "operating_net_edge": null,
+      "stage_cpu": null
+    },
+    {
+      "operating_window": {
+        "start_ns": 1796032023273528688,
+        "end_ns": 1796035623274709428,
+        "fills": 9,
+        "maker_rate": 0.014055745389949775,
+        "profit_rate": -6.3611090247733695e-06,
+        "risk_rate": 1.6684438972226686e-07,
+        "request_rate": 0.2594443593510186,
+        "capital_mean": 0.8262166326026378,
+        "sufficient": true,
+        "signal_scale": [
+          0.0005008324904070504,
+          1.7405556409362462,
+          39.173783367410124
+        ],
+        "saturated": [
+          false,
+          false,
+          false
+        ]
+      },
+      "ledger_by_exchange_execution_ms": {
+        "maker": {
+          "trades": 9,
+          "quantity_atoms": 71,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "taker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "unknown": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        }
+      },
+      "attempts_by_attempted_ns": {
+        "singleton_print": 174,
+        "touch": 552,
+        "intervening_cut": 799,
+        "review_deadline": 67,
+        "multiple_native_print": 106
+      },
+      "clearance_by_start_ns": {
+        "paths": 474,
+        "censored": 10,
+        "labelled": 464,
+        "sum_realized_wealth_change_18": -2700000000000000
+      },
+      "labelled_first_arrival": 0,
+      "per_side_horizon_markouts": null,
+      "public_score_same_window": null,
+      "operating_net_edge": null,
+      "stage_cpu": null
+    },
+    {
+      "operating_window": {
+        "start_ns": 1796035623274709428,
+        "end_ns": 1796039223284419087,
+        "fills": 0,
+        "maker_rate": 0,
+        "profit_rate": 0,
+        "risk_rate": 0,
+        "request_rate": 0,
+        "capital_mean": 0,
+        "sufficient": false,
+        "signal_scale": [
+          0,
+          0,
+          0
+        ],
+        "saturated": [
+          false,
+          false,
+          false
+        ]
+      },
+      "ledger_by_exchange_execution_ms": {
+        "maker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "taker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "unknown": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        }
+      },
+      "attempts_by_attempted_ns": {},
+      "clearance_by_start_ns": {
+        "paths": 0,
+        "censored": 0,
+        "labelled": 0,
+        "sum_realized_wealth_change_18": null
+      },
+      "labelled_first_arrival": 0,
+      "per_side_horizon_markouts": null,
+      "public_score_same_window": null,
+      "operating_net_edge": null,
+      "stage_cpu": null
+    },
+    {
+      "operating_window": {
+        "start_ns": 1796039223284419087,
+        "end_ns": 1796042823395403234,
+        "fills": 0,
+        "maker_rate": 0,
+        "profit_rate": 0,
+        "risk_rate": 0,
+        "request_rate": 0,
+        "capital_mean": 0,
+        "sufficient": false,
+        "signal_scale": [
+          0,
+          0,
+          0
+        ],
+        "saturated": [
+          false,
+          false,
+          false
+        ]
+      },
+      "ledger_by_exchange_execution_ms": {
+        "maker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "taker": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        },
+        "unknown": {
+          "trades": 0,
+          "quantity_atoms": 0,
+          "fee_missing": 0,
+          "known_fee_18": 0
+        }
+      },
+      "attempts_by_attempted_ns": {},
+      "clearance_by_start_ns": {
+        "paths": 0,
+        "censored": 0,
+        "labelled": 0,
+        "sum_realized_wealth_change_18": null
+      },
+      "labelled_first_arrival": 0,
+      "per_side_horizon_markouts": null,
+      "public_score_same_window": null,
+      "operating_net_edge": null,
+      "stage_cpu": null
+    }
+  ],
+  "checkpoint_history": {
+    "ledger_by_role": {
+      "maker": {
+        "trades": 11,
+        "quantity_atoms": 85,
+        "fee_missing": 0,
+        "known_fee_18": 0
+      },
+      "taker": {
+        "trades": 1,
+        "quantity_atoms": 7,
+        "fee_missing": 0,
+        "known_fee_18": 2006750000000000
+      },
+      "unknown": {
+        "trades": 0,
+        "quantity_atoms": 0,
+        "fee_missing": 0,
+        "known_fee_18": 0
+      }
+    },
+    "exec": {
+      "fills": 10,
+      "partial_fills": 0,
+      "cancels": 2006,
+      "rejections": 471,
+      "attempts_total": 1475
+    },
+    "exposure_counts": {
+      "interrupted_exposures": 0,
+      "censored_labels": 0,
+      "settled_labels": 0,
+      "diagnostic_exposures_evicted": 0
+    },
+    "retained_command_attempt_labels": {
+      "review_deadline": 141,
+      "intervening_cut": 1753,
+      "singleton_print": 361,
+      "touch": 1204,
+      "multiple_native_print": 241
+    },
+    "markouts": [
+      {
+        "mature": 8,
+        "unavailable": 2,
+        "signed_price_delta_atoms": 1,
+        "official_bps": {
+          "observed": 8,
+          "unavailable": 2,
+          "gross_bps_sum": 1.4023278642546628,
+          "fee_observed": 8,
+          "after_fill_fee_bps_sum": 1.4023278642546628
+        }
+      },
+      {
+        "mature": 10,
+        "unavailable": 0,
+        "signed_price_delta_atoms": -8,
+        "official_bps": {
+          "observed": 10,
+          "unavailable": 0,
+          "gross_bps_sum": -11.24066580002541,
+          "fee_observed": 10,
+          "after_fill_fee_bps_sum": -11.24066580002541
+        }
+      },
+      {
+        "mature": 9,
+        "unavailable": 1,
+        "signed_price_delta_atoms": 12,
+        "official_bps": {
+          "observed": 9,
+          "unavailable": 1,
+          "gross_bps_sum": 16.877915700726362,
+          "fee_observed": 9,
+          "after_fill_fee_bps_sum": 16.877915700726362
+        }
+      },
+      {
+        "mature": 8,
+        "unavailable": 2,
+        "signed_price_delta_atoms": 24,
+        "official_bps": {
+          "observed": 8,
+          "unavailable": 2,
+          "gross_bps_sum": 33.618884587135355,
+          "fee_observed": 8,
+          "after_fill_fee_bps_sum": 33.618884587135355
+        }
+      }
+    ],
+    "bbo_markouts": [
+      {
+        "mid_bps": {
+          "observed": 0,
+          "unavailable": 10,
+          "gross_bps_sum": 0,
+          "fee_observed": 0,
+          "after_fill_fee_bps_sum": 0
+        },
+        "displayed_exit_bps": {
+          "observed": 0,
+          "unavailable": 10,
+          "gross_bps_sum": 0,
+          "fee_observed": 0,
+          "after_fill_fee_bps_sum": 0
+        }
+      },
+      {
+        "mid_bps": {
+          "observed": 0,
+          "unavailable": 10,
+          "gross_bps_sum": 0,
+          "fee_observed": 0,
+          "after_fill_fee_bps_sum": 0
+        },
+        "displayed_exit_bps": {
+          "observed": 0,
+          "unavailable": 10,
+          "gross_bps_sum": 0,
+          "fee_observed": 0,
+          "after_fill_fee_bps_sum": 0
+        }
+      },
+      {
+        "mid_bps": {
+          "observed": 0,
+          "unavailable": 10,
+          "gross_bps_sum": 0,
+          "fee_observed": 0,
+          "after_fill_fee_bps_sum": 0
+        },
+        "displayed_exit_bps": {
+          "observed": 0,
+          "unavailable": 10,
+          "gross_bps_sum": 0,
+          "fee_observed": 0,
+          "after_fill_fee_bps_sum": 0
+        }
+      },
+      {
+        "mid_bps": {
+          "observed": 6,
+          "unavailable": 4,
+          "gross_bps_sum": -5.609417329161341,
+          "fee_observed": 6,
+          "after_fill_fee_bps_sum": -5.609417329161341
+        },
+        "displayed_exit_bps": {
+          "observed": 6,
+          "unavailable": 4,
+          "gross_bps_sum": -9.81650679406802,
+          "fee_observed": 6,
+          "after_fill_fee_bps_sum": -9.81650679406802
+        }
+      },
+      {
+        "mid_bps": {
+          "observed": 9,
+          "unavailable": 1,
+          "gross_bps_sum": -8.41448638545504,
+          "fee_observed": 9,
+          "after_fill_fee_bps_sum": -8.41448638545504
+        },
+        "displayed_exit_bps": {
+          "observed": 9,
+          "unavailable": 1,
+          "gross_bps_sum": -15.42467451575883,
+          "fee_observed": 9,
+          "after_fill_fee_bps_sum": -15.42467451575883
+        }
+      }
+    ],
+    "markout_horizons_s": [
+      1,
+      10,
+      60,
+      300
+    ],
+    "bbo_horizons_ms": [
+      10,
+      50,
+      100,
+      500,
+      1000
+    ]
+  },
+  "public_status": {
+    "wal_sequence": 3435393,
+    "wal_chain_sha256": "0269816e88420f772793a7ba627250c98aff1fd6a9138dfdae353763aebd170f",
+    "promotions": 75,
+    "rejections": 80,
+    "last_decision": "kept the candidate: challenger c95c39431defea3d7ce7cf480b1e2fbdca258174b14da4e58f893c14b716a2b5 against candidate 3772f29b7da42c154091c2f7d569fd5c975d91d1b4790c33bbbc1bb191ac11fe on 15 later scored events (0 unsupported): log-likelihood -243.342 against incumbent -243.314 and Poisson -248.451, full model -243.342, reference market coefficient zeroed -249.102, count batches Some(4130), calibrated true"
+  },
+  "control_status": {
+    "wal_sequence": 3435454,
+    "published_fill_cells": 0,
+    "attempt_command_forecasts": 0,
+    "fill_forecast_errors": {
+      "samples": 0,
+      "joint_samples": 0,
+      "fill_brier": 0,
+      "lots_squared_error": 0,
+      "lots_squared_moment_squared_error": 0,
+      "joint_squared_error": 0,
+      "fill_interval_misses": 0,
+      "lots_interval_misses": 0,
+      "lots_squared_moment_interval_misses": 0,
+      "joint_interval_misses": 0
+    },
+    "joint_fill_labels": 0,
+    "joint_fill_censored": 0,
+    "funding_forecast_pairs": 0,
+    "inventory_exits": {
+      "open": null,
+      "completed": 0,
+      "censored": 1,
+      "total_seconds": 0,
+      "censored_seconds": 484.03752096,
+      "total_trading_pnl_atoms": 0,
+      "pnl_observations": 0
+    },
+    "post_confirmation_quantiles_seconds": {
+      "lower": 0.013572034,
+      "upper": 0.058253861
+    },
+    "cancel_confirmation_quantiles_seconds": {
+      "lower": 0.004961045,
+      "upper": 0.009266287
+    },
+    "amend_confirmation_quantiles_seconds": null,
+    "last_refusal": "Unknown: inventory lattice requires a reconciled private account"
+  },
+  "trader_report": {
+    "core_sequence": 8467447,
+    "economic_candidates": 0,
+    "maximum_ingress_lag_ns": 5005802114,
+    "peak_rss_bytes": 91205632,
+    "decisions_chosen": 465,
+    "decisions_unknown": 1435428
+  }
+}
