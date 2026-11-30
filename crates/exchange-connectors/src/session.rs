@@ -57,6 +57,9 @@ pub struct Session {
     /// it on only in a run that measured the clock in bounds at its start
     /// and has not latched the halt itself.
     clear_clock_halt_on_reconcile: bool,
+    /// The driver saw the independent watchdog ready on this turn: a
+    /// complete reconciliation may then release `watchdog_unavailable`.
+    clear_watchdog_halt_on_reconcile: bool,
     /// The bound fee schedule expired during this run
     /// (`expire_fee_schedule`): no quote is decided again until a restart.
     fee_schedule_expired: Option<String>,
@@ -307,6 +310,7 @@ impl Session {
             decision_refusals: std::cell::Cell::new(0),
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
+            clear_watchdog_halt_on_reconcile: false,
             fee_schedule_expired: None,
         })
     }
@@ -1612,6 +1616,10 @@ impl Session {
     pub fn set_clear_clock_halt_on_reconcile(&mut self, clear: bool) {
         self.clear_clock_halt_on_reconcile = clear;
     }
+    /// See `clear_watchdog_halt_on_reconcile`.
+    pub fn set_clear_watchdog_halt_on_reconcile(&mut self, clear: bool) {
+        self.clear_watchdog_halt_on_reconcile = clear;
+    }
     /// Halts a complete reconciliation clears.
     pub(crate) fn reconcile_clears(&self) -> Vec<&'static str> {
         let mut halts = vec![
@@ -1635,6 +1643,9 @@ impl Session {
         }
         if self.clear_clock_halt_on_reconcile {
             halts.push(crate::clock_check::SERVER_CLOCK_HALT);
+        }
+        if self.clear_watchdog_halt_on_reconcile {
+            halts.push("watchdog_unavailable");
         }
         halts
     }
