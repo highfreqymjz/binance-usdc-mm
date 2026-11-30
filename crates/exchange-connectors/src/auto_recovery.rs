@@ -1233,7 +1233,19 @@ fn decode_mark(binding: &Binding, body: &[u8]) -> Result<i64> {
     if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
         return Err("foreign mark instrument".into());
     }
-    let mark = crate::decimal(&v["markPrice"], binding.contract.units().price_decimals)?;
+    // Binance publishes the mark with more digits than the price grid
+    // ("71.16770256" on a 0.01 tick). Like the public mark stream, round
+    // half-up to the nearest price atom: a mark is never an order price.
+    let text = match &v["markPrice"] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return Err("missing exact decimal".into()),
+    };
+    let mark = i64::try_from(mm_core::nearest_atoms(
+        &text,
+        binding.contract.units().price_decimals,
+    )?)
+    .map_err(|_| "mark price overflow")?;
     if mark <= 0 {
         return Err("invalid mark price".into());
     }
