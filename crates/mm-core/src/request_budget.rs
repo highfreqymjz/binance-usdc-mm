@@ -468,13 +468,16 @@ impl RequestBudget {
                     .get(dimension)
                     .and_then(|windows| windows.get(&start))
                     .ok_or("missing server-counter baseline for possible request window")?;
-                if usage
-                    .upper_bound()?
+                let used = usage.upper_bound()?;
+                if used
                     .checked_add(*reserve)
                     .ok_or("protected request cost overflow")?
                     > self.limits[dimension].capacity
                 {
-                    return Err("shared venue request capacity exceeded".into());
+                    return Err(format!(
+                        "shared venue request capacity exceeded: {dimension} window {start} used {used} + protected {reserve} > {}",
+                        self.limits[dimension].capacity
+                    ));
                 }
             }
         }
@@ -571,7 +574,10 @@ impl RequestBudget {
                         .and_then(|n| n.checked_add(reserve))
                         .ok_or("request cost overflow")?;
                     if required > next.limits[dimension].capacity {
-                        return Err("shared venue request capacity exceeded".into());
+                        return Err(format!(
+                            "shared venue request capacity exceeded: {dimension} window {start} needs {required} > {}",
+                            next.limits[dimension].capacity
+                        ));
                     }
                     bucket.reserved = bucket
                         .reserved
