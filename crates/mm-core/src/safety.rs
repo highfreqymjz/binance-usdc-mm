@@ -313,7 +313,16 @@ impl Safety {
             || margin > h.free_margin
             || h.isolated_equity < h.maintenance_and_exit
         {
-            return Err("shared loss/experiment/margin budget exceeded".into());
+            return Err(format!(
+                "shared loss/experiment/margin budget exceeded: loss {loss}/{} experiment \
+                 {experiment}/{} margin {margin}/{} isolated equity {}/{} over {} reservations",
+                mandate.maximum_loss_product_atoms,
+                mandate.experiment_loss_product_atoms,
+                h.free_margin,
+                h.isolated_equity,
+                h.maintenance_and_exit,
+                self.reservations.len(),
+            ));
         }
         Ok(())
     }
