@@ -2,40 +2,132 @@
 //! Required evidence persistence and incremental WAL consumption bypass this gate.
 
 #[cfg(target_os = "linux")]
-use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::{LazyLock, Mutex}};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        LazyLock, Once,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
 
 #[cfg(target_os = "linux")]
-static PRESSURE_COUNTERS: LazyLock<Mutex<BTreeMap<PathBuf, u64>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+const OBSERVATION_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(target_os = "linux")]
+const MAXIMUM_OBSERVATION_AGE_MS: u64 = 1_000;
 
-/// Recheck headroom before solver allocation stages. Current usage includes
-/// the previous publication, retained candidates and concurrent process memory.
+#[cfg(target_os = "linux")]
+static OBSERVER_START: Once = Once::new();
+#[cfg(target_os = "linux")]
+static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+// A monotone debit allows a new observation to account for allocations
+// admitted while its host files were being read.
+#[cfg(target_os = "linux")]
+static RESERVED_TOTAL: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static RESERVED_ACTIVE: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static RESERVATION_LIMIT: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static OBSERVATION_EXPIRES_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static SOLVER_RESERVED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Start once during initialization, before the numerical allocation path.
+pub(crate) fn start_observer() {
+    #[cfg(target_os = "linux")]
+    OBSERVER_START.call_once(|| {
+        let mut counters = BTreeMap::new();
+        observe_resources(&mut counters);
+        // If startup fails, the initial observation expires and routine work
+        // defers. Authoritative processing and protection still proceed.
+        let _ = std::thread::Builder::new()
+            .name("host-resources".into())
+            .spawn(move || {
+                super::lower_priority();
+                loop {
+                    std::thread::sleep(OBSERVATION_INTERVAL);
+                    observe_resources(&mut counters);
+                }
+            });
+    });
+}
+
+/// Collect a solver's estimated bytes for the duration of its computation.
+/// Nested computation uses the same reservation. Returning a result only
+/// releases the active debit. The total is credited by the next host sample,
+/// which also observes publications retained by readers.
+pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "linux")]
+    {
+        struct Reservation;
+        impl Drop for Reservation {
+            fn drop(&mut self) {
+                let bytes = SOLVER_RESERVED.with(|reserved| reserved.replace(None).unwrap_or(0));
+                RESERVED_ACTIVE.fetch_sub(bytes, SeqCst);
+            }
+        }
+        let _reservation = SOLVER_RESERVED.with(|reserved| {
+            if reserved.get().is_some() {
+                None
+            } else {
+                reserved.set(Some(0));
+                Some(Reservation)
+            }
+        });
+        compute()
+    }
+    #[cfg(not(target_os = "linux"))]
+    compute()
+}
+
+/// Reserve estimated buffer bytes without reading host files or taking a lock.
 pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let (pressured, cgroup_headroom) = cgroup_pressure();
-        if pressured {
-            return Err("Unknown: solver unavailable under host resource pressure".into());
-        }
         let requested = u64::try_from(additional_bytes)
             .map_err(|_| "inventory allocation size exceeds host address space")?;
-        let mut headroom = None;
-        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-            headroom = text.lines().find_map(|line| {
-                let tail = line.strip_prefix("MemAvailable:")?;
-                tail.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
-            });
-        }
-        if let Some(available) = cgroup_headroom {
-            headroom = Some(headroom.map_or(available, |previous| previous.min(available)));
-        }
-        if headroom.is_some_and(|available| requested >= available) {
-            return Err("Unknown: solver buffer exceeds current memory headroom".into());
-        }
+        return SOLVER_RESERVED.with(|reserved| {
+            let next = reserved
+                .get()
+                .and_then(|bytes| bytes.checked_add(requested))
+                .ok_or("Unknown: missing solver reservation or allocation size overflow")?;
+            let limit = current_limit().ok_or(
+                "Unknown: solver unavailable under host resource pressure or stale observation",
+            )?;
+            if requested == 0 {
+                return (RESERVED_TOTAL.load(SeqCst) < limit)
+                    .then_some(())
+                    .ok_or_else(|| "Unknown: solver buffer exceeds current memory headroom".into());
+            }
+            // The sample reads cumulative reservations before active ones.
+            // Publish this active reservation before charging the total.
+            RESERVED_ACTIVE
+                .try_update(SeqCst, SeqCst, |bytes| bytes.checked_add(requested))
+                .map_err(|_| "solver reservation size overflow")?;
+            let admitted = RESERVED_TOTAL
+                .try_update(SeqCst, SeqCst, |bytes| {
+                    bytes.checked_add(requested).filter(|&next| next < limit)
+                })
+                .is_ok_and(|prior| current_limit().is_some_and(|limit| prior + requested < limit));
+            if !admitted {
+                RESERVED_ACTIVE.fetch_sub(requested, SeqCst);
+                return Err("Unknown: solver buffer exceeds current memory headroom".into());
+            }
+            reserved.set(Some(next));
+            Ok(())
+        });
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = additional_bytes;
-    Ok(())
+    {
+        let _ = additional_bytes;
+        Ok(())
+    }
 }
 
 /// Defer routine refinement while measured memory stalls, an enforced memory
@@ -43,7 +135,8 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
 pub(super) fn routine_work_should_wait() -> bool {
     #[cfg(target_os = "linux")]
     {
-        cgroup_pressure().0
+        start_observer();
+        current_limit().is_none_or(|limit| RESERVED_TOTAL.load(SeqCst) >= limit)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -52,10 +145,55 @@ pub(super) fn routine_work_should_wait() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn cgroup_pressure() -> (bool, Option<u64>) {
+fn current_limit() -> Option<u64> {
+    if elapsed_ms() >= OBSERVATION_EXPIRES_MS.load(SeqCst) {
+        return None;
+    }
+    let limit = RESERVATION_LIMIT.load(SeqCst);
+    (limit != 0).then_some(limit)
+}
+
+#[cfg(target_os = "linux")]
+fn elapsed_ms() -> u64 {
+    u64::try_from(ORIGIN.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(target_os = "linux")]
+fn observe_resources(counters: &mut BTreeMap<PathBuf, u64>) {
+    let observed_ms = elapsed_ms();
+    let total = RESERVED_TOTAL.load(SeqCst);
+    let active = RESERVED_ACTIVE.load(SeqCst);
+    let (pressured, cgroup) = cgroup_pressure(counters);
+    let host = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let tail = line.strip_prefix("MemAvailable:")?;
+                tail.split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_mul(1024)
+            })
+        });
+    let limit = if pressured {
+        0
+    } else {
+        host.into_iter().chain(cgroup).min().map_or(0, |headroom| {
+            total.saturating_add(headroom.saturating_sub(active))
+        })
+    };
+    RESERVATION_LIMIT.store(limit, SeqCst);
+    OBSERVATION_EXPIRES_MS.store(
+        observed_ms.saturating_add(MAXIMUM_OBSERVATION_AGE_MS),
+        SeqCst,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_pressure(counters: &mut BTreeMap<PathBuf, u64>) -> (bool, Option<u64>) {
     let mut headroom: Option<u64> = None;
     let mut pressured = memory_stalled(Path::new("/proc/pressure/memory"));
-    let Ok(mut counters) = PRESSURE_COUNTERS.lock() else { return (true, None); };
     let directories = cgroup_directories();
     for directory in &directories {
         let current = std::fs::read_to_string(directory.join("memory.current"))

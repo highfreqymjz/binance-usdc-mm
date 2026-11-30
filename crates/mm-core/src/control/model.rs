@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 26;
+pub const MODEL_SCHEMA_VERSION: u32 = 27;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -65,6 +65,8 @@ pub struct MarketQualification {
     pub count_calibration: Option<crate::joint::hawkes::batch::CountCalibration>,
     pub candidate_log_likelihood: f64,
     pub reference_log_likelihood: f64,
+    pub poisson_log_likelihood: f64,
+    pub promotion_log_evidence_threshold: f64,
     pub with_reference_market_log_likelihood: f64,
     pub without_reference_market_log_likelihood: f64,
     pub scored_through: Watermark,
@@ -243,10 +245,16 @@ impl MarketLaw {
                 || q.exposure_seconds < 0.0
                 || !q.candidate_log_likelihood.is_finite()
                 || !q.reference_log_likelihood.is_finite()
+                || !q.poisson_log_likelihood.is_finite()
+                || !q.promotion_log_evidence_threshold.is_finite()
+                || q.promotion_log_evidence_threshold <= 0.0
                 || !q.with_reference_market_log_likelihood.is_finite()
                 || q.candidate_log_likelihood != q.with_reference_market_log_likelihood.max(q.without_reference_market_log_likelihood)
                 || !q.without_reference_market_log_likelihood.is_finite()
-                || q.candidate_log_likelihood <= q.reference_log_likelihood
+                || !(q.candidate_log_likelihood - q.reference_log_likelihood).is_finite()
+                || !(q.candidate_log_likelihood - q.poisson_log_likelihood).is_finite()
+                || q.candidate_log_likelihood - q.reference_log_likelihood < q.promotion_log_evidence_threshold
+                || q.candidate_log_likelihood - q.poisson_log_likelihood < q.promotion_log_evidence_threshold
                 || (!self.features.contains(&MarketFeature::ReferenceImbalance)
                     && q.candidate_log_likelihood != q.without_reference_market_log_likelihood)
                 || (self.features.contains(&MarketFeature::ReferenceImbalance)

@@ -5,8 +5,8 @@
 # never forks the stale primary over it.
 #
 # Instance name = run directory under /var/lib/mm, e.g.
-#   mm-watchdog@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/
-#   emergency core WAL: /var/lib/mm/binance-BTCUSDC/emergency/core.wal
+#   mm-watchdog@<instance>.service -> /var/lib/mm/<instance>/
+#   emergency core WAL: /var/lib/mm/<instance>/emergency/core.wal
 # See deploy/README.md.
 [Unit]
 Description=Fenced watchdog %i (emergency takeover only, cancel/reduce/reconcile)

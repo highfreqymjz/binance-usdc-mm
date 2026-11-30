@@ -13,7 +13,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 44;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 46;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -297,7 +297,7 @@ impl LocalContinuation {
     pub(crate) fn renewal_inputs_sha256(&self) -> Result<String> {
         let boundary = &self.inventory_boundary;
         let original_inputs = (
-            "renewal-continuation-inputs-v3",
+            "renewal-continuation-inputs-v4",
             (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
                 self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
             (&self.clearance_branches, &self.clearance_scopes, &self.official_mark_risk, &self.resting_orders, &self.resting_inventory_reference,

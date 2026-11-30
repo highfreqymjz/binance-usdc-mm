@@ -100,6 +100,25 @@ impl<R: Read> Read for CheckpointInput<R> {
     }
 }
 
+struct VerifiedBody<R> {
+    source: R,
+    hash: Sha256,
+    size: u64,
+    limit: u64,
+}
+
+impl<R: Read> Read for VerifiedBody<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.source.read(bytes)?;
+        self.size += count as u64;
+        if self.size > self.limit {
+            return Err(io::Error::other("checkpoint state exceeds its declared length"));
+        }
+        self.hash.update(&bytes[..count]);
+        Ok(count)
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -324,23 +343,34 @@ fn decode_reader<R: Read + Seek>(mut source: R, length: u64) -> std::result::Res
     }
     source.seek(SeekFrom::Start(offset)).map_err(unavailable)?;
     let payload = BufReader::new(CheckpointInput((&mut source).take(payload_len)));
-    let mut verified = HashedBody { sink: io::sink(), hash: Sha256::new(), size: 0, limit: header.state_bytes };
-    let mut decoder = flate2::bufread::ZlibDecoder::new(payload);
-    io::copy(&mut decoder, &mut verified).map_err(|e| state_refusal(err(e)))?;
-    if decoder.total_in() != payload_len {
+    let mut verified = VerifiedBody {
+        source: flate2::bufread::ZlibDecoder::new(payload),
+        hash: Sha256::new(),
+        size: 0,
+        limit: header.state_bytes,
+    };
+    let current_version = header.state_version == crate::engine::STATE_VERSION;
+    let decoded = if current_version {
+        let buffered = BufReader::with_capacity(1 << 16, &mut verified);
+        Some(serde_json::from_reader(buffered).map_err(|e| state_refusal(err(e)))?)
+    } else {
+        // Verify integrity before classifying a foreign schema without parsing it.
+        io::copy(&mut verified, &mut io::sink()).map_err(|e| state_refusal(err(e)))?;
+        None
+    };
+    if verified.source.total_in() != payload_len {
         return Err(invalid("incomplete or trailing checkpoint payload"));
     }
     if verified.size != header.state_bytes || header.state_sha256 != hex(&verified.hash.finalize()) {
         return Err(invalid("checkpoint header disagrees with its state"));
     }
-    // Intact (checksummed) but of another structure: never parsed.
-    if header.state_version != crate::engine::STATE_VERSION {
+    let Some(decoded) = decoded else {
         return Err(Refusal::Incompatible {
             sequence: header.sequence,
             found: header.state_version,
             expected: crate::engine::STATE_VERSION,
         });
-    }
+    };
     fn body<R: Read + Seek>(source: &mut R, offset: u64, length: u64)
         -> std::result::Result<impl BufRead + '_, Refusal> {
         source.seek(SeekFrom::Start(offset)).map_err(|e| Refusal::Unavailable(err(e)))?;
@@ -348,8 +378,6 @@ fn decode_reader<R: Read + Seek>(mut source: R, length: u64) -> std::result::Res
         let stream: Box<dyn Read + '_> = Box::new(flate2::bufread::ZlibDecoder::new(raw));
         Ok(BufReader::with_capacity(1 << 16, stream))
     }
-    let decoded = serde_json::from_reader(body(&mut source, offset, payload_len)?)
-        .map_err(|e| state_refusal(err(e)))?;
     let state = parse_state(&header, decoded, body(&mut source, offset, payload_len)?)?;
     Ok((header, state))
 }
@@ -503,13 +531,6 @@ impl FileStamp {
 pub(crate) fn write_state(journal: &Path, state: &State, sequence: u64, chain_hash: [u8; 32],
     wal_position: Option<crate::journal::ReadPosition>, maximum: Option<u64>) -> Result<(PathBuf, u64, FileStamp, crate::engine::CheckpointArchives)> {
     let limit = maximum.unwrap_or(MAXIMUM_BYTES).min(MAXIMUM_BYTES);
-    let body = serialize_body(state, io::sink(), MAXIMUM_BYTES)?;
-    let header = Header {
-        version: VERSION, sequence, chain_hash: hex(&chain_hash), state_sequence: state.sequence,
-        state_bytes: body.size, state_sha256: hex(&body.hash.finalize()), requests_ready: ready(state),
-        state_version: crate::engine::STATE_VERSION, wal_position,
-    };
-    let head = serde_json::to_vec(&header).map_err(err)?;
     let target = path(journal, sequence);
     let temporary = temporary(&target);
     let mut options = OpenOptions::new();
@@ -527,26 +548,54 @@ pub(crate) fn write_state(journal: &Path, state: &State, sequence: u64, chain_ha
     file.try_lock()
         .map_err(|e| format!("checkpoint temporary file held by another writer: {e}"))?;
     file.set_len(0).map_err(err)?;
-    let mut content = HashedBody {
-        sink: &mut file, hash: Sha256::new(), size: 0,
-        limit: limit.checked_sub(32).ok_or("checkpoint budget too small")?,
+    let encoder = flate2::write::ZlibEncoder::new(&mut file, flate2::Compression::fast());
+    let encoded = serialize_body(state, encoder, MAXIMUM_BYTES)?;
+    let state_bytes = encoded.size;
+    let state_sha256 = hex(&encoded.hash.finalize());
+    let mut file = encoded.sink.finish().map_err(err)?;
+    let compressed_bytes = file.stream_position().map_err(err)?;
+    let header = Header {
+        version: VERSION, sequence, chain_hash: hex(&chain_hash), state_sequence: state.sequence,
+        state_bytes, state_sha256, requests_ready: ready(state),
+        state_version: crate::engine::STATE_VERSION, wal_position,
     };
-    content.write_all(MAGIC).map_err(err)?;
-    content.write_all(&u32::try_from(head.len()).map_err(err)?.to_le_bytes()).map_err(err)?;
-    content.write_all(&head).map_err(err)?;
-    let encoder = flate2::write::ZlibEncoder::new(&mut content, flate2::Compression::fast());
-    {
-        let encoded = serialize_body(state, encoder, header.state_bytes)?;
-        let encoded_size = encoded.size;
-        let encoded_hash = hex(&encoded.hash.finalize());
-        let _ = encoded.sink.finish().map_err(err)?;
-        if encoded_size != header.state_bytes || encoded_hash != header.state_sha256 {
-            return Err("checkpoint state changed during serialization".into());
-        }
+    let head = serde_json::to_vec(&header).map_err(err)?;
+    let prefix_bytes = 12u64.checked_add(head.len() as u64).ok_or("checkpoint header size overflow")?;
+    let content_bytes = prefix_bytes.checked_add(compressed_bytes)
+        .filter(|size| size.checked_add(32).is_some_and(|total| total <= limit))
+        .ok_or("checkpoint exceeds its recovery bound")?;
+
+    // The state is serialized once. Shift the compressed body to make room
+    // for the header, whose verified length and digest are now known.
+    file.set_len(content_bytes).map_err(err)?;
+    let mut remaining = compressed_bytes;
+    let mut chunk = vec![0u8; 1 << 16];
+    while remaining > 0 {
+        let count = remaining.min(chunk.len() as u64) as usize;
+        let source = remaining - count as u64;
+        file.seek(SeekFrom::Start(source)).map_err(err)?;
+        file.read_exact(&mut chunk[..count]).map_err(err)?;
+        file.seek(SeekFrom::Start(prefix_bytes + source)).map_err(err)?;
+        file.write_all(&chunk[..count]).map_err(err)?;
+        remaining = source;
     }
-    let length = content.size + 32;
-    let checksum = content.hash.clone().finalize();
-    drop(content);
+    file.seek(SeekFrom::Start(0)).map_err(err)?;
+    file.write_all(MAGIC).map_err(err)?;
+    file.write_all(&u32::try_from(head.len()).map_err(err)?.to_le_bytes()).map_err(err)?;
+    file.write_all(&head).map_err(err)?;
+
+    let mut checksum = Sha256::new();
+    file.rewind().map_err(err)?;
+    let mut remaining = content_bytes;
+    while remaining > 0 {
+        let count = remaining.min(chunk.len() as u64) as usize;
+        file.read_exact(&mut chunk[..count]).map_err(err)?;
+        checksum.update(&chunk[..count]);
+        remaining -= count as u64;
+    }
+    let length = content_bytes + 32;
+    file.seek(SeekFrom::Start(content_bytes)).map_err(err)?;
+    let checksum = checksum.finalize();
     file.write_all(&checksum).map_err(err)?;
     file.rewind().map_err(err)?;
     let (_, restored) = decode_reader(&mut file, length).map_err(err)?;

@@ -1,10 +1,6 @@
 # 实时系统部署
 
-## 系统清理原则
-
-新路径接管并通过恢复、核账与学习验证后，一并删除退役的实现、旧格式读写器、兼容分支、命令、配置、部署引用、专用测试及操作说明。生产只接受当前格式。释放旧数据前，先核对权威事实、未决义务及消费水位已完整交接。
-
-本项目服务于单人维护、单交易对、双核服务器上的盈利型做市系统。每项复杂度都按三点判断：是否影响真实盈利能力，是否可能造成资金损失、重复下单或无法恢复真实仓位，是否影响模型依据真实数据持续自适应。三项均不受影响的功能应删除或合并。保留最小可靠的权威事实、未决义务、唯一账务入账、学习增量和恢复状态；优先消除重复持久化、重复归档认证、重复诊断、配置与入口。迁移必须先切换并核实实际消费者，不得削弱风险保护或未经授权开启真实交易。历史运行证据保持原样。
+旧版本退出、权威状态交接与数据清理见[迁移清单](../docs/CLEANUP_AND_MIGRATION.md)。
 
 本页记录当前 Live 配置、发布和只读查询入口，不是新的数学或授权合同。最终发布、真实账户授权、证据交接和验收以[最终设计](../docs/FINAL_SYSTEM_DESIGN.md) §11–13 为准。
 
@@ -20,7 +16,7 @@ Learner 服务由 `mm-learner@` 单元管理，实际资源占用应在目标机
 
 Live Execution 使用 `mm-real@` 单元模板、独立启动授权和对应的 `mm-watchdog@` 实例，并拉起同实例的 Learner，停止或重启主单元时联动 Learner。Learner 保留独立的用户、写目录、网络隔离和内存限制。
 
-最终发布包含单写者 Trader、无发送权限的 Learner、独立 watchdog，以及真实查询与只读监控入口。安装器须核验构建 SHA、清单、目标 Linux ABI、配置权限、磁盘空间和服务账户。模型由持续运行的 Learner 实时预热、校准并发布；回放、诊断冻结及离线复算工具不在部署包中。`learner` 进程内运行两个工作器：公共市场 Learner 在检查点提交后写入 `public-committed.json`；控制 Learner 读取该现任候选和从已提交 Core WAL 派生的自身订单学习事件，校准执行律、按证据窗口更新约束影子价格，核对局部续值与处置包络是否覆盖当前经营切面，并在 `learner_directory/control-publication.json` 原子发布模型及适用的 `ControlSnapshot`，状态写在 `control-learner.json`（WAL 水位、市场样本数、执行成交与延迟样本数、已完成证据窗口数、当前乘子、已发布身份和最近拒绝原因）。Trader 每个生命周期 tick 读取发布：模型须绑定当前合同指纹和授权终点 T，快照须绑定已安装模型和授权指纹，安装为 Core 事件 `InstallModel`/`InstallControl` 持久化，实例目录 `model_lifecycle.json` 记录阶段（bootstrapping / warming / active / degraded / recovering）、安装次数、重形成记忆次数和拒绝原因。快照过期或失效时 Trader 继续保护与核账，不用过期快照新增风险。Trader 和 Learner 使用同一版二进制切换，共用 `mm` 组读取发布文件和留存确认 `retention-v3.json`。上线和升级证据见[运行手册](../docs/OPERATIONS.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
+安装器核验发布摘要、清单、Linux ABI、配置权限、磁盘空间和服务账户。Trader 与 Learner 使用同一版二进制，通过 `mm` 组共享发布及留存确认文件。模型发布、安装、撤回和 WAL 留存见[运行手册](../docs/OPERATIONS.md)。
 
 ## 当前发布脚本与授权文件
 
@@ -80,7 +76,8 @@ Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.
 
 服务器主进程在后台运行，不需要终端保持打开。SSH 只用于操作、查看和诊断；关闭终端、离开或网络中断，不应停止服务器进程或使订单失去保护。
 
-`exchange-connectors status` 提供只读状态查询。以下命令使用实例环境文件中的 `VENUE`、`SYMBOL` 和 `ENVIRONMENT`。
+`exchange-connectors status` 提供只读状态查询。以下命令使用实例环境文件中的 `VENUE`、`SYMBOL` 和 `ENVIRONMENT`，以及指向实际实例目录的 `INSTANCE_DIR`。
+将 `INSTANCE_DIR` 设为对应部署实例目录，例如 `/var/lib/mm/<instance>`。
 
 ### 单次状态查询
 
@@ -89,7 +86,7 @@ Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.
 ```sh
 /opt/mm/current/bin/exchange-connectors \
   --venue "$VENUE" --symbol "$SYMBOL" --environment "$ENVIRONMENT" \
-  status --socket /var/lib/mm/binance-BTCUSDC/status.sock
+  status --socket "$INSTANCE_DIR/status.sock"
 ```
 
 输出包含六个固定区域：
@@ -110,7 +107,7 @@ Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.
 ```sh
 /opt/mm/current/bin/exchange-connectors \
   --venue "$VENUE" --symbol "$SYMBOL" --environment "$ENVIRONMENT" \
-  status --socket /var/lib/mm/binance-BTCUSDC/status.sock --watch --interval-ms 1000
+  status --socket "$INSTANCE_DIR/status.sock" --watch --interval-ms 1000
 ```
 
 聚合成交的原始单调采样和落盘接收顺序属于不同证据。连续时钟资格缺失或公共覆盖出现缺口时，Trader 标记市场状态降级并停止决策，权威收据仍写入 Core WAL；覆盖恢复后记忆从静止重新形成。适用的初始误差上界随解析记忆衰减并进入首达、成交和价值区间，模型决策依赖这些区间。目标机须核对降级、恢复和覆盖间断。验收口径见[运行手册](../docs/OPERATIONS.md)和[数学验收](../docs/MATHEMATICAL_ACCEPTANCE.md)。
@@ -148,7 +145,7 @@ Real 的处置授权需区分正常 post-only 报价、主动 reduce-only 与模
 
 ## 记忆预热与在线校准运行证据
 
-Public Learner policy 的 `memory_residual_confidence` 声明联合置信水平。模型发布时，Learner 从已验证 Core WAL 重放公开成交以形成精确解析记忆；覆盖恢复事件后从恢复切面重新形成记忆，并只比较该切面之后的成交游标。兼容基底和连续覆盖可复用原残差证据并传播衰减上界。缺失历史的残差界由平稳次临界 Hawkes 主导过程假设与 Markov 联合界自主计算，证据绑定假设参数身份、Core 水位、形成切面、方法、置信水平及逐衰减坐标上界。该统计界以缺失历史由拟合的平稳次临界主导过程覆盖为条件，稳定性证书本身不证明该假设。残差进入强度、成交概率和经济价值区间，排序不能区分时保留 Unknown。历史不可恢复或安装水位与初始化证据不一致时，不授予绝对记忆资格。
+Public Learner policy 的 `statistical_confidence` 声明记忆残差界和候选晋升检验所用置信水平。模型发布时，Learner 从已验证 Core WAL 重放公开成交以形成精确解析记忆；覆盖恢复事件后从恢复切面重新形成记忆，并只比较该切面之后的成交游标。已形成且身份匹配的残差证据可在连续覆盖中传播衰减上界。缺失历史的残差界由平稳次临界 Hawkes 主导过程假设与 Markov 联合界自主计算，证据绑定假设参数身份、Core 水位、形成切面、方法、置信水平及逐衰减坐标上界。该统计界以缺失历史由拟合的平稳次临界主导过程覆盖为条件，稳定性证书本身不证明该假设。残差进入强度、成交概率和经济价值区间，排序不能区分时保留 Unknown。历史不可恢复或安装水位与初始化证据不一致时，不授予绝对记忆资格。
 
 Trader 与 Learner 全程并行，后者不持有交易发送权限。监控须记录预热状态、公共与自身订单覆盖、当前模型与快照身份、统计消费水位、已完成证据窗口与乘子、发布年龄、快照资格与拒绝原因。真实订单的尝试、确认延迟、成交和终态进入控制 Learner 的执行律校准；没有 Real 授权时执行律的服务比例与延迟保持未识别区间，经营资格不成立，仅验证公共预测与无发送决策链。校准闭环和重启恢复有效统计是正式发布要求。脚本说明对应当前实现，实机状态见实现状态文档。
 

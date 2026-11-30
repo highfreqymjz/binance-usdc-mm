@@ -37,10 +37,10 @@ use std::{
     time::Duration,
 };
 
-const CHECKPOINT: &str = "control-learner-v3.json.gz";
+const CHECKPOINT: &str = "control-learner-v5.json.gz";
 const PUBLICATION_FILE: &str = "control-publication.json";
 const STATUS_FILE: &str = "control-learner.json";
-const RETENTION: &str = "retention-v3.json";
+const RETENTION: &str = "retention-v5.json";
 pub(crate) const MAX_CONTROL_BYTES: u64 = 1 << 20;
 pub(crate) const MAX_PUBLICATION_BYTES: u64 = 256 << 20;
 const MAX_BUNDLE_BYTES: u64 = MAX_PUBLICATION_BYTES + MAX_CONTROL_BYTES;
@@ -210,10 +210,10 @@ fn remove_obsolete_publication(path: &Path) -> Result<()> {
     let Some(publication) = read_bounded::<PublicationSchemaInspection>(path, MAX_BUNDLE_BYTES)? else {
         return Ok(());
     };
-    let schema = publication
+    let current_schema = publication
         .snapshot
         .and_then(|snapshot| snapshot.schema_version);
-    if schema.is_some_and(|version| version < SNAPSHOT_SCHEMA_VERSION) {
+    if current_schema != Some(SNAPSHOT_SCHEMA_VERSION) {
         fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
         sync_directory(path.parent().ok_or("publication directory missing")?)?;
     }
@@ -461,7 +461,7 @@ pub(crate) fn retention_watermarks(
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v34", policy, binding))
+    fingerprint(&("control-learner-v36", policy, binding))
 }
 
 pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
@@ -2549,7 +2549,6 @@ impl AttemptPortfolioCut {
                 });
             }
         }
-        let contract = &state.config.contract;
         let accounting_basis = AttemptAccountingBasis::capture(state);
         let mark = (|| {
             let mark = state.official_mark.as_ref()?;
@@ -2557,17 +2556,10 @@ impl AttemptPortfolioCut {
             if mark.price_atoms <= 0 || evaluated_ns.checked_sub(mark.receive_ns)? > maximum_age_ns {
                 return None;
             }
-            Some(AttemptMark { price_atoms: mark.price_atoms, receive_ns: mark.receive_ns })
+            Some(mark)
         })();
-        let marked_wealth_18 = (|| {
-            if !state.position_confirmed || state.ledger.missing_fees() != 0 {
-                return None;
-            }
-            if state.ledger.position == 0 {
-                return state.ledger.exact_trading_cash_ratio(contract.money_decimals).ok().map(|(cash, _)| cash);
-            }
-            state.ledger.exact_trading_wealth(mark.as_ref()?.price_atoms, contract.money_decimals).ok()
-        })();
+        let marked_wealth_18 = TerminalDisposalObservation::observed_wealth(state, state.position_confirmed, mark);
+        let mark = mark.map(|mark| AttemptMark { price_atoms: mark.price_atoms, receive_ns: mark.receive_ns });
         Some(Self {
             through, evaluated_ns, position_atoms: state.ledger.position,
             unsettled_reports: state.unsettled_terminal_reports().count(),
@@ -4533,6 +4525,18 @@ impl LearnerState {
     fn save(&mut self, directory: &Path, contract: &str, publication: Option<&Publication>) -> Result<()> {
         self.requests_ready = self.position.as_ref().map(|(_, _, state)| replay_request_readiness(state));
         evidence_checkpoint::publish_state(directory, CHECKPOINT, contract, self)?;
+        evidence_checkpoint::remove_stale_artifacts(
+            directory,
+            "control-learner-v",
+            ".json.gz",
+            CHECKPOINT,
+        )?;
+        evidence_checkpoint::remove_stale_artifacts(
+            directory,
+            "retention-v",
+            ".json",
+            RETENTION,
+        )?;
         let bookmark = self
             .position
             .as_ref()
@@ -4701,6 +4705,8 @@ fn market_law(
         count_calibration: p.count_calibration.clone(),
         candidate_log_likelihood: p.candidate_log_likelihood,
         reference_log_likelihood: p.reference_log_likelihood,
+        poisson_log_likelihood: p.poisson_log_likelihood,
+        promotion_log_evidence_threshold: p.promotion_log_evidence_threshold,
         with_reference_market_log_likelihood: p.with_reference_market_log_likelihood,
         without_reference_market_log_likelihood: p.without_reference_market_log_likelihood,
         scored_through: Watermark {
@@ -5227,11 +5233,26 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
     let _lock = super::public_learner::lock_checkpoint(directory)?;
     lower_priority();
+    super::resource_pressure::start_observer();
     let learner_identity = identity(policy, &config.binding)?;
     let contract_sha256 = fingerprint(&config.binding.contract)?;
     let authorization_sha256 = fingerprint(&config.core.mandate)?;
     let mut current = LearnerState::restore(directory, &learner_identity)?;
     authenticate_consumer_checkpoint(config, current.position.as_ref(), current.wal_position)?;
+    if current.position.is_some() {
+        evidence_checkpoint::remove_stale_artifacts(
+            directory,
+            "control-learner-v",
+            ".json.gz",
+            CHECKPOINT,
+        )?;
+        evidence_checkpoint::remove_stale_artifacts(
+            directory,
+            "retention-v",
+            ".json",
+            RETENTION,
+        )?;
+    }
     let units = *config.binding.contract.units();
     let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
     let progress = |learner: &LearnerState| {
@@ -5352,7 +5373,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         market.memory_initialization_bound = Some(stationary_memory_bound(
                             &market,
                             &through,
-                            public.memory_residual_confidence,
+                            public.statistical_confidence,
                             formed_ns,
                         )?);
                     }
@@ -5430,7 +5451,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
             let solve_started = std::time::Instant::now();
-            let continuation = authorization.zip(current.position.as_ref()).map(|(authorization, (seq, hash, state))| {
+            let continuation = authorization.zip(current.position.as_ref()).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_prediction = current.funding_forecast_calibration.prediction(state, authorization.minimum_window_fills);
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
@@ -5453,7 +5474,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
                 ).map(Arc::new)
-            }).transpose();
+            })).transpose();
             let continuation = match continuation {
                 Ok(Some(fresh)) => {
                     // Fresh construction proves the natural funded lattice is
@@ -5533,10 +5554,10 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     };
                     let inventory_values = if let Some(_slot) = solve_slot {
                         let mut residual = None;
-                        let result = state.solve_inventory_reference(
+                        let result = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
                             valid_until_ns, solve_started, super::resource_pressure::check_solver_memory, &mut residual,
-                        );
+                        ));
                         if let Some(result) = residual {
                             let residual = result.as_ref().ok();
                             let weighted_residual_per_second = residual.and_then(|residual| {

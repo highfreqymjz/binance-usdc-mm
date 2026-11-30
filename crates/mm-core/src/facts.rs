@@ -216,6 +216,9 @@ impl Levels {
         self.map.get(price)
     }
     pub fn insert(&mut self, price: i64, quantity: i64) -> Option<i64> {
+        if self.get(&price) == Some(&quantity) {
+            return Some(quantity);
+        }
         let old = self.map.insert(price, quantity);
         if let Some(old) = old {
             self.account(price, old, false);
@@ -332,6 +335,17 @@ impl SweepPrefix {
 }
 
 impl Book {
+    /// The depth and coverage consumed by the execution queue projection.
+    pub(crate) fn shares_queue_depth(&self, other: &Self) -> bool {
+        let limits = |book: &Self| {
+            book.coverage.as_ref().map(|c| (c.bid_floor, c.ask_ceiling))
+        };
+        self.bids.map.ptr_eq(&other.bids.map)
+            && self.asks.map.ptr_eq(&other.asks.map)
+            && self.invalid.is_some() == other.invalid.is_some()
+            && limits(self) == limits(other)
+    }
+
     pub fn new(units: Units, maximum_levels: usize) -> Result<Self> {
         units.validate()?;
         if maximum_levels == 0 {

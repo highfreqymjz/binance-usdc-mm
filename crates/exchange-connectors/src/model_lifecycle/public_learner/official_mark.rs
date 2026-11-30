@@ -464,6 +464,12 @@ impl Learning {
         committed.validate()?;
         committed.validate_committed_cut()?;
         evidence_checkpoint::publish_state(directory, CHECKPOINT, checkpoint, &committed)?;
+        evidence_checkpoint::remove_stale_artifacts(
+            directory,
+            "official-mark-v",
+            ".json.gz",
+            CHECKPOINT,
+        )?;
         *self = committed;
         Ok(())
     }
@@ -580,7 +586,7 @@ impl Learning {
         self.previous = Some(current);
         let ready = self.moments.rows >= policy.minimum_records
             && self.frozen.as_ref().is_none_or(|law| {
-                law.prospective.observations.saturating_add(law.prospective.unsupported_predictions) >= policy.scoring_records
+                law.prospective.observations.saturating_add(law.prospective.unsupported_predictions) >= policy.minimum_records
             });
         if ready && let Some(coefficients) = self.moments.coefficients(self.coordinate_support.is_some_and(|support| support[2] == [0.0, 0.0])) {
             self.complete_score()?;

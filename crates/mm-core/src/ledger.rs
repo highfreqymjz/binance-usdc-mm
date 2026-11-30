@@ -433,17 +433,14 @@ impl Ledger {
         self.cash_events.insert(id, delta);
         Ok(())
     }
-    pub fn wealth(&self, price: i64) -> Result<i128> {
+    fn marked_position(&self, price: i64) -> Result<i128> {
         if price <= 0 {
             return Err("invalid mark".into());
         }
-        let marked = i128::from(self.position)
+        i128::from(self.position)
             .checked_mul(i128::from(price))
             .and_then(|x| x.checked_mul(self.notional_multiplier))
-            .ok_or("mark overflow")?;
-        self.cash_product_atoms
-            .checked_add(marked)
-            .ok_or("wealth overflow".into())
+            .ok_or_else(|| "mark overflow".into())
     }
     /// Cash for risk and P&L: the exact cash (booked atoms minus the
     /// accumulated rounding residual, `fee_residual`), rounded down to a
@@ -472,10 +469,8 @@ impl Ledger {
     /// Marked wealth on `risk_cash`: what loss limits, consumed loss and
     /// the marked-wealth readout use.
     pub fn risk_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
-        let booked = self.wealth(price)?;
-        booked
-            .checked_sub(self.cash_product_atoms)
-            .and_then(|marked| marked.checked_add(self.risk_cash(money_decimals).ok()?))
+        self.marked_position(price)?
+            .checked_add(self.risk_cash(money_decimals)?)
             .ok_or_else(|| "wealth overflow".into())
     }
     /// Marked wealth net of capital flows: `risk_wealth` less the exact
@@ -484,10 +479,7 @@ impl Ledger {
     /// protected floor are measured on: a deposit does not widen them and a
     /// withdrawal is not a loss. Never above the exact value.
     pub fn trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
-        let marked = self
-            .wealth(price)?
-            .checked_sub(self.cash_product_atoms)
-            .ok_or("wealth overflow")?;
+        let marked = self.marked_position(price)?;
         self.trading_cash(money_decimals)?
             .checked_add(marked)
             .ok_or_else(|| "wealth overflow".into())
@@ -519,9 +511,7 @@ impl Ledger {
     /// Includes booked Funding and the exact signed fee/cash residuals.
     pub fn exact_trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
         let (cash, factor) = self.exact_trading_cash_ratio(money_decimals)?;
-        let marked = self.wealth(price)?
-            .checked_sub(self.cash_product_atoms)
-            .ok_or("marked trading position overflow")?;
+        let marked = self.marked_position(price)?;
         marked.checked_mul(factor).and_then(|position| cash.checked_add(position))
             .ok_or_else(|| "exact trading wealth overflow".into())
     }

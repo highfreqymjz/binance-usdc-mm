@@ -232,6 +232,7 @@ impl Session {
     /// the installed release and is validated when that release is configured.
     pub fn new(binding: Binding, engine: &Engine) -> Result<Self> {
         binding.check_state(engine.state())?;
+        crate::model_lifecycle::resource_pressure::start_observer();
         let identity = binding.contract.identity.clone();
         let mut market = MarketAdapter::new(
             binding.venue,
@@ -477,7 +478,8 @@ impl Session {
         let started = std::time::Instant::now();
         crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
         let sequence = engine.state().sequence;
-        let result = engine.decide(now_ns, crate::model_lifecycle::resource_pressure::check_solver_memory);
+        use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
+        let result = with_solver_memory(|| engine.decide(now_ns, check_solver_memory));
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut note = DecisionNote {
             sequence,

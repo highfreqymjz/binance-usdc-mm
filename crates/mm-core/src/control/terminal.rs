@@ -38,6 +38,27 @@ pub struct TerminalExitOutcome {
 }
 
 impl TerminalExitOutcome {
+    fn valued_branch(&self, opening_lots: i64, opening_mark: Interval) -> Result<Option<ValueVector>> {
+        let p = self.probability;
+        if p.probability()? != p {
+            return Err("invalid terminal exit probability".into());
+        }
+        if p.upper == 0.0 {
+            return Ok(None);
+        }
+        // The terminal policy starts without passive orders and can only reduce inventory.
+        let flatten = opening_lots.checked_neg().ok_or("terminal inventory overflow")?;
+        if self.net_fill_lots.0 < flatten.min(0)
+            || self.net_fill_lots.1 > flatten.max(0)
+            || self.maker_notional != Interval::point(0.0)
+            || matches!(&self.remainder, TerminalRemainder::Outstanding(Some(value))
+                if value.maker_notional != Interval::point(0.0))
+        {
+            return Err("Unknown: terminal exit exceeds the authorized reduce-only inventory path".into());
+        }
+        self.value(opening_lots, opening_mark).map(Some)
+    }
+
     fn value(&self, opening_lots: i64, opening_mark: Interval) -> Result<ValueVector> {
         self.closing_mark_money_per_lot.validate()?;
         if self.closing_mark_money_per_lot.lower <= 0.0 || self.net_fill_lots.0 > self.net_fill_lots.1 {
@@ -96,18 +117,24 @@ impl TerminalExitOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum TerminalExitValuation {
+    ConditionalBranches(Vec<TerminalExitOutcome>),
+    /// A forward-scored estimate of the whole exit value. Its prediction
+    /// interval has statistical coverage and carries no path probability.
+    ForwardScored(ValueVector),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TerminalExitRow {
     /// Inventory at the beginning of the conditional path.
     pub inventory_lots: i64,
     pub opening_mark_money_per_lot: Interval,
-    pub outcomes: Vec<TerminalExitOutcome>,
+    pub valuation: TerminalExitValuation,
 }
 
 impl TerminalExitRow {
-    pub(super) fn conditional_value(
-        &self, opening_mark_domain: Interval, scratch: &mut MixtureScratch,
-        work: &mut dyn SolverWork,
-    ) -> Result<ValueVector> {
+    fn check_opening_mark(&self, opening_mark_domain: Interval) -> Result<()> {
+        opening_mark_domain.validate()?;
         self.opening_mark_money_per_lot.validate()?;
         if self.opening_mark_money_per_lot.lower <= 0.0
             || self.opening_mark_money_per_lot.lower > opening_mark_domain.lower
@@ -115,21 +142,64 @@ impl TerminalExitRow {
         {
             return Err("Unknown: terminal exit row must cover the opening Official Mark domain".into());
         }
-        let count = self.outcomes.len();
+        Ok(())
+    }
+
+    fn check_forward_score(value: &ValueVector) -> Result<()> {
+        value.validate()?;
+        if value.maker_notional != Interval::point(0.0)
+            || value.running_risk.lower < 0.0
+            || value.resources.iter().any(|resource| resource.lower < 0.0)
+        {
+            return Err("invalid forward-scored reduce-only exit value".into());
+        }
+        Ok(())
+    }
+
+    /// Enclose exit values in the legacy clearance calculation. A forward
+    /// score retains its prediction coverage when included in this envelope.
+    pub fn clearance_value_envelope(&self, opening_mark_domain: Interval) -> Result<ValueVector> {
+        self.check_opening_mark(opening_mark_domain)?;
+        match &self.valuation {
+            TerminalExitValuation::ForwardScored(value) => {
+                Self::check_forward_score(value)?;
+                Ok(value.clone())
+            }
+            TerminalExitValuation::ConditionalBranches(outcomes) => {
+                let mut envelope: Option<ValueVector> = None;
+                for outcome in outcomes {
+                    if let Some(value) = outcome.valued_branch(self.inventory_lots, opening_mark_domain)? {
+                        envelope = Some(match envelope {
+                            Some(prior) => prior.hull(&value)?,
+                            None => value,
+                        });
+                    }
+                }
+                envelope.ok_or_else(|| "terminal exit lacks a branch with positive probability".into())
+            }
+        }
+    }
+
+    fn conditional_value(
+        &self, opening_mark_domain: Interval, scratch: &mut MixtureScratch,
+        work: &mut dyn SolverWork,
+    ) -> Result<ValueVector> {
+        self.check_opening_mark(opening_mark_domain)?;
+        let outcomes = match &self.valuation {
+            TerminalExitValuation::ForwardScored(value) => {
+                Self::check_forward_score(value)?;
+                return Ok(value.clone());
+            }
+            TerminalExitValuation::ConditionalBranches(outcomes) => outcomes,
+        };
+        let count = outcomes.len();
         let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
         work.charge(count.checked_mul(16 * (levels as usize + 1)).ok_or("terminal exit work overflow")?)?;
         reserve_solver_items::<(Interval, ValueVector)>(work, count)?;
-        let outcomes = self.outcomes.iter().map(|outcome| {
-            let p = outcome.probability;
-            if p.probability()? != p {
-                return Err("invalid terminal exit probability".into());
-            }
-            let value = if p.upper > 0.0 {
-                outcome.value(self.inventory_lots, self.opening_mark_money_per_lot)?
-            } else {
-                ValueVector::zero()
-            };
-            Ok((p, value))
+        let outcomes = outcomes.iter().map(|outcome| {
+            let value = outcome.valued_branch(self.inventory_lots, opening_mark_domain)?
+                .unwrap_or_else(ValueVector::zero);
+            Ok((outcome.probability, value))
         }).collect::<Result<Vec<_>>>()?;
         ValueVector::conditional_mixture_with(outcomes.iter().map(|(p, value)| (*p, value)), scratch)
     }
@@ -169,9 +239,9 @@ pub struct TerminalExitEvidence {
 }
 
 impl TerminalExitEvidence {
-    /// The caller supplies qualified rows from the conditional execution law.
-    /// Every positive-mass outcome must have a self-financing value or a
-    /// bounded residual. Unobserved and failed outcomes retain their mass.
+    /// Value the qualified exit rows for the inventory continuation. Joint
+    /// branches retain their mass and require self-financing cash and a priced
+    /// residual. Forward-scored rows supply only a predictive value interval.
     pub fn evaluate(
         scope: TerminalExitScope,
         rows: &[TerminalExitRow],
@@ -193,26 +263,12 @@ impl TerminalExitEvidence {
         let mut values = Vec::with_capacity(rows.len());
         let mut scratch = MixtureScratch::default();
         for row in rows {
-            // At T the inventory reference starts without passive orders.
-            // The authorized exit may leave inventory or reduce it to flat.
-            let flatten = row.inventory_lots.checked_neg().ok_or("terminal inventory overflow")?;
-            let reduce_only = (flatten.min(0), flatten.max(0));
-            work.charge(row.outcomes.len())?;
-            if row.outcomes.iter().any(|outcome| outcome.probability.upper > 0.0
-                && (outcome.net_fill_lots.0 < reduce_only.0
-                    || outcome.net_fill_lots.1 > reduce_only.1
-                    || outcome.maker_notional != Interval::point(0.0)
-                    || matches!(&outcome.remainder, TerminalRemainder::Outstanding(Some(value))
-                        if value.maker_notional != Interval::point(0.0))))
-            {
-                return Err("Unknown: terminal exit exceeds the authorized reduce-only inventory path".into());
-            }
             let disposal = row.conditional_value(opening_mark_domain, &mut scratch, work)?;
             values.push(InventoryTerminal { lots: row.inventory_lots, disposal });
         }
         let evidence = Self {
             conditional_rows_sha256: fingerprint(&(
-                "terminal-exit-reduce-only-rows-v1", &scope, opening_mark_domain, rows,
+                "terminal-exit-reduce-only-rows-v2", &scope, opening_mark_domain, rows,
             ))?,
             terminal_values_sha256: fingerprint(&("terminal-exit-reduce-only-values-v1", opening_mark_domain, &values))?,
             opening_mark_money_per_lot: opening_mark_domain,

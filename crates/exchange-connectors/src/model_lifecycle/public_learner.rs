@@ -30,13 +30,13 @@ use std::{
 
 pub(super) mod official_mark;
 
-const SNAPSHOT: &str = "public-state-v7.json.gz";
+const SNAPSHOT: &str = "public-state-v8.json.gz";
 const WINDOW_FORMAT: &str = "public-runs-v4";
-const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v3";
+const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v4";
 const STATUS: &str = "public-learner.json";
 const COMMITTED: &str = "public-committed.json";
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 17;
+const CANDIDATE_VERSION: u32 = 18;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -60,19 +60,16 @@ pub struct PublicLearning {
     /// Accepted records the rolling window holds; the oldest leave as new
     /// ones arrive. A resource bound, not a claim that so many are needed.
     pub window_receipts: usize,
-    /// Accepted records before the first fit and between fits. A bound on
-    /// how often a fit runs, not a claim that so many suffice.
+    /// Accepted records before fitting or refitting. A cadence bound, not a
+    /// claim that so many records suffice for qualification.
     pub minimum_records: u64,
-    /// Accepted records a challenger and the candidate are both scored on
-    /// before one of them is kept.
-    pub scoring_records: u64,
     /// Measured execution timescale, when available. Public-only fits use the
     /// observed receipt clock resolution as the decay floor.
     #[serde(default)]
     pub execution_latency_seconds: Option<f64>,
     pub holdout_fraction: f64,
-    /// Joint confidence for stationary-subcritical residual memory bounds.
-    pub memory_residual_confidence: f64,
+    /// Confidence used by stationary-memory bounds and candidate promotion.
+    pub statistical_confidence: f64,
 }
 impl PublicLearning {
     pub fn validate(&self) -> Result<()> {
@@ -80,13 +77,12 @@ impl PublicLearning {
             || self.imbalance_levels == 0
             || self.window_receipts == 0
             || self.minimum_records == 0
-            || self.scoring_records == 0
             || self.maximum_market_age_ns == 0
             || self.execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0)
             || !(self.holdout_fraction > 0.0 && self.holdout_fraction < 1.0)
-            || !(self.memory_residual_confidence.is_finite()
-                && self.memory_residual_confidence > 0.0
-                && self.memory_residual_confidence < 1.0)
+            || !(self.statistical_confidence.is_finite()
+                && self.statistical_confidence > 0.0
+                && self.statistical_confidence < 1.0)
         {
             return Err(
                 "invalid public learning policy: an absolute directory, positive levels, window, \
@@ -113,12 +109,12 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v3", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v4", policy, binding))
 }
 
 fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
     mm_core::joint::controller::fingerprint(&(
-        "public-market-checkpoint-v18",
+        "public-market-checkpoint-v19",
         binding,
         policy.time_origin_ns,
         &policy.schema,
@@ -126,10 +122,10 @@ fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<Str
         &policy.support,
         policy.maximum_market_age_ns,
         policy.window_receipts,
-        policy.scoring_records,
+        policy.minimum_records,
         policy.execution_latency_seconds,
         policy.holdout_fraction,
-        policy.memory_residual_confidence,
+        policy.statistical_confidence,
     ))
 }
 
@@ -170,6 +166,10 @@ pub struct ProspectiveEvidence {
     pub count_calibration: Option<CountCalibration>,
     pub candidate_log_likelihood: f64,
     pub reference_log_likelihood: f64,
+    /// Anytime-valid log-evidence threshold for promotion. The comparison
+    /// spends the declared error probability over all candidate attempts and
+    /// corrects for the full/ablated and incumbent/Poisson comparisons.
+    pub promotion_log_evidence_threshold: f64,
     pub with_reference_market_log_likelihood: f64,
     pub without_reference_market_log_likelihood: f64,
     pub poisson_parameters_sha256: String,
@@ -210,6 +210,32 @@ pub struct WarmupEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     holdout_count_calibration: Option<CountCalibration>,
     note: String,
+}
+
+fn sequential_log_evidence_threshold(
+    confidence: f64,
+    attempt: u64,
+    comparisons: f64,
+) -> Result<f64> {
+    if !confidence.is_finite()
+        || !(0.0..1.0).contains(&confidence)
+        || attempt == 0
+        || !comparisons.is_finite()
+        || comparisons < 1.0
+    {
+        return Err("invalid sequential evidence threshold inputs".into());
+    }
+    let attempt = attempt as f64;
+    let alpha = 1.0 - confidence;
+    // The attempt allocations telescope to alpha. Ville's inequality makes
+    // each frozen point-process likelihood ratio valid at any scoring time,
+    // and this threshold applies the union bound across the score comparisons.
+    let allocated_alpha = alpha / (attempt * (attempt + 1.0));
+    let threshold = (comparisons / allocated_alpha).ln();
+    if !threshold.is_finite() || threshold <= 0.0 {
+        return Err("sequential evidence threshold overflow".into());
+    }
+    Ok(threshold)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1181,15 +1207,20 @@ impl PublicState {
                         }
                         || !evidence.candidate_log_likelihood.is_finite()
                         || !evidence.reference_log_likelihood.is_finite()
+                        || !evidence.promotion_log_evidence_threshold.is_finite()
+                        || evidence.promotion_log_evidence_threshold <= 0.0
                         || !evidence.with_reference_market_log_likelihood.is_finite()
                         || evidence.candidate_log_likelihood != evidence.with_reference_market_log_likelihood.max(evidence.without_reference_market_log_likelihood)
                         || !evidence.without_reference_market_log_likelihood.is_finite()
                         || (candidate.parameters.channels.iter().any(|c| c.weights[2] != 0.0)
                             && evidence.candidate_log_likelihood <= evidence.without_reference_market_log_likelihood)
                         || evidence.candidate_log_likelihood < evidence.without_reference_market_log_likelihood
-                        || !evidence.poisson_log_likelihood.is_finite()
-                        || evidence.candidate_log_likelihood <= evidence.poisson_log_likelihood
-                        || evidence.candidate_log_likelihood <= evidence.reference_log_likelihood
+                        || [evidence.reference_log_likelihood, evidence.poisson_log_likelihood]
+                            .into_iter()
+                            .any(|baseline| {
+                                let gain = evidence.candidate_log_likelihood - baseline;
+                                !gain.is_finite() || gain < evidence.promotion_log_evidence_threshold
+                            })
                     {
                         return Err("invalid prospective public candidate evidence".into());
                     }
@@ -1297,6 +1328,12 @@ impl PublicState {
             }, bookmark)?;
         }
         evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
+        evidence_checkpoint::remove_stale_artifacts(
+            directory,
+            "public-state-v",
+            ".json.gz",
+            SNAPSHOT,
+        )?;
         self.release_checkpoint(directory, checkpoint, contract)
     }
 
@@ -1608,6 +1645,26 @@ fn counts_match(calibration: &CountCalibration, channels: usize, events: usize) 
         }) == Some(events)
 }
 
+fn prospective_score_is_calibrated(score: &ProspectiveScore, channels: usize) -> bool {
+    let events = score
+        .filter
+        .stats
+        .channels
+        .iter()
+        .map(|channel| channel.events)
+        .sum::<u64>();
+    match &score.filter.stats.count_calibration {
+        Some(counts) => usize::try_from(events)
+            .is_ok_and(|events| counts_match(counts, channels, events)),
+        None => score
+            .filter
+            .stats
+            .rescaling
+            .mean_and_standard_error()
+            .is_some_and(|(mean, error)| rescaled_mean_calibrated(mean, error)),
+    }
+}
+
 fn fit(
     policy: &PublicLearning,
     contract: &str,
@@ -1643,8 +1700,8 @@ fn fit(
     };
     if !(held_out.is_finite() && poisson.is_finite()) || held_out <= poisson {
         return Err(format!(
-            "public Hawkes fit does not beat the Poisson baseline on its held-out events ({held_out:e} against {poisson:e} over {} events)",
-            fit.holdout_events
+            "public Hawkes fit does not beat its Poisson baseline ({held_out:e} against {poisson:e} over {} events)",
+            fit.holdout_events,
         ));
     }
     let calibration = fit
@@ -1785,6 +1842,20 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     let checkpoint = checkpoint_identity(policy, &config.binding)?;
     let (mut current, recovery) = restore_checkpoint(config, policy, &checkpoint, &contract)?;
     authenticate_checkpoint(config, &current)?;
+    if recovery.checkpoint_loaded && current.position.is_some() {
+        evidence_checkpoint::remove_stale_artifacts(
+            directory,
+            "public-state-v",
+            ".json.gz",
+            SNAPSHOT,
+        )?;
+        evidence_checkpoint::remove_stale_artifacts(
+            directory,
+            "official-mark-v",
+            ".json.gz",
+            official_mark::CHECKPOINT,
+        )?;
+    }
     // Finish an interrupted release only after checking the restored cut
     // against the current Trader chain in the first pass.
     let mut release_pending = true;
@@ -1868,28 +1939,74 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 changed = true;
             }
         }
-        // A challenger is decided on the records both have seen since it
-        // was fitted: neither was trained on them.
+        // Candidate and reference laws are frozen before prospective scoring.
+        // Promote or reject only when a time-uniform likelihood-ratio bound
+        // crosses its attempt-allocated threshold. Ambiguous evidence keeps
+        // the challenger pending without a fixed record-count cutoff.
         if let Some(challenge) = current.challenger.take() {
-            if current.collected.saturating_sub(challenge.collected_start) < policy.scoring_records
-            {
+            let incumbent = &current
+                .incumbent
+                .as_ref()
+                .ok_or("public challenger lacks an incumbent")?
+                .candidate;
+            let incumbent_gain = challenge.incumbent_reference.log_likelihood();
+            let full_gain = challenge.scored.score.log_likelihood();
+            let ablated_gain = challenge.without_reference_market.score.log_likelihood();
+            let poisson_gain = challenge.poisson_reference.score.log_likelihood();
+            let challenger_attempt = current.promotions.checked_add(current.rejections)
+                .ok_or("public challenger attempt counter overflow")?.max(1);
+            let promotion_log_evidence_threshold = sequential_log_evidence_threshold(
+                policy.statistical_confidence,
+                challenger_attempt,
+                8.0,
+            )?;
+            let finite_scores = [incumbent_gain, full_gain, ablated_gain, poisson_gain]
+                .into_iter().all(f64::is_finite);
+            let promotes_full = finite_scores
+                && full_gain - incumbent_gain >= promotion_log_evidence_threshold
+                && full_gain - poisson_gain >= promotion_log_evidence_threshold;
+            let promotes_ablated = finite_scores
+                && ablated_gain - incumbent_gain >= promotion_log_evidence_threshold
+                && ablated_gain - poisson_gain >= promotion_log_evidence_threshold;
+            let rejects_against_incumbent = finite_scores
+                && incumbent_gain - full_gain >= promotion_log_evidence_threshold
+                && incumbent_gain - ablated_gain >= promotion_log_evidence_threshold;
+            let rejects_against_poisson = finite_scores
+                && poisson_gain - full_gain >= promotion_log_evidence_threshold
+                && poisson_gain - ablated_gain >= promotion_log_evidence_threshold;
+            let irrecoverable = challenge.scored.score.failure.is_some()
+                || challenge.incumbent_reference.failure.is_some()
+                || challenge.without_reference_market.score.failure.is_some()
+                || challenge.poisson_reference.score.failure.is_some()
+                || challenge.scored.score.filter.stats.unsupported_events > 0
+                || challenge.incumbent_reference.filter.stats.unsupported_events > 0
+                || challenge.without_reference_market.score.filter.stats.unsupported_events > 0
+                || challenge.poisson_reference.score.filter.stats.unsupported_events > 0;
+            let full_is_calibrated = prospective_score_is_calibrated(
+                &challenge.scored.score,
+                challenge.scored.candidate.parameters.channels.len(),
+            );
+            let ablated_is_calibrated = prospective_score_is_calibrated(
+                &challenge.without_reference_market.score,
+                challenge.scored.candidate.parameters.channels.len(),
+            );
+            let use_reference = promotes_full && full_is_calibrated
+                && (!promotes_ablated || !ablated_is_calibrated || full_gain >= ablated_gain);
+            let selected = if use_reference {
+                &challenge.scored.score
+            } else {
+                &challenge.without_reference_market.score
+            };
+            let promotion_ready = (promotes_full && full_is_calibrated)
+                || (promotes_ablated && ablated_is_calibrated);
+            let rejection_ready = rejects_against_incumbent || rejects_against_poisson || irrecoverable;
+            if !promotion_ready && !rejection_ready {
                 current.challenger = Some(challenge);
             } else {
-                let incumbent = &current
-                    .incumbent
-                    .as_ref()
-                    .ok_or("public challenger lacks an incumbent")?
-                    .candidate;
                 let reference = &challenge.incumbent_reference;
-                let incumbent_gain = reference.log_likelihood();
-                let full_gain = challenge.scored.score.log_likelihood();
                 let ablated = &challenge.without_reference_market.score;
-                let ablated_gain = ablated.log_likelihood();
-                let use_reference = full_gain > ablated_gain;
-                let selected = if use_reference { &challenge.scored.score } else { ablated };
                 let challenger_gain = selected.log_likelihood();
                 let poisson = &challenge.poisson_reference.score;
-                let poisson_gain = poisson.log_likelihood();
                 let scored_events: u64 = challenge
                     .scored
                     .score
@@ -1945,8 +2062,9 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     scored_events,
                     challenge.scored.score.filter.stats.unsupported_events,
                 );
-                if usable && challenger_gain > incumbent_gain && challenger_gain > poisson_gain
-                    && full_gain.is_finite()
+                if usable && (promotes_full || promotes_ablated)
+                    && challenger_gain - incumbent_gain >= promotion_log_evidence_threshold
+                    && challenger_gain - poisson_gain >= promotion_log_evidence_threshold
                 {
                     let (sequence, hash, _) = current
                         .position
@@ -1981,6 +2099,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         count_calibration: scored.score.filter.stats.count_calibration.clone(),
                         candidate_log_likelihood: challenger_gain,
                         reference_log_likelihood: incumbent_gain,
+                        promotion_log_evidence_threshold,
                         with_reference_market_log_likelihood: full_gain,
                         without_reference_market_log_likelihood: ablated_gain,
                         poisson_parameters_sha256: poisson.filter.stats.parameters_sha256.clone(),

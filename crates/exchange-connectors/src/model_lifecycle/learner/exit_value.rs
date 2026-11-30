@@ -2,7 +2,10 @@
 use super::*;
 use mm_core::control::{
     reward::ValueVector,
-    terminal::{TerminalExitOutcome, TerminalExitRow, TerminalExitScope, TerminalRemainder},
+    terminal::{
+        TerminalExitOutcome, TerminalExitRow, TerminalExitScope, TerminalExitValuation,
+        TerminalRemainder,
+    },
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -241,10 +244,25 @@ impl ExitLearning {
         sizes.insert(0);
         for lots in sizes {
             let zero = Interval::point(0.0);
-            let valued = (|| -> Result<TerminalRemainder> {
-                Ok(if lots == 0 {
-                TerminalRemainder::SettledFlat
-            } else {
+            let valued = (|| -> Result<TerminalExitValuation> {
+                if lots == 0 {
+                    return Ok(TerminalExitValuation::ConditionalBranches(vec![TerminalExitOutcome {
+                        probability: Interval::point(1.0),
+                        net_fill_lots: (0, 0),
+                        closing_mark_money_per_lot: opening_mark,
+                        mark_change_money_per_lot: zero,
+                        gross_trade_cash: zero,
+                        fees: zero,
+                        funding: zero,
+                        other_trading_cash: zero,
+                        operating_costs: zero,
+                        maker_notional: zero,
+                        running_risk: zero,
+                        requests: zero,
+                        capital_seconds: zero,
+                        remainder: TerminalRemainder::SettledFlat,
+                    }]));
+                }
                 let depth =
                     state.reference_exit_depth(lots, model.support.maximum_market_age_ns)?;
                 let matches = |sample: &ExitEpisode| {
@@ -255,21 +273,21 @@ impl ExitLearning {
                     return Err("unresolved comparable exit trajectory".into());
                 }
                 let mut observations = Vec::new();
+                let tick = i128::from(state.config.contract.units().tick);
+                let geometry = |d: &mm_core::engine::TerminalDisposalDepth| {
+                    let mm_core::joint::control::Action::Reduce { limit, side, lots } = &d.action
+                        else { return None };
+                    let offset = limit.map(|price| i128::from(price) * tick - i128::from(d.mark_price_atoms));
+                    Some((*side, *lots, offset))
+                };
+                let target = geometry(&depth).ok_or("exit depth lacks a reduction action")?;
                 for sample in by_position
                     .get(&depth.opening_position_atoms)
                     .into_iter()
                     .flatten()
                 {
                     let prior = sample.depth.as_ref().ok_or("censored pre-attempt depth")?;
-                    let tick = i128::from(state.config.contract.units().tick);
-                    let geometry = |d: &mm_core::engine::TerminalDisposalDepth| {
-                        let mm_core::joint::control::Action::Reduce { limit, side, lots } = &d.action
-                            else { return None };
-                        let offset = limit.map(|price| i128::from(price) * tick - i128::from(d.mark_price_atoms));
-                        Some((*side, *lots, offset))
-                    };
-                    let same_kind = geometry(prior).is_some_and(|key| Some(key) == geometry(&depth));
-                    if !same_kind
+                    if geometry(prior) != Some(target)
                         || prior.displayed_fill_atoms != depth.displayed_fill_atoms
                         || prior.fee_schedule_sha256 != depth.fee_schedule_sha256
                     {
@@ -289,29 +307,13 @@ impl ExitLearning {
                 }
                 let mut value = scored_exit_value(&observations, mandate.minimum_window_fills, lots)?;
                 value.profit = value.profit.add(depth.marked_wealth_change)?;
-                TerminalRemainder::Outstanding(Some(value))
-                })
+                Ok(TerminalExitValuation::ForwardScored(value))
             })();
-            let Ok(remainder) = valued else { continue };
+            let Ok(valuation) = valued else { continue };
             rows.push(TerminalExitRow {
                 inventory_lots: lots,
                 opening_mark_money_per_lot: opening_mark,
-                outcomes: vec![TerminalExitOutcome {
-                    probability: Interval::point(1.0),
-                    net_fill_lots: (0, 0),
-                    closing_mark_money_per_lot: opening_mark,
-                    mark_change_money_per_lot: zero,
-                    gross_trade_cash: zero,
-                    fees: zero,
-                    funding: zero,
-                    other_trading_cash: zero,
-                    operating_costs: zero,
-                    maker_notional: zero,
-                    running_risk: zero,
-                    requests: zero,
-                    capital_seconds: zero,
-                    remainder,
-                }],
+                valuation,
             });
         }
         let flat = rows.binary_search_by_key(&0, |row| row.inventory_lots)
@@ -334,7 +336,7 @@ impl ExitLearning {
                 operating_end_ns: end,
                 disposal_cutoff_ns: cutoff,
                 conditional_exit_law_sha256: fingerprint(&(
-                    "local-retained-inventory-exit-v1",
+                    "local-retained-inventory-exit-v2",
                     through,
                     end,
                     &rows,
@@ -373,8 +375,8 @@ fn scored_exit_value(values: &[&ValueVector], minimum: u64, lots: i64) -> Result
                 Ok(gap.lower.abs().max(gap.upper.abs()))
             })
             .collect::<Result<Vec<_>>>()?;
-        errors.sort_by(f64::total_cmp);
-        let interval = mean.add(Interval::new(-errors[rank - 1], errors[rank - 1])?)?;
+        let (_, &mut radius, _) = errors.select_nth_unstable_by(rank - 1, f64::total_cmp);
+        let interval = mean.add(Interval::new(-radius, radius)?)?;
         if positive {
             Ok(interval.max(Interval::point(0.0)))
         } else {

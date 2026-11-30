@@ -8,7 +8,9 @@
 
 **当前报价执行。** Learner 按账户切面构造库存格，基于共享执行模型建立等待与合法报价参考动作，使用统一经营流量和 `InventoryPolicy::solve` 计算有限期库存价值，进行有界参考策略改进，并把逐库存报价动作与库存值及相邻差值发布到 `ControlSnapshot`。Trader 在决策切面按实时库存查询已发布动作，在空订单切面复核账户、报价合法性、风险及发送授权，并用实时共享执行核校验目标 Post 对等待的正经济优势。存在确认挂单时，每次按 Learner 发布的复核时长重估至多一条新增 Post、撤单或改单，评价基准为保留所有确认挂单。实时优势下界须严格为正。准备后估值事实变化使发送资格失效。盘口更新可触发单一目标复验，库存续值计算和候选搜索由 Learner 执行。Real 发送继续受独立授权、租约、watchdog 与交易所撤单保护约束。存在并发成交可能时，未决命令价值证据须覆盖全部并发手数。端到端运行状态为 NotVerified。
 
-Learner 两个工作器在 `learner` 进程内读取 `core-committed.json` 并消费同一份已提交 Core WAL。公共 Learner 每轮等待 500 ms，周期性检查点间隔 30 秒。控制 Learner 每轮等待 5 秒。公共 Learner 维护 QR-Hawkes 候选并提交 `public-committed.json`。控制 Learner 读取现任候选与从 Core WAL 派生的自身订单学习事件，维护触价与执行增量，按 `core.mandate.operating` 更新乘子，并核对控制快照所需的局部续值覆盖，在 `control-publication.json` 中原子发布模型和适用的 `ControlSnapshot`，状态写入 `control-learner.json`。Trader 的生命周期 tick 读取发布：模型须绑定当前合同指纹、合约和授权终点 T；快照须绑定已安装模型和经营授权指纹；安装以 `InstallModel`、`InstallControl` 或 `SwitchModel` 事件持久化。同一模型的新发布撤下快照时，Trader 当轮持久提交 `WithdrawControl`，清除该快照及其决策，并拒绝重新安装发布时间不晚于撤下快照的版本。`model_lifecycle.json` 记录阶段、安装次数、记忆重形成次数和拒绝原因。模型故障锁存后，在库存平、无未结义务并完成账户核账时以 `RetireModel` 结束 epoch，等待新的发布。参考策略证据缺失、过期或无法覆盖在途订单分支时，不执行普通报价动作；独立授权识别、保护与核账按各自合同运行。
+Learner 两个工作器在 `learner` 进程内读取 `core-committed.json` 并消费同一份已提交 Core WAL。公共 Learner 维护 QR-Hawkes 候选并提交 `public-committed.json`。控制 Learner 读取现任候选与从 Core WAL 派生的自身订单学习事件，维护触价与执行增量，按 `core.mandate.operating` 更新乘子，并核对控制快照所需的局部续值覆盖，在 `control-publication.json` 中原子发布模型和适用的 `ControlSnapshot`，状态写入 `control-learner.json`。Trader 的生命周期 tick 读取发布：模型须绑定当前合同指纹、合约和授权终点 T；快照须绑定已安装模型和经营授权指纹；安装以 `InstallModel`、`InstallControl` 或 `SwitchModel` 事件持久化。同一模型的新发布撤下快照时，Trader 当轮持久提交 `WithdrawControl`，清除该快照及其决策，并拒绝重新安装发布时间不晚于撤下快照的版本。`model_lifecycle.json` 记录阶段、安装次数、记忆重形成次数和拒绝原因。模型故障锁存后，在库存平、无未结义务并完成账户核账时以 `RetireModel` 结束 epoch，等待新的发布。参考策略证据缺失、过期或无法覆盖在途订单分支时，不执行普通报价动作；独立授权识别、保护与核账按各自合同运行。
+
+替代调度按已提交 WAL 进度触发消费，按续值失效、影响动作排序的新证据或模型变化触发精化。检查点按持久消费进度及恢复预算触发。源码接线和实机验收待完成，见 [R-005](research/2026-11-30-R005-adaptive-capital-and-parameter-contract.md#决策与实施顺序)。
 
 **无回放恢复。** 原子提交当前账户/订单状态、去重水位与未决命令索引。发单前持久化唯一意图和命令身份。重启获取新租约并隔离旧发送者，逐个向交易所查询未决订单，按真实成交身份核销。针对断流窗口查询成交及费用，按去重身份补记缺失事实。请求结果不明时保持 UNKNOWN 并占资，禁止盲目重发。快照损坏或账户无法对齐时冻结增险，保留撤单与核账，报告未结义务。当前格式 WAL 和检查点共同恢复已提交事实及未结义务。Learner 从已提交检查点及消费水位继续处理必要增量。
 
@@ -92,9 +94,9 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 ## Learner 发布与留存
 
-模型生命周期要求公共学习和绝对的 `learner_directory`。`learner` 在同一进程运行两个工作器，各有自己的状态目录；配置生成器把公共工作器的目录默认设为 `learner_directory/public`。任一工作器失败结束 Learner 进程以便服务监督。WAL 留存取两个工作器已验证确认中的较低者：公共 Learner 从持久消费书签继续读取，并保留现任与待晋升候选训练水位所在的分段。控制 Learner 在 `retention-v3.json` 确认其持久消费水位，并保留有效学习窗口及当前发布引用的切面。模型退役或快照撤回后，安装收据可能离开当前 Core 状态，因此同一发布仍可被读取时继续留存其证据。控制 Learner 在替换发布文件前先保护新旧发布引用的切面，再随持久检查点推进留存水位。Trader 在 `core_checkpoint` 记录两处水位、允许回收的上限、保留分段数和 WAL 预算占用，回收保留最早有效检查点所在的分段。每个 Learner 写入留存确认时持有其状态目录的 `wal-retention.lock`。Trader 在读取并核验确认及执行分段留存操作期间持有所有已配置 Learner 的留存锁。任一锁尚未建立或不能立即取得时，该次检查点保留 WAL 分段。
+模型生命周期要求公共学习和绝对的 `learner_directory`。`learner` 在同一进程运行两个工作器，各有自己的状态目录；配置生成器把公共工作器的目录默认设为 `learner_directory/public`。任一工作器失败结束 Learner 进程以便服务监督。WAL 留存取两个工作器已验证确认中的较低者：公共 Learner 从持久消费书签继续读取，并保留现任与待晋升候选训练水位所在的分段。控制 Learner 在 `retention-v5.json` 确认其持久消费水位，并保留有效学习窗口及当前发布引用的切面。当前检查点通过身份与水位认证后，两个工作器删除同目录编号更低的旧检查点。控制 Learner 删除旧 schema 的派生发布，再从当前状态重新发布。模型退役或快照撤回后，安装收据可能离开当前 Core 状态，因此同一发布仍可被读取时继续留存其证据。控制 Learner 在替换发布文件前先保护当前发布引用的切面，再随持久检查点推进留存水位。Trader 在 `core_checkpoint` 记录两处水位、允许回收的上限、保留分段数和 WAL 预算占用，回收保留最早有效检查点所在的分段。每个 Learner 写入留存确认时持有其状态目录的 `wal-retention.lock`。Trader 在读取并核验确认及执行分段留存操作期间持有所有已配置 Learner 的留存锁。任一锁尚未建立或不能立即取得时，该次检查点保留 WAL 分段。
 
-公共 Learner 在检查点持久后写 `public-committed.json`，记录检查点身份、学习合同、WAL 切面和现任候选（含前瞻证据）。重启时从已验证检查点重建该发布。候选文件可能包含未晋升的挑战者，不构成晋升。评分前先认证新提交的 WAL 记录。控制 Learner 的检查点 `control-learner-v3.json.gz` 原子保存消费书签、触价增量、执行统计、待成熟 Markout、已完成窗口、乘子与已发布身份；恢复后继续从持久水位消费。官方 Mark 和 BBO 各自使用期限内首个合格观测。提交时钟越过允许的最晚观测时点时，缺少对应价格的期限记为缺测，并释放待成熟容量。
+公共 Learner 在检查点持久后写 `public-committed.json`，记录检查点身份、学习合同、WAL 切面和现任候选（含前瞻证据）。重启时从已验证检查点重建该发布。候选文件可能包含未晋升的挑战者，不构成晋升。评分前先认证新提交的 WAL 记录。控制 Learner 的检查点 `control-learner-v5.json.gz` 原子保存消费书签、触价增量、执行统计、待成熟 Markout、已完成窗口、乘子与已发布身份；恢复后继续从持久水位消费。官方 Mark 和 BBO 各自使用期限内首个合格观测。提交时钟越过允许的最晚观测时点时，缺少对应价格的期限记为缺测，并释放待成熟容量。
 
 ## 经营切换与当班核对
 

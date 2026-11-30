@@ -24,7 +24,7 @@ impl SolverWork for usize {
 }
 
 /// The caller supplies resource observations from the running deployment.
-/// Each buffer admission uses current headroom, including retained old snapshots.
+/// Each buffer admission uses current headroom, including live readers holding prior publications.
 pub struct ResourceLimitedWork {
     remaining: usize,
     deadline: std::time::Instant,
@@ -450,26 +450,31 @@ struct InventoryQuantityPrefix {
     origin: Option<i64>,
     last_jump_advantage: Option<Interval>,
     sides: [Vec<(i64, Interval, Interval, Interval)>; 2],
+    paired_rates: Vec<(i64, Interval, Interval)>,
+    tails: Vec<(i64, Interval, Interval)>,
 }
 
 impl InventoryQuantityPrefix {
-    fn evaluate(
-        &mut self,
-        origin: i64,
-        rates: &[(i64, Interval, Interval)],
-    ) -> Result<Interval> {
+    fn evaluate(&mut self, origin: i64) -> Result<Interval> {
         if self.origin != Some(origin) {
             for side in &mut self.sides { side.clear(); }
             self.origin = Some(origin);
         }
         let mut result = Interval::point(0.0);
-        for (index, direction) in [-1_i64, 1].into_iter().enumerate() {
+        let first_at_origin = self.paired_rates.partition_point(|&(target, _, _)| target < origin);
+        let first_above_origin = self.paired_rates.partition_point(|&(target, _, _)| target <= origin);
+        let below = &self.paired_rates[..first_at_origin];
+        let above = &self.paired_rates[first_above_origin..];
+        for (index, rates) in [below, above].into_iter().enumerate() {
             // Between successive jump targets the tail rate is constant.
             // Telescope H across that entire interval, preserving sparse
             // support even when its endpoints are many inventory lots apart.
-            let mut tails = rates.iter().copied().filter(|&(target, _, _)| target != origin
-                && (target > origin) == (direction > 0)).collect::<Vec<_>>();
-            if direction < 0 { tails.reverse(); }
+            let tails = &mut self.tails;
+            tails.clear();
+            tails.try_reserve_exact(rates.len())
+                .map_err(|error| format!("quantity tail allocation failed: {error}"))?;
+            tails.extend_from_slice(rates);
+            if index == 0 { tails.reverse(); }
             for k in (0..tails.len().saturating_sub(1)).rev() {
                 tails[k].1 = tails[k].1.add(tails[k + 1].1)?;
             }
@@ -480,7 +485,7 @@ impl InventoryQuantityPrefix {
             }
             let mut prior_h = Interval::point(0.0);
             let mut total = Interval::point(0.0);
-            for (k, (target, tail, h)) in tails.into_iter().enumerate() {
+            for (k, &(target, tail, h)) in tails.iter().enumerate() {
                 let marginal = h.sub(prior_h)?;
                 prior_h = h;
                 if let Some(&(saved_target, saved_tail, saved_marginal, saved_total)) = prefix.get(k)
@@ -712,10 +717,10 @@ impl InventoryRate {
     }
 
     fn score(&self, constraints: &OperatingConstraints) -> Result<Interval> {
-        constraints.validate()?;
         match self {
             Self::Vector(value) | Self::ReviewedVector { value, .. } => constraints.score(value),
             Self::Scalar { value, review } => {
+                constraints.validate()?;
                 if review.weights != [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]] {
                     return Err("candidate scalar shadow prices changed".into());
                 }
@@ -1491,7 +1496,11 @@ impl InventoryState {
         mut continuation_difference: impl FnMut(i64) -> Result<Interval>,
     ) -> Result<Interval> {
         let flow = advantage;
-        let mut paired_rates = Vec::with_capacity(self.jumps.len() + incumbent.jumps.len());
+        let capacity = self.jumps.len().checked_add(incumbent.jumps.len())
+            .ok_or("quantity prefix allocation overflow")?;
+        prefix.paired_rates.clear();
+        prefix.paired_rates.try_reserve_exact(capacity)
+            .map_err(|error| format!("paired rate allocation failed: {error}"))?;
         let mut candidate = self.jumps.iter().peekable();
         let mut baseline = incumbent.jumps.iter().peekable();
         let zero = Interval::point(0.0);
@@ -1511,11 +1520,11 @@ impl InventoryState {
                 // operand. Carry it into the prefix instead of querying the
                 // continuation a second time for every successor.
                 let difference = continuation_difference(target)?;
-                paired_rates.push((target, rate_difference, difference));
+                prefix.paired_rates.push((target, rate_difference, difference));
                 advantage = advantage.add(rate_difference.mul(difference)?)?;
             }
         }
-        let jump_advantage = prefix.evaluate(self.lots, &paired_rates)?;
+        let jump_advantage = prefix.evaluate(self.lots)?;
         prefix.last_jump_advantage = Some(jump_advantage);
         let telescoped = flow.add(jump_advantage)?;
         advantage.clamp(telescoped.lower, telescoped.upper)
@@ -1563,6 +1572,7 @@ pub struct InventoryPolicy {
     maximum_step_seconds: f64,
     poisson_tail_tolerance: f64,
     maximum_solver_work: usize,
+    maximum_command_attempts: u128,
     time_value_tolerance: ValueVector,
     funding: Vec<InventoryFunding>,
 }
@@ -1910,6 +1920,7 @@ impl InventoryBoundary {
             maximum_step_seconds: self.maximum_step_seconds,
             poisson_tail_tolerance: self.poisson_tail_tolerance,
             maximum_solver_work: self.maximum_solver_work,
+            maximum_command_attempts: self.maximum_command_attempts,
             time_value_tolerance: self.time_value_tolerance.clone(),
             funding,
         };
@@ -2264,24 +2275,26 @@ impl InventoryPolicy {
             replaced.resize_with(self.states.len(), || None);
         }
         for (index, action) in changes {
-            let mut complete = if matches!(action.rate, InventoryRate::Scalar { .. }) {
+            let complete = if matches!(action.rate, InventoryRate::Scalar { .. }) {
                 let (mut rows, next) = scan(&self.states[index], Some(&action), 0, work)?;
                 if rows.len() != 1 || next.is_some() {
                     return Err("selected reference could not materialize on its source cut".into());
                 }
-                rows.pop().ok_or("selected reference reward is missing")?
+                let mut complete = rows.pop().ok_or("selected reference reward is missing")?;
+                if complete.lots != action.lots || complete.jumps != action.jumps || complete.disposal != action.disposal {
+                    return Err("materialized reference changes the selected transition".into());
+                }
+                let scalar = action.rate.score(constraints)?;
+                let full_score = constraints.score(complete.rate.vector()?)?;
+                if scalar.upper < full_score.lower || full_score.upper < scalar.lower {
+                    return Err("materialized reference scalar and vector flows disagree".into());
+                }
+                complete.reference_action = action.reference_action;
+                complete
             } else {
-                action.clone()
+                constraints.score(action.rate.vector()?)?;
+                action
             };
-            if complete.lots != action.lots || complete.jumps != action.jumps || complete.disposal != action.disposal {
-                return Err("materialized reference changes the selected transition".into());
-            }
-            let scalar = action.rate.score(constraints)?;
-            let full_score = constraints.score(complete.rate.vector()?)?;
-            if scalar.upper < full_score.lower || full_score.upper < scalar.lower {
-                return Err("materialized reference scalar and vector flows disagree".into());
-            }
-            complete.reference_action = action.reference_action.clone();
             let waiting = std::mem::replace(&mut self.states[index], complete);
             replaced[index] = Some(waiting);
         }
@@ -2758,7 +2771,28 @@ impl InventoryPolicy {
             }
             start = end;
         }
+        self.validate_request_envelope(
+            result.points.last().ok_or("inventory solve has no terminal source row")?,
+        )?;
         Ok(result)
+    }
+
+    fn validate_request_envelope(&self, initial_values: &[ValueVector]) -> Result<()> {
+        let rounded_limit = self.maximum_command_attempts as f64;
+        // Casting back saturates at u128::MAX for the rounded value 2^128.
+        let maximum_requests = if rounded_limit >= 2.0_f64.powi(128)
+            || rounded_limit as u128 > self.maximum_command_attempts {
+            rounded_limit.next_down()
+        } else {
+            rounded_limit
+        };
+        if initial_values.iter().any(|value| {
+            value.resources[REQUESTS].lower < 0.0
+                || value.resources[REQUESTS].upper > maximum_requests
+        }) {
+            return Err("Unknown: inventory continuation exceeds the RequestBudget command-attempt envelope".into());
+        }
+        Ok(())
     }
 
     fn publish_segment(&self, start: f64, end: f64, values: &[ValueVector],
@@ -3066,6 +3100,7 @@ mod tests {
             maximum_step_seconds: 1.0,
             poisson_tail_tolerance: 1e-12,
             maximum_solver_work: 100_000,
+            maximum_command_attempts: 0,
             time_value_tolerance: ValueVector {
                 maker_notional: tolerance, profit: tolerance, running_risk: tolerance,
                 resources: [tolerance; 2],

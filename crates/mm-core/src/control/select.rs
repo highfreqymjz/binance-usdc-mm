@@ -1402,7 +1402,6 @@ pub(crate) fn follow_reference(
     published_comparison_applicable: bool,
     quote_legal: impl Fn(&Plan) -> Result<()>,
 ) -> Result<Decision> {
-    use super::snapshot::InventoryDecision;
     let working = DesiredState::at_cut(inputs);
     let horizon = review_ns.checked_sub(inputs.now_ns).filter(|elapsed| *elapsed > 0)
         .ok_or("published reference review deadline has elapsed")? as f64 / 1e9;
@@ -1430,6 +1429,8 @@ pub(crate) fn follow_reference(
         review_ns, omissions: Vec::new(), horizon_seconds: horizon, identification: false,
         economic_qualification: EconomicQualification::NotApplicable,
     };
+    let mut live_post_metrics = None;
+    let mut live_post_reoptimized = false;
     let execute = (|| -> Result<()> {
         if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty()
             || inputs.orders.iter().any(|order| order.remaining_lots > 0
@@ -1455,25 +1456,37 @@ pub(crate) fn follow_reference(
         }
         let candidate = match working.orders.as_slice() {
             [] => {
-                let target = match inventory_decision {
-                    InventoryDecision::Post(target) => target,
-                    InventoryDecision::NoAdmissibleQuote => {
-                        decision.omissions.push(("post".into(), "no admissible quote in the supported domain".into()));
-                        return Ok(());
+                let (candidates, complete_by_side) = quote_candidates_with_work(inputs, model, &mut work)?;
+                let mut best: Option<(f64, f64, Candidate, Interval, Option<FillMoments>, Option<Interval>)> = None;
+                let mut candidate_failures = Vec::new();
+                for candidate in candidates.into_iter().filter(|candidate| matches!(candidate.kind, CandidateKind::Post { .. })) {
+                    let score = match live_action_advantage(
+                        inputs, model, control, &candidate, false, review_ns, horizon, &mut work,
+                    ) {
+                        Ok((score, fill, inventory_jump)) => (score, fill, inventory_jump),
+                        Err(reason) => {
+                            if candidate_failures.len() < 3 { candidate_failures.push(reason.to_string()); }
+                            continue;
+                        }
+                    };
+                    let midpoint = score.0.midpoint();
+                    if midpoint <= 0.0 { continue; }
+                    let rank = (score.0.lower, midpoint);
+                    if best.as_ref().is_none_or(|current| rank > (current.0, current.1)) {
+                        best = Some((rank.0, rank.1, candidate, score.0, score.1, score.2));
                     }
-                    InventoryDecision::NoPositiveAdvantage => {
-                        decision.omissions.push(("post".into(), "no evaluated quote has positive advantage".into()));
-                        return Ok(());
-                    }
-                    InventoryDecision::Unknown => {
-                        return Err("published inventory assessment lacks conclusive quote evidence".into());
-                    }
-                };
-                if !supported_reference_post(inputs, model, target.side, target.price_ticks, target.lots)? {
-                    return Err("reference post outside current quote support".into());
                 }
-                post_candidate(target.side, target.price_ticks, target.lots,
-                    inputs.next_order_id, inputs.next_command_id)
+                let Some((_, _, candidate, advantage, fill, inventory_jump)) = best else {
+                    if !complete_by_side.into_iter().all(|complete| complete) || !candidate_failures.is_empty() {
+                        return Err(candidate_failures.first().cloned().unwrap_or_else(||
+                            "live quote domain is incomplete and has no positive estimated advantage".into()));
+                    }
+                    decision.omissions.push(("post".into(), "complete live quote search found no positive estimated advantage".into()));
+                    return Ok(());
+                };
+                live_post_metrics = Some((advantage, fill, inventory_jump));
+                live_post_reoptimized = true;
+                candidate
             }
             [_, ..] => {
                 let Some(transition) = transition else {
@@ -1504,27 +1517,32 @@ pub(crate) fn follow_reference(
             return Err("published command differs from its desired transition".into());
         }
         quote_legal(&plan)?;
-        let (score, command_fill_forecast, inventory_jump_advantage_per_second) = live_action_advantage(
-            inputs, model, control, &candidate, !working.orders.is_empty(), review_ns, horizon, &mut work,
-        )?;
+        let (score, command_fill_forecast, inventory_jump_advantage_per_second) = match live_post_metrics.take() {
+            Some(metrics) => metrics,
+            None => live_action_advantage(
+                inputs, model, control, &candidate, !working.orders.is_empty(), review_ns, horizon, &mut work,
+            )?,
+        };
         let candidate_index = decision.evaluated.len();
         decision.evaluated.push(Evaluated {
             candidate, value: None, score,
             elapsed_seconds, rows: 0, resting_forecasts: Vec::new(),
             command_fill_forecast, inventory_jump_advantage_per_second, reference_fifo_value: None,
         });
-        if score.lower <= 0.0 {
-            return Err("published action lacks a positive live advantage lower bound".into());
+        if score.midpoint() <= 0.0 {
+            return Err("live economic advantage estimate is not positive".into());
         }
         work.charge(0)?;
         decision.choice = Choice::Candidate(candidate_index);
         let margin = transition.map(|value| value.ranking_margin_per_second)
             .unwrap_or_else(|| inventory_decision.quote().and_then(|quote| quote.ranking_margin_per_second));
-        decision.economic_qualification = match published_comparison_applicable {
+        decision.economic_qualification = if live_post_reoptimized {
+            EconomicQualification::PositiveMarginalAdvantage
+        } else { match published_comparison_applicable {
             true if margin.is_some_and(|value| value.lower > 0.0) => EconomicQualification::CertifiedRanking,
             true => EconomicQualification::PositiveLocalImprovement,
             false => EconomicQualification::PositiveMarginalAdvantage,
-        };
+        }};
         decision.desired_state = Some(desired);
         Ok(())
     })();
@@ -1565,11 +1583,6 @@ pub(crate) fn follow_reference(
             }
             Err(reason) => decision.omissions.push(("resting-forecast".into(), reason.to_string())),
         }
-    }
-    if matches!(decision.choice, Choice::Candidate(_)) && let Err(reason) = work.charge(0) {
-        decision.choice = Choice::Unknown(reason);
-        decision.desired_state = None;
-        decision.economic_qualification = EconomicQualification::NotApplicable;
     }
     Ok(decision)
 }

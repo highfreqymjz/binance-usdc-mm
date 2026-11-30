@@ -126,10 +126,6 @@ pub struct OperatingAuthorization {
     pub request_rate_limit: f64,
     /// Upper bound of capital occupancy (money, as margin held).
     pub capital_limit: f64,
-    /// Optional hard probability limit. When set, ordinary entry requires a
-    /// valid action-specific finite-horizon bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maximum_loss_touch_probability: Option<f64>,
     /// Optional authorized deterministic price scenario and incremental limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating_stress: Option<OperatingStress>,
@@ -164,7 +160,6 @@ impl OperatingAuthorization {
             || !(finite(self.running_risk_rate_limit) && self.running_risk_rate_limit > 0.0)
             || !(finite(self.request_rate_limit) && self.request_rate_limit > 0.0)
             || !(finite(self.capital_limit) && self.capital_limit > 0.0)
-            || self.maximum_loss_touch_probability.is_some_and(|limit| !(0.0..=1.0).contains(&limit))
             || self.operating_stress.is_some_and(|stress| {
                 !(1..10_000).contains(&stress.price_move_bps)
                     || stress.maximum_incremental_loss_product_atoms <= 0

@@ -124,3 +124,37 @@ pub(super) fn publish_state<T: Serialize>(
     fs::rename(tmp, directory.join(name)).map_err(|e| e.to_string())?;
     super::sync_directory(directory)
 }
+
+/// Remove every stale file for this checkpoint artifact after the current
+/// checkpoint has already been restored and authenticated. The current process
+/// has no reader for any other version or abandoned write.
+pub(super) fn remove_stale_artifacts(
+    directory: &Path,
+    prefix: &str,
+    suffix: &str,
+    current_name: &str,
+) -> Result<()> {
+    current_name
+        .strip_prefix(prefix)
+        .and_then(|name| name.strip_suffix(suffix))
+        .and_then(|version| version.parse::<u32>().ok())
+        .ok_or("current checkpoint name is not versioned")?;
+    let mut removed = false;
+    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == current_name || !name.starts_with(prefix) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
+        if metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
+            removed = true;
+        }
+    }
+    if removed {
+        super::sync_directory(directory)?;
+    }
+    Ok(())
+}

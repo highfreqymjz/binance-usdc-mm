@@ -8,12 +8,12 @@
 # The worker has no account, credentials or IP network. Killing it, or its
 # memory limit doing so, leaves the Trader running on its installed snapshot
 # until that expires; the Trader keeps the WAL the learner has not
-# acknowledged (retention-v3.json).
+# acknowledged (retention-v5.json).
 #
 # Instance name = run directory under /var/lib/mm, e.g.
-#   mm-learner@binance-BTCUSDC.service reads /var/lib/mm/binance-BTCUSDC
-# with VENUE, SYMBOL, ENVIRONMENT in /etc/mm/binance-BTCUSDC.env, and owns
-#   /var/lib/mm-learner/binance-BTCUSDC
+#   mm-learner@<instance>.service reads /var/lib/mm/<instance>
+# with VENUE, SYMBOL, ENVIRONMENT in /etc/mm/<instance>.env, and owns
+#   /var/lib/mm-learner/<instance>
 # which the config names as `model_lifecycle.learner_directory` (the public
 # worker defaults to its `public/` subdirectory). It runs as user mm-learner in the Trader's group:
 # the Trader writes its WAL group-readable for a configured learner, and

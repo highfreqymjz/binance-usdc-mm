@@ -152,9 +152,7 @@ fn evaluate_semantic_at(state: &State, now_ns: u64) -> StatusSemantic {
         return StatusSemantic::ModelSupported;
     }
     if !record.decision.identification
-        && state.config.mandate.operating.as_ref().is_some_and(|authorization| {
-            authorization.maximum_loss_touch_probability.is_none()
-        })
+        && state.config.mandate.operating.is_some()
         && state.model.as_ref().is_some_and(|model| model.execution.qualified_at(now_ns))
         && record.certificate.as_ref().is_some_and(|certificate| {
             certificate.risk_increasing && now_ns < certificate.expires_ns

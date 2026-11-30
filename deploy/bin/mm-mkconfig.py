@@ -333,9 +333,8 @@ def initialize_public_learning(config, rules, learner, origin):
         "maximum_market_age_ns": maximum_age,
         "window_receipts": 16384,
         "minimum_records": 8192,
-        "scoring_records": 4096,
         "holdout_fraction": 0.25,
-        "memory_residual_confidence": 0.99,
+        "statistical_confidence": 0.99,
     }
 
 
@@ -345,10 +344,10 @@ def check_learning_contract(lifecycle, public):
         raise Refused("model lifecycle requires a public learning policy: the control Learner consumes the committed market law")
     if public is None:
         return
-    confidence = public.get("memory_residual_confidence")
+    confidence = public.get("statistical_confidence")
     if (isinstance(confidence, bool) or not isinstance(confidence, (int, float))
             or not math.isfinite(confidence) or not 0 < confidence < 1):
-        raise Refused("public learning requires memory_residual_confidence in (0, 1) for the stationary residual bound")
+        raise Refused("public learning requires statistical_confidence in (0, 1)")
     if lifecycle is None:
         return
     if not lifecycle.get("learner_directory"):

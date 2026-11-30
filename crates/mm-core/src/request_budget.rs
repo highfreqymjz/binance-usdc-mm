@@ -1098,8 +1098,8 @@ impl ManagedRequests {
     }
 
     /// Conservative upper bound on command attempts over a finite operating
-    /// interval. Every command must consume a cost in at least one shared
-    /// fixed-window dimension. The bound grants every intersected window its
+    /// interval. Each command consumes at least one fixed-window dimension.
+    /// The bound grants every intersected window its
     /// full configured capacity, so existing use and non-command traffic only
     /// make the realized number smaller.
     pub fn maximum_command_attempts(
@@ -1122,19 +1122,11 @@ impl ManagedRequests {
             .and_then(|span| span.checked_add(u128::from(time_policy.timeout_ms)))
             .ok_or("request accounting span overflow")?;
         let command_kinds = ["place", "amend", "cancel", "reduce"];
-        let mut maximum = None::<u128>;
+        let mut shared_bound = None::<u128>;
+        let mut per_kind = [None::<u128>; 4];
         for (dimension, limit) in &self.budget.limits {
-            let mut minimum_cost = u64::MAX;
-            let mut shared = true;
-            for kind in command_kinds {
-                let Some(cost) = self.command_costs.get(kind).and_then(|costs| costs.get(dimension)) else {
-                    shared = false;
-                    break;
-                };
-                minimum_cost = minimum_cost.min(*cost);
-            }
-            if !shared {
-                continue;
+            if limit.window_ms == 0 {
+                return Err("invalid request window duration".into());
             }
             let windows = accounting_span_ms
                 .div_ceil(u128::from(limit.window_ms))
@@ -1143,9 +1135,28 @@ impl ManagedRequests {
             let capacity = windows
                 .checked_mul(u128::from(limit.capacity))
                 .ok_or("request window capacity overflow")?;
-            let bound = capacity / u128::from(minimum_cost);
-            maximum = Some(maximum.map_or(bound, |prior| prior.min(bound)));
+            let mut covered = 0;
+            let mut minimum_cost = u64::MAX;
+            for (bound, kind) in per_kind.iter_mut().zip(command_kinds) {
+                if let Some(&cost) = self.command_costs.get(kind).and_then(|costs| costs.get(dimension)) {
+                    let attempts = capacity.checked_div(u128::from(cost)).ok_or("zero command cost")?;
+                    *bound = Some(bound.map_or(attempts, |prior| prior.min(attempts)));
+                    covered += 1;
+                    minimum_cost = minimum_cost.min(cost);
+                }
+            }
+            if covered == command_kinds.len() {
+                let attempts = capacity / u128::from(minimum_cost);
+                shared_bound = Some(shared_bound.map_or(attempts, |prior| prior.min(attempts)));
+            }
         }
-        maximum.ok_or_else(|| "command costs lack a shared fixed-window limit".into())
+        // Each attempt belongs to exactly one command kind. Summing individual
+        // maxima is conservative even when several kinds share counters.
+        let mut total = Some(0u128);
+        for bound in per_kind {
+            let bound = bound.ok_or("command lacks a fixed-window cost")?;
+            total = total.and_then(|sum| sum.checked_add(bound));
+        }
+        shared_bound.into_iter().chain(total).min().ok_or_else(|| "command count overflow".into())
     }
 }

@@ -6,9 +6,9 @@
 # policy and deadman/watchdog on this host.
 #
 # Instance name = run directory under /var/lib/mm, e.g.
-#   mm-real@binance-BTCUSDC.service -> /var/lib/mm/binance-BTCUSDC/config.json
+#   mm-real@<instance>.service -> /var/lib/mm/<instance>/config.json
 # with VENUE, SYMBOL, ENVIRONMENT and Live credentials in
-# /etc/mm/binance-BTCUSDC.env.
+# /etc/mm/<instance>.env.
 # See deploy/README.md.
 [Unit]
 Description=Execution %i (Live, separately authorized)

@@ -11,6 +11,7 @@ use crate::facts::Book;
 use crate::joint::control::OrderKey;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// One own order as the kernel sees it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,21 +42,21 @@ pub struct OrderBelief {
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBelief {
     #[serde(with = "order_beliefs")]
-    pub orders: BTreeMap<OrderKey, OrderBelief>,
+    pub orders: Arc<BTreeMap<OrderKey, OrderBelief>>,
     pub updated_ns: u64,
 }
 
 mod order_beliefs {
-    use super::{OrderBelief, OrderKey};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use super::{Arc, OrderBelief, OrderKey};
+    use serde::{Deserialize, Deserializer, Serializer};
     use std::collections::BTreeMap;
 
     pub fn serialize<S>(orders: &BTreeMap<OrderKey, OrderBelief>, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
-        orders.values().collect::<Vec<_>>().serialize(serializer)
+        serializer.collect_seq(orders.values())
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<OrderKey, OrderBelief>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<BTreeMap<OrderKey, OrderBelief>>, D::Error>
     where D: Deserializer<'de> {
         let values = Vec::<OrderBelief>::deserialize(deserializer)?;
         let mut orders = BTreeMap::new();
@@ -65,7 +66,7 @@ mod order_beliefs {
                 return Err(serde::de::Error::custom("duplicate execution order generation"));
             }
         }
-        Ok(orders)
+        Ok(Arc::new(orders))
     }
 }
 
@@ -131,7 +132,7 @@ impl ExecutionBelief {
             } else {
                 None
             };
-            self.orders.insert(
+            Arc::make_mut(&mut self.orders).insert(
                 key,
                 OrderBelief {
                     order_id: fact.order_id,
@@ -148,7 +149,10 @@ impl ExecutionBelief {
                 },
             );
         }
-        self.orders.retain(|key, _| seen.contains(key) || unresolved_ids.contains(&key.id));
+        if !self.orders.is_empty() {
+            Arc::make_mut(&mut self.orders)
+                .retain(|key, _| seen.contains(key) || unresolved_ids.contains(&key.id));
+        }
         self.updated_ns = now_ns;
         Ok(())
     }

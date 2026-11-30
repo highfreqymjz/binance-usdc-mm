@@ -7,8 +7,9 @@ use mm_core::control::{
         ClearanceScope, ContinuationLotBounds, HorizonFundingEvidence, OrderContinuationEvidence,
         RestingOrderBounds,
     },
-    terminal::{TerminalExitRow, TerminalRemainder},
+    terminal::TerminalExitRow,
 };
+use mm_core::facts::OfficialMark;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct OrderLearning {
@@ -59,7 +60,7 @@ struct RestingCut {
 }
 
 impl RestingCut {
-    fn capture(state: &State, cash: TerminalCashFlows) -> Option<Self> {
+    fn capture(state: &State, cash: TerminalCashFlows, mark: &OfficialMark) -> Option<Self> {
         if !state.position_confirmed || state.ledger.missing_fees() != 0
             || state.pending_commands().next().is_some() || state.unsettled_terminal_reports().next().is_some()
             || state.active_orders().len() != 1 || state.execution.orders.len() != 1 {
@@ -78,10 +79,17 @@ impl RestingCut {
             order_total_lots: order.remaining_lots.checked_add(order.filled_lots)?,
             quote: CommandQuote::from_ticks(order.side, order.price_ticks, order.remaining_lots, &touch).ok()?,
             spread: touch.spread_ticks(), price_ticks: order.price_ticks, queue, age_ns, position_lots: q / lot,
-            opening_wealth_18: TerminalDisposalObservation::observed_wealth(state, true, state.official_mark.as_ref())?,
+            opening_wealth_18: TerminalDisposalObservation::observed_wealth(state, true, Some(mark))?,
             funding_at_start: cash.funding_18, other_cash_at_start: cash.other_trading_cash_18, cleared_profit_18: None,
         })
     }
+}
+
+fn clearance_mark(state: &State) -> Option<&OfficialMark> {
+    let mark = state.official_mark.as_ref()?;
+    let maximum_age = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+    let age = state.clock_ns.checked_sub(mark.receive_ns)?;
+    (mark.price_atoms > 0 && age <= maximum_age).then_some(mark)
 }
 
 impl OrderLearning {
@@ -96,6 +104,10 @@ impl OrderLearning {
             action,
             Some(Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. })
         );
+        if self.open.is_none() && !passive {
+            return;
+        }
+        let marks = clearance_mark(before).zip(clearance_mark(after));
         if self.open.is_none() && passive {
             let gross = after.executable_order_quantity().ok();
             self.open = Some(Clearance {
@@ -122,7 +134,7 @@ impl OrderLearning {
                 gross_order_atoms: gross.unwrap_or(0),
                 opening_position_atoms: before.position_confirmed.then_some(before.ledger.position),
                 opening_wealth_18: TerminalDisposalObservation::observed_wealth(
-                    before, before.position_confirmed, before.official_mark.as_ref()),
+                    before, before.position_confirmed, marks.map(|(mark, _)| mark)),
                 cash: TerminalCashFlows::start(before),
                 resting: None,
                 partial_resting: None,
@@ -162,39 +174,23 @@ impl OrderLearning {
             || after.clock_ns < before.clock_ns
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || after.config.contract.identity.rules_version != path.rule_version;
-        let observed = before
-            .official_mark
-            .as_ref()
-            .zip(after.official_mark.as_ref())
-            .filter(|(a, b)| {
-                let age = before
-                    .config
-                    .price_band_gate
-                    .maximum_mark_age_ms
-                    .saturating_mul(1_000_000);
-                before
-                    .clock_ns
-                    .checked_sub(a.receive_ns)
-                    .is_some_and(|v| v <= age)
-                    && after
-                        .clock_ns
-                        .checked_sub(b.receive_ns)
-                        .is_some_and(|v| v <= age)
-            });
-        if let Some((a, b)) = observed {
+        if let Some((a, b)) = marks {
             let ticks = (i128::from(a.price_atoms) - i128::from(b.price_atoms)) as f64
                 / after.config.contract.units().tick as f64;
             path.mark_variation += ticks * ticks;
+            if !path.censored && let Some(cash) = path.cash {
+                if path.resting.is_none() {
+                    path.resting = RestingCut::capture(after, cash, b);
+                }
+                if path.partial_resting.is_none()
+                    && path.resting.as_ref().is_some_and(|r| r.order_total_lots == r.quote.remaining_lots)
+                    && after.execution.orders.values().any(|o| o.filled_lots > 0 && o.remaining_lots > 0)
+                {
+                    path.partial_resting = RestingCut::capture(after, cash, b);
+                }
+            }
         } else {
             path.censored = true;
-        }
-        if path.resting.is_none() && !path.censored {
-            path.resting = path.cash.and_then(|cash| RestingCut::capture(after, cash));
-        }
-        if path.partial_resting.is_none() && !path.censored
-            && path.resting.as_ref().is_some_and(|r| r.order_total_lots == r.quote.remaining_lots)
-            && after.execution.orders.values().any(|o| o.filled_lots > 0 && o.remaining_lots > 0) {
-            path.partial_resting = path.cash.and_then(|cash| RestingCut::capture(after, cash));
         }
         if after.active_orders().len() != 0
             || after.pending_commands().next().is_some()
@@ -206,13 +202,13 @@ impl OrderLearning {
         if let Some(mut path) = self.open.take() {
             path.end_ns = after.clock_ns;
             let accounting = (|| {
+                let (_, mark) = marks?;
                 let flows = path.cash?;
                 let position = path.opening_position_atoms?;
                 let (cash, _) = after.ledger.exact_trading_cash_ratio(after.config.contract.money_decimals).ok()?;
                 if !flows.matches(cash, i128::from(after.ledger.position) - i128::from(position)) {
                     return None;
                 }
-                let mark = after.official_mark.as_ref()?;
                 let wealth = TerminalDisposalObservation::observed_wealth(after, after.position_confirmed, Some(mark))?;
                 let delta = wealth.checked_sub(path.opening_wealth_18?)?;
                 let marked_fills = flows.net_fill_atoms.checked_mul(i128::from(mark.price_atoms))?
@@ -416,15 +412,7 @@ impl OrderLearning {
         let upper = |value: f64| Interval::new(0.0, value);
         let mut terminal = ValueVector::zero();
         for row in rows {
-            for outcome in &row.outcomes {
-                match &outcome.remainder {
-                    TerminalRemainder::SettledFlat => (),
-                    TerminalRemainder::Outstanding(Some(v)) => terminal = terminal.hull(v)?,
-                    TerminalRemainder::Outstanding(None) => {
-                        return Err("joint path lacks inventory exit valuation".into());
-                    }
-                }
-            }
+            terminal = terminal.hull(&row.clearance_value_envelope(mark)?)?;
         }
         let mut prices = by_command.keys().flat_map(|scope| scope.geometry.previous.iter()
             .chain(&scope.geometry.requested)).filter_map(price_at);
@@ -624,8 +612,8 @@ fn clearance_upper(paths: &[&Clearance], minimum: u64) -> Option<(u64, f64, f64)
     let upper = |get: fn(&Clearance) -> f64| {
         let fitted = train.iter().map(|p| get(p)).sum::<f64>() / train.len() as f64;
         let mut errors: Vec<_> = score.iter().map(|p| (get(p) - fitted).max(0.0)).collect();
-        errors.sort_by(f64::total_cmp);
-        (fitted + errors[rank - 1]).next_up()
+        let (_, error, _) = errors.select_nth_unstable_by(rank - 1, f64::total_cmp);
+        (fitted + *error).next_up()
     };
     Some((upper(|p| (p.end_ns - p.started_ns) as f64).ceil() as u64,
         upper(|p| p.requests as f64), upper(|p| p.mark_variation)))
@@ -641,15 +629,12 @@ fn clearance_cash_scored(paths: &[&Clearance], minimum: u64) -> bool {
         || forward.is_empty() || paths.iter().any(|path| path.censored) {
         return false;
     }
-    let Some(mut fitted) = train.iter().map(|path| path.net_execution_18).collect::<Option<Vec<_>>>() else {
-        return false;
-    };
-    fitted.sort_unstable();
     // An exchangeable rank prediction has one tail beyond each extreme.
     // Refuse a scope too small to give the training interval 95% coverage.
-    if fitted.len() < 39 { return false; }
-    let lower = fitted[0];
-    let upper = fitted[fitted.len() - 1];
+    if train.len() < 39 { return false; }
+    let Some((lower, upper)) = train.iter().try_fold((i128::MAX, i128::MIN), |(low, high), path| {
+        path.net_execution_18.map(|net| (low.min(net), high.max(net)))
+    }) else { return false; };
     let mut misses = 0usize;
     for path in forward {
         let Some(net) = path.net_execution_18 else { return false; };
