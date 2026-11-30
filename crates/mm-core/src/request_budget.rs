@@ -304,10 +304,22 @@ impl RequestBudget {
             })
             .collect()
     }
-    fn advance(&mut self, time: TimeRange) -> Result<()> {
+    /// Advance the budget clock; returns `time` with its lower bound raised
+    /// to the proven one, the range a request admitted now is sent within.
+    fn advance(&mut self, time: TimeRange) -> Result<TimeRange> {
         time.validate()?;
+        let admitted = TimeRange {
+            lower_ms: time.lower_ms.max(self.latest_server_lower_ms),
+            upper_ms: time.upper_ms.max(self.latest_server_lower_ms),
+        };
+        // Stream workers and the driver sample their accounting ranges on
+        // their own threads and the writer applies them in arrival order,
+        // so an earlier-sampled range can arrive after a later one. A lower
+        // bound once proven stays proven: the budget clock keeps the
+        // largest, and each reservation is still charged over its own range.
+        // (A real clock step is handled as a clock discontinuity.)
         if time.lower_ms < self.latest_server_lower_ms {
-            return Err("server time lower-bound regression".into());
+            return Ok(admitted);
         }
         self.latest_server_lower_ms = time.lower_ms;
         for (key, state) in &mut self.token_states {
@@ -332,7 +344,7 @@ impl RequestBudget {
                     .is_none_or(|end| end > time.lower_ms)
             });
         }
-        Ok(())
+        Ok(admitted)
     }
     fn validate_costs(&self, costs: &Costs) -> Result<()> {
         if costs.is_empty()
@@ -366,7 +378,8 @@ impl RequestBudget {
     /// subtract guessed overlap. This can bind capacity until the window ends.
     pub fn reconcile(&mut self, time: TimeRange, snapshots: &[CounterSnapshot]) -> Result<()> {
         self.transact(|next| {
-            next.advance(time)?;
+            // A response's own range: it may predate the budget clock.
+            next.advance(time).map(|_| ())?;
             let mut received = BTreeMap::new();
             for snapshot in snapshots {
                 let limit = next
@@ -411,7 +424,7 @@ impl RequestBudget {
             if !next.ready {
                 return Err("exclusive baseline requires completed conservative bootstrap".into());
             }
-            next.advance(time)?;
+            let time = next.advance(time)?;
             for (key, rule) in &next.token_buckets {
                 next.token_states.entry(key.clone()).or_insert(TokenState {
                     credit_units: u128::from(rule.capacity) * u128::from(rule.refill_period_ms),
@@ -503,7 +516,7 @@ impl RequestBudget {
                 return Err("request identity/capacity violation".into());
             }
             next.validate_costs(&costs)?;
-            next.advance(time)?;
+            let time = next.advance(time)?;
             if !on_open_connection && time.lower_ms < next.blocked_until_ms {
                 return Err("venue throttle/ban cooldown active".into());
             }
@@ -607,7 +620,7 @@ impl RequestBudget {
             if !next.ready || version != next.version {
                 return Err("stale/unready request permit".into());
             }
-            next.advance(time)?;
+            let time = next.advance(time)?;
             if !on_open_connection && time.lower_ms < next.blocked_until_ms {
                 return Err("venue throttle/ban cooldown active".into());
             }
@@ -699,7 +712,7 @@ impl RequestBudget {
     /// Persistent serials prevent late replies from targeting a reused name.
     pub fn retire_completed(&mut self, time: TimeRange) -> Result<usize> {
         self.transact(|next| {
-            next.advance(time)?;
+            let time = next.advance(time)?;
             let before = next.reservations.len();
             next.reservations.retain(|_, r| {
                 !matches!(r.state, AttemptState::Resolved | AttemptState::Abandoned)
@@ -719,7 +732,7 @@ impl RequestBudget {
     /// globally increasing service generations still reject late callbacks.
     pub fn retire_service_windows(&mut self, time: TimeRange) -> Result<()> {
         self.transact(|next| {
-            next.advance(time)?;
+            let time = next.advance(time)?;
             let expired: Vec<_> = next
                 .reservations
                 .iter()
