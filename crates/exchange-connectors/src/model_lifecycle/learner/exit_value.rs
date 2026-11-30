@@ -209,8 +209,7 @@ impl ExitLearning {
             .mandate
             .disposal_cutoff_ns
             .ok_or("missing authorized exit cutoff")?;
-        let count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
-            .map_err(|_| "exit inventory lattice exceeds address space")?;
+        let count = self.recent.len().checked_add(1).ok_or("exit observation count overflow")?;
         let bytes = count
             .checked_mul(
                 std::mem::size_of::<TerminalExitRow>() + std::mem::size_of::<TerminalExitOutcome>(),
@@ -233,9 +232,17 @@ impl ExitLearning {
         let mut rows = Vec::new();
         rows.try_reserve_exact(count)
             .map_err(|_| "exit lattice allocation refused")?;
-        for lots in lattice {
+        // Publish the contiguous component around flat for which each exit
+        // has its own observed conditional value. Missing tails limit quotes.
+        let mut sizes = by_position.keys().filter_map(|position| {
+            let unit = state.config.contract.units().lot;
+            (unit > 0 && position % unit == 0).then(|| position / unit)
+        }).filter(|lots| lattice.contains(lots)).collect::<std::collections::BTreeSet<_>>();
+        sizes.insert(0);
+        for lots in sizes {
             let zero = Interval::point(0.0);
-            let remainder = if lots == 0 {
+            let valued = (|| -> Result<TerminalRemainder> {
+                Ok(if lots == 0 {
                 TerminalRemainder::SettledFlat
             } else {
                 let depth =
@@ -254,10 +261,14 @@ impl ExitLearning {
                     .flatten()
                 {
                     let prior = sample.depth.as_ref().ok_or("censored pre-attempt depth")?;
-                    let same_kind = matches!((&prior.action, &depth.action),
-                        (mm_core::joint::control::Action::Reduce { limit: a, lots: aq, .. },
-                         mm_core::joint::control::Action::Reduce { limit: b, lots: bq, .. })
-                        if a.is_some() == b.is_some() && aq == bq);
+                    let tick = i128::from(state.config.contract.units().tick);
+                    let geometry = |d: &mm_core::engine::TerminalDisposalDepth| {
+                        let mm_core::joint::control::Action::Reduce { limit, side, lots } = &d.action
+                            else { return None };
+                        let offset = limit.map(|price| i128::from(price) * tick - i128::from(d.mark_price_atoms));
+                        Some((*side, *lots, offset))
+                    };
+                    let same_kind = geometry(prior).is_some_and(|key| Some(key) == geometry(&depth));
                     if !same_kind
                         || prior.displayed_fill_atoms != depth.displayed_fill_atoms
                         || prior.fee_schedule_sha256 != depth.fee_schedule_sha256
@@ -276,10 +287,12 @@ impl ExitLearning {
                             .ok_or("censored comparable exit trajectory")?,
                     );
                 }
-                let mut value = scored_exit_value(&observations, mandate.minimum_window_fills)?;
+                let mut value = scored_exit_value(&observations, mandate.minimum_window_fills, lots)?;
                 value.profit = value.profit.add(depth.marked_wealth_change)?;
                 TerminalRemainder::Outstanding(Some(value))
-            };
+                })
+            })();
+            let Ok(remainder) = valued else { continue };
             rows.push(TerminalExitRow {
                 inventory_lots: lots,
                 opening_mark_money_per_lot: opening_mark,
@@ -301,6 +314,18 @@ impl ExitLearning {
                 }],
             });
         }
+        let flat = rows.binary_search_by_key(&0, |row| row.inventory_lots)
+            .map_err(|_| "exit evidence lacks the flat boundary")?;
+        let mut low = flat;
+        while low > 0 && rows[low - 1].inventory_lots.checked_add(1) == Some(rows[low].inventory_lots) {
+            low -= 1;
+        }
+        let mut high = flat;
+        while high + 1 < rows.len() && rows[high].inventory_lots.checked_add(1) == Some(rows[high + 1].inventory_lots) {
+            high += 1;
+        }
+        rows.truncate(high + 1);
+        rows.drain(..low);
         Ok((
             TerminalExitScope {
                 through: through.clone(),
@@ -322,9 +347,16 @@ impl ExitLearning {
 
 /// Split by time, fit each component on the earlier half, then calibrate its
 /// prediction interval from absolute out-of-sample errors at matching geometry.
-fn scored_exit_value(values: &[&ValueVector], minimum: u64) -> Result<ValueVector> {
+fn scored_exit_value(values: &[&ValueVector], minimum: u64, lots: i64) -> Result<ValueVector> {
     let (train, score) = values.split_at(values.len() / 2);
-    let rank = ((score.len() + 1) * 95).div_ceil(100);
+    // Two signs and four components share the family error budget.
+    // A denominator above the sample count cannot produce a finite rank.
+    let k = u128::from(lots.unsigned_abs());
+    if k == 0 { return Err("flat inventory has no exit calibration".into()); }
+    let family = 160_u128.saturating_mul(k).saturating_mul(k + 1);
+    let count = score.len() as u128 + 1;
+    let rank = usize::try_from(count - count / family)
+        .map_err(|_| "exit calibration rank exceeds address space")?;
     if train.len() < usize::try_from(minimum).unwrap_or(usize::MAX).max(2) || rank > score.len() {
         return Err("insufficient forward exit calibration".into());
     }

@@ -307,6 +307,10 @@ pub struct Decision {
     /// Economic snapshot identity or the independent identification mandate identity.
     pub basis_sha256: String,
     pub evaluated: Vec<Evaluated>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omission_count: Option<usize>,
     pub baseline: usize,
     pub choice: Choice,
     /// The economically selected resting inventory obligations, before venue execution.
@@ -323,6 +327,33 @@ pub struct Decision {
     pub economic_qualification: EconomicQualification,
 }
 impl Decision {
+    pub fn candidate_count(&self) -> usize {
+        self.evaluated_count.unwrap_or(self.evaluated.len())
+    }
+
+    pub fn omitted_count(&self) -> usize {
+        self.omission_count.unwrap_or(self.omissions.len())
+    }
+
+    pub(crate) fn retain_execution_evidence(&mut self) {
+        // Baseline forecasts feed the Learner. The selected candidate owns
+        // the risk authorization and command forecast. Counts feed telemetry.
+        if self.evaluated.len() > 2 && self.baseline == 0 {
+            self.evaluated_count = Some(self.evaluated.len());
+            if let Choice::Candidate(index) = self.choice && index > 0 {
+                self.evaluated.swap(1, index);
+                self.choice = Choice::Candidate(1);
+                self.evaluated.truncate(2);
+            } else {
+                self.evaluated.truncate(1);
+            }
+        }
+        if self.omissions.len() > 4 {
+            self.omission_count = Some(self.omissions.len());
+            self.omissions.truncate(4);
+        }
+    }
+
     pub fn requests_learner_refresh(&self) -> bool {
         matches!(self.economic_qualification,
             EconomicQualification::PositiveMarginalAdvantage | EconomicQualification::PositiveLocalImprovement)
@@ -418,13 +449,12 @@ fn fill_parameter_information(
     input: &KernelInput<'_>,
     order: usize,
     work: &mut dyn SolverWork,
-) -> Result<f64> {
+) -> Result<(f64, Interval)> {
     let support = input.execution.service_fraction;
     if support.lower == support.upper {
-        return Ok(0.0);
+        return Ok((0.0, Interval::point(0.0)));
     }
     let mut law = (*input.execution).clone();
-    law.fill_cells.clear();
     law.service_fraction = Interval::point(support.lower);
     let low_input = KernelInput {
         execution: &law,
@@ -437,7 +467,9 @@ fn fill_parameter_information(
         ..(*input).clone()
     };
     let high = review_kernel.matched_fill_probability(&high_input, order, work)?;
-    let separation = high.sub(low)?.lower.max(low.sub(high)?.lower).max(0.0);
+    let difference = high.sub(low)?;
+    let reverse_difference = low.sub(high)?;
+    let separation = difference.lower.max(reverse_difference.lower).max(0.0);
     IDENTIFICATION_PROBE_TRACE.with(|trace| {
         let mut trace = trace.borrow_mut();
         let reach = high.sub(low)?.upper.max(low.sub(high)?.upper);
@@ -448,8 +480,42 @@ fn fill_parameter_information(
         }
         Ok::<(), String>(())
     })?;
-    // Pinsker applied to each Bernoulli law against their midpoint mixture.
-    Ok(0.5 * separation.powi(2))
+    // The point estimate is the Jensen-Shannon information for equally
+    // weighted endpoint hypotheses. Probability enclosures remain visible in
+    // the reported score interval and do not veto an authorized experiment.
+    let estimate = bernoulli_information(low.midpoint(), high.midpoint())?;
+    let lower = (0.5 * separation.powi(2)).min(std::f64::consts::LN_2);
+    let upper = [low.lower, low.upper].into_iter()
+        .flat_map(|first| [high.lower, high.upper].map(|second| bernoulli_information(first, second)))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max_by(f64::total_cmp)
+        .ok_or("identification information enclosure has no endpoints")?
+        .next_up()
+        .min(std::f64::consts::LN_2)
+        .max(lower);
+    Ok((estimate, Interval::new(lower, upper)?))
+}
+
+fn bernoulli_information(first: f64, second: f64) -> Result<f64> {
+    if !first.is_finite() || !second.is_finite() || !(0.0..=1.0).contains(&first)
+        || !(0.0..=1.0).contains(&second)
+    {
+        return Err("invalid Bernoulli probability for identification information".into());
+    }
+    let mixture = (first + second) * 0.5;
+    let relative_entropy = |probability: f64| {
+        let event = if probability == 0.0 { 0.0 } else { probability * (probability / mixture).ln() };
+        let complement = 1.0 - probability;
+        let no_event = if complement == 0.0 { 0.0 } else { complement * (complement / (1.0 - mixture)).ln() };
+        event + no_event
+    };
+    let information = 0.5 * relative_entropy(first) + 0.5 * relative_entropy(second);
+    if information.is_finite() && information >= 0.0 {
+        Ok(information)
+    } else {
+        Err("invalid Bernoulli information calculation".into())
+    }
 }
 thread_local! {
     /// The probe with the widest possible fill-probability separation in
@@ -512,36 +578,24 @@ fn covered_price_ticks(
     })
 }
 
-/// Wall time an identification decision may spend in kernel evaluations.
-const IDENTIFICATION_EVALUATION_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
-/// Book levels nearest the touch that identification probes, per side.
-const IDENTIFICATION_PROBE_LEVELS: usize = 16;
 /// Structural probe prices from covered depth and legal price boundaries.
 fn identification_prices(
     inputs: &ControlInputs<'_>, side: i8, covered: std::ops::RangeInclusive<i64>,
-) -> std::collections::BTreeSet<i64> {
+    work: &mut dyn SolverWork,
+) -> Result<std::collections::BTreeSet<i64>> {
     let mut prices = std::collections::BTreeSet::new();
     if covered.is_empty() {
-        return prices;
+        return Ok(prices);
     }
     let (low, high) = covered.into_inner();
     let tick = inputs.tick_atoms;
     let levels = if side > 0 { &inputs.book.bids } else { &inputs.book.asks };
-    // The touch end of the covered range: bids rest below the ask, asks
-    // above the bid. Each probe is a full kernel evaluation on the Trader
-    // loop; every covered level (about 2000 on SOLUSDC depth) took 1.4 s
-    // and stalled the loop. Probes far from the touch carry almost no
-    // information (the chosen one scored 1e-16), so keep the levels
-    // nearest the touch.
     let touch_end = if side > 0 { high } else { low };
     prices.insert(touch_end);
     let own_prices = inputs.orders.iter().filter(|order| order.side == side && order.remaining_lots > 0)
         .map(|order| order.price_ticks);
-    let mut book_prices: Vec<i64> = levels.keys().map(|atoms| atoms / tick)
-        .filter(|price| (low..=high).contains(price)).collect();
-    book_prices.sort_by_key(|price| (price - touch_end).abs());
-    book_prices.truncate(IDENTIFICATION_PROBE_LEVELS);
-    for price in book_prices.into_iter().chain(own_prices) {
+    for price in own_prices.chain(levels.keys().map(|atoms| atoms / tick)) {
+        work.charge(1)?;
         if (low..=high).contains(&price) {
             prices.insert(price);
             if price > low {
@@ -552,7 +606,7 @@ fn identification_prices(
             }
         }
     }
-    prices
+    Ok(prices)
 }
 
 /// Visit every price and size on covered depth and retain evidence-backed quotes.
@@ -606,7 +660,7 @@ pub(crate) fn quote_candidates_with_work(
         }
         *complete &= !inputs.identification_only;
         let (probes, prices) = if inputs.identification_only {
-            (identification_prices(inputs, side, covered), None)
+            (identification_prices(inputs, side, covered, work)?, None)
         } else {
             (Default::default(), Some(covered))
         };
@@ -725,6 +779,7 @@ fn resting_orders(inputs: &ControlInputs<'_>) -> Result<Vec<KernelOrder>> {
                 side: order.side,
                 price_ticks: order.price_ticks,
                 remaining_lots: order.remaining_lots,
+                total_lots: order.remaining_lots.checked_add(order.filled_lots).ok_or("order total overflow")?,
                 ahead_lots: order.queue_ahead_lots.ok_or("Unknown: active order has no queue coverage")?,
                 resting_age: order.confirmed_resting_since_ns
                     .and_then(|since| inputs.now_ns.checked_sub(since))
@@ -732,6 +787,18 @@ fn resting_orders(inputs: &ControlInputs<'_>) -> Result<Vec<KernelOrder>> {
             })
         })
         .collect()
+}
+
+pub(super) fn working_command_scope(
+    inputs: &ControlInputs<'_>, candidate: &Candidate,
+) -> Result<(CommandOperation, super::model::CommandGeometry, [u8; 32])> {
+    use super::model::{CommandGeometry, CommandQuote};
+    let orders = resting_orders(inputs)?;
+    let command = command_transition(inputs, candidate)?;
+    let geometry = CommandGeometry::at_touch(&inputs.touch, command.previous(&orders)?, command.requested.as_ref())?;
+    let other = orders.iter().filter(|order| Some(&order.key) != command.previous.as_ref())
+        .map(|order| CommandQuote::at_touch(order, &inputs.touch)).collect::<Result<Vec<_>>>()?;
+    Ok((command.operation, geometry, CommandQuote::concurrent_order_geometry(other)))
 }
 
 fn command_transition(inputs: &ControlInputs<'_>, candidate: &Candidate) -> Result<CommandTransition> {
@@ -755,7 +822,7 @@ fn command_transition_with_depth(
             }
         };
         Ok(KernelOrder {
-            key, side, price_ticks: price, remaining_lots: lots,
+            key, side, price_ticks: price, remaining_lots: lots, total_lots: lots,
             ahead_lots,
             resting_age: RestingAge::Entry,
         })
@@ -781,8 +848,8 @@ fn command_transition_with_depth(
             CommandTransition {
                 operation: CommandOperation::Amend,
                 previous: Some(key.clone()),
-                requested: Some(requested(OrderKey { id: key.id, generation: *new_generation },
-                    previous.side, *price, remaining)?),
+                requested: Some(KernelOrder { total_lots: *total_lots, ..requested(OrderKey { id: key.id, generation: *new_generation },
+                    previous.side, *price, remaining)? }),
             }
         }
         Action::Reduce { .. } => return Err("reduce has no passive command race".into()),
@@ -1272,7 +1339,7 @@ fn reference_fill_context(
             key: OrderKey { id: inputs.next_order_id, generation: 0 },
             side,
             price_ticks: price,
-            remaining_lots: lots,
+            remaining_lots: lots, total_lots: lots,
             ahead_lots: Interval::from_integer(i128::from(ahead)),
             resting_age: RestingAge::Entry,
         },
@@ -1347,7 +1414,16 @@ fn live_action_advantage(
     let mut paired_deltas = std::collections::HashMap::<i64, Interval>::new();
     let mut comparison_scratch = InventoryComparisonScratch::default();
     work.charge(points.len().saturating_add(bands.len()))?;
-    let origin_score = values.score_at_slices(origin, points.clone(), bands.clone(), constraints)?;
+    let stationary_wait = matches!(&continuation.approximation,
+        super::snapshot::ContinuationApproximation::LocalReview { stationary_wait_inputs: Some(_), .. });
+    let terminal_score = |lot| -> Result<Interval> {
+        let index = boundary.terminal.binary_search_by_key(&lot, |row| row.lots)
+            .map_err(|_| "stationary Wait successor lacks terminal evidence")?;
+        constraints.score(&boundary.terminal[index].disposal)
+    };
+    let origin_score = if stationary_wait { terminal_score(lots)? } else {
+        values.score_at_slices(origin, points.clone(), bands.clone(), constraints)?
+    };
     let (score, inventory_jump_advantage) = action.compare_review(
         &baseline, constraints, &mut comparison_scratch, origin_score, work,
         |successor, work| {
@@ -1357,7 +1433,9 @@ fn live_action_advantage(
             work.charge(points.len().saturating_add(bands.len()).max(1))?;
             let successor_index = values.lots().binary_search(&successor)
                 .map_err(|_| "Unknown: live action successor outside the inventory lattice")?;
-            let delta = values.paired_score_difference(origin, successor_index, points.clone(), bands.clone(), constraints)?;
+            let delta = if stationary_wait { terminal_score(successor)?.sub(origin_score)? } else {
+                values.paired_score_difference(origin, successor_index, points.clone(), bands.clone(), constraints)?
+            };
             paired_deltas.insert(successor, delta);
             Ok(delta)
         },
@@ -1392,6 +1470,7 @@ pub(crate) fn follow_reference(
         now_ns: inputs.now_ns,
         model_sha256: model.sha256()?,
         basis_sha256: control.sha256()?,
+        evaluated_count: None, omission_count: None,
         evaluated: vec![Evaluated {
             candidate: Candidate {
                 label: "keep".into(), kind: CandidateKind::Keep,
@@ -1555,6 +1634,11 @@ pub(crate) fn identify(
     model: &Model,
     basis_sha256: String,
     review_ns: u64,
+    started: std::time::Instant,
+    lifetime: std::time::Duration,
+    maximum_solver_time: std::time::Duration,
+    maximum_solver_work: usize,
+    check_solver_resources: fn(usize) -> Result<()>,
     admitted_reserve: impl Fn(&Plan) -> Result<std::result::Result<i128, String>>,
 ) -> Result<Decision> {
     let horizon_seconds = review_ns.checked_sub(inputs.now_ns)
@@ -1563,31 +1647,56 @@ pub(crate) fn identify(
     let mut omissions = Vec::new();
     let mut best = None;
     let mut shared_kernel = None;
-    let mut work = usize::MAX;
-    IDENTIFICATION_PROBE_TRACE.with(|trace| trace.borrow_mut().take());
-    let (candidates, complete) = quote_candidates_with_work(inputs, model, &mut work)?;
-    if !complete.into_iter().all(|covered| covered) {
-        omissions.push(("identification-price-domain".into(),
-            "identification uses structural probes within covered depth".into()));
-    }
-    if candidates.iter().all(|candidate| !matches!(candidate.kind, CandidateKind::Post { .. })) {
-        // No probe was even formed: record what each side lacked.
-        omissions.push(("identification-no-probe".into(), format!(
-            "bid_lots {:?} ask_lots {:?} passive bid {:?} ask {:?} venue touch {:?} bounds {:?} \
-             coverage {} request_headroom {} touch {}/{}",
-            inputs.bid_lots, inputs.ask_lots,
-            passive_price_ticks(inputs, 1), passive_price_ticks(inputs, -1),
-            inputs.venue_passive_touch_atoms, inputs.venue_quote_bounds_atoms,
-            inputs.book.coverage.is_some() && inputs.book.invalid.is_none(),
-            inputs.request_headroom, inputs.touch.bid_ticks, inputs.touch.ask_ticks)));
-    }
-    // Kernel evaluations run on the Trader loop: bound them in wall time,
-    // anytime. Probes left when it runs out are omitted, the evaluated
-    // ones still compete.
     let mut evaluation = super::inventory::ResourceLimitedWork::new(
-        usize::MAX, |_| Ok(()), std::time::Instant::now(), IDENTIFICATION_EVALUATION_BUDGET,
+        maximum_solver_work, check_solver_resources, started, lifetime.min(maximum_solver_time),
     )?;
-    for candidate in candidates {
+    IDENTIFICATION_PROBE_TRACE.with(|trace| trace.borrow_mut().take());
+    // Walk outward from the passive touch on each side. Keeping two cursors
+    // lets the first admissible probe compete before deeper prices are visited.
+    let mut ranges = [1i8, -1].map(|side| {
+        let passive = passive_price_ticks(inputs, side);
+        covered_price_ticks(inputs, side, &passive).unwrap_or(1..=0)
+    });
+    let capacities = [inputs.bid_lots, inputs.ask_lots].map(|lots| {
+        lots.unwrap_or(0).min(model.support.maximum_order_lots)
+            .min(inputs.contract.limits.max_quantity / inputs.lot_atoms)
+    });
+    let mut turn = 0;
+    let mut keep = Some(Candidate {
+        label: "keep".into(), kind: CandidateKind::Keep, plan: Plan::default(),
+        risk_increasing: false, requests: 0,
+    });
+    let mut evaluated_count = 0;
+    let mut omission_count = 0;
+    let mut omit = |label: String, reason: String| {
+        omission_count += 1;
+        if omissions.len() < 4 { omissions.push((label, reason)); }
+    };
+    loop {
+        let candidate = if let Some(baseline) = keep.take() {
+            baseline
+        } else {
+            if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0
+                || (0..2).all(|idx| capacities[idx] <= 0 || ranges[idx].is_empty()) {
+                break;
+            }
+            if let Err(reason) = evaluation.charge(1) {
+                omit("identification-budget".into(), reason);
+                break;
+            }
+            let index = turn;
+            turn = 1 - turn;
+            if capacities[index] <= 0 { continue; }
+            let side = [1i8, -1][index];
+            let price = if side > 0 { ranges[index].next_back() } else { ranges[index].next() };
+            let Some(price) = price else { continue; };
+            let atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
+            let lots = inputs.contract.minimum_post_lots(atoms)?;
+            if lots > capacities[index] { continue; }
+            let quantity = lots.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
+            if inputs.contract.limits.check(atoms, quantity, false).is_err() { continue; }
+            post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id)
+        };
         let is_post = matches!(candidate.kind, CandidateKind::Post { .. });
         let reserve = if is_post {
             let admitted = if candidate.requests <= inputs.request_headroom {
@@ -1601,7 +1710,7 @@ pub(crate) fn identify(
             let reserve = match admitted {
                 Ok(reserve) => reserve,
                 Err(reason) => {
-                    omissions.push((candidate.label.clone(), format!("identification refused: {reason}")));
+                    omit(candidate.label.clone(), format!("identification refused: {reason}"));
                     continue;
                 }
             };
@@ -1609,7 +1718,7 @@ pub(crate) fn identify(
         } else {
             0
         };
-        let result = (|| -> Result<(f64, usize, Vec<OrderForecast>)> {
+        let result = (|| -> Result<(f64, Interval, usize, Vec<OrderForecast>)> {
             let resting = resting_orders(inputs)?;
             let orders = if is_post {
                 command_transition(inputs, &candidate)?.requested_at_cut(&resting)?
@@ -1643,27 +1752,35 @@ pub(crate) fn identify(
                 slot @ None => slot.insert(kernel::InventoryReviewKernel::new(&probe)?),
             };
             let rows = review_kernel.fill_forecast_rows(&probe, &mut evaluation)?;
-            let (gain, forecasts) = if is_post {
+            let (gain, gain_bounds, forecasts) = if is_post {
                 let index = probe.orders.len() - 1;
-                (fill_parameter_information(review_kernel, &probe, index, &mut evaluation)?,
-                    vec![order_forecast(&probe, &rows, index)?.0])
+                let (estimate, bounds) = fill_parameter_information(review_kernel, &probe, index, &mut evaluation)?;
+                (estimate, bounds, vec![order_forecast(&probe, &rows, index)?.0])
             } else {
-                (0.0, (0..probe.orders.len()).map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
+                (0.0, Interval::point(0.0),
+                    (0..probe.orders.len()).map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
                     .collect::<Result<Vec<_>>>()?)
             };
-            Ok((gain, rows.len(), forecasts))
+            Ok((gain, gain_bounds, rows.len(), forecasts))
         })();
         match result {
-            Ok((gain, rows, resting_forecasts)) => {
+            Ok((gain, gain_bounds, rows, resting_forecasts)) => {
                 let score = if reserve == 0 { gain } else { gain / reserve as f64 };
+                let score_bounds = if reserve == 0 { gain_bounds }
+                    else { gain_bounds.scale(1.0 / reserve as f64)? };
                 let rank = (reserve == 0, score);
-                if score > 0.0 && best.is_none_or(|(_, current)| rank > current) {
-                    best = Some((evaluated.len(), rank));
+                evaluated_count += 1;
+                if is_post {
+                    if score <= 0.0 || !score.is_finite() || best.is_some_and(|current| rank <= current) {
+                        continue;
+                    }
+                    best = Some(rank);
+                    evaluated.truncate(1);
                 }
                 evaluated.push(Evaluated {
                     candidate,
                     value: None,
-                    score: Interval::point(score),
+                    score: score_bounds,
                     elapsed_seconds: Interval::new(0.0, horizon_seconds)?,
                     rows,
                     resting_forecasts,
@@ -1672,21 +1789,28 @@ pub(crate) fn identify(
                     reference_fifo_value: None,
                 });
             }
+            Err(reason) if !is_post => return Err(format!("Unknown: identification Keep baseline: {reason}")),
             Err(reason) if solver_resource_exhausted(&reason) => {
-                omissions.push(("identification-budget".into(), format!(
-                    "evaluation budget {IDENTIFICATION_EVALUATION_BUDGET:?} spent after {} probes",
-                    evaluated.len())));
+                omit("identification-budget".into(), format!(
+                    "evaluation budget {lifetime:?} spent after {} probes",
+                    evaluated_count));
                 break;
             }
-            Err(reason) => omissions.push((candidate.label.clone(), reason)),
+            Err(reason) => omit(candidate.label.clone(), reason),
         }
     }
     if best.is_none() && let Some((reach, trace)) = IDENTIFICATION_PROBE_TRACE.with(|trace| trace.borrow_mut().take()) {
-        omissions.push(("identification-information".into(), format!(
-            "best separation upper {reach:.3e}; {trace}; probes {}", evaluated.len())));
+        omit("identification-information".into(), format!(
+            "best separation upper {reach:.3e}; {trace}; probes {}", evaluated_count));
+    }
+    if evaluated.first().is_none_or(|row| !matches!(row.candidate.kind, CandidateKind::Keep)) {
+        return Err("Unknown: identification review lacks the Keep baseline".into());
+    }
+    if evaluated_count <= 1 {
+        omit("identification-no-probe".into(), "no post evaluation completed".into());
     }
     let choice = match best {
-        Some((index, _)) => Choice::Candidate(index),
+        Some(_) => Choice::Candidate(1),
         None if !omissions.is_empty() => Choice::Unknown("no admissible informative identification probe".into()),
         None => Choice::Baseline,
     };
@@ -1694,6 +1818,7 @@ pub(crate) fn identify(
         now_ns: inputs.now_ns,
         model_sha256: model.sha256()?,
         basis_sha256,
+        evaluated_count: Some(evaluated_count), omission_count: Some(omission_count),
         evaluated,
         baseline: 0,
         choice,

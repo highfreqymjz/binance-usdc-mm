@@ -1332,6 +1332,13 @@ pub fn refresh_refusal(
         .light
         .as_ref()
         .ok_or("light refreshes are not configured")?;
+    if state.handback_sequence.is_some() {
+        return Err("watchdog handback requires full reconciliation".into());
+    }
+    if state.safety.interval_accounting && state.safety.identification_start_wealth_18.is_some()
+        && state.session_settled() {
+        return Err("flat identification interval requires complete cash and fill reconciliation".into());
+    }
     for halt in std::iter::once("reconciliation_required").chain(session.reconcile_clears()) {
         if state.halted.contains(halt) {
             return Err(format!("halt {halt} needs a full reconciliation"));

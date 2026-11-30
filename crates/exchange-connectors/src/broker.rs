@@ -4,7 +4,7 @@ use crate::Result;
 use mm_core::service::Kind;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{SyncSender, sync_channel},
     },
     time::{Duration, Instant},
@@ -26,14 +26,55 @@ pub struct Ticket {
     pub id: u64,
     pub expires: Instant,
 }
-#[derive(Clone)]
 pub struct Broker {
     sender: SyncSender<Message>,
     timeout: Duration,
+    local_messages: Option<Mutex<MessageWindow>>,
 }
+
+struct MessageWindow {
+    available_from: Instant,
+    duration: Duration,
+    capacity: u64,
+    sends: std::collections::VecDeque<Instant>,
+}
+
+impl MessageWindow {
+    fn from_requests(requests: &mm_core::request_budget::ManagedRequests) -> Option<Self> {
+        let dimension = "ws-message-local";
+        let costs = requests.command_costs.get("ws_message")?;
+        let cost = *costs.get(dimension)?;
+        if costs.len() != 1 || cost == 0
+            || requests.command_costs.iter().any(|(kind, costs)| kind != "ws_message" && costs.contains_key(dimension))
+            || requests.budget.token_buckets.contains_key(dimension)
+        {
+            return None;
+        }
+        let limit = requests.budget.limits.get(dimension)?;
+        let capacity = limit.capacity.checked_sub(*requests.budget.protected.get(dimension).unwrap_or(&0))? / cost;
+        let duration = Duration::from_millis(limit.window_ms);
+        Some(Self {
+            available_from: Instant::now().checked_add(duration)?,
+            duration, capacity, sends: Default::default(),
+        })
+    }
+
+    fn debit(&mut self) -> Result<()> {
+        let now = Instant::now();
+        // Allow the entire previous writer's window to drain after restart.
+        if now < self.available_from { return Err("WebSocket message window warming".into()); }
+        while self.sends.front().is_some_and(|at| now.duration_since(*at) >= self.duration) {
+            self.sends.pop_front();
+        }
+        if self.sends.len() as u64 >= self.capacity { return Err("WebSocket message window full".into()); }
+        self.sends.push_back(now);
+        Ok(())
+    }
+}
+
 impl Broker {
-    pub fn new(sender: SyncSender<Message>, timeout: Duration) -> Arc<Self> {
-        Arc::new(Self { sender, timeout })
+    pub fn new(sender: SyncSender<Message>, timeout: Duration, requests: &mm_core::request_budget::ManagedRequests) -> Arc<Self> {
+        Arc::new(Self { sender, timeout, local_messages: MessageWindow::from_requests(requests).map(Mutex::new) })
     }
     pub fn report_unadmitted(&self, record: crate::stream::Record) -> Result<()> {
         if record
@@ -131,6 +172,10 @@ impl Drop for Permit {
     }
 }
 pub fn permit(broker: &Option<Arc<Broker>>, kind: Kind) -> Result<Option<Permit>> {
+    if kind == Kind::WsMessage && let Some(window) = broker.as_ref().and_then(|broker| broker.local_messages.as_ref()) {
+        window.lock().map_err(|_| "WebSocket message accounting unavailable")?.debit()?;
+        return Ok(None);
+    }
     let p = broker.as_ref().map(|b| b.authorize(kind)).transpose()?;
     if let Some(p) = &p {
         p.check()?;

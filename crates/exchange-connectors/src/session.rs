@@ -52,10 +52,6 @@ pub struct Session {
     /// clears the `shutdown_requested` halt it left. Set at startup only,
     /// and dropped when this run's own shutdown begins.
     clear_shutdown_on_reconcile: bool,
-    /// An operator handed a watchdog takeover back to this primary
-    /// (`handback.json`, checked at resume): a complete reconciliation also
-    /// clears the takeover and the previous process's driver failure.
-    clear_takeover_on_reconcile: bool,
     /// Whether a complete reconciliation also clears the server clock halt
     /// (`clock_check::SERVER_CLOCK_HALT`). Off by default; the driver turns
     /// it on only in a run that measured the clock in bounds at its start
@@ -313,7 +309,6 @@ impl Session {
             decisions_unknown: std::cell::Cell::new(0),
             decision_refusals: std::cell::Cell::new(0),
             clear_shutdown_on_reconcile: false,
-            clear_takeover_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
             clear_watchdog_halt_on_reconcile: false,
             fee_schedule_expired: None,
@@ -605,7 +600,7 @@ impl Session {
                 self.decisions.set(self.decisions.get() + 1);
                 if !record.decision.identification {
                     self.economic_candidates.set(self.economic_candidates.get().saturating_add(
-                        record.decision.evaluated.len().saturating_sub(1) as u64,
+                        record.decision.candidate_count().saturating_sub(1) as u64,
                     ));
                 }
                 match record.decision.choice {
@@ -1585,10 +1580,6 @@ impl Session {
     pub fn set_clear_shutdown_on_reconcile(&mut self, clear: bool) {
         self.clear_shutdown_on_reconcile = clear;
     }
-    /// See `clear_takeover_on_reconcile`.
-    pub fn set_clear_takeover_on_reconcile(&mut self, clear: bool) {
-        self.clear_takeover_on_reconcile = clear;
-    }
     /// The bound fee schedule is no longer in effect (wall clock, checked by
     /// the service): the fee gate cannot judge quotes any more. Takes the
     /// model-outage path once (`Event::ModelUnavailable` with `reason`, which
@@ -1650,13 +1641,6 @@ impl Session {
         if self.clear_shutdown_on_reconcile {
             halts.push(mm_core::engine::SHUTDOWN_HALT);
         }
-        if self.clear_takeover_on_reconcile {
-            halts.extend([
-                mm_core::engine::WATCHDOG_TAKEOVER_HALT,
-                mm_core::engine::SHUTDOWN_HALT,
-                "driver_failure",
-            ]);
-        }
         if self.clear_clock_halt_on_reconcile {
             halts.push(crate::clock_check::SERVER_CLOCK_HALT);
         }
@@ -1666,7 +1650,7 @@ impl Session {
         halts
     }
     pub fn recover(
-        &self,
+        &mut self,
         engine: &mut Engine,
         coverage: crate::reconcile::Coverage,
         orders: &[crate::private::Order],
@@ -1688,6 +1672,7 @@ impl Session {
                     })?;
                 }
             }
+            self.clear_shutdown_on_reconcile = false;
         }
         Ok(report)
     }

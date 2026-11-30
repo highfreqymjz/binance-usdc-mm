@@ -177,7 +177,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
             Some(true) => {
                 maker_fills += 1;
                 maker_notional = maker_notional.checked_add(notional).ok_or("Maker notional overflow")?;
-                if order_id.is_some_and(|id| projection.identification_orders.contains(&id)) {
+                if order_id.map(|id| projection.is_identification_order(id)).transpose()?.unwrap_or(false) {
                     identification_notional = identification_notional.checked_add(notional)
                         .ok_or("identification notional overflow")?;
                 }
@@ -266,7 +266,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         net_edge_per_notional: (maker_money > 0.0).then(|| profit_money / maker_money),
         decisions: projection.decisions,
         decisions_with_plan: projection.decisions_with_plan,
-        commands_attempted: projection.attempted.len(),
+        commands_attempted: projection.attempted_count(),
         unresolved_evidence: unresolved,
     })
 }

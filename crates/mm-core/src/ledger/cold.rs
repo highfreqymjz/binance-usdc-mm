@@ -44,12 +44,19 @@ enum Node<K, V> {
     Branch(u8, [Link; 2]),
 }
 
+fn first_different_bit(left: &[u8; 32], right: &[u8; 32]) -> Option<u8> {
+    left.iter().zip(right).enumerate().find_map(|(byte, (left, right))| {
+        let different = left ^ right;
+        (different != 0).then(|| (8 * byte + different.leading_zeros() as usize) as u8)
+    })
+}
+
 fn direction(hash: &[u8; 32], bit: u8) -> usize {
     usize::from((hash[usize::from(bit / 8)] >> (7 - bit % 8)) & 1)
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Index<K, V> {
+pub(crate) struct Index<K, V> {
     file: Option<Arc<Segment>>,
     root: Option<Link>,
     count: usize,
@@ -75,10 +82,14 @@ impl<K, V> PartialEq for Index<K, V> {
 impl<K, V> Eq for Index<K, V> {}
 
 impl<K, V> Index<K, V> {
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn adopt_if_unchanged(&mut self, compact: Self) {
+        if *self == compact { *self = compact; }
+    }
+
+    pub(crate) fn len(&self) -> usize {
         self.count
     }
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.root.is_none()
     }
 }
@@ -154,7 +165,7 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         self.put(&bytes, Self::branch_digest(bit, links))
     }
 
-    pub(super) fn get(&self, key: &K) -> Result<Option<V>> {
+    pub(crate) fn get(&self, key: &K) -> Result<Option<V>> {
         let Some(mut link) = self.root else {
             return Ok(None);
         };
@@ -174,7 +185,15 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         }
     }
 
-    pub(super) fn insert(&mut self, key: &K, value: &V) -> Result<()> {
+    pub(crate) fn insert(&mut self, key: &K, value: &V) -> Result<()> {
+        self.write_leaf(key, value, false)
+    }
+
+    pub(crate) fn replace(&mut self, key: &K, value: &V) -> Result<()> {
+        self.write_leaf(key, value, true)
+    }
+
+    fn write_leaf(&mut self, key: &K, value: &V, replace: bool) -> Result<()> {
         let hash = Self::key_hash(key)?;
         let mut path = Vec::new();
         let mut cursor = self.root;
@@ -191,24 +210,19 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
                 }
                 Node::Leaf(old, _) => {
                     if old == *key {
+                        if replace { break; }
                         return Err("duplicate archived identity".into());
                     }
+                    if replace { return Err("missing archived identity".into()); }
                     let other = Self::key_hash(&old)?;
-                    let bit = hash
-                        .iter()
-                        .zip(other)
-                        .enumerate()
-                        .find_map(|(byte, (&a, b))| {
-                            let different = a ^ b;
-                            (different != 0)
-                                .then(|| (8 * byte + different.leading_zeros() as usize) as u8)
-                        })
+                    let bit = first_different_bit(&hash, &other)
                         .ok_or("history identity digest collision")?;
                     divergence = Some(bit);
                     break;
                 }
             }
         }
+        if replace && cursor.is_none() { return Err("missing archived identity".into()); }
         let mut bytes = vec![0];
         serde_json::to_writer(&mut bytes, &(key, value)).map_err(|e| e.to_string())?;
         let mut child = self.put(&bytes, Sha256::digest(&bytes).into())?;
@@ -228,6 +242,13 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
                 links[side] = child;
                 child = self.branch(bit, links)?;
             }
+        } else if replace {
+            for &(bit, mut links, side) in path.iter().rev() {
+                links[side] = child;
+                child = self.branch(bit, links)?;
+            }
+            self.root = Some(child);
+            return Ok(());
         }
         let count = self
             .count
@@ -238,7 +259,48 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         Ok(())
     }
 
-    pub(super) fn visit(&self, mut f: impl FnMut(&K, &V) -> Result<()>) -> Result<()> {
+    /// Checkpoints visit leaves in digest order. Each completed subtree is
+    /// written once. Only the path to the rightmost leaf remains unfinished.
+    fn restore_rows<'de, A: SeqAccess<'de>>(mut rows: A) -> std::result::Result<Self, A::Error> {
+        use serde::de::Error;
+        let mut index = Self::default();
+        let mut pending = Vec::<(u8, Link)>::new();
+        let mut previous = None;
+        while let Some((key, value)) = rows.next_element::<(K, V)>()? {
+            let hash = Self::key_hash(&key).map_err(A::Error::custom)?;
+            if let Some(prior) = previous {
+                if hash <= prior {
+                    index.close_subtrees(&mut pending, 0).map_err(A::Error::custom)?;
+                    index.insert(&key, &value).map_err(A::Error::custom)?;
+                    while let Some((key, value)) = rows.next_element::<(K, V)>()? {
+                        index.insert(&key, &value).map_err(A::Error::custom)?;
+                    }
+                    return Ok(index);
+                }
+                let bit = first_different_bit(&prior, &hash).ok_or_else(|| A::Error::custom("duplicate history digest"))?;
+                index.close_subtrees(&mut pending, bit).map_err(A::Error::custom)?;
+                pending.push((bit, index.root.take().ok_or_else(|| A::Error::custom("missing history subtree"))?));
+            }
+            let mut bytes = vec![0];
+            serde_json::to_writer(&mut bytes, &(&key, &value)).map_err(A::Error::custom)?;
+            index.root = Some(index.put(&bytes, Sha256::digest(&bytes).into()).map_err(A::Error::custom)?);
+            index.count = index.count.checked_add(1).ok_or_else(|| A::Error::custom("history count overflow"))?;
+            previous = Some(hash);
+        }
+        index.close_subtrees(&mut pending, 0).map_err(A::Error::custom)?;
+        Ok(index)
+    }
+
+    fn close_subtrees(&mut self, pending: &mut Vec<(u8, Link)>, minimum_bit: u8) -> Result<()> {
+        while pending.last().is_some_and(|(bit, _)| *bit >= minimum_bit) {
+            let (bit, left) = pending.pop().ok_or("missing history branch")?;
+            let right = self.root.ok_or("missing right history subtree")?;
+            self.root = Some(self.branch(bit, [left, right])?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit(&self, mut f: impl FnMut(&K, &V) -> Result<()>) -> Result<()> {
         let mut stack = Vec::new();
         if let Some(root) = self.root {
             stack.push((root, None));
@@ -288,15 +350,8 @@ impl<'de, K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned>
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("distinct archived identities")
             }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut index = Index::default();
-                while let Some((k, v)) = seq.next_element::<(K, V)>()? {
-                    index.insert(&k, &v).map_err(serde::de::Error::custom)?;
-                }
-                Ok(index)
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Self::Value, A::Error> {
+                Index::restore_rows(seq)
             }
         }
         d.deserialize_seq(Rows(PhantomData))

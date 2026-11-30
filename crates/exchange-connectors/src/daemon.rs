@@ -93,8 +93,8 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session, de
                         "elapsed_seconds": c.elapsed_seconds,
                     })),
                     "baseline_score": baseline.score,
-                    "candidates": record.decision.evaluated.len(),
-                    "omissions": record.decision.omissions.len(),
+                    "candidates": record.decision.candidate_count(),
+                    "omissions": record.decision.omitted_count(),
                     // Why candidates were left out, bounded: the reason a
                     // decision sends nothing is otherwise unrecorded.
                     "omission_reasons": record.decision.omissions.iter().take(4)
@@ -1831,10 +1831,22 @@ pub(crate) fn run_stoppable(
     let mut repaired_tails = Vec::new();
     let mut resumed_from = None;
     let mut engine = if resume {
-        let resumed = Engine::resume_report(
+        let marker = state_dir(&config).join("handback.json");
+        let claimed = match std::fs::read(&marker) {
+            Ok(bytes) => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| "handback.json is not JSON")?;
+                if value["schema"] != "mm-handback-v1" { return Err("unknown handback schema".into()); }
+                Some(value["last_sequence"].as_u64().ok_or("handback sequence missing")?)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("{}: {error}", marker.display())),
+        };
+        let resumed = Engine::resume_with_handback(
             &config.core_wal,
             config.maximum_record_bytes,
             config.wal_tail_policy,
+            claimed,
         )?;
         repaired_tails.extend(resumed.repaired);
         resumed_from = Some(resumed.origin);
@@ -2096,6 +2108,7 @@ pub(crate) fn run_stoppable(
         Some(crate::broker::Broker::new(
             budget_tx,
             Duration::from_millis(config.timeout_ms),
+            &engine.state().requests,
         ))
     } else {
         None
@@ -3521,8 +3534,6 @@ fn begin_stop(
     }
     Ok(())
 }
-/// Records a resumed run may append before it checks `handback.json`.
-const HANDBACK_START_RECORDS: u64 = 8;
 /// Use the preceding run's final Core record to clear an expected shutdown
 /// immediately for public-only services, or after full account reconciliation.
 /// An unclean ending keeps its halt latched and raises an alert.
@@ -3549,18 +3560,17 @@ fn resume_after_stop(
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| "handback.json is not JSON")?;
         if value["schema"] != "mm-handback-v1"
-            // The resumed run appends its start records before this check.
-            || value["last_sequence"].as_u64()
-                .is_none_or(|last| sequence < last || sequence - last > HANDBACK_START_RECORDS)
+            || value["last_sequence"].as_u64().is_none_or(|claimed| {
+                engine.state().handback_sequence != Some(claimed)
+            })
             || !engine.state().halted.contains(mm_core::engine::WATCHDOG_TAKEOVER_HALT)
         {
             return Err(format!(
                 "handback.json does not describe this WAL (last record {sequence}) after a watchdog takeover"
             ));
         }
-        session.set_clear_takeover_on_reconcile(true);
         alert_watch.expect_initial(mm_core::engine::WATCHDOG_TAKEOVER_HALT);
-        let consumed = state_dir(config).join(format!("handback.consumed-{sequence}.json"));
+        let consumed = state_dir(config).join("handback.consumed.json");
         std::fs::rename(&marker, &consumed).map_err(|e| format!("{}: {e}", marker.display()))?;
         runlog.emit(
             Log::new(Category::Process, Reason::ResumeAfterCleanStop)

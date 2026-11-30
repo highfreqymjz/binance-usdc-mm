@@ -19,6 +19,7 @@ enum OrderTrades {
     Empty,
     Single(u64, i64),
     Multiple(imbl::OrdMap<u64, i64>),
+    Settled(std::sync::Arc<[(u64, i64)]>),
 }
 
 impl OrderTrades {
@@ -27,6 +28,8 @@ impl OrderTrades {
             Self::Empty => None,
             Self::Single(key, qty) => (*key == id).then_some(*qty),
             Self::Multiple(map) => map.get(&id).copied(),
+            Self::Settled(rows) => rows.binary_search_by_key(&id, |row| row.0)
+                .ok().map(|index| rows[index].1),
         }
     }
 
@@ -39,7 +42,16 @@ impl OrderTrades {
             Self::Multiple(map) if first <= last => Some(map.range(first..=last)),
             _ => None,
         };
+        let settled = match self {
+            Self::Settled(rows) if first <= last => {
+                let start = rows.partition_point(|row| row.0 < first);
+                let end = rows.partition_point(|row| row.0 <= last);
+                &rows[start..end]
+            }
+            _ => &[],
+        };
         single.into_iter().chain(many.into_iter().flatten().map(|(&id, &qty)| (id, qty)))
+            .chain(settled.iter().copied())
     }
 
     fn insert(&mut self, id: u64, qty: i64) {
@@ -50,6 +62,11 @@ impl OrderTrades {
                 *self = Self::Multiple(map);
             }
             Self::Multiple(map) => { map.insert(id, qty); }
+            Self::Settled(rows) => {
+                let mut map: imbl::OrdMap<_, _> = rows.iter().copied().collect();
+                map.insert(id, qty);
+                *self = Self::Multiple(map);
+            }
         }
     }
 }
@@ -75,6 +92,7 @@ impl<'de> Deserialize<'de> for OrderTrades {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "StoredOrder")]
 pub struct Order {
     pub side: i64,
     pub total: i64,
@@ -85,7 +103,53 @@ pub struct Order {
     // the complete execution history of the order.
     trades: OrderTrades,
 }
+#[derive(Deserialize)]
+struct StoredOrder {
+    side: i64,
+    total: i64,
+    filled: i64,
+    terminal: bool,
+    pending: Pending,
+    trades: OrderTrades,
+}
+
+impl TryFrom<StoredOrder> for Order {
+    type Error = String;
+
+    fn try_from(stored: StoredOrder) -> Result<Self> {
+        let mut order = Self {
+            side: stored.side,
+            total: stored.total,
+            filled: stored.filled,
+            terminal: stored.terminal,
+            pending: stored.pending,
+            trades: stored.trades,
+        };
+        if ![-1, 1].contains(&order.side) || order.total <= 0
+            || !(0..=order.possible_total()).contains(&order.filled)
+            || matches!(order.pending, Pending::Amend { new_total } | Pending::UnknownAmend { new_total } if new_total <= 0)
+        {
+            return Err("invalid recovered order quantity, side or amendment".into());
+        }
+        let booked = order.trades.range(0, u64::MAX).try_fold(0_i64, |sum, (_, qty)| {
+            if qty <= 0 { return Err("nonpositive recovered execution quantity"); }
+            sum.checked_add(qty).ok_or("recovered order execution quantity overflow")
+        })?;
+        if booked != order.filled {
+            return Err("recovered executions disagree with cumulative order quantity".into());
+        }
+        order.compact_settled_trades();
+        Ok(order)
+    }
+}
 impl Order {
+    fn compact_settled_trades(&mut self) {
+        if self.terminal && self.pending == Pending::None
+            && let OrderTrades::Multiple(map) = &self.trades
+        {
+            self.trades = OrderTrades::Settled(map.iter().map(|(&id, &qty)| (id, qty)).collect());
+        }
+    }
     pub fn new(side: i64, total: i64) -> Result<Self> {
         if ![-1, 1].contains(&side) || total <= 0 {
             return Err("invalid order".into());
@@ -134,6 +198,7 @@ impl Order {
         if self.filled == self.possible_total() {
             self.terminal = true;
         }
+        self.compact_settled_trades();
     }
     fn possible_total(&self) -> i64 {
         match self.pending {
@@ -209,6 +274,7 @@ impl Order {
         self.total = total;
         self.terminal = terminal;
         self.pending = Pending::None;
+        self.compact_settled_trades();
         Ok(())
     }
 }

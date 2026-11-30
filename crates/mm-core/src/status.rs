@@ -254,6 +254,17 @@ pub struct Status {
     pub deadman_armed: bool,
     pub consumed_loss: i128,
     pub consumed_experiment: i128,
+    #[serde(default)]
+    pub reserved_experiment: i128,
+    #[serde(default)]
+    pub identification_intervals_open: usize,
+    #[serde(default)]
+    pub identification_attribution_pending: bool,
+    /// Current marked exit cost for the open interval, in product atoms.
+    /// Unavailable when the mark or fee schedule is stale.
+    #[serde(default)]
+    pub identification_exit_reserve: Option<i128>,
+    pub last_identification_comparison: Option<crate::safety::IdentificationComparison>,
     pub recovery_issues: Vec<String>,
     pub halt_reasons: Vec<String>,
     pub last_decision: Option<DecisionSummary>,
@@ -298,8 +309,8 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                     .decision
                     .chosen()
                     .map(|evaluated| evaluated.candidate.label.clone()),
-                candidates: record.decision.evaluated.len(),
-                omissions: record.decision.omissions.len(),
+                candidates: record.decision.candidate_count(),
+                omissions: record.decision.omitted_count(),
                 send_authorized: record.send_authorized,
                 prepared_commands: record.plan.commands.len(),
                 economic_qualification: record.decision.economic_qualification,
@@ -378,7 +389,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         retained_facts: Some(RetainedFacts {
             orders: state.orders.len(),
             commands: state.commands.len(),
-            terminal_reports: state.terminal_reports.len(),
+            terminal_reports: state.terminal_report_count(),
             trades: state.ledger.trade_count(),
             cash_events: state.ledger.cash_event_count(),
             capital_events: state.ledger.capital_event_count(),
@@ -404,6 +415,13 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         deadman_armed: safety.armed(),
         consumed_loss: safety.consumed_loss,
         consumed_experiment: safety.consumed_experiment,
+        reserved_experiment: safety.reservations.values().try_fold(0_i128, |sum, reservation|
+            sum.checked_add(reservation.experiment).ok_or("experiment reserve total overflow"))?,
+        identification_intervals_open: usize::from(!safety.identification_cycles.is_empty()),
+        identification_attribution_pending: safety.interval_accounting && !safety.identification_cycles.is_empty()
+            && safety.identification_start_wealth_18.is_none(),
+        identification_exit_reserve: state.identification_exit_reserve(now_ns),
+        last_identification_comparison: safety.last_identification_comparison.clone(),
         recovery_issues: state.recovery.as_ref().map_or_else(
             || vec!["reconciliation_required".into()],
             |r| r.issues.clone(),

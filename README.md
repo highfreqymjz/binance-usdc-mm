@@ -1,21 +1,20 @@
 # Binance USDⓈ-M 线性永续做市系统
 
-## 系统清理原则
+本项目是单人维护、单交易对、双核服务器上的盈利型做市系统。经营目标、账户授权、风险边界与生产行为以[最终设计](docs/FINAL_SYSTEM_DESIGN.md)为准。真实净利润率是经营目标，合格 Maker 名义成交率用于成交质量记录和同分排序。成交概率、模型拟合或资格通过本身都不代表盈利。
 
-新路径接管并通过恢复、核账与学习验证后，一并删除退役的实现、旧格式读写器、兼容分支、命令、配置、部署引用、专用测试及操作说明。生产只接受当前格式。释放旧数据前，先核对权威事实、未决义务及消费水位已完整交接。
+Trader 是唯一的权威事实、账本和发送写者。Learner 从已提交 Core WAL 持续增量学习公共市场律和执行律，并发布有身份和有效域的模型与控制快照。Shadow 与 Real 共用决策路径，Real 发送由独立授权和保护机制控制。系统不采用未经验证的降级路径或虚拟成交。
 
-本项目服务于单人维护、单交易对、双核服务器上的盈利型做市系统。每项复杂度都按三点判断：是否影响真实盈利能力，是否可能造成资金损失、重复下单或无法恢复真实仓位，是否影响模型依据真实数据持续自适应。三项均不受影响的功能应删除或合并。保留最小可靠的权威事实、未决义务、唯一账务入账、学习增量和恢复状态；优先消除重复持久化、重复归档认证、重复诊断、配置与入口。迁移必须先切换并核实实际消费者，不得削弱风险保护或未经授权开启真实交易。历史运行证据保持原样。
+## 从哪里恢复项目状态
 
-在固定授权期内以真实净利润率为经营目标，以合格 Maker 名义成交率记录成交质量和同分排序，同时满足经营授权的利润率底线、运行风险与请求/资本资源上限、有限期损失触及概率上限和账户硬约束。Trader 是唯一的事实、账本与发送写者：它维护权威账本和盘口、解析 QR-Hawkes 记忆与低维条件执行信念，目标设计按经济有效域复用决定，失效时才用共享成交矩、低维库存续值和动态报价曲面更新经济比较，先持久化意图再发送。Learner 持续从已提交 Core WAL 增量学习公共市场律与执行律，按合格窗口更新约束影子价格，核对有限期续值证据并发布模型和快照。Shadow 与 Real 共用同一决策路径，发送由独立授权隔离。
+新会话先看[仓库协作规则](AGENTS.md)，再看[实现状态](docs/IMPLEMENTATION_STATUS.md)顶部的当前工作摘要。状态页列出当前唯一实现工作、冻结/待决研究结论、Issue 和最小下一步。按该工作链接读取必要合同和验收项，无需从头加载全部历史记录。
 
-当前源码已接通 ControlSnapshot 的发布、安装和生产消费。最新设计的迁移与验收进展见[实现状态](docs/IMPLEMENTATION_STATUS.md)。旧的逐订单利润证明、固定期限续行图、逐决策 Unix socket 求值与发布构建器均已删除。利润率底线用于组合经营资格；证据证明约束不可行时报告 OperatingConstraintInfeasible 并暂停普通增险。只读 `operating-report` 按两处平仓核账切面重算经营期的成交、费用、Funding 与实现利率。目标机持续运行、真实账户事实、执行律识别和盈利均为 NotVerified。
-
-| 阅读目的 | 文档 |
+| 需要确认的事实 | 权威文件 |
 |---|---|
-| 数学、经济目标、授权及流水线 | [最终设计](docs/FINAL_SYSTEM_DESIGN.md)、[首版实施合同](docs/FINAL_SYSTEM_DESIGN.md#14-首版实施合同) |
-| 源码落点与迁移边界 | [清理清单与交接](docs/CLEANUP_AND_MIGRATION.md) |
-| 配置及参数来源 | [配置来源](docs/CONFIG_AND_EVIDENCE_TRUTH.md)、[参数来源](docs/PARAMETER_PROVENANCE.md) |
-| 运行、发布和恢复 | [操作手册](docs/OPERATIONS.md)、[部署](deploy/README.md) |
-| 验收与真实证据 | [验收](docs/MATHEMATICAL_ACCEPTANCE.md)、[状态](docs/IMPLEMENTATION_STATUS.md) |
+| 生产数学、系统边界、决策与发送合同 | [最终设计](docs/FINAL_SYSTEM_DESIGN.md) |
+| 当前代码状态、运行证据、阻塞与研究队列 | [实现状态](docs/IMPLEMENTATION_STATUS.md) |
+| 哪些证据足以验收或放行 | [数学与生产验收](docs/MATHEMATICAL_ACCEPTANCE.md) |
+| 研究推导、反例、实验及研究决策 | [研究记录](docs/research/) |
+| 参数和证据来源 | [配置与证据来源](docs/CONFIG_AND_EVIDENCE_TRUTH.md)、[参数来源](docs/PARAMETER_PROVENANCE.md) |
+| 迁移顺序、运行、保护和恢复 | [迁移清单](docs/CLEANUP_AND_MIGRATION.md)、[操作手册](docs/OPERATIONS.md)、[部署说明](deploy/README.md) |
 
-每个实例绑定一个交易对、结算资产和账户。同一基础资产的另一合格永续可提供参考 BBO。公共 Learner 在同一批后续观测上比较启用和禁用参考特征的模型，发布时保留两项似然。Shadow 与 Live 共用 Trader、Learner 和风险控制。Live 的状态字段 `phase` 按当前有效决策、授权及保护条件报告 observation、identification 或 operating。Learner 分开校准公共市场律与私有执行律（含结构成交危险率的收缩修正），按依赖发布模型和有限期局部向量价值合同，Trader 本地比较合法动作。放行状态见[分阶段放行](docs/MATHEMATICAL_ACCEPTANCE.md#分阶段放行)。
+研究记录不是生产合同。只有被批准且已进入最终设计的决策才能改变生产语义。实现状态记录源码事实和已取得证据，历史运行记录只适用于其明确的版本、市场和账户，不自动证明当前系统通过。未实测项目保持 `NotVerified`。

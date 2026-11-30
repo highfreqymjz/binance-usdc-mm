@@ -29,6 +29,7 @@ pub struct KernelOrder {
     pub side: i8,
     pub price_ticks: i64,
     pub remaining_lots: i64,
+    pub total_lots: i64,
     /// External lots ahead at its price.
     pub ahead_lots: Interval,
     pub resting_age: RestingAge,
@@ -496,7 +497,8 @@ impl InventoryReview {
         })?;
         if input.orders.iter().any(|order| !continuation.covers_order_price(order))
             || gross > u64::from(continuation.maximum_gross_lots)
-            || gross - input.inventory_lots.unsigned_abs() > u64::from(continuation.maximum_order_portfolio_lots) {
+            || gross - input.inventory_lots.unsigned_abs() > u64::from(continuation.maximum_order_portfolio_lots)
+            || input.orders.iter().filter(|order| order.remaining_lots > 0).nth(1).is_some() {
             return Err("Unknown: Keep review outside the certified gross domain".into());
         }
         let seconds_to_end = continuation.operating_end_ns.checked_sub(input.now_ns)
@@ -701,7 +703,7 @@ impl InventoryReview {
 }
 
 /// Upper bound on margin for the orders and inventory exposed in a review.
-pub(super) fn gross_capital_money(
+pub(crate) fn gross_capital_money(
     contract: &crate::contracts::Contract, mark_support: Interval, quoted_price: i64, gross_lots: u64,
 ) -> Result<f64> {
     let units = contract.units();
@@ -829,9 +831,15 @@ pub(crate) fn command_inventory_state(
     }
     let gross_lots = gross_lots.checked_add(other_fee_lots.unsigned_abs())
         .ok_or("reference gross exposure overflow")?;
-    if input.orders.iter().chain(requested).any(|order| !continuation.covers_order_price(order))
+    let scope = super::snapshot::ClearanceScope {
+        portfolio_lots: u32::try_from(gross_lots - input.inventory_lots.unsigned_abs())
+            .map_err(|_| "command portfolio exceeds lot capacity")?,
+        bid_ticks: input.touch.bid_ticks, inventory_lots: input.inventory_lots, operation: command.operation, geometry, concurrent_orders_sha256,
+    };
+    if continuation.clearance_scopes.binary_search(&scope).is_err()
+        || other_orders.iter().any(|order| !continuation.covers_order_price(order))
         || gross_lots > u64::from(continuation.maximum_gross_lots)
-        || gross_lots - input.inventory_lots.unsigned_abs() > u64::from(continuation.maximum_order_portfolio_lots) {
+        || !continuation.covers_order_portfolio(gross_lots - input.inventory_lots.unsigned_abs(), other_fee_lots != 0) {
         return Err("Unknown: command review outside the certified gross domain".into());
     }
     if let Some(produce) = terminal_paths {
@@ -1060,7 +1068,7 @@ pub(crate) fn command_inventory_state(
                     // fills. Other executable orders may fill on either side.
                     let maximum = order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots));
                     let path = continuation.unresolved_command_path(
-                        matches!(effect, CommandEffect::Outstanding), other_fee_lots.unsigned_abs(), input.requests,
+                        scope, key, matches!(effect, CommandEffect::Outstanding), other_fee_lots.unsigned_abs(), input.requests,
                     )?;
                     let path_at_cut = path.evaluate(source_remaining)?;
                     let reference = continuation.resting_inventory_reference.as_ref()
@@ -1465,27 +1473,20 @@ impl InventoryReviewKernel {
         Ok(rows)
     }
 
-    /// P(the order fills at least one lot by the horizon). A trade row
-    /// contributes its probability times the structural service tail
-    /// P(F >= 1 | ahead, service) = P(M >= (A + 1) / theta) from the public
-    /// trade-quantity law (`structural_service_tail`), the same conditional
-    /// FIFO service the economic rows use. Only a row without that tail
-    /// (several own orders on the side) falls back to its fill support.
+    /// P(the order fills at least one lot by the horizon), using the same
+    /// conditional fill moments and retained execution evidence as economic
+    /// forecasts.
     pub(super) fn matched_fill_probability(
         &mut self, input: &KernelInput<'_>, order: usize, work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        let mut total = Interval::point(0.0);
-        for row in self.review_rows(input, input.horizon_seconds, Some(work))? {
-            let Some(fill) = row.fills.iter().find(|fill| fill.order == order && fill.lots.upper > 0.0) else {
-                continue;
-            };
-            let conditional = match row.structural_fill_tails(order) {
-                Some([at_least_one, ..]) => at_least_one.probability()?,
-                _ => Interval::new(if fill.lots.lower > 0.0 { 1.0 } else { 0.0 }, 1.0)?,
-            };
-            total = total.add(row.probability.mul(conditional)?)?;
+        let rows = self.fill_forecast_rows(input, work)?;
+        let mut scratch = MixtureScratch::default();
+        let mut probabilities = Vec::with_capacity(rows.len());
+        for row in rows.iter().filter(|row| row.probability.upper > 0.0) {
+            let moments = row.fill_moments(order, input.orders[order].remaining_lots, &mut scratch)?;
+            probabilities.push((row.probability, moments.probability));
         }
-        total.probability()
+        scratch.interval(probabilities.iter().copied())?.probability()
     }
 
     fn review_rows(
@@ -2199,7 +2200,7 @@ mod tests {
             key: OrderKey { id: 1, generation: 0 },
             side: 1,
             price_ticks,
-            remaining_lots: 2,
+            remaining_lots: 2, total_lots: 2,
             ahead_lots: Interval::point(0.0),
             resting_age: RestingAge::Entry,
         });

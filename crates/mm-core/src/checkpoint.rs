@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -88,6 +88,18 @@ fn state_refusal(reason: String) -> Refusal {
     }
 }
 
+/// Keep failures reading the backing file distinguishable from malformed
+/// compressed data, including through the decompressor and JSON decoder.
+struct CheckpointInput<R>(R);
+
+impl<R: Read> Read for CheckpointInput<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.read(bytes).map_err(|e| io::Error::new(
+            e.kind(), crate::history_file::storage_error(e),
+        ))
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -109,6 +121,7 @@ impl std::fmt::Display for Refusal {
 /// A verified checkpoint.
 #[derive(Debug, Clone)]
 pub struct Checkpoint {
+    pub(crate) stamp: FileStamp,
     pub header: Header,
     pub state: State,
     pub path: PathBuf,
@@ -253,39 +266,69 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, State)> {
 /// As `decode`, telling an intact checkpoint of another state structure
 /// version apart from a damaged one.
 pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refusal> {
-    let invalid = |reason: &str| Refusal::Invalid(reason.into());
-    if bytes.len() as u64 > MAXIMUM_BYTES || bytes.len() < 44 || &bytes[..8] != MAGIC {
-        return Err(invalid("checkpoint schema mismatch"));
+    decode_reader(io::Cursor::new(bytes), bytes.len() as u64)
+}
+
+pub(crate) fn verify_retained_file(path: &Path, stamp: FileStamp) -> Result<()> {
+    let mut file = File::open(path).map_err(err)?;
+    if FileStamp::from_metadata(file.metadata().map_err(err)?) != stamp {
+        return Err("retained checkpoint file changed".into());
     }
-    let (content, checksum) = bytes.split_at(bytes.len() - 32);
-    if Sha256::digest(content)[..] != *checksum {
+    verify_checksum(&mut file, stamp.length).map_err(err)
+}
+
+fn verify_checksum(source: &mut impl Read, length: u64) -> std::result::Result<(), Refusal> {
+    let invalid = |reason: &str| Refusal::Invalid(reason.into());
+    let unavailable = |e: io::Error| Refusal::Unavailable(err(e));
+    let content_len = length - 32;
+    let mut hash = Sha256::new();
+    let mut chunk = [0u8; 32768];
+    let mut remaining = content_len;
+    while remaining != 0 {
+        let count = remaining.min(chunk.len() as u64) as usize;
+        source.read_exact(&mut chunk[..count]).map_err(unavailable)?;
+        hash.update(&chunk[..count]);
+        remaining -= count as u64;
+    }
+    let mut checksum = [0; 32];
+    source.read_exact(&mut checksum).map_err(unavailable)?;
+    if hash.finalize()[..] != checksum {
         return Err(invalid("checkpoint checksum failure"));
     }
-    let length =
-        u32::from_le_bytes(content[8..12].try_into().map_err(|e| invalid(&err(e)))?) as usize;
-    let head = content
-        .get(12..12 + length)
+    Ok(())
+}
+
+fn decode_reader<R: Read + Seek>(mut source: R, length: u64) -> std::result::Result<(Header, State), Refusal> {
+    let invalid = |reason: &str| Refusal::Invalid(reason.into());
+    let unavailable = |e: io::Error| Refusal::Unavailable(err(e));
+    if !(44..=MAXIMUM_BYTES).contains(&length) {
+        return Err(invalid("checkpoint schema mismatch"));
+    }
+    verify_checksum(&mut source, length)?;
+    let content_len = length - 32;
+    source.rewind().map_err(unavailable)?;
+    let mut prefix = [0u8; 12];
+    source.read_exact(&mut prefix).map_err(unavailable)?;
+    if &prefix[..8] != MAGIC { return Err(invalid("checkpoint schema mismatch")); }
+    let head_len = u64::from(u32::from_le_bytes(prefix[8..].try_into().unwrap()));
+    let offset = 12 + head_len;
+    let payload_len = content_len.checked_sub(offset)
         .ok_or_else(|| invalid("checkpoint header length out of bounds"))?;
-    let header: Header = serde_json::from_slice(head).map_err(|e| invalid(&err(e)))?;
-    let payload = &content[12 + length..];
+    let header: Header = serde_json::from_reader(BufReader::new((&mut source).take(head_len)))
+        .map_err(|e| if e.is_io() { Refusal::Unavailable(err(e)) } else { invalid(&err(e)) })?;
+    if header.version != VERSION {
+        return Err(invalid("checkpoint format version mismatch"));
+    }
     if header.state_bytes > MAXIMUM_BYTES || parse_hex(&header.chain_hash).is_none() {
         return Err(invalid("checkpoint header exceeds bounds or lacks its chain hash"));
     }
-    let reader = || -> Box<dyn Read + '_> {
-        if header.version == 2 { Box::new(payload) }
-        else { Box::new(flate2::bufread::ZlibDecoder::new(payload)) }
-    };
+    source.seek(SeekFrom::Start(offset)).map_err(unavailable)?;
+    let mut payload = BufReader::new(CheckpointInput((&mut source).take(payload_len)));
     let mut verified = HashedBody { sink: io::sink(), hash: Sha256::new(), size: 0, limit: header.state_bytes };
-    match header.version {
-        2 => verified.write_all(payload).map_err(|e| invalid(&err(e)))?,
-        VERSION => {
-            let mut decoder = flate2::bufread::ZlibDecoder::new(payload);
-            io::copy(&mut decoder, &mut verified).map_err(|e| invalid(&err(e)))?;
-            if decoder.total_in() != payload.len() as u64 {
-                return Err(invalid("incomplete or trailing checkpoint payload"));
-            }
-        }
-        _ => return Err(invalid("unsupported checkpoint encoding")),
+    let mut decoder = flate2::bufread::ZlibDecoder::new(payload);
+    io::copy(&mut decoder, &mut verified).map_err(|e| state_refusal(err(e)))?;
+    if decoder.total_in() != payload_len {
+        return Err(invalid("incomplete or trailing checkpoint payload"));
     }
     if verified.size != header.state_bytes || header.state_sha256 != hex(&verified.hash.finalize()) {
         return Err(invalid("checkpoint header disagrees with its state"));
@@ -298,8 +341,16 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
             expected: crate::engine::STATE_VERSION,
         });
     }
-    let decoded = serde_json::from_reader(BufReader::with_capacity(1 << 16, reader())).map_err(|e| state_refusal(err(e)))?;
-    let state = parse_state(&header, decoded, BufReader::with_capacity(1 << 16, reader()))?;
+    fn body<R: Read + Seek>(source: &mut R, offset: u64, length: u64)
+        -> std::result::Result<impl BufRead + '_, Refusal> {
+        source.seek(SeekFrom::Start(offset)).map_err(|e| Refusal::Unavailable(err(e)))?;
+        let raw = BufReader::new(CheckpointInput(source.take(length)));
+        let stream: Box<dyn Read + '_> = Box::new(flate2::bufread::ZlibDecoder::new(raw));
+        Ok(BufReader::with_capacity(1 << 16, stream))
+    }
+    let decoded = serde_json::from_reader(body(&mut source, offset, payload_len)?)
+        .map_err(|e| state_refusal(err(e)))?;
+    let state = parse_state(&header, decoded, body(&mut source, offset, payload_len)?)?;
     Ok((header, state))
 }
 
@@ -307,6 +358,7 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
 /// verified: parsed, given the readiness the header carries, and required
 /// to re-encode to the very bytes it was parsed from.
 fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::result::Result<State, Refusal> {
+    state.validate_settled_reports().map_err(state_refusal)?;
     let invalid = |reason: &str| Refusal::Invalid(reason.into());
     [
         state.requests.budget.ready,
@@ -369,16 +421,20 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
     let mut comparable = Compare(body);
     let mut buffered = BufWriter::with_capacity(1 << 16, &mut comparable);
     serde_json::to_writer(&mut buffered, &state).map_err(|e| state_refusal(err(e)))?;
-    buffered.flush().map_err(|e| invalid(&err(e)))?;
+    buffered.flush().map_err(|e| state_refusal(err(e)))?;
     drop(buffered);
-    if !comparable.0.fill_buf().map_err(|e| invalid(&err(e)))?.is_empty()
+    if !comparable.0.fill_buf().map_err(|e| state_refusal(err(e)))?.is_empty()
         || state.sequence != header.state_sequence
     {
         return Err(invalid(
             "checkpoint state does not reproduce its stored bytes",
         ));
     }
+    state.safety.archive_recovered_charges().map_err(state_refusal)?;
+    state.operating_ledger.compact_recovered_metrics().map_err(state_refusal)?;
     state.restore_identity_watermarks();
+    state.archive_recovered_terminal_reports().map_err(state_refusal)?;
+    state.release_recovered_send_state();
     Ok(state)
 }
 
@@ -390,12 +446,16 @@ pub fn load(path: &Path) -> Result<Checkpoint> {
 /// As `load`, telling an incompatible checkpoint apart from a damaged one.
 pub fn load_checked(path: &Path) -> std::result::Result<Checkpoint, Refusal> {
     let invalid = |reason: String| Refusal::Invalid(reason);
-    let length = std::fs::metadata(path).map_err(|e| Refusal::Unavailable(err(e)))?.len();
+    let mut file = File::open(path).map_err(|e| Refusal::Unavailable(err(e)))?;
+    let stamp = FileStamp::from_metadata(file.metadata().map_err(|e| Refusal::Unavailable(err(e)))?);
+    let length = stamp.length;
     if length > MAXIMUM_BYTES {
         return Err(invalid("checkpoint exceeds its size bound".into()));
     }
-    let bytes = std::fs::read(path).map_err(|e| Refusal::Unavailable(err(e)))?;
-    let (header, state) = decode_checked(&bytes)?;
+    let (header, state) = decode_reader(&mut file, length)?;
+    if FileStamp::from_metadata(file.metadata().map_err(|e| Refusal::Unavailable(err(e)))?) != stamp {
+        return Err(Refusal::Unavailable("checkpoint changed while reading".into()));
+    }
     let named = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -407,6 +467,7 @@ pub fn load_checked(path: &Path) -> std::result::Result<Checkpoint, Refusal> {
         ));
     }
     Ok(Checkpoint {
+        stamp,
         header,
         state,
         path: path.to_path_buf(),
@@ -419,15 +480,44 @@ fn temporary(target: &Path) -> PathBuf {
     PathBuf::from(temporary)
 }
 
+/// Identifies the verified inode and its contents through the writer handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    change_seconds: i64,
+    change_nanos: i64,
+}
+
+impl FileStamp {
+    pub(crate) fn from_metadata(metadata: std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(), inode: metadata.ino(), length: metadata.len(),
+            change_seconds: metadata.ctime(), change_nanos: metadata.ctime_nsec(),
+        }
+    }
+}
+
 /// Write the checkpoint of `journal` at `sequence` durably. Hold the temporary
 /// file lock through the rename and directory sync.
-pub(crate) fn write(journal: &Path, sequence: u64, bytes: &[u8]) -> Result<PathBuf> {
+pub(crate) fn write_state(journal: &Path, state: &State, sequence: u64, chain_hash: [u8; 32],
+    wal_position: Option<crate::journal::ReadPosition>, maximum: Option<u64>) -> Result<(PathBuf, u64, FileStamp, crate::engine::CheckpointArchives)> {
+    let limit = maximum.unwrap_or(MAXIMUM_BYTES).min(MAXIMUM_BYTES);
+    let body = serialize_body(state, io::sink(), MAXIMUM_BYTES)?;
+    let header = Header {
+        version: VERSION, sequence, chain_hash: hex(&chain_hash), state_sequence: state.sequence,
+        state_bytes: body.size, state_sha256: hex(&body.hash.finalize()), requests_ready: ready(state),
+        state_version: crate::engine::STATE_VERSION, wal_position,
+    };
+    let head = serde_json::to_vec(&header).map_err(err)?;
     let target = path(journal, sequence);
     let temporary = temporary(&target);
     let mut options = OpenOptions::new();
     // Truncated only once the lock is held: the file may be another
     // writer's, in progress.
-    options.write(true).create(true).truncate(false);
+    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -439,11 +529,37 @@ pub(crate) fn write(journal: &Path, sequence: u64, bytes: &[u8]) -> Result<PathB
     file.try_lock()
         .map_err(|e| format!("checkpoint temporary file held by another writer: {e}"))?;
     file.set_len(0).map_err(err)?;
-    file.write_all(bytes).map_err(err)?;
+    let mut content = HashedBody {
+        sink: &mut file, hash: Sha256::new(), size: 0,
+        limit: limit.checked_sub(32).ok_or("checkpoint budget too small")?,
+    };
+    content.write_all(MAGIC).map_err(err)?;
+    content.write_all(&u32::try_from(head.len()).map_err(err)?.to_le_bytes()).map_err(err)?;
+    content.write_all(&head).map_err(err)?;
+    let encoder = flate2::write::ZlibEncoder::new(&mut content, flate2::Compression::fast());
+    {
+        let encoded = serialize_body(state, encoder, header.state_bytes)?;
+        let encoded_size = encoded.size;
+        let encoded_hash = hex(&encoded.hash.finalize());
+        let _ = encoded.sink.finish().map_err(err)?;
+        if encoded_size != header.state_bytes || encoded_hash != header.state_sha256 {
+            return Err("checkpoint state changed during serialization".into());
+        }
+    }
+    let length = content.size + 32;
+    let checksum = content.hash.clone().finalize();
+    drop(content);
+    file.write_all(&checksum).map_err(err)?;
+    file.rewind().map_err(err)?;
+    let (_, restored) = decode_reader(&mut file, length).map_err(err)?;
+    if ready(&restored) != ready(state) {
+        return Err("checkpoint request readiness changed during recovery".into());
+    }
+    let archives = crate::engine::CheckpointArchives::from_state(restored);
     file.sync_all().map_err(err)?;
     std::fs::rename(&temporary, &target).map_err(err)?;
     sync_directory(directory(&target))?;
-    Ok(target)
+    Ok((target, length, FileStamp::from_metadata(file.metadata().map_err(err)?), archives))
 }
 
 /// The sequence of a checkpoint file name of `journal` followed by `suffix`

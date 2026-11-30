@@ -133,6 +133,17 @@ pub struct Renewal {
     pub requested_at_ms: u64,
     pub confirmed_at_ms: Option<u64>,
 }
+/// Diagnostic comparison of one flat-to-flat interval. The existing risk
+/// charges remain authoritative, including after a restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentificationComparison {
+    pub first_command: u64,
+    pub reconciliation_ns: u64,
+    pub opening_cash_18: i128,
+    pub closing_cash_18: i128,
+    pub charged_money_atoms: i128,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Safety {
     pub policy: Policy,
@@ -151,13 +162,29 @@ pub struct Safety {
     pub consumed_loss: i128,
     pub consumed_experiment: i128,
     pub experiment_charges: OrdMap<String, i128>,
+    #[serde(default, skip_serializing_if = "crate::ledger::cold::Index::is_empty")]
+    pub(crate) archived_experiment_charges: crate::ledger::cold::Index<String, i128>,
     pub emergency_reason: Option<String>,
+    /// Account-level cash cut for a group of outstanding identification commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification_opening: Option<(u64, i128, i128)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_identification_comparison: Option<IdentificationComparison>,
     /// Open identification cycles (`RiskMandate::identification`), by their
     /// reservation id: the command that opened each and the trading wealth
     /// when it did. A cycle closes when its order is terminal and the
     /// position is flat; its realized loss is then charged to the
     /// experiment budget and its reservation released.
     pub identification_cycles: OrdMap<String, (u64, i128)>,
+    /// Capital-neutral wealth at the start of the overlapping identification interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification_start_wealth_18: Option<i128>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interval_accounting: bool,
+    /// Rebuilt while replaying old decisions. The migration event carries the
+    /// result so subsequent checkpoint and journal recovery agree.
+    #[serde(skip)]
+    pub(crate) historical_flat_opening_18: Option<i128>,
 }
 impl Safety {
     pub fn new(policy: Policy) -> Result<Self> {
@@ -173,8 +200,14 @@ impl Safety {
             consumed_loss: 0,
             consumed_experiment: 0,
             experiment_charges: OrdMap::new(),
+            archived_experiment_charges: Default::default(),
             emergency_reason: None,
+            identification_opening: None,
+            last_identification_comparison: None,
             identification_cycles: OrdMap::new(),
+            identification_start_wealth_18: None,
+            interval_accounting: false,
+            historical_flat_opening_18: None,
         })
     }
     pub fn tick(&mut self, now: u64) -> Result<()> {
@@ -329,12 +362,25 @@ impl Safety {
     pub fn release(&mut self, id: &str) {
         self.reservations.remove(id);
     }
+    pub(crate) fn archive_recovered_charges(&mut self) -> Result<()> {
+        for (id, loss) in &self.experiment_charges {
+            self.archived_experiment_charges.insert(id, loss)?;
+        }
+        self.experiment_charges.clear();
+        Ok(())
+    }
+
     pub fn charge_experiment(&mut self, id: &str, loss: i128) -> Result<()> {
         if id.is_empty() || loss < 0 {
             return Err("invalid experiment charge".into());
         }
-        if let Some(old) = self.experiment_charges.get(id) {
-            return if *old == loss {
+        let key = id.to_owned();
+        let previous = match self.experiment_charges.get(id) {
+            Some(&old) => Some(old),
+            None => self.archived_experiment_charges.get(&key)?,
+        };
+        if let Some(old) = previous {
+            return if old == loss {
                 Ok(())
             } else {
                 Err("experiment charge conflict".into())
@@ -344,7 +390,11 @@ impl Safety {
             .consumed_experiment
             .checked_add(loss)
             .ok_or("experiment charge overflow")?;
-        self.experiment_charges.insert(id.into(), loss);
+        if self.interval_accounting {
+            self.archived_experiment_charges.insert(&key, &loss)?;
+        } else {
+            self.experiment_charges.insert(key, loss);
+        }
         Ok(())
     }
 }

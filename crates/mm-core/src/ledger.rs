@@ -1,5 +1,5 @@
 //! Exact self-financing economic ledger, NOT the exchange wallet or margin balance.
-mod cold;
+pub(crate) mod cold;
 use cold::Index;
 use crate::Result;
 use imbl::OrdMap;
@@ -58,11 +58,11 @@ pub struct Ledger {
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
     #[serde(default, skip_serializing_if = "Index::is_empty")]
-    archived_trades: Index<u64, Trade>,
+    pub(crate) archived_trades: Index<u64, Trade>,
     #[serde(skip)]
     complete_trades: imbl::OrdSet<u64>,
     #[serde(default, skip_serializing_if = "Index::is_empty")]
-    archived_cash: Index<String, (i128, i128, bool)>,
+    pub(crate) archived_cash: Index<String, (i128, i128, bool)>,
     #[serde(skip)]
     archived_capital_count: usize,
     cash_events: OrdMap<String, i128>,

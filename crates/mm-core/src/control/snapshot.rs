@@ -14,7 +14,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 40;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 41;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -22,6 +22,7 @@ pub const SNAPSHOT_SCHEMA_VERSION: u32 = 40;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContinuationLotBounds {
+    /// Capacity on other orders. The review branch supplies exact portfolio evidence.
     /// Total executable lots on other orders covered by this same joint path
     /// bound. An omitted limit certifies a path with no other orders.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -67,6 +68,8 @@ pub struct RestingOrderBounds {
     /// A statistical row conditioned on this observed queue enclosure.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact_queue: bool,
+    #[serde(default)]
+    pub order_total_lots: i64,
     pub minimum_observed_age_ns: u64,
     pub maximum_observed_age_ns: u64,
     pub minimum_remaining_lots: i64,
@@ -74,6 +77,17 @@ pub struct RestingOrderBounds {
     pub per_second: ValueVector,
     pub before_end_jumps: ValueVector,
     pub disposal: ValueVector,
+}
+
+/// An action cut with forward-scored cash and clearance at this exact exposure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ClearanceScope {
+    pub portfolio_lots: u32,
+    pub bid_ticks: i64,
+    pub inventory_lots: i64,
+    pub operation: super::model::CommandOperation,
+    pub geometry: super::model::CommandGeometry,
+    pub concurrent_orders_sha256: [u8; 32],
 }
 
 /// Independently qualified joint execution values for a provisional solve.
@@ -88,9 +102,11 @@ pub struct OrderContinuationEvidence {
     pub valid_until_ns: u64,
     pub maximum_gross_lots: u32,
     pub maximum_order_portfolio_lots: u32,
+    pub scored_order_lots: Vec<u32>,
+    pub clearance_scopes: Vec<ClearanceScope>,
+    pub clearance_branches: Vec<(ClearanceScope, super::model::CommandEffectKey, bool)>,
     pub resting_orders: Vec<RestingOrderBounds>,
     pub inventory_reference: ValueVector,
-    pub joint_resting_residual: ValueVector,
     pub pending_command: ContinuationLotBounds,
     pub uncovered_command: ContinuationLotBounds,
 }
@@ -495,8 +511,13 @@ pub enum ContinuationApproximation {
     /// One paired review under the fitted conditional law at the source cut.
     LocalReview {
         review_end_ns: u64,
+        /// Uniform terminal values for an idle inventory policy on a constant Mark domain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stationary_wait_inputs: Option<String>,
         inputs_sha256: String,
         cut_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valuation_inputs_sha256: Option<String>,
         policy_sha256: String,
         provisional_values_sha256: String,
         values_sha256: String,
@@ -529,6 +550,12 @@ pub struct LocalContinuation {
     pub maximum_remaining_seconds: f64,
     pub maximum_gross_lots: u32,
     pub maximum_order_portfolio_lots: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scored_order_lots: Vec<u32>,
+    #[serde(default)]
+    pub clearance_scopes: Vec<ClearanceScope>,
+    #[serde(default)]
+    pub clearance_branches: Vec<(ClearanceScope, super::model::CommandEffectKey, bool)>,
     pub approximation: ContinuationApproximation,
     #[serde(deserialize_with = "Option::deserialize")]
     pub official_mark_risk: Option<OfficialMarkRiskEvidence>,
@@ -558,6 +585,11 @@ pub struct LocalContinuation {
 }
 
 impl LocalContinuation {
+    pub(super) fn covers_order_portfolio(&self, lots: u64, has_other_orders: bool) -> bool {
+        !has_other_orders && (lots == 0 || u32::try_from(lots)
+            .is_ok_and(|n| self.scored_order_lots.binary_search(&n).is_ok()))
+    }
+
     pub fn matches_solve_inputs(&self, fresh: &Self) -> Result<bool> {
         match (&self.approximation, &fresh.approximation) {
             (ContinuationApproximation::FrozenRenewal { certificate },
@@ -574,16 +606,20 @@ impl LocalContinuation {
 
     pub(crate) fn renewal_inputs_sha256(&self) -> Result<String> {
         let boundary = &self.inventory_boundary;
-        crate::joint::controller::fingerprint(&(
+        let original_inputs = (
             "renewal-continuation-inputs-v2",
             (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
                 self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
-            (&self.official_mark_risk, &self.resting_orders, &self.resting_inventory_reference,
+            (&self.clearance_branches, &self.clearance_scopes, &self.official_mark_risk, &self.resting_orders, &self.resting_inventory_reference,
                 &self.pending_command, &self.joint_resting_residual, &self.uncovered_command),
             (&self.terminal_exit, &self.funding_evidence, &boundary.terminal,
                 boundary.maximum_step_seconds, boundary.poisson_tail_tolerance,
                 boundary.maximum_solver_work, &boundary.time_value_tolerance, &boundary.funding),
-        ))
+        );
+        if self.scored_order_lots.is_empty() {
+            return crate::joint::controller::fingerprint(&original_inputs);
+        }
+        crate::joint::controller::fingerprint(&("scored-order-lots-v1", original_inputs, &self.scored_order_lots))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -605,9 +641,11 @@ impl LocalContinuation {
                 }
                 Ok(())
             }
-            ContinuationApproximation::LocalReview { review_end_ns, inputs_sha256, cut_sha256, policy_sha256,
-                provisional_values_sha256, values_sha256, decisions_sha256, residual } => {
-                if *review_end_ns <= self.valid_from_ns || *review_end_ns > self.valid_until_ns
+            ContinuationApproximation::LocalReview { review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, policy_sha256,
+                provisional_values_sha256, values_sha256, decisions_sha256, stationary_wait_inputs, residual } => {
+                if valuation_inputs_sha256.as_ref().is_some_and(|hash| !is_sha256(hash))
+                    || stationary_wait_inputs.as_ref().is_some_and(|hash| !is_sha256(hash))
+                    || *review_end_ns <= self.valid_from_ns || *review_end_ns > self.valid_until_ns
                     || self.maximum_gross_lots == 0 || *inputs_sha256 != self.renewal_inputs_sha256()?
                     || [cut_sha256, policy_sha256, provisional_values_sha256, values_sha256, decisions_sha256]
                         .iter().any(|hash| !is_sha256(hash))
@@ -622,7 +660,18 @@ impl LocalContinuation {
     }
 
     pub(crate) fn validate_inputs(&self) -> Result<()> {
-        if self.maximum_order_portfolio_lots > self.maximum_gross_lots || !is_sha256(&self.evidence_sha256)
+        if !self.clearance_branches.windows(2).all(|pair| pair[0] < pair[1])
+            || self.clearance_branches.iter().any(|(scope, key, _)| self.clearance_scopes.binary_search(scope).is_err()
+                || (key.operation, key.geometry, key.concurrent_orders_sha256) != (scope.operation, scope.geometry, scope.concurrent_orders_sha256))
+            || !self.clearance_scopes.windows(2).all(|pair| pair[0] < pair[1])
+            || self.clearance_scopes.iter().any(|scope| scope.portfolio_lots == 0
+                || scope.portfolio_lots > self.maximum_order_portfolio_lots
+                || scope.inventory_lots.unsigned_abs().saturating_add(u64::from(scope.portfolio_lots)) > u64::from(self.maximum_gross_lots)) {
+            return Err("invalid direct clearance evidence domain".into());
+        }
+        if self.scored_order_lots.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.scored_order_lots.iter().any(|n| *n == 0 || *n > self.maximum_order_portfolio_lots)
+            || self.maximum_order_portfolio_lots > self.maximum_gross_lots || !is_sha256(&self.evidence_sha256)
             || !is_sha256(&self.market_parameters_sha256)
             || self.valid_from_ns >= self.valid_until_ns
             || self.valid_until_ns > self.operating_end_ns
@@ -713,6 +762,7 @@ impl LocalContinuation {
             if !matches!(bounds.side, -1 | 1) || bounds.price_ticks <= 0
                 || bounds.ahead_lots.lower < 0.0 || bounds.minimum_remaining_lots <= 0
                 || bounds.minimum_observed_age_ns > bounds.maximum_observed_age_ns
+                || bounds.order_total_lots < bounds.maximum_remaining_lots
                 || bounds.maximum_remaining_lots < bounds.minimum_remaining_lots
                 || bounds.maximum_remaining_lots > i64::from(self.maximum_gross_lots)
             {
@@ -732,8 +782,8 @@ impl LocalContinuation {
     }
 
     pub(crate) fn covers_order_price(&self, order: &super::kernel::KernelOrder) -> bool {
-        self.resting_orders.iter().any(|row| row.side == order.side && row.price_ticks == order.price_ticks
-            && order.remaining_lots > 0 && order.remaining_lots <= row.maximum_remaining_lots)
+        self.resting_orders.iter().any(|row| row.order_total_lots == order.total_lots && row.side == order.side && row.price_ticks == order.price_ticks
+            && (row.minimum_remaining_lots..=row.maximum_remaining_lots).contains(&order.remaining_lots))
     }
 
     pub fn applies(&self, market_parameters_sha256: &str, operating_end_ns: u64, now_ns: u64) -> bool {
@@ -800,8 +850,11 @@ impl LocalContinuation {
 
     /// Time support and whole-path cash from the action cut through disposal.
     pub(super) fn unresolved_command_path(
-        &self, outstanding: bool, concurrent_lots: u64, initial_requests: f64,
+        &self, scope: ClearanceScope, key: super::model::CommandEffectKey, outstanding: bool, concurrent_lots: u64, initial_requests: f64,
     ) -> Result<InventoryReviewPath> {
+        if self.clearance_branches.binary_search(&(scope, key, outstanding)).is_err() {
+            return Err("Unknown: missing conditional clearance for command review outcome".into());
+        }
         let bounds = if outstanding { &self.pending_command } else { &self.uncovered_command };
         let bounds = bounds.as_ref().ok_or("Unknown: unresolved command lacks conditional path evidence")?;
         Self::command_path(bounds, concurrent_lots, initial_requests)
@@ -870,7 +923,7 @@ impl LocalContinuation {
         let mut residual = (minimum == 0).then(ValueVector::zero);
         let mut bands = Vec::new();
         for bound in self.resting_orders.iter().filter(|bound| {
-            bound.side == order.side && bound.price_ticks == order.price_ticks
+            bound.order_total_lots == order.total_lots && bound.side == order.side && bound.price_ticks == order.price_ticks
                 && (!bound.exact_queue || bound.ahead_lots == order.ahead_lots)
                 && bound.ahead_lots.lower <= order.ahead_lots.lower
                 && bound.ahead_lots.upper >= order.ahead_lots.upper
@@ -1050,6 +1103,27 @@ impl PartialEq for ControlSnapshot {
     }
 }
 impl ControlSnapshot {
+    /// Select an observed private deadline fitting the current absolute end.
+    /// Every event and outcome is subsequently re-priced on this same clock.
+    pub(crate) fn working_review_end(&self, model: &super::model::Model, inputs: &super::select::ControlInputs<'_>, limit: u64,
+        transition: &WorkingTransition) -> Option<u64> {
+        let end = match &self.continuation.approximation {
+            ContinuationApproximation::LocalReview { review_end_ns, .. } => limit.min(*review_end_ns),
+            _ => limit,
+        };
+        let now = inputs.now_ns;
+        let room = end.checked_sub(now)?.min(transition.review_duration_ns);
+        if room == transition.review_duration_ns { return now.checked_add(room); }
+        let proof = model.execution.qualification.as_ref()?;
+        let scope = super::select::working_command_scope(inputs, &transition.candidate).ok()?;
+        let duration = proof.command_effects.iter().filter(|cell|
+            (cell.key.operation, cell.key.geometry, cell.key.concurrent_orders_sha256) == scope
+                && cell.key.event == super::kernel::EventTag::Horizon && cell.key.end_ns > 0
+                && cell.key.end_ns <= room && cell.key.start_ns == cell.key.end_ns)
+            .map(|cell| cell.key.end_ns).max()?;
+        now.checked_add(duration)
+    }
+
     pub fn inventory_decision(&self, inventory_lots: i64) -> Result<&InventoryDecision> {
         let index = self.inventory_values.lots().binary_search(&inventory_lots)
             .map_err(|_| "Unknown: inventory is outside the published reference lattice")?;
@@ -1205,6 +1279,6 @@ impl ControlSnapshot {
         Ok(hash)
     }
     pub fn covers(&self, now_ns: u64) -> bool {
-        now_ns >= self.published_at_ns && now_ns < self.valid_until_ns
+        self.schema_version == SNAPSHOT_SCHEMA_VERSION && now_ns >= self.published_at_ns && now_ns < self.valid_until_ns
     }
 }

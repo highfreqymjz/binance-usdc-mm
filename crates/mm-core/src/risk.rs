@@ -265,6 +265,10 @@ pub struct IdentificationScope {
     pub expires_ns: u64,
     /// Maximum elapsed nanoseconds between reviews of an identification order.
     pub review_ns: u64,
+    /// Maximum wall-clock time spent evaluating one identification decision.
+    pub maximum_solver_time_ns: u64,
+    /// Maximum counted operations spent evaluating one identification decision.
+    pub maximum_solver_work: usize,
     /// Real own-order fills required for service qualification.
     pub minimum_fills: u64,
     /// Maximum age of observations in the current execution regime.
@@ -325,6 +329,9 @@ impl RiskMandate {
             && (self.experiment_loss_product_atoms <= 0
                 || scope.expires_ns == 0
                 || scope.review_ns == 0
+                || scope.maximum_solver_time_ns == 0
+                || scope.maximum_solver_time_ns > scope.review_ns
+                || scope.maximum_solver_work == 0
                 || scope.evidence_window_ns < scope.review_ns
                 || scope.minimum_fills == 0
                 || scope.minimum_effect_samples == 0

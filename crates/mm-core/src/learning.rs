@@ -278,7 +278,7 @@ fn fill_records(
     let Some(confirmed) = after.ledger.recorded_trade(trade_id) else {
         return;
     };
-    if before.ledger.recorded_trade(trade_id).is_some() {
+    if !matches!(before.ledger.lookup_trade(trade_id), Ok(None)) {
         return;
     }
     // Use a clock proof already committed before the private notification.

@@ -76,10 +76,32 @@ pub struct OperatingLedger {
     pub decisions: usize,
     pub decisions_with_plan: usize,
     pub attempted: imbl::OrdSet<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempted_count: Option<usize>,
     pub identification_orders: imbl::OrdSet<u64>,
+    #[serde(default, skip_serializing_if = "crate::ledger::cold::Index::is_empty")]
+    pub(crate) identification_history: crate::ledger::cold::Index<u64, bool>,
 }
 
 impl OperatingLedger {
+    pub fn attempted_count(&self) -> usize {
+        self.attempted_count.unwrap_or(self.attempted.len())
+    }
+
+    pub fn is_identification_order(&self, id: u64) -> Result<bool> {
+        Ok(self.identification_orders.contains(&id) || self.identification_history.get(&id)?.is_some())
+    }
+
+    pub(crate) fn compact_recovered_metrics(&mut self) -> Result<()> {
+        self.attempted_count = Some(self.attempted_count());
+        self.attempted.clear();
+        for id in &self.identification_orders {
+            self.identification_history.insert(id, &true)?;
+        }
+        self.identification_orders.clear();
+        Ok(())
+    }
+
     // Seal an old prefix. Oversized individual batches stay intact in the hot map.
     // They retain their original WAL sequence and do not change the deduplication ledger.
     fn seal_prefix(&mut self) -> Result<()> {
@@ -261,13 +283,15 @@ impl OperatingLedger {
                 {
                     for command in &record.plan.commands {
                         if let crate::joint::control::Action::Post { key, .. } = &command.action {
-                            self.identification_orders.insert(key.id);
+                            self.identification_history.insert(&key.id, &true)?;
                         }
                     }
                 }
             }
-            Event::Attempt { command_id, .. } => {
-                self.attempted.insert(*command_id);
+            Event::Attempt { .. } => {
+                // Core admits only Prepared -> Attempted, once per command identity.
+                self.attempted_count = Some(self.attempted_count().checked_add(1)
+                    .ok_or("operating attempt counter overflow")?);
             }
             _ => {}
         }
