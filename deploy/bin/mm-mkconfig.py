@@ -699,7 +699,7 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
                       "recovery": {"inception_ms": inception, "retained_since_ms": inception,
                                    "maximum_pages": 32, "refresh_ms": 1_500, "health_ttl_ms": 5_000,
                                    "maximum_cycle_ms": 1_200, "light": {"full_refresh_ms": 120_000,
-                                       "full_spacing_ms": 60_000, "full_valid_ms": 180_000,
+                                       "full_spacing_ms": 60_000, "full_valid_ms": 900_000,
                                        "commission_refresh_ms": 300_000}}},
     }
 
