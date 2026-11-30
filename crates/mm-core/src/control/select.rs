@@ -1537,6 +1537,17 @@ pub(crate) fn identify(
         omissions.push(("identification-price-domain".into(),
             "identification uses structural probes within covered depth".into()));
     }
+    if candidates.iter().all(|candidate| !matches!(candidate.kind, CandidateKind::Post { .. })) {
+        // No probe was even formed: record what each side lacked.
+        omissions.push(("identification-no-probe".into(), format!(
+            "bid_lots {:?} ask_lots {:?} passive bid {:?} ask {:?} venue touch {:?} bounds {:?} \
+             coverage {} request_headroom {} touch {}/{}",
+            inputs.bid_lots, inputs.ask_lots,
+            passive_price_ticks(inputs, 1), passive_price_ticks(inputs, -1),
+            inputs.venue_passive_touch_atoms, inputs.venue_quote_bounds_atoms,
+            inputs.book.coverage.is_some() && inputs.book.invalid.is_none(),
+            inputs.request_headroom, inputs.touch.bid_ticks, inputs.touch.ask_ticks)));
+    }
     for candidate in candidates {
         let is_post = matches!(candidate.kind, CandidateKind::Post { .. });
         let reserve = if is_post {
