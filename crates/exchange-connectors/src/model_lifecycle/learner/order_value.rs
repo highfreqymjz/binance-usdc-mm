@@ -4,7 +4,7 @@ use super::*;
 use mm_core::control::{
     reward::ValueVector,
     snapshot::{
-        ContinuationLotBounds, HorizonFundingEvidence, OrderContinuationEvidence,
+        ClearanceScope, ContinuationLotBounds, HorizonFundingEvidence, OrderContinuationEvidence,
         RestingOrderBounds,
     },
     terminal::{TerminalExitRow, TerminalRemainder},
@@ -19,6 +19,8 @@ pub(super) struct OrderLearning {
 
 #[derive(Serialize, Deserialize)]
 struct Clearance {
+    origin_sequence: Option<u64>,
+    opening_bid_ticks: Option<i64>,
     started_ns: u64,
     end_ns: u64,
     market: Option<String>,
@@ -30,6 +32,7 @@ struct Clearance {
     opening_wealth_18: Option<i128>,
     cash: Option<TerminalCashFlows>,
     resting: Option<RestingCut>,
+    partial_resting: Option<RestingCut>,
     net_execution_18: Option<i128>,
     realized_wealth_change_18: Option<i128>,
     managed_ids: Option<Vec<u64>>,
@@ -42,6 +45,8 @@ struct Clearance {
 /// fills. An outstanding result and an accepted resting order have different laws.
 #[derive(Serialize, Deserialize)]
 struct RestingCut {
+    // Older checkpoints lack order lineage and cannot qualify residuals.
+    order_total_lots: Option<i64>,
     quote: CommandQuote,
     spread: i64,
     price_ticks: i64,
@@ -71,6 +76,7 @@ impl RestingCut {
         queue.validate().ok()?;
         let age_ns = state.clock_ns.checked_sub(order.confirmed_resting_since_ns?)?;
         Some(Self {
+            order_total_lots: Some(order.remaining_lots.checked_add(order.filled_lots)?),
             quote: CommandQuote::from_ticks(order.side, order.price_ticks, order.remaining_lots, &touch).ok()?,
             spread: touch.spread_ticks(), price_ticks: order.price_ticks, queue, age_ns, position_lots: q / lot,
             opening_wealth_18: TerminalDisposalObservation::observed_wealth(state, true, state.official_mark.as_ref())?,
@@ -94,6 +100,8 @@ impl OrderLearning {
         if self.open.is_none() && passive {
             let gross = after.executable_order_quantity().ok();
             self.open = Some(Clearance {
+                opening_bid_ticks: origin.and_then(|o| o.external_touch.as_ref()).map(|t| t.bid_ticks),
+                origin_sequence: origin.map(|o| o.through.sequence),
                 started_ns: after.clock_ns,
                 end_ns: after.clock_ns,
                 market: before
@@ -118,6 +126,7 @@ impl OrderLearning {
                     before, before.position_confirmed, before.official_mark.as_ref()),
                 cash: TerminalCashFlows::start(before),
                 resting: None,
+                partial_resting: None,
                 net_execution_18: None,
                 realized_wealth_change_18: None,
                 managed_ids: Some(after.active_orders().map(|(&id, _)| id).collect()),
@@ -183,6 +192,11 @@ impl OrderLearning {
         if path.resting.is_none() && !path.censored {
             path.resting = path.cash.and_then(|cash| RestingCut::capture(after, cash));
         }
+        if path.partial_resting.is_none() && !path.censored
+            && path.resting.as_ref().is_some_and(|r| r.order_total_lots == Some(r.quote.remaining_lots))
+            && after.execution.orders.values().any(|o| o.filled_lots > 0 && o.remaining_lots > 0) {
+            path.partial_resting = path.cash.and_then(|cash| RestingCut::capture(after, cash));
+        }
         if after.active_orders().len() != 0
             || after.pending_commands().next().is_some()
             || after.unsettled_terminal_reports().next().is_some()
@@ -205,7 +219,7 @@ impl OrderLearning {
                 let marked_fills = flows.net_fill_atoms.checked_mul(i128::from(mark.price_atoms))?
                     .checked_mul(AttemptAccountingBasis::capture(after)?.multiplier_18)?;
                 let net = flows.gross_trade_cash_18.checked_add(marked_fills)?.checked_sub(flows.booked_fees_18)?;
-                if let Some(resting) = &mut path.resting {
+                for resting in path.resting.iter_mut().chain(&mut path.partial_resting) {
                     resting.cleared_profit_18 = wealth.checked_sub(resting.opening_wealth_18)
                         .and_then(|v| v.checked_sub(flows.funding_18.checked_sub(resting.funding_at_start)?))
                         .and_then(|v| v.checked_sub(flows.other_trading_cash_18.checked_sub(resting.other_cash_at_start)?));
@@ -230,6 +244,7 @@ impl OrderLearning {
         state: &State,
         model: &Model,
         through: &Watermark,
+        attempts: &AttemptPublicEvidence,
         funding: &HorizonFundingEvidence,
         rows: &[TerminalExitRow],
         mandate: &OperatingAuthorization,
@@ -264,60 +279,109 @@ impl OrderLearning {
         let samples: Vec<_> = self.recent.iter().filter(|p| matches(p))
             .filter(|p| p.opening_position_atoms.is_none_or(|q| q % units.lot != 0
                 || (q / units.lot).unsigned_abs() <= u64::from(gross))).collect();
+        let touch = state.external_touch()?;
+        let sizes = direct_sizes(&samples, open, units.lot, mandate.minimum_window_fills)?;
         let mut by_command = BTreeMap::new();
         for &path in &samples {
-            if path.opening_position_atoms.is_none_or(|q| q % units.lot != 0
-                || (q / units.lot).unsigned_abs() > u64::from(gross)) {
+            let lots = path.gross_order_atoms / units.lot;
+            if !sizes.contains_key(&lots) { continue; }
+            let Some(q) = path.opening_position_atoms.filter(|q| q % units.lot == 0) else { continue; };
+            let inventory_lots = q / units.lot;
+            if !lattice.contains(&inventory_lots)
+                || inventory_lots.unsigned_abs().saturating_add(lots as u64) > u64::from(gross) {
                 continue;
             }
-            if let Some(key) = path.command_scope {
-                by_command.entry(key).or_insert_with(Vec::new).push(path);
+            if path.opening_bid_ticks == Some(touch.bid_ticks)
+                && let Some((operation, geometry, concurrent_orders_sha256)) = path.command_scope {
+                let scope = ClearanceScope { bid_ticks: touch.bid_ticks, portfolio_lots: lots as u32, inventory_lots,
+                    operation, geometry, concurrent_orders_sha256 };
+                by_command.entry(scope).or_insert_with(Vec::new).push(path);
             }
         }
-        let mut by_size = BTreeMap::<i64, Vec<&Clearance>>::new();
-        for path in &samples {
-            if path.gross_order_atoms <= 0 || path.gross_order_atoms % units.lot != 0 {
-                return Err("unpriced or censored joint clearance path".into());
+        let geometries: BTreeSet<_> = proof.command_effects.iter().map(|c|
+            (c.key.operation, c.key.geometry, c.key.concurrent_orders_sha256)).collect();
+        let price_at = |quote: &CommandQuote| if quote.side == 1 {
+            touch.bid_ticks.checked_sub(quote.passive_offset_ticks)
+        } else {
+            touch.ask_ticks.checked_add(quote.passive_offset_ticks)
+        }.filter(|p| *p > 0);
+        let depth_at = |quote: &CommandQuote| mm_core::control::execution::covered_depth_lots(
+            &state.book, quote.side, price_at(quote)?.checked_mul(units.tick)?, units.lot);
+        let mut enclose = |(duration, requests, mark_variation): (u64, f64, f64)| {
+            maximum_duration = maximum_duration.max(duration);
+            maximum_requests = maximum_requests.max(requests);
+            variation = variation.max(mark_variation);
+        };
+        by_command.retain(|scope, paths| {
+            if scope.concurrent_orders_sha256 != CommandQuote::concurrent_order_geometry(Vec::new())
+                || !geometries.contains(&(scope.operation, scope.geometry, scope.concurrent_orders_sha256))
+                || scope.geometry.spread_ticks != touch.spread_ticks()
+                || scope.geometry.previous.iter().chain(&scope.geometry.requested).any(|quote| depth_at(quote).is_none())
+                || !clearance_cash_scored(paths, mandate.minimum_window_fills) { return false; }
+            let Some(upper) = clearance_upper(paths, mandate.minimum_window_fills) else { return false; };
+            enclose(upper);
+            true
+        });
+        let capacity = by_command.keys().map(|scope| i64::from(scope.portfolio_lots)).max()
+            .ok_or("no forward-scored direct clearance command at the current spread")?;
+        // A missing join could be an adverse outcome of any review in this
+        // scope. It prevents conditional publication but preserves direct data.
+        let mut branches = BTreeSet::new();
+        let observations: BTreeMap<_, _> = attempts.samples.iter()
+            .filter(|a| a.regime == attempts.regime && a.retained_through.sequence <= through.sequence)
+            .map(|a| (a.origin.through.sequence, a)).collect();
+        for (&scope, paths) in &by_command {
+            let mut groups = BTreeMap::new();
+            let complete = paths.iter().all(|&path| {
+                let Some(sample) = path.origin_sequence.and_then(|seq| observations.get(&seq)) else { return false; };
+                let Some(key) = sample.stratum(units) else { return false; };
+                if (key.operation, key.geometry, key.concurrent_orders_sha256)
+                    != (scope.operation, scope.geometry, scope.concurrent_orders_sha256) { return false; }
+                let Ok(index) = proof.command_effects.binary_search_by_key(&key, |c| c.key) else { return true; };
+                let cell = &proof.command_effects[index];
+                let shape = contract.fee_schedule.as_ref().and_then(|fees|
+                    sample.settled_fill(key, units, contract, fees, model.support.maximum_market_age_ns));
+                let effect = match shape {
+                    Some(shape) if cell.settled_fills.iter().any(|f| f.shape == shape) => return true,
+                    Some(_) => 4,
+                    None => sample.effect_without_settled_fill(),
+                };
+                if effect == 3 || effect == 4 {
+                    groups.entry((key, effect == 3)).or_insert_with(Vec::new).push(path);
+                }
+                true
+            });
+            if complete {
+                for ((key, outstanding), paths) in groups {
+                    if let Some(upper) = clearance_upper(&paths, mandate.minimum_window_fills) {
+                        enclose(upper);
+                        branches.insert((scope, key, outstanding));
+                    }
+                }
             }
-            by_size
-                .entry(path.gross_order_atoms / units.lot)
-                .or_default()
-                .push(path);
         }
-        let mut covered = 0;
-        for (size, paths) in by_size {
-            if size != covered + 1
-                || paths.iter().any(|p| p.censored || p.net_execution_18.is_none() || p.realized_wealth_change_18.is_none())
-                || open.is_some_and(|p| p.gross_order_atoms / units.lot == size)
-            {
-                break;
+        let mut cells = BTreeMap::new();
+        for (path, cut) in samples.iter().copied().chain(open).flat_map(|p|
+            p.resting.iter().chain(&p.partial_resting).map(move |cut| (p, cut))) {
+            let Some(total) = cut.order_total_lots else { continue; };
+            if cut.spread != touch.spread_ticks() || !lattice.contains(&cut.position_lots)
+                || cut.quote.remaining_lots > capacity {
+                continue;
             }
-            let (train, score) = paths.split_at(paths.len() / 2);
-            let rank = ((score.len() + 1) * 95).div_ceil(100);
-            if train.len()
-                < usize::try_from(mandate.minimum_window_fills)
-                    .unwrap_or(usize::MAX)
-                    .max(2)
-                || rank > score.len()
-            {
-                break;
-            }
-            // Marginal upper prediction quantiles under stationary clearance
-            // conditional on size, market basis and current contract rules.
-            let upper = |get: fn(&Clearance) -> f64| -> f64 {
-                let fitted = train.iter().map(|p| get(p)).sum::<f64>() / train.len() as f64;
-                let mut errors: Vec<_> = score.iter().map(|p| (get(p) - fitted).max(0.0)).collect();
-                errors.sort_by(f64::total_cmp);
-                (fitted + errors[rank - 1]).next_up()
-            };
-            maximum_duration =
-                maximum_duration.max(upper(|p| (p.end_ns - p.started_ns) as f64).ceil() as u64);
-            maximum_requests = maximum_requests.max(upper(|p| p.requests as f64));
-            variation = variation.max(upper(|p| p.mark_variation));
-            covered = size;
+            let price = if cut.quote.side == 1 { touch.bid_ticks.checked_sub(cut.quote.passive_offset_ticks) }
+                else { touch.ask_ticks.checked_add(cut.quote.passive_offset_ticks) };
+            if price != Some(cut.price_ticks) { continue; }
+            let key = (total, cut.quote, cut.price_ticks, cut.queue.lower.to_bits(), cut.queue.upper.to_bits(), cut.age_ns);
+            cells.entry(key).or_insert_with(BTreeMap::new)
+                .entry(cut.position_lots).or_insert_with(Vec::new).push((path, cut));
         }
-        if covered == 0 {
-            return Err("no scored joint clearance size".into());
+        for positions in cells.values() {
+            for observations in positions.values() {
+                let paths = observations.iter().map(|&(p, _)| p).collect::<Vec<_>>();
+                if let Some(upper) = clearance_upper(&paths, mandate.minimum_window_fills) {
+                    enclose(upper);
+                }
+            }
         }
         let end = funding.operating_end_ns;
         if end.checked_add(maximum_duration).is_none_or(|last| {
@@ -349,70 +413,17 @@ impl OrderLearning {
                 }
             }
         }
-        let touch = state.external_touch()?;
-        // A fill or a favorable clearing result at a different price or under
-        // another command cannot qualify the actual net cash forecast.
-        by_command.retain(|key, paths| {
-            if open.is_some_and(|p| p.command_scope.is_none() || p.command_scope == Some(*key)) {
-                return false;
-            }
-            clearance_cash_scored(paths, mandate.minimum_window_fills)
-        });
-        let mut geometries = BTreeMap::new();
-        let mut price_support: Option<(i64, i64)> = None;
-        for cell in &proof.command_effects {
-            let key = (cell.key.operation, cell.key.geometry, cell.key.concurrent_orders_sha256);
-            if cell.key.geometry.spread_ticks != touch.spread_ticks() {
-                continue;
-            }
-            for quote in cell
-                .key
-                .geometry
-                .previous
-                .iter()
-                .chain(&cell.key.geometry.requested)
-            {
-                if quote.remaining_lots > covered {
-                    continue;
-                }
-                let price = if quote.side == 1 {
-                    touch.bid_ticks.checked_sub(quote.passive_offset_ticks)
-                } else {
-                    touch.ask_ticks.checked_add(quote.passive_offset_ticks)
-                };
-                let Some(price) = price.filter(|v| *v > 0) else {
-                    continue;
-                };
-                price_support = Some(price_support.map_or((price, price), |(lo, hi)| {
-                    (lo.min(price), hi.max(price))
-                }));
-                if !by_command.contains_key(&key) { continue; }
-                let atoms = price
-                    .checked_mul(units.tick)
-                    .ok_or("joint price overflow")?;
-                let Some(depth) = mm_core::control::execution::covered_depth_lots(
-                    &state.book,
-                    quote.side,
-                    atoms,
-                    units.lot,
-                ) else {
-                    continue;
-                };
-                geometries.insert((quote.side, price, quote.remaining_lots), depth);
-            }
-        }
-        if geometries.is_empty() {
-            return Err("no forward-scored joint order geometry at the current spread".into());
-        }
-        // The unresolved path still owns quotes without a calibrated result.
-        let (low, high) = price_support.ok_or("missing joint price support")?;
+        let mut prices = by_command.keys().flat_map(|scope| scope.geometry.previous.iter()
+            .chain(&scope.geometry.requested)).filter_map(price_at);
+        let first = prices.next().ok_or("missing joint price support")?;
+        let (low, high) = prices.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
         let max_price = high.checked_mul(units.tick).ok_or("joint price overflow")?;
         let execution_price = per_tick.mul(
             Interval::from_integer(i128::from(low)).hull(Interval::from_integer(i128::from(high))),
         )?;
         let notional = Interval::from_integer(contract.notional(max_price, units.lot)?)
             .div_positive(scale)?
-            .mul(Interval::from_integer(i128::from(covered)))?;
+            .mul(Interval::from_integer(i128::from(capacity)))?;
         let fees = contract
             .fee_schedule
             .as_ref()
@@ -421,7 +432,7 @@ impl OrderLearning {
             .div_positive(Interval::from_integer(
                 mm_core::contracts::FEE_RATE_DENOMINATOR,
             ))?;
-        let rounding = Interval::from_integer(i128::from(covered) * i128::from(units.lot))
+        let rounding = Interval::from_integer(i128::from(capacity) * i128::from(units.lot))
             .div_positive(Interval::from_integer(
                 10_i128.pow(u32::from(fees.rounding_scale)),
             ))?;
@@ -432,13 +443,13 @@ impl OrderLearning {
         let span = mark.sub(mark)?.upper;
         let mut wealth = exposure
             .scale(span)?
-            .add(Interval::from_integer(i128::from(covered)).scale(fill_cost)?)?
+            .add(Interval::from_integer(i128::from(capacity)).scale(fill_cost)?)?
             .add(notional.mul(fee_rate)?)?
             .add(rounding)?;
         // Forward outcomes must agree with the proposed self-financing support.
         // Check execution separately, so a favorable move on the initial
         // inventory cannot hide a fee, price or side attribution error.
-        for path in samples.iter().filter(|p| p.gross_order_atoms / units.lot <= covered) {
+        for path in samples.iter().filter(|p| sizes.contains_key(&(p.gross_order_atoms / units.lot)) && p.gross_order_atoms / units.lot <= capacity) {
             let size = Interval::from_integer(i128::from(path.gross_order_atoms / units.lot));
             let execution_bound = size.scale(fill_cost)?.add(notional.mul(fee_rate)?)?.add(rounding)?;
             let money = |atoms| Interval::from_integer(atoms).div_positive(Interval::point(1e18));
@@ -495,51 +506,19 @@ impl OrderLearning {
         let reference = path.hull(&ValueVector::zero())?;
         let residual = path.sub(&reference)?.hull(&ValueVector::zero())?;
         let bounds = ContinuationLotBounds {
-            maximum_concurrent_lots: Some(covered.min(i64::from(gross)) as u32),
+            maximum_concurrent_lots: None,
             remaining_seconds: time,
             per_second: ValueVector::zero(),
             before_end_jumps: ValueVector::zero(),
             disposal: path,
         };
-        let mut resting = geometries
-            .iter()
-            .map(|(&(side, price_ticks, remaining), &depth)| {
-                Ok(RestingOrderBounds {
-                    side,
-                    price_ticks,
-                    ahead_lots: Interval::new(0.0, depth as f64)?,
-                    exact_queue: false,
-                    minimum_observed_age_ns: 0,
-                    maximum_observed_age_ns: maximum_duration,
-                    minimum_remaining_lots: remaining,
-                    maximum_remaining_lots: remaining,
-                    per_second: ValueVector::zero(),
-                    before_end_jumps: ValueVector::zero(),
-                    disposal: residual.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut resting = Vec::new();
         // A fitted mean for one source inventory cannot price a different
         // inventory in the kernel. Require coverage of the whole feasible
         // lattice for this quote and hull its conditional means across lots.
-        let mut cells = BTreeMap::new();
-        for path in samples.iter().copied().chain(open) {
-            let Some(cut) = &path.resting else { continue; };
-            if cut.spread != touch.spread_ticks() || !lattice.contains(&cut.position_lots)
-                || cut.quote.remaining_lots > covered || cut.age_ns > maximum_duration {
-                continue;
-            }
-            let price = if cut.quote.side == 1 { touch.bid_ticks.checked_sub(cut.quote.passive_offset_ticks) }
-                else { touch.ask_ticks.checked_add(cut.quote.passive_offset_ticks) };
-            if price != Some(cut.price_ticks) { continue; }
-            let key = (cut.quote, cut.price_ticks, cut.queue.lower.to_bits(), cut.queue.upper.to_bits(), cut.age_ns);
-            let label = (!path.censored).then_some(cut.cleared_profit_18).flatten();
-            cells.entry(key).or_insert_with(BTreeMap::new)
-                .entry(cut.position_lots).or_insert_with(Vec::new).push(label);
-        }
         let cell_count = cells.values().map(|rows| rows.len()).sum::<usize>();
-        for ((quote, price_ticks, lo, hi, age), positions) in cells {
-            if !geometries.contains_key(&(quote.side, price_ticks, quote.remaining_lots)) { continue; }
+        for ((total, quote, price_ticks, lo, hi, age), positions) in cells {
+            if !(low..=high).contains(&price_ticks) || depth_at(&quote).is_none() { continue; }
             let room = i64::from(gross) - quote.remaining_lots;
             let low = (*lattice.start()).max(-room);
             let high = (*lattice.end()).min(room);
@@ -549,8 +528,15 @@ impl OrderLearning {
             if positions.len() < required { continue; }
             let mut mean = None::<Interval>;
             let mut fitted = 0usize;
-            for (_, labels) in positions.range(low..=high) {
-                let Some(value) = forward_cash_mean(labels, pre_funding_support, cell_count, mandate.minimum_window_fills)? else {
+            for (_, observations) in positions.range(low..=high) {
+                let paths = observations.iter().map(|&(p, _)| p).collect::<Vec<_>>();
+                // For this exact resting cut, whole-path nonnegative costs
+                // dominate suffix costs. Fit their ranks on this cell itself.
+                let Some((duration, requests, mark_variation)) = clearance_upper(&paths, mandate.minimum_window_fills)
+                    else { break; };
+                if duration > maximum_duration || requests > maximum_requests || mark_variation > variation { break; }
+                let labels = observations.iter().map(|(_, cut)| cut.cleared_profit_18).collect::<Vec<_>>();
+                let Some(value) = forward_cash_mean(&labels, pre_funding_support, cell_count, mandate.minimum_window_fills)? else {
                     break;
                 };
                 mean = Some(mean.map_or(value, |prior| prior.hull(value)));
@@ -562,7 +548,7 @@ impl OrderLearning {
             value.profit = mean.add(funding_span)?.add(terminal.profit)?.sub(reference.profit)?
                 .clamp(residual.profit.lower, residual.profit.upper)?;
             resting.push(RestingOrderBounds {
-                side: quote.side, price_ticks, ahead_lots: Interval::new(f64::from_bits(lo), f64::from_bits(hi))?,
+                order_total_lots: total, side: quote.side, price_ticks, ahead_lots: Interval::new(f64::from_bits(lo), f64::from_bits(hi))?,
                 exact_queue: true, minimum_observed_age_ns: age, maximum_observed_age_ns: age,
                 minimum_remaining_lots: quote.remaining_lots, maximum_remaining_lots: quote.remaining_lots,
                 per_second: ValueVector::zero(), before_end_jumps: ValueVector::zero(), disposal: value,
@@ -574,7 +560,7 @@ impl OrderLearning {
             authorization_sha256: fingerprint(&state.config.mandate)?,
             valuation_cut_sha256: state.working_transition_cut()?,
             joint_path_law_sha256: fingerprint(&(
-                "local-joint-clearance-v2",
+                "local-joint-clearance-v4",
                 through,
                 &samples,
                 &proof.scored_through,
@@ -586,14 +572,49 @@ impl OrderLearning {
             operating_end_ns: end,
             valid_until_ns: end.min(proof.valid_until_ns),
             maximum_gross_lots: gross,
-            maximum_order_portfolio_lots: covered.min(i64::from(gross)) as u32,
+            maximum_order_portfolio_lots: capacity as u32,
+            clearance_scopes: by_command.into_keys().collect(),
+            clearance_branches: branches.into_iter().collect(),
             resting_orders: resting,
             inventory_reference: reference,
-            joint_resting_residual: residual,
             pending_command: bounds.clone(),
             uncovered_command: bounds,
         })
     }
+}
+
+/// Initial executable obligations only. A partial fill never opens another path.
+fn direct_sizes(samples: &[&Clearance], open: Option<&Clearance>, lot: i64, minimum: u64)
+    -> Result<BTreeMap<i64, (u64, f64, f64)>> {
+    let mut groups = BTreeMap::<i64, Vec<&Clearance>>::new();
+    for &p in samples {
+        if lot <= 0 || p.gross_order_atoms <= 0 || p.gross_order_atoms % lot != 0 {
+            return Err("unknown initial clearance size".into());
+        }
+        groups.entry(p.gross_order_atoms / lot).or_default().push(p);
+    }
+    Ok(groups.into_iter().filter_map(|(lots, paths)| {
+        if open.is_some_and(|p| p.gross_order_atoms / lot == lots) { return None; }
+        Some((lots, clearance_upper(&paths, minimum)?))
+    }).collect())
+}
+
+/// Marginal one-sided prediction bounds. Censoring has no finite resource
+/// bound under this contract. Keep the affected group unknown.
+fn clearance_upper(paths: &[&Clearance], minimum: u64) -> Option<(u64, f64, f64)> {
+    let (train, score) = paths.split_at(paths.len() / 2);
+    let rank = ((score.len() + 1) * 95).div_ceil(100);
+    if train.len() < usize::try_from(minimum).ok()?.max(2) || rank > score.len()
+        || paths.iter().any(|p| p.censored || p.end_ns < p.started_ns || p.net_execution_18.is_none()
+            || p.realized_wealth_change_18.is_none() || !p.mark_variation.is_finite()) { return None; }
+    let upper = |get: fn(&Clearance) -> f64| {
+        let fitted = train.iter().map(|p| get(p)).sum::<f64>() / train.len() as f64;
+        let mut errors: Vec<_> = score.iter().map(|p| (get(p) - fitted).max(0.0)).collect();
+        errors.sort_by(f64::total_cmp);
+        (fitted + errors[rank - 1]).next_up()
+    };
+    Some((upper(|p| (p.end_ns - p.started_ns) as f64).ceil() as u64,
+        upper(|p| p.requests as f64), upper(|p| p.mark_variation)))
 }
 
 // Under a stable conditional law, score the later half against a prediction

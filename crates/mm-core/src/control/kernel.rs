@@ -29,6 +29,7 @@ pub struct KernelOrder {
     pub side: i8,
     pub price_ticks: i64,
     pub remaining_lots: i64,
+    pub total_lots: i64,
     /// External lots ahead at its price.
     pub ahead_lots: Interval,
     pub resting_age: RestingAge,
@@ -701,7 +702,7 @@ impl InventoryReview {
 }
 
 /// Upper bound on margin for the orders and inventory exposed in a review.
-pub(super) fn gross_capital_money(
+pub(crate) fn gross_capital_money(
     contract: &crate::contracts::Contract, mark_support: Interval, quoted_price: i64, gross_lots: u64,
 ) -> Result<f64> {
     let units = contract.units();
@@ -829,7 +830,13 @@ pub(crate) fn command_inventory_state(
     }
     let gross_lots = gross_lots.checked_add(other_fee_lots.unsigned_abs())
         .ok_or("reference gross exposure overflow")?;
-    if input.orders.iter().chain(requested).any(|order| !continuation.covers_order_price(order))
+    let scope = super::snapshot::ClearanceScope {
+        portfolio_lots: u32::try_from(gross_lots - input.inventory_lots.unsigned_abs())
+            .map_err(|_| "command portfolio exceeds lot capacity")?,
+        bid_ticks: input.touch.bid_ticks, inventory_lots: input.inventory_lots, operation: command.operation, geometry, concurrent_orders_sha256,
+    };
+    if continuation.clearance_scopes.binary_search(&scope).is_err()
+        || other_orders.iter().any(|order| !continuation.covers_order_price(order))
         || gross_lots > u64::from(continuation.maximum_gross_lots)
         || gross_lots - input.inventory_lots.unsigned_abs() > u64::from(continuation.maximum_order_portfolio_lots) {
         return Err("Unknown: command review outside the certified gross domain".into());
@@ -1060,7 +1067,7 @@ pub(crate) fn command_inventory_state(
                     // fills. Other executable orders may fill on either side.
                     let maximum = order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots));
                     let path = continuation.unresolved_command_path(
-                        matches!(effect, CommandEffect::Outstanding), other_fee_lots.unsigned_abs(), input.requests,
+                        scope, key, matches!(effect, CommandEffect::Outstanding), other_fee_lots.unsigned_abs(), input.requests,
                     )?;
                     let path_at_cut = path.evaluate(source_remaining)?;
                     let reference = continuation.resting_inventory_reference.as_ref()
@@ -2199,7 +2206,7 @@ mod tests {
             key: OrderKey { id: 1, generation: 0 },
             side: 1,
             price_ticks,
-            remaining_lots: 2,
+            remaining_lots: 2, total_lots: 2,
             ahead_lots: Interval::point(0.0),
             resting_age: RestingAge::Entry,
         });

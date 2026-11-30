@@ -133,6 +133,17 @@ pub struct Renewal {
     pub requested_at_ms: u64,
     pub confirmed_at_ms: Option<u64>,
 }
+/// Diagnostic comparison of one flat-to-flat interval. The existing risk
+/// charges remain authoritative, including after a restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentificationComparison {
+    pub first_command: u64,
+    pub reconciliation_ns: u64,
+    pub opening_cash_18: i128,
+    pub closing_cash_18: i128,
+    pub charged_money_atoms: i128,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Safety {
     pub policy: Policy,
@@ -152,6 +163,11 @@ pub struct Safety {
     pub consumed_experiment: i128,
     pub experiment_charges: OrdMap<String, i128>,
     pub emergency_reason: Option<String>,
+    /// Account-level cash cut for a group of outstanding identification commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification_opening: Option<(u64, i128, i128)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_identification_comparison: Option<IdentificationComparison>,
     /// Open identification cycles (`RiskMandate::identification`), by their
     /// reservation id: the command that opened each and the trading wealth
     /// when it did. A cycle closes when its order is terminal and the
@@ -174,6 +190,8 @@ impl Safety {
             consumed_experiment: 0,
             experiment_charges: OrdMap::new(),
             emergency_reason: None,
+            identification_opening: None,
+            last_identification_comparison: None,
             identification_cycles: OrdMap::new(),
         })
     }

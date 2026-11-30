@@ -814,7 +814,7 @@ pub struct MarketSupport {
     pub maximum_inventory_lots: i64,
 }
 impl MarketSupport {
-    pub(super) fn mark_ticks_interval(&self) -> Result<Interval> {
+    pub(crate) fn mark_ticks_interval(&self) -> Result<Interval> {
         Interval::new(Interval::from_integer(i128::from(self.minimum_mark_ticks)).lower,
             Interval::from_integer(i128::from(self.maximum_mark_ticks)).upper)
     }

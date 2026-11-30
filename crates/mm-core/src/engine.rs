@@ -2260,11 +2260,12 @@ impl State {
                 evidence_sha256, market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
                 maximum_remaining_seconds: remaining, maximum_gross_lots, maximum_order_portfolio_lots: orders.maximum_order_portfolio_lots,
+                clearance_scopes: orders.clearance_scopes, clearance_branches: orders.clearance_branches,
                 approximation: ContinuationApproximation::ProvisionalRenewal,
                 official_mark_risk: Some(mark), terminal_exit: Some(terminal_exit), inventory_boundary: boundary,
                 funding_evidence: Some(funding_scope),
                 resting_orders: orders.resting_orders, resting_inventory_reference: Some(orders.inventory_reference),
-                pending_command: Some(orders.pending_command), joint_resting_residual: Some(orders.joint_resting_residual),
+                pending_command: Some(orders.pending_command), joint_resting_residual: None,
                 uncovered_command: Some(orders.uncovered_command),
             };
             continuation.validate_inputs()?;
@@ -2292,7 +2293,7 @@ impl State {
             ))?,
             market_parameters_sha256: model.market.parameters_sha256.clone(),
             operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
-            maximum_remaining_seconds: remaining, maximum_gross_lots: 0, maximum_order_portfolio_lots: 0,
+            maximum_remaining_seconds: remaining, maximum_gross_lots: 0, maximum_order_portfolio_lots: 0, clearance_scopes: vec![], clearance_branches: vec![],
             approximation: ContinuationApproximation::ExactSettledFlat,
             official_mark_risk: None, terminal_exit: None, funding_evidence: None, inventory_boundary: boundary,
             resting_orders: Vec::new(), resting_inventory_reference: None,
@@ -2611,8 +2612,11 @@ impl State {
             work.charge(decisions.len())?;
             let mut certified = continuation.clone();
             certified.inventory_boundary.model_error = residual.hull(&crate::control::reward::ValueVector::zero())?;
+            work.charge(decisions.len())?;
+            let stationary_wait = self.stationary_wait_covered(model, continuation, constraints, &decisions)?;
             certified.approximation = ContinuationApproximation::LocalReview {
                 review_end_ns,
+                stationary_wait_inputs: stationary_wait.then(|| self.stationary_wait_inputs()).transpose()?,
                 inputs_sha256: continuation.renewal_inputs_sha256()?,
                 cut_sha256: valuation_cut_sha256.clone(), policy_sha256, provisional_values_sha256,
                 values_sha256: fingerprint(&values)?, decisions_sha256: fingerprint(&decisions)?, residual,
@@ -3148,6 +3152,11 @@ impl State {
     }
     fn check_control_binding(&self, model: &Model, snapshot: &ControlSnapshot) -> Result<()> {
         snapshot.validate()?;
+        if let crate::control::snapshot::ContinuationApproximation::LocalReview { stationary_wait_inputs: Some(_), .. }
+            = &snapshot.continuation.approximation
+            && !self.stationary_wait_covered(model, &snapshot.continuation, &snapshot.constraints, &snapshot.inventory_decisions)? {
+            return Err("invalid stationary Wait continuation domain".into());
+        }
         self.check_official_mark_risk_units(&snapshot.continuation)?;
         if let Some(exit) = &snapshot.continuation.terminal_exit {
             if Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns {
@@ -3648,15 +3657,9 @@ impl State {
             };
             let deadline = review_limit.min(control.valid_until_ns).min(model.expires_ns)
                 .min(inputs.funding_review_limit_ns.saturating_sub(1));
-            let working_transition = if let Some(transition) = control.working_assessment.transition()
-                && economic_eligible
-                && let Some(review_ns) = now_ns.checked_add(transition.review_duration_ns)
-                && review_ns <= deadline
-            {
-                Some((transition, review_ns))
-            } else {
-                None
-            };
+            let working_transition = control.working_assessment.transition().filter(|_| economic_eligible)
+                .and_then(|transition| control.working_review_end(model, &inputs, deadline, transition)
+                    .map(|end| (transition, end)));
             let published_review_duration_ns = match &control.working_assessment {
                 crate::control::snapshot::WorkingAssessment::Keep { review_duration_ns, .. }
                     if !inputs.orders.is_empty() => *review_duration_ns,
@@ -3762,19 +3765,16 @@ impl State {
         {
             return None;
         }
-        let ready = self.economic_control(now_ns).is_ok_and(|control| {
-            let value = &control.continuation;
-            value.applies(&model.market.parameters_sha256, model.expires_ns, now_ns)
-                && model.execution.has_live_fill_evidence(now_ns)
-                && value.covers_command_paths(now_ns)
-        });
+        // Publication delay does not create authority to explore with a mature execution law.
+        let ready = model.execution.qualified_at(now_ns) && model.execution.has_live_fill_evidence(now_ns);
         (!ready).then_some(scope)
     }
 
     fn economic_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
         let control = self.control.as_deref().ok_or("Unknown: no published local continuation evidence")?;
-        if let crate::control::snapshot::ContinuationApproximation::LocalReview { cut_sha256, .. } = &control.continuation.approximation
-            && *cut_sha256 != self.working_transition_cut()? {
+        if let crate::control::snapshot::ContinuationApproximation::LocalReview { cut_sha256, stationary_wait_inputs, .. } = &control.continuation.approximation
+            && (now_ns != control.published_at_ns || *cut_sha256 != self.working_transition_cut()?)
+            && stationary_wait_inputs.as_ref() != Some(&self.stationary_wait_inputs()?) {
             return Err("Unknown: conditional review source facts changed".into());
         }
         self.current_publication(now_ns)
@@ -4034,6 +4034,10 @@ impl State {
         let Action::Post { side, price, lots, .. } = &command.action else {
             return Ok(Err("not a post".into()));
         };
+        if self.safety.identification_cycles.is_empty()
+            && (!self.confirmed_flat_disposal(now_ns) || self.ledger.missing_fees() != 0) {
+            return Ok(Err("identification opening requires a reconciled flat account".into()));
+        }
         let obligations = self.execution_obligations()?;
         if obligations.len() >= 2 || obligations.values().any(|order| order.side == i64::from(*side)) {
             return Ok(Err(format!("{} open obligations, one on this side", obligations.len())));
@@ -4158,7 +4162,9 @@ impl State {
                                 || chosen.score.lower <= 0.0
                                 || !control.eligibility.allows_economic_action()
                                 || control.working_assessment.transition().is_none_or(|transition| {
-                                    now_ns.checked_add(transition.review_duration_ns) != Some(record.review_ns)
+                                    control.working_review_end(&model, &inputs,
+                                        control.valid_until_ns.min(model.expires_ns).min(inputs.funding_review_limit_ns.saturating_sub(1)),
+                                        transition) != Some(record.review_ns)
                                         || transition.candidate.plan.commands.first()
                                             .is_none_or(|published| published.action != command.action)
                                 })
@@ -4202,10 +4208,17 @@ impl State {
                             },
                         )?;
                         self.safety.check_budget(&self.config.mandate)?;
+                        if self.safety.identification_cycles.is_empty() {
+                            let (opening, _) = self.ledger.exact_trading_cash_ratio(self.config.contract.money_decimals)?;
+                            self.safety.identification_opening = Some((command.id, opening, self.safety.consumed_experiment));
+                        }
                         self.safety
                             .identification_cycles
                             .insert(id, (command.id, wealth));
                     } else {
+                        if !self.safety.identification_cycles.is_empty() {
+                            return Err("ordinary risk awaits identification settlement".into());
+                        }
                         if !model.execution.qualified_at(now_ns)
                             || model.execution.qualification.as_ref().is_some_and(|proof| {
                                 record.review_ns > proof.valid_until_ns
@@ -4264,7 +4277,7 @@ impl State {
             }
         }
         self.last_decision = Some(record.clone());
-        self.settle_identification()
+        self.settle_identification(None)
     }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         self.quote_gate_for_model(action, now_ns, self.model.as_deref())
@@ -4881,6 +4894,49 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// At a constant Mark an idle inventory receives only its terminal disposal
+    /// and the margin cost until then. Check every successor against the
+    /// componentwise enclosure used when subtracting the inventory reference.
+    fn stationary_wait_covered(&self, model: &Model,
+        continuation: &crate::control::snapshot::LocalContinuation,
+        constraints: &crate::control::reward::OperatingConstraints,
+        decisions: &[crate::control::snapshot::InventoryDecision],
+    ) -> Result<bool> {
+        use crate::control::{interval::Interval, reward::CAPITAL_SECONDS, snapshot::InventoryDecision};
+        let contract = &self.config.contract;
+        let boundary = &continuation.inventory_boundary;
+        let Some(reference) = &continuation.resting_inventory_reference else { return Ok(false); };
+        if model.support.minimum_mark_ticks != model.support.maximum_mark_ticks || contract.units().tick != 1
+            || !boundary.funding.is_empty() || constraints.resources[CAPITAL_SECONDS] != 0.0
+            || decisions.is_empty() || !decisions.iter().all(|d|
+                matches!(d, InventoryDecision::NoAdmissibleQuote | InventoryDecision::NoPositiveAdvantage)) {
+            return Ok(false);
+        }
+        let time = Interval::new(0.0, continuation.maximum_remaining_seconds.next_up())?;
+        for state in &boundary.terminal {
+            let margin = crate::control::kernel::gross_capital_money(contract, model.support.mark_ticks_interval()?,
+                model.support.maximum_mark_ticks, state.lots.unsigned_abs())?;
+            let mut value = state.disposal.clone();
+            let capital_time = Interval::new(0.0, margin)?.mul(time)?;
+            value.resources[CAPITAL_SECONDS] = value.resources[CAPITAL_SECONDS].add(capital_time)?;
+            if reference.hull(&value)? != *reference { return Ok(false); }
+        }
+        Ok(true)
+    }
+
+    fn stationary_wait_inputs(&self) -> Result<String> {
+        // Only sequence/receipt-clock changes of an otherwise identical depth
+        // book may be transported. Keep the source clocks of private and price facts.
+        crate::joint::controller::fingerprint(&(
+            (self.book.epoch, self.book.bids.digest(), self.book.asks.digest(), &self.book.coverage, &self.book.invalid),
+            (&self.market, &self.last_ticker, &self.last_public_trade, &self.last_reference_ticker),
+            (&self.official_mark, &self.reference_price, &self.funding_forecast, &self.health),
+            (self.position_confirmed, self.ledger.position, self.ledger.exact_trading_cash_ratio(self.config.contract.money_decimals)?),
+            self.pending_command_headroom()?, self.execution_signature()?, &self.venue_sweep,
+            self.execution.orders.values().collect::<Vec<_>>(),
+        ))
     }
 
     pub fn working_transition_cut(&self) -> Result<String> {
@@ -5584,14 +5640,17 @@ impl State {
                 self.previous_market_cut_receipt = self.market_cut_receipt.replace(installed);
             }
         }
-        self.settle_identification()
+        self.settle_identification(match event {
+            Event::Reconciliation(snapshot) => Some(snapshot),
+            _ => None,
+        })
     }
     /// Close the identification cycles whose order is terminal (or whose
     /// command never became an order) while the position is flat with no
     /// live order: charge each cycle's realized trading loss to the
     /// experiment budget and release its reservation. A function of the
     /// state, so replay settles the same cycles.
-    fn settle_identification(&mut self) -> Result<()> {
+    fn settle_identification(&mut self, reconciliation: Option<&crate::recovery::Snapshot>) -> Result<()> {
         if self.safety.identification_cycles.is_empty() {
             return Ok(());
         }
@@ -5614,7 +5673,16 @@ impl State {
                             | CommandStatus::Unknown
                     ) && Self::target(&intent.command).is_ok_and(|order| {
                         self.orders.get(&order).is_some_and(|managed| {
-                            managed.order.terminal && managed.order.filled == 0
+                            let terminal_zero = intent.attempted_ns.is_none()
+                                || intent.receipt.as_ref().is_some_and(|r| r.filled == 0 && (r.terminal || r.outcome == ReceiptOutcome::Rejected))
+                                || self.terminal_reports.get(&order).is_some_and(|r| r.filled == 0 && r.order.generation == managed.generation)
+                                || reconciliation.is_some_and(|s| s.complete_orders && s.complete_fills && s.complete_cash
+                                    && self.recovery.as_ref().is_some_and(|r| r.issues.is_empty() && r.completed_ns == s.completed_ns)
+                                    && s.orders.iter().any(|o| o.id == order && o.generation == managed.generation
+                                        && o.terminal && o.filled == 0));
+                            terminal_zero && managed.order.terminal && managed.order.filled == 0 && managed.order.pending == Pending::None
+                                && !self.terminal_reports.get(&order).is_some_and(|r| self.terminal_report_unsettled(order, r))
+                                && self.pending_commands_for_order(order).next().is_none()
                         })
                     })
                 })
@@ -5626,15 +5694,21 @@ impl State {
             self.safety.release(&id);
             self.safety.identification_cycles.remove(&id);
         }
-        if self.safety.identification_cycles.is_empty()
-            || self.ledger.position != 0
-            || !self.active_order_ids().is_empty()
+        if self.safety.identification_cycles.is_empty() {
+            self.safety.identification_opening = None;
+            return Ok(());
+        }
+        let Some(snapshot) = reconciliation else { return Ok(()); };
+        if !self.session_settled()
+            || !self.position_confirmed || snapshot.position != 0 || self.ledger.missing_fees() != 0
+            || !snapshot.complete_fills || !snapshot.complete_cash || !snapshot.complete_orders
+            || snapshot.orders.iter().any(|order| !order.terminal)
+            || self.recovery.as_ref().is_none_or(|r| !r.issues.is_empty() || r.completed_ns != snapshot.completed_ns)
+            || self.venue_sweep.open_algo_orders != Some(0)
+            || self.venue_sweep.algo_checked_ns.is_none_or(|at| !(snapshot.started_ns..=snapshot.completed_ns).contains(&at))
         {
             return Ok(());
         }
-        let Some(mark) = self.official_mark.as_ref().map(|m| m.price_atoms) else {
-            return Ok(());
-        };
         let closed: Vec<(String, (u64, i128))> = self
             .safety
             .identification_cycles
@@ -5655,9 +5729,7 @@ impl State {
         if closed.is_empty() {
             return Ok(());
         }
-        let wealth = self
-            .ledger
-            .trading_wealth(mark, self.config.contract.money_decimals)?;
+        let wealth = self.ledger.trading_cash(self.config.contract.money_decimals)?;
         for (id, (_, start)) in closed {
             let loss = start
                 .checked_sub(wealth)
@@ -5666,6 +5738,14 @@ impl State {
             self.safety.charge_experiment(&id, loss)?;
             self.safety.release(&id);
             self.safety.identification_cycles.remove(&id);
+        }
+        if self.safety.identification_cycles.is_empty()
+            && let Some((first_command, opening_cash_18, consumed)) = self.safety.identification_opening.take() {
+            let (closing_cash_18, _) = self.ledger.exact_trading_cash_ratio(self.config.contract.money_decimals)?;
+            self.safety.last_identification_comparison = Some(crate::safety::IdentificationComparison {
+                first_command, reconciliation_ns: snapshot.completed_ns, opening_cash_18, closing_cash_18,
+                charged_money_atoms: self.safety.consumed_experiment.checked_sub(consumed).ok_or("identification charge underflow")?,
+            });
         }
         Ok(())
     }

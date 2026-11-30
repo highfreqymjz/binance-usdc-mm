@@ -5334,7 +5334,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     current.exit_value.rows(state, m, &through, scope.operating_end_ns, authorization));
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)|
-                    current.order_value.evidence(state, m, &through, funding.as_ref().map_err(Clone::clone)?, rows, authorization));
+                    current.order_value.evidence(state, m, &through, &current.attempt_public_evidence, funding.as_ref().map_err(Clone::clone)?, rows, authorization));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark: funding.as_ref().map_err(Clone::clone).and_then(|scope|
                         local_mark_risk(config, public, state, m, &through, scope.operating_end_ns, authorization.minimum_window_fills,

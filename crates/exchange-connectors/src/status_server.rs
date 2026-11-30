@@ -237,6 +237,7 @@ pub(crate) fn publish(
                 deadman_armed: false,
                 consumed_loss: 0,
                 consumed_experiment: 0,
+                last_identification_comparison: None,
                 recovery_issues: vec!["status_computation_failed".into()],
                 halt_reasons: vec!["status_computation_failed".into()],
                 last_decision: None,

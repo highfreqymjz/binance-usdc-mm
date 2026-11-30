@@ -725,6 +725,7 @@ fn resting_orders(inputs: &ControlInputs<'_>) -> Result<Vec<KernelOrder>> {
                 side: order.side,
                 price_ticks: order.price_ticks,
                 remaining_lots: order.remaining_lots,
+                total_lots: order.remaining_lots.checked_add(order.filled_lots).ok_or("order total overflow")?,
                 ahead_lots: order.queue_ahead_lots.ok_or("Unknown: active order has no queue coverage")?,
                 resting_age: order.confirmed_resting_since_ns
                     .and_then(|since| inputs.now_ns.checked_sub(since))
@@ -732,6 +733,18 @@ fn resting_orders(inputs: &ControlInputs<'_>) -> Result<Vec<KernelOrder>> {
             })
         })
         .collect()
+}
+
+pub(super) fn working_command_scope(
+    inputs: &ControlInputs<'_>, candidate: &Candidate,
+) -> Result<(CommandOperation, super::model::CommandGeometry, [u8; 32])> {
+    use super::model::{CommandGeometry, CommandQuote};
+    let orders = resting_orders(inputs)?;
+    let command = command_transition(inputs, candidate)?;
+    let geometry = CommandGeometry::at_touch(&inputs.touch, command.previous(&orders)?, command.requested.as_ref())?;
+    let other = orders.iter().filter(|order| Some(&order.key) != command.previous.as_ref())
+        .map(|order| CommandQuote::at_touch(order, &inputs.touch)).collect::<Result<Vec<_>>>()?;
+    Ok((command.operation, geometry, CommandQuote::concurrent_order_geometry(other)))
 }
 
 fn command_transition(inputs: &ControlInputs<'_>, candidate: &Candidate) -> Result<CommandTransition> {
@@ -755,7 +768,7 @@ fn command_transition_with_depth(
             }
         };
         Ok(KernelOrder {
-            key, side, price_ticks: price, remaining_lots: lots,
+            key, side, price_ticks: price, remaining_lots: lots, total_lots: lots,
             ahead_lots,
             resting_age: RestingAge::Entry,
         })
@@ -781,8 +794,8 @@ fn command_transition_with_depth(
             CommandTransition {
                 operation: CommandOperation::Amend,
                 previous: Some(key.clone()),
-                requested: Some(requested(OrderKey { id: key.id, generation: *new_generation },
-                    previous.side, *price, remaining)?),
+                requested: Some(KernelOrder { total_lots: *total_lots, ..requested(OrderKey { id: key.id, generation: *new_generation },
+                    previous.side, *price, remaining)? }),
             }
         }
         Action::Reduce { .. } => return Err("reduce has no passive command race".into()),
@@ -1272,7 +1285,7 @@ fn reference_fill_context(
             key: OrderKey { id: inputs.next_order_id, generation: 0 },
             side,
             price_ticks: price,
-            remaining_lots: lots,
+            remaining_lots: lots, total_lots: lots,
             ahead_lots: Interval::from_integer(i128::from(ahead)),
             resting_age: RestingAge::Entry,
         },
@@ -1347,7 +1360,16 @@ fn live_action_advantage(
     let mut paired_deltas = std::collections::HashMap::<i64, Interval>::new();
     let mut comparison_scratch = InventoryComparisonScratch::default();
     work.charge(points.len().saturating_add(bands.len()))?;
-    let origin_score = values.score_at_slices(origin, points.clone(), bands.clone(), constraints)?;
+    let stationary_wait = matches!(&continuation.approximation,
+        super::snapshot::ContinuationApproximation::LocalReview { stationary_wait_inputs: Some(_), .. });
+    let terminal_score = |lot| -> Result<Interval> {
+        let index = boundary.terminal.binary_search_by_key(&lot, |row| row.lots)
+            .map_err(|_| "stationary Wait successor lacks terminal evidence")?;
+        constraints.score(&boundary.terminal[index].disposal)
+    };
+    let origin_score = if stationary_wait { terminal_score(lots)? } else {
+        values.score_at_slices(origin, points.clone(), bands.clone(), constraints)?
+    };
     let (score, inventory_jump_advantage) = action.compare_review(
         &baseline, constraints, &mut comparison_scratch, origin_score, work,
         |successor, work| {
@@ -1357,7 +1379,9 @@ fn live_action_advantage(
             work.charge(points.len().saturating_add(bands.len()).max(1))?;
             let successor_index = values.lots().binary_search(&successor)
                 .map_err(|_| "Unknown: live action successor outside the inventory lattice")?;
-            let delta = values.paired_score_difference(origin, successor_index, points.clone(), bands.clone(), constraints)?;
+            let delta = if stationary_wait { terminal_score(successor)?.sub(origin_score)? } else {
+                values.paired_score_difference(origin, successor_index, points.clone(), bands.clone(), constraints)?
+            };
             paired_deltas.insert(successor, delta);
             Ok(delta)
         },
