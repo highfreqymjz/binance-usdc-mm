@@ -1733,7 +1733,7 @@ struct ServiceTailKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SharedFillPrefixKey {
     service: ServiceTailKey,
-    evidence: FillCellKey,
+    evidence: Option<FillCellKey>,
     rate_bits: Option<[u64; 2]>,
     mark_bits: [u64; 2],
     time_bits: [u64; 2],
@@ -1911,14 +1911,25 @@ impl InventoryReviewKernel {
             let order = *order;
             let fill_key = row.fill_key(input, order)?.ok_or("calibrated fill has no conditional key")?;
             let evidence = input.execution.fill_cell(fill_key, input.fill_evidence_through_ns())
-                .filter(|evidence| evidence.shared_service)
-                .ok_or("shared FIFO execution lacks current service evidence")?;
+                .filter(|evidence| evidence.shared_service);
             let channel = row.aggregate_channel.ok_or("calibrated fill has no aggregate channel")?;
-            let service = ServiceTailKey::reference(channel, input.orders[order].ahead_lots);
-            let rate = input.execution.fill_service_rate(fill_key, input.fill_evidence_through_ns())
-                .or(evidence.fill_rate_log_multiplier);
+            // With shared evidence the learned multiplier scales the point
+            // reference tail. Without it the structural law stands alone: the
+            // visible FIFO queue receives every same-price aggressor lot, and
+            // the queue ahead keeps its unidentified enclosure [0, A].
+            let (service, rate) = match evidence {
+                Some(evidence) => (
+                    ServiceTailKey::reference(channel, input.orders[order].ahead_lots),
+                    input.execution.fill_service_rate(fill_key, input.fill_evidence_through_ns())
+                        .or(evidence.fill_rate_log_multiplier),
+                ),
+                None => (
+                    ServiceTailKey::new(channel, input.orders[order].ahead_lots, Interval::point(1.0)),
+                    None,
+                ),
+            };
             let key = SharedFillPrefixKey {
-                service, evidence: evidence.key,
+                service, evidence: evidence.map(|evidence| evidence.key),
                 rate_bits: rate.map(|rate| [rate.lower.to_bits(), rate.upper.to_bits()]),
                 mark_bits: [row.mark_change_ticks.lower.to_bits(), row.mark_change_ticks.upper.to_bits()],
                 time_bits: [row.time_support_seconds.lower.to_bits(), row.time_support_seconds.upper.to_bits()],
@@ -2156,6 +2167,10 @@ impl InventoryReviewKernel {
                             maximum, mark_change, bands,
                         )
                             .map(|outcomes| CalibratedFill::Projected { order: *order, outcomes })
+                    } else if include_structural_execution && maximum > 0 {
+                        // No private evidence: the public same-price FIFO law
+                        // values the order directly (structural service).
+                        Some(CalibratedFill::SharedService { order: *order })
                     } else {
                         None
                     }
