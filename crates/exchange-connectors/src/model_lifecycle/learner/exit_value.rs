@@ -329,13 +329,14 @@ impl ExitLearning {
         let mut rows = Vec::new();
         rows.try_reserve_exact(count)
             .map_err(|_| "exit lattice allocation refused")?;
-        // Publish the contiguous component around flat for which each exit
-        // has its own observed conditional value. Missing tails limit quotes.
-        let mut sizes = by_position.keys().filter_map(|position| {
-            let unit = state.config.contract.units().lot;
-            (unit > 0 && position % unit == 0).then(|| position / unit)
-        }).filter(|lots| covers_nonflat_disposal && lattice.contains(lots))
-            .collect::<std::collections::BTreeSet<_>>();
+        // Publish the contiguous component around flat. An inventory with a
+        // forward-scored exit history uses it; any other inventory in the
+        // funded lattice is valued structurally by the displayed exit sweep.
+        let mut sizes = if covers_nonflat_disposal {
+            lattice.clone().collect::<std::collections::BTreeSet<_>>()
+        } else {
+            std::collections::BTreeSet::new()
+        };
         sizes.insert(0);
         for lots in sizes {
             let zero = Interval::point(0.0);
@@ -365,6 +366,9 @@ impl ExitLearning {
                         && comparable(sample)
                 };
                 let samples = by_position.get(&depth.opening_position_atoms).into_iter().flatten();
+                if samples.clone().next().is_none() && !self.open.as_ref().is_some_and(matches) {
+                    return structural_exit(&depth, lots, opening_mark, state.config.contract.units().lot);
+                }
                 // A retained episode completed after this prefix was still open
                 // at the valuation record. Legacy rows lack that distinction.
                 if self.open.as_ref().is_some_and(matches)
@@ -444,6 +448,40 @@ impl ExitLearning {
             rows,
         ))
     }
+}
+
+/// The exit of `lots` by the authorized reduction against the displayed
+/// book, without an exit history at this inventory. Cash, fees and the
+/// filled quantity are those of the displayed sweep; the Official Mark at
+/// disposal is not identified beyond the model's support, so the branch keeps
+/// that whole change. A sweep the displayed depth cannot complete is not
+/// valued.
+fn structural_exit(
+    depth: &mm_core::engine::TerminalDisposalDepth, lots: i64, opening_mark: Interval, lot: i64,
+) -> Result<TerminalExitValuation> {
+    if depth.remaining_position_atoms != 0 || depth.unfilled_request_atoms != 0 || lot <= 0
+        || depth.displayed_fill_atoms % lot != 0 || depth.displayed_fill_atoms / lot != lots.abs()
+    {
+        return Err("displayed depth does not complete the structural exit".into());
+    }
+    let zero = Interval::point(0.0);
+    let net = -lots;
+    Ok(TerminalExitValuation::ConditionalBranches(vec![TerminalExitOutcome {
+        probability: Interval::point(1.0),
+        net_fill_lots: (net, net),
+        closing_mark_money_per_lot: opening_mark,
+        mark_change_money_per_lot: opening_mark.sub(opening_mark)?,
+        gross_trade_cash: depth.cash_change,
+        fees: depth.fees,
+        funding: zero,
+        other_trading_cash: zero,
+        operating_costs: zero,
+        maker_notional: zero,
+        running_risk: zero,
+        requests: Interval::point(1.0),
+        capital_seconds: zero,
+        remainder: TerminalRemainder::SettledFlat,
+    }]))
 }
 
 /// Split by time, fit each component on the earlier half, then calibrate its
