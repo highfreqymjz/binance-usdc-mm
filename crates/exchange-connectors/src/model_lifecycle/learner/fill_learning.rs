@@ -45,13 +45,23 @@ fn count_probability(exact: u64, possible: u64, samples: u64, radius: f64) -> mm
     let estimate = Interval::new(count_interval(exact).lower, count_interval(possible).upper)?
         .div_positive(count_interval(samples))?
         .probability()?;
-    let budget = 2.0 * radius * radius;
-    let divergence = |rate: f64, other: f64| -> f64 {
-        let term = |a: f64, b: f64| if a == 0.0 { 0.0 } else if b == 0.0 { f64::INFINITY } else { a * (a / b).ln() };
-        term(rate, other) + term(1.0 - rate, 1.0 - other)
+    let budget = Interval::point(radius).mul(Interval::point(radius))?.scale(2.0)?.upper;
+    // Outward-rounded enclosure of KL(rate || other) for 0 < other < 1.
+    let divergence = |rate: f64, other: f64| -> mm_core::Result<Interval> {
+        let term = |a: Interval, b: Interval| -> mm_core::Result<Interval> {
+            if a.upper <= 0.0 {
+                return Ok(Interval::point(0.0));
+            }
+            a.div_positive(b)?.ln()?.mul(a)
+        };
+        let one = Interval::point(1.0);
+        let (a, b) = (Interval::point(rate), Interval::point(other));
+        term(a, b)?.add(term(one.sub(a)?, one.sub(b)?)?)
     };
-    // Bisection keeps the bracket that encloses the boundary; the reported
-    // endpoint is the outer bracket, so rounding only widens the set.
+    // A candidate is excluded only when the divergence enclosure lies
+    // wholly above the budget's upper bound; an ambiguous or failed
+    // evaluation keeps it inside, so rounding can only widen the set.
+    let excluded = |rate: f64, other: f64| divergence(rate, other).is_ok_and(|kl| kl.lower > budget);
     let lower = if estimate.lower <= 0.0 {
         0.0
     } else {
@@ -59,7 +69,7 @@ fn count_probability(exact: u64, possible: u64, samples: u64, radius: f64) -> mm
         for _ in 0..f64::MANTISSA_DIGITS + 8 {
             let middle = outside + (inside - outside) * 0.5;
             if middle <= outside || middle >= inside { break; }
-            if divergence(estimate.lower, middle) > budget { outside = middle; } else { inside = middle; }
+            if excluded(estimate.lower, middle) { outside = middle; } else { inside = middle; }
         }
         outside
     };
@@ -70,7 +80,7 @@ fn count_probability(exact: u64, possible: u64, samples: u64, radius: f64) -> mm
         for _ in 0..f64::MANTISSA_DIGITS + 8 {
             let middle = inside + (outside - inside) * 0.5;
             if middle <= inside || middle >= outside { break; }
-            if divergence(estimate.upper, middle) > budget { outside = middle; } else { inside = middle; }
+            if excluded(estimate.upper, middle) { outside = middle; } else { inside = middle; }
         }
         outside
     };
@@ -504,7 +514,9 @@ impl FillLearning {
                 tracked = true;
             }
         }
-        if let Some(tail) = label.structural_fill_tail() {
+        // The FIFO reference tail is conditional on a same-price arrival; a
+        // print at another price cannot serve this order's queue at all.
+        if let Some(tail) = label.structural_fill_tail().filter(|_| label.price_match) {
             // Service windows of another reference definition measure another
             // multiplier: they do not train or publish under this one.
             for tracks in self.service_tracks.values_mut() {
