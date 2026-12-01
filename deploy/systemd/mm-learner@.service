@@ -50,8 +50,8 @@ UMask=0027
 # Check memory.events and the durable learner watermark after pressure.
 Nice=19
 CPUWeight=20
-MemoryHigh=512M
-MemoryMax=600M
+MemoryHigh=1G
+MemoryMax=1100M
 OOMPolicy=continue
 
 # Hardening. Writable: its own state directory only. The Trader's run
