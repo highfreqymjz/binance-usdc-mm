@@ -533,19 +533,30 @@ pub struct TerminalSweepEvidence {
 }
 
 impl TerminalSweepEvidence {
-    /// Gross trading cash on the frozen external book, for exactly the
-    /// quantity that was later booked. Fees are compared separately.
-    pub fn displayed_gross_cash_18(&self, filled_atoms: i64) -> Result<i128> {
+    /// Gross cash and pre-fee marked wealth on the frozen external book,
+    /// for exactly the supported fill quantity. The remaining position is
+    /// still held at the opening Mark.
+    pub fn displayed_fill_18(&self, filled_atoms: i64, mark_price_atoms: i64) -> Result<(i128, i128)> {
         if filled_atoms == 0 {
-            return Ok(0);
+            return Ok((0, 0));
+        }
+        if mark_price_atoms <= 0 {
+            return Err("terminal displayed fill requires a positive Mark".into());
         }
         let quote = self.prefix.quote(filled_atoms)?;
         if quote.filled != filled_atoms {
             return Err("booked reduction exceeds displayed depth at the request limit".into());
         }
-        quote.gross_product_atoms.checked_mul(self.cash_18_per_product_atom)
-            .and_then(|cash| cash.checked_mul(-i128::from(self.side)))
-            .ok_or_else(|| "terminal displayed gross cash overflow".into())
+        let side = i128::from(self.side);
+        let gross = quote.gross_product_atoms.checked_mul(self.cash_18_per_product_atom)
+            .and_then(|cash| cash.checked_mul(-side))
+            .ok_or("terminal displayed gross cash overflow")?;
+        let marked_change = (i128::from(mark_price_atoms) * i128::from(filled_atoms))
+            .checked_sub(quote.gross_product_atoms)
+            .and_then(|edge| edge.checked_mul(self.cash_18_per_product_atom))
+            .and_then(|edge| edge.checked_mul(side))
+            .ok_or("terminal displayed marked wealth overflow")?;
+        Ok((gross, marked_change))
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
