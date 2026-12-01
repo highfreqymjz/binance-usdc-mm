@@ -3045,100 +3045,26 @@ struct CommandReviewMarkObservations {
 fn local_mark_risk(
     config: &ConfigFile, public: &super::public_learner::PublicLearning,
     state: &State, model: &Model, through: &Watermark, end: u64,
-    minimum: u64, observations: &[CommandReviewMarkObservations],
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
-    let (mut rate, law) = super::public_learner::official_mark::local_rate(config, public, state,
-        &model.market, through, minimum)?;
-    // The Official Mark QR law gives the second-moment rate. Scored private
-    // command strata, where present, can only widen it by their observed
-    // conditional rates; without them the structural rate stands.
-    let Some(proof) = model.execution.qualification.as_ref() else {
-        return Ok(OfficialMarkRiskEvidence {
-            through: through.clone(), conditional_law_sha256: law,
-            future_domain_evidence_sha256: fingerprint(&("local-stationary-qr-rate-v1",
-                state.working_transition_cut()?, end))?,
-            market_parameters_sha256: model.market.parameters_sha256.clone(),
-            tick_atoms: state.config.contract.units().tick, valid_from_ns: state.clock_ns, operating_end_ns: end,
-            variation: MarkVariation { clock: MarkClock::Continuous { ticks_squared_per_second: rate },
-                uncovered_mass: Interval::point(0.0), uncovered_review_ticks_squared: None },
-        });
-    };
-    if observations.is_empty() || observations.len() != proof.command_effects.len() {
-        return Err("no matching scored command Mark strata".into());
-    }
-    let mut omitted = None::<Interval>;
-    let mark_width = Interval::from_integer(i128::from(model.support.maximum_mark_ticks)
-        - i128::from(model.support.minimum_mark_ticks) + 1);
-    let square_span = mark_width.mul(mark_width)?;
-    for (branch, cell) in observations.iter().zip(&proof.command_effects) {
-        if branch.key != cell.key { return Err("command Mark stratum mismatch".into()); }
-        for (index, probability) in cell.probabilities.iter().chain(cell.settled_fills.iter().map(|fill| &fill.probability)).enumerate() {
-            if probability.upper == 0.0 { continue; }
-            let moment = |rows: &[(usize, AttemptMarkObservations)]| -> Result<Interval> {
-                let (_, sample) = rows.iter().find(|(outcome, _)| *outcome == index)
-                    .ok_or("unobserved conditional Mark outcome")?;
-                if sample.covered < minimum.max(2) || sample.uncovered != 0 || sample.covered_seconds <= 0.0 {
-                    return Err("conditional Mark outcome has insufficient continuous exposure".into());
-                }
-                Interval::point(sample.observed_ticks_squared).div_positive(Interval::point(sample.covered_seconds))
-            };
-            let (Ok(train), Ok(scored)) = (moment(&branch.training), moment(&branch.scoring)) else {
-                // For unobserved private outcomes the local model assumes that
-                // the public receipt count conditional on this event stratum has
-                // the same Poisson exposure clock. Keep the entire branch mass.
-                let receipts = |samples: &[(usize, AttemptMarkObservations)]| -> Result<(f64, f64, f64)> {
-                    let mut count = 0_u128;
-                    let mut exposure = 0.0;
-                    for (_, obs) in samples {
-                        if obs.uncovered != 0 || obs.receipt_count_covered_reviews != obs.covered {
-                            return Err("Unknown: censored Official Mark receipt count".into());
-                        }
-                        count = count.saturating_add(obs.observed_receipts);
-                        exposure += obs.receipt_count_covered_seconds;
-                    }
-                    if exposure <= 0.0 || !exposure.is_finite() { return Err("missing Mark clock exposure".into()); }
-                    // Invert the one-sided Poisson lower-tail Chernoff bound.
-                    let limit = (20.0_f64).ln();
-                    let n = count as f64;
-                    Ok((n, exposure, ((n + limit + (limit*limit + 2.0*n*limit).sqrt())/exposure).next_up()))
-                };
-                let (n1, t1, upper1) = receipts(&branch.training)?;
-                let (n2, t2, upper2) = receipts(&branch.scoring)?;
-                // Under a common Poisson clock the first count, conditional on the
-                // total, is binomial with success probability t1/(t1+t2).
-                let n = n1 + n2;
-                if n > 0.0 {
-                    let expected1 = n * (t1 / (t1 + t2));
-                    let expected2 = n * (t2 / (t1 + t2));
-                    let term = |count: f64, expected: f64| if count == 0.0 { 0.0 } else { count * (count / expected).ln() };
-                    let divergence = term(n1, expected1) + term(n2, expected2);
-                    if !divergence.is_finite() || divergence > 40.0_f64.ln() {
-                        return Err("Unknown: forward receipt counts reject the shared Mark clock".into());
-                    }
-                }
-                let intensity = upper1.max(upper2);
-                let seconds = Interval::from_integer(i128::from(end.checked_sub(state.clock_ns)
-                    .ok_or("Mark window elapsed")?)).div_positive(Interval::point(1e9))?;
-                let bound = Interval::new(0.0, square_span.mul(seconds)?.scale(intensity)?.upper)?;
-                omitted = Some(omitted.map_or(bound, |previous| previous.hull(bound)));
-                continue;
-            };
-            // Retain the observed forward discrepancy in the conditional
-            // second-moment rate in addition to the QR prediction uncertainty.
-            let gap = train.sub(scored)?;
-            let width = gap.lower.abs().max(gap.upper.abs());
-            rate = rate.hull(train.hull(scored).add(Interval::new(-width, width)?)?.clamp(0.0, f64::MAX)?);
-        }
-    }
+    let (rate, law) = super::public_learner::official_mark::local_rate(
+        config, public, state, &model.market, through,
+    )?;
     Ok(OfficialMarkRiskEvidence {
-        through: through.clone(), conditional_law_sha256: law,
-        future_domain_evidence_sha256: fingerprint(&("local-stationary-qr-branch-rates-v1",
-            &proof.scored_through, state.working_transition_cut()?, observations, end))?,
+        through: through.clone(),
+        conditional_law_sha256: law,
+        future_domain_evidence_sha256: fingerprint(&(
+            "local-official-mark-renewal-estimate-v1", state.working_transition_cut()?, end,
+        ))?,
         market_parameters_sha256: model.market.parameters_sha256.clone(),
-        tick_atoms: state.config.contract.units().tick, valid_from_ns: state.clock_ns, operating_end_ns: end,
-        variation: MarkVariation { clock: MarkClock::Continuous { ticks_squared_per_second: rate },
-            uncovered_mass: Interval::new(0.0, if omitted.is_some() { 1.0 } else { 0.0 })?, uncovered_review_ticks_squared: omitted },
+        tick_atoms: state.config.contract.units().tick,
+        valid_from_ns: state.clock_ns,
+        operating_end_ns: end,
+        variation: MarkVariation {
+            clock: MarkClock::LocalRenewalEstimate { ticks_squared_per_second: rate },
+            uncovered_mass: Interval::new(0.0, 1.0)?,
+            uncovered_review_ticks_squared: None,
+        },
     })
 }
 
@@ -5774,8 +5700,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     current.order_value.evidence(state, m, &through, &current.attempt_public_evidence, funding.as_ref().map_err(Clone::clone)?, rows, authorization));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark: funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                        local_mark_risk(config, public, state, m, &through, scope.operating_end_ns, authorization.minimum_window_fills,
-                            &command_review_mark_observations)),
+                        local_mark_risk(config, public, state, m, &through, scope.operating_end_ns)),
                     terminal: terminal.as_ref().map(|(scope, rows)| (scope.clone(), rows.as_slice())).map_err(Clone::clone),
                     orders,
                     funding,
