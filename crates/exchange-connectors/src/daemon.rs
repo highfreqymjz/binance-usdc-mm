@@ -841,10 +841,7 @@ impl ConfigFile {
         if self.execution.clock_check_interval_ms == 0 {
             return Err("execution.clock_check_interval_ms must be positive".into());
         }
-        let (soft, reserved) = self.core_wal_reserves();
-        if reserved > soft || soft > self.maximum_core_wal_bytes {
-            return Err("invalid core WAL reserves".into());
-        }
+        let (soft, _) = self.core_wal_reserves();
         // The wal_budget halt latches one maximum record before the watermark;
         // without that room the service would start halted.
         if self.core_wal_segment_bytes.is_some_and(|bytes| bytes <= 84)
@@ -1151,9 +1148,7 @@ pub(crate) fn run_stoppable(
     }
     engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
     engine.set_checkpoint_policy(CheckpointConfig::default().policy())?;
-    engine.set_journal_maximum_bytes(config.maximum_core_wal_bytes)?;
-    let (soft, reserved) = config.core_wal_reserves();
-    engine.set_journal_reserves(soft, reserved)?;
+    engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
     config.binding.bind_engine(&mut engine)?;
     let group = GroupCommitConfig::default().bounds();
     engine.set_group_commit(group)?;
@@ -2165,7 +2160,12 @@ pub(crate) fn run_stoppable(
                                 0
                             }
                         };
-                        let result = engine.checkpoint_finish_through(file, limit);
+                        // Reclaimed segments and other writers on the disk
+                        // move the budget: refit it to the space now free.
+                        let result = engine.checkpoint_finish_through(file, limit).and_then(|report| {
+                            engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
+                            Ok(report)
+                        });
                         drop(retention);
                         result
                     }

@@ -9476,14 +9476,9 @@ impl Engine {
     pub fn set_journal_segment_bytes(&mut self, limit: Option<u64>) -> Result<()> {
         self.journal.set_segment_bytes(limit)
     }
-    pub fn set_journal_maximum_bytes(&mut self, limit: u64) -> Result<()> {
-        self.journal.set_maximum_bytes(limit)
-    }
-    /// See `Journal::set_reserves`. Near the soft watermark the engine latches
-    /// `WAL_BUDGET_HALT`, so the scheduler turns to cancel/reduce work while the
-    /// remaining bytes can still record it.
-    pub fn set_journal_reserves(&mut self, soft: u64, reserved: u64) -> Result<()> {
-        self.journal.set_reserves(soft, reserved)
+    /// See `Journal::fit_to_disk`.
+    pub fn fit_journal_to_disk(&mut self, configured: u64) -> Result<()> {
+        self.journal.fit_to_disk(configured)
     }
     pub fn state(&self) -> &State {
         &self.state
