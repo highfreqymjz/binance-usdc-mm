@@ -338,12 +338,12 @@ pub(in crate::model_lifecycle) fn local_rate(
     let basis = market.basis_sha256()?;
     // The rate uses only the frozen law and the cut's own coordinates. No
     // information after the cut enters it when the law was trained before
-    // the cut. The source's latest Mark may postdate the cut (the solve can
-    // stand at an earlier confirmed account cut); it must not predate it, and
-    // the same receipt must agree.
+    // the cut. The estimates' latest Mark may postdate the cut (an earlier
+    // confirmed account cut) or predate it (a checkpoint behind the cut); the
+    // cut's own Mark cursor attests continuous coverage, and the same
+    // receipt must agree on price.
     if law.trained_through_sequence > through.sequence
         || law.market_basis_sha256 != basis || prior.market_basis_sha256 != basis
-        || prior.receive_ns < mark.receive_ns
         || (prior.receive_ns == mark.receive_ns && prior.price_atoms != mark.price_atoms)
         || cursor.sampled_receive_ns != Some(mark.receive_ns)
         || prior.connection != cursor.connection || prior.epoch != cursor.epoch
