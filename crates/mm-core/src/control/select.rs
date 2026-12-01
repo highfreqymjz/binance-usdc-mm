@@ -1142,6 +1142,45 @@ fn working_probe<'a>(
     Ok((probe, fee_rounding_scale))
 }
 
+/// Forecast every resting own order on the installed model alone, at the
+/// cut `inputs` describes (no continuation). The Learner calls this on the
+/// state just before a public trade: the common left limit at which that
+/// arrival's fill label is conditioned (final design §86, §104).
+pub(crate) fn resting_forecasts_on_model(
+    inputs: &ControlInputs<'_>,
+    model: &Model,
+    horizon_seconds: f64,
+    work: &mut dyn SolverWork,
+) -> Result<Vec<OrderForecast>> {
+    let orders = resting_orders(inputs)?;
+    if orders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let probe = KernelInput {
+        now_ns: inputs.now_ns,
+        mark_support_ticks: model.support.mark_ticks_interval()?,
+        law: &model.market,
+        execution: &model.execution,
+        memory_h: &inputs.memory_h,
+        memory_error_by_decay: &inputs.memory_error_by_decay,
+        features: &inputs.features,
+        inventory_lots: inputs.inventory_lots,
+        touch: inputs.touch.clone(),
+        orders,
+        horizon_seconds,
+        money_per_lot_tick: inputs.money_per_lot_tick,
+        maker_fee_rate: inputs.maker_fee_rate,
+        mark_variation: super::mark_risk::MarkVariation::ZERO,
+        capital_money: inputs.capital_money,
+        requests: 0.0,
+    };
+    let mut review_kernel = kernel::InventoryReviewKernel::new(&probe, work)?;
+    let rows = review_kernel.fill_forecast_rows(&probe, work)?;
+    (0..probe.orders.len())
+        .map(|index| order_forecast(&probe, &rows, index).map(|(forecast, _)| forecast))
+        .collect()
+}
+
 /// Rebuild resting-order diagnostics from a committed decision cut.
 /// The Learner calls this during WAL replay with its own work budget.
 pub(crate) fn reconstruct_resting_forecasts(

@@ -547,6 +547,68 @@ impl FillLearning {
             }
         }
 
+        // Left-limit exposures (final design §86, §104, §376): at a public
+        // trade, a confirmed resting own order on the side it hits that no
+        // decision is watching is forecast on the pre-arrival state, so the
+        // arrival is labelled against the covariates it actually met. A
+        // decision-time exposure ends at the next public message, long
+        // before a public trade on SOLUSDC; without this no label formed.
+        if !discontinuity
+            && !coverage_gap
+            && let Some(trade) = after.last_public_trade.as_ref()
+                .filter(|trade| before.last_public_trade.as_ref() != Some(*trade))
+            && let Some(model) = before.model.as_deref()
+            && let Some(mark) = before.official_mark.as_ref()
+            && before.clock_ns <= trade.receive_ns
+            && before.clock_ns.saturating_sub(mark.receive_ns) <= model.support.maximum_market_age_ns
+            && let Some(horizon_ns) = before.config.mandate.identification.as_ref().map(|scope| scope.review_ns)
+                .or_else(|| before.config.mandate.operating.as_ref().map(|scope| (scope.review_seconds * 1e9) as u64))
+            && let Ok(forecasts) = before.left_limit_resting_forecasts(horizon_ns)
+            && let Ok(market_basis_sha256) = model.market.basis_sha256()
+            && let Ok(model_sha256) = model.sha256()
+        {
+            for forecast in forecasts {
+                let key = &forecast.order;
+                let context = forecast.context;
+                if self.watching.contains_key(&key.id)
+                    || self.awaiting.contains_key(&key.id)
+                    || i64::from(context.quote.side) != -i64::from(trade.side)
+                    || context.quote.remaining_lots <= 0
+                    || context.quote.remaining_lots > model.support.maximum_order_lots
+                    || forecast.conditional.is_empty()
+                    || before.execution.orders.values()
+                        .filter(|order| order.side == context.quote.side).count() != 1
+                    || !before.execution.orders.get(key).is_some_and(|order| {
+                        order.generation == key.generation && order.resting
+                            && !order.command_pending && !order.reduce_only
+                    })
+                {
+                    continue;
+                }
+                let Some(order) = before.orders.get(&key.id) else { continue };
+                self.watching.insert(key.id, Origin {
+                    forecast: forecast.clone(),
+                    started_ns: before.clock_ns,
+                    review_ns: before.clock_ns.saturating_add(horizon_ns),
+                    mark_ticks: mark.price_atoms / units.tick,
+                    origin_filled_atoms: order.order.filled,
+                    early_private_trade: None,
+                    regime: self.regime,
+                    mark_max_age_ns: model.support.maximum_market_age_ns,
+                    market_basis_sha256: market_basis_sha256.clone(),
+                    market_parameters_sha256: model.market.parameters_sha256.clone(),
+                    model_sha256: model_sha256.clone(),
+                    decision_sha256: format!("left-limit:{}", mm_core::journal::hex(&hash)),
+                    inventory_lots: before.ledger.position / units.lot,
+                    mark_support: Interval {
+                        lower: (model.support.minimum_mark_ticks - model.support.maximum_mark_ticks) as f64,
+                        upper: (model.support.maximum_mark_ticks - model.support.minimum_mark_ticks) as f64,
+                    },
+                    through: watermark(),
+                });
+            }
+        }
+
         if !self.watching.is_empty() {
             let trade = after
                 .last_public_trade

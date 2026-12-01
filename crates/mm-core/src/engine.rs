@@ -3576,6 +3576,14 @@ impl State {
         self.control_inputs_for_model(model, market, now_ns, identification_only, &account)
     }
 
+    /// Forecast the resting own orders on the installed model at this state
+    /// (the left limit of the next public arrival), over `horizon_ns`.
+    pub fn left_limit_resting_forecasts(&self, horizon_ns: u64) -> Result<Vec<crate::control::fill::OrderForecast>> {
+        let model = self.model.as_deref().ok_or("no installed model")?;
+        let inputs = self.control_inputs(self.clock_ns, true)?;
+        let mut work = usize::MAX;
+        crate::control::select::resting_forecasts_on_model(&inputs, model, horizon_ns as f64 / 1e9, &mut work)
+    }
     /// Rebuild ordinary resting-order forecasts on the Learner's WAL replay path.
     /// The exact pre-decision State and its committed record define the forecast cut.
     pub fn reconstruct_resting_order_forecasts(

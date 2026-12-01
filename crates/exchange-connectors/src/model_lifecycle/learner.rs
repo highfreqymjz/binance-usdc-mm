@@ -4289,6 +4289,10 @@ fn reference_inputs_changed(before: &State, after: &State) -> bool {
         || reference_inputs_except_trade_changed(before, after)
 }
 
+fn feed_statuses(health: &Option<mm_core::health::SystemHealth>) -> Option<[mm_core::health::FeedStatus; 6]> {
+    health.as_ref().map(|h| [h.book.status, h.trade.status, h.reference.status, h.private.status, h.account.status, h.model.status])
+}
+
 fn reference_inputs_except_trade_changed(before: &State, after: &State) -> bool {
     before.ledger != after.ledger || market_inputs_except_trade_changed(before, after)
 }
@@ -4310,7 +4314,10 @@ fn market_inputs_except_trade_changed(before: &State, after: &State) -> bool {
         || before.book.invalid != after.book.invalid
         || before.health.as_ref().map(|health| (health.facts_version, health.observed_ns))
             != after.health.as_ref().map(|health| (health.facts_version, health.observed_ns))
-        || before.system_health != after.system_health
+        // Feed statuses, not their receive times: a public trade refreshes
+        // the trade and model feeds and would otherwise end every exposure
+        // at the very arrival it is waiting for.
+        || feed_statuses(&before.system_health) != feed_statuses(&after.system_health)
         || before.halted != after.halted
         || before.model_unavailable != after.model_unavailable
         || before.model_fault != after.model_fault
