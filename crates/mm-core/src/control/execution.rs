@@ -23,7 +23,7 @@ pub struct OrderBelief {
     pub side: i8,
     pub price_ticks: i64,
     pub remaining_lots: i64,
-    /// External lots ahead of the order: an enclosure.
+    /// External lots ahead of the order at its price: an enclosure.
     pub queue_ahead_lots: Option<Interval>,
     /// Upper bound on the external lots ahead of this generation at its own
     /// price. Later arrivals at the price join behind it under price-time
@@ -124,25 +124,20 @@ impl ExecutionBelief {
             }
             let price_ticks = fact.price_atoms / tick;
             let remaining_lots = fact.remaining_atoms / lot;
-            let displayed = covered_depth_lots(book, fact.side, fact.price_atoms, lot);
-            let level = displayed.map(|_| {
-                let levels = if fact.side > 0 { &book.bids } else { &book.asks };
-                levels.get(&fact.price_atoms).copied().unwrap_or(0) / lot
-            });
-            // Better levels are wholly ahead and read from the book. At the
-            // order's own price the level bounds the external queue ahead
-            // from above, and that bound never rises for one generation:
-            // trades and cancellations are already in the level, so they are
-            // not deducted again. Cancellations cannot be attributed to the
-            // front or the back of the queue, so the lower end stays 0.
+            let level = covered_depth_lots(book, fact.side, fact.price_atoms, lot);
+            // At the order's own price the level bounds the external queue
+            // ahead from above, and that bound never rises for one
+            // generation: trades and cancellations are already in the level,
+            // so they are not deducted again. Cancellations cannot be
+            // attributed to the front or the back of the queue, so the lower
+            // end stays 0.
             let prior_same = self.orders.get(&key).and_then(|prior| prior.same_level_ahead_lots);
             let same_level_ahead_lots = match (prior_same, level) {
                 (Some(prior), Some(level)) => Some(prior.min(level)),
                 (prior, level) => prior.or(level),
             };
-            let ahead = displayed.zip(level).zip(same_level_ahead_lots).map(|((total, level), same)| {
-                let better = total - level;
-                Interval::point(0.0).hull(Interval::from_integer(i128::from(better + same)))
+            let ahead = level.and(same_level_ahead_lots).map(|same| {
+                Interval::point(0.0).hull(Interval::from_integer(i128::from(same)))
             });
             let confirmed_resting_since_ns = if fact.resting {
                 Some(self.orders.get(&key)
@@ -178,13 +173,12 @@ impl ExecutionBelief {
     }
 }
 
-/// Displayed size a passive order at `price_atoms` waits behind: every
-/// covered level at an equal or better price. A same-price aggregate trade
-/// reaches a deeper level only after the takers consume the better levels,
-/// so a level behind the touch is not served by touch trades alone. The
-/// public levels bound displayed external size from above. The private
-/// resting quantity is an upper bound on our visible size, and its presence
-/// in this particular public update is not established.
+/// Displayed size at the order's own price. A Binance aggregate trade is
+/// one price; it serves only that level, so better levels are not queue
+/// ahead of a same-price print. The public level bounds displayed external
+/// size from above. The private resting quantity is an upper bound on our
+/// visible size, and its presence in this particular public update is not
+/// established.
 pub fn covered_depth_lots(
     book: &Book,
     side: i8,
@@ -195,16 +189,16 @@ pub fn covered_depth_lots(
         return None;
     }
     let coverage = book.coverage.as_ref()?;
-    let depth = if side > 0 {
+    let level = if side > 0 {
         if price_atoms < coverage.bid_floor {
             return None;
         }
-        book.bids.range(price_atoms..).try_fold(0i64, |sum, (_, size)| sum.checked_add(*size))?
+        book.bids.get(&price_atoms).copied().unwrap_or(0)
     } else {
         if price_atoms > coverage.ask_ceiling {
             return None;
         }
-        book.asks.range(..=price_atoms).try_fold(0i64, |sum, (_, size)| sum.checked_add(*size))?
+        book.asks.get(&price_atoms).copied().unwrap_or(0)
     };
-    Some(depth / lot)
+    Some(level / lot)
 }

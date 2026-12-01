@@ -2689,8 +2689,17 @@ impl Ladder {
     }
 
     fn build(input: &KernelInput<'_>, passive: i8) -> Result<Self> {
+        // A Binance aggregate trade is one price. In one review step it
+        // reaches an own order only at or inside the external touch; a
+        // deeper order is served after the touch moves to it, which the
+        // touch-shift rows and the next review carry.
+        let at_touch = |price: i64| if passive > 0 {
+            price >= input.touch.bid_ticks
+        } else {
+            price <= input.touch.ask_ticks
+        };
         let mut orders: Vec<_> = input.orders.iter().enumerate()
-            .filter(|(_, order)| order.side == passive && order.remaining_lots > 0)
+            .filter(|(_, order)| order.side == passive && order.remaining_lots > 0 && at_touch(order.price_ticks))
             .map(|(index, _)| index)
             .collect();
         orders.sort_by_key(|index| {

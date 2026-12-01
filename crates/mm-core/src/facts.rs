@@ -259,12 +259,6 @@ impl Levels {
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&i64, &i64)> {
         self.map.iter()
     }
-    pub fn range<R: std::ops::RangeBounds<i64>>(
-        &self,
-        range: R,
-    ) -> impl DoubleEndedIterator<Item = (&i64, &i64)> {
-        self.map.range(range)
-    }
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &i64> {
         self.map.keys()
     }
