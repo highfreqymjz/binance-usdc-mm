@@ -189,11 +189,15 @@ pub struct Channel {
 }
 impl Channel {
     pub(super) fn baseline(&self, features: &[f64]) -> Result<f64> {
+        Ok(self.cap * self.baseline_fraction(features)?)
+    }
+
+    pub(super) fn baseline_fraction(&self, features: &[f64]) -> Result<f64> {
         let predictor: f64 = self.weights.iter().zip(features).map(|(w, x)| w * x).sum();
         if !predictor.is_finite() {
             return Err("baseline linear predictor overflow".into());
         }
-        Ok(self.cap * sigmoid(predictor))
+        Ok(sigmoid(predictor))
     }
 
     pub fn excitation_strength(&self, lots: i64) -> Result<f64> {
@@ -281,15 +285,20 @@ impl Parameters {
             .collect()
     }
     pub fn baseline(&self, features: &[f64]) -> Result<Vec<f64>> {
+        self.check_baseline_features(features)?;
+        self.channels
+            .iter()
+            .map(|channel| channel.baseline(features))
+            .collect()
+    }
+
+    pub(super) fn check_baseline_features(&self, features: &[f64]) -> Result<()> {
         if features.len() != self.channels[0].weights.len()
             || features.iter().any(|v| !v.is_finite())
         {
             return Err("feature schema mismatch".into());
         }
-        self.channels
-            .iter()
-            .map(|channel| channel.baseline(features))
-            .collect()
+        Ok(())
     }
 }
 /// The parts of a Hawkes law that define the meaning of its accumulated
@@ -415,16 +424,19 @@ impl Memory {
         }
         Ok(out)
     }
-    fn integrate_excitation(
+    pub(super) fn integrated_decay(beta: f64, elapsed: f64) -> f64 {
+        -(-beta * elapsed).exp_m1() / beta
+    }
+
+    pub(super) fn integrate_excitation(
         &self,
-        p: &Parameters,
         row: &[Vec<f64>],
         integral: impl Fn(usize) -> f64,
         mut value: f64,
     ) -> f64 {
         for (j, a) in row.iter().enumerate() {
             for (k, x) in a.iter().enumerate() {
-                value += x * self.h[j][k] * integral(k) / p.beta[k];
+                value += x * (self.h[j][k] * integral(k));
             }
         }
         value
@@ -438,9 +450,9 @@ impl Memory {
             return Err("invalid exposure interval".into());
         }
         let dt = end - self.time;
-        let integrals: Vec<_> = p.beta.iter().map(|beta| -(-beta * dt).exp_m1()).collect();
+        let integrals: Vec<_> = p.beta.iter().map(|&beta| Self::integrated_decay(beta, dt)).collect();
         for (value, row) in values.iter_mut().zip(&p.excitation) {
-            *value = self.integrate_excitation(p, row, |basis| integrals[basis], *value * dt);
+            *value = self.integrate_excitation(row, |basis| integrals[basis], *value * dt);
             if !value.is_finite() {
                 return Err("integrated intensity overflow".into());
             }
@@ -463,10 +475,10 @@ impl Memory {
         let dt = end - self.time;
         let factors: Vec<_> = p.beta.iter().map(|beta| {
             let exponent = -beta * dt;
-            (exponent.exp(), -exponent.exp_m1())
+            (exponent.exp(), Self::integrated_decay(*beta, dt))
         }).collect();
         for (value, row) in baseline.iter_mut().zip(&p.excitation) {
-            *value = self.integrate_excitation(p, row, |basis| factors[basis].1, *value * dt);
+            *value = self.integrate_excitation(row, |basis| factors[basis].1, *value * dt);
             if !value.is_finite() {
                 return Err("integrated intensity overflow".into());
             }
