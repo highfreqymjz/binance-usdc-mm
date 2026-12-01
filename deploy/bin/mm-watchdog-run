@@ -76,6 +76,13 @@ bin=$(sed -n 2p <<<"$authorization")
 # The Rust watchdog owns creation/resume of this pair. Empty pre-created
 # files falsely select resume and break the initial fork/recovery contract.
 mkdir -p -- "$emergency"
+# mm-watchdog-stop leaves this file behind; the watchdog refuses to start
+# while it exists, so a stopped watchdog would never come back.
+stop=$emergency/core.stop
+if [[ -e $stop ]]; then
+  echo "mm-watchdog-run: removing the stop file of the previous stop: $stop"
+  rm -f -- "$stop"
+fi
 args=()
 if [[ -n $seconds ]]; then
   [[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "mm-watchdog-run: invalid MM_WATCHDOG_SECONDS" >&2; exit 78; }
