@@ -3856,8 +3856,6 @@ impl State {
                 &inputs, model, self.decision_basis_sha256(true, now_ns)?, review, started,
                 std::time::Duration::from_nanos(review.min(self.health.as_ref().map_or(review, |h| h.valid_until_ns))
                     .min(inputs.funding_review_limit_ns).saturating_sub(now_ns)),
-                std::time::Duration::from_nanos(scope.maximum_solver_time_ns),
-                scope.maximum_solver_work,
                 check_solver_resources,
                 |plan| {
                     let [command] = plan.commands.as_slice() else {

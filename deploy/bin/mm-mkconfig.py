@@ -410,19 +410,17 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     identification = mandate.get("identification")
     if identification is not None:
         required_identification = {
-            "expires_ns", "review_ns", "maximum_solver_time_ns", "maximum_solver_work",
-            "minimum_fills", "evidence_window_ns", "minimum_effect_samples",
+            "expires_ns", "review_ns", "minimum_fills", "evidence_window_ns", "minimum_effect_samples",
         }
         if not isinstance(identification, dict) or set(identification) != required_identification:
-            raise Refused("identification authorization requires the current bounded solver fields")
+            raise Refused("identification authorization requires " + ", ".join(sorted(required_identification)))
         for field in required_identification:
             if type(identification[field]) is not int or identification[field] <= 0:
                 raise Refused("identification authorization requires a positive integer for " + field)
-        if (identification["maximum_solver_time_ns"] > identification["review_ns"]
-                or identification["evidence_window_ns"] < identification["review_ns"]
+        if (identification["evidence_window_ns"] < identification["review_ns"]
                 or type(mandate.get("expires_ns")) is not int
                 or identification["expires_ns"] > mandate["expires_ns"]):
-            raise Refused("identification solver and evidence windows exceed their authorization")
+            raise Refused("identification evidence window or end exceeds its authorization")
     end = mandate.get("expires_ns")
     cutoff = mandate.get("disposal_cutoff_ns")
     if type(end) is not int or type(cutoff) is not int or not time.time_ns() < end <= cutoff <= U64:
