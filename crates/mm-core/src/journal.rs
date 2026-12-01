@@ -113,6 +113,18 @@ fn err(e: impl std::fmt::Display) -> String {
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+/// Bytes an unprivileged writer can still allocate on the file system of `path`.
+fn available_bytes(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(err)?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // statvfs fills the output on success; the path is NUL-terminated.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let stats = unsafe { stats.assume_init() };
+    Ok(u64::try_from(u128::from(stats.f_bavail) * u128::from(stats.f_frsize)).unwrap_or(u64::MAX))
+}
 fn directory(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -1357,30 +1369,16 @@ impl Journal {
             self.active_bytes > SEGMENT_HEADER && self.active_bytes + frame > limit
         })
     }
-    /// Bound the complete file, including header and record framing. Existing
-    /// history is never truncated to meet a new limit.
-    pub fn set_maximum_bytes(&mut self, limit: u64) -> Result<()> {
-        if limit < self.used() {
-            return Err("journal already exceeds byte budget".into());
-        }
-        if limit < self.soft_bytes {
-            return Err("journal byte budget below its reserves".into());
-        }
+    /// Bound the journal by `configured` and by what its file system can still
+    /// hold now: the budget is the journal's own bytes plus the space free
+    /// beside it. Risk stops one eighth before that bound, and the last
+    /// sixteenth is kept for cancel, reduce, reconciliation and halt records.
+    pub fn fit_to_disk(&mut self, configured: u64) -> Result<()> {
+        let free = available_bytes(directory(&self.path))?;
+        let limit = configured.min(self.used().saturating_add(free)).max(self.used());
         self.maximum_bytes = Some(limit);
-        Ok(())
-    }
-    /// Split the byte budget. Beyond `maximum - soft` Risk records are refused;
-    /// the final `reserved` bytes admit Safety records only. Both default to
-    /// zero, which keeps one hard limit for every class.
-    pub fn set_reserves(&mut self, soft: u64, reserved: u64) -> Result<()> {
-        let limit = self
-            .maximum_bytes
-            .ok_or("journal reserves require a byte budget")?;
-        if reserved > soft || soft > limit {
-            return Err("invalid journal reserves".into());
-        }
-        self.soft_bytes = soft;
-        self.reserved_bytes = reserved;
+        self.soft_bytes = limit / 8;
+        self.reserved_bytes = limit / 16;
         Ok(())
     }
     /// True once a maximum-size Risk record could be refused by the soft
