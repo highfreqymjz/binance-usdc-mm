@@ -100,11 +100,12 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
                 .get()
                 .and_then(|bytes| bytes.checked_add(requested))
                 .ok_or("Unknown: missing solver reservation or allocation size overflow")?;
-            let limit = current_limit().ok_or(
+            current_limit().ok_or(
                 "Unknown: solver unavailable under host resource pressure or stale observation",
             )?;
             if requested == 0 {
-                return (RESERVED_TOTAL.load(SeqCst) < limit)
+                // A zero-byte probe asks whether any headroom remains now.
+                return (HEADROOM.load(SeqCst) > 0)
                     .then_some(())
                     .ok_or_else(|| "Unknown: solver buffer exceeds current memory headroom".into());
             }
