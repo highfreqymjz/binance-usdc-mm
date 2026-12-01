@@ -1469,6 +1469,7 @@ pub(crate) fn optimize_live_quotes(
         let mut scratch = InventoryComparisonScratch::default();
         let mut last_depth = None;
         let mut best: Option<(Evaluated, DesiredState)> = None;
+        let mut best_forecast = kernel::CommandForecast::default();
         let mut best_index = 0;
         let mut best_without_jump = ((0.0, 0.0), 0, None);
         let mut failure: Option<String> = None;
@@ -1503,9 +1504,11 @@ pub(crate) fn optimize_live_quotes(
             };
             let evaluated = (|| -> Result<_> {
                 let command = command_transition_with_depth(inputs, &candidate, &mut last_depth)?;
+                let mut forecast = kernel::CommandForecast::default();
                 let action = kernel::command_inventory_state(
                     &command_probe, &mut review, &command, continuation, Interval::point(remaining.upper), None,
-                    fee_scale, &lattice, disposal.clone(), Some(constraints), work, inputs.contract, None,
+                    fee_scale, &lattice, disposal.clone(), Some(constraints), work, inputs.contract,
+                    Some(&mut forecast),
                 )?;
                 let (score, inventory_jump) = action.compare_review(
                     &baseline, constraints, &mut scratch, origin_score, work,
@@ -1528,9 +1531,9 @@ pub(crate) fn optimize_live_quotes(
                         .and_then(|mass| Interval::point(full).scale(mass))
                         .map_or(full, |bounded| bounded.upper.min(full))
                 });
-                Ok((score, inventory_jump, error))
+                Ok((score, inventory_jump, error, forecast))
             })();
-            let (score, inventory_jump, error) = match evaluated {
+            let (score, inventory_jump, error, forecast) = match evaluated {
                 Ok(metrics) => metrics,
                 Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
                 Err(reason) => {
@@ -1577,6 +1580,7 @@ pub(crate) fn optimize_live_quotes(
                 );
             }
             best_replacement_error = error;
+            best_forecast = forecast;
             Ok(())
         };
         let scan = (|| -> Result<bool> {
@@ -1636,20 +1640,7 @@ pub(crate) fn optimize_live_quotes(
                 let mut diagnostic_work = super::inventory::ResourceLimitedWork::new(
                     boundary.maximum_solver_work, check_solver_resources, std::time::Instant::now(), diagnostic_duration,
                 )?;
-                let diagnostic_probe = KernelInput { orders: Vec::new(), ..command_probe.clone() };
-                let mut diagnostic_review = kernel::InventoryReview::new(
-                    &diagnostic_probe, continuation.operating_end_ns, review_ns,
-                    Interval::point(horizon), &mut diagnostic_work,
-                )?;
-                let mut forecast = kernel::CommandForecast::default();
-                let mut diagnostic_depth = None;
-                let command = command_transition_with_depth(inputs, &selected.candidate, &mut diagnostic_depth)?;
-                kernel::command_inventory_state(
-                    &command_probe, &mut diagnostic_review, &command, continuation,
-                    Interval::point(remaining.upper), None, fee_scale, &lattice, disposal.clone(),
-                    Some(constraints), &mut diagnostic_work, inputs.contract, Some(&mut forecast),
-                )?;
-                forecast.evaluate(&mut diagnostic_work)
+                best_forecast.evaluate(&mut diagnostic_work)
             })();
             match diagnostic {
                 Ok(moments) => selected.command_fill_forecast = moments,
