@@ -1004,8 +1004,11 @@ fn settle(
     if order.generation != key.generation {
         return Some(None);
     }
+    // A Binance aggregate trade is one taker sweep at one price and time;
+    // the own share of it is known exactly from the own trade ids (Tokyo:
+    // every own maker fill sat inside a 38-190 lot aggregate).
     let (first, last) = label.trade.trade_ids?;
-    if first == 0 || first != last {
+    if first == 0 || first > last {
         return Some(None);
     }
     if state.terminal_report(key.id).ok()?.is_some_and(|report| {
@@ -1043,7 +1046,7 @@ fn settle(
             return Some(None);
         }
         let execution_ms = fill.execution_ms?;
-        if native_id == first {
+        if (first..=last).contains(&native_id) {
             if execution_ms != public_transaction_ms || matched_fill.replace(fill).is_some() {
                 return Some(None);
             }
@@ -1072,7 +1075,7 @@ fn settle(
         net_edge_money_atoms: None,
     };
     if let Some(fill) = matched_fill {
-        if fill.quantity != label.trade.quantity || fill.quantity % lot != 0 {
+        if fill.quantity > label.trade.quantity || fill.quantity % lot != 0 {
             return Some(None);
         }
         if fill.maker == Some(false)
