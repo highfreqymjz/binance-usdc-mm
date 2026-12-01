@@ -353,12 +353,21 @@ fn fit_hawkes_observations(
         .iter()
         .map(|q| mark_law(q, &request.mark_edges))
         .collect::<Result<Vec<_>>>()?;
-    let median = |quantities: &mut Vec<i64>| {
-        let middle = quantities.len() / 2;
-        let (_, median, _) = quantities.select_nth_unstable(middle);
-        (*median).max(1) as f64
+    // The mark scale is the half-saturation quantity of g(q) = q/(q + scale).
+    // Outside the observed quantities it only trades off against the
+    // excitation coefficient (g → 1 or g → q/scale), which left fitted laws
+    // with degenerate channels. It is kept within each channel's observed
+    // quantity range: scale = q_min (q_max/q_min)^σ(y).
+    let scale_support: Vec<(f64, f64)> = quantities.iter().map(|q| {
+        let low = q.iter().copied().min().unwrap_or(1).max(1) as f64;
+        let high = (q.iter().copied().max().unwrap_or(1).max(1) as f64).max(low);
+        (low, high)
+    }).collect();
+    let scale_at = |c: usize, y: f64| {
+        let (low, high) = scale_support[c];
+        low * (high / low).powf(super::numeric::sigmoid(y))
     };
-    // x = [w_ck (n·k), ln β, sqrt a_ej (n²), ln scale_c (n)]
+    // x = [w_ck (n·k), ln β, sqrt a_ej (n²), y_c (n)]
     let wn = n * k;
     let decode = |x: &[f64]| -> Result<Parameters> {
         let beta = x[wn].exp();
@@ -379,7 +388,7 @@ fn fit_hawkes_observations(
                     kind: request.kinds[c],
                     cap,
                     weights: x[c * k..(c + 1) * k].to_vec(),
-                    mark_scale: x[wn + 1 + n * n + c].exp(),
+                    mark_scale: scale_at(c, x[wn + 1 + n * n + c]),
                     marks: laws[c].clone(),
                 })
                 .collect(),
@@ -420,7 +429,8 @@ fn fit_hawkes_observations(
     // Start at beta = 1 or half the cap, whichever is smaller.
     start.push((0.5 * decay_cap).ln().min(0.0));
     start.extend(std::iter::repeat_n((0.1 / n as f64).sqrt(), n * n));
-    start.extend(quantities.iter_mut().map(|q| median(q).ln()));
+    // Start each scale at the geometric midpoint of its observed quantities.
+    start.extend(std::iter::repeat_n(0.0, n));
     let fit = minimize(&start, &request.options, |x| train_nll(&decode(x)?))?;
     let parameters = decode(&fit.parameters)?;
     let holdout_events: usize = holdout().map(|part| part.events.len() - part.training_end).sum();
