@@ -454,11 +454,13 @@ impl Recovery {
             && reason != crate::service::READ_PENDING
             && !crate::driver::budget_refused(reason)
         {
+            eprintln!("account refresh required: read step failed: {reason}");
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
         }
-        if launched.is_err() {
+        if let Err(reason) = &launched {
+            eprintln!("account refresh required: read launch failed: {reason}");
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
@@ -1486,11 +1488,13 @@ impl Refresh {
             && reason != crate::service::READ_PENDING
             && !crate::driver::budget_refused(reason)
         {
+            eprintln!("account refresh required: read step failed: {reason}");
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
         }
-        if launched.is_err() {
+        if let Err(reason) = &launched {
+            eprintln!("account refresh required: read launch failed: {reason}");
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
