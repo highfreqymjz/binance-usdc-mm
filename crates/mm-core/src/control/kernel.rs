@@ -2011,6 +2011,21 @@ impl InventoryReviewKernel {
                         .map_err(|_| "Unknown: shared service contradicts physical quantity support")?
                         .probability()?
                 }
+                // Before calibrated evidence the same-price service law still
+                // separates the queue positions: S must exceed the displayed
+                // depth ahead before the first lot of this order trades.
+                _ if let Some(channel) = row.aggregate_channel
+                    && row.fills.iter().any(|fill| fill.order == order) =>
+                {
+                    let service = ServiceTailKey::new(
+                        channel, input.orders[order].ahead_lots, service_fraction,
+                    );
+                    let physical_cap = self.quantity_laws[channel].tail(1)?.upper;
+                    structural_service_tail(&self.quantity_laws[channel], service, 1)?
+                        .clamp(0.0, physical_cap)
+                        .map_err(|_| "Unknown: structural service contradicts physical quantity support")?
+                        .probability()?
+                }
                 _ => row.fill_probability(order, &mut scratch)?,
             };
             probabilities.push((row.probability, probability));
