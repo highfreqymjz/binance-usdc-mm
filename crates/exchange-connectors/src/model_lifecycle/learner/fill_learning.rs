@@ -138,12 +138,11 @@ impl PendingLabel {
             .filter(|row| row.key == self.key)
     }
 
-    /// The point reference tail of the hazard family. An enclosure cannot
-    /// identify a multiplier: it leaves every rate consistent.
+    /// The reference tail of the hazard family at fixed queue and service
+    /// inputs, kept with its numerical enclosure.
     fn structural_fill_tail(&self) -> Option<Interval> {
         self.prediction()?.structural_fill_tails.first().copied()
-            .filter(|tail| tail.validate().is_ok() && tail.lower >= 0.0 && tail.upper <= 1.0
-                && tail.lower == tail.upper)
+            .filter(|tail| tail.validate().is_ok() && tail.lower >= 0.0 && tail.upper <= 1.0)
     }
 }
 
@@ -468,11 +467,10 @@ impl FillLearning {
             }
         }
         if let Some(tail) = label.structural_fill_tail() {
-            // Service windows trained on enclosed tails carry no information
-            // about the multiplier and would hold it unidentified for the
-            // whole evidence window.
+            // Service windows of another reference definition measure another
+            // multiplier: they do not train or publish under this one.
             for tracks in self.service_tracks.values_mut() {
-                tracks.retain(|_, window| !window.enclosed_tails());
+                tracks.retain(|_, window| window.service_reference == SERVICE_TAIL_REFERENCE);
             }
             self.service_tracks.retain(|_, tracks| !tracks.is_empty());
             if !self.service_tracks.contains_key(basis) && self.service_tracks.len() >= 4 {
@@ -1693,19 +1691,25 @@ struct CalibrationWindow {
     current: CalibrationTrack,
     #[serde(deserialize_with = "Option::deserialize")]
     next: Option<Box<CalibrationTrack>>,
+    /// Definition of the structural reference tail the window was trained
+    /// on; 0 is the enclosure over queue and service fraction (before #441).
+    #[serde(default)]
+    service_reference: u32,
 }
+
+/// 1: T0 = P(S >= A_displayed + k) at full service, with its numerical
+/// enclosure (`ServiceTailKey::reference`).
+const SERVICE_TAIL_REFERENCE: u32 = 1;
 
 impl CalibrationWindow {
     fn new(label: &PendingLabel, shared_service: bool) -> Self {
-        Self { current: CalibrationTrack::new(label, shared_service), next: None }
+        Self {
+            current: CalibrationTrack::new(label, shared_service),
+            next: None,
+            service_reference: SERVICE_TAIL_REFERENCE,
+        }
     }
 
-    fn enclosed_tails(&self) -> bool {
-        std::iter::once(&self.current).chain(self.next.as_deref()).any(|track| {
-            track.statistics.structural_hazard_buckets.values()
-                .any(|bucket| bucket.lower_probability == 0.0 && bucket.upper_probability == 1.0)
-        })
-    }
 
     fn live(&self, now_ns: u64, age_ns: u64, regime: u64) -> impl Iterator<Item = &CalibrationTrack> {
         std::iter::once(&self.current).chain(self.next.as_deref()).filter(move |track| {
