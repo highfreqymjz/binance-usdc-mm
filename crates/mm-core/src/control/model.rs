@@ -693,6 +693,10 @@ pub struct ExecutionLaw {
     /// Forward evidence qualifying service and conditional command effects.
     #[serde(deserialize_with = "required_execution_qualification")]
     pub qualification: Option<ExecutionQualification>,
+    /// Enclosure of the share of own Maker attempts the venue rejected,
+    /// pooled over geometries: the structural command law's rejection mass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_rejection: Option<Interval>,
     pub evidence: ExecutionEvidence,
 }
 
@@ -710,6 +714,7 @@ impl ExecutionLaw {
             && self.touch_shift_rates == other.touch_shift_rates
             && self.touch_shift_up_fraction == other.touch_shift_up_fraction
             && self.qualification == other.qualification
+            && self.post_rejection == other.post_rejection
             && self.fill_cells.len() == other.fill_cells.len()
             && self.fill_cells.iter().zip(&other.fill_cells)
                 .all(|(cell, other)| cell.same_calibration(other))
@@ -749,6 +754,12 @@ impl ExecutionLaw {
 
     pub fn validate(&self) -> Result<()> {
         self.service_fraction.validate()?;
+        if let Some(rejection) = self.post_rejection {
+            rejection.validate()?;
+            if rejection.lower < 0.0 || rejection.upper > 1.0 {
+                return Err("post rejection outside the unit interval".into());
+            }
+        }
         if self.service_fraction.lower < 0.0
             || self.service_fraction.upper > 1.0
         {
