@@ -754,7 +754,16 @@ fn visit_posts(
                 let shared = reference_fill_keys(context)
                     .any(|key| model.execution.shared_fill_cell(key, inputs.now_ns).is_some());
                 work.charge(search_cost.saturating_mul(kernel::ARRIVAL_BOUNDARIES_NS.len() + 1))?;
-                if shared {
+                // A private projected cell for this context fixes the
+                // quantities it covers. Otherwise the public same-price FIFO
+                // law values every legal quantity in the band.
+                work.charge(cells.len())?;
+                let projected = cells.iter().any(|cell| {
+                    let mut covered = cell.key.context;
+                    covered.quote.remaining_lots = context.quote.remaining_lots;
+                    !cell.shared_service && covered == context && inputs.now_ns < cell.valid_until_ns
+                });
+                if shared || !projected {
                     // At fixed price, quantity and minimum notional are interval
                     // constraints on exchange lots. Both endpoints certify the band.
                     if legal(first)? && legal(last)? && inputs.lot_atoms == inputs.contract.limits.units.lot {
