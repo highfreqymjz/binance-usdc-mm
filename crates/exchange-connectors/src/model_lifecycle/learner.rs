@@ -4698,7 +4698,7 @@ impl LearnerState {
         let constraints = &mut self.constraints;
         let mut failure = None;
         let mut memory_continuity_interrupted = false;
-        let mut visit = |sequence: u64, hash: [u8; 32], _pos, before: &State, event: &Event, after: &State| -> Result<()> {
+        let mut visit = |sequence: u64, hash: [u8; 32], _pos, before: &Arc<State>, event: &Event, after: &Arc<State>| -> Result<()> {
             memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
             execution.markout_window.started_ns.get_or_insert(before.clock_ns);
             let records = mm_core::learning::execution_increments(

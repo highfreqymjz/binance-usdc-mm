@@ -264,6 +264,10 @@ pub(super) struct FillLearning {
     pub(super) diagnostic_exposures_evicted: u64,
     pub(super) labels_untracked_at_capacity: u64,
     pub(super) resting_forecast_reconstruction_omissions: u64,
+    /// Recent pre-event states, kept for the model's market age: the left
+    /// limit of an arrival is the last one before its exchange time.
+    #[serde(skip)]
+    recent_states: VecDeque<std::sync::Arc<State>>,
 }
 
 /// Retained origins in (start, end], with labels available at the report watermark.
@@ -470,7 +474,7 @@ impl FillLearning {
         &mut self,
         sequence: u64,
         hash: [u8; 32],
-        before: &State,
+        before: &std::sync::Arc<State>,
         event: &Event,
         after: &State,
         environment: crate::Environment,
@@ -564,9 +568,40 @@ impl FillLearning {
                 .is_some_and(|prior| prior.generation == order.generation && order.order.filled > prior.order.filled))
             .map(|(id, _)| *id)
             .collect();
+        if let Some(model) = before.model.as_deref() {
+            let keep = model.support.maximum_market_age_ns;
+            while self.recent_states.front().is_some_and(|state| after.clock_ns.saturating_sub(state.clock_ns) > keep) {
+                self.recent_states.pop_front();
+            }
+            if self.recent_states.back().is_none_or(|state| !std::sync::Arc::ptr_eq(state, before)) {
+                self.recent_states.push_back(before.clone());
+            }
+        }
+        // The exchange time of the arrival, as a lower bound on this clock:
+        // the public print's, or the own fill's when it is reported first.
+        let private_lower = || -> Option<u64> {
+            let Event::EvidenceApplied { frame, .. } = event else { return None };
+            let clock = before.authority_sources.get("/fapi/v1/time")?;
+            frame.facts.iter().find_map(|fact| match fact {
+                Fact::Fill { order_id, trade, .. } if filled_orders.contains(order_id) => trade.execution_ms
+                    .and_then(|ms| clock.exchange_transaction_time_range(ms, frame.receive_ns))
+                    .map(|(lower, _)| lower),
+                _ => None,
+            })
+        };
+        let arrival_lower = public_trade
+            .and_then(|trade| transaction_lower(before, event, trade, environment))
+            .map(|(lower, _)| lower)
+            .or_else(private_lower);
+        // The last state the venue's clock proves preceded the execution:
+        // never a covariate the arrival itself may have caused.
+        let left_limit = arrival_lower.and_then(|lower| {
+            self.recent_states.iter().rev().find(|state| state.clock_ns <= lower).cloned()
+        });
         if !discontinuity
             && !coverage_gap
             && (public_trade.is_some() || !filled_orders.is_empty())
+            && let Some(before) = left_limit.as_deref()
             && let Some(model) = before.model.as_deref()
             && let Some(mark) = before.official_mark.as_ref()
             && before.clock_ns.saturating_sub(mark.receive_ns) <= model.support.maximum_market_age_ns

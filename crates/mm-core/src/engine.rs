@@ -8962,7 +8962,7 @@ fn installation_memory_watermark(event: &Event) -> Option<(&crate::control::mode
 struct Replay {
     /// Checkpoint sequence and chain hash.
     base: Option<(u64, [u8; 32])>,
-    state: Option<State>,
+    state: Option<Arc<State>>,
     expected: u64,
     linked: bool,
     replayed: u64,
@@ -9013,7 +9013,7 @@ impl Replay {
             return Err("checkpoint publication cut does not precede its Core WAL boundary".into());
         }
         replay.recent_cuts.push_back((base.0, state.sequence, base.1));
-        replay.state = Some(state);
+        replay.state = Some(Arc::new(state));
         Ok(replay)
     }
     fn refuse(&mut self, reason: String) -> String {
@@ -9028,7 +9028,7 @@ impl Replay {
             return Ok(());
         }
         self.validate_next(record)?;
-        let event = unwire(self.state.as_ref(), record.payload.clone()).map_err(|e| self.refuse(e))?;
+        let event = unwire(self.state.as_deref(), record.payload.clone()).map_err(|e| self.refuse(e))?;
         self.apply_decoded(record, &event, None)
     }
     fn covers(&self, sequence: u64) -> bool {
@@ -9064,7 +9064,7 @@ impl Replay {
         visit: &mut F,
     ) -> Result<()>
     where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
     {
         self.validate_next(&record)?;
         let shared;
@@ -9072,16 +9072,16 @@ impl Replay {
         let event = if let Some(cached) = cached {
             cached
         } else if let Some(cache) = decoded_events {
-            shared = cache.decode(self.state.as_ref(), &mut record, reader.frame_payload_bytes())
+            shared = cache.decode(self.state.as_deref(), &mut record, reader.frame_payload_bytes())
                 .map_err(|e| self.refuse(e))?;
             shared.as_ref()
         } else {
-            owned = unwire(self.state.as_ref(), std::mem::take(&mut record.payload))
+            owned = unwire(self.state.as_deref(), std::mem::take(&mut record.payload))
                 .map_err(|e| self.refuse(e))?;
             &owned
         };
         let before = if observes(event) { self.state.clone() } else { None };
-        self.apply_decoded(&record, event, before.as_ref())?;
+        self.apply_decoded(&record, event, before.as_deref())?;
         if let Some(before) = before.as_ref() {
             let after = self
                 .state
@@ -9107,7 +9107,7 @@ impl Replay {
         let result = (|| {
             let cuts = publication_cuts(event);
             if publication_verification(event) {
-                let known = self.state.as_ref().map(installed_publication_hashes)
+                let known = self.state.as_deref().map(installed_publication_hashes)
                     .transpose()?.unwrap_or_default();
                 let mut claimed = BTreeMap::new();
                 for cut in cuts {
@@ -9150,9 +9150,10 @@ impl Replay {
                             "core journal state version {state_version}; expected {STATE_VERSION}"
                         ));
                     }
-                    self.state = Some(State::new((**config).clone())?)
+                    self.state = Some(Arc::new(State::new((**config).clone())?))
                 }
                 (Some(state), event) => {
+                    let state = Arc::make_mut(state);
                     let projecting = state.operating_opening.is_some()
                         && state.operating_ledger.closing.is_none();
                     let owned_before = (projecting && observed_before.is_none()).then(|| state.clone());
@@ -9189,7 +9190,7 @@ impl Replay {
         }
         let state = self.state.take().ok_or("empty core journal")?;
         Ok((
-            state,
+            Arc::try_unwrap(state).unwrap_or_else(|shared| (*shared).clone()),
             ResumeOrigin {
                 checkpoint: self.base.map(|b| b.0),
                 replayed: self.replayed,
@@ -10184,7 +10185,7 @@ impl Engine {
         mut visit: F,
     ) -> Result<State>
     where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
     {
         if sequence == 0 {
             return Err("causal history cut precedes Core initialization".into());
@@ -10253,10 +10254,10 @@ impl Engine {
         visit: &mut F,
     ) -> Result<State>
     where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
     {
         let mut replay = Replay::scratch();
-        while let Some(row) = reader.next_cached(|hash| decoded_events?.lookup(replay.state.as_ref(), hash)) {
+        while let Some(row) = reader.next_cached(|hash| decoded_events?.lookup(replay.state.as_deref(), hash)) {
             let (row, cached) = row?;
             let at_cut = row.sequence == sequence;
             if at_cut && chain_hash.is_some_and(|expected| expected != reader.head().1) {
@@ -10284,7 +10285,7 @@ impl Engine {
         mut visit: F,
     ) -> Result<(State, [u8; 32])>
     where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &State, &Event, &State) -> Result<()>,
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
     {
         if through < after.0 {
             return Err("requested WAL cut precedes the supplied replay state".into());
@@ -10297,7 +10298,7 @@ impl Engine {
             return Ok((state, after.1));
         }
         let mut replay = Replay::anchored(state, after)?;
-        while let Some(row) = reader.next_cached(|hash| decoded_events.lookup(replay.state.as_ref(), hash)) {
+        while let Some(row) = reader.next_cached(|hash| decoded_events.lookup(replay.state.as_deref(), hash)) {
             let (row, cached) = row?;
             if replay.covers(row.sequence) {
                 continue;
