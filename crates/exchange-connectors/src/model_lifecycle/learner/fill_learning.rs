@@ -1748,8 +1748,9 @@ struct CalibrationWindow {
 }
 
 /// 1: T0 = P(S >= A_displayed + k) at full service, with its numerical
-/// enclosure (`ServiceTailKey::reference`).
-const SERVICE_TAIL_REFERENCE: u32 = 1;
+/// enclosure (`ServiceTailKey::reference`), over every public arrival.
+/// 2: the same tail over same-price arrivals only.
+const SERVICE_TAIL_REFERENCE: u32 = 2;
 
 impl CalibrationWindow {
     fn new(label: &PendingLabel, shared_service: bool) -> Self {
