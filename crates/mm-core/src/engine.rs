@@ -9592,12 +9592,16 @@ impl Engine {
                 // durable (`service::AsyncReads::launch`). Every later send's
                 // durable attempt, and every reconciliation, commits them
                 // first. Throttles and deadman records stay durable at once.
-                Event::ServiceAttempt(attempt) => attempt.kind.is_query(),
+                // Pings, public reads and connects, likewise: they cannot
+                // change venue state either (about 70 fsyncs a second on
+                // Tokyo were mostly these). Deadman, sweeps and listen keys
+                // stay durable at once.
+                Event::ServiceAttempt(attempt) => attempt.kind.reads_only(),
                 Event::ServiceResponse { id, .. } | Event::ServiceResult { id, .. } => self
                     .state
                     .services
                     .get(id)
-                    .is_some_and(|r| r.attempt.kind.is_query()),
+                    .is_some_and(|r| r.attempt.kind.reads_only()),
                 Event::RequestExclusiveWindows { .. } | Event::RequestObserved { .. } => true,
                 _ => false,
             }
