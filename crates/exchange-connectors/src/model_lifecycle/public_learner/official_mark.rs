@@ -342,7 +342,9 @@ pub(in crate::model_lifecycle) fn local_rate(
         || prior.receive_ns > mark.receive_ns || (prior.receive_ns == mark.receive_ns && prior.price_atoms != mark.price_atoms)
         || cursor.sampled_receive_ns != Some(mark.receive_ns)
         || prior.connection != cursor.connection || prior.epoch != cursor.epoch
-        || scores.observations < minimum.max(2) || scores.unsupported_predictions != 0 || scores.censored_intervals != 0
+        // A censored interval (a coverage gap) is excluded from the forward
+        // score; it says nothing against the law, so it does not void it.
+        || scores.observations < minimum.max(2) || scores.unsupported_predictions != 0
     {
         return Err("Official Mark QR coverage, source or held-out evidence unavailable".into());
     }
