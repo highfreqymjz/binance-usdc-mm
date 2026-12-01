@@ -1013,7 +1013,7 @@ impl OrderLearning {
     ) -> Result<OrderContinuationEvidence> {
         use mm_core::control::model::{CommandGeometry, CommandOperation};
         let now = state.clock_ns;
-        let variation = mark_variation.filter(|rate| rate.is_finite() && *rate >= 0.0)
+        let rate = mark_variation.filter(|rate| rate.is_finite() && *rate >= 0.0)
             .ok_or("structural clearance lacks an Official Mark variation rate")?;
         let (lattice, gross) = state.funded_continuation_domain(now, model.support.maximum_inventory_lots)?;
         let contract = &state.config.contract;
@@ -1032,7 +1032,13 @@ impl OrderLearning {
             .min(funding.first_excluded_earliest_ns.saturating_sub(1));
         let maximum_duration = last.checked_sub(end).filter(|duration| *duration > 0)
             .ok_or("structural clearance has no disposal window before the next excluded Funding")?;
-        let maximum_requests = mandate.request_rate_limit * (last.saturating_sub(now)) as f64 / 1e9;
+        let path_seconds = (last.saturating_sub(now)) as f64 / 1e9;
+        let maximum_requests = mandate.request_rate_limit * path_seconds;
+        // whole_path_bounds takes the path's accumulated Mark variation
+        // (ticks², as the history path sums it), not a rate: integrate the
+        // local rate over the whole path to disposal. The local rate is an
+        // estimate, not a pathwise bound.
+        let variation = rate * path_seconds;
         let capacity = i64::from(gross) - inventory_lots.abs();
         if capacity <= 0 {
             return Err("structural clearance has no funded order capacity".into());
