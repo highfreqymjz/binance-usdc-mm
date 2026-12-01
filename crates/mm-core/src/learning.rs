@@ -36,6 +36,7 @@ pub struct PendingMarkout {
     remaining_bbo: Vec<u64>,
 }
 
+#[derive(Clone)]
 pub struct MarkoutSchedule {
     official_ns: u64,
     bbo_ns: u64,

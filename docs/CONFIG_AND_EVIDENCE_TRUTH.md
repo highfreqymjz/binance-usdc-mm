@@ -13,7 +13,7 @@
 
 账户政策为单向、逐仓、5×、关闭自动追加保证金，启动时与实际账户核对。余额变化直接更新合法价量域；授权上限与损失限额继续生效。配置不要求固定档数、订单金额、TTL、持仓时间、价差、成交概率或 Hawkes 强度。
 
-真实公共行情用于外部预测；自身尝试、确认、成交与终态按实际订单生命周期进入执行律。学习进程持久保存统计、水位和待成熟标签。证据缺口保留 Unknown，重新收集实时观测。启用模型生命周期时必须同时配置 `public_learning` 和 `model_lifecycle.learner_directory`；两个 Learner 工作器在同一进程读取同一份已提交 Core WAL。公共 Learner 的现任候选和控制 Learner 的发布见[参数来源](PARAMETER_PROVENANCE.md)及[运行手册](OPERATIONS.md)。
+真实公共行情用于外部预测；自身尝试、确认、成交与终态按实际订单生命周期进入执行律。学习统计随 Core 检查点在同一切面持久保存。证据缺口保留 Unknown，重新收集实时观测。启用模型生命周期时必须同时配置 `public_learning`；Trader 在进程内观察每条已提交记录学习，后台线程求解并交回结果。公共现任候选和控制结果见[参数来源](PARAMETER_PROVENANCE.md)及[运行手册](OPERATIONS.md)。
 
 资本来源必须通过 `capital_authorization` 明确选择 `account_equity` 或 `dedicated_amount`。前者按每次核账的账户权益和可用保证金动态定域，后者继续执行单独授权的资本上限。两者都受保护权益、最大损失、费用、未决命令和交易规则约束。授权可省略 `max_absolute_quantity_atoms`；显式净仓上限进入候选数量上界与可达库存。省略 `max_gross_quantity_atoms` 时从账户资源推导总敞口，显式正整数保留额外总量上限，显式 null 关闭新增风险。历史公共实例 没有账户事实和官方费率：Trader 因缺少可用费率记录决策拒绝；缺失依赖不自动补默认值，历史账户观察 才能验证完整决策链。
 

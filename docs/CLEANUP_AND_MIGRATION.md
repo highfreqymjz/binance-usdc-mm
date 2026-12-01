@@ -57,7 +57,7 @@ Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型�
 
 连接器（`exchange-connectors`）：`session.rs` 把事实送入 Core 并在触发点调用 `Engine::decide`；`daemon.rs` 主循环、生命周期 tick、决策日志与状态发布；`model_lifecycle.rs` 读取 Learner 发布并安装；`model_lifecycle/learner.rs` 控制 Learner；`model_lifecycle/public_learner.rs` 公共 Learner；`learning_window.rs` 公共收据准入；`operating_report.rs` 只读经营期报告；`driver.rs`、`auto_recovery.rs`、`watchdog.rs` 执行、核账与保护。
 
-部署（`deploy/`）：`mm-mkconfig.py` 只接受 `--live-policy` 并核验当前账户事实；`mm-report.py` 汇总运行目录；`mm-real-run` 要求 `model_lifecycle.learner_directory` 与经营或识别授权；`mm-release-manifest.py` 只接受 `mm-real-adaptive-authorization-v1` 并核对授权终点在启动许可内。Shadow 配置生成、部署观察脚本与 Shadow systemd 单元已删除。当前配置必填 execution，私有账户流随实盘启动。Real 和 watchdog 共用当前授权格式校验，watchdog 允许授权过期后继续保护已有敞口。目标机切换须先完成当前格式授权及未结义务交接。
+部署（`deploy/`）：`mm-mkconfig.py` 只接受 `--live-policy` 并核验当前账户事实；`mm-report.py` 汇总运行目录；`mm-real-run` 要求 `model_lifecycle` 与经营或识别授权；独立 Learner 进程、`mm-learner@` 单元、留存协议与跨进程发布已删除（#485 包 D）；`mm-release-manifest.py` 只接受 `mm-real-adaptive-authorization-v1` 并核对授权终点在启动许可内。Shadow 配置生成、部署观察脚本与 Shadow systemd 单元已删除。当前配置必填 execution，私有账户流随实盘启动。Real 和 watchdog 共用当前授权格式校验，watchdog 允许授权过期后继续保护已有敞口。目标机切换须先完成当前格式授权及未结义务交接。
 
 ## 持久格式切换
 

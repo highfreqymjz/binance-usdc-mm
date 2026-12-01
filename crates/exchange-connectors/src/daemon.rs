@@ -21,40 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Resolve existing path components before comparing independently written
-/// learner directories. The final directories need not exist at validation.
-fn resolved_state_path(path: &Path) -> Result<PathBuf> {
-    use std::path::Component;
-
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().map_err(|error| error.to_string())?.join(path)
-    };
-    let mut resolved = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::RootDir => resolved.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => { resolved.pop(); }
-            Component::Normal(name) => {
-                resolved.push(name);
-                match std::fs::canonicalize(&resolved) {
-                    Ok(path) => resolved = path,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if std::fs::symlink_metadata(&resolved).is_ok() {
-                            return Err(format!("state path has an unresolved symlink: {}", resolved.display()));
-                        }
-                    }
-                    Err(error) => return Err(format!("state path {}: {error}", resolved.display())),
-                }
-            }
-            Component::Prefix(_) => return Err("unsupported state path prefix".into()),
-        }
-    }
-    Ok(resolved)
-}
-
 /// Decision notes of this turn into the run log: every record and every
 /// refusal, with the chosen candidate's score and the review it is held to.
 fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session) {
@@ -119,17 +85,17 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session) {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
-    /// The independent Learner builds releases from committed real evidence.
+    /// The Trader learns from its committed records and installs the
+    /// releases of its background solver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_lifecycle: Option<crate::model_lifecycle::Policy>,
-    /// Public market learning by the independent learner process
-    /// (`learner`): it reads this instance's committed Core WAL and
-    /// keeps a market model candidate. It needs and grants no economic
-    /// scope and installs no model independently of `model_lifecycle`,
-    /// whose own learner covers the same evidence.
+    /// Public market learning inside the Trader: the committed public
+    /// records keep a market model candidate. It needs and grants no
+    /// economic scope and installs no model independently of
+    /// `model_lifecycle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
     #[serde(default = "default_wal_bytes")]
@@ -882,25 +848,12 @@ impl ConfigFile {
         }
         if let Some(public) = &self.public_learning {
             public.validate()?;
-            let public_directory = resolved_state_path(&public.directory)?;
-            if public_directory == resolved_state_path(&state_dir(self))? {
-                return Err("public learner directory must not be the instance directory itself".into());
-            }
-            if let Some(lifecycle) = &self.model_lifecycle {
-                let model_directory = lifecycle.directory.clone()
-                    .unwrap_or_else(|| state_dir(self).join("model"));
-                if public_directory == resolved_state_path(&lifecycle.learner_directory)?
-                    || public_directory == resolved_state_path(&model_directory)?
-                {
-                    return Err("public learner directory must be separate from lifecycle state".into());
-                }
-            }
         }
         if let Some(policy) = &self.model_lifecycle {
             policy.validate()?;
             self.public_learning
                 .as_ref()
-                .ok_or("model lifecycle requires the public Learner publication")?;
+                .ok_or("model lifecycle requires the public learning policy")?;
             if self.core.mandate.expires_ns.is_none() {
                 return Err("model lifecycle requires a finite Core authorization end".into());
             }
@@ -911,7 +864,7 @@ impl ConfigFile {
         self.core.contract.validate_safe_exit()?;
         deadman_request_load(&self.core)?;
         if !execution.emergency_only && self.model_lifecycle.is_none() {
-            return Err("execution that may quote requires the economic Learner model lifecycle".into());
+            return Err("execution that may quote requires the economic model lifecycle".into());
         }
         validate_execution_freshness(
             execution,
@@ -1142,16 +1095,20 @@ pub(crate) fn run_stoppable(
             config.maximum_record_bytes,
         )?
     };
-    let learner_reads_wal = config.public_learning.is_some();
-    if learner_reads_wal {
-        engine.allow_journal_reader_group()?;
-    }
     engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
     engine.set_checkpoint_policy(CheckpointConfig::default().policy())?;
     engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
     config.binding.bind_engine(&mut engine)?;
     let group = GroupCommitConfig::default().bounds();
     engine.set_group_commit(group)?;
+    // Learning observes every record from here on; the statistics are first
+    // formed through the head just committed.
+    // An emergency takeover never waits on a statistics rebuild.
+    let learning = if config.model_lifecycle.is_some() && !execution.emergency_only {
+        Some(crate::model_lifecycle::host::Host::start(Arc::new(config.clone()), &mut engine)?)
+    } else {
+        None
+    };
     let last_stop = engine.state().previous_service_stop.clone();
     // The run report is only written at exit; a repair must be visible now.
     for tail in &repaired_tails {
@@ -1169,6 +1126,7 @@ pub(crate) fn run_stoppable(
             policy.clone(),
             &config.binding,
             &state_dir(&config),
+            learning,
         )?;
         lifecycle.restore(&engine, &mut session)?;
         Some(lifecycle)
@@ -1186,7 +1144,7 @@ pub(crate) fn run_stoppable(
             model.sha256()?
         ),
         (None, Some(_)) => {
-            "ModelWarming: the model lifecycle installs the Learner's publication".to_string()
+            "ModelWarming: the model lifecycle installs the learning host's release".to_string()
         }
         (None, None) => "ModelUnavailable: no model lifecycle configured".to_string(),
     };
@@ -1236,19 +1194,13 @@ pub(crate) fn run_stoppable(
     // process or its control socket.
     let status_path = state_dir(&config).join("status.json");
     let mut status_written: Option<Instant> = None;
-    let mut published_core_cut = if learner_reads_wal {
-        engine.commit_pending()?;
-        Some(crate::model_lifecycle::CoreWatermark::publish(&state_dir(&config), &engine)?)
-    } else {
-        None
-    };
     // The checkpoint being encoded and written off the single writer: its
     // result, when it began, and the writer's own time spent beginning it.
     let mut checkpoint_job: Option<(
-        std::sync::mpsc::Receiver<Result<mm_core::engine::CheckpointFile>>,
+        std::sync::mpsc::Receiver<(Result<mm_core::engine::CheckpointFile>, Option<Result<()>>)>,
         Instant,
         std::time::Duration,
-        Option<std::fs::File>,
+        Option<std::sync::MutexGuard<'static, ()>>,
     )> = None;
     if let Some(origin) = &resumed_from {
         for reason in &origin.rejected {
@@ -1432,7 +1384,6 @@ pub(crate) fn run_stoppable(
     let mut records = 0u64;
     let mut maximum_ingress_lag_ns = 0u64;
     let mut last_ingress_lag_ns = None;
-    let mut core_cut_published = Instant::now();
     let mut failures = 0u64;
     let mut shutdown_deadline = None;
     let mut clean_shutdown = false;
@@ -1729,19 +1680,13 @@ pub(crate) fn run_stoppable(
                         break;
                     }
                     if !checkpoint_contended {
-                        match crate::model_lifecycle::try_background_work(&config.core_wal) {
-                            Ok(Some(slot)) => {
+                        match crate::model_lifecycle::try_background_work() {
+                            Some(slot) => {
                                 checkpoint_slot = Some(slot);
                                 checkpoint_cut = true;
                                 break;
                             }
-                            Ok(None) => checkpoint_contended = true,
-                            Err(reason) => {
-                                runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                    .wal_seq(engine.wal_sequence()).detail(&reason));
-                                checkpoint_cut = true;
-                                break;
-                            }
+                            None => checkpoint_contended = true,
                         }
                     }
                 }
@@ -2092,6 +2037,21 @@ pub(crate) fn run_stoppable(
                 // their own thread.
                 let begun = engine.checkpoint_begin();
                 let spawned = begun.and_then(|work| {
+                    // The learning statistics at the same cut, written after
+                    // the Core checkpoint they resume from.
+                    let learning = lifecycle.as_ref()
+                        .map(|lifecycle| lifecycle.learning_checkpoint(work.cut()))
+                        .transpose()
+                        .map(Option::flatten);
+                    let learning = match learning {
+                        Ok(learning) => learning,
+                        Err(reason) => {
+                            runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                                .wal_seq(engine.wal_sequence())
+                                .detail(&format!("learning statistics: {reason}")));
+                            None
+                        }
+                    };
                     let (sender, receiver) = std::sync::mpsc::channel();
                     std::thread::Builder::new()
                         .name("core-checkpoint".into())
@@ -2100,7 +2060,9 @@ pub(crate) fn run_stoppable(
                             // lower the whole Trader process with setpriority.
                             #[cfg(target_os = "linux")]
                             crate::model_lifecycle::lower_priority();
-                            let _ = sender.send(work.write());
+                            let written = work.write();
+                            let learned = written.is_ok().then(|| learning.map(|learning| learning.write())).flatten();
+                            let _ = sender.send((written, learned));
                         })
                         .map(|_| receiver)
                         .map_err(|e| format!("checkpoint thread: {e}"))
@@ -2125,7 +2087,14 @@ pub(crate) fn run_stoppable(
             } else {
                 checkpoint_job.as_ref().and_then(|(receiver, _, _, _)| {
                     match receiver.try_recv() {
-                        Ok(result) => Some(result),
+                        Ok((result, learned)) => {
+                            if let Some(Err(reason)) = learned {
+                                runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
+                                    .wal_seq(engine.wal_sequence())
+                                    .detail(&format!("learning statistics checkpoint: {reason}")));
+                            }
+                            Some(result)
+                        }
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             Some(Err("checkpoint thread ended without a result".into()))
@@ -2141,38 +2110,16 @@ pub(crate) fn run_stoppable(
                 && let Some((_, started, begin, _slot)) = checkpoint_job.take()
             {
                 let finishing = Instant::now();
-                let mut watermarks = None;
                 let finished = match result {
                     Ok(file) => {
-                        let retention = crate::model_lifecycle::learner::try_lock_retention(&config);
-                        let limits = match &retention {
-                            Ok(_) => crate::model_lifecycle::learner::retention_watermarks(
-                                &config,
-                                engine.committed_watermark().0,
-                            ),
-                            Err(reason) => Err(reason.clone()),
-                        };
-                        let limit = match limits {
-                            Ok(cuts) => {
-                                let limit = cuts.limit();
-                                watermarks = Some(cuts);
-                                limit
-                            }
-                            Err(reason) => {
-                                runlog.emit(Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                    .wal_seq(engine.wal_sequence())
-                                    .detail(&format!("keeping Core WAL for learner: {reason}")));
-                                0
-                            }
-                        };
-                        // Reclaimed segments and other writers on the disk
-                        // move the budget: refit it to the space now free.
-                        let result = engine.checkpoint_finish_through(file, limit).and_then(|report| {
+                        // Learning resumes from the newest checkpoint; no
+                        // other reader holds the WAL behind it. Reclaimed
+                        // segments and other writers on the disk move the
+                        // budget: refit it to the space now free.
+                        engine.checkpoint_finish_through(file, u64::MAX).and_then(|report| {
                             engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
                             Ok(report)
-                        });
-                        drop(retention);
-                        result
+                        })
                     }
                     Err(reason) => {
                         let _ = engine.checkpoint_failed();
@@ -2199,27 +2146,8 @@ pub(crate) fn run_stoppable(
                                 u64::try_from((begin + finishing.elapsed()).as_micros())
                                     .unwrap_or(u64::MAX),
                             );
-                        if let Some(lifecycle) = &lifecycle {
-                            match lifecycle.reclaim_copies(engine.state()) {
-                                Ok(removed) => checkpoint = checkpoint.value("model_control_copies_removed", removed),
-                                Err(reason) => runlog.emit(
-                                    Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                        .detail(&format!("model/control copy retention: {reason}")),
-                                ),
-                            }
-                        }
                         if let Some(limit) = report.reclaim_through {
                             checkpoint = checkpoint.value("reclaim_through", limit);
-                        }
-                        if let Some(cuts) = watermarks {
-                            for (name, cut) in [
-                                ("public_learner_through", cuts.public_learner),
-                                ("control_learner_through", cuts.control_learner),
-                            ] {
-                                if let Some(cut) = cut {
-                                    checkpoint = checkpoint.value(name, cut);
-                                }
-                            }
                         }
                         runlog.emit(checkpoint);
                         log_removed_temporaries(&runlog, &report.removed_temporaries);
@@ -2312,8 +2240,8 @@ pub(crate) fn run_stoppable(
                     quiet = Some(ceiling);
                 }
             }
-            // Let the Learner's result use the committed cut before this
-            // turn's timer can add derived health or no-message evidence.
+            // Install the learning host's release before this turn's timer
+            // can add derived health or no-message evidence.
             // Protection and account gating remain on the writer.
             if !admission_flushing && serving && let Some(lifecycle) = &mut lifecycle {
                 let at = quiet.unwrap_or(engine.state().clock_ns);
@@ -2412,22 +2340,6 @@ pub(crate) fn run_stoppable(
                 status_written = Some(Instant::now());
                 let _ = write_status(&status_path, engine.state());
             }
-            if learner_reads_wal && !admission_flushing
-                && core_cut_published.elapsed() >= Duration::from_secs(1)
-            {
-                core_cut_published = Instant::now();
-                let (sequence, _) = engine.committed_watermark();
-                if published_core_cut.as_ref().is_none_or(|cut| sequence > cut.sequence) {
-                    match crate::model_lifecycle::CoreWatermark::publish(&state_dir(&config), &engine) {
-                        Ok(cut) => published_core_cut = Some(cut),
-                        Err(reason) => runlog.emit(
-                            Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                .wal_seq(engine.wal_sequence())
-                                .detail(&format!("committed Core watermark: {reason}")),
-                        ),
-                    }
-                }
-            }
             if let Some(driver) = &mut driver {
                 if driver.unsent_dispatch() {
                     driver.revalidate_pending(&mut engine, &session)?;
@@ -2488,9 +2400,6 @@ pub(crate) fn run_stoppable(
         result?;
         committed?;
         engine.apply(Event::ServiceStopped { clean: clean_shutdown })?;
-        if learner_reads_wal {
-            crate::model_lifecycle::CoreWatermark::publish(&state_dir(&config), &engine)?;
-        }
         Ok(Report {
             environment: config.binding.environment,
             deployment: config.binding.deployment.clone(),

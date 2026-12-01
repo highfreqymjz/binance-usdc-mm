@@ -12,14 +12,14 @@ use mm_core::control::{
 };
 use mm_core::facts::OfficialMark;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 pub(super) struct OrderLearning {
     open: Option<Clearance>,
     recent: VecDeque<Clearance>,
     evicted_ns: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Clearance {
     origin_sequence: Option<u64>,
@@ -54,7 +54,7 @@ struct Clearance {
 
 /// One predictable sampling cut per clearance, taken before its subsequent
 /// fills. An outstanding result and an accepted resting order have different laws.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct RestingCut {
     order_total_lots: i64,
     quote: CommandQuote,
@@ -69,7 +69,7 @@ struct RestingCut {
     cleared_profit_18: Option<i128>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct JointRestingOrderCut {
     id: u64,
     generation: u64,
@@ -81,7 +81,7 @@ struct JointRestingOrderCut {
     age_ns: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct JointRestingCut {
     orders: Vec<JointRestingOrderCut>,
     spread: i64,

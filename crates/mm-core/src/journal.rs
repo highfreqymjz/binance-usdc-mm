@@ -949,7 +949,6 @@ impl Default for GroupCommit {
 pub struct Journal {
     file: Option<Box<dyn DurableWrite>>,
     flush: Option<FlushInFlight>,
-    reader_group: bool,
     /// Logical chain head, including pending (not yet durable) records.
     next: u64,
     hash: [u8; 32],
@@ -1050,7 +1049,6 @@ impl Journal {
         Self {
             file: Some(file),
             flush: None,
-            reader_group: false,
             next,
             hash,
             max_record,
@@ -1165,27 +1163,6 @@ impl Journal {
             offset: self.active_bytes,
             frame_start: Some(frame_start),
         })
-    }
-    /// Share only this writer's retained log with the instance's reader group.
-    /// Open each ordinary segment itself before changing its mode.
-    #[cfg(unix)]
-    pub fn allow_reader_group(&mut self) -> Result<()> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        for (_, path) in segments(&self.path)? {
-            let segment = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)
-                .map_err(err)?;
-            if !segment.metadata().map_err(err)?.is_file() {
-                return Err("journal segment is not regular".into());
-            }
-            segment
-                .set_permissions(std::fs::Permissions::from_mode(0o640))
-                .map_err(err)?;
-        }
-        self.reader_group = true;
-        Ok(())
     }
     /// Bytes this writer has staged; reclamation does not reduce it.
     pub fn appended_bytes(&self) -> u64 {
@@ -1332,12 +1309,6 @@ impl Journal {
             options.mode(0o600);
         }
         let mut file = options.open(&temporary).map_err(err)?;
-        #[cfg(unix)]
-        if self.reader_group {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o640))
-                .map_err(err)?;
-        }
         file.write_all(&header).map_err(err)?;
         file.sync_all().map_err(err)?;
         std::fs::rename(&temporary, &path).map_err(err)?;
@@ -1735,20 +1706,6 @@ impl Journal {
     }
     pub fn reader(path: &Path, max_record: usize) -> Result<RecordReader> {
         Self::reader_with_policy(path, max_record, TailPolicy::Strict)
-    }
-    /// Begin at the retained suffix so verification never crosses a reclaimed gap.
-    pub(crate) fn retained_suffix_reader(path: &Path, max_record: usize) -> Result<RecordReader> {
-        check_capacity(max_record)?;
-        let mut files = segments(path)?;
-        if files.get(1).is_some_and(|(index, _)| *index > 1) {
-            files.remove(0);
-        }
-        Ok(RecordReader {
-            scan: Scan::open_segments(files, max_record, false)?,
-            policy: TailPolicy::Strict,
-            torn: None,
-            done: false,
-        })
     }
     /// Read the contiguous range named by the writer. The writer must protect
     /// that range against reclamation until the reader closes it.

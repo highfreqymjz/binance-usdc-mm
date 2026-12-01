@@ -8,8 +8,6 @@ use mm_core::control::model::MarketLaw;
 
 const COORDINATES: usize = 5;
 const RESPONSES: usize = 3;
-pub(super) const CHECKPOINT: &str = "official-mark-v3.json.gz";
-pub(super) const CHECKPOINT_PREFIX: &str = "official-mark-v";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,11 +256,10 @@ impl FrozenMoments {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Learning {
-    /// Committed cut enclosing all accumulated statistics. Saved before the
-    /// public learner checkpoint so recovery can skip already consumed rows.
+pub(in crate::model_lifecycle) struct Learning {
+    /// Committed cut enclosing all accumulated statistics: the checkpoint
+    /// or solve snapshot cut; recovery skips rows already consumed.
     through: Option<CoreWatermark>,
-    bookmark: Option<ReadPosition>,
     last_observation_sequence: Option<u64>,
     previous: Option<Observation>,
     market_basis_sha256: Option<String>,
@@ -318,15 +315,12 @@ pub(super) struct Status<'a> {
     qualification: &'static str,
 }
 
-/// Local renewal-reward estimate at a committed discrete receipt cut.
-pub(in crate::model_lifecycle) fn local_rate(
-    config: &ConfigFile, policy: &PublicLearning, state: &State, market: &MarketLaw,
-    through: &mm_core::control::model::Watermark,
-) -> Result<(Interval, String)> {
-    let _retention = learner::try_read_retention(&policy.directory)?;
-    let identity = checkpoint_identity(policy, &config.binding)?;
-    let estimates = Learning::restore(&policy.directory, &identity, None)?;
-    estimates.authenticate(config)?;
+impl Learning {
+    /// Local renewal-reward estimate at a committed discrete receipt cut.
+    pub(in crate::model_lifecycle) fn local_rate(
+        &self, state: &State, market: &MarketLaw, through: &mm_core::control::model::Watermark,
+    ) -> Result<(Interval, String)> {
+    let estimates = self;
     let cut = estimates.through.as_ref().ok_or("Official Mark has no committed QR evidence")?;
     let scored = mm_core::control::model::Watermark { sequence: cut.sequence, chain_sha256: cut.chain_hash.clone() };
     let law = estimates.frozen.as_ref().ok_or("Official Mark lacks a frozen QR law")?;
@@ -357,6 +351,7 @@ pub(in crate::model_lifecycle) fn local_rate(
     let rate = Interval::point(prediction[2]).div_positive(Interval::point(prediction[0]))?;
     Ok((rate, fingerprint(&("local-mark-qr-renewal-v1", scored, law, prior, through,
         &market.parameters_sha256, current_coordinates, mark, rate))?))
+}
 }
 
 impl Learning {
@@ -424,52 +419,23 @@ impl Learning {
         }
     }
 
-    pub(super) fn restore(directory: &Path, checkpoint: &str, public_cut: Option<CoreWatermark>) -> Result<Self> {
-        let current: Self = evidence_checkpoint::read_state(directory, CHECKPOINT, checkpoint, CHECKPOINT_PREFIX)?
-            .unwrap_or_default();
-        if public_cut.as_ref().is_some_and(|public| current.through.as_ref().is_none_or(|cut|
-            cut.sequence < public.sequence
-                || (cut.sequence == public.sequence && cut.chain_hash != public.chain_hash)))
-            || current.through.is_some() != current.bookmark.is_some()
-        {
-            return Err("Official-Mark checkpoint does not cover the public learner checkpoint".into());
-        }
-        current.validate()?;
-        current.validate_committed_cut()?;
-        Ok(current)
-    }
-
-    pub(super) fn authenticate(&self, config: &ConfigFile) -> Result<()> {
-        if let (Some(cut), Some(bookmark)) = (&self.through, self.bookmark) {
-            let hash = mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid Official-Mark chain hash")?;
-            mm_core::journal::Journal::reader_after_position(
-                &config.core_wal, config.maximum_record_bytes, bookmark, (cut.sequence, hash),
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn save(&mut self, directory: &Path, checkpoint: &str,
-        cut: CoreWatermark, bookmark: ReadPosition) -> Result<()>
-    {
-        if self.through.as_ref().is_some_and(|prior| prior.sequence > cut.sequence) {
-            // The public checkpoint is still catching up after a partial commit.
-            return Ok(());
-        }
+    /// The statistics as committed at a Core cut: a copy bound to that cut,
+    /// validated, for a checkpoint or a solve snapshot.
+    pub(in crate::model_lifecycle) fn committed_at(&self, cut: CoreWatermark) -> Result<Self> {
         let mut committed = self.clone();
         committed.through = Some(cut);
-        committed.bookmark = Some(bookmark);
         committed.validate()?;
         committed.validate_committed_cut()?;
-        evidence_checkpoint::publish_state(directory, CHECKPOINT, checkpoint, &committed)?;
-        evidence_checkpoint::remove_stale_artifacts(
-            directory,
-            CHECKPOINT_PREFIX,
-            ".json.gz",
-            CHECKPOINT,
-        )?;
-        *self = committed;
-        Ok(())
+        Ok(committed)
+    }
+
+    /// Restored statistics must be bound to the cut they resume at.
+    pub(super) fn check_restored(&self, sequence: u64) -> Result<()> {
+        if self.through.as_ref().is_some_and(|cut| cut.sequence != sequence) {
+            return Err("Official-Mark statistics belong to another checkpoint cut".into());
+        }
+        self.validate()?;
+        self.validate_committed_cut()
     }
 
     pub(super) fn consume(&mut self, batch: &LearningReceipt<'_>,
@@ -606,8 +572,7 @@ impl Learning {
 
     fn validate(&self) -> Result<()> {
         let valid_hash = |value: &str| mm_core::journal::parse_hex(value).is_some();
-        if self.through.is_some() != self.bookmark.is_some()
-            || self.through.as_ref().is_some_and(|cut| !valid_hash(&cut.chain_hash))
+        if self.through.as_ref().is_some_and(|cut| !valid_hash(&cut.chain_hash))
             || self.market_basis_sha256.iter().chain(self.conditioning_history_sha256.iter())
                 .chain(self.completed_laws_sha256.iter()).any(|value| !valid_hash(value))
             || self.market_basis_sha256.is_some() != self.conditioning_history_sha256.is_some()

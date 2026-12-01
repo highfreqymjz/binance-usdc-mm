@@ -13,8 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
-const OBSERVATION_INTERVAL: Duration = Duration::from_millis(250);
+pub(super) const OBSERVATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 #[cfg(target_os = "linux")]
 const MAXIMUM_OBSERVATION_AGE_MS: u64 = 1_000;
 

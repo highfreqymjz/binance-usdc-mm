@@ -1,11 +1,12 @@
 //! The Trader's model lifecycle (final design §10, §11): install the model
-//! and the control snapshot the independent control Learner publishes,
-//! retire a faulted epoch after its obligations settle, re-form the market
-//! memory when coverage returns, and report the phase. The Trader evaluates
+//! and the control snapshot the in-process learning host releases, retire a
+//! faulted epoch after its obligations settle, re-form the market memory
+//! when coverage returns, and report the phase. The Trader evaluates
 //! actions against the installed local continuation bound.
 pub mod learner;
 pub mod public_learner;
 mod evidence_checkpoint;
+pub(crate) mod host;
 pub(crate) mod resource_pressure;
 
 use crate::{
@@ -18,7 +19,7 @@ use mm_core::engine::{Engine, Event, State};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,25 +27,6 @@ use std::{
 pub struct CoreWatermark {
     pub sequence: u64,
     pub chain_hash: String,
-}
-
-impl CoreWatermark {
-    pub(crate) fn publish(directory: &Path, engine: &Engine) -> Result<Self> {
-        let (sequence, chain_hash) = engine.committed_watermark();
-        let cut = Self { sequence, chain_hash };
-        learner::publish_control(&directory.join("core-committed.json"), &cut, 256)?;
-        Ok(cut)
-    }
-
-    fn read(config: &crate::daemon::ConfigFile) -> Result<Option<Self>> {
-        let cut = learner::read::<Self>(&crate::daemon::state_dir(config).join("core-committed.json"))?;
-        if cut.as_ref().is_some_and(|cut| {
-            cut.sequence == 0 || mm_core::journal::parse_hex(&cut.chain_hash).is_none()
-        }) {
-            return Err("invalid committed Core WAL watermark".into());
-        }
-        Ok(cut)
-    }
 }
 
 /// Protection while the model cannot decide.
@@ -58,21 +40,11 @@ pub struct ModelRecovery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
-    /// State directory of the independent control Learner for this instance.
-    pub learner_directory: PathBuf,
-    /// Where installed models and snapshots are copied for audit. Default:
-    /// `model/` next to the core WAL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ModelRecovery>,
-
 }
 impl Policy {
     pub fn validate(&self) -> Result<()> {
-        if !self.learner_directory.is_absolute() {
-            return Err("model lifecycle requires an absolute Learner state directory".into());
-        }
         if self.recovery.as_ref().is_some_and(|r| r.cancel_ttl_ns == 0) {
             return Err("model recovery cancel lifetime must be positive".into());
         }
@@ -123,6 +95,7 @@ pub struct Status {
     pub publication_lag_records: Option<u64>,
     pub installation_cut_refusals: u64,
     pub installation_history_refusals: u64,
+    pub learning: Option<host::LearningStatus>,
 }
 
 /// One lifecycle transition, for the run log.
@@ -134,12 +107,11 @@ pub struct Note {
 
 pub struct Lifecycle {
     policy: Policy,
-    directory: PathBuf,
     status: Status,
     writer: StatusWriter,
     contract_sha256: String,
     adapter_binding: String,
-    publications: learner::PublicationReader,
+    learning: Option<host::Host>,
     observed_ns: u64,
 }
 
@@ -201,61 +173,45 @@ fn sync_directory(directory: &Path) -> Result<()> {
         .map_err(|e| format!("{}: {e}", directory.display()))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn lower_priority() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 19);
     }
 }
 
-/// One routine background job per WAL directory, across Trader and Learner.
-/// Opening the stable directory for each attempt gives independent flock
-/// handles and works with the Learner's read-only mount.
-pub(crate) fn try_background_work(wal: &Path) -> Result<Option<std::fs::File>> {
+/// The in-process arbiter of routine background work (final design §1):
+/// one job at a time among the background solver and routine checkpoints,
+/// and none while the host reports resource pressure. The event thread
+/// never waits on it.
+static BACKGROUND_WORK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn try_background_work() -> Option<MutexGuard<'static, ()>> {
     if resource_pressure::routine_work_should_wait() {
-        return Ok(None);
+        return None;
     }
-    let directory = wal.parent().filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let slot = std::fs::File::open(directory)
-        .map_err(|error| format!("background work directory {}: {error}", directory.display()))?;
-    match slot.try_lock() {
-        Ok(()) => Ok(Some(slot)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(error)) => Err(format!("background work lock: {error}")),
+    match BACKGROUND_WORK.try_lock() {
+        Ok(slot) => Some(slot),
+        Err(TryLockError::Poisoned(slot)) => Some(slot.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
     }
 }
 
-#[cfg(test)]
-#[test]
-fn background_work_is_exclusive_for_independent_directory_handles() -> Result<()> {
-    let directory = std::env::temp_dir().join(format!("mm-background-work-{}", std::process::id()));
-    std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
-    let result = (|| {
-        let wal = directory.join("core.wal");
-        let held = try_background_work(&wal)?.ok_or("first background lock is busy")?;
-        assert!(try_background_work(&wal)?.is_none());
-        drop(held);
-        assert!(try_background_work(&wal)?.is_some());
-        Ok(())
-    })();
-    let removed = std::fs::remove_dir(&directory).map_err(|error| error.to_string());
-    result.and(removed)
+/// The background thread waits its turn; the event thread never calls this.
+pub(crate) fn wait_for_background_work() -> MutexGuard<'static, ()> {
+    while resource_pressure::routine_work_should_wait() {
+        std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
+    }
+    BACKGROUND_WORK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
-static LEARNER_DECODED_EVENTS: std::sync::LazyLock<mm_core::engine::DecodedWalEvents> =
-    std::sync::LazyLock::new(mm_core::engine::DecodedWalEvents::default);
 
 impl Lifecycle {
-    pub fn start(policy: Policy, binding: &Binding, state_dir: &Path) -> Result<Self> {
+    /// `learning`: the in-process learning host, attached to the engine
+    /// before any record of this run was applied.
+    pub(crate) fn start(policy: Policy, binding: &Binding, state_dir: &Path, learning: Option<host::Host>) -> Result<Self> {
         policy.validate()?;
-        let directory = policy
-            .directory
-            .clone()
-            .unwrap_or_else(|| state_dir.join("model"));
-        std::fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
         Ok(Self {
             policy,
-            directory,
             status: Status {
                 phase: Phase::Bootstrapping,
                 epoch: 0,
@@ -281,11 +237,12 @@ impl Lifecycle {
                 publication_lag_records: None,
                 installation_cut_refusals: 0,
                 installation_history_refusals: 0,
+                learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
             contract_sha256: mm_core::joint::controller::fingerprint(&binding.contract)?,
             adapter_binding: binding.adapter_fingerprint()?,
-            publications: learner::PublicationReader::default(),
+            learning,
             observed_ns: 0,
         })
     }
@@ -423,15 +380,23 @@ impl Lifecycle {
         {
             engine.apply(Event::PublicHistoryOrigin { now_ns })?;
         }
-        // The Learner's publication.
-        match self.publications.read(&self.policy.learner_directory) {
+        // The learning host's release.
+        let release = match self.learning.as_mut() {
+            Some(learning) => {
+                let release = learning.tick(engine);
+                self.status.learning = Some(learning.status().clone());
+                release
+            }
+            None => Ok(None),
+        };
+        match release {
             Ok(Some(publication)) => {
                 self.status.published_model_sha256 = Some(publication.model_sha256.clone());
                 self.status.published_control_sha256 = publication.snapshot_sha256.clone();
                 self.consume(engine, session, &publication, now_ns, &mut notes)?;
             }
             Ok(None) => {}
-            Err(reason) => self.status.refusal = Some(format!("learner publication unreadable: {reason}")),
+            Err(reason) => self.status.refusal = Some(format!("learning: {reason}")),
         }
         self.finish(engine.state(), &mut notes);
         if now_ns.saturating_sub(self.observed_ns) >= 1_000_000_000 {
@@ -527,9 +492,6 @@ impl Lifecycle {
                         self.status.installs += 1;
                         self.status.model_sha256 = Some(model_sha256.clone());
                         self.status.refusal = None;
-                        self.write_copy(engine.state(), notes,
-                            format!("model-{:06}-{model_sha256}.json", engine.state().model_epoch),
-                            model, learner::MAX_PUBLICATION_BYTES);
                         notes.push(Note {
                             phase: Phase::Warming,
                             detail: format!(
@@ -586,13 +548,6 @@ impl Lifecycle {
                             self.status.model_sha256 = Some(model_sha256.clone());
                             self.status.control_sha256 = control.as_ref().map(|(_, sha)| sha.clone());
                             self.status.refusal = None;
-                            self.write_copy(engine.state(), notes,
-                                format!("model-{:06}-{model_sha256}.json", engine.state().model_epoch),
-                                model, learner::MAX_PUBLICATION_BYTES);
-                            if let Some((snapshot, sha)) = control {
-                                self.write_copy(engine.state(), notes, format!("control-{sha}.json"),
-                                    &snapshot, learner::MAX_CONTROL_BYTES);
-                            }
                             notes.push(Note {
                                 phase: self.phase(engine.state()),
                                 detail: "model switched on the current market memory basis".into(),
@@ -676,8 +631,6 @@ impl Lifecycle {
                     self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
                     self.status.control_sha256 = Some(sha.clone());
                     self.status.refusal = None;
-                    self.write_copy(engine.state(), notes, format!("control-{sha}.json"),
-                        snapshot, learner::MAX_CONTROL_BYTES);
                     notes.push(Note {
                         phase: self.phase(engine.state()),
                         detail: format!("control snapshot {sha} installed"),
@@ -690,19 +643,6 @@ impl Lifecycle {
             }
         }
         Ok(())
-    }
-    fn write_copy(&self, state: &State, notes: &mut Vec<Note>, name: String,
-        value: &impl serde::Serialize, maximum_bytes: u64,
-    ) {
-        // Core already committed the complete payload. An auxiliary copy
-        // failure is observable without interrupting the committed epoch.
-        if let Err(reason) = learner::publish_control(&self.directory.join(&name), value, maximum_bytes) {
-            notes.push(Note {
-                phase: self.phase(state),
-                detail: format!("copy {name} failed: {reason}"),
-                model_sha256: self.status.model_sha256.clone(),
-            });
-        }
     }
     fn finish(&mut self, state: &State, notes: &mut Vec<Note>) {
         let phase = self.phase(state);
@@ -736,92 +676,8 @@ impl Lifecycle {
     pub fn publish_status(&mut self) {
         self.writer.publish(&self.status);
     }
-    /// Recovery checkpoints and WAL install events contain the complete model
-    /// and control payloads. Learners consume those events, never these JSON
-    /// copies. Once a checkpoint is verified, only current copies are needed
-    /// here. Retained WAL/checkpoints keep their own historical audit payloads.
-    pub(crate) fn reclaim_copies(&self, state: &State) -> Result<u64> {
-        let model = state.model.as_ref().map(|model| {
-            model.sha256().map(|hash| format!("model-{:06}-{hash}.json", state.model_epoch))
-        }).transpose()?;
-        let control = state.control.as_ref().map(|control| control.sha256()).transpose()?;
-        reclaim_copies(&self.directory, model.as_deref(), control.as_deref())
+    /// The learning statistics at a Core checkpoint cut.
+    pub(crate) fn learning_checkpoint(&self, cut: (u64, [u8; 32])) -> Result<Option<host::LearningCheckpoint>> {
+        self.learning.as_ref().map_or(Ok(None), |learning| learning.checkpoint(cut))
     }
-}
-
-fn reclaim_copies(directory: &Path, model_file: Option<&str>, control: Option<&str>) -> Result<u64> {
-    let mut removed = 0;
-    for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        if !entry.file_type().map_err(|error| error.to_string())?.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".json")) else { continue };
-        let identity = if let Some(rest) = stem.strip_prefix("model-") {
-            rest.split_once('-').filter(|(epoch, _)| {
-                !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit())
-            }).map(|(_, hash)| (hash, name.to_str() == model_file))
-        } else {
-            stem.strip_prefix("control-").map(|hash| (hash, control == Some(hash)))
-        };
-        let Some((hash, keep)) = identity else { continue };
-        if mm_core::journal::parse_hex(hash).is_some() && !keep {
-            std::fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
-            removed += 1;
-        }
-    }
-    if removed > 0 {
-        sync_directory(directory)?;
-    }
-    Ok(removed)
-}
-
-#[cfg(test)]
-#[test]
-fn copy_retention_keeps_current_and_ignores_unrecognized_entries() -> Result<()> {
-    let directory = std::env::temp_dir().join(format!("mm-model-copies-{}", std::process::id()));
-    std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
-    let result = (|| {
-        let current = "11".repeat(32);
-        let previous = "22".repeat(32);
-        let current_model = format!("model-000002-{current}.json");
-        let current_control = format!("control-{current}.json");
-        let ignored = [
-            "model-1-invalid.json".to_owned(),
-            format!("model-1-{previous}.json.tmp"),
-            format!("model--{previous}.json"),
-            format!("model-x-{previous}.json"),
-            "publication.json".to_owned(),
-        ];
-        for name in ignored.iter().chain([&current_model, &current_control]) {
-            std::fs::write(directory.join(name), b"audit copy").map_err(|error| error.to_string())?;
-        }
-        for name in [
-            format!("model-000001-{previous}.json"), format!("control-{previous}.json"),
-            format!("model-000001-{current}.json"),
-        ] {
-            std::fs::write(directory.join(name), b"old copy").map_err(|error| error.to_string())?;
-        }
-        let subdirectory = directory.join(format!("model-3-{previous}.json"));
-        std::fs::create_dir(&subdirectory).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        let link = {
-            let path = directory.join(format!("model-4-{previous}.json"));
-            std::os::unix::fs::symlink(&current_model, &path).map_err(|error| error.to_string())?;
-            path
-        };
-        assert_eq!(reclaim_copies(&directory, Some(&current_model), Some(&current))?, 3);
-        assert_eq!(reclaim_copies(&directory, Some(&current_model), Some(&current))?, 0);
-        for name in &ignored {
-            assert!(directory.join(name).exists());
-        }
-        assert!(subdirectory.is_dir());
-        #[cfg(unix)]
-        assert!(link.is_symlink());
-        assert_eq!(reclaim_copies(&directory, None, None)?, 2);
-        Ok(())
-    })();
-    let removed = std::fs::remove_dir_all(&directory).map_err(|error| error.to_string());
-    result.and(removed)
 }

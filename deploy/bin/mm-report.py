@@ -4,7 +4,7 @@
 usage: mm-report.py RUN_DIR [--out DIR] [--pack]
 
 Reads (never writes) RUN_DIR: config.json, runlog/, report.json,
-the WAL files' sizes, and the Learner status files named by the run configuration.
+the WAL files' sizes, and the in-process learning status files of the run directory.
 Writes DIR/summary.md and DIR/summary.json
 (DIR defaults to ./mm-report-<run>-<UTC time>).
 Connection, book and latency diagnostics are drawn from the retained runlog.
@@ -158,13 +158,9 @@ def command_dispatch_summary(events):
 
 
 def learning_summary(run, config):
-    committed = read_json(os.path.join(run, "core-committed.json"), {}) or {}
     lifecycle = read_json(os.path.join(run, "model_lifecycle.json"), {}) or {}
-    control_dir = (config.get("model_lifecycle") or {}).get("learner_directory")
-    public_dir = (config.get("public_learning") or {}).get("directory")
-    control = read_json(os.path.join(control_dir, "control-learner.json")) if control_dir else None
-    public = read_json(os.path.join(public_dir, "public-learner.json")) if public_dir else None
-    head = committed.get("sequence")
+    control = read_json(os.path.join(run, "control-learner.json"))
+    public = read_json(os.path.join(run, "public-learner.json"))
     operating_samples = lifecycle.get("operating_continuation_samples")
     applicable_samples = lifecycle.get("applicable_continuation_samples")
 
@@ -173,14 +169,12 @@ def learning_summary(run, config):
             return None
         sequence = status.get("wal_sequence")
         result = {field: status.get(field) for field in fields}
+        # Learning observes each record as the Trader commits it; the
+        # sequence is that of the solve snapshot or status write.
         result["wal_sequence"] = sequence
-        result["backlog_records"] = head - sequence if (
-            isinstance(head, int) and isinstance(sequence, int) and head >= sequence
-        ) else None
         return result
 
     return {
-        "trader_committed_wal_sequence": head,
         "control": worker(control, ("joint_fill_labels", "pending_fill_labels", "published_fill_cells",
                                    "published_model", "published_snapshot", "last_inventory_solve_ns",
                                    "exit_evidence", "last_refusal")),
@@ -188,7 +182,7 @@ def learning_summary(run, config):
         "trader": {field: lifecycle.get(field) for field in (
             "published_model_sha256", "published_control_sha256", "model_sha256", "control_sha256",
             "installs", "control_installs", "publication_lag_records", "last_control_cut_to_install_ns",
-            "operating_continuation_samples", "applicable_continuation_samples",
+            "operating_continuation_samples", "applicable_continuation_samples", "learning",
         )},
         "sampled_continuation_availability": applicable_samples / operating_samples if (
             isinstance(operating_samples, int) and isinstance(applicable_samples, int)

@@ -21,7 +21,6 @@ REQUIRED = {
     )),
     *("systemd/" + name for name in (
         "mm-real@.service", "mm-watchdog@.service",
-        "mm-learner@.service",
     )),
 }
 
