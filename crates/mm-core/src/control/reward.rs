@@ -160,46 +160,6 @@ pub(super) struct MixtureScratch {
     suffix_mass: Vec<f64>,
 }
 
-/// Endpoint orders reusable across probability rows applied to one column.
-pub(super) struct OrderedMixture {
-    lower: Vec<(usize, f64)>,
-    negative_upper: Vec<(usize, f64)>,
-}
-
-impl OrderedMixture {
-    pub(super) fn new(values: impl Iterator<Item = Interval>) -> Result<Self> {
-        let count = values.size_hint().0;
-        let mut lower = Vec::with_capacity(count);
-        let mut negative_upper = Vec::with_capacity(count);
-        for (index, value) in values.enumerate() {
-            value.validate()?;
-            lower.push((index, value.lower));
-            negative_upper.push((index, -value.upper));
-        }
-        for endpoints in [&mut lower, &mut negative_upper] {
-            endpoints.sort_unstable_by(|left, right| left.1.total_cmp(&right.1));
-        }
-        Ok(Self { lower, negative_upper })
-    }
-
-    pub(super) fn interval(&self, probabilities: &[Interval], scratch: &mut MixtureScratch) -> Result<Interval> {
-        if probabilities.len() != self.lower.len() {
-            return Err("conditional mixture dimension mismatch".into());
-        }
-        let mut minimum = |order: &[(usize, f64)]| {
-            scratch.endpoints.clear();
-            scratch.endpoints.extend(order.iter().filter_map(|&(index, endpoint)| {
-                let probability = probabilities[index];
-                (probability.upper > 0.0).then_some((probability, endpoint))
-            }));
-            let support_lower = scratch.endpoints.first().ok_or("empty mixture")?.1;
-            scratch.suffix_mass.resize(scratch.endpoints.len(), 0.0);
-            Ok::<_, String>(minimum_mixture_sorted(&scratch.endpoints, &mut scratch.suffix_mass)?.max(support_lower))
-        };
-        Interval::new(minimum(&self.lower)?, -minimum(&self.negative_upper)?)
-    }
-}
-
 impl MixtureScratch {
     /// Subtract conditional values before optimizing their common public law.
     pub(super) fn difference<I>(&mut self, branches: I) -> Result<Interval>

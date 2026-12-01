@@ -1,5 +1,5 @@
 use super::interval::Interval;
-use super::reward::{CAPITAL_SECONDS, MixtureScratch, OperatingConstraints, OrderedMixture, REQUESTS, ValueVector, validate_mixture_mass_iter};
+use super::reward::{CAPITAL_SECONDS, MixtureScratch, OperatingConstraints, REQUESTS, ValueVector, validate_mixture_mass_iter};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, HashMap}, ops::Range, sync::{Arc, RwLock}};
@@ -79,6 +79,10 @@ pub(crate) fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usiz
     })?;
     work.reserve(bytes)
 }
+
+/// Largest Poisson mean per uniformized step: below -ln(f64::MIN_POSITIVE)
+/// (about 708.4), exp(-mean) is a normal binary64 with full relative precision.
+const MAXIMUM_STEP_POISSON_MEAN: f64 = 708.0;
 
 pub(super) fn validate_solver_settings(
     maximum_work: usize, maximum_step: f64, poisson_tail: f64, tolerance: &ValueVector,
@@ -1251,17 +1255,6 @@ impl InventoryState {
         Ok(())
     }
 
-    fn value_rate(
-        &self,
-        origin: &ValueVector,
-        mut successor: impl FnMut(i64) -> Result<ValueVector>,
-    ) -> Result<ValueVector> {
-        self.jumps.iter().try_fold(self.rate.vector()?.clone(), |flow, jump| {
-            let delta = successor(jump.target_lots)?.sub(origin)?;
-            flow.add(&delta.scale(jump.rate_per_second)?)
-        })
-    }
-
     #[cfg(test)]
     pub(super) fn advantage_rate(
         &self,
@@ -1678,7 +1671,6 @@ pub struct InventoryBoundary {
 
 pub struct InventoryPolicy {
     states: Vec<InventoryState>,
-    maximum_step_seconds: f64,
     poisson_tail_tolerance: f64,
     maximum_solver_work: usize,
     maximum_command_attempts: u128,
@@ -1993,24 +1985,51 @@ fn rectangle_hull(
     Ok(result)
 }
 
-/// Affine semigroup action v -> transition*v + flow.
-#[derive(Clone)]
-struct Propagator {
-    seconds: f64,
-    transition: Vec<Vec<Interval>>,
-    flow: Vec<ValueVector>,
-}
-
+/// The uniformized generator acting on value vectors. A fill moves inventory
+/// only to the targets in its state's jump list, so one application costs
+/// the generator's entries (n plus all jumps), never n^2. No transition
+/// matrix power is formed: powers of a banded generator double their
+/// bandwidth, and the Poisson tail makes every entry of a dense power nonzero.
 struct SparsePropagation {
-    rows: Vec<Vec<(usize, Interval)>>,
     intensity: f64,
+    /// Row r owns entries row_ends[r]..row_ends[r + 1], diagonal first.
+    row_ends: Vec<usize>,
+    targets: Vec<usize>,
+    probabilities: Vec<Interval>,
+    rates: Vec<ValueVector>,
+    /// Componentwise hull of zero and every state's flow rate.
+    rate_hull: ValueVector,
+    /// Scalar work of one traversal of the generator entries.
     stride: usize,
 }
 
-#[derive(Clone, Copy)]
-enum SegmentPropagation<'a> {
-    Dense(&'a [Propagator], usize),
-    Sparse(&'a SparsePropagation, usize),
+/// Value buffers shared by every propagation step of one solve.
+struct SparseScratch {
+    terminal: Vec<ValueVector>,
+    rate_term: Vec<ValueVector>,
+    cumulative: Vec<ValueVector>,
+    next: Vec<ValueVector>,
+    mixture: MixtureScratch,
+    /// Per refinement depth, the last step enclosure and its flow part.
+    flows: Vec<Option<(Interval, Vec<ValueVector>)>>,
+}
+
+impl SparsePropagation {
+    fn row(&self, index: usize) -> impl Iterator<Item = (Interval, usize)> + Clone + '_ {
+        let entries = self.row_ends[index]..self.row_ends[index + 1];
+        self.probabilities[entries.clone()].iter().copied().zip(self.targets[entries].iter().copied())
+    }
+
+    /// input <- P input, row by row as a conditional mixture over the row's support.
+    fn apply(&self, input: &mut Vec<ValueVector>, next: &mut Vec<ValueVector>, mixture: &mut MixtureScratch) -> Result<()> {
+        for (index, value) in next.iter_mut().enumerate() {
+            *value = ValueVector::conditional_mixture_with(
+                self.row(index).map(|(probability, target)| (probability, &input[target])), mixture,
+            )?;
+        }
+        std::mem::swap(input, next);
+        Ok(())
+    }
 }
 
 fn charge(work: &mut dyn SolverWork, amount: usize) -> Result<()> {
@@ -2049,63 +2068,6 @@ impl PoissonWeights {
                 }
             }
         }
-    }
-}
-
-impl Propagator {
-    fn apply(&self, values: &[ValueVector], work: &mut dyn SolverWork) -> Result<Vec<ValueVector>> {
-        charge(work, values.len().saturating_mul(values.len()))?;
-        // Five component orders each retain two endpoint arrays. Mixture
-        // scratch may grow geometrically to less than twice the row length.
-        reserve_solver_buffers(work, &[
-            (values.len(), std::mem::size_of::<[ValueVector; 2]>()),
-            (values.len(), std::mem::size_of::<[(usize, f64); 10]>()),
-            (values.len(), std::mem::size_of::<[(Interval, f64); 2]>()),
-            (values.len(), std::mem::size_of::<[f64; 2]>()),
-        ])?;
-        if self.transition.len() != values.len() || self.flow.len() != values.len() {
-            return Err("inventory propagation dimension mismatch".into());
-        }
-        let notional = OrderedMixture::new(values.iter().map(|value| value.maker_notional))?;
-        let profit = OrderedMixture::new(values.iter().map(|value| value.profit))?;
-        let risk = OrderedMixture::new(values.iter().map(|value| value.running_risk))?;
-        let requests = OrderedMixture::new(values.iter().map(|value| value.resources[REQUESTS]))?;
-        let capital = OrderedMixture::new(values.iter().map(|value| value.resources[CAPITAL_SECONDS]))?;
-        let mut scratch = MixtureScratch::default();
-        self.transition.iter().zip(&self.flow).map(|(row, flow)| {
-            validate_mixture_mass_iter(row.iter().map(|&probability| (probability, ())))?;
-            ValueVector {
-                maker_notional: notional.interval(row, &mut scratch)?,
-                profit: profit.interval(row, &mut scratch)?,
-                running_risk: risk.interval(row, &mut scratch)?,
-                resources: [requests.interval(row, &mut scratch)?, capital.interval(row, &mut scratch)?],
-            }.add(flow)
-        }).collect()
-    }
-
-    fn square(&self, work: &mut dyn SolverWork) -> Result<Self> {
-        let n = self.flow.len();
-        charge(work, n.checked_pow(3).ok_or("inventory work overflow")?)?;
-        let entries = n.saturating_mul(n);
-        reserve_solver_buffers(work, &[
-            (entries, std::mem::size_of::<Interval>()),
-            (n, std::mem::size_of::<Vec<Interval>>()),
-            (n, std::mem::size_of::<[(usize, f64); 2]>()),
-            (n, std::mem::size_of::<[(Interval, f64); 2]>()),
-            (n, std::mem::size_of::<[f64; 2]>()),
-        ])?;
-        let mut scratch = MixtureScratch::default();
-        for row in &self.transition {
-            validate_mixture_mass_iter(row.iter().map(|&probability| (probability, ())))?;
-        }
-        let mut transition = (0..n).map(|_| Vec::with_capacity(n)).collect::<Vec<_>>();
-        for column in 0..n {
-            let ordered = OrderedMixture::new(self.transition.iter().map(|row| row[column]))?;
-            for (probabilities, output) in self.transition.iter().zip(&mut transition) {
-                output.push(ordered.interval(probabilities, &mut scratch)?.probability()?);
-            }
-        }
-        Ok(Self { seconds: self.seconds * 2.0, transition, flow: self.apply(&self.flow, work)? })
     }
 }
 
@@ -2161,7 +2123,6 @@ impl InventoryBoundary {
         }).collect::<Result<Vec<_>>>()?;
         let policy = InventoryPolicy {
             states,
-            maximum_step_seconds: self.maximum_step_seconds,
             poisson_tail_tolerance: self.poisson_tail_tolerance,
             maximum_solver_work: self.maximum_solver_work,
             maximum_command_attempts: self.maximum_command_attempts,
@@ -2217,136 +2178,139 @@ impl InventoryPolicy {
         self.states.iter().try_for_each(|state| state.validate_in(&self.states))
     }
 
-    fn uniformized_rows(&self, intensity: f64) -> Result<Vec<Vec<(usize, Interval)>>> {
-        let lambda = Interval::point(intensity);
-        self.states.iter().enumerate().map(|(index, state)| {
-            let exit = state.exit_rate()?;
-            let mut row = Vec::with_capacity(state.jumps.len() + 1);
-            row.push((index, Interval::point(1.0).sub(exit.div_positive(lambda)?)?.probability()?));
-            for jump in &state.jumps {
-                let target = self.states.binary_search_by_key(&jump.target_lots, |state| state.lots)
-                    .map_err(|_| "inventory jump outside lattice")?;
-                row.push((target, jump.rate_per_second.div_positive(lambda)?.probability()?));
-            }
-            Ok(row)
-        }).collect()
-    }
-
-    fn short_propagator(&self, duration: f64, intensity: f64, work: &mut dyn SolverWork) -> Result<Propagator> {
+    /// The uniformized generator in row-compressed form, with the flow rates
+    /// its Poisson series accumulates. Built once per solve.
+    fn sparse_propagation(&self, intensity: f64, work: &mut dyn SolverWork) -> Result<SparsePropagation> {
         let n = self.states.len();
-        charge(work, n.saturating_mul(n))?;
-        let matrix_entries = n.saturating_mul(n);
-        let sparse_entries = self.states.iter().try_fold(n, |total, state| {
-            total.checked_add(state.jumps.len()).ok_or("inventory allocation size overflow")
-        })?;
-        // Retain total, current and replacement transition matrices, the
-        // sparse generator, three flow arrays and one replacement flow array.
-        // Result collectors can grow geometrically, so allow twice their
-        // logical element storage while old and replacement arrays coexist.
+        let entries = self.states.iter().try_fold(n, |sum, state| sum.checked_add(state.jumps.len()))
+            .ok_or("inventory work overflow")?;
+        charge(work, entries)?;
         reserve_solver_buffers(work, &[
-            (matrix_entries, std::mem::size_of::<[[Interval; 3]; 2]>()),
-            (n, std::mem::size_of::<[[Vec<Interval>; 3]; 2]>()),
-            (sparse_entries, std::mem::size_of::<(usize, Interval)>()),
-            (n, std::mem::size_of::<Vec<(usize, Interval)>>()),
-            (n, std::mem::size_of::<[[ValueVector; 4]; 2]>()),
-            (n, std::mem::size_of::<[(Interval, f64); 2]>()),
-            (n, std::mem::size_of::<[f64; 2]>()),
+            (n + 1, std::mem::size_of::<usize>()),
+            (entries, std::mem::size_of::<(usize, Interval)>()),
+            (n, std::mem::size_of::<ValueVector>()),
         ])?;
-        let zero = Interval::point(0.0);
-        let mut transition = vec![vec![zero; n]; n];
-        for (index, row) in transition.iter_mut().enumerate() { row[index] = Interval::point(1.0); }
-        let stochastic = self.uniformized_rows(intensity)?;
-        let weights = PoissonWeights::new(Interval::point(duration), intensity, self.poisson_tail_tolerance, work)?;
-        let mut total = vec![vec![zero; n]; n];
-        let mut term_flow = self.states.iter().map(|state| state.rate.vector().cloned()).collect::<Result<Vec<_>>>()?;
-        let mut cumulative_flow = term_flow.clone();
-        let mut flow = vec![ValueVector::zero(); n];
-        let max_rate = self.states.iter().try_fold(ValueVector::zero(), |bound, state| bound.hull(state.rate.vector()?))?;
-        let stride = self.states.iter().try_fold(n, |size, state| size.checked_add(state.jumps.len()))
-            .and_then(|size| size.checked_mul(n)).ok_or("inventory work overflow")?;
-        let mut scratch = MixtureScratch::default();
-        for (k, &(weight, coefficient)) in weights.terms.iter().enumerate() {
-            charge(work, stride)?;
-            // Given k arrivals, the k+1 holding intervals each have mean duration/(k+1).
-            for (value, cumulative) in flow.iter_mut().zip(&cumulative_flow) {
-                *value = value.add(&cumulative.scale(coefficient)?)?;
+        let lambda = Interval::point(intensity);
+        let mut row_ends = Vec::with_capacity(n + 1);
+        let mut targets = Vec::with_capacity(entries);
+        let mut probabilities = Vec::with_capacity(entries);
+        row_ends.push(0);
+        for (index, state) in self.states.iter().enumerate() {
+            let exit = state.exit_rate()?;
+            targets.push(index);
+            probabilities.push(Interval::point(1.0).sub(exit.div_positive(lambda)?)?.probability()?);
+            for jump in &state.jumps {
+                targets.push(self.states.binary_search_by_key(&jump.target_lots, |state| state.lots)
+                    .map_err(|_| "inventory jump outside lattice")?);
+                probabilities.push(jump.rate_per_second.div_positive(lambda)?.probability()?);
             }
-            for (row, term) in total.iter_mut().zip(&transition) {
-                for (value, next) in row.iter_mut().zip(term) { *value = value.add(next.mul(weight)?)?; }
-            }
-            if k + 1 == weights.terms.len() {
-                break;
-            }
-
-            transition = stochastic.iter().map(|row| {
-                (0..n).map(|column| row.iter().try_fold(zero, |sum, &(target, probability)| {
-                    sum.add(probability.mul(transition[target][column])?)
-                })).collect::<Result<Vec<_>>>()
-            }).collect::<Result<Vec<_>>>()?;
-            term_flow = stochastic.iter().map(|row| {
-                ValueVector::conditional_mixture_with(
-                    row.iter().map(|&(target, probability)| (probability, &term_flow[target])),
-                    &mut scratch,
-                )
-            }).collect::<Result<Vec<_>>>()?;
-            for (sum, term) in cumulative_flow.iter_mut().zip(&term_flow) {
-                *sum = sum.add(term)?;
-            }
+            row_ends.push(targets.len());
         }
-        for row in &mut total {
-            for probability in row {
-                *probability = probability.add(weights.tail)?.probability()?;
-            }
-        }
-        let remainder = max_rate.scale(Interval::point(duration).mul(weights.tail)?)?;
-        for value in &mut flow { *value = value.add(&remainder)?; }
-        Ok(Propagator { seconds: duration, transition: total, flow })
+        let rates = self.states.iter().map(|state| state.rate.vector().cloned()).collect::<Result<Vec<_>>>()?;
+        let rate_hull = rates.iter().try_fold(ValueVector::zero(), |bound, value| bound.hull(value))?;
+        Ok(SparsePropagation { intensity, row_ends, targets, probabilities, rates, rate_hull, stride: entries })
     }
 
-    fn sparse_action(
-        &self, sparse: &SparsePropagation, duration: Interval, weights: &PoissonWeights,
-        values: &[ValueVector], work: &mut dyn SolverWork,
-    ) -> Result<Vec<ValueVector>> {
+    /// Reserve the solve's step buffers once. Mixture scratch grows at most
+    /// to twice the longest generator row.
+    fn sparse_scratch(sparse: &SparsePropagation, work: &mut dyn SolverWork) -> Result<SparseScratch> {
+        let n = sparse.rates.len();
+        let row = sparse.row_ends.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or(0);
         reserve_solver_buffers(work, &[
-            (values.len(), std::mem::size_of::<[ValueVector; 5]>()),
-            (values.len(), std::mem::size_of::<[(Interval, f64); 2]>()),
-            (values.len(), std::mem::size_of::<[f64; 2]>()),
+            (n, std::mem::size_of::<[ValueVector; 4]>()),
+            (row, std::mem::size_of::<[(Interval, f64); 2]>()),
+            (row, std::mem::size_of::<[f64; 2]>()),
         ])?;
-        let rates = self.states.iter().map(|state| state.rate.vector().cloned()).collect::<Result<Vec<_>>>()?;
-        let hull = |items: &[ValueVector]| items.iter().try_fold(ValueVector::zero(), |bound, value| bound.hull(value));
-        let tail_bound = hull(values)?.add(&hull(&rates)?.scale(duration)?)?;
-        let mut terminal = values.to_vec();
-        let mut rate_term = rates;
-        let mut cumulative = rate_term.clone();
-        let mut output = vec![ValueVector::zero(); values.len()];
-        let mut next = output.clone();
-        let mut scratch = MixtureScratch::default();
-        let mut apply = |input: &mut Vec<ValueVector>, next: &mut Vec<ValueVector>| {
-            for (value, row) in next.iter_mut().zip(&sparse.rows) {
-                *value = ValueVector::conditional_mixture_with(
-                    row.iter().map(|&(target, probability)| (probability, &input[target])), &mut scratch,
-                )?;
-            }
-            std::mem::swap(input, next);
-            Ok::<_, String>(())
-        };
-        for (k, &(weight, flow_weight)) in weights.terms.iter().enumerate() {
-            charge(work, sparse.stride)?;
-            for ((value, terminal), cumulative) in output.iter_mut().zip(&terminal).zip(&cumulative) {
-                *value = value.add(&terminal.scale(weight)?)?.add(&cumulative.scale(flow_weight)?)?;
+        Ok(SparseScratch {
+            terminal: Vec::with_capacity(n),
+            rate_term: Vec::with_capacity(n),
+            cumulative: Vec::with_capacity(n),
+            next: vec![ValueVector::zero(); n],
+            mixture: MixtureScratch::default(),
+            flows: Vec::new(),
+        })
+    }
+
+    /// The flow part of one step, sum_k flow_weight_k sum_{j<=k} P^j r. It
+    /// does not depend on the values, so steps of equal length share it.
+    fn step_flow(
+        sparse: &SparsePropagation, scratch: &mut SparseScratch, weights: &PoissonWeights, work: &mut dyn SolverWork,
+    ) -> Result<Vec<ValueVector>> {
+        reserve_solver_items::<ValueVector>(work, sparse.rates.len())?;
+        let SparseScratch { rate_term, cumulative, next, mixture, .. } = scratch;
+        rate_term.clear();
+        rate_term.extend_from_slice(&sparse.rates);
+        cumulative.clear();
+        cumulative.extend_from_slice(&sparse.rates);
+        let mut flow = vec![ValueVector::zero(); sparse.rates.len()];
+        for (k, &(_, flow_weight)) in weights.terms.iter().enumerate() {
+            charge(work, sparse.stride.saturating_mul(2))?;
+            for (value, cumulative) in flow.iter_mut().zip(cumulative.iter()) {
+                *value = value.add(&cumulative.scale(flow_weight)?)?;
             }
             if k + 1 == weights.terms.len() {
                 break;
             }
-            apply(&mut terminal, &mut next)?;
-            apply(&mut rate_term, &mut next)?;
-            for (sum, rate) in cumulative.iter_mut().zip(&rate_term) {
+            sparse.apply(rate_term, next, mixture)?;
+            for (sum, rate) in cumulative.iter_mut().zip(rate_term.iter()) {
                 *sum = sum.add(rate)?;
             }
         }
+        Ok(flow)
+    }
+
+    /// values <- exp(duration L) values + flow: the truncated Poisson series
+    /// of uniformized terminal terms, the step's flow part, and an enclosure
+    /// of the omitted Poisson mass.
+    fn sparse_action(
+        sparse: &SparsePropagation, scratch: &mut SparseScratch, duration: Interval, weights: &PoissonWeights,
+        flow: &[ValueVector], values: &mut [ValueVector], work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        let tail_bound = values.iter().try_fold(ValueVector::zero(), |bound, value| bound.hull(value))?
+            .add(&sparse.rate_hull.scale(duration)?)?;
+        let SparseScratch { terminal, next, mixture, .. } = scratch;
+        terminal.clear();
+        terminal.extend_from_slice(values);
+        values.fill(ValueVector::zero());
+        for (k, &(weight, _)) in weights.terms.iter().enumerate() {
+            charge(work, sparse.stride)?;
+            for (value, terminal) in values.iter_mut().zip(terminal.iter()) {
+                *value = value.add(&terminal.scale(weight)?)?;
+            }
+            if k + 1 == weights.terms.len() {
+                break;
+            }
+            sparse.apply(terminal, next, mixture)?;
+        }
         let remainder = tail_bound.scale(weights.tail)?;
-        for value in &mut output { *value = value.add(&remainder)?; }
-        Ok(output)
+        for (value, flow) in values.iter_mut().zip(flow) { *value = value.add(flow)?.add(&remainder)?; }
+        Ok(())
+    }
+
+    /// The value after `steps` equal uniformized steps across [start, end].
+    /// Splits at one refinement depth have nearly equal step lengths; the
+    /// flow part is reused whenever the step enclosure is bitwise equal.
+    #[allow(clippy::too_many_arguments)]
+    fn propagate(
+        &self, start: f64, end: f64, values: &[ValueVector], steps: usize, depth: usize,
+        sparse: &SparsePropagation, scratch: &mut SparseScratch, work: &mut dyn SolverWork,
+    ) -> Result<Vec<ValueVector>> {
+        let step = Interval::point(end).sub(Interval::point(start))?.div_positive(Interval::point(steps as f64))?;
+        let weights = PoissonWeights::new(step, sparse.intensity, self.poisson_tail_tolerance, work)?;
+        if scratch.flows.len() <= depth {
+            reserve_solver_items::<Option<(Interval, Vec<ValueVector>)>>(work, depth + 1)?;
+            scratch.flows.resize_with(depth + 1, || None);
+        }
+        let flow = match scratch.flows[depth].take() {
+            Some((cached, flow)) if cached == step => flow,
+            _ => Self::step_flow(sparse, scratch, &weights, work)?,
+        };
+        let mut next = values.to_vec();
+        for _ in 0..steps {
+            Self::sparse_action(sparse, scratch, step, &weights, &flow, &mut next, work)?;
+        }
+        scratch.flows[depth] = Some((step, flow));
+        Ok(next)
     }
 
     /// One synchronous local improvement over the publication's remaining-time domain.
@@ -2952,8 +2916,8 @@ impl InventoryPolicy {
         crate::joint::controller::fingerprint(&(identity, geometry))
     }
 
-    /// Dyadic scaling and squaring reuses each affine propagation operator.
-    /// Only error-selected query bands and settlement boundaries are published.
+    /// Uniformized sparse steps act on the value vector; no transition matrix
+    /// is formed. Only error-selected query bands and settlement boundaries are published.
     fn solve(&self, horizon: f64, query_boundaries: &[f64], work: &mut dyn SolverWork) -> Result<InventoryValues> {
         self.validate()?;
         if !horizon.is_finite() || horizon <= 0.0
@@ -2972,6 +2936,7 @@ impl InventoryPolicy {
         boundaries.sort_unstable_by(f64::total_cmp);
         boundaries.dedup();
         let mut funding = self.funding.iter().peekable();
+        let mut propagation: Option<(SparsePropagation, SparseScratch)> = None;
         let mut start = 0.0;
         for end in boundaries {
             reserve_solver_items::<ValueVector>(work, self.states.len().saturating_mul(8))?;
@@ -2989,46 +2954,26 @@ impl InventoryPolicy {
                 result.points.push(values.clone());
                 result.bands.push(band);
             } else if end > start {
+                // Uniformization is exact for any step length. Halve the step only
+                // until exp(-mean) is a normal binary64, so the first series
+                // weight keeps full relative precision. Longer steps need fewer
+                // Poisson terms per unit of mean (about 18 at mean 1, 1.3 at 700).
                 let mut duration = end - start;
-                let mut depth = 0usize;
-                while duration > self.maximum_step_seconds || duration > intensity.recip() {
+                let mut steps = 1usize;
+                while duration * intensity > MAXIMUM_STEP_POISSON_MEAN {
                     duration *= 0.5;
-                    depth += 1;
+                    steps = steps.checked_mul(2).ok_or("inventory step count overflow")?;
                 }
-                let n = self.states.len();
-                let entries = self.states.iter().try_fold(n, |sum, state| sum.checked_add(state.jumps.len()))
-                    .ok_or("inventory work overflow")?;
-                let sparse_stride = entries.saturating_mul(3);
-                let steps = 1usize.checked_shl(depth as u32);
-                let estimate_duration = match steps {
-                    Some(steps) => Interval::point(end).sub(Interval::point(start))?
-                        .div_positive(Interval::point(steps as f64))?,
-                    None => Interval::point(duration),
-                };
-                let terms = PoissonWeights::new(estimate_duration, intensity, self.poisson_tail_tolerance, work)?
-                    .terms.len();
-                let square = n.saturating_pow(2);
-                let dense_work = entries.saturating_mul(n).saturating_mul(terms)
-                    .saturating_add(n.saturating_pow(3).saturating_add(square).saturating_mul(depth))
-                    .saturating_add(square.saturating_mul(2));
-                if let Some(steps) = steps.filter(|steps| {
-                    // Reserve another traversal for a first split of the time envelope.
-                    let sparse_work = steps.saturating_mul(sparse_stride).saturating_mul(terms)
-                        .saturating_mul(2).saturating_add(entries.saturating_mul(4));
-                    sparse_work < dense_work && sparse_work <= work.remaining()
-                }) {
-                    charge(work, entries)?;
-                    let sparse = SparsePropagation { rows: self.uniformized_rows(intensity)?, intensity, stride: sparse_stride };
-                    values = self.publish_segment(start, end, &values,
-                        SegmentPropagation::Sparse(&sparse, steps), work, &mut result)?;
-                } else {
-                    let mut powers = vec![self.short_propagator(duration, intensity, work)?];
-                    for _ in 0..depth {
-                        powers.push(powers.last().ok_or("missing inventory propagator")?.square(work)?);
+                let (sparse, scratch) = match &mut propagation {
+                    Some((sparse, scratch)) => (&*sparse, scratch),
+                    None => {
+                        let sparse = self.sparse_propagation(intensity, work)?;
+                        let scratch = Self::sparse_scratch(&sparse, work)?;
+                        let (sparse, scratch) = propagation.insert((sparse, scratch));
+                        (&*sparse, scratch)
                     }
-                    values = self.publish_segment(start, end, &values,
-                        SegmentPropagation::Dense(&powers, depth), work, &mut result)?;
-                }
+                };
+                values = self.publish_segment(start, end, &values, None, steps, 0, sparse, scratch, work, &mut result)?;
             }
             if let Some(funding) = funding.next_if(|cash| cash.remaining_seconds == end) {
                 // At the boundary itself the cash has settled. For every
@@ -3063,52 +3008,41 @@ impl InventoryPolicy {
         Ok(())
     }
 
-    fn publish_segment(&self, start: f64, end: f64, values: &[ValueVector],
-        propagation: SegmentPropagation<'_>, work: &mut dyn SolverWork, output: &mut InventoryValues) -> Result<Vec<ValueVector>>
+    /// Publish [start, end], splitting at midpoints until each band meets the
+    /// time tolerance. A known end value is reused: a split recomputes only
+    /// the left half, and the right half keeps the parent's end enclosure.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_segment(&self, start: f64, end: f64, values: &[ValueVector], known_end: Option<Vec<ValueVector>>,
+        steps: usize, depth: usize, sparse: &SparsePropagation, scratch: &mut SparseScratch, work: &mut dyn SolverWork,
+        output: &mut InventoryValues) -> Result<Vec<ValueVector>>
     {
         reserve_solver_items::<ValueVector>(work, values.len().saturating_mul(8))?;
         let duration = Interval::point(end).sub(Interval::point(start))?;
-        let (mut next, correction_time) = match propagation {
-            SegmentPropagation::Dense(powers, level) => (
-                powers[level].apply(values, work)?, duration.sub(Interval::point(powers[level].seconds))?,
-            ),
-            SegmentPropagation::Sparse(sparse, steps) => {
-                let step = duration.div_positive(Interval::point(steps as f64))?;
-                let weights = PoissonWeights::new(step, sparse.intensity, self.poisson_tail_tolerance, work)?;
-                let mut next = self.sparse_action(sparse, step, &weights, values, work)?;
-                for _ in 1..steps {
-                    next = self.sparse_action(sparse, step, &weights, &next, work)?;
-                }
-                (next, Interval::point(0.0))
-            }
+        let next = match known_end {
+            Some(next) => next,
+            None => self.propagate(start, end, values, steps, depth, sparse, scratch, work)?,
         };
         charge(work, self.states.len())?;
         // dH/dh = exp(hL)(LH(0)+r). A stochastic semigroup contracts
         // the componentwise global hull of the initial derivative.
-        let derivatives = self.states.iter().zip(values).map(|(state, value)| {
-            state.value_rate(value, |lots| {
-                let target = self.states.binary_search_by_key(&lots, |state| state.lots)
-                    .map_err(|_| "inventory jump outside lattice")?;
-                Ok(values[target].clone())
+        // Jump targets are the generator row after its diagonal entry.
+        let jump_targets = |index: usize| &sparse.targets[sparse.row_ends[index] + 1..sparse.row_ends[index + 1]];
+        let derivatives = self.states.iter().zip(values).enumerate().map(|(index, (state, value))| {
+            state.jumps.iter().zip(jump_targets(index)).try_fold(state.rate.vector()?.clone(), |flow, (jump, &target)| {
+                flow.add(&values[target].sub(value)?.scale(jump.rate_per_second)?)
             })
         }).collect::<Result<Vec<_>>>()?;
         let derivative = derivatives.iter().try_fold(ValueVector::zero(), |bound, local| bound.hull(local))?;
         // H''(h) = exp(hL)LH'(0). The chord error is bounded by h^2/8
         // times the curvature magnitude, and vanishes for affine value paths.
-        let curvature = self.states.iter().zip(&derivatives).try_fold(
-            ValueVector::zero(), |bound, (state, origin)| {
-                let local = state.jumps.iter().try_fold(ValueVector::zero(), |sum, jump| {
-                    let target = self.states.binary_search_by_key(&jump.target_lots, |state| state.lots)
-                        .map_err(|_| "inventory jump outside lattice")?;
+        let curvature = self.states.iter().zip(&derivatives).enumerate().try_fold(
+            ValueVector::zero(), |bound, (index, (state, origin))| {
+                let local = state.jumps.iter().zip(jump_targets(index)).try_fold(ValueVector::zero(), |sum, (jump, &target)| {
                     sum.add(&derivatives[target].sub(origin)?.scale(jump.rate_per_second)?)
                 })?;
                 bound.hull(&local)
             },
         )?;
-        if correction_time != Interval::point(0.0) {
-            let correction = derivative.scale(correction_time)?;
-            for value in &mut next { *value = value.add(&correction)?; }
-        }
         let flow = derivative.scale(Interval::new(0.0, duration.upper)?)?;
         let chord_factor = duration.mul(duration)?.scale(0.125)?.upper;
         let chord_error = curvature.scale(Interval::new(-chord_factor, chord_factor)?)?;
@@ -3136,18 +3070,11 @@ impl InventoryPolicy {
         }
         let midpoint = start + (end - start) * 0.5;
         if midpoint <= start || midpoint >= end { return Err("inventory time envelope precision exhausted".into()); }
-        let finer;
-        let child = match propagation {
-            SegmentPropagation::Dense(_, 0) => {
-                let intensity = self.uniformization_rate()?;
-                finer = [self.short_propagator((end - start) * 0.5, intensity, work)?];
-                SegmentPropagation::Dense(&finer, 0)
-            }
-            SegmentPropagation::Dense(powers, level) => SegmentPropagation::Dense(powers, level - 1),
-            SegmentPropagation::Sparse(sparse, steps) => SegmentPropagation::Sparse(sparse, (steps / 2).max(1)),
-        };
-        let middle = self.publish_segment(start, midpoint, values, child, work, output)?;
-        self.publish_segment(midpoint, end, &middle, child, work, output)
+        let child = (steps / 2).max(1);
+        let depth = depth + 1;
+        let middle = self.propagate(start, midpoint, values, child, depth, sparse, scratch, work)?;
+        let middle = self.publish_segment(start, midpoint, values, Some(middle), child, depth, sparse, scratch, work, output)?;
+        self.publish_segment(midpoint, end, &middle, Some(next), child, depth, sparse, scratch, work, output)
     }
 
     fn uniformization_rate(&self) -> Result<f64> {
@@ -3345,36 +3272,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn affine_action_reuses_orders_across_distinct_probability_supports() -> Result<()> {
-        let zero = Interval::point(0.0);
-        let uncertain = Interval::new(0.25, 0.75)?;
-        let transition = vec![
-            vec![uncertain, uncertain, zero],
-            vec![zero, uncertain, uncertain],
-            vec![zero, zero, Interval::point(1.0)],
-        ];
-        let values = [2.0, -4.0, 8.0].map(|offset| ValueVector {
-            maker_notional: Interval::point(10.0 + offset),
-            profit: Interval { lower: offset, upper: offset + 1.0 },
-            running_risk: Interval::point(10.0 - offset),
-            resources: [Interval::point(offset.abs()), Interval::point(2.0)],
-        });
-        let propagator = Propagator {
-            seconds: 1.0,
-            transition,
-            flow: vec![profit(1.0), profit(-2.0), profit(3.0)],
-        };
-        let mut work = 9usize;
-        let actual = propagator.apply(&values, &mut work)?;
-        assert_eq!(work, 0);
-        for ((row, flow), actual) in propagator.transition.iter().zip(&propagator.flow).zip(actual) {
-            let expected = ValueVector::conditional_mixture_iter(row.iter().copied().zip(&values))?.add(flow)?;
-            assert_eq!(actual, expected);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn jump_probability_matches_indicator_mixture() -> Result<()> {
         let outcomes = [((1, 1), (0.125, 0.5)), ((1, 2), (0.125, 0.5)), ((0, 0), (0.25, 0.5))]
             .into_iter().map(|(signed_fill_lots, (lower, upper))| {
@@ -3422,7 +3319,6 @@ mod tests {
                 },
                 InventoryState { lots: 1, jumps: Vec::new(), rate: InventoryRate::Vector(profit(5.0)), disposal: profit(0.0), reference_action: None, original_review: None },
             ],
-            maximum_step_seconds: 1.0,
             poisson_tail_tolerance: 1e-12,
             maximum_solver_work: 100_000,
             maximum_command_attempts: 0,
@@ -3435,26 +3331,26 @@ mod tests {
     }
 
     #[test]
-    fn sparse_and_dense_enclose_signed_affine_action() -> Result<()> {
+    fn sparse_action_encloses_signed_affine_action() -> Result<()> {
         let mut policy = policy();
         policy.states[0].rate = InventoryRate::Vector(profit(-2.0));
-        let values = [profit(-4.0), profit(3.0)];
+        let mut values = [profit(-4.0), profit(3.0)];
         let mut work = policy.maximum_solver_work;
         let intensity = policy.uniformization_rate()?;
         let duration = 0.08_f64;
         let time = Interval::new(duration.next_down(), duration.next_up())?;
         let weights = PoissonWeights::new(time, intensity, policy.poisson_tail_tolerance, &mut work)?;
-        let sparse = SparsePropagation { rows: policy.uniformized_rows(intensity)?, intensity, stride: 9 };
-        let sparse = policy.sparse_action(&sparse, time, &weights, &values, &mut work)?;
-        let dense = policy.short_propagator(duration, intensity, &mut work)?.apply(&values, &mut work)?;
+        let sparse = policy.sparse_propagation(intensity, &mut work)?;
+        let mut scratch = InventoryPolicy::sparse_scratch(&sparse, &mut work)?;
+        let flow = InventoryPolicy::step_flow(&sparse, &mut scratch, &weights, &mut work)?;
+        InventoryPolicy::sparse_action(&sparse, &mut scratch, time, &weights, &flow, &mut values, &mut work)?;
         let stay = (-10.0 * duration).exp();
         let expected = [
             3.0 - 7.0 * stay + 5.0 * duration - 0.7 * (1.0 - stay),
             3.0 + 5.0 * duration,
         ];
-        for ((sparse, dense), expected) in sparse.iter().zip(&dense).zip(expected) {
-            assert!(sparse.profit.contains(expected) && dense.profit.contains(expected));
-            assert!(sparse.profit.width() < 1e-9 && dense.profit.width() < 1e-9);
+        for (value, expected) in values.iter().zip(expected) {
+            assert!(value.profit.contains(expected) && value.profit.width() < 1e-9);
         }
         Ok(())
     }
@@ -3598,13 +3494,12 @@ mod tests {
     fn affine_uniformization_matches_absorbing_chain() -> Result<()> {
         let policy = policy();
         let mut work = policy.maximum_solver_work;
-        let short = policy.short_propagator(0.05, policy.uniformization_rate()?, &mut work)?;
-        let doubled = short.square(&mut work)?;
-        for propagator in [short, doubled] {
-            let t = propagator.seconds;
+        let sparse = policy.sparse_propagation(policy.uniformization_rate()?, &mut work)?;
+        let mut scratch = InventoryPolicy::sparse_scratch(&sparse, &mut work)?;
+        let terminal = [profit(3.0), profit(7.0)];
+        for (t, steps) in [(0.05, 1), (0.1, 2)] {
+            let value = policy.propagate(0.0, t, &terminal, steps, 0, &sparse, &mut scratch, &mut work)?;
             let survival = (-10.0 * t).exp();
-            let terminal = [profit(3.0), profit(7.0)];
-            let value = propagator.apply(&terminal, &mut work)?;
             let expected = 3.0 * survival + 7.0 * (1.0 - survival) + 5.0 * t - 0.3 * (1.0 - survival);
             assert!(value[0].profit.contains(expected), "{:?} omits {expected}", value[0].profit);
             assert!(value[1].profit.contains(7.0 + 5.0 * t));
@@ -3614,9 +3509,12 @@ mod tests {
     }
 
     #[test]
-    fn day_long_path_refines_by_error_instead_of_jump_count() -> Result<()> {
+    fn day_long_path_publishes_by_error_instead_of_step_count() -> Result<()> {
         let mut policy = policy();
         policy.states[0].rate = InventoryRate::Vector(profit(5.0));
+        // Sparse uniformization costs one generator pass per unit of Poisson
+        // mean; a day at 0.01 jumps per second keeps that mean at 864.
+        policy.states[0].jumps[0].rate_per_second = Interval::point(0.01);
         policy.funding.push(InventoryFunding {
             earliest_ns: 1,
             earliest_remaining_seconds: 36_000.0,
