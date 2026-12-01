@@ -1569,7 +1569,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     let mut saved_at = Instant::now();
     let mut saved_sequence = current.position.as_ref().map_or(0, |position| position.0);
     let mut saved_position = current.wal_position;
-    let checkpoint_bytes = match config.core_wal_checkpoint.every_bytes {
+    let checkpoint_bytes = match crate::daemon::CheckpointConfig::default().every_bytes {
         0 => config.core_wal_reserves().0.max(config.maximum_record_bytes as u64),
         bytes => bytes,
     };
@@ -1755,7 +1755,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
         checkpoint_pending |= changed;
         status_pending |= changed;
         let sequence = current.position.as_ref().map_or(0, |position| position.0);
-        let record_budget = config.core_wal_checkpoint.every_records;
+        let record_budget = crate::daemon::CheckpointConfig::default().every_records;
         let required_save = decided || (checkpoint_pending && (release_pending || saved_sequence == 0
             || (record_budget > 0 && sequence.saturating_sub(saved_sequence) >= record_budget)
             || current.wal_position.zip(saved_position).is_some_and(|(position, saved)| {

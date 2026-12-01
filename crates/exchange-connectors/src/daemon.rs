@@ -134,30 +134,16 @@ pub struct ConfigFile {
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
     #[serde(default = "default_wal_bytes")]
     pub maximum_core_wal_bytes: u64,
-    /// Distance below `maximum_core_wal_bytes` at which the core stops
-    /// admitting risk and latches `wal_budget`. Default: one eighth.
-    #[serde(default)]
-    pub core_wal_soft_bytes: Option<u64>,
-    /// Final core WAL bytes kept for cancel/reduce/reconciliation/halt
-    /// records. Default: one sixteenth.
-    #[serde(default)]
-    pub core_wal_reserved_bytes: Option<u64>,
     /// `strict` (default) refuses a WAL with an incomplete final record;
     /// `repair_torn` quarantines and drops that one record on resume.
     #[serde(default)]
     pub wal_tail_policy: TailPolicy,
-    /// Group commit of public observation records in the Core WAL.
-    #[serde(default)]
-    pub wal_group_commit: GroupCommitConfig,
     /// Rotate the core WAL into segment files of about this size. With
     /// checkpoints, sealed segments covered by verified recovery and consumer
     /// watermarks are deleted and leave the byte budget; without rotation nothing can be
     /// reclaimed. None (default): one file.
     #[serde(default)]
     pub core_wal_segment_bytes: Option<u64>,
-    /// Kernel state checkpoints of the core WAL (default on).
-    #[serde(default)]
-    pub core_wal_checkpoint: CheckpointConfig,
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
     /// Read-only status socket (`<instance>/status.sock`). Absent: no status
@@ -172,24 +158,12 @@ pub struct ConfigFile {
     pub core: Config,
     pub core_wal: PathBuf,
     pub stop_file: PathBuf,
-    /// Ingress records the stream workers may queue ahead of the service.
-    /// Sized for venue bursts (3 600+ book messages within a few
-    /// hundred milliseconds); every slot is allocated up front.
-    #[serde(default = "default_queue_capacity")]
-    pub queue_capacity: usize,
-    /// Ingress records the service applies per loop turn before it serves
-    /// the model, the driver and the control socket again.
-    #[serde(default = "default_batch_records")]
-    pub maximum_batch_records: usize,
     pub maximum_record_bytes: usize,
     pub timeout_ms: u64,
     /// Consecutive unstable connections a stream worker tolerates before it
     /// gives up and the service stops. Planned rotations and overload
     /// resubscriptions do not count (`stream::run_with_clock`).
     pub reconnects: u32,
-    /// A connection ready for at least this long clears that count.
-    #[serde(default = "default_reconnect_reset_after_ms")]
-    pub reconnect_reset_after_ms: u64,
     /// Interval between client WebSocket pings; on a quiet market the pong is
     /// the only evidence that the connection is alive, so the feed health TTL
     /// (`core.safety_policy.health_ttl_ms`) must exceed it.
@@ -198,12 +172,6 @@ pub struct ConfigFile {
     /// A connection without any inbound frame for this long is dead.
     #[serde(default = "default_silence_timeout_ms")]
     pub silence_timeout_ms: u64,
-    /// What a public ingress overload does (`OverloadConfig`).
-    #[serde(default)]
-    pub public_overload: OverloadConfig,
-    /// When the monotonic clock is taken to have missed time (`ClockJumpConfig`).
-    #[serde(default)]
-    pub clock_jump: ClockJumpConfig,
 }
 /// The service clock is monotonic and, on macOS and Linux, stops while the
 /// host sleeps: a backlog read after waking would look fresh. Each loop turn
@@ -410,19 +378,13 @@ fn default_wal_bytes() -> u64 {
 pub const DEFAULT_QUEUE_CAPACITY: usize = 65_536;
 /// Upper bound of one preallocated ingress queue slot.
 pub const INGRESS_SLOT_BYTES: usize = 152;
-fn default_queue_capacity() -> usize {
-    DEFAULT_QUEUE_CAPACITY
-}
-fn default_batch_records() -> usize {
-    4096
-}
+/// Ingress records the service applies per loop turn before it serves the
+/// model, the driver and the control socket again.
+const MAXIMUM_BATCH_RECORDS: usize = 4096;
 fn default_ping_interval_ms() -> u64 {
     ConfigFile::default_stream_tuning()
         .ping_interval
         .as_millis() as u64
-}
-fn default_reconnect_reset_after_ms() -> u64 {
-    stream::DEFAULT_RECONNECT_RESET_AFTER.as_millis() as u64
 }
 fn default_silence_timeout_ms() -> u64 {
     ConfigFile::default_stream_tuning()
@@ -778,13 +740,7 @@ pub struct Report {
 impl ConfigFile {
     /// (soft, reserved) distances below `maximum_core_wal_bytes`.
     pub fn core_wal_reserves(&self) -> (u64, u64) {
-        let soft = self
-            .core_wal_soft_bytes
-            .unwrap_or(self.maximum_core_wal_bytes / 8);
-        let reserved = self
-            .core_wal_reserved_bytes
-            .unwrap_or((self.maximum_core_wal_bytes / 16).min(soft));
-        (soft, reserved)
+        (self.maximum_core_wal_bytes / 8, self.maximum_core_wal_bytes / 16)
     }
     pub fn default_stream_tuning() -> stream::Tuning {
         stream::Tuning::default()
@@ -794,7 +750,6 @@ impl ConfigFile {
         stream::Tuning {
             ping_interval: Duration::from_millis(self.ping_interval_ms),
             silence_timeout: Duration::from_millis(self.silence_timeout_ms),
-            reconnect_reset_after: Duration::from_millis(self.reconnect_reset_after_ms),
             ..Self::default_stream_tuning()
         }
     }
@@ -827,9 +782,6 @@ impl ConfigFile {
         let ttl = self.core.safety_policy.health_ttl_ms;
         if ping == 0 {
             return Err("ping_interval_ms must be positive".into());
-        }
-        if self.reconnect_reset_after_ms == 0 {
-            return Err("reconnect_reset_after_ms must be positive".into());
         }
         if silence <= ping {
             return Err(format!(
@@ -889,17 +841,6 @@ impl ConfigFile {
         if self.execution.clock_check_interval_ms == 0 {
             return Err("execution.clock_check_interval_ms must be positive".into());
         }
-        if self.public_overload.window_ms == 0 {
-            return Err("public_overload window_ms must be positive".into());
-        }
-        if self.clock_jump.maximum_skew_ms < 100
-            || self.clock_jump.maximum_loop_gap_ms <= self.clock_jump.maximum_skew_ms
-        {
-            return Err(
-                "clock_jump.maximum_skew_ms must be at least 100 and below maximum_loop_gap_ms"
-                    .into(),
-            );
-        }
         let (soft, reserved) = self.core_wal_reserves();
         if reserved > soft || soft > self.maximum_core_wal_bytes {
             return Err("invalid core WAL reserves".into());
@@ -922,7 +863,7 @@ impl ConfigFile {
         {
             return Err("core WAL soft watermark leaves no room for one record".into());
         }
-        if let Some(policy) = self.core_wal_checkpoint.policy() {
+        if let Some(policy) = CheckpointConfig::default().policy() {
             policy.validate()?;
             // Steady state with archiving: segment 0, the segments since the
             // oldest kept checkpoint and the active one stay in place, with
@@ -983,8 +924,6 @@ impl ConfigFile {
         validate_execution_timing(self, execution)?;
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
-            || self.queue_capacity == 0
-            || self.maximum_batch_records == 0
             || self.maximum_record_bytes == 0
             || self.timeout_ms == 0
             || self.maximum_core_wal_bytes < self.maximum_record_bytes as u64
@@ -1211,12 +1150,12 @@ pub(crate) fn run_stoppable(
         engine.allow_journal_reader_group()?;
     }
     engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
-    engine.set_checkpoint_policy(config.core_wal_checkpoint.policy())?;
+    engine.set_checkpoint_policy(CheckpointConfig::default().policy())?;
     engine.set_journal_maximum_bytes(config.maximum_core_wal_bytes)?;
     let (soft, reserved) = config.core_wal_reserves();
     engine.set_journal_reserves(soft, reserved)?;
     config.binding.bind_engine(&mut engine)?;
-    let group = config.wal_group_commit.bounds();
+    let group = GroupCommitConfig::default().bounds();
     engine.set_group_commit(group)?;
     let last_stop = engine.state().previous_service_stop.clone();
     // The run report is only written at exit; a repair must be visible now.
@@ -1401,14 +1340,14 @@ pub(crate) fn run_stoppable(
     // a stop before connecting streams or beginning that bootstrap.
     startup_interrupted |= startup_stop();
     let gate = Arc::new(AtomicBool::new(false));
-    let (budget_tx, budget_rx) = mpsc::sync_channel(config.maximum_batch_records);
+    let (budget_tx, budget_rx) = mpsc::sync_channel(MAXIMUM_BATCH_RECORDS);
     let broker = crate::broker::Broker::new(
         budget_tx,
         Duration::from_millis(config.timeout_ms),
         &engine.state().requests,
     );
     let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::sync_channel(config.queue_capacity);
+    let (tx, rx) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
     let mut workers = Vec::new();
     let restart_public = stream::Restart::default();
     let restart_private = stream::Restart::default();
@@ -1526,7 +1465,7 @@ pub(crate) fn run_stoppable(
         };
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
-    let mut clock = ClockWatch::new(config.clock_jump);
+    let mut clock = ClockWatch::new(ClockJumpConfig::default());
     // Anchor the first turn to the same wall sample as the reactor epoch.
     clock.turn(0, startup_wall_ns);
     // Journal replay and learning recovery ran since that sample. They are
@@ -1540,8 +1479,8 @@ pub(crate) fn run_stoppable(
     let mut public_connection: Option<u32> = None;
     let mut private_connection: Option<u32> = None;
     let mut overloads = OverloadWindow::new(
-        config.public_overload.maximum,
-        Duration::from_millis(config.public_overload.window_ms),
+        OverloadConfig::default().maximum,
+        Duration::from_millis(OverloadConfig::default().window_ms),
     );
     let backlog_ns = execution.recovery.health_ttl_ms
         .checked_mul(1_000_000)
@@ -1697,7 +1636,7 @@ pub(crate) fn run_stoppable(
                 }
                 engine.commit_pending()?;
             }
-            for _ in 0..config.maximum_batch_records {
+            for _ in 0..MAXIMUM_BATCH_RECORDS {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
                     break;
                 }
@@ -1772,7 +1711,7 @@ pub(crate) fn run_stoppable(
                 last_status = Some(Instant::now());
             }
             // Drain a bounded batch of ingress records per turn. The batch is
-            // bounded by maximum_batch_records so a continuously full queue cannot starve
+            // bounded by MAXIMUM_BATCH_RECORDS so a continuously full queue cannot starve
             // the safety/lease driver tick: the driver runs every loop iteration,
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
@@ -1786,7 +1725,7 @@ pub(crate) fn run_stoppable(
             // slow records, and a long drain would read as a stalled process.
             let draining = Instant::now();
             let mut drain_cut = false;
-            while drained < config.maximum_batch_records {
+            while drained < MAXIMUM_BATCH_RECORDS {
                 // Not while one is still being written: the next begins when
                 // that one has finished, and ingress is not held for it.
                 if checkpoint_job.is_none() && engine.checkpoint_due() {
@@ -1857,7 +1796,7 @@ pub(crate) fn run_stoppable(
                         return Err(format!(
                             "public ingress overloaded more than {} times within {} ms; \
                              service stopped",
-                            config.public_overload.maximum, config.public_overload.window_ms
+                            OverloadConfig::default().maximum, OverloadConfig::default().window_ms
                         ));
                     }
                 }
@@ -2327,7 +2266,7 @@ pub(crate) fn run_stoppable(
                 );
             }
             let no_backlog =
-                drained < config.maximum_batch_records && !checkpoint_cut && !drain_cut;
+                drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut;
             let emit_lifecycle_notes = |notes: Vec<crate::model_lifecycle::Note>, engine: &Engine| {
                         for note in notes {
                             let mut event = Log::new(Category::Model, Reason::ModelLifecycle)
