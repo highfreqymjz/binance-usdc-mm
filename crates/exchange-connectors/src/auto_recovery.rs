@@ -1507,12 +1507,15 @@ impl Refresh {
     ) -> Result<RefreshProgress> {
         let result = self.step_reads(engine, session, io);
         let launched = io.launch(engine);
-        // In-flight or budget waits keep the old bounded expiry. Actual
-        // failures invalidate the old grant immediately, requiring full
-        // recovery while the existing protective channels remain available.
+        // In-flight or budget waits keep the old bounded expiry, and so does
+        // a read that failed to arrive (transport, rejection, lost worker):
+        // a missing read says nothing about the account, the next light
+        // refresh retries it, and the grant still lapses on its own expiry.
+        // Anything else invalidates the grant and requires full recovery.
         if let Err(reason) = &result
             && reason != crate::service::READ_PENDING
             && !crate::driver::budget_refused(reason)
+            && !crate::driver::recovery_cycle_failed(reason)
         {
             eprintln!("account refresh required: read step failed: {reason}");
             engine.apply(Event::Trip {
