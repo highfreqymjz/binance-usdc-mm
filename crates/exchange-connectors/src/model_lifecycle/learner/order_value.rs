@@ -100,9 +100,11 @@ impl JointRestingCut {
         let position = state.ledger.position;
         if lot <= 0 || position % lot != 0 { return None; }
         let mut orders = Vec::new();
-        for (&id, order) in &state.execution.orders {
+        for (key, order) in state.execution.orders.iter() {
             if !order.resting || order.command_pending || order.reduce_only { return None; }
+            let id = key.id;
             let managed = state.orders.get(&id)?;
+            if managed.generation != key.generation { return None; }
             let queue = order.queue_ahead_lots?;
             queue.validate().ok()?;
             orders.push(JointRestingOrderCut {
@@ -320,7 +322,7 @@ impl OrderLearning {
                     && let Some(origin) = &path.joint_resting
                     && (after.active_orders().len() < origin.orders.len()
                         || origin.orders.iter().any(|order| {
-                            after.execution.orders.get(&order.id)
+                            after.execution.orders.get(&mm_core::joint::control::OrderKey { id: order.id, generation: order.generation })
                                 .is_some_and(|current| current.remaining_lots < order.remaining_lots)
                         }))
                 {
@@ -777,7 +779,7 @@ impl OrderLearning {
             for (_, cut) in &observations[1..] {
                 let (lots, ahead, age) = cut.member(member_index)
                     .ok_or("joint portfolio observations have different geometry")?;
-                queue = queue.hull(ahead)?;
+                queue = queue.hull(ahead);
                 minimum_remaining = minimum_remaining.min(lots);
                 maximum_remaining = maximum_remaining.max(lots);
                 minimum_age = minimum_age.min(age);
