@@ -1457,10 +1457,9 @@ impl Driver {
                             ));
                         }
                         Err(reason) if recovery_cycle_failed(&reason) => {
-                            // Nothing was renewed; a full cycle is next.
+                            // Nothing was renewed; the next light refresh
+                            // retries while the current grant lasts.
                             self.reads.abandon(engine)?;
-                            self.full_required = true;
-                            self.last_recovery_ns = 0;
                             self.note_refresh(
                                 engine,
                                 crate::runlog::Reason::RecoveryAbandoned,
