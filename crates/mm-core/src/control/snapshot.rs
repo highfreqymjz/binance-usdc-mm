@@ -13,7 +13,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 50;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 51;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -92,28 +92,17 @@ pub struct ClearanceScope {
 /// Structural resting-order and command domain, without execution history.
 ///
 /// Every own order priced inside `[minimum_price_ticks, maximum_price_ticks]`
-/// whose portfolio stays within the continuation's gross and order capacity
-/// is valued by the same whole-path envelope: worst-case fills of the whole
-/// capacity at these prices against the Official Mark support, fees, fee
-/// rounding, Funding, margin, requests and Mark variation through disposal.
-/// The residual is that envelope relative to the inventory reference. It
-/// contains zero, the residual of an order cancelled at the next review (the
-/// cancel option); its upper end is the structural whole-path bound. It does
-/// not depend on queue position, order age or the other orders, so one value
-/// covers single orders, two-sided portfolios and every successor subset.
-/// A kernel review step ends at its first public event, and one aggregate
-/// trade has a single aggressor, so within that one event at most one side
-/// fills. Over the rest of the path both orders can fill on different later
-/// events in any order; the envelope bounds wealth for every such sequence of
-/// both sides' fills up to the whole capacity, assuming neither exclusivity
-/// nor independence across events. It is an enclosure, not the event-by-event
-/// joint inventory moments (including the bid x ask cross term).
+/// (the covered displayed book at publication, where a queue is known) whose
+/// portfolio stays within the continuation's gross and order capacity is
+/// valued structurally by the kernel: the review row of the command or Keep,
+/// then the orders that still rest are propagated event by event through the
+/// review (`control::resting`). The command path bounds of the continuation
+/// value only an unresolved command result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuralOrderDomain {
     pub minimum_price_ticks: i64,
     pub maximum_price_ticks: i64,
-    pub residual: ValueVector,
 }
 
 impl StructuralOrderDomain {
@@ -122,10 +111,7 @@ impl StructuralOrderDomain {
     }
 
     fn validate(&self) -> Result<()> {
-        self.residual.validate()?;
-        if self.minimum_price_ticks <= 0 || self.minimum_price_ticks > self.maximum_price_ticks
-            || self.residual.hull(&ValueVector::zero())? != self.residual
-        {
+        if self.minimum_price_ticks <= 0 || self.minimum_price_ticks > self.maximum_price_ticks {
             return Err("invalid structural order domain".into());
         }
         Ok(())
@@ -831,12 +817,6 @@ impl LocalContinuation {
         })
     }
 
-    /// The structural residual of any nonempty surviving portfolio whose
-    /// orders the kernel has checked against the domain. None without one.
-    pub(super) fn structural_portfolio_residual(&self) -> Option<&ValueVector> {
-        self.structural_orders.as_ref().map(|domain| &domain.residual)
-    }
-
     pub(super) fn structural_covers_prices(&self, mut prices: impl Iterator<Item = i64>) -> Option<bool> {
         self.structural_orders.as_ref().map(|domain| prices.all(|price| domain.covers_price(price)))
     }
@@ -852,10 +832,6 @@ impl LocalContinuation {
         &self, order: &KernelOrder, minimum: i64, maximum: i64, remaining: Interval,
         elapsed_ns: std::ops::RangeInclusive<u64>,
     ) -> Result<ValueVector> {
-        if self.structural_orders.is_some() {
-            return self.resting_order_value_at_ages(order, minimum, maximum, remaining, 0..=0)
-                .map(|(value, _)| value);
-        }
         let age = match order.resting_age {
             RestingAge::Entry => 0,
             RestingAge::Confirmed(age) => age,
@@ -878,13 +854,8 @@ impl LocalContinuation {
         if maximum == 0 {
             return Ok((ValueVector::zero(), u64::MAX));
         }
-        if let Some(domain) = &self.structural_orders {
-            // Queue, age and remaining quantity do not enter the structural
-            // envelope; it already contains the cancelled (zero) residual.
-            if !self.covers_order_price(order) {
-                return Err("Unknown: order lies outside the structural order domain".into());
-            }
-            return Ok((domain.residual.clone(), u64::MAX));
+        if self.structural_orders.is_some() {
+            return Err("structural resting orders are valued by the kernel propagation".into());
         }
         let mut age_valid_for_ns = u64::MAX;
         let mut next = minimum.max(1);

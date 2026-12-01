@@ -1010,7 +1010,10 @@ pub(crate) fn inventory_reference_rows(
             let mut forecast_data = kernel::CommandForecast::default();
             let state = kernel::command_inventory_state(
                 &command_probe, review, &command, continuation, source_remaining, terminal_paths.take(), fee_rounding_scale,
-                lattice, disposal.clone(), constraints, work, inputs.contract, forecast.as_ref().map(|_| &mut forecast_data),
+                lattice, disposal.clone(), constraints, work, inputs.contract,
+                // The inventory continuation is being solved from these rows:
+                // a resting remainder is cancelled at the next cut.
+                None, forecast.as_ref().map(|_| &mut forecast_data),
             )?;
             if let Some(output) = forecast.as_deref_mut() {
                 *output = forecast_data.evaluate(work).unwrap_or_default();
@@ -1449,7 +1452,8 @@ pub(crate) fn optimize_live_quotes(
             review.waiting_state(lots, Interval::point(inputs.capital_money), disposal.clone(), Some(constraints), &mut work)?
         } else {
             review.keeping_state(
-                &probe, continuation, fee_scale, &lattice, disposal.clone(), constraints, &mut work,
+                &probe, continuation, fee_scale, &lattice, disposal.clone(), constraints,
+                Some(values.as_ref()), inputs.contract, &mut work,
             )?
         };
         let command_probe = KernelInput { requests: 1.0, ..probe };
@@ -1508,7 +1512,7 @@ pub(crate) fn optimize_live_quotes(
                 let action = kernel::command_inventory_state(
                     &command_probe, &mut review, &command, continuation, Interval::point(remaining.upper), None,
                     fee_scale, &lattice, disposal.clone(), Some(constraints), work, inputs.contract,
-                    Some(&mut forecast),
+                    Some(values.as_ref()), Some(&mut forecast),
                 )?;
                 let (score, inventory_jump) = action.compare_review(
                     &baseline, constraints, &mut scratch, origin_score, work,

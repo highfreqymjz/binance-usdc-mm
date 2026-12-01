@@ -265,13 +265,16 @@ fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
 /// sample count at once. Points finer than the band carry no information, so
 /// about 1/e order statistics are kept, evenly spaced in confirmed rank.
 fn confirmation_latency_law(
-    samples: &[VecDeque<Option<f64>>; 3],
+    samples: &[VecDeque<(Option<f64>, bool)>; 3],
 ) -> Result<mm_core::control::model::ConfirmationLatencyLaw> {
     use mm_core::control::model::{ConfirmationLatencyLaw, ConfirmationLatencyPoint};
     let mut law = ConfirmationLatencyLaw::default();
+    let amends = &samples[2];
+    let terminated = amends.iter().filter(|(_, terminated)| *terminated).count();
+    law.amend_termination = Some(binomial_fraction(terminated as u64, amends.len() as u64)?);
     for (operation, observations) in samples.iter().enumerate() {
         let total = observations.len();
-        let mut confirmed: Vec<f64> = observations.iter().flatten().copied()
+        let mut confirmed: Vec<f64> = observations.iter().filter_map(|(seconds, _)| *seconds)
             .filter(|seconds| seconds.is_finite() && *seconds >= 0.0).collect();
         if total == 0 || confirmed.is_empty() {
             continue;
@@ -356,9 +359,10 @@ struct ExecutionStatistics {
     timed_amend_confirmations: VecDeque<f64>,
     /// Post, Cancel, Amend decision commands in attempt order: the seconds
     /// from the decision cut to the received confirmation of an accepted
-    /// command, None for one rejected, abandoned, terminated or untimed.
+    /// command, None for one rejected, abandoned, terminated or untimed;
+    /// and whether the venue terminated the order instead (amend_cancelled).
     #[serde(default)]
-    decision_confirmations: [VecDeque<Option<f64>>; 3],
+    decision_confirmations: [VecDeque<(Option<f64>, bool)>; 3],
     confirmations_without_acquisition_time: u64,
     /// Post, Cancel, Amend. Sample enclosures describe individual outcomes.
     command_races: [CommandEffectObservations; 3],
@@ -601,8 +605,9 @@ impl ExecutionStatistics {
                     if let Some(operation) = ["Post", "Cancel", "Amend"].iter()
                         .position(|name| action.get(*name).is_some())
                     {
-                        let accepted = status == "Confirmed"
-                            && record["receipt"]["outcome"].as_str() != Some("amend_cancelled");
+                        let terminated = status == "Confirmed"
+                            && record["receipt"]["outcome"].as_str() == Some("amend_cancelled");
+                        let accepted = status == "Confirmed" && !terminated;
                         let seconds = accepted.then(|| record["confirmation_receive_ns"].as_u64()
                             .and_then(|received| received.checked_sub(decided))
                             .map(|elapsed| elapsed as f64 / 1e9)).flatten();
@@ -610,7 +615,7 @@ impl ExecutionStatistics {
                         while samples.len() >= MAX_FILL_OUTCOMES {
                             samples.pop_front();
                         }
-                        samples.push_back(seconds);
+                        samples.push_back((seconds, terminated));
                     }
                 }
                 let id = record["command_id"].as_u64().unwrap_or(0);

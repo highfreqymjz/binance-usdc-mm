@@ -728,6 +728,12 @@ pub struct ConfirmationLatencyPoint {
 pub struct ConfirmationLatencyLaw {
     /// Post, Cancel and Amend, each sorted by strictly increasing time.
     pub operations: [Vec<ConfirmationLatencyPoint>; 3],
+    /// Share of attempted decision amendments that the venue answered by
+    /// terminating the order (amend_cancelled) instead of amending it. The
+    /// time of termination is not retained, so this bounds only the
+    /// probability that it has happened by a given time from above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amend_termination: Option<Interval>,
 }
 
 impl ConfirmationLatencyLaw {
@@ -753,6 +759,12 @@ impl ConfirmationLatencyLaw {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(share) = self.amend_termination {
+            share.validate()?;
+            if share.lower < 0.0 || share.upper > 1.0 {
+                return Err("amend termination share outside the unit interval".into());
+            }
+        }
         for points in &self.operations {
             for point in points {
                 point.confirmed.validate()?;

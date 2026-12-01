@@ -1016,9 +1016,11 @@ impl OrderLearning {
     /// the prices at which a Post, a resting order or either generation of an
     /// Amend has a known queue. Any order portfolio inside the funded gross
     /// domain is covered, independent of the inventory at this cut, so the
-    /// order capacity is the whole gross domain. Every command outcome and
-    /// every surviving resting portfolio is enclosed by one worst-case
-    /// whole-path bound over those prices and that capacity. Clearance time is
+    /// order capacity is the whole gross domain. The Trader kernel values
+    /// resting orders and settled command outcomes by event-by-event
+    /// propagation through the review. The worst-case whole-path bound over
+    /// those prices and that capacity is kept for the inventory reference
+    /// domain and for an unresolved command result only. Clearance time is
     /// the authorized disposal window before the next excluded Funding,
     /// requests the authorized request rate over it, and Mark variation the
     /// Official Mark QR rate integrated over the path.
@@ -1065,13 +1067,13 @@ impl OrderLearning {
         if minimum_price_ticks > maximum_price_ticks {
             return Err("structural clearance has an empty covered price domain".into());
         }
-        let WholePath { end, reference, residual, bounds, .. } = whole_path_bounds(
+        let WholePath { end, reference, bounds, .. } = whole_path_bounds(
             state, model, funding, rows, now, gross, capacity, maximum_duration, maximum_requests,
             variation, [minimum_price_ticks, maximum_price_ticks].into_iter(),
             Some(gross), std::iter::empty(),
         )?;
         let structural_orders = mm_core::control::snapshot::StructuralOrderDomain {
-            minimum_price_ticks, maximum_price_ticks, residual,
+            minimum_price_ticks, maximum_price_ticks,
         };
         Ok(OrderContinuationEvidence {
             through: through.clone(),
