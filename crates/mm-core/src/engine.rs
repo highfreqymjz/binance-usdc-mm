@@ -8324,6 +8324,16 @@ pub struct Engine {
     appended: std::collections::VecDeque<(u64, u64, [u8; 32])>,
     publication_verification: Option<PublicationVerification>,
     verified_publication_cuts: PublicationHashes,
+    /// In-process learning: sees every accepted record once, in WAL order,
+    /// with the states before and after it (never journaled).
+    observer: Option<Box<dyn CommitObserver>>,
+    checkpoint_requested: bool,
+}
+/// The single writer's learning entry (final design §1): every accepted
+/// record with its chain position and the states around it. Called on the
+/// event thread after the record joins the chain; it must stay incremental.
+pub trait CommitObserver: Send {
+    fn observe(&mut self, sequence: u64, chain_hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>);
 }
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -8448,6 +8458,10 @@ struct CheckpointAnchor {
 impl CheckpointWork {
     /// Encodes the state, verifies that it reads back as itself, and writes
     /// it durably as the checkpoint of its journal. Touches no kernel state.
+    /// The cut this checkpoint is taken at.
+    pub fn cut(&self) -> (u64, [u8; 32]) {
+        (self.sequence, self.hash)
+    }
     pub fn write(self) -> Result<CheckpointFile> {
         let (path, bytes, stamp, archives) = crate::checkpoint::write_state(
             &self.journal,
@@ -8917,34 +8931,6 @@ fn verify_cut_chain(
     Err("publication cut is outside the verified durable Core WAL".into())
 }
 
-/// Authenticate a pending model against a committed Core head during Learner
-/// recovery. The caller holds the retention lock while reading the WAL.
-pub fn verify_pending_model_cuts(
-    path: &Path, max_record: usize, state: &State, head: (u64, [u8; 32]), model: &Model,
-) -> Result<()> {
-    let known = installed_publication_hashes(state)?;
-    let mut missing = BTreeMap::new();
-    for cut in model_publication_cuts(model) {
-        cut.validate()?;
-        let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid publication chain hash")?;
-        if cut.sequence > head.0 || (cut.sequence == head.0 && hash != head.1) {
-            return Err("publication cut lies outside the durable Core WAL".into());
-        }
-        if let Some(actual) = known.get(&cut.sequence) {
-            if *actual != hash {
-                return Err("publication cut has a different Core WAL hash".into());
-            }
-        } else if cut.sequence != head.0 {
-            record_publication_cut(&mut missing, cut.sequence, hash)?;
-        }
-    }
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let reader = Journal::retained_suffix_reader(path, max_record)?;
-    verify_cut_chain(reader, head, &missing, &AtomicBool::new(false))
-}
-
 fn record_publication_cut(cuts: &mut BTreeMap<u64, [u8; 32]>, sequence: u64, hash: [u8; 32]) -> Result<()> {
     if cuts.insert(sequence, hash).is_some_and(|previous| previous != hash) {
         return Err("publication contains conflicting Core WAL hashes".into());
@@ -9239,11 +9225,22 @@ impl Engine {
             appended,
             publication_verification: None,
             verified_publication_cuts: BTreeMap::new(),
+            observer: None,
+            checkpoint_requested: false,
         }
     }
-    /// Recently appended records whose cut the Learner may still name: its
-    /// publication trails the committed watermark by its own cycle.
+    /// Recently appended records whose cut an in-process solve may still
+    /// name: its result trails the head by the solve's own duration.
     pub const APPENDED_CUTS: usize = 1 << 17;
+
+    /// Attach (or detach) the in-process learning observer.
+    pub fn set_observer(&mut self, observer: Option<Box<dyn CommitObserver>>) {
+        self.observer = observer;
+    }
+    /// The current state, shared: an immutable snapshot for background work.
+    pub fn shared_state(&self) -> Arc<State> {
+        Arc::clone(&self.state)
+    }
 
     /// Last accepted WAL record, including records awaiting group commit.
     pub fn wal_sequence(&self) -> u64 {
@@ -9351,11 +9348,16 @@ impl Engine {
         self.checkpoints = policy;
         Ok(())
     }
+    /// Checkpoint at the next opportunity: in-process learning made a
+    /// decision (a fitted law) that should not wait for the record interval.
+    pub fn request_checkpoint(&mut self) {
+        self.checkpoint_requested = true;
+    }
     /// A checkpoint interval has passed.
     pub fn checkpoint_due(&self) -> bool {
         self.checkpoints.is_some_and(|policy| {
             let (next, _) = self.journal.head();
-            self.operating_close_checkpoint_due() || next.saturating_sub(self.since.0) >= policy.every_records
+            self.checkpoint_requested || self.operating_close_checkpoint_due() || next.saturating_sub(self.since.0) >= policy.every_records
                 || self.journal.appended_bytes().saturating_sub(self.since.1) >= policy.every_bytes
         })
     }
@@ -9380,6 +9382,7 @@ impl Engine {
         let (next, hash) = self.journal.head();
         // A failed attempt waits one interval before the next.
         self.since = (next, self.journal.appended_bytes());
+        self.checkpoint_requested = false;
         let sequence = next.checked_sub(1).ok_or("empty core journal")?;
         // This engine holds the writer lock: no checkpoint of its own is in
         // progress, and an offline writer's temporary file is locked.
@@ -9530,11 +9533,6 @@ impl Engine {
         let bytes = crate::checkpoint::companion_bytes(&self.path)?;
         self.journal.set_companion_bytes(bytes);
         Ok(())
-    }
-    /// See `Journal::set_segment_bytes`.
-    #[cfg(unix)]
-    pub fn allow_journal_reader_group(&mut self) -> Result<()> {
-        self.journal.allow_reader_group()
     }
     pub fn set_journal_segment_bytes(&mut self, limit: Option<u64>) -> Result<()> {
         self.journal.set_segment_bytes(limit)
@@ -9843,8 +9841,12 @@ impl Engine {
         if self.appended.len() >= Self::APPENDED_CUTS {
             self.appended.pop_front();
         }
-        self.appended.push_back((sequence, next.sequence, self.journal.head().1));
-        self.state = Arc::new(next);
+        let hash = self.journal.head().1;
+        self.appended.push_back((sequence, next.sequence, hash));
+        let before = std::mem::replace(&mut self.state, Arc::new(next));
+        if let Some(observer) = &mut self.observer {
+            observer.observe(sequence, hash, &before, &event, &self.state);
+        }
         Ok(sequence)
     }
     /// Commands handed to the venue since this process started.
@@ -10288,6 +10290,40 @@ impl Engine {
             }
         }
         Err("causal history cut is not retained in the Core WAL".into())
+    }
+    /// Observe the retained successors of the Core checkpoint written at
+    /// `anchor`, through `through`. `start` sees the checkpoint state first.
+    /// Fails before any visit when no verified checkpoint has that cut.
+    pub fn inspect_history_after_checkpoint<F>(
+        path: &Path,
+        max_record: usize,
+        anchor: (u64, [u8; 32]),
+        through: u64,
+        decoded_events: &DecodedWalEvents,
+        start: impl FnOnce(&Arc<State>) -> Result<()>,
+        visit: F,
+    ) -> Result<(State, [u8; 32])>
+    where
+        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
+    {
+        let candidate = crate::checkpoint::list(path)?.into_iter()
+            .find(|(sequence, _)| *sequence == anchor.0)
+            .map(|(_, candidate)| candidate)
+            .ok_or("no Core checkpoint at the requested cut")?;
+        let checkpoint = crate::checkpoint::load_checked(&candidate).map_err(|reason| reason.to_string())?;
+        if checkpoint.chain_hash()? != anchor.1 {
+            return Err("Core checkpoint at the requested cut belongs to another chain".into());
+        }
+        let bookmark = checkpoint.header.wal_position.ok_or("checkpoint lacks its WAL bookmark")?;
+        let state = Arc::new(checkpoint.state);
+        state.pending_command_index();
+        state.active_order_ids();
+        state.unsettled_terminal_ids();
+        start(&state)?;
+        let mut at = Some(bookmark);
+        Self::inspect_history_after_bookmarks(
+            path, max_record, Arc::unwrap_or_clone(state), anchor, through, &mut at, decoded_events, |_| true, visit,
+        )
     }
     /// Resume from a verified cut and observe selected successors.
     pub fn inspect_history_after_bookmarks<F>(

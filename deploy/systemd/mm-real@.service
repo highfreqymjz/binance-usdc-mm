@@ -12,7 +12,7 @@
 # See deploy/README.md.
 [Unit]
 Description=Execution %i (Live, separately authorized)
-Wants=network-online.target time-sync.target mm-learner@%i.service
+Wants=network-online.target time-sync.target
 After=network-online.target time-sync.target
 StartLimitIntervalSec=1800
 StartLimitBurst=5

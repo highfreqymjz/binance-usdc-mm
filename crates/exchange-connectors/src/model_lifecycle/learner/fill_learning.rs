@@ -165,7 +165,7 @@ struct Origin {
     through: Watermark,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct PendingLabel {
     origin: Origin,
@@ -221,7 +221,7 @@ enum ExposureEnd {
     LabelExpired,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Exposure {
     origin: Origin,
@@ -250,7 +250,7 @@ pub(super) struct KeptQueueObservations {
     signed_lot_mark_ticks: f64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ForecastErrors {
     samples: u64,
@@ -293,7 +293,7 @@ impl ForecastErrors {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FillLearning {
     watching: BTreeMap<u64, Origin>,
@@ -984,22 +984,6 @@ impl FillLearning {
                 through: watermark(),
             });
         }
-    }
-
-    pub(super) fn retention_floor(&self, now_ns: u64, age_ns: u64) -> Option<u64> {
-        let active = self.watching.values().chain(self.awaiting.values().map(|label| &label.origin))
-            .map(|origin| origin.through.sequence);
-        let tracks = self.tracks.values().chain(self.service_tracks.values())
-            .flat_map(|tracks| tracks.values())
-            .flat_map(|window| window.live(now_ns, age_ns, self.regime))
-            .flat_map(|track| {
-                [
-                    track.statistics.through.as_ref(),
-                    track.first_scored_at.as_ref(),
-                    track.scored_through.as_ref(),
-                ].into_iter().flatten().map(|cut| cut.sequence)
-            });
-        active.chain(tracks).min()
     }
 
     pub(super) fn qualify(
@@ -1736,7 +1720,7 @@ impl SufficientStatistics {
 
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct CalibrationWindow {
     current: CalibrationTrack,
@@ -1803,7 +1787,7 @@ impl CalibrationWindow {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct CalibrationTrack {
     key: FillCellKey,

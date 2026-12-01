@@ -1,7 +1,7 @@
-//! The independent control Learner tails the committed Core WAL and consumes
-//! the public Learner's market law and own-order evidence. It calibrates the
-//! execution law, updates constraint prices on completed windows and publishes
-//! the model and local operating contract for the Trader.
+//! Control learning inside the Trader. The event thread observes every
+//! committed record (`LearnerState::observe`); the background solver
+//! (`ControlSolver::solve`) builds the model and the local operating contract
+//! from an immutable snapshot and hands the release back to the lifecycle.
 mod fill_learning;
 mod exit_value;
 mod order_value;
@@ -20,7 +20,7 @@ use mm_core::{
             ExecutionEvidence, ExecutionLaw,
             ExecutionQualification, MarketFeature, MarketLaw, MarketQualification,
             MarketMemoryInitialization, MemoryInitializationBound, MemoryResidualMethod,
-            MarketSupport, Model, Watermark, MODEL_SCHEMA_VERSION,
+            MarketSupport, Model, Watermark,
         },
         reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
         snapshot::{ControlSnapshot, SNAPSHOT_SCHEMA_VERSION},
@@ -31,20 +31,15 @@ use mm_core::{
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     sync::Arc,
     time::Duration,
 };
 
-const CHECKPOINT: &str = "control-learner-v21.json.gz";
-const CHECKPOINT_PREFIX: &str = "control-learner-v";
-const PUBLICATION_FILE: &str = "control-publication.json";
-const STATUS_FILE: &str = "control-learner.json";
-const RETENTION: &str = "retention-v12.json";
+pub(super) const STATUS_FILE: &str = "control-learner.json";
 pub(crate) const MAX_CONTROL_BYTES: u64 = 1 << 20;
 pub(crate) const MAX_PUBLICATION_BYTES: u64 = 256 << 20;
-const MAX_BUNDLE_BYTES: u64 = MAX_PUBLICATION_BYTES + MAX_CONTROL_BYTES;
 
 fn evidence_window_start(now_ns: u64, authorization: &OperatingAuthorization) -> u64 {
     now_ns.saturating_sub((authorization.evidence_window_seconds * 1e9) as u64)
@@ -93,35 +88,8 @@ fn retain_evidence<T>(
 
 // ---------------------------------------------------------------- control files
 
-pub(super) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    read_bounded(path, MAX_CONTROL_BYTES)
-}
-
-fn read_bounded<T: serde::de::DeserializeOwned>(path: &Path, maximum_bytes: u64) -> Result<Option<T>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > maximum_bytes {
-        return Err(format!("{}: not a bounded regular file", path.display()));
-    }
-    let mut input = file.take(maximum_bytes.saturating_add(1));
-    let value = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 16, &mut input))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if input.limit() == 0 {
-        return Err(format!("{}: exceeds byte bound", path.display()));
-    }
-    Ok(Some(value))
-}
-
 /// Atomic, fsynced JSON publication bounded by `maximum_bytes`.
-pub(crate) fn publish_control(path: &Path, data: &impl Serialize, maximum_bytes: u64) -> Result<()> {
+fn publish_control(path: &Path, data: &impl Serialize, maximum_bytes: u64) -> Result<()> {
     let tmp = path.with_extension("json.partial");
     let file = OpenOptions::new()
         .write(true)
@@ -145,384 +113,44 @@ pub(crate) fn publish_control(path: &Path, data: &impl Serialize, maximum_bytes:
     sync_directory(path.parent().ok_or("publication directory missing")?)
 }
 
+/// Atomic, fsynced write of bytes already encoded elsewhere.
+pub(super) fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("json.partial");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(true)
+        .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    sync_directory(path.parent().ok_or("status directory missing")?)
+}
+
 fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
     publish_control(path, data, MAX_CONTROL_BYTES)
 }
 
-/// One atomic publication of the model and its operating evidence.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One release of the model and its operating evidence, handed from the
+/// background solver to the lifecycle on the event thread.
 pub struct Publication {
     pub model: Model,
     pub model_sha256: String,
     pub adapter_binding: String,
-    #[serde(deserialize_with = "Option::deserialize")]
     pub snapshot: Option<ControlSnapshot>,
-    #[serde(deserialize_with = "Option::deserialize")]
     pub snapshot_sha256: Option<String>,
 }
 
-#[derive(PartialEq, Eq)]
-struct PublicationFile {
-    device: u64,
-    inode: u64,
-    bytes: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl PublicationFile {
-    fn read(path: &Path, maximum_bytes: u64) -> Result<Option<Self>> {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("{}: {error}", path.display())),
-        };
-        if !meta.is_file() || meta.len() > maximum_bytes {
-            return Err(format!("{}: not a bounded regular file", path.display()));
-        }
-        Ok(Some(Self {
-            device: meta.dev(),
-            inode: meta.ino(),
-            bytes: meta.len(),
-            modified: (meta.mtime(), meta.mtime_nsec()),
-            changed: (meta.ctime(), meta.ctime_nsec()),
-        }))
-    }
-}
-
-#[derive(Default)]
-pub(super) struct PublicationReader {
-    file: Option<PublicationFile>,
-    publication: Option<Arc<Publication>>,
-}
-
-impl PublicationReader {
-    pub(super) fn read(&mut self, directory: &Path) -> Result<Option<Arc<Publication>>> {
-        let path = directory.join(PUBLICATION_FILE);
-        let current = PublicationFile::read(&path, MAX_BUNDLE_BYTES)?;
-        if self.file == current {
-            return Ok(self.publication.clone());
-        }
-        let publication = read_publication(&path)?.map(Arc::new);
-        if PublicationFile::read(&path, MAX_BUNDLE_BYTES)? != current {
-            return Err("learner publication changed while being read".into());
-        }
-        self.file = current;
-        self.publication = publication.clone();
-        Ok(publication)
-    }
-}
-
-fn read_publication(path: &Path) -> Result<Option<Publication>> {
-    let Some(published) = read_bounded::<Publication>(path, MAX_BUNDLE_BYTES)? else {
-        return Ok(None);
-    };
-    published.model.validate()?;
-    if published.model.sha256()? != published.model_sha256 {
-        return Err("published model identity differs from its content".into());
-    }
-    if mm_core::journal::parse_hex(&published.adapter_binding).is_none() {
-        return Err("learner publication lacks a valid deployment binding".into());
-    }
-    if let Some(snapshot) = &published.snapshot {
-        snapshot.validate()?;
-        if snapshot.active_model_sha256() != published.model_sha256.as_str() {
-            return Err("published snapshot belongs to another model".into());
-        }
-    }
-    if published.snapshot.as_ref().map(ControlSnapshot::sha256).transpose()? != published.snapshot_sha256 {
-        return Err("published snapshot identity differs from its content".into());
-    }
-    Ok(Some(published))
-}
-
-#[derive(Deserialize)]
-struct PublicationSchemaInspection {
-    model: SchemaInspection,
-    snapshot: Option<SchemaInspection>,
-}
-
-#[derive(Deserialize)]
-struct SchemaInspection {
-    schema_version: Option<u32>,
-}
-
-/// Old control releases are derived publications, not recovery state. Remove
-/// their containing bundle before the Learner reads its current publication so
-/// the current Learner can rebuild it from the authoritative Core and learner
-/// state. The old payload is skipped and never deserialized into current model
-/// or snapshot types.
-fn remove_obsolete_publication(path: &Path) -> Result<()> {
-    let Some(publication) = read_bounded::<PublicationSchemaInspection>(path, MAX_BUNDLE_BYTES)? else {
-        return Ok(());
-    };
-    if publication.model.schema_version != Some(MODEL_SCHEMA_VERSION)
-        || publication.snapshot.is_some_and(|snapshot| snapshot.schema_version != Some(SNAPSHOT_SCHEMA_VERSION))
-    {
-        fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        sync_directory(path.parent().ok_or("publication directory missing")?)?;
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------- retention
-
-type Bookmark = (u64, [u8; 32], mm_core::journal::ReadPosition);
-const RETENTION_LOCK: &str = "wal-retention.lock";
-
-pub(super) fn authenticate_consumer_checkpoint(
-    config: &ConfigFile,
-    position: Option<&(u64, [u8; 32], Arc<State>)>,
-    bookmark: Option<mm_core::journal::ReadPosition>,
-) -> Result<()> {
-    let Some((sequence, hash, state)) = position else {
-        return if bookmark.is_none() {
-            Ok(())
-        } else {
-            Err("learner checkpoint has a WAL bookmark without state".into())
-        };
-    };
-    let bookmark = bookmark.ok_or("learner checkpoint lacks its WAL bookmark")?;
-    let cut = CoreWatermark::read(config)?.ok_or("learner checkpoint has no committed Core watermark")?;
-    if *sequence > cut.sequence
-        || (*sequence == cut.sequence && mm_core::journal::hex(hash) != cut.chain_hash)
-    {
-        return Err("learner checkpoint disagrees with the committed Core cut".into());
-    }
-    config.binding.check_state(state)?;
-    mm_core::journal::Journal::reader_after_position(
-        &config.core_wal,
-        config.maximum_record_bytes,
-        bookmark,
-        (*sequence, *hash),
-    )?;
-    Ok(())
-}
-
-fn lock_retention(directory: &Path) -> Result<fs::File> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o640)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(directory.join(RETENTION_LOCK))
-        .map_err(|error| format!("learner retention lock: {error}"))?;
-    lock.lock()
-        .map_err(|error| format!("learner retention lock: {error}"))?;
-    Ok(lock)
-}
-
-fn open_retention_lock(directory: &Path) -> Result<fs::File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(directory.join(RETENTION_LOCK))
-        .map_err(|error| format!("learner retention lock: {error}"))
-}
-
-pub(super) fn try_read_retention(directory: &Path) -> Result<fs::File> {
-    let lock = open_retention_lock(directory)?;
-    lock.try_lock_shared()
-        .map_err(|error| format!("learner retention lock: {error}"))?;
-    Ok(lock)
-}
-
-fn acknowledge(
-    directory: &Path,
-    contract: &str,
-    bookmark: Option<Bookmark>,
-    floor: Option<u64>,
-) -> Result<()> {
-    acknowledge_after(directory, contract, bookmark, floor, || Ok(()))
-}
-
-pub(super) fn acknowledge_after(
-    directory: &Path,
-    contract: &str,
-    bookmark: Option<Bookmark>,
-    floor: Option<u64>,
-    publish_release: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let _lock = lock_retention(directory)?;
-    publish_release()?;
-    publish(&directory.join(RETENTION), &(contract, bookmark, floor))
-}
-
-impl Publication {
-    fn retention_floor(&self, state: &State) -> Option<u64> {
-        let market = &self.model.market;
-        let scored = market.qualification.as_ref().map(|proof| &proof.scored_through);
-        let received = state.has_market_cut_receipt(
-            (market.trained_through.sequence, &market.trained_through.chain_sha256),
-            scored.map(|cut| (cut.sequence, cut.chain_sha256.as_str())),
-        );
-        mm_core::engine::model_publication_cuts(&self.model).into_iter()
-            .chain(self.snapshot.iter().flat_map(mm_core::engine::snapshot_publication_cuts))
-            .filter(|cut| !received || (*cut != &market.trained_through && Some(*cut) != scored))
-            .map(|cut| cut.sequence)
-            .min()
-    }
-
-    fn release(&self, directory: &Path, contract: &str, state: &State) -> Result<()> {
-        let _lock = lock_retention(directory)?;
-        let path = directory.join(RETENTION);
-        let saved = read::<(String, Option<Bookmark>, Option<u64>)>(&path)?;
-        if saved.as_ref().is_some_and(|(identity, _, _)| identity != contract) {
-            return Err("different control learner retention contract".into());
-        }
-        let (bookmark, floor) = saved.map_or((None, None), |(_, bookmark, floor)| (bookmark, floor));
-        let protected_floor = floor.into_iter().chain(self.retention_floor(state)).min();
-        if protected_floor != floor {
-            // Protect both releases before the published name changes.
-            // The next durable checkpoint advances the acknowledgement.
-            publish(&path, &(contract, bookmark, protected_floor))?;
-        }
-        publish_control(&directory.join(PUBLICATION_FILE), self, MAX_BUNDLE_BYTES)
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn read_only_retention_lock_blocks_each_learner_acknowledgement() -> Result<()> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?;
-    let root = std::env::temp_dir().join(format!(
-        "mm-learner-retention-{}-{}", std::process::id(), nonce.as_nanos()
-    ));
-    fs::create_dir(&root).map_err(|error| error.to_string())?;
-    let result = (|| -> Result<()> {
-        for name in ["public", "control"] {
-            let directory = root.join(name);
-            fs::create_dir(&directory).map_err(|error| error.to_string())?;
-            acknowledge(&directory, name, None, None)?;
-            let held = fs::File::open(directory.join(RETENTION_LOCK))
-                .map_err(|error| error.to_string())?;
-            held.try_lock().map_err(|error| error.to_string())?;
-            let competing = fs::File::open(directory.join(RETENTION_LOCK))
-                .map_err(|error| error.to_string())?;
-            assert!(competing.try_lock().is_err());
-            let (started, ready) = std::sync::mpsc::channel();
-            let (finished, received) = std::sync::mpsc::channel();
-            let writer = std::thread::spawn(move || {
-                started.send(()).unwrap();
-                let result = acknowledge(&directory, name, None, Some(7));
-                finished.send(()).unwrap();
-                result
-            });
-            ready.recv().map_err(|error| error.to_string())?;
-            let blocked = received.recv_timeout(Duration::from_millis(50));
-            drop(held);
-            writer.join().map_err(|_| "learner acknowledgement panicked")??;
-            assert!(matches!(blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
-            competing.try_lock().map_err(|error| error.to_string())?;
-            let acknowledged = read::<(String, Option<Bookmark>, Option<u64>)>(
-                &root.join(name).join(RETENTION),
-            )?.ok_or("learner acknowledgement missing")?;
-            assert_eq!(acknowledged, (name.into(), None, Some(7)));
-        }
-        Ok(())
-    })();
-    let cleaned = fs::remove_dir_all(root).map_err(|error| error.to_string());
-    result.and(cleaned)
-}
-
-#[derive(Default)]
-pub(crate) struct RetentionWatermarks {
-    pub public_learner: Option<u64>,
-    pub control_learner: Option<u64>,
-}
-impl RetentionWatermarks {
-    pub(crate) fn limit(&self) -> u64 {
-        [self.public_learner, self.control_learner]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(u64::MAX)
-    }
-}
-
-/// Hold the acknowledged consumer watermarks stable through segment retention.
-pub(crate) fn try_lock_retention(config: &ConfigFile) -> Result<Vec<fs::File>> {
-    let public = config.public_learning.as_ref().map(|policy| &policy.directory);
-    let control = config.model_lifecycle.as_ref().map(|policy| &policy.learner_directory);
-    [public, control]
-        .into_iter()
-        .flatten()
-        .map(|directory| {
-            let lock = open_retention_lock(directory)?;
-            lock.try_lock()
-                .map_err(|error| format!("learner retention lock: {error}"))?;
-            Ok(lock)
-        })
-        .collect()
-}
-
-pub(crate) fn retention_watermarks(
-    config: &ConfigFile,
-    durable_through: u64,
-) -> Result<RetentionWatermarks> {
-    let mut watermarks = RetentionWatermarks::default();
-    if let Some(public) = &config.public_learning {
-        watermarks.public_learner = Some(0);
-        if let Some((contract, Some((sequence, hash, pos)), floor)) =
-            read::<(String, Option<Bookmark>, Option<u64>)>(&public.directory.join(RETENTION))?
-        {
-            if contract != super::public_learner::identity(public, &config.binding)? {
-                return Err("different public learner retention contract".into());
-            }
-            mm_core::journal::Journal::verify_read_position(
-                &config.core_wal,
-                config.maximum_record_bytes,
-                pos,
-                (sequence, hash),
-                durable_through,
-            )?;
-            watermarks.public_learner =
-                Some(sequence.min(floor.unwrap_or(sequence)).saturating_sub(1));
-        }
-    }
-    let Some(policy) = &config.model_lifecycle else {
-        return Ok(watermarks);
-    };
-    watermarks.control_learner = Some(0);
-    if let Some((contract, Some((sequence, hash, pos)), floor)) =
-        read::<(String, Option<Bookmark>, Option<u64>)>(&policy.learner_directory.join(RETENTION))?
-    {
-        if contract != identity(policy, &config.binding)? {
-            return Err("different control learner retention contract".into());
-        }
-        mm_core::journal::Journal::verify_read_position(
-            &config.core_wal,
-            config.maximum_record_bytes,
-            pos,
-            (sequence, hash),
-            durable_through,
-        )?;
-        watermarks.control_learner = Some(sequence.min(floor.unwrap_or(sequence)).saturating_sub(1));
-    }
-    Ok(watermarks)
-}
-
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v52", policy, binding))
-}
-
-pub(super) fn replay_request_readiness(state: &State) -> [bool; 2] {
-    [state.requests.budget.ready, state.config.requests.budget.ready]
-}
-
-pub(super) fn restore_replay_request_readiness(state: &mut State, [live, configured]: [bool; 2]) {
-    state.requests.budget.ready = live;
-    Arc::make_mut(&mut state.config).requests.budget.ready = configured;
+    fingerprint(&("control-learner-v53", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
 
 /// Incremental public observations needed by the local execution kernel.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct MarketStatistics {
     last_ticker: Option<mm_core::facts::Ticker>,
@@ -640,7 +268,7 @@ fn execution_quantiles(samples: &VecDeque<f64>) -> Option<Interval> {
     Some(Interval { lower: at(0.1), upper: at(0.9) })
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 struct CommandEffectObservations {
     rejected: u64,
     /// One timing observation per command, including later exchange-time evidence.
@@ -673,7 +301,7 @@ impl CommandEffectObservations {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ExecutionStatistics {
     tracks: BTreeMap<u64, OrderTrack>,
@@ -707,14 +335,14 @@ struct ExecutionStatistics {
 
 /// Diagnostic projection of existing schedule outcomes. The ledger supplies
 /// quantity, side and fees at report time, including authoritative late fees.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 struct MarkoutWindow {
     started_ns: Option<u64>,
     evicted_fill_through_ns: Option<u64>,
     rows: VecDeque<WindowMarkout>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct WindowMarkout {
     trade_id: u64,
     fill_upper_ns: u64,
@@ -790,7 +418,7 @@ enum MarkoutSeries {
     DisplayedExit(usize),
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct MarkoutStatistics {
     mature: u64,
@@ -800,14 +428,14 @@ struct MarkoutStatistics {
     official_bps: Option<MarkoutBps>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct BboMarkoutStatistics {
     mid_bps: MarkoutBps,
     displayed_exit_bps: MarkoutBps,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct MarkoutBps {
     observed: u64,
@@ -1090,7 +718,7 @@ impl ExecutionStatistics {
 
 // ---------------------------------------------------------------- operating windows
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 struct InventoryExitStatistics {
     open: Option<InventoryEpisode>,
     completed: u64,
@@ -1101,7 +729,7 @@ struct InventoryExitStatistics {
     pnl_observations: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct InventoryEpisode {
     started_ns: u64,
     start_cash: Option<i128>,
@@ -1147,7 +775,7 @@ impl InventoryExitStatistics {
 }
 
 /// Observed settlement of the obligations carried through the operating end.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct TerminalDisposalObservation {
     operating_end_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1268,7 +896,7 @@ impl TerminalCashFlows {
 }
 
 /// Real reduce-only attempts within the authorized terminal evaluation window.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct TerminalReductions {
     authorization_sha256: String,
@@ -1285,7 +913,7 @@ struct TerminalReductions {
     late: Option<LateTerminalReductions>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct LateTerminalReductions {
     full: u64,
@@ -1295,7 +923,7 @@ struct LateTerminalReductions {
     latest_outcome: Option<TerminalReductionOutcome>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct TerminalReductionAttempt {
     command_id: u64,
@@ -1310,7 +938,7 @@ struct TerminalReductionAttempt {
     sweep: Option<mm_core::engine::TerminalSweepEvidence>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct TerminalReductionDepthObservation {
     through: Watermark,
@@ -1326,7 +954,7 @@ enum TerminalReductionResult {
     Rejected,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct TerminalReductionOutcome {
     attempt: TerminalReductionAttempt,
@@ -1557,7 +1185,7 @@ impl TerminalReductions {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct TerminalPortfolio {
     active_orders: BTreeMap<u64, mm_core::engine::ManagedOrder>,
@@ -1579,6 +1207,7 @@ impl TerminalPortfolio {
 #[derive(Serialize, Deserialize)]
 // Keep the payload typed while decoding the full-width ledger integers.
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone)]
 enum TerminalCutoff {
     Censored,
     Observed {
@@ -2097,7 +1726,7 @@ impl TerminalDisposalObservation {
 
 /// Ordered same-clock changes observed in the committed operating WAL.
 /// This is path evidence for the observed cuts only.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ZeroTimeObservation {
     from: Watermark,
@@ -2116,7 +1745,7 @@ struct ZeroTimeObservation {
     inventory_reference: Option<ZeroTimeInventoryReference>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ZeroTimeInventoryReference {
     snapshot_sha256: String,
@@ -2252,7 +1881,7 @@ impl ZeroTimeObservation {
 }
 
 /// Realized rates on frozen evidence windows (final design §14.1).
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 struct OperatingWindows {
     window_start_ns: Option<u64>,
     start_wealth: Option<i128>,
@@ -3018,7 +2647,7 @@ impl AttemptPublicSample {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct AttemptPublicEvidence {
     pending: BTreeMap<u64, PendingPublicAttempt>,
@@ -3052,13 +2681,11 @@ struct CommandReviewMarkObservations {
 }
 
 fn local_mark_risk(
-    config: &ConfigFile, public: &super::public_learner::PublicLearning,
+    official_mark: &super::public_learner::official_mark::Learning,
     state: &State, model: &Model, through: &Watermark, end: u64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
-    let (rate, law) = super::public_learner::official_mark::local_rate(
-        config, public, state, &model.market, through,
-    )?;
+    let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,
@@ -3077,7 +2704,7 @@ fn local_mark_risk(
     })
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct AttemptEvidenceCapacity {
     evicted_samples: u64,
@@ -4339,26 +3966,10 @@ fn retain_attempt_public_sample(
     samples.push_back(sample);
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PublishedIdentity {
-    model_sha256: String,
-    snapshot_sha256: Option<String>,
-}
-
-impl From<&Publication> for PublishedIdentity {
-    fn from(publication: &Publication) -> Self {
-        Self {
-            model_sha256: publication.model_sha256.clone(),
-            snapshot_sha256: publication.snapshot_sha256.clone(),
-        }
-    }
-}
-
 /// Compare a forecast already committed before settlement to the public
 /// settled rate. A late history refresh can label the immediately prior
 /// schedule after the stream has advanced to the next one.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct FundingForecastCalibration {
     current: Option<CommittedFundingForecast>,
@@ -4484,7 +4095,7 @@ impl FundingForecastCalibration {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ContinuationRefresh {
     source_sha256: String,
@@ -4508,24 +4119,20 @@ impl ContinuationRefresh {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LearnerState {
+pub(super) struct LearnerState {
+    /// The Core state of a solve snapshot, set only on that copy: the
+    /// observing statistics hold no state `Arc`, which would make the
+    /// writer's next in-place state update copy it.
+    #[serde(skip)]
     position: Option<(u64, [u8; 32], Arc<State>)>,
-    /// The latest cut with a confirmed position and granted account health.
-    /// Every fill, receipt or close clears both until the next recovery
-    /// cycle, so the WAL tail is often between them; the continuation is
-    /// solved at this cut and the Trader judges its applicability.
+    /// The latest observed record.
     #[serde(skip)]
-    account_cut: Option<(u64, [u8; 32], Arc<State>)>,
-    /// The model current when `account_cut` was the latest cut: its
-    /// evidence is covered by that cut, as the continuation requires.
+    previous: Option<(u64, [u8; 32])>,
+    /// A restart or clock discontinuity since the last solve request.
     #[serde(skip)]
-    account_model: Option<(String, Arc<Model>)>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    requests_ready: Option<[bool; 2]>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    wal_position: Option<mm_core::journal::ReadPosition>,
+    memory_continuity_interrupted: bool,
     statistics: MarketStatistics,
     execution: ExecutionStatistics,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -4548,254 +4155,176 @@ struct LearnerState {
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_zero_time_observation: Option<ZeroTimeObservation>,
     constraints: Option<OperatingConstraints>,
-    published: Option<PublishedIdentity>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
 }
 
 impl LearnerState {
-    fn restore(directory: &Path, contract: &str) -> Result<Self> {
-        let mut current: Self = evidence_checkpoint::read_state(directory, CHECKPOINT, contract, CHECKPOINT_PREFIX)?
-            .unwrap_or_default();
-        if let Some(request) = &current.continuation_refresh {
+    /// Bind restored statistics to the Core cut they were saved at and
+    /// check what their encoding cannot carry.
+    pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
+        if let Some(request) = &self.continuation_refresh {
             request.through.validate()?;
-            let (sequence, hash, state) = current.position.as_ref()
-                .ok_or("continuation refresh lacks a checkpoint WAL cut")?;
-            if request.through.sequence > *sequence
-                || (request.through.sequence == *sequence && request.through.chain_sha256 != mm_core::journal::hex(hash))
+            if request.through.sequence > sequence
+                || (request.through.sequence == sequence && request.through.chain_sha256 != mm_core::journal::hex(&hash))
                 || !state.control.as_deref().map(|snapshot| request.matches_snapshot(snapshot)).transpose()?.unwrap_or(false)
             {
                 return Err("continuation refresh does not bind the checkpoint WAL cut and installed snapshot".into());
             }
         }
-        if let Some((_, _, state)) = &mut current.position {
-            let readiness = current.requests_ready.ok_or(
-                "control learner checkpoint lacks the request budget readiness of its state",
-            )?;
-            restore_replay_request_readiness(Arc::make_mut(state), readiness);
-            if let Some(record) = current.terminal_disposal.as_mut() {
-                let matches_authorization = record.matches_authorization(state);
-                if !matches_authorization {
-                    record.interrupted = true;
-                    record.disposal_request_attempts = None;
-                    record.cutoff.get_or_insert(TerminalCutoff::Censored);
-                }
-                if let Some(reductions) = record.reductions.as_mut() {
-                    // A checkpoint that stopped at the cutoff cannot date any
-                    // outcomes already committed before its saved WAL cut.
-                    reductions.interrupted |= record.interrupted
-                        || (reductions.unresolved_at_cutoff.is_some() && reductions.late.is_none());
-                }
+        if let Some(record) = self.terminal_disposal.as_mut() {
+            if !record.matches_authorization(state) {
+                record.interrupted = true;
+                record.disposal_request_attempts = None;
+                record.cutoff.get_or_insert(TerminalCutoff::Censored);
+            }
+            if let Some(reductions) = record.reductions.as_mut() {
+                // A checkpoint that stopped at the cutoff cannot date any
+                // outcomes already committed before its saved WAL cut.
+                reductions.interrupted |= record.interrupted
+                    || (reductions.unresolved_at_cutoff.is_some() && reductions.late.is_none());
             }
         }
-        Ok(current)
-    }
-    fn save(&mut self, directory: &Path, contract: &str, publication: Option<&Publication>) -> Result<()> {
-        self.requests_ready = self.position.as_ref().map(|(_, _, state)| replay_request_readiness(state));
-        evidence_checkpoint::publish_state(directory, CHECKPOINT, contract, self)?;
-        evidence_checkpoint::remove_stale_artifacts(
-            directory,
-            CHECKPOINT_PREFIX,
-            ".json.gz",
-            CHECKPOINT,
-        )?;
-        evidence_checkpoint::remove_stale_artifacts(
-            directory,
-            "retention-v",
-            ".json",
-            RETENTION,
-        )?;
-        let bookmark = self
-            .position
-            .as_ref()
-            .and_then(|(sequence, hash, _)| Some((*sequence, *hash, self.wal_position?)));
-        let floor = self.position.as_ref().and_then(|(_, _, state)| {
-            let mandate = &state.config.mandate;
-            let age_ns = mandate.identification.as_ref().map(|scope| scope.evidence_window_ns)
-                .or_else(|| mandate.operating.as_ref().map(|scope| (scope.evidence_window_seconds * 1e9) as u64));
-            let recent = age_ns.and_then(|age_ns| {
-                let attempts = &self.attempt_public_evidence;
-                let within_window = |at| state.clock_ns.checked_sub(at).is_some_and(|age| age < age_ns);
-                let samples = attempts.samples.iter().chain(
-                    attempts.awaiting_result.values().map(|(_, _, sample)| sample),
-                ).filter(|sample| sample.regime == attempts.regime && within_window(sample.attempted_ns))
-                    .map(|sample| sample.origin.through.sequence);
-                samples.chain(attempts.pending.values().filter(|pending| within_window(pending.attempted_ns))
-                    .map(|pending| pending.origin.through.sequence))
-                    .min().into_iter().chain(self.fill_learning.retention_floor(state.clock_ns, age_ns)).min()
-            });
-            // A retirement or withdrawal can invalidate the installed
-            // receipt before this consumer sees the event. Keep the cuts
-            // of the publication that Trader can still read.
-            recent.into_iter().chain(publication.and_then(|release| release.retention_floor(state))).min()
-        });
-        acknowledge(directory, contract, bookmark, floor)
-    }
-    /// Read the committed journal from the last position through `cut`,
-    /// feeding every record to the statistics.
-    fn advance(
-        &mut self,
-        config: &ConfigFile,
-        cut: &CoreWatermark,
-        authorization: Option<&OperatingAuthorization>,
-        money_scale: f64,
-    ) -> Result<bool> {
-        let hash = mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid learner WAL hash")?;
-        let position = self.position.take();
-        let mut previous = position.as_ref().map(|(sequence, hash, _)| (*sequence, *hash));
-        let mut wal_position = self.wal_position.take();
-        let execution = &mut self.execution;
-        let continuation_refresh = &mut self.continuation_refresh;
-        let pending_markouts = &mut self.pending_markouts;
-        let markout_schedule = &mut self.markout_schedule;
-        let maximum_horizon_error_ns = config.public_learning.as_ref()
-            .ok_or("execution learning requires a public policy")?.maximum_market_age_ns;
-        let statistics = &mut self.statistics;
-        let windows = &mut self.windows;
-        let attempt_public_evidence = &mut self.attempt_public_evidence;
-        let fill_learning = &mut self.fill_learning;
-        let inventory_exits = &mut self.inventory_exits;
-        let exit_value = &mut self.exit_value;
-        let order_value = &mut self.order_value;
-        let funding_forecast_calibration = &mut self.funding_forecast_calibration;
-        let terminal_disposal = &mut self.terminal_disposal;
-        let latest_zero_time_observation = &mut self.latest_zero_time_observation;
-        let constraints = &mut self.constraints;
-        let mut failure = None;
-        let mut memory_continuity_interrupted = false;
-        let mut visit = |sequence: u64, hash: [u8; 32], _pos, before: &Arc<State>, event: &Event, after: &Arc<State>| -> Result<()> {
-            memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
-            execution.markout_window.started_ns.get_or_insert(before.clock_ns);
-            let records = mm_core::learning::execution_increments(
-                before, event, after, pending_markouts, markout_schedule, maximum_horizon_error_ns,
-            );
-            for record in &records {
-                execution.consume(record, after);
-            }
-            execution.settle_markout_fees(before, after);
-            if let Some(request) = continuation_refresh.as_mut() {
-                let applies = if let Some(snapshot) = after.control.as_ref()
-                    .filter(|value| value.covers_source(after.clock_ns) && !value.review_expired(after.clock_ns))
-                {
-                    if before.control.as_ref().is_some_and(|prior| Arc::ptr_eq(prior, snapshot))
-                        || request.matches_snapshot(snapshot)?
-                    {
-                        true
-                    } else if !snapshot.evidence_through.covers(&request.through)
-                        && let Some(prior) = before.control.as_ref()
-                        && prior.authorization_sha256 == snapshot.authorization_sha256
-                        && prior.market_scope_sha256 == snapshot.market_scope_sha256
-                        && prior.continuation.operating_end_ns == snapshot.continuation.operating_end_ns
-                        && prior.inventory_values.lots() == snapshot.inventory_values.lots()
-                        && request.matches_snapshot(prior)?
-                    {
-                        // This solve started before the decision that requested a refresh.
-                        request.source_sha256 = ContinuationRefresh::source_identity(snapshot)?;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !applies {
-                    *continuation_refresh = None;
-                }
-            }
-            if let Event::Decision { record, .. } = event
-                && record.decision.requests_learner_refresh()
-                && continuation_refresh.is_none()
-                && let Some(snapshot) = before.control.as_deref()
-            {
-                // Replay has already checked the economic Decision's snapshot identity.
-                *continuation_refresh = Some(ContinuationRefresh {
-                    source_sha256: ContinuationRefresh::source_identity(snapshot)?,
-                    through: Watermark { sequence, chain_sha256: mm_core::journal::hex(&hash) },
-                });
-            }
-            attempt_public_evidence.observe(sequence, hash, previous, before, event, after);
-            let reconstructed_resting_forecasts = match event {
-                Event::Decision { record, .. } if !record.decision.identification => Some(
-                    before.reconstruct_resting_order_forecasts(record).map_err(|reason| reason.to_string()),
-                ),
-                _ => None,
-            };
-            fill_learning.observe(
-                sequence, hash, before, event, after, config.binding.environment,
-                reconstructed_resting_forecasts,
-            );
-            inventory_exits.observe(before, after, event);
-            exit_value.observe(sequence, before, after, event);
-            let origin = match event {
-                Event::Attempt { command_id, .. } => attempt_public_evidence.pending.get(command_id)
-                    .filter(|attempt| attempt.origin.through.sequence == sequence)
-                    .map(|attempt| &attempt.origin),
-                _ => None,
-            };
-            order_value.observe(sequence, before, after, event, origin);
-            funding_forecast_calibration.observe(sequence, &hash, before, after)?;
-            TerminalDisposalObservation::observe(terminal_disposal, sequence, hash, previous, before, after, event);
-            if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
-                *latest_zero_time_observation = Some(observation);
-            }
-            previous = Some((sequence, hash));
-            statistics.observe(before, after, event);
-            if let Some(authorization) = authorization {
-                let m = constraints.get_or_insert_with(|| OperatingConstraints {
-                    running_risk: authorization.initial_risk_multiplier,
-                    resources: vec![0.0; RESOURCE_DIMENSIONS.len()],
-                });
-                if let Err(reason) = windows.observe(before, after, event, authorization, money_scale, m) {
-                    failure.get_or_insert(reason);
-                }
-            }
-            Ok(())
-        };
-        let state = if let Some((sequence, previous, state)) = position {
-            if sequence > cut.sequence {
-                self.position = Some((sequence, previous, state));
-                self.wal_position = wal_position;
-                return Err("learner has already passed the published cut".into());
-            }
-            let (state, actual) = Engine::inspect_history_after_bookmarks(
-                &config.core_wal,
-                config.maximum_record_bytes,
-                Arc::unwrap_or_clone(state),
-                (sequence, previous),
-                cut.sequence,
-                &mut wal_position,
-                &super::LEARNER_DECODED_EVENTS,
-                |_| true,
-                &mut visit,
-            )?;
-            if actual != hash {
-                return Err("learner WAL chain diverged".into());
-            }
-            Arc::new(state)
-        } else {
-            Arc::new(Engine::inspect_history_through_bookmarks(
-                &config.core_wal,
-                config.maximum_record_bytes,
-                cut.sequence,
-                Some(hash),
-                &mut wal_position,
-                Some(&super::LEARNER_DECODED_EVENTS),
-                |_| true,
-                &mut visit,
-            )?)
-        };
-        if let Some(reason) = failure {
-            self.last_refusal = Some(reason);
-        }
-        config.binding.check_state(&state)?;
-        self.wal_position = wal_position;
-        if state.position_confirmed && state.health.is_some() {
-            self.account_cut = Some((cut.sequence, hash, state.clone()));
-        }
-        self.position = Some((cut.sequence, hash, state));
-        Ok(memory_continuity_interrupted)
+        self.previous = Some((sequence, hash));
+        Ok(())
     }
 
+    /// The cut of a continuation refresh a Decision requested, if pending.
+    pub(super) fn continuation_refresh_through(&self) -> Option<&Watermark> {
+        self.continuation_refresh.as_ref().map(|request| &request.through)
+    }
+
+    /// The latest observed record.
+    pub(super) fn observed(&self) -> Option<(u64, [u8; 32])> {
+        self.previous
+    }
+
+    /// A copy for the background solver at the latest observed record,
+    /// whose Core state is `state`.
+    pub(super) fn snapshot_at(&self, state: Arc<State>) -> Result<Self> {
+        let (sequence, hash) = self.previous.ok_or("no observed record for a solve snapshot")?;
+        let mut snapshot = self.clone();
+        snapshot.position = Some((sequence, hash, state));
+        Ok(snapshot)
+    }
+
+    /// Whether a restart or clock discontinuity was observed since the
+    /// last call; the next solve re-forms the cold-start market memory.
+    pub(super) fn take_memory_continuity_interrupted(&mut self) -> bool {
+        std::mem::take(&mut self.memory_continuity_interrupted)
+    }
+
+    pub(super) fn last_refusal(&self) -> Option<&str> {
+        self.last_refusal.as_deref()
+    }
+
+    pub(super) fn note_refusal(&mut self, refusal: Option<String>) {
+        self.last_refusal = refusal;
+    }
+
+    /// One committed record and the states around it, in WAL order.
+    pub(super) fn observe(
+        &mut self,
+        config: &ConfigFile,
+        sequence: u64,
+        hash: [u8; 32],
+        before: &Arc<State>,
+        event: &Event,
+        after: &Arc<State>,
+    ) -> Result<()> {
+        let maximum_horizon_error_ns = config.public_learning.as_ref()
+            .ok_or("execution learning requires a public policy")?.maximum_market_age_ns;
+        let authorization = config.core.mandate.operating.as_ref();
+        let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
+        let previous = self.previous;
+        self.memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
+        let execution = &mut self.execution;
+        execution.markout_window.started_ns.get_or_insert(before.clock_ns);
+        let records = mm_core::learning::execution_increments(
+            before, event, after, &mut self.pending_markouts, &mut self.markout_schedule, maximum_horizon_error_ns,
+        );
+        for record in &records {
+            execution.consume(record, after);
+        }
+        execution.settle_markout_fees(before, after);
+        if let Some(request) = self.continuation_refresh.as_mut() {
+            let applies = if let Some(snapshot) = after.control.as_ref()
+                .filter(|value| value.covers_source(after.clock_ns) && !value.review_expired(after.clock_ns))
+            {
+                if before.control.as_ref().is_some_and(|prior| Arc::ptr_eq(prior, snapshot))
+                    || request.matches_snapshot(snapshot)?
+                {
+                    true
+                } else if !snapshot.evidence_through.covers(&request.through)
+                    && let Some(prior) = before.control.as_ref()
+                    && prior.authorization_sha256 == snapshot.authorization_sha256
+                    && prior.market_scope_sha256 == snapshot.market_scope_sha256
+                    && prior.continuation.operating_end_ns == snapshot.continuation.operating_end_ns
+                    && prior.inventory_values.lots() == snapshot.inventory_values.lots()
+                    && request.matches_snapshot(prior)?
+                {
+                    // This solve started before the decision that requested a refresh.
+                    request.source_sha256 = ContinuationRefresh::source_identity(snapshot)?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !applies {
+                self.continuation_refresh = None;
+            }
+        }
+        if let Event::Decision { record, .. } = event
+            && record.decision.requests_learner_refresh()
+            && self.continuation_refresh.is_none()
+            && let Some(snapshot) = before.control.as_deref()
+        {
+            // Replay has already checked the economic Decision's snapshot identity.
+            self.continuation_refresh = Some(ContinuationRefresh {
+                source_sha256: ContinuationRefresh::source_identity(snapshot)?,
+                through: Watermark { sequence, chain_sha256: mm_core::journal::hex(&hash) },
+            });
+        }
+        self.attempt_public_evidence.observe(sequence, hash, previous, before, event, after);
+        let reconstructed_resting_forecasts = match event {
+            Event::Decision { record, .. } if !record.decision.identification => Some(
+                before.reconstruct_resting_order_forecasts(record).map_err(|reason| reason.to_string()),
+            ),
+            _ => None,
+        };
+        self.fill_learning.observe(
+            sequence, hash, before, event, after, config.binding.environment,
+            reconstructed_resting_forecasts,
+        );
+        self.inventory_exits.observe(before, after, event);
+        self.exit_value.observe(sequence, before, after, event);
+        let origin = match event {
+            Event::Attempt { command_id, .. } => self.attempt_public_evidence.pending.get(command_id)
+                .filter(|attempt| attempt.origin.through.sequence == sequence)
+                .map(|attempt| &attempt.origin),
+            _ => None,
+        };
+        self.order_value.observe(sequence, before, after, event, origin);
+        self.funding_forecast_calibration.observe(sequence, &hash, before, after)?;
+        TerminalDisposalObservation::observe(&mut self.terminal_disposal, sequence, hash, previous, before, after, event);
+        if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
+            self.latest_zero_time_observation = Some(observation);
+        }
+        self.previous = Some((sequence, hash));
+        self.statistics.observe(before, after, event);
+        if let Some(authorization) = authorization {
+            let m = self.constraints.get_or_insert_with(|| OperatingConstraints {
+                running_risk: authorization.initial_risk_multiplier,
+                resources: vec![0.0; RESOURCE_DIMENSIONS.len()],
+            });
+            if let Err(reason) = self.windows.observe(before, after, event, authorization, money_scale, m) {
+                self.last_refusal = Some(reason);
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- model and snapshot
@@ -5340,100 +4869,56 @@ impl AttemptPublicSample {
     }
 }
 
-/// The control Learner. Returns when a failure ends this worker.
-pub fn serve(config: &ConfigFile) -> Result<()> {
-    config.validate()?;
-    let policy = config.model_lifecycle.as_ref().ok_or("missing model lifecycle policy")?;
-    let public = config.public_learning.as_ref().ok_or("control learner requires the public learner")?;
-    let directory = &policy.learner_directory;
-    fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
-    let _lock = super::public_learner::lock_checkpoint(directory)?;
-    lower_priority();
-    super::resource_pressure::start_observer();
-    let learner_identity = identity(policy, &config.binding)?;
-    let contract_sha256 = fingerprint(&config.binding.contract)?;
-    let authorization_sha256 = fingerprint(&config.core.mandate)?;
-    let mut current = LearnerState::restore(directory, &learner_identity)?;
-    authenticate_consumer_checkpoint(config, current.position.as_ref(), current.wal_position)?;
-    if current.position.is_some() {
-        evidence_checkpoint::remove_stale_artifacts(
-            directory,
-            CHECKPOINT_PREFIX,
-            ".json.gz",
-            CHECKPOINT,
-        )?;
-        evidence_checkpoint::remove_stale_artifacts(
-            directory,
-            "retention-v",
-            ".json",
-            RETENTION,
-        )?;
-    }
-    let units = *config.binding.contract.units();
-    let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
-    let progress = |learner: &LearnerState| {
-        let sequence = learner.position.as_ref().map_or(0, |(sequence, _, _)| *sequence);
-        (sequence, learner.wal_position)
-    };
-    let mut saved_progress = progress(&current);
-    let mut previous_progress = saved_progress;
-    let checkpoint_records = crate::daemon::CheckpointConfig::default().every_records;
-    let checkpoint_bytes = match crate::daemon::CheckpointConfig::default().every_bytes {
-        0 => config.core_wal_reserves().0.max(config.maximum_record_bytes as u64),
-        bytes => bytes,
-    };
-    let adapter_binding = config.binding.adapter_fingerprint()?;
-    // Trader can still consume the atomic release even if the Learner
-    // stopped before saving the checkpoint that names it.
-    let publication_path = directory.join(PUBLICATION_FILE);
-    remove_obsolete_publication(&publication_path)?;
-    let mut last_publication = read_publication(&publication_path)?.map(Arc::new);
-    if last_publication.as_ref().is_some_and(|release| release.adapter_binding != adapter_binding) {
-        return Err("control release belongs to another deployment or environment".into());
-    }
-    // A stop between checkpoint fsync and acknowledgement can leave the
-    // identities equal while the acknowledgement still needs to advance.
-    let mut publication_pending = last_publication.is_some() || current.published.is_some();
-    let checkpointed_release = last_publication.as_ref().is_some_and(|release| {
-        current.published.as_ref().is_some_and(|identity| {
-            identity.model_sha256 == release.model_sha256
-                && identity.snapshot_sha256 == release.snapshot_sha256
-        }) && current.position.as_ref().is_some_and(|(sequence, hash, _)| {
-            release.model.evidence_covered_by(&Watermark {
-                sequence: *sequence, chain_sha256: mm_core::journal::hex(hash),
-            })
-        })
-    });
-    if !checkpointed_release {
-        current.published = None;
-    }
-    let mut pending_recovery_checked = false;
-    let mut model: Option<(Model, String)> = None;
-    // State sequence at which this worker formed the pending cold-start memory.
-    let mut pending_memory_cut = None;
-    let mut execution_evaluated_cut = None;
-    let mut command_review_mark_observations = Vec::new();
-    let mut renewal_residual: Option<RenewalResidualObservation> = None;
-    let mut inventory_replacement: Option<InventoryReplacementObservation> = None;
-    let mut last_inventory_solve_ns = None;
-    loop {
+/// Work the background solver keeps between solves: the model it last
+/// built and the observations its operator status reports.
+#[derive(Default)]
+pub(super) struct ControlSolver {
+    model: Option<(Model, String)>,
+    /// State sequence at which this solver formed the pending cold-start memory.
+    pending_memory_cut: Option<u64>,
+    execution_evaluated_cut: Option<(u64, [u8; 32])>,
+    command_review_mark_observations: Vec<CommandReviewMarkObservations>,
+    renewal_residual: Option<RenewalResidualObservation>,
+    inventory_replacement: Option<InventoryReplacementObservation>,
+    last_inventory_solve_ns: Option<u64>,
+    last_publication: Option<Arc<Publication>>,
+}
+
+impl ControlSolver {
+    /// One solve over an immutable snapshot: the Core state at the latest
+    /// observed record and a copy of the statistics through it. Returns the
+    /// release, if any, for the lifecycle to install on the event thread.
+    pub(super) fn solve(
+        &mut self,
+        config: &ConfigFile,
+        current: &mut LearnerState,
+        incumbent: Option<&super::public_learner::MarketCandidate>,
+        official_mark: &super::public_learner::official_mark::Learning,
+        memory_continuity_interrupted: bool,
+        status_path: &Path,
+    ) -> Result<Option<Arc<Publication>>> {
+        let mut model = self.model.take();
+        let mut pending_memory_cut = self.pending_memory_cut.take();
+        let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
+        let mut command_review_mark_observations = std::mem::take(&mut self.command_review_mark_observations);
+        let mut renewal_residual = self.renewal_residual.take();
+        let mut inventory_replacement = self.inventory_replacement.take();
+        let mut last_inventory_solve_ns = self.last_inventory_solve_ns.take();
+        let mut last_publication = self.last_publication.take();
+        let result = (|| -> Result<()> {
+        let policy = config.model_lifecycle.as_ref().ok_or("missing model lifecycle policy")?;
+        let public = config.public_learning.as_ref().ok_or("control learning requires the public policy")?;
+        let learner_identity = identity(policy, &config.binding)?;
+        let contract_sha256 = fingerprint(&config.binding.contract)?;
+        let authorization_sha256 = fingerprint(&config.core.mandate)?;
+        let units = *config.binding.contract.units();
+        let adapter_binding = config.binding.adapter_fingerprint()?;
+        {
         let authorization = config.core.mandate.operating.as_ref();
-        let cut = CoreWatermark::read(config)?;
-        if let Some(cut) = &cut {
-            if let Some((sequence, hash, _)) = &current.position
-                && (*sequence > cut.sequence
-                    || (*sequence == cut.sequence && mm_core::journal::hex(hash) != cut.chain_hash))
-            {
-                return Err("control Learner checkpoint disagrees with the committed Core cut".into());
-            }
-            if current.position.as_ref().is_none_or(|p| p.0 < cut.sequence) {
-                // A failed visit must never publish or checkpoint partial statistics.
-                if current.advance(config, cut, authorization, money_scale)? {
-                    pending_memory_cut = None;
-                    if current.position.as_ref().is_some_and(|(_, _, state)| state.model.is_none()) {
-                        model = None;
-                    }
-                }
+        if memory_continuity_interrupted {
+            pending_memory_cut = None;
+            if current.position.as_ref().is_some_and(|(_, _, state)| state.model.is_none()) {
+                model = None;
             }
         }
         let replay_state = current.position.as_ref().map(|(_, _, state)| state.as_ref());
@@ -5459,46 +4944,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
         {
             model = Some((installed.clone(), installed.sha256()?));
         }
-        if model.is_none()
-            && !pending_recovery_checked
-            && let Some((release, pending)) = last_publication.as_deref().map(|release| (release, &release.model))
-            && let Some((sequence, hash, state)) = current.position.as_ref()
-            && pending.built_through.sequence <= *sequence
-            && state.model_fault.is_none()
-            && pending.contract_sha256 == contract_sha256
-            && Some(pending.expires_ns) == expires_ns
-            && state.clock_ns < pending.expires_ns
-            && pending.support == public.support
-            && match state.model.as_deref() {
-                Some(installed) => state.model_cuts_verified()
-                    && state.model_unavailable.is_none()
-                    && state.market.as_ref().is_some_and(|market| market.degraded.is_none())
-                    && pending.market.shares_memory_basis(&installed.market)
-                    && pending.covers_model_evidence(installed),
-                None => replacement.is_some() && matches_replacement(&pending.market),
-            }
-        {
-            if checkpointed_release {
-                model = Some((pending.clone(), release.model_sha256.clone()));
-                pending_recovery_checked = true;
-            } else if let Ok(_retention) = try_read_retention(directory) {
-                pending_recovery_checked = true;
-                match mm_core::engine::verify_pending_model_cuts(
-                    &config.core_wal, config.maximum_record_bytes, state, (*sequence, *hash), pending,
-                ) {
-                    Ok(()) => {
-                        current.published = Some(PublishedIdentity::from(release));
-                        publication_pending = true;
-                        model = Some((pending.clone(), release.model_sha256.clone()));
-                    }
-                    Err(reason) => current.last_refusal = Some(format!("pending model recovery: {reason}")),
-                }
-            }
-        }
-        let public_release = cut.as_ref().and_then(|cut| {
-            super::public_learner::Committed::read(config, public, replay_state, cut).ok()
-        });
-        let candidate = public_release.as_ref().and_then(|release| release.incumbent()).filter(|candidate| {
+        let candidate = incumbent.filter(|candidate| {
             if replacement.is_some() && !matches_replacement(&market_law(candidate, public.imbalance_levels)) {
                 return false;
             }
@@ -5690,22 +5136,9 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
             let solve_started = std::time::Instant::now();
-            let latest_confirmed = current.position.as_ref()
-                .is_some_and(|(_, _, state)| state.position_confirmed && state.health.is_some());
-            if latest_confirmed && current.account_model.as_ref().is_none_or(|(held, _)| held != sha) {
-                current.account_model = Some((sha.clone(), Arc::new(m.clone())));
-            }
-            // The continuation, its model and the publication all stand at
-            // one cut: the latest when it is confirmed, else the account cut.
-            let (solve_cut, held_model) = match (&current.account_cut, &current.account_model) {
-                (Some(cut), Some((held_sha, held))) if !latest_confirmed =>
-                    (Some(cut.clone()), Some((held_sha.clone(), Arc::clone(held)))),
-                _ => (current.position.clone(), None),
-            };
-            let (m, sha): (&Model, &String) = match &held_model {
-                Some((held_sha, held)) => (held.as_ref(), held_sha),
-                None => (m, sha),
-            };
+            // The continuation, its model and the release all stand at the
+            // snapshot's cut: the event thread hands over confirmed cuts only.
+            let solve_cut = current.position.clone();
             let continuation = authorization.zip(solve_cut.as_ref()).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_prediction = current.funding_forecast_calibration.prediction(
@@ -5717,7 +5150,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     current.exit_value.rows(state, m, &through, *latest_sequence, scope, authorization));
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(config, public, state, m, &through, scope.operating_end_ns));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
                     mm_core::control::mark_risk::MarkClock::Continuous { ticks_squared_per_second }
                     | mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
@@ -5836,7 +5269,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                             };
                             let bound_required = transported.transport_requires_frozen_bound();
                             if (bound_required || estimate_change)
-                                && let Some(_slot) = super::try_background_work(&config.core_wal)?
+                                && let Some(_slot) = super::try_background_work()
                                 && let Ok(mm_core::engine::InventoryReferenceResult::FrozenPerturbation(change)) =
                                     super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
                                         now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
@@ -5873,7 +5306,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                         && snapshot.as_ref().and_then(|candidate| candidate.transport.as_ref())
                             .is_some_and(|transport| transport.frozen_score_change.is_some());
                     let solve_slot = if refresh && !can_defer_solve && m.evidence_covered_by(&evidence_through) {
-                        super::try_background_work(&config.core_wal)?
+                        super::try_background_work()
                     } else {
                         None
                     };
@@ -5952,7 +5385,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                                 && previous.continuation.operating_end_ns == next.continuation.operating_end_ns
                                 && previous.continuation.inventory_boundary.terminal == next.continuation.inventory_boundary.terminal
                                 && previous.continuation.inventory_boundary.funding == next.continuation.inventory_boundary.funding
-                                && let Some(_slot) = super::try_background_work(&config.core_wal)?
+                                && let Some(_slot) = super::try_background_work()
                             {
                                 let result = super::resource_pressure::with_solver_memory(|| {
                                     let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
@@ -6032,33 +5465,9 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
                     snapshot,
                 };
-                let (_, _, state) = current.position.as_ref().ok_or("control publication lacks a committed state")?;
-                publication.release(directory, &learner_identity, state)?;
-                current.published = Some(PublishedIdentity::from(&publication));
                 last_publication = Some(Arc::new(publication));
-                pending_recovery_checked = true;
-                publication_pending = true;
             }
         }
-        let current_progress = progress(&current);
-        let (sequence, position) = current_progress;
-        let (saved_sequence, saved_position) = saved_progress;
-        let wal_budget_reached = (checkpoint_records > 0
-            && sequence.saturating_sub(saved_sequence) >= checkpoint_records)
-            || position.zip(saved_position).is_some_and(|(position, saved)| {
-                position.checkpoint_due_after(saved, checkpoint_bytes)
-            });
-        let settled = current_progress == previous_progress;
-        let required_save = saved_sequence == 0 || wal_budget_reached;
-        if (current_progress != saved_progress || publication_pending) && (required_save || settled) {
-            let slot = if required_save { None } else { super::try_background_work(&config.core_wal)? };
-            if required_save || slot.is_some() {
-                current.save(directory, &learner_identity, last_publication.as_deref())?;
-                saved_progress = current_progress;
-                publication_pending = false;
-            }
-        }
-        previous_progress = current_progress;
         let scope = config.core.mandate.identification.as_ref();
         let ([trade_effects, touch_effects, coincident_effects, review_effects], _) =
             current.attempt_public_evidence.ordering_counts(None);
@@ -6191,7 +5600,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             latest_attempt_portfolio_pair = Some(pair);
         }
         publish(
-            &directory.join(STATUS_FILE),
+            status_path,
             &Status {
                 contract: &learner_identity,
                 wal_sequence: current.position.as_ref().map(|p| p.0),
@@ -6337,6 +5746,17 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 last_refusal: current.last_refusal.as_deref(),
             },
         )?;
-        std::thread::sleep(Duration::from_secs(5));
+        }
+        Ok(())
+        })();
+        self.model = model;
+        self.pending_memory_cut = pending_memory_cut;
+        self.execution_evaluated_cut = execution_evaluated_cut;
+        self.command_review_mark_observations = command_review_mark_observations;
+        self.renewal_residual = renewal_residual;
+        self.inventory_replacement = inventory_replacement;
+        self.last_inventory_solve_ns = last_inventory_solve_ns;
+        self.last_publication = last_publication.clone();
+        result.map(|()| last_publication)
     }
 }

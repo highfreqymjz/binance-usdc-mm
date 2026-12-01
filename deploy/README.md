@@ -8,15 +8,15 @@
 
 当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Learner 状态文件查看。部署前后的实际验证须按[数学验收](../docs/MATHEMATICAL_ACCEPTANCE.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。此工作树没有可执行的东京观察入口，源码或文档记录不能替代现场证据。
 
-Learner 服务由 `mm-learner@` 单元管理，实际资源占用应在目标机核对对应 cgroup 的 `memory.current`、`memory.peak`、`memory.events` 与 WAL 消费水位。资源预算须依据目标机观测确定。
+学习在 Trader 进程内运行（事件线程增量观察、一个低优先级后台求解线程），没有单独的 Learner 服务。实际资源占用在目标机核对 `mm-real@` 的 cgroup `memory.current`、`memory.peak`、`memory.events`，以及 `model_lifecycle.json` 中的学习开销。资源预算须依据目标机观测确定。
 
 实例环境文件位于 `/etc/mm/<instance>.env`，权限为 0600。设置 `VENUE=binance`、实例实际的 `SYMBOL` 与 `ENVIRONMENT=live`。Live 账户进程使用 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`。执行与 watchdog 服务要求单独核验版本授权与处置范围。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
 
 复用同一个目标、工具链和 `--target-dir` 保存已编译依赖。正式构建使用 Cargo `--release`，打包保留 ELF 的行号信息，核验 ABI 后计算最终 SHA。构建秒数和发布二进制字节数记录在 `build-provenance.json`。
 
-Live Execution 使用 `mm-real@` 单元模板、独立启动授权和对应的 `mm-watchdog@` 实例，并拉起同实例的 Learner，停止或重启主单元时联动 Learner。Learner 保留独立的用户、写目录、网络隔离和内存限制。
+Live Execution 使用 `mm-real@` 单元模板、独立启动授权和对应的 `mm-watchdog@` 实例。
 
-安装器核验发布摘要、清单、Linux ABI、配置权限、磁盘空间和服务账户。Trader 与 Learner 使用同一版二进制，通过 `mm` 组共享发布及留存确认文件。模型发布、安装、撤回和 WAL 留存见[运行手册](../docs/OPERATIONS.md)。
+安装器核验发布摘要、清单、Linux ABI、配置权限、磁盘空间和服务账户。模型安装、撤回和学习统计的持久化见[运行手册](../docs/OPERATIONS.md)。
 
 ## 当前发布脚本与授权文件
 
@@ -30,9 +30,9 @@ bash deploy/bin/mm-deploy.sh deploy "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "
 
 若本次安装需要同时激活，先完成旧发送者隔离、未决命令核账并停止相关服务，然后将 `--switch` 放在输出目录与 `--toolchain` 之间。安装器复核服务状态及单元 cgroup 的残留进程。停止超时时，从 journal 的 shutdown 阶段记录定位主循环、行情 worker、Core 提交或检查点处理，再核清实际进程和状态目录归属。安装器切换当前发布并执行 daemon-reload。Real 实例启动前须取得绑定该发布和配置的启动许可。若已经并排安装，直接通过安装器切换到已核验的版本目录即可。
 
-代码包不携带模型。模型就绪由实时 Learner 发布的版本及 Trader 对当前域的核验确定。
+代码包不携带模型。模型就绪由 Trader 进程内学习的结果及其对当前域的核验确定。
 
-同一个入口可查询目标机当前发布及该实例的 Trader、Learner、Watchdog 状态。状态查询输出服务 cgroup、累计 CPU 时间、当前及峰值内存，以及主进程当前和峰值 RSS（字节）。主进程不存在或不可读时显示 unavailable。经营窗口的 CPU 使用量取同一启动时间的起止读数之差。完成交接、Watchdog 核验及 Real 启动授权后，`start` 交由现有 Real systemd 单元检查授权并拉起 Learner。`stop` 调用该单元原有的撤单、核账和退出流程，独立 Watchdog 继续按自身权限运行。
+同一个入口可查询目标机当前发布及该实例的 Trader、Watchdog 状态。状态查询输出服务 cgroup、累计 CPU 时间、当前及峰值内存，以及主进程当前和峰值 RSS（字节）。主进程不存在或不可读时显示 unavailable。经营窗口的 CPU 使用量取同一启动时间的起止读数之差。完成交接、Watchdog 核验及 Real 启动授权后，`start` 交由现有 Real systemd 单元检查授权。`stop` 调用该单元原有的撤单、核账和退出流程，独立 Watchdog 继续按自身权限运行。
 
 ```sh
 bash deploy/bin/mm-deploy.sh status "$TARGET_HOST" "$INSTANCE"
@@ -78,7 +78,7 @@ v3 清单仅接受列明的运行文件、systemd 单元、ABI 和构建记录�
 - `account_product_access_confirmed` 必须为布尔值 true，由批准者核对账户、所在地及产品准入后填写。
 - `scope`: 对象，且仅包含 `venue`、`environment`、`symbol`、`account`、`exit_policy`，全部与环境及配置一致。
 
-Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.disposal_cutoff_ns` 明确终端评价截止 `T_g`，两者为绝对纳秒且 `T ≤ T_g`。终端评价在截止切面保留剩余义务，实际保护发送继续按独立权限和请求时限执行。完整配置哈希绑定这两个时点、资本、损失、方向与退出政策。账户费率和权限由当前账户证据核验。Execution 不自动重启。Learner 单元清除 Live API 凭证。
+Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.disposal_cutoff_ns` 明确终端评价截止 `T_g`，两者为绝对纳秒且 `T ≤ T_g`。终端评价在截止切面保留剩余义务，实际保护发送继续按独立权限和请求时限执行。完整配置哈希绑定这两个时点、资本、损失、方向与退出政策。账户费率和权限由当前账户证据核验。Execution 不自动重启。
 
 ## 只读状态查询
 

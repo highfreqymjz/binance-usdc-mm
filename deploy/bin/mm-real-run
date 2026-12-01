@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start one Real Run (ExecStart of mm-real@.service): authorized Live account execution.
-# The instance config requires model_lifecycle (the independent control
-# Learner whose published model and control snapshot the Trader installs),
+# The instance config requires model_lifecycle (the Trader learns in process
+# and installs the model and control snapshot of its background solver),
 # execution (private feed + durable-before-send) and an operating or
 # identification authorization in core.mandate. Credentials come only from
 # /etc/mm/INSTANCE.env (BINANCE_API_KEY and BINANCE_API_SECRET).
@@ -93,9 +93,6 @@ if c.get("runlog") is None:
 lifecycle = c.get("model_lifecycle")
 if not isinstance(lifecycle, dict):
     problems.append("Real requires model_lifecycle")
-elif (not os.path.isabs(str(lifecycle.get("learner_directory", "")))
-      or lifecycle.get("directory") is not None):
-    problems.append("Real requires an absolute Learner state directory and instance-local model copies")
 mandate = c["core"].get("mandate") or {}
 if mandate.get("operating") is None and mandate.get("identification") is None:
     problems.append("Real requires an operating authorization or an identification authorization in core.mandate")

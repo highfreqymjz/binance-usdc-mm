@@ -3,11 +3,7 @@
 //! A bounded initial window supplies the warmup law. Subsequent observations
 //! score predictable parameters and update the law incrementally.
 use super::*;
-use crate::{
-    daemon::ConfigFile,
-    learning_window::{PublicEvent, PublicRun, Spec},
-    model_lifecycle::learner,
-};
+use crate::learning_window::{PublicEvent, PublicRun, Spec};
 use mm_core::{
     control::model::MarketSupport,
     joint::{
@@ -18,24 +14,15 @@ use mm_core::{
         online::OnlineFilter,
         statistics::rescaled_mean_calibrated,
     },
-    journal::ReadPosition,
-};
-use std::{
-    fs::{self, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
-    time::{Duration, Instant},
 };
 
-pub(super) mod official_mark;
+pub(in crate::model_lifecycle) mod official_mark;
 
-const SNAPSHOT: &str = "public-state-v12.json.gz";
-const SNAPSHOT_PREFIX: &str = "public-state-v";
 const WINDOW_FORMAT: &str = "public-runs-v4";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v4";
-const STATUS: &str = "public-learner.json";
-const COMMITTED: &str = "public-committed.json";
-const STATUS_INTERVAL: Duration = Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 19;
+pub(super) const STATUS: &str = "public-learner.json";
+pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const CANDIDATE_VERSION: u32 = 20;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -45,8 +32,6 @@ const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicLearning {
-    /// The learner's own absolute state directory.
-    pub directory: PathBuf,
     /// Fixed origin of the model clock (ns).
     pub time_origin_ns: u64,
     pub schema: mm_core::observation::Schema,
@@ -72,8 +57,7 @@ pub struct PublicLearning {
 }
 impl PublicLearning {
     pub fn validate(&self) -> Result<()> {
-        if !self.directory.is_absolute()
-            || self.imbalance_levels == 0
+        if self.imbalance_levels == 0
             || self.window_receipts == 0
             || self.minimum_records == 0
             || self.maximum_market_age_ns == 0
@@ -84,15 +68,15 @@ impl PublicLearning {
                 && self.statistical_confidence < 1.0)
         {
             return Err(
-                "invalid public learning policy: an absolute directory, positive levels, window, \
-                 record and age bounds, a positive latency and a holdout fraction in (0, 1)"
+                "invalid public learning policy: positive levels, window, record and age \
+                 bounds, a positive latency and a holdout fraction in (0, 1)"
                     .into(),
             );
         }
         self.spec().map(|_| ())
     }
 
-    fn spec(&self) -> Result<crate::learning_window::Spec> {
+    pub(super) fn spec(&self) -> Result<crate::learning_window::Spec> {
         let spec = Spec {
             time_origin_ns: self.time_origin_ns,
             imbalance_levels: self.imbalance_levels,
@@ -111,23 +95,6 @@ pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<Str
     mm_core::joint::controller::fingerprint(&("public-market-learner-v4", policy, binding))
 }
 
-fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&(
-        "public-market-checkpoint-v23",
-        binding,
-        policy.time_origin_ns,
-        &policy.schema,
-        policy.imbalance_levels,
-        &policy.support,
-        policy.maximum_market_age_ns,
-        policy.window_receipts,
-        policy.minimum_records,
-        policy.execution_latency_seconds,
-        policy.holdout_fraction,
-        policy.statistical_confidence,
-    ))
-}
-
 /// A fitted law of the public aggressor stream with the evidence it came
 /// from. Market dynamics only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,7 +107,6 @@ pub struct MarketCandidate {
     pub parameters: Parameters,
     pub parameters_sha256: String,
     pub trained_through: CoreWatermark,
-    pub training_position: ReadPosition,
     pub evidence: CandidateEvidence,
     pub prospective: Option<ProspectiveEvidence>,
 }
@@ -193,7 +159,6 @@ pub struct OnlineEvidence {
     /// Frozen law from which the incremental estimator started.
     seed_parameters: Parameters,
     seed_cut: CoreWatermark,
-    seed_position: ReadPosition,
     updates: u64,
     exposure_seconds: f64,
 }
@@ -240,14 +205,14 @@ mod evidence_tests {
 
 /// A candidate and its prospective score: the online likelihood of every
 /// record accepted since it was fitted.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Scored {
+pub(super) struct Scored {
     candidate: MarketCandidate,
     score: ProspectiveScore,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProspectiveScore {
     filter: OnlineFilter,
@@ -355,31 +320,28 @@ fn without_reference_market(mut parameters: Parameters) -> Parameters {
 }
 
 /// Published law and qualification.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Incumbent {
     candidate: MarketCandidate,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// One operation a trainer adopted later must still apply, in WAL order:
+/// what the trainer would have seen had it existed when the record came.
+#[derive(Clone)]
+enum DeferredScore {
+    Observe { event: PublicEvent, ordinal: u64, sequence: u64 },
+    Interrupt,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PublicState {
-    /// Incremental Mark information has its own atomic checkpoint. Its commit
-    /// precedes this state and the shared WAL retention acknowledgement.
-    #[serde(skip)]
+pub(super) struct PublicState {
     official_mark: official_mark::Learning,
-    position: Option<(u64, [u8; 32], Arc<State>)>,
-    /// The request budget's readiness of the state at `position`. A state
-    /// does not read it back from its own encoding (as a Core checkpoint
-    /// carries it in its header), and a replay continued from a state
-    /// without it refuses the next exclusive-window record.
-    #[serde(deserialize_with = "Option::deserialize")]
-    requests_ready: Option<[bool; 2]>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    wal_position: Option<mm_core::journal::ReadPosition>,
-    /// Binds the candidates verified at this checkpoint to its physical cut.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    candidate_lineage_sha256: Option<String>,
+    /// The latest observed record. No Core state is held here: a held
+    /// `Arc` would make the writer's next in-place state update copy it.
+    #[serde(skip)]
+    position: Option<(u64, [u8; 32])>,
     /// Receipt admission state and the current coverage boundary.
     gate: Option<Assembler>,
     /// The rolling warmup window, oldest first, until a qualified law exists.
@@ -398,6 +360,16 @@ struct PublicState {
     incumbent: Option<Incumbent>,
     /// The warmup law fixes the observation basis for the adaptive trainer.
     trainer: Option<(Scored, Parameters)>,
+    /// While a warmup fit runs in the background: the same observations
+    /// taken as the adopted trainer will take them from the fit's cut on
+    /// (the reference covariate admitted, no window), with the trainer's
+    /// own operations deferred until its law exists. A failed fit drops it.
+    #[serde(skip)]
+    adoption: Option<Box<PublicState>>,
+    #[serde(skip)]
+    deferred: Vec<DeferredScore>,
+    #[serde(skip)]
+    adopting: bool,
     fits_started: u64,
     fits_refused: u64,
     parameter_publications: u64,
@@ -407,119 +379,26 @@ struct PublicState {
 
 /// What the operator reads (`public-learner.json`).
 #[derive(Serialize)]
-struct Recovery {
-    checkpoint_loaded: bool,
-    wal_sequence: Option<u64>,
-    window_records: usize,
-    incumbent_parameters_sha256: Option<String>,
+pub(super) struct Recovery {
+    pub(super) checkpoint_loaded: bool,
+    pub(super) wal_sequence: Option<u64>,
+    pub(super) window_records: usize,
+    pub(super) incumbent_parameters_sha256: Option<String>,
 }
 
-/// The market parameters named by a durable public learner checkpoint.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Committed<C = MarketCandidate> {
-    checkpoint_identity: String,
-    learner_contract: String,
-    checkpoint_cut: Option<CoreWatermark>,
-    incumbent: Option<C>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    anchor: Option<PublicationAnchor>,
+/// A warmup fit for the background solver.
+pub(super) struct FitJob {
+    policy: PublicLearning,
+    contract: String,
+    instrument: String,
+    runs: Vec<PublicRun>,
+    cut: CoreWatermark,
+    last_run_serial: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PublicationAnchor {
-    position: ReadPosition,
-    sha256: String,
-}
-
-impl PublicationAnchor {
-    fn digest(
-        identity: &str,
-        contract: &str,
-        cut: &CoreWatermark,
-        position: ReadPosition,
-        candidate: &MarketCandidate,
-    ) -> Result<String> {
-        mm_core::joint::controller::fingerprint(&(
-            "public-release-anchor-v1",
-            identity,
-            contract,
-            cut,
-            position,
-            candidate,
-        ))
-    }
-}
-
-impl Committed {
-    pub(super) fn read(
-        config: &ConfigFile, policy: &PublicLearning, state: Option<&State>, committed: &CoreWatermark,
-    ) -> Result<Self> {
-        // Pin the release and its acknowledged bookmarks together while
-        // opening the frames. The writer and reclaimer take this lock
-        // exclusively when replacing the release or unlinking its WAL.
-        let _retention = learner::try_read_retention(&policy.directory)?;
-        let publication: Self = learner::read(&policy.directory.join(COMMITTED))?
-            .ok_or("awaiting a committed public learner publication")?;
-        let checkpoint = checkpoint_identity(policy, &config.binding)?;
-        let contract = identity(policy, &config.binding)?;
-        if publication.checkpoint_identity != checkpoint || publication.learner_contract != contract {
-            return Err("public publication belongs to another checkpoint contract".into());
-        }
-        if let Some(candidate) = &publication.incumbent {
-            let cut = publication.checkpoint_cut.as_ref().ok_or("public release cut missing")?;
-            if cut.sequence > committed.sequence
-                || (cut.sequence == committed.sequence && cut.chain_hash != committed.chain_hash)
-            {
-                return Err("public release is outside the Trader's committed WAL cut".into());
-            }
-            let anchor = publication.anchor.as_ref().ok_or("public release anchor missing")?;
-            if anchor.sha256 != PublicationAnchor::digest(&checkpoint, &contract, cut, anchor.position, candidate)?
-                || candidate.version != CANDIDATE_VERSION
-                || candidate.learner_contract != contract
-                || candidate.instrument != config.binding.contract.identity.instrument
-                || candidate.time_origin_ns != policy.time_origin_ns
-                || candidate.trained_through.sequence >= cut.sequence
-                    && candidate.trained_through != *cut
-                || candidate.prospective.as_ref().is_some_and(|proof| {
-                    proof.scored_through != candidate.trained_through
-                })
-            {
-                return Err("public release disagrees with its checkpoint or candidate identity".into());
-            }
-            let hash = mm_core::journal::parse_hex(&cut.chain_hash).ok_or("invalid public release chain hash")?;
-            mm_core::journal::Journal::reader_after_position(
-                &config.core_wal, config.maximum_record_bytes, anchor.position, (cut.sequence, hash),
-            )?;
-            if !state.is_some_and(|state| candidate.cuts_received_by(state)) {
-                let training_hash = mm_core::journal::parse_hex(&candidate.trained_through.chain_hash)
-                    .ok_or("invalid public candidate training hash")?;
-                mm_core::journal::Journal::reader_after_position(
-                    &config.core_wal, config.maximum_record_bytes, candidate.training_position,
-                    (candidate.trained_through.sequence, training_hash),
-                )?;
-            }
-        } else if publication.anchor.is_some() {
-            return Err("public release has an anchor without an incumbent".into());
-        }
-        Ok(publication)
-    }
-
-    pub(super) fn incumbent(&self) -> Option<&MarketCandidate> {
-        self.incumbent.as_ref()
-    }
-
-}
-
-impl MarketCandidate {
-    fn cuts_received_by(&self, state: &State) -> bool {
-        state.has_market_cut_receipt(
-            (self.trained_through.sequence, &self.trained_through.chain_hash),
-            self.prospective.as_ref().map(|proof| {
-                (proof.scored_through.sequence, proof.scored_through.chain_hash.as_str())
-            }),
-        )
+impl FitJob {
+    pub(super) fn run(self) -> Result<Scored> {
+        fit(&self.policy, &self.contract, &self.instrument, self.runs, self.cut, self.last_run_serial)
     }
 }
 
@@ -547,30 +426,12 @@ struct Status<'a> {
     economic_qualification: &'static str,
 }
 
-fn publish_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let directory = path
-        .parent()
-        .ok_or("public learner path has no directory")?;
-    let tmp = path.with_extension("partial");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let mut buffered = std::io::BufWriter::with_capacity(1 << 16, file);
-    serde_json::to_writer(&mut buffered, value).map_err(|e| e.to_string())?;
-    let file = buffered.into_inner().map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    sync_directory(directory)
-}
-
 impl PublicState {
     fn interrupt_scores(&mut self) -> Result<()> {
+        if self.adopting {
+            self.deferred.push(DeferredScore::Interrupt);
+            return Ok(());
+        }
         if let Some((trainer, learned)) = &mut self.trainer {
             trainer.score.interrupt(Some(learned));
             if let Some(reason) = &trainer.score.failure {
@@ -593,24 +454,6 @@ impl PublicState {
             )
     }
 
-    fn candidate_lineage_digest(&self) -> Result<Option<String>> {
-        let candidates: Vec<_> = self
-            .checkpoint_candidates()
-            .map(|(candidate, _)| candidate)
-            .collect();
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-        let (sequence, hash, _) = self
-            .position
-            .as_ref()
-            .ok_or("public candidate state has no WAL cut")?;
-        let position = self
-            .wal_position
-            .ok_or("public candidate state has no WAL bookmark")?;
-        mm_core::joint::controller::fingerprint(&(sequence, hash, position, candidates)).map(Some)
-    }
-
     /// Takes one committed public batch through the gates, and what they
     /// accept into the window and the scores.
     fn consume(
@@ -630,7 +473,7 @@ impl PublicState {
             gate.end("receive_clock_regressed");
         }
         // The Core journal holds no original wire bytes: canonical identity.
-        let warming_up = self.incumbent.is_none();
+        let warming_up = self.incumbent.is_none() && !self.adopting;
         let piece = gate.push_public(state, batch, core_trade_clock_rejected, !warming_up)?;
         let coverage_open = gate.has_open_run();
         if let Some(piece) = piece {
@@ -653,7 +496,11 @@ impl PublicState {
             let event = piece.event;
             self.collected = self.collected.saturating_add(1);
             let ordinal = self.run_serial;
-            if let Some((trainer, learned)) = &mut self.trainer {
+            if self.adopting {
+                self.deferred.push(DeferredScore::Observe {
+                    event: event.clone(), ordinal, sequence: batch.record_sequence,
+                });
+            } else if let Some((trainer, learned)) = &mut self.trainer {
                 trainer.score.observe(
                     &trainer.candidate.parameters,
                     &event,
@@ -730,103 +577,214 @@ impl PublicState {
         }
         Ok(())
     }
-    /// Reads the committed journal from the last position through `cut`.
-    fn advance(
+    /// One committed record, in WAL order, with the states around it.
+    pub(super) fn observe(
         &mut self,
-        config: &ConfigFile,
         policy: &PublicLearning,
         spec: &crate::learning_window::Spec,
-        cut: &CoreWatermark,
+        sequence: u64,
+        hash: [u8; 32],
+        before: &Arc<State>,
+        event: &Event,
+        after: &Arc<State>,
     ) -> Result<()> {
-        let hash = mm_core::journal::parse_hex(&cut.chain_hash)
-            .ok_or("invalid public learner WAL hash")?;
-        let position = self.position.take();
-        let mut wal_position = self.wal_position.take();
-        let mut failure = None;
-        let state = {
-            let mut visit = |sequence: u64,
-                             _chain_hash: [u8; 32],
-                             _,
-                             before: &std::sync::Arc<State>,
-                             event: &Event,
-                             after: &std::sync::Arc<State>|
-             -> Result<()> {
-                let coverage_break = match event {
-                    Event::Restart => Some("canonical_restart"),
-                    Event::BookInvalid { .. } => Some("canonical_book_invalid"),
-                    Event::ClockDiscontinuity { .. } => Some("canonical_clock_discontinuity"),
-                    _ => None,
-                };
-                if let Some(reason) = coverage_break {
-                    self.official_mark.interrupt(sequence, reason);
-                    if let Some(gate) = &mut self.gate {
-                        gate.end(reason);
-                    }
-                    if let Err(reason) = self.interrupt_scores() {
-                        failure.get_or_insert(reason);
-                    }
-                    return Ok(());
-                }
-                if let Event::EvidenceApplied {
-                    frame, applied_ns, ..
-                } = event
-                    && let Some(batch) =
-                        LearningReceipt::from_history(before, frame, *applied_ns, after, sequence)?
-                    && let Err(reason) = self.consume(
-                        policy,
-                        spec,
-                        &batch,
-                        !frame.batch_trade_time_qualified(before.last_public_trade.as_ref()),
-                    )
-                {
-                    failure.get_or_insert(reason);
-                }
-                Ok(())
-            };
-            let observes = |event: &Event| match event {
-                Event::Restart | Event::BookInvalid { .. } | Event::ClockDiscontinuity { .. } => true,
-                Event::EvidenceApplied { frame, .. } => LearningReceipt::observes_history_frame(frame),
-                _ => false,
-            };
-            if let Some((sequence, previous, state)) = position {
-                if sequence > cut.sequence {
-                    return Err("public learner has already passed the published cut".into());
-                }
-                let (state, actual) = Engine::inspect_history_after_bookmarks(
-                    &config.core_wal,
-                    config.maximum_record_bytes,
-                    Arc::unwrap_or_clone(state),
-                    (sequence, previous),
-                    cut.sequence,
-                    &mut wal_position,
-                    &super::LEARNER_DECODED_EVENTS,
-                    observes,
-                    &mut visit,
-                )?;
-                if actual != hash {
-                    return Err("public learner WAL chain diverged".into());
-                }
-                Arc::new(state)
-            } else {
-                Arc::new(Engine::inspect_history_through_bookmarks(
-                    &config.core_wal,
-                    config.maximum_record_bytes,
-                    cut.sequence,
-                    Some(hash),
-                    &mut wal_position,
-                    Some(&super::LEARNER_DECODED_EVENTS),
-                    observes,
-                    &mut visit,
-                )?)
-            }
-        };
-        if let Some(reason) = failure {
-            return Err(reason);
+        if let Some(adoption) = &mut self.adoption {
+            adoption.observe(policy, spec, sequence, hash, before, event, after)?;
         }
-        config.binding.check_state(&state)?;
-        self.wal_position = wal_position;
-        self.position = Some((cut.sequence, hash, state));
+        self.position = Some((sequence, hash));
+        let coverage_break = match event {
+            Event::Restart => Some("canonical_restart"),
+            Event::BookInvalid { .. } => Some("canonical_book_invalid"),
+            Event::ClockDiscontinuity { .. } => Some("canonical_clock_discontinuity"),
+            _ => None,
+        };
+        if let Some(reason) = coverage_break {
+            self.official_mark.interrupt(sequence, reason);
+            if let Some(gate) = &mut self.gate {
+                gate.end(reason);
+            }
+            return self.interrupt_scores();
+        }
+        if let Event::EvidenceApplied { frame, applied_ns, .. } = event
+            && let Some(batch) = LearningReceipt::from_history(before, frame, *applied_ns, after, sequence)?
+        {
+            self.consume(
+                policy,
+                spec,
+                &batch,
+                !frame.batch_trade_time_qualified(before.last_public_trade.as_ref()),
+            )?;
+        }
         Ok(())
+    }
+
+    pub(super) fn position(&self) -> Option<&(u64, [u8; 32])> {
+        self.position.as_ref()
+    }
+
+    pub(super) fn incumbent(&self) -> Option<&MarketCandidate> {
+        self.incumbent.as_ref().map(|incumbent| &incumbent.candidate)
+    }
+
+    pub(super) fn official_mark(&self) -> &official_mark::Learning {
+        &self.official_mark
+    }
+
+    pub(super) fn fit_running(&self) -> bool {
+        self.adoption.is_some()
+    }
+
+    /// A copy bound to its Core cut, without background work in flight,
+    /// for the checkpoint written with the Core checkpoint at that cut.
+    pub(super) fn committed_at(&self, cut: CoreWatermark) -> Result<Self> {
+        let mut committed = self.clone();
+        committed.adoption = None;
+        committed.official_mark = self.official_mark.committed_at(cut)?;
+        Ok(committed)
+    }
+
+    /// The warmup fit, when the window allows one and none is running. The
+    /// observations from its cut on are kept for the trainer it may seed.
+    pub(super) fn start_fit(&mut self, policy: &PublicLearning, contract: &str, instrument: &str) -> Option<FitJob> {
+        // The same necessary condition as the lifecycle: the physical fit
+        // returns no law with fewer events than this.
+        let [buys, sells] = self.aggressors;
+        if self.incumbent.is_some()
+            || self.adoption.is_some()
+            || self.collected < self.fitted_at.saturating_add(policy.minimum_records)
+            || buys < 2
+            || sells < 2
+            || buys + sells < 8
+        {
+            return None;
+        }
+        let (sequence, hash) = self.position?;
+        let runs = self.window();
+        let last_run_serial = self
+            .runs
+            .back()
+            .filter(|run| {
+                !run.events.is_empty() && self.gate.as_ref().is_some_and(Assembler::has_open_run)
+            })
+            .map(|_| self.run_serial);
+        let cut = CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) };
+        // The cut the fit was started on: the window does not start it
+        // again before `minimum_records` more records.
+        self.fitted_at = self.collected;
+        self.fits_started += 1;
+        let mut adoption = self.clone();
+        adoption.adopting = true;
+        adoption.runs = Default::default();
+        adoption.held = 0;
+        adoption.aggressors = [0; 2];
+        adoption.deferred = Vec::new();
+        self.adoption = Some(Box::new(adoption));
+        Some(FitJob {
+            policy: policy.clone(),
+            contract: contract.into(),
+            instrument: instrument.into(),
+            runs,
+            cut,
+            last_run_serial,
+        })
+    }
+
+    /// The outcome of the background warmup fit.
+    pub(super) fn adopt(&mut self, outcome: Result<Scored>) -> Result<()> {
+        let adoption = self.adoption.take();
+        match outcome {
+            Ok(mut trainer) => {
+                let mut next = *adoption.ok_or("public fit result lacks its adoption state")?;
+                let candidate = trainer.candidate.clone();
+                let mut learned = candidate.parameters.clone();
+                trainer.score.filter.enable_learning(&learned);
+                for operation in std::mem::take(&mut next.deferred) {
+                    match operation {
+                        DeferredScore::Observe { event, ordinal, sequence } => trainer.score.observe(
+                            &candidate.parameters, &event, ordinal, sequence, Some(&mut learned),
+                        ),
+                        DeferredScore::Interrupt => trainer.score.interrupt(Some(&mut learned)),
+                    }
+                    if let Some(reason) = &trainer.score.failure {
+                        return Err(reason.clone());
+                    }
+                }
+                next.adopting = false;
+                next.last_decision = Some(format!(
+                    "adopted warmup law {} at record {}",
+                    candidate.parameters_sha256, candidate.trained_through.sequence
+                ));
+                next.incumbent = Some(Incumbent { candidate });
+                next.trainer = Some((trainer, learned));
+                next.fits_started = self.fits_started;
+                next.fits_refused = self.fits_refused;
+                next.fitted_at = self.fitted_at;
+                next.parameter_publications = self.parameter_publications + 1;
+                next.last_refusal = None;
+                *self = next;
+            }
+            Err(reason) => {
+                self.fits_refused += 1;
+                self.last_refusal = Some(reason);
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish the adaptive law once `minimum_records` more records were
+    /// scored. Returns whether the incumbent changed.
+    pub(super) fn publish_adaptive(&mut self, policy: &PublicLearning) -> Result<bool> {
+        let mut decided = false;
+        if self.collected >= self.fitted_at.saturating_add(policy.minimum_records)
+            && let (Some(incumbent), Some((seed, learned)), Some((sequence, hash))) =
+                (&self.incumbent, &self.trainer, &self.position)
+            && let Some(estimator) = &seed.score.filter.stats.estimator
+            && let Some(exposure_seconds) = seed.score.filter.completed_learning_exposure()
+        {
+            let stats = &seed.score.filter.stats;
+            let identity = fingerprint(learned)?;
+            let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(hash) };
+            let events = stats.channels.iter().map(|channel| channel.events).sum::<u64>();
+            let prospective = stats.count_calibration.as_ref().filter(|counts| {
+                usize::try_from(events).is_ok_and(|events| counts_match(counts, learned.channels.len(), events))
+                    && events > 0 && stats.exposure_seconds > 0.0 && stats.exposure_seconds.is_finite()
+                    && stats.log_likelihood().is_finite()
+            }).map(|counts| ProspectiveEvidence {
+                scored_through: cut.clone(),
+                events,
+                exposure_seconds: stats.exposure_seconds,
+                count_calibration: counts.clone(),
+                log_likelihood: stats.log_likelihood(),
+            });
+            if identity != incumbent.candidate.parameters_sha256
+                || prospective.is_some() != incumbent.candidate.prospective.is_some()
+            {
+                learned.validate(0.0, 10000)?;
+                let candidate = MarketCandidate {
+                    version: CANDIDATE_VERSION,
+                    instrument: seed.candidate.instrument.clone(),
+                    learner_contract: seed.candidate.learner_contract.clone(),
+                    time_origin_ns: seed.candidate.time_origin_ns,
+                    parameters: learned.clone(),
+                    parameters_sha256: identity,
+                    trained_through: cut,
+                    evidence: CandidateEvidence::Online(OnlineEvidence {
+                        seed_parameters_sha256: seed.candidate.parameters_sha256.clone(),
+                        seed_parameters: seed.candidate.parameters.clone(),
+                        seed_cut: seed.candidate.trained_through.clone(),
+                        updates: estimator.updates,
+                        exposure_seconds,
+                    }),
+                    prospective,
+                };
+                self.last_decision = Some(format!("published adaptive law {}", candidate.parameters_sha256));
+                self.incumbent = Some(Incumbent { candidate });
+                self.parameter_publications += 1;
+                decided = true;
+            }
+            self.fitted_at = self.collected;
+        }
+        Ok(decided)
     }
     /// The window as a fit reads it.
     fn window(&self) -> Vec<PublicRun> {
@@ -836,27 +794,22 @@ impl PublicState {
             .cloned()
             .collect()
     }
-    /// Reads the checkpoint and gives its state back what its encoding does
-    /// not carry.
-    fn restore(
-        directory: &Path,
-        checkpoint: &str,
+    /// Check restored statistics at the Core cut they were saved at and give
+    /// back what their encoding does not carry.
+    pub(super) fn resume_at(
+        mut self,
+        cut: (u64, [u8; 32]),
         contract: &str,
         instrument: &str,
         time_origin_ns: u64,
         lot: i64,
     ) -> Result<(Self, Recovery)> {
-        let saved = evidence_checkpoint::read_state::<Self>(directory, SNAPSHOT, checkpoint, SNAPSHOT_PREFIX)?;
-        let checkpoint_loaded = saved.is_some();
-        let mut current = saved.unwrap_or_default();
+        let current = &mut self;
+        let (sequence, position_hash) = cut;
+        current.official_mark.check_restored(sequence)?;
+        current.position = Some((sequence, position_hash));
         if let Some(gate) = &mut current.gate {
             gate.restore_public_gate()?;
-        }
-        if let Some((_, _, state)) = &mut current.position {
-            let readiness = current.requests_ready.ok_or(
-                "public learner checkpoint lacks the request budget readiness of its state",
-            )?;
-            learner::restore_replay_request_readiness(Arc::make_mut(state), readiness);
         }
         if current.incumbent.is_some() {
             current.runs = Default::default();
@@ -908,7 +861,9 @@ impl PublicState {
                 }
             }
         }
-        if let Some((sequence, position_hash, _)) = &current.position {
+        {
+            let sequence = &sequence;
+            let position_hash = &position_hash;
             for (candidate, filter) in current.checkpoint_candidates() {
                 candidate.parameters.validate(0.0, 10000)?;
                 if candidate.parameters_sha256
@@ -976,7 +931,6 @@ impl PublicState {
                     seed_parameters_sha256,
                     seed_parameters,
                     seed_cut,
-                    seed_position: _,
                     updates,
                     exposure_seconds,
                 }) = &candidate.evidence
@@ -1039,14 +993,9 @@ impl PublicState {
             } else if current.incumbent.is_some() {
                 return Err("public learner checkpoint lacks incremental trainer".into());
             }
-        } else if current.incumbent.is_some()
-            || current.trainer.is_some()
-            || current.candidate_lineage_sha256.is_some()
-        {
-            return Err("public learner checkpoint lacks WAL cut".into());
         }
         let recovery = Recovery {
-            checkpoint_loaded,
+            checkpoint_loaded: true,
             wal_sequence: current.position.as_ref().map(|p| p.0),
             window_records: current.held,
             incumbent_parameters_sha256: current
@@ -1054,86 +1003,12 @@ impl PublicState {
                 .as_ref()
                 .map(|s| s.candidate.parameters_sha256.clone()),
         };
-        Ok((current, recovery))
+        Ok((self, recovery))
     }
-    fn save(&mut self, directory: &Path, checkpoint: &str, contract: &str) -> Result<()> {
-        self.requests_ready = self
-            .position
-            .as_ref()
-            .map(|(_, _, state)| learner::replay_request_readiness(state));
-        self.candidate_lineage_sha256 = self.candidate_lineage_digest()?;
-        if let Some((sequence, hash, _)) = &self.position {
-            let bookmark = self.wal_position.ok_or("Official-Mark checkpoint lacks its WAL bookmark")?;
-            self.official_mark.save(directory, checkpoint, CoreWatermark {
-                sequence: *sequence,
-                chain_hash: mm_core::journal::hex(hash),
-            }, bookmark)?;
-        }
-        evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
-        evidence_checkpoint::remove_stale_artifacts(
-            directory,
-            SNAPSHOT_PREFIX,
-            ".json.gz",
-            SNAPSHOT,
-        )?;
-        self.release_checkpoint(directory, checkpoint, contract)
-    }
-
-    fn release_checkpoint(&self, directory: &Path, checkpoint: &str, contract: &str) -> Result<()> {
-        // Keep the incumbent's raw cuts until the verified installation is
-        // covered by this learner's own durable checkpoint.
-        let state = self.position.as_ref().map(|(_, _, state)| state.as_ref());
-        let floor = self.incumbent.iter().map(|item| &item.candidate)
-            .filter(|candidate| !state.is_some_and(|state| candidate.cuts_received_by(state)))
-            .map(|candidate| candidate.trained_through.sequence)
-            .min();
-        let bookmark = self
-            .position
-            .as_ref()
-            .and_then(|(sequence, hash, _)| Some((*sequence, *hash, self.wal_position?)));
-        learner::acknowledge_after(directory, contract, bookmark, floor, || {
-            self.publish_committed(directory, checkpoint, contract)
-        })
-    }
-
-    fn publish_committed(&self, directory: &Path, checkpoint: &str, contract: &str) -> Result<()> {
-        let checkpoint_cut = self
-            .position
-            .as_ref()
-            .map(|(sequence, hash, _)| CoreWatermark {
-                sequence: *sequence,
-                chain_hash: mm_core::journal::hex(hash),
-            });
-        let incumbent = self
-            .incumbent
-            .as_ref()
-            .map(|incumbent| &incumbent.candidate);
-        let anchor = match (incumbent, &checkpoint_cut, self.wal_position) {
-            (Some(candidate), Some(cut), Some(position)) => Some(PublicationAnchor {
-                position,
-                sha256: PublicationAnchor::digest(checkpoint, contract, cut, position, candidate)?,
-            }),
-            (Some(_), _, _) => return Err("public incumbent lacks its checkpoint bookmark".into()),
-            (None, _, _) => None,
-        };
-        publish_json(
-            &directory.join(COMMITTED),
-            &Committed {
-                checkpoint_identity: checkpoint.into(),
-                learner_contract: contract.into(),
-                checkpoint_cut,
-                incumbent,
-                anchor,
-            },
-        )
-    }
-    fn status(
-        &self,
-        directory: &Path,
-        contract: &str,
-        fit_running: bool,
-        recovery: &Recovery,
-    ) -> Result<()> {
+    /// The operator status, encoded on the event thread; the background
+    /// thread writes it.
+    pub(super) fn status(&self, contract: &str, recovery: &Recovery) -> Result<Vec<u8>> {
+        let fit_running = self.fit_running();
         // The most frequent reasons only, so the status stays bounded.
         let mut breaks: Vec<(String, u64)> = self
             .gate
@@ -1142,8 +1017,7 @@ impl PublicState {
             .collect();
         breaks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         breaks.truncate(16);
-        publish_json(
-            &directory.join(STATUS),
+        serde_json::to_vec(
             &Status {
                 official_mark: self.official_mark.status(),
                 recovery,
@@ -1171,7 +1045,7 @@ impl PublicState {
                     .map(|(trainer, _)| &trainer.score.filter.stats),
                 economic_qualification: "none: public market dynamics only; no own fill, queue, exit or wealth is identified here",
             },
-        )
+        ).map_err(|error| error.to_string())
     }
 }
 
@@ -1386,7 +1260,6 @@ fn fit(
     instrument: &str,
     runs: Vec<PublicRun>,
     cut: CoreWatermark,
-    training_position: ReadPosition,
     last_run_serial: Option<u64>,
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
@@ -1443,7 +1316,6 @@ fn fit(
         parameters_sha256: mm_core::joint::controller::fingerprint(&parameters)?,
         parameters,
         trained_through: cut,
-        training_position,
         prospective: None,
         evidence: CandidateEvidence::Warmup(WarmupEvidence {
             window_sha256,
@@ -1483,306 +1355,4 @@ fn fit(
             failure: None,
         },
     })
-}
-
-pub(super) fn lock_checkpoint(directory: &Path) -> Result<fs::File> {
-    fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(directory.join("learner.lock"))
-        .map_err(|e| e.to_string())?;
-    lock.try_lock()
-        .map_err(|e| format!("learner state already in use: {e}"))?;
-    Ok(lock)
-}
-
-fn restore_checkpoint(
-    config: &ConfigFile,
-    policy: &PublicLearning,
-    checkpoint: &str,
-    contract: &str,
-) -> Result<(PublicState, Recovery)> {
-    let mut restored = PublicState::restore(
-        &policy.directory,
-        checkpoint,
-        contract,
-        &config.binding.contract.identity.instrument,
-        policy.time_origin_ns,
-        config.binding.contract.units().lot,
-    )?;
-    restored.0.official_mark = official_mark::Learning::restore(
-        &policy.directory, checkpoint, restored.0.position.as_ref().map(|(sequence, hash, _)| CoreWatermark {
-            sequence: *sequence, chain_hash: mm_core::journal::hex(hash),
-        }),
-    )?;
-    Ok(restored)
-}
-
-fn authenticate_checkpoint(config: &ConfigFile, current: &PublicState) -> Result<()> {
-    learner::authenticate_consumer_checkpoint(config, current.position.as_ref(), current.wal_position)?;
-    current.official_mark.authenticate(config)?;
-    if current.candidate_lineage_digest()? != current.candidate_lineage_sha256 {
-        return Err("public checkpoint candidate lineage digest differs from its evidence".into());
-    }
-    Ok(())
-}
-
-/// The public market learner. Returns when a failure ends this worker.
-pub fn serve(config: &ConfigFile) -> Result<()> {
-    const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
-    config.validate()?;
-    let policy = config
-        .public_learning
-        .as_ref()
-        .ok_or("missing public learning policy")?;
-    let directory = &policy.directory;
-    let _lock = lock_checkpoint(directory)?;
-    lower_priority();
-    let contract = identity(policy, &config.binding)?;
-    let spec = policy.spec()?;
-    let instrument = config.binding.contract.identity.instrument.clone();
-    let checkpoint = checkpoint_identity(policy, &config.binding)?;
-    let (mut current, recovery) = restore_checkpoint(config, policy, &checkpoint, &contract)?;
-    authenticate_checkpoint(config, &current)?;
-    if recovery.checkpoint_loaded && current.position.is_some() {
-        evidence_checkpoint::remove_stale_artifacts(
-            directory,
-            SNAPSHOT_PREFIX,
-            ".json.gz",
-            SNAPSHOT,
-        )?;
-        evidence_checkpoint::remove_stale_artifacts(
-            directory,
-            official_mark::CHECKPOINT_PREFIX,
-            ".json.gz",
-            official_mark::CHECKPOINT,
-        )?;
-    }
-    // Finish an interrupted release only after checking the restored cut
-    // against the current Trader chain in the first pass.
-    let mut release_pending = true;
-    let mut running: Option<std::thread::JoinHandle<Result<Scored>>> = None;
-    let mut saved_at = Instant::now();
-    let mut saved_sequence = current.position.as_ref().map_or(0, |position| position.0);
-    let mut saved_position = current.wal_position;
-    let checkpoint_bytes = match crate::daemon::CheckpointConfig::default().every_bytes {
-        0 => config.core_wal_reserves().0.max(config.maximum_record_bytes as u64),
-        bytes => bytes,
-    };
-    let mut status_at = Instant::now();
-    current.status(directory, &contract, false, &recovery)?;
-    let mut checkpoint_pending = false;
-    let mut status_pending = false;
-    loop {
-        let mut changed = false;
-        // A fit outcome or a decision between candidates is state that must
-        // survive this process: it is checkpointed at once, not at the next
-        // periodic save.
-        let mut decided = false;
-        if running.as_ref().is_some_and(|handle| handle.is_finished()) {
-            let outcome = running
-                .take()
-                .expect("finished fit")
-                .join()
-                .unwrap_or_else(|_| Err("public market fit panicked".into()));
-            match outcome {
-                Ok(mut trainer) => {
-                    let candidate = &trainer.candidate;
-                    let learned = candidate.parameters.clone();
-                    trainer.score.filter.enable_learning(&learned);
-                    current.last_decision = Some(format!(
-                        "adopted warmup law {} at record {}",
-                        candidate.parameters_sha256, candidate.trained_through.sequence
-                    ));
-                    current.incumbent = Some(Incumbent {
-                        candidate: candidate.clone(),
-                    });
-                    current.trainer = Some((trainer, learned));
-                    current.runs = Default::default();
-                    current.held = 0;
-                    current.aggressors = [0; 2];
-                    current.parameter_publications += 1;
-                    current.last_refusal = None;
-                }
-                Err(reason) => {
-                    current.fits_refused += 1;
-                    current.last_refusal = Some(reason);
-                }
-            }
-            changed = true;
-            decided = true;
-        }
-        // Leave the read position at the warmup cut until its law is ready.
-        // Records committed during the build then enter the incremental trainer.
-        let published_cut = if running.is_none() { CoreWatermark::read(config)? } else { None };
-        if release_pending && current.position.is_some() && published_cut.is_none() {
-            return Err("public learner release has no committed Core watermark".into());
-        }
-        if let Some(cut) = published_cut {
-            if let Some((sequence, _, _)) = &current.position
-                && *sequence > cut.sequence
-            {
-                return Err(format!(
-                    "public learner checkpoint at WAL sequence {sequence} is ahead of the Trader's published sequence {}; verify both state directories before resuming",
-                    cut.sequence
-                ));
-            }
-            if let Some((sequence, hash, _)) = &current.position
-                && *sequence == cut.sequence
-                && mm_core::journal::hex(hash) != cut.chain_hash
-            {
-                return Err(
-                    "public learner checkpoint and the published cut disagree at one WAL sequence"
-                        .into(),
-                );
-            }
-            if current.position.as_ref().is_none_or(|p| p.0 < cut.sequence) {
-                current.advance(config, policy, &spec, &cut)?;
-                changed = true;
-            }
-        }
-        // The same necessary condition as the lifecycle: the physical fit
-        // returns no law with fewer events than this.
-        let [buys, sells] = current.aggressors;
-        if current.incumbent.is_none()
-            && running.is_none()
-            && current.collected >= current.fitted_at.saturating_add(policy.minimum_records)
-            && buys >= 2
-            && sells >= 2
-            && buys + sells >= 8
-            && let Some((sequence, hash)) = current.position.as_ref().map(|p| (p.0, p.1))
-            && let Some(slot) = super::try_background_work(&config.core_wal)?
-        {
-            let training_position = current
-                .wal_position
-                .ok_or("public warmup cut has no WAL bookmark")?;
-            let runs = current.window();
-            let last_run_serial = current
-                .runs
-                .back()
-                .filter(|run| {
-                    !run.events.is_empty()
-                        && current.gate.as_ref().is_some_and(Assembler::has_open_run)
-                })
-                .map(|_| current.run_serial);
-            let cut = CoreWatermark {
-                sequence,
-                chain_hash: mm_core::journal::hex(&hash),
-            };
-            let (policy, contract, instrument) =
-                (policy.clone(), contract.clone(), instrument.clone());
-            running = Some(
-                std::thread::Builder::new()
-                    .name("public-market-fit".into())
-                    .spawn(move || {
-                        lower_priority();
-                        let _slot = slot;
-                        fit(
-                            &policy,
-                            &contract,
-                            &instrument,
-                            runs,
-                            cut,
-                            training_position,
-                            last_run_serial,
-                        )
-                    })
-                    .map_err(|e| e.to_string())?,
-            );
-            current.fitted_at = current.collected;
-            current.fits_started += 1;
-            changed = true;
-            // The cut the fit was started on: a restart must not start it
-            // again from an earlier window.
-            decided = true;
-        }
-        if current.collected >= current.fitted_at.saturating_add(policy.minimum_records)
-            && let (Some(incumbent), Some((seed, learned)), Some((sequence, hash, _))) =
-                (&current.incumbent, &current.trainer, &current.position)
-            && let Some(estimator) = &seed.score.filter.stats.estimator
-            && let Some(exposure_seconds) = seed.score.filter.completed_learning_exposure()
-        {
-            let stats = &seed.score.filter.stats;
-            let identity = fingerprint(learned)?;
-            let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(hash) };
-            let events = stats.channels.iter().map(|channel| channel.events).sum::<u64>();
-            let prospective = stats.count_calibration.as_ref().filter(|counts| {
-                usize::try_from(events).is_ok_and(|events| counts_match(counts, learned.channels.len(), events))
-                    && events > 0 && stats.exposure_seconds > 0.0 && stats.exposure_seconds.is_finite()
-                    && stats.log_likelihood().is_finite()
-            }).map(|counts| ProspectiveEvidence {
-                scored_through: cut.clone(),
-                events,
-                exposure_seconds: stats.exposure_seconds,
-                count_calibration: counts.clone(),
-                log_likelihood: stats.log_likelihood(),
-            });
-            if identity != incumbent.candidate.parameters_sha256
-                || prospective.is_some() != incumbent.candidate.prospective.is_some()
-            {
-                learned.validate(0.0, 10000)?;
-                let candidate = MarketCandidate {
-                    version: CANDIDATE_VERSION,
-                    instrument: seed.candidate.instrument.clone(),
-                    learner_contract: seed.candidate.learner_contract.clone(),
-                    time_origin_ns: seed.candidate.time_origin_ns,
-                    parameters: learned.clone(),
-                    parameters_sha256: identity,
-                    trained_through: cut,
-                    training_position: current.wal_position.ok_or("public update has no WAL bookmark")?,
-                    evidence: CandidateEvidence::Online(OnlineEvidence {
-                        seed_parameters_sha256: seed.candidate.parameters_sha256.clone(),
-                        seed_parameters: seed.candidate.parameters.clone(),
-                        seed_cut: seed.candidate.trained_through.clone(),
-                        seed_position: seed.candidate.training_position,
-                        updates: estimator.updates,
-                        exposure_seconds,
-                    }),
-                    prospective,
-                };
-                current.last_decision = Some(format!("published adaptive law {}", candidate.parameters_sha256));
-                current.incumbent = Some(Incumbent { candidate });
-                current.parameter_publications += 1;
-                decided = true;
-            }
-            current.fitted_at = current.collected;
-            changed = true;
-        }
-        checkpoint_pending |= changed;
-        status_pending |= changed;
-        let sequence = current.position.as_ref().map_or(0, |position| position.0);
-        let record_budget = crate::daemon::CheckpointConfig::default().every_records;
-        let required_save = decided || (checkpoint_pending && (release_pending || saved_sequence == 0
-            || (record_budget > 0 && sequence.saturating_sub(saved_sequence) >= record_budget)
-            || current.wal_position.zip(saved_position).is_some_and(|(position, saved)| {
-                position.checkpoint_due_after(saved, checkpoint_bytes)
-            })));
-        if required_save || (checkpoint_pending && saved_at.elapsed() >= CHECKPOINT_INTERVAL) {
-            let slot = if required_save { None } else { super::try_background_work(&config.core_wal)? };
-            if required_save || slot.is_some() {
-                current.save(directory, &checkpoint, &contract)?;
-                release_pending = false;
-                checkpoint_pending = false;
-                saved_at = Instant::now();
-                saved_sequence = sequence;
-                saved_position = current.wal_position;
-            }
-        }
-        if release_pending {
-            current.release_checkpoint(directory, &checkpoint, &contract)?;
-            release_pending = false;
-        }
-        // The Trader publishes a cut every second: the status follows the
-        // decisions at once and the position at its own pace.
-        if decided || (status_pending && status_at.elapsed() >= STATUS_INTERVAL) {
-            current.status(directory, &contract, running.is_some(), &recovery)?;
-            status_pending = false;
-            status_at = Instant::now();
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
 }

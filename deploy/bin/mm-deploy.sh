@@ -17,10 +17,9 @@ case "$operation" in
     instance=$1
     [[ $instance =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || usage
     real="mm-real@$instance.service"
-    learner="mm-learner@$instance.service"
     watchdog="mm-watchdog@$instance.service"
     if [[ $operation == status ]]; then
-      exec ssh -o BatchMode=yes "$host" "python3 -I - '$real' '$learner' '$watchdog'" <<'PY_STATUS'
+      exec ssh -o BatchMode=yes "$host" "python3 -I - '$real' '$watchdog'" <<'PY_STATUS'
 import os
 from pathlib import Path
 import subprocess

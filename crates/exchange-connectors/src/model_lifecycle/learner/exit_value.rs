@@ -9,14 +9,14 @@ use mm_core::control::{
     },
 };
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 pub(super) struct ExitLearning {
     open: Option<ExitEpisode>,
     recent: VecDeque<ExitEpisode>,
     evicted_at_ns: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ExitEpisode {
     started_ns: u64,

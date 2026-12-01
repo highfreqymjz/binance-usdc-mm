@@ -45,12 +45,6 @@ impl From<TailPolicy> for mm_core::journal::TailPolicy {
 }
 #[derive(Subcommand)]
 enum Mode {
-    /// The independent Learners: the public market law and the control
-    /// snapshot, both from this instance's committed Core WAL.
-    Learner {
-        #[arg(long)]
-        config: PathBuf,
-    },
     /// Independently fence and recover a failed owner into an emergency Core WAL.
     Watchdog {
         #[arg(long)]
@@ -406,46 +400,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                 seconds.map(Duration::from_secs),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
-        }
-        Mode::Learner { config } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if cli.venue != config.binding.venue
-                || cli.environment != config.binding.environment
-                || cli.symbol != config.binding.contract.identity.instrument
-            {
-                return Err("learner deployment identity mismatch".into());
-            }
-            if config.model_lifecycle.is_some() {
-                let config = std::sync::Arc::new(config);
-                let (finished, receiver) = std::sync::mpsc::channel();
-                let public_config = config.clone();
-                let public_finished = finished.clone();
-                std::thread::Builder::new()
-                    .name("public-market-learner".into())
-                    .spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            exchange_connectors::model_lifecycle::public_learner::serve(&public_config)
-                        }))
-                        .unwrap_or_else(|_| Err("public market learner panicked".into()));
-                        let _ = public_finished.send(result);
-                    })
-                    .map_err(|e| e.to_string())?;
-                std::thread::Builder::new()
-                    .name("model-lifecycle-learner".into())
-                    .spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            exchange_connectors::model_lifecycle::learner::serve(&config)
-                        }))
-                        .unwrap_or_else(|_| Err("model lifecycle learner panicked".into()));
-                        let _ = finished.send(result);
-                    })
-                    .map_err(|e| e.to_string())?;
-                receiver.recv().map_err(|e| e.to_string())?
-            } else if config.public_learning.is_some() {
-                exchange_connectors::model_lifecycle::public_learner::serve(&config)
-            } else {
-                Err("learner requires a public learning policy".into())
-            }
         }
         Mode::Status {
             socket: None,

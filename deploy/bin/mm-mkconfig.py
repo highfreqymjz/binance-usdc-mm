@@ -306,7 +306,7 @@ def percent_price(f):
     return band
 
 
-def initialize_public_learning(config, rules, learner, origin):
+def initialize_public_learning(config, rules, origin):
     """Generate a fresh learning policy from the instance and official rules."""
     tick = rules["units"]["tick"]
     lot = rules["units"]["lot"]
@@ -315,9 +315,8 @@ def initialize_public_learning(config, rules, learner, origin):
     maximum_lots = rules["max_quantity"] // lot
     core = config["core"]
     maximum_age = core.get("price_band_gate", {}).get("maximum_mark_age_ms", 3000) * 1_000_000
-    config["model_lifecycle"] = {"learner_directory": learner}
+    config["model_lifecycle"] = {}
     config["public_learning"] = {
-        "directory": os.path.join(learner, "public"),
         "time_origin_ns": origin,
         "schema": {"version": "public-aggressor-lot-powers-of-two-v1",
                    "trade_lots": [2, 4, 8, 16, 32, 64, 128, 256]},
@@ -340,21 +339,15 @@ def initialize_public_learning(config, rules, learner, origin):
 
 
 def check_learning_contract(lifecycle, public):
-    """The two Learner workers run in one process on one evidence source."""
+    """The Trader learns the public market law and the control in process."""
     if public is None and lifecycle is not None:
-        raise Refused("model lifecycle requires a public learning policy: the control Learner consumes the committed market law")
+        raise Refused("model lifecycle requires a public learning policy: control learning consumes the market law")
     if public is None:
         return
     confidence = public.get("statistical_confidence")
     if (isinstance(confidence, bool) or not isinstance(confidence, (int, float))
             or not math.isfinite(confidence) or not 0 < confidence < 1):
         raise Refused("public learning requires statistical_confidence in (0, 1)")
-    if lifecycle is None:
-        return
-    if not lifecycle.get("learner_directory"):
-        raise Refused("public learning with a model lifecycle requires learner_directory")
-    if not os.path.isabs(public.get("directory", "")):
-        raise Refused("public learning directory must be absolute")
 
 
 def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):
@@ -375,7 +368,6 @@ def publish_config(directory, config, binary, venue, symbol):
             json.dump(config, output, indent=1)
             output.write("\n")
             output.flush()
-            # The credential-free Learner reads the instance config via group mm.
             os.fchmod(output.fileno(), 0o640)
             os.fsync(output.fileno())
             check = subprocess.run([binary, "--venue", venue, "--environment", "live",
@@ -510,9 +502,9 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
 
 
 def size_core_wal(config, directory):
-    """Learners keep the WAL their evidence windows cite, so the Core WAL may
-    use the instance disk. One segment stays free for learner files; the
-    Core's own soft watermark stops new risk before the hard limit."""
+    """The Core WAL may use the instance disk. One segment stays free for the
+    checkpoints and learning statistics; the Core's own soft watermark stops
+    new risk before the hard limit."""
     segment = config["core_wal_segment_bytes"]
     wal = (shutil.disk_usage(directory).free - segment) // segment * segment
     if wal < 1 << 30:
@@ -521,11 +513,10 @@ def size_core_wal(config, directory):
 
 
 def prepare_live(args, directory):
-    learner = os.path.join("/var/lib/mm-learner", os.path.basename(directory))
-    if os.listdir(directory) or (os.path.exists(learner) and os.listdir(learner)):
-        raise Refused("Live initialization requires fresh Trader and Learner directories")
-    if any(os.path.realpath(path) != path for path in (directory, learner)) or os.path.commonpath([directory, learner]) in (directory, learner):
-        raise Refused("Live Trader and Learner directories must be disjoint and unaliased")
+    if os.listdir(directory):
+        raise Refused("Live initialization requires a fresh Trader directory")
+    if os.path.realpath(directory) != directory:
+        raise Refused("Live Trader directory must be unaliased")
     with open(args.live_policy) as source:
         policy = json.load(source)
     body, digest = read_instruments(args.bin, args.venue, args.symbol, directory)
@@ -535,7 +526,7 @@ def prepare_live(args, directory):
     rebuild_request_limits(config["core"]["requests"], limits)
     config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"],
                                                       config["timeout_ms"], args.server_uncertainty_ms))
-    initialize_public_learning(config, rules, learner, time.time_ns())
+    initialize_public_learning(config, rules, time.time_ns())
     check_learning_contract(config["model_lifecycle"], config["public_learning"])
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):

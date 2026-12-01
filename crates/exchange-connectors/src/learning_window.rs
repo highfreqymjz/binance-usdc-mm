@@ -149,7 +149,7 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
 
 /// Applies the receipt gates to committed public batches and keeps the
 /// coverage boundary: a batch the gates refuse ends the run.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Assembler {
     spec: Spec,
     last_time: Option<f64>,
