@@ -25,9 +25,24 @@ pub const ONLINE_STATS_VERSION: u32 = 9;
 #[serde(deny_unknown_fields)]
 pub struct ProjectedNaturalGradient {
     pub updates: u64,
-    /// Per target, upper triangular R with RᵀR = identity + Σ n score scoreᵀ.
-    /// Information accumulates over the covered stream without packet-rate decay.
+    /// Per target, upper triangular R with RᵀR = I_t, where
+    /// I_t = ρ_t I_{t−1} + (1−ρ_t) I₀ + J_t, ρ_t = exp(−κ Δt) over covered
+    /// physical time, I₀ the identity prior and J_t the interval's
+    /// observed information. κ = 0 accumulates without forgetting.
     pub information_factors: Vec<Vec<f64>>,
+    /// Forgetting rate κ (1/s), learned from the frozen forward likelihood.
+    #[serde(default)]
+    pub forgetting_rate: f64,
+    /// Σ vᵀJv: the Gauss–Newton information of the forward likelihood along
+    /// ∂θ/∂κ, which scales each κ step (units 1/κ²).
+    #[serde(default)]
+    pub forgetting_information: f64,
+    /// Per target, v = ∂θ/∂κ in the parameter order of the information.
+    #[serde(default)]
+    pub parameter_sensitivity: Vec<Vec<f64>>,
+    /// Per target, D = ∂I/∂κ (dense n×n, row major).
+    #[serde(default)]
+    pub information_sensitivity: Vec<Vec<f64>>,
     /// Dirichlet sufficient masses for the mark categories, including the
     /// geometric tail as the final category for each channel.
     pub mark_category_mass: Vec<Vec<f64>>,
@@ -73,6 +88,10 @@ impl ProjectedNaturalGradient {
         Self {
             updates: 0,
             information_factors,
+            forgetting_rate: 0.0,
+            forgetting_information: 0.0,
+            parameter_sensitivity: Vec::new(),
+            information_sensitivity: Vec::new(),
             mark_category_mass,
             mark_tail_success_mass,
             mark_tail_failure_mass,
@@ -104,36 +123,87 @@ impl ProjectedNaturalGradient {
                         })
                 })
     }
-    /// Stack the new score below R and apply plane rotations, then solve
-    /// Rᵀ R direction = gradient by triangular substitution.
-    fn direction(r: &mut [f64], mut score: Vec<f64>, mut gradient: Vec<f64>) -> Result<Vec<f64>> {
-        let n = score.len();
+    /// Solve RᵀR x = b by two triangular substitutions.
+    fn solve(r: &[f64], mut b: Vec<f64>) -> Result<Vec<f64>> {
+        let n = b.len();
         for i in 0..n {
-            if score[i] == 0.0 {
-                continue;
-            }
-            let pivot = r[i * n + i].hypot(score[i]);
-            let cosine = r[i * n + i] / pivot;
-            let sine = score[i] / pivot;
-            r[i * n + i] = pivot;
-            for j in i + 1..n {
-                let old = r[i * n + j];
-                r[i * n + j] = cosine * old + sine * score[j];
-                score[j] = cosine * score[j] - sine * old;
-            }
-        }
-        for i in 0..n {
-            let cross = (0..i).map(|j| r[j * n + i] * gradient[j]).sum::<f64>();
-            gradient[i] = (gradient[i] - cross) / r[i * n + i];
+            let cross = (0..i).map(|j| r[j * n + i] * b[j]).sum::<f64>();
+            b[i] = (b[i] - cross) / r[i * n + i];
         }
         for i in (0..n).rev() {
-            let cross = (i + 1..n).map(|j| r[i * n + j] * gradient[j]).sum::<f64>();
-            gradient[i] = (gradient[i] - cross) / r[i * n + i];
+            let cross = (i + 1..n).map(|j| r[i * n + j] * b[j]).sum::<f64>();
+            b[i] = (b[i] - cross) / r[i * n + i];
         }
-        if gradient.iter().chain(r.iter()).any(|v| !v.is_finite()) {
+        if b.iter().any(|v| !v.is_finite()) {
             return Err("online estimator: nonfinite information solve".into());
         }
-        Ok(gradient)
+        Ok(b)
+    }
+    /// Upper Cholesky factor R of a symmetric positive definite matrix.
+    fn cholesky(a: &[f64], n: usize) -> Result<Vec<f64>> {
+        let mut r = vec![0.0; n * n];
+        for i in 0..n {
+            let diagonal = a[i * n + i] - (0..i).map(|k| r[k * n + i] * r[k * n + i]).sum::<f64>();
+            if !diagonal.is_finite() || diagonal <= 0.0 {
+                return Err("online estimator: information is not positive definite".into());
+            }
+            r[i * n + i] = diagonal.sqrt();
+            for j in i + 1..n {
+                let off = a[i * n + j] - (0..i).map(|k| r[k * n + i] * r[k * n + j]).sum::<f64>();
+                r[i * n + j] = off / r[i * n + i];
+            }
+        }
+        Ok(r)
+    }
+    /// One discounted information update for a target. Returns the natural
+    /// direction d = I⁻¹g, the sensitivity step ∂d/∂κ, the target's frozen
+    /// forward κ-score gᵀv (g is the interval's score at θ_t, fixed before
+    /// the interval) and its Gauss–Newton curvature vᵀJv.
+    fn discounted_direction(
+        &mut self, target: usize, rho: f64, dt: f64, arrival: &[f64], gradient: Vec<f64>,
+    ) -> Result<(Vec<f64>, Vec<f64>, f64, f64)> {
+        let n = gradient.len();
+        if self.parameter_sensitivity.len() != self.information_factors.len() {
+            self.parameter_sensitivity = self.information_factors.iter()
+                .map(|r| vec![0.0; (r.len() as f64).sqrt() as usize]).collect();
+            self.information_sensitivity = self.information_factors.iter()
+                .map(|r| vec![0.0; r.len()]).collect();
+        }
+        let r = &self.information_factors[target];
+        if r.len() != n * n || arrival.len() != n
+            || self.parameter_sensitivity[target].len() != n
+            || self.information_sensitivity[target].len() != n * n
+        {
+            return Err("online estimator: information dimension mismatch".into());
+        }
+        let previous: Vec<f64> = (0..n * n).map(|index| {
+            let (i, j) = (index / n, index % n);
+            (0..=i.min(j)).map(|k| r[k * n + i] * r[k * n + j]).sum::<f64>()
+        }).collect();
+        let identity = |index: usize| if index / n == index % n { 1.0 } else { 0.0 };
+        let information: Vec<f64> = (0..n * n).map(|index| {
+            let (i, j) = (index / n, index % n);
+            rho * previous[index] + (1.0 - rho) * identity(index) + arrival[i] * arrival[j]
+        }).collect();
+        let sensitivity: Vec<f64> = (0..n * n).map(|index| {
+            -dt * rho * (previous[index] - identity(index)) + rho * self.information_sensitivity[target][index]
+        }).collect();
+        let factor = Self::cholesky(&information, n)?;
+        let v = self.parameter_sensitivity[target].clone();
+        let kappa_score = gradient.iter().zip(&v).map(|(g, v)| g * v).sum::<f64>();
+        let direction = Self::solve(&factor, gradient)?;
+        // ∂d/∂κ = −I⁻¹ (D d + J v), with ∂g/∂θ approximated by −J.
+        let arrival_v = arrival.iter().zip(&v).map(|(a, v)| a * v).sum::<f64>();
+        let rhs: Vec<f64> = (0..n).map(|i| {
+            (0..n).map(|j| sensitivity[i * n + j] * direction[j]).sum::<f64>() + arrival[i] * arrival_v
+        }).collect();
+        let step = Self::solve(&factor, rhs)?.into_iter().map(|value| -value).collect();
+        if sensitivity.iter().chain(&factor).any(|value| !value.is_finite()) || !kappa_score.is_finite() {
+            return Err("online estimator: nonfinite discounted information".into());
+        }
+        self.information_factors[target] = factor;
+        self.information_sensitivity[target] = sensitivity;
+        Ok((direction, step, kappa_score, arrival_v * arrival_v))
     }
     /// Apply to a staged estimator. Publish the parameters only after validation.
     fn step(
@@ -148,6 +218,10 @@ impl ProjectedNaturalGradient {
     ) -> Result<()> {
         if !dt.is_finite() || dt < 0.0 || !self.valid_for(parameters) {
             return Err("online estimator: invalid interval or information factor".into());
+        }
+        let rho = (-self.forgetting_rate * dt).exp();
+        if !rho.is_finite() || !(0.0..=1.0).contains(&rho) {
+            return Err("online estimator: invalid forgetting factor".into());
         }
         let mut candidate = parameters.clone();
         memory.validate(&candidate)?;
@@ -169,11 +243,12 @@ impl ProjectedNaturalGradient {
             for (mass, observed) in self.mark_category_mass[channel_index]
                 .iter_mut().zip(&mark_counts[channel_index])
             {
-                *mass += *observed as f64;
+                *mass = rho * *mass + *observed as f64;
             }
-            self.mark_tail_success_mass[channel_index] +=
-                mark_counts[channel_index].last().copied().unwrap_or(0) as f64;
-            self.mark_tail_failure_mass[channel_index] += tail_excess[channel_index] as f64;
+            self.mark_tail_success_mass[channel_index] = rho * self.mark_tail_success_mass[channel_index]
+                + mark_counts[channel_index].last().copied().unwrap_or(0) as f64;
+            self.mark_tail_failure_mass[channel_index] = rho * self.mark_tail_failure_mass[channel_index]
+                + tail_excess[channel_index] as f64;
             let total = self.mark_category_mass[channel_index].iter().sum::<f64>();
             if !total.is_finite() || total <= 0.0 {
                 return Err("online estimator: invalid mark category mass".into());
@@ -203,6 +278,9 @@ impl ProjectedNaturalGradient {
             .iter()
             .map(|beta| -(-beta * dt).exp_m1() / beta)
             .collect();
+        let mut forward_kappa_score = 0.0;
+        let mut forward_kappa_curvature = 0.0;
+        let mut sensitivity_steps = Vec::with_capacity(rates.len());
         for (target, rate) in rates.iter().copied().enumerate() {
             if !rate.is_finite() || rate <= 0.0 {
                 return Err("online estimator: nonpositive intensity".into());
@@ -232,7 +310,11 @@ impl ProjectedNaturalGradient {
                     component(end[basis], h * integrals[basis]);
                 }
             }
-            let direction = Self::direction(&mut self.information_factors[target], arrival, gradient)?;
+            let (direction, sensitivity_step, kappa_score, kappa_curvature) =
+                self.discounted_direction(target, rho, dt, &arrival, gradient)?;
+            forward_kappa_score += kappa_score;
+            forward_kappa_curvature += kappa_curvature;
+            sensitivity_steps.push(sensitivity_step);
             let (baseline, excitation) = direction.split_at(channel.weights.len());
             for (weight, delta) in channel.weights.iter_mut().zip(baseline) {
                 *weight += delta;
@@ -266,6 +348,7 @@ impl ProjectedNaturalGradient {
         // The natural-gradient direction can leave the subcritical domain.
         // Backtrack along that direction until the same stability certificate
         // used for published laws accepts the update.
+        let mut accepted_fraction = 1.0;
         if candidate.validate(0.0, 10000).is_err() {
             let proposed = candidate;
             let mut fraction = 0.5;
@@ -289,6 +372,7 @@ impl ProjectedNaturalGradient {
                     }
                 }
                 if candidate.validate(0.0, 10000).is_ok() {
+                    accepted_fraction = fraction;
                     break;
                 }
                 fraction *= 0.5;
@@ -296,6 +380,28 @@ impl ProjectedNaturalGradient {
                     return Err("online estimator: cannot certify a stable update".into());
                 }
             }
+        }
+        // v_{t+1} = v_t + f ∂d/∂κ for the accepted fraction f; a coefficient
+        // held at the excitation boundary does not move with κ.
+        for (target, step) in sensitivity_steps.into_iter().enumerate() {
+            let weights = candidate.channels[target].weights.len();
+            let held: Vec<bool> = std::iter::repeat_n(false, weights)
+                .chain(candidate.excitation[target].iter().flatten().map(|value| *value == 0.0))
+                .collect();
+            for ((v, delta), held) in self.parameter_sensitivity[target].iter_mut().zip(step).zip(held) {
+                *v = if held { 0.0 } else { *v + accepted_fraction * delta };
+            }
+        }
+        // Gauss–Newton step on κ from the frozen forward score, projected to κ ≥ 0.
+        self.forgetting_information += forward_kappa_curvature;
+        if self.forgetting_information > 0.0 && self.forgetting_information.is_finite() {
+            self.forgetting_rate = (self.forgetting_rate
+                + forward_kappa_score / self.forgetting_information).max(0.0);
+        }
+        if !self.forgetting_rate.is_finite()
+            || self.parameter_sensitivity.iter().flatten().any(|value| !value.is_finite())
+        {
+            return Err("online estimator: nonfinite forgetting update".into());
         }
         self.updates = self.updates.saturating_add(1);
         *parameters = candidate;
