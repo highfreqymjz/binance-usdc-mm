@@ -396,14 +396,13 @@ impl OrderLearning {
         funding: &HorizonFundingEvidence,
         rows: &[TerminalExitRow],
         mandate: &OperatingAuthorization,
+        mark_variation: Option<f64>,
     ) -> Result<OrderContinuationEvidence> {
         let now = state.clock_ns;
         let start = evidence_window_start(now, mandate);
-        let proof = model
-            .execution
-            .qualification
-            .as_ref()
-            .ok_or("missing scored command paths")?;
+        let Some(proof) = model.execution.qualification.as_ref() else {
+            return Self::structural_evidence(state, model, through, funding, rows, mandate, mark_variation);
+        };
         let (lattice, gross) = state.funded_continuation_domain(now, model.support.maximum_inventory_lots)?;
         let contract = &state.config.contract;
         let units = contract.units();
@@ -606,128 +605,13 @@ impl OrderLearning {
                 }
             }
         }
-        let end = funding.operating_end_ns;
-        if end.checked_add(maximum_duration).is_none_or(|last| {
-            state
-                .config
-                .mandate
-                .disposal_cutoff_ns
-                .is_none_or(|cut| last > cut)
-                || last >= funding.first_excluded_earliest_ns
-        }) {
-            return Err("joint clearance exceeds exit or Funding coverage".into());
-        }
-        let time = Interval::new(0.0, (end - now) as f64 / 1e9)?;
-        let mark = state.official_mark_support_money_per_lot(model)?;
-        let scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
-        let per_tick = Interval::from_integer(contract.notional(units.tick, units.lot)?)
-            .div_positive(scale)?;
-        let exposure = Interval::from_integer(i128::from(gross));
-        let upper = |value: f64| Interval::new(0.0, value);
-        let mut terminal = ValueVector::zero();
-        for row in rows {
-            terminal = terminal.hull(&row.clearance_value_envelope(mark)?)?;
-        }
         let mut prices = by_command.keys().flat_map(|scope| scope.geometry.previous.iter()
             .chain(&scope.geometry.requested).chain(concurrent_support[scope].iter())).filter_map(price_at);
-        let first = prices.next().ok_or("missing joint price support")?;
-        let (low, high) = prices.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
-        let max_price = high.checked_mul(units.tick).ok_or("joint price overflow")?;
-        let execution_price = per_tick.mul(
-            Interval::from_integer(i128::from(low)).hull(Interval::from_integer(i128::from(high))),
-        )?;
-        let notional = Interval::from_integer(contract.notional(max_price, units.lot)?)
-            .div_positive(scale)?
-            .mul(Interval::from_integer(i128::from(capacity)))?;
-        let fees = contract
-            .fee_schedule
-            .as_ref()
-            .ok_or("joint path lacks fee evidence")?;
-        let fee_rate = Interval::from_integer(i128::from(fees.maker_fee_millibp).abs())
-            .div_positive(Interval::from_integer(
-                mm_core::contracts::FEE_RATE_DENOMINATOR,
-            ))?;
-        let rounding = Interval::from_integer(i128::from(capacity) * i128::from(units.lot))
-            .div_positive(Interval::from_integer(
-                10_i128.pow(u32::from(fees.rounding_scale)),
-            ))?;
-        // Mark initial inventory by its change. Each passive fill contributes
-        // only its execution-to-closing-Mark difference to self-financing wealth.
-        let fill_move = mark.sub(execution_price)?;
-        let fill_cost = fill_move.lower.abs().max(fill_move.upper.abs());
-        let span = mark.sub(mark)?.upper;
-        let mut wealth = exposure
-            .scale(span)?
-            .add(Interval::from_integer(i128::from(capacity)).scale(fill_cost)?)?
-            .add(notional.mul(fee_rate)?)?
-            .add(rounding)?;
-        // Forward outcomes must agree with the proposed self-financing support.
-        // Check execution separately, so a favorable move on the initial
-        // inventory cannot hide a fee, price or side attribution error.
-        for path in by_command.values().flatten() {
-            let size = Interval::from_integer(i128::from(path.gross_order_atoms / units.lot));
-            let execution_bound = size.scale(fill_cost)?.add(notional.mul(fee_rate)?)?.add(rounding)?;
-            let money = |atoms| Interval::from_integer(atoms).div_positive(Interval::point(1e18));
-            let execution = money(path.net_execution_18.ok_or("missing joint execution label")?)?;
-            let flows = path.cash.ok_or("missing joint cash attribution")?;
-            let pnl = path.realized_wealth_change_18
-                .and_then(|v| v.checked_sub(flows.funding_18))
-                .and_then(|v| v.checked_sub(flows.other_trading_cash_18))
-                .ok_or("missing non-Funding joint wealth label")?;
-            let pnl = money(pnl)?;
-            if execution.lower < -execution_bound.upper || execution.upper > execution_bound.upper
-                || pnl.lower < -wealth.upper || pnl.upper > wealth.upper {
-                return Err("observed joint execution or marked wealth outside proposed support".into());
-            }
-        }
-        let pre_funding_support = Interval::new(-wealth.upper, wealth.upper)?;
-        let mut funding_span = Interval::point(0.0);
-        for settlement in &funding.settlements {
-            let r = settlement.rate.lower.abs().max(settlement.rate.upper.abs());
-            let amount = mark.mul(exposure)?.scale(r)?;
-            funding_span = funding_span.add(Interval::new(-amount.upper, amount.upper)?)?;
-            wealth = wealth.add(amount)?;
-        }
-        let margin = Interval::from_integer(
-            contract.required_margin(
-                contract.notional(
-                    max_price.max(
-                        model
-                            .support
-                            .maximum_mark_ticks
-                            .checked_add(1)
-                            .and_then(|p| p.checked_mul(units.tick))
-                            .ok_or("joint margin price overflow")?,
-                    ),
-                    i64::from(gross)
-                        .checked_mul(units.lot)
-                        .ok_or("joint inventory overflow")?,
-                )?,
-            )?,
-        )
-        .div_positive(scale)?;
-        let duration = time.add(Interval::new(0.0, maximum_duration as f64 / 1e9)?)?;
-        let tick_exposure = exposure.mul(per_tick)?;
-        let mut path = ValueVector {
-            maker_notional: upper(notional.upper)?,
-            profit: Interval::new(-wealth.upper, wealth.upper)?,
-            running_risk: upper(tick_exposure.mul(tick_exposure)?.scale(variation)?.upper)?,
-            resources: [
-                upper(maximum_requests)?,
-                upper(margin.mul(duration)?.upper)?,
-            ],
-        };
-        path = path.add(&terminal)?;
-        let reference = path.hull(&ValueVector::zero())?;
-        let residual = path.sub(&reference)?.hull(&ValueVector::zero())?;
-        let bounds = ContinuationLotBounds {
-            maximum_concurrent_lots: concurrent_support.values().filter(|quotes| !quotes.is_empty())
-                .map(|quotes| quotes.iter().map(|quote| quote.remaining_lots as u32).sum()).max(),
-            remaining_seconds: time,
-            per_second: ValueVector::zero(),
-            before_end_jumps: ValueVector::zero(),
-            disposal: path,
-        };
+        let concurrent_lots = concurrent_support.values().filter(|quotes| !quotes.is_empty())
+            .map(|quotes| quotes.iter().map(|quote| quote.remaining_lots as u32).sum()).max();
+        let WholePath { end, mark, low, high, terminal, funding_span, pre_funding_support, reference, residual, bounds } =
+            whole_path_bounds(state, model, funding, rows, now, gross, capacity, maximum_duration, maximum_requests,
+                variation, &mut prices, concurrent_lots, by_command.values().flatten().copied())?;
         let mut resting = Vec::new();
         // A fitted mean for one source inventory cannot price a different
         // inventory in the kernel. Require coverage of the whole feasible
@@ -957,8 +841,274 @@ impl OrderLearning {
             scored_order_lots: sizes.keys().filter_map(|&n| u32::try_from(n).ok()).filter(|&n| i64::from(n) <= capacity).collect(),
             clearance_scopes: by_command.into_keys().collect(),
             clearance_branches: branches.into_iter().collect(),
+            structural_clearance: false,
             resting_orders: resting,
             joint_resting_portfolios,
+            inventory_reference: reference,
+            pending_command: bounds.clone(),
+            uncovered_command: bounds,
+        })
+    }
+}
+
+/// Whole-path bounds from the action cut through disposal: worst-case
+/// inventory, execution, fee, rounding, Funding, margin and Mark-variation
+/// envelopes over the given prices and capacity. History, where supplied,
+/// must lie inside the proposed support.
+struct WholePath {
+    end: u64,
+    mark: Interval,
+    low: i64,
+    high: i64,
+    terminal: ValueVector,
+    funding_span: Interval,
+    pre_funding_support: Interval,
+    reference: ValueVector,
+    residual: ValueVector,
+    bounds: ContinuationLotBounds,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whole_path_bounds<'a>(
+    state: &State, model: &Model, funding: &HorizonFundingEvidence, rows: &[TerminalExitRow],
+    now: u64, gross: u32, capacity: i64, maximum_duration: u64, maximum_requests: f64, variation: f64,
+    mut prices: impl Iterator<Item = i64>, concurrent_lots: Option<u32>,
+    observed: impl Iterator<Item = &'a Clearance>,
+) -> Result<WholePath> {
+    let contract = &state.config.contract;
+    let units = contract.units();
+    let end = funding.operating_end_ns;
+    if end.checked_add(maximum_duration).is_none_or(|last| {
+        state
+            .config
+            .mandate
+            .disposal_cutoff_ns
+            .is_none_or(|cut| last > cut)
+            || last >= funding.first_excluded_earliest_ns
+    }) {
+        return Err("joint clearance exceeds exit or Funding coverage".into());
+    }
+    let time = Interval::new(0.0, (end - now) as f64 / 1e9)?;
+    let mark = state.official_mark_support_money_per_lot(model)?;
+    let scale = Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals)));
+    let per_tick = Interval::from_integer(contract.notional(units.tick, units.lot)?)
+        .div_positive(scale)?;
+    let exposure = Interval::from_integer(i128::from(gross));
+    let upper = |value: f64| Interval::new(0.0, value);
+    let mut terminal = ValueVector::zero();
+    for row in rows {
+        terminal = terminal.hull(&row.clearance_value_envelope(mark)?)?;
+    }
+    let first = prices.next().ok_or("missing joint price support")?;
+    let (low, high) = prices.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+    let max_price = high.checked_mul(units.tick).ok_or("joint price overflow")?;
+    let execution_price = per_tick.mul(
+        Interval::from_integer(i128::from(low)).hull(Interval::from_integer(i128::from(high))),
+    )?;
+    let notional = Interval::from_integer(contract.notional(max_price, units.lot)?)
+        .div_positive(scale)?
+        .mul(Interval::from_integer(i128::from(capacity)))?;
+    let fees = contract
+        .fee_schedule
+        .as_ref()
+        .ok_or("joint path lacks fee evidence")?;
+    let fee_rate = Interval::from_integer(i128::from(fees.maker_fee_millibp).abs())
+        .div_positive(Interval::from_integer(
+            mm_core::contracts::FEE_RATE_DENOMINATOR,
+        ))?;
+    let rounding = Interval::from_integer(i128::from(capacity) * i128::from(units.lot))
+        .div_positive(Interval::from_integer(
+            10_i128.pow(u32::from(fees.rounding_scale)),
+        ))?;
+    // Mark initial inventory by its change. Each passive fill contributes
+    // only its execution-to-closing-Mark difference to self-financing wealth.
+    let fill_move = mark.sub(execution_price)?;
+    let fill_cost = fill_move.lower.abs().max(fill_move.upper.abs());
+    let span = mark.sub(mark)?.upper;
+    let mut wealth = exposure
+        .scale(span)?
+        .add(Interval::from_integer(i128::from(capacity)).scale(fill_cost)?)?
+        .add(notional.mul(fee_rate)?)?
+        .add(rounding)?;
+    // Forward outcomes must agree with the proposed self-financing support.
+    // Check execution separately, so a favorable move on the initial
+    // inventory cannot hide a fee, price or side attribution error.
+    for path in observed {
+        let size = Interval::from_integer(i128::from(path.gross_order_atoms / units.lot));
+        let execution_bound = size.scale(fill_cost)?.add(notional.mul(fee_rate)?)?.add(rounding)?;
+        let money = |atoms| Interval::from_integer(atoms).div_positive(Interval::point(1e18));
+        let execution = money(path.net_execution_18.ok_or("missing joint execution label")?)?;
+        let flows = path.cash.ok_or("missing joint cash attribution")?;
+        let pnl = path.realized_wealth_change_18
+            .and_then(|v| v.checked_sub(flows.funding_18))
+            .and_then(|v| v.checked_sub(flows.other_trading_cash_18))
+            .ok_or("missing non-Funding joint wealth label")?;
+        let pnl = money(pnl)?;
+        if execution.lower < -execution_bound.upper || execution.upper > execution_bound.upper
+            || pnl.lower < -wealth.upper || pnl.upper > wealth.upper {
+            return Err("observed joint execution or marked wealth outside proposed support".into());
+        }
+    }
+    let pre_funding_support = Interval::new(-wealth.upper, wealth.upper)?;
+    let mut funding_span = Interval::point(0.0);
+    for settlement in &funding.settlements {
+        let r = settlement.rate.lower.abs().max(settlement.rate.upper.abs());
+        let amount = mark.mul(exposure)?.scale(r)?;
+        funding_span = funding_span.add(Interval::new(-amount.upper, amount.upper)?)?;
+        wealth = wealth.add(amount)?;
+    }
+    let margin = Interval::from_integer(
+        contract.required_margin(
+            contract.notional(
+                max_price.max(
+                    model
+                        .support
+                        .maximum_mark_ticks
+                        .checked_add(1)
+                        .and_then(|p| p.checked_mul(units.tick))
+                        .ok_or("joint margin price overflow")?,
+                ),
+                i64::from(gross)
+                    .checked_mul(units.lot)
+                    .ok_or("joint inventory overflow")?,
+            )?,
+        )?,
+    )
+    .div_positive(scale)?;
+    let duration = time.add(Interval::new(0.0, maximum_duration as f64 / 1e9)?)?;
+    let tick_exposure = exposure.mul(per_tick)?;
+    let mut path = ValueVector {
+        maker_notional: upper(notional.upper)?,
+        profit: Interval::new(-wealth.upper, wealth.upper)?,
+        running_risk: upper(tick_exposure.mul(tick_exposure)?.scale(variation)?.upper)?,
+        resources: [
+            upper(maximum_requests)?,
+            upper(margin.mul(duration)?.upper)?,
+        ],
+    };
+    path = path.add(&terminal)?;
+    let reference = path.hull(&ValueVector::zero())?;
+    let residual = path.sub(&reference)?.hull(&ValueVector::zero())?;
+    let bounds = ContinuationLotBounds {
+        maximum_concurrent_lots: concurrent_lots,
+        remaining_seconds: time,
+        per_second: ValueVector::zero(),
+        before_end_jumps: ValueVector::zero(),
+        disposal: path,
+    };
+    Ok(WholePath { end, mark, low, high, terminal, funding_span, pre_funding_support, reference, residual, bounds })
+}
+
+impl OrderLearning {
+    /// Structural clearance at the current touch geometry, without scored
+    /// private command paths: Post at the touch on each free side over every
+    /// legal quantity within the funded capacity, and Cancel of each working
+    /// order. Every outcome in a listed scope is enclosed by the worst-case
+    /// whole-path bounds; clearance time is the authorized disposal window
+    /// before the next excluded Funding, requests the authorized request rate
+    /// over it, and Mark variation the Official Mark QR rate.
+    fn structural_evidence(
+        state: &State, model: &Model, through: &Watermark, funding: &HorizonFundingEvidence,
+        rows: &[TerminalExitRow], mandate: &OperatingAuthorization, mark_variation: Option<f64>,
+    ) -> Result<OrderContinuationEvidence> {
+        use mm_core::control::model::{CommandGeometry, CommandOperation};
+        let now = state.clock_ns;
+        let variation = mark_variation.filter(|rate| rate.is_finite() && *rate >= 0.0)
+            .ok_or("structural clearance lacks an Official Mark variation rate")?;
+        let (lattice, gross) = state.funded_continuation_domain(now, model.support.maximum_inventory_lots)?;
+        let contract = &state.config.contract;
+        let units = contract.units();
+        if units.lot <= 0 || state.ledger.position % units.lot != 0 {
+            return Err("structural clearance inventory outside the lot lattice".into());
+        }
+        let inventory_lots = state.ledger.position / units.lot;
+        if !lattice.contains(&inventory_lots) {
+            return Err("structural clearance inventory outside the funded lattice".into());
+        }
+        let touch = state.external_touch()?;
+        let end = funding.operating_end_ns;
+        let last = state.config.mandate.disposal_cutoff_ns
+            .ok_or("structural clearance lacks a disposal cutoff")?
+            .min(funding.first_excluded_earliest_ns.saturating_sub(1));
+        let maximum_duration = last.checked_sub(end).filter(|duration| *duration > 0)
+            .ok_or("structural clearance has no disposal window before the next excluded Funding")?;
+        let maximum_requests = mandate.request_rate_limit * (last.saturating_sub(now)) as f64 / 1e9;
+        let capacity = i64::from(gross) - inventory_lots.abs();
+        if capacity <= 0 {
+            return Err("structural clearance has no funded order capacity".into());
+        }
+        let depth_at = |side: i8, price: i64| price.checked_mul(units.tick).and_then(|atoms|
+            mm_core::control::execution::covered_depth_lots(&state.book, side, atoms, units.lot));
+        let working: Vec<CommandQuote> = state.execution.orders.values()
+            .filter(|order| order.remaining_lots > 0)
+            .map(|order| CommandQuote::from_ticks(order.side, order.price_ticks, order.remaining_lots, &touch))
+            .collect::<Result<_>>()?;
+        let working_lots = working.iter().try_fold(0i64, |sum, quote| sum.checked_add(quote.remaining_lots))
+            .ok_or("working order quantity overflow")?;
+        let price_of = |quote: &CommandQuote| if quote.side > 0 {
+            touch.bid_ticks.checked_sub(quote.passive_offset_ticks)
+        } else {
+            touch.ask_ticks.checked_add(quote.passive_offset_ticks)
+        };
+        let mut scopes = std::collections::BTreeSet::new();
+        let mut scored = std::collections::BTreeSet::new();
+        let mut prices: Vec<i64> = working.iter().filter_map(price_of).collect();
+        let concurrent = CommandQuote::concurrent_order_geometry(working.clone());
+        for side in [1i8, -1] {
+            if working.iter().any(|quote| quote.side == side) { continue; }
+            let price = if side > 0 { touch.bid_ticks } else { touch.ask_ticks };
+            if depth_at(side, price).is_none() { continue; }
+            let minimum = contract.minimum_post_lots(price.checked_mul(units.tick).ok_or("price overflow")?)?;
+            let maximum = (capacity - working_lots).min(model.support.maximum_order_lots);
+            for lots in minimum..=maximum {
+                let requested = CommandQuote::from_ticks(side, price, lots, &touch)?;
+                let portfolio_lots = u32::try_from(lots + working_lots).map_err(|_| "portfolio lots overflow")?;
+                scopes.insert(ClearanceScope {
+                    portfolio_lots, bid_ticks: touch.bid_ticks, inventory_lots, operation: CommandOperation::Post,
+                    geometry: CommandGeometry { spread_ticks: touch.spread_ticks(), previous: None, requested: Some(requested) },
+                    concurrent_orders_sha256: concurrent,
+                });
+                if working.is_empty() { scored.insert(portfolio_lots); }
+                prices.push(price);
+            }
+        }
+        for (index, quote) in working.iter().enumerate() {
+            let others: Vec<_> = working.iter().enumerate().filter(|(other, _)| *other != index)
+                .map(|(_, quote)| *quote).collect();
+            let portfolio_lots = u32::try_from(working_lots).map_err(|_| "portfolio lots overflow")?;
+            scopes.insert(ClearanceScope {
+                portfolio_lots, bid_ticks: touch.bid_ticks, inventory_lots, operation: CommandOperation::Cancel,
+                geometry: CommandGeometry { spread_ticks: touch.spread_ticks(), previous: Some(*quote), requested: None },
+                concurrent_orders_sha256: CommandQuote::concurrent_order_geometry(others),
+            });
+        }
+        if scopes.is_empty() {
+            return Err("no structural clearance scope at the current touch".into());
+        }
+        let concurrent_lots = u32::try_from(working_lots).ok().filter(|lots| *lots > 0);
+        let WholePath { end, reference, bounds, .. } = whole_path_bounds(
+            state, model, funding, rows, now, gross, capacity, maximum_duration, maximum_requests,
+            variation, prices.into_iter(), concurrent_lots, std::iter::empty(),
+        )?;
+        let clearance_scopes: Vec<_> = scopes.into_iter().collect();
+        Ok(OrderContinuationEvidence {
+            through: through.clone(),
+            model_sha256: model.sha256()?,
+            authorization_sha256: fingerprint(&state.config.mandate)?,
+            valuation_cut_sha256: state.working_transition_cut()?,
+            joint_path_law_sha256: fingerprint(&(
+                "structural-clearance-v1", through, &clearance_scopes, funding, rows, &bounds,
+            ))?,
+            operating_end_ns: end,
+            valid_until_ns: end,
+            maximum_gross_lots: gross,
+            maximum_order_portfolio_lots: u32::try_from(capacity).map_err(|_| "capacity overflow")?,
+            scored_order_lots: scored.into_iter().collect(),
+            clearance_scopes,
+            clearance_branches: Vec::new(),
+            structural_clearance: true,
+            resting_orders: Vec::new(),
+            joint_resting_portfolios: Vec::new(),
             inventory_reference: reference,
             pending_command: bounds.clone(),
             uncovered_command: bounds,

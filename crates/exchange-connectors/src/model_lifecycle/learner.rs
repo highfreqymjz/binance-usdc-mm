@@ -5713,15 +5713,23 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     .ok_or("missing control Learner WAL position")?;
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     current.exit_value.rows(state, m, &through, *latest_sequence, scope, authorization));
+                let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
+                    local_mark_risk(config, public, state, m, &through, scope.operating_end_ns));
+                let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
+                    mm_core::control::mark_risk::MarkClock::Continuous { ticks_squared_per_second }
+                    | mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
+                        Some(ticks_squared_per_second.upper),
+                    _ => None,
+                });
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)| {
                     let funding = funding.as_ref().map_err(Clone::clone)?;
                     current.order_value.evidence(
                         state, m, &through, *latest_sequence, &current.attempt_public_evidence, funding, rows, authorization,
+                        mark_variation,
                     )
                 });
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
-                    official_mark: funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                        local_mark_risk(config, public, state, m, &through, scope.operating_end_ns)),
+                    official_mark,
                     terminal: terminal.as_ref().map(|(scope, rows)| (scope.clone(), rows.as_slice())).map_err(Clone::clone),
                     orders,
                     funding,
