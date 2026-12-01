@@ -7980,7 +7980,13 @@ impl State {
                         .request_serial
                         .ok_or("missing receipt request serial")?,
                 )?;
-                self.health = None;
+                // The account health stays: risk checks compare its free
+                // margin with the margin of every known obligation, so a
+                // snapshot taken before this order is exact and one taken
+                // after it counts the order twice. Fills in the receipt were
+                // handled above (`account_refresh_required`). Dropping it
+                // here made every acknowledged Post trigger protective
+                // cancels of the book until the next refresh.
                 self.activate_ready(self.clock_ns)?;
                 self.settle_terminal_after_fact(id, joint_frame)?;
             }
