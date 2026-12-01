@@ -987,6 +987,14 @@ fn whole_path_bounds<'a>(
         ],
     };
     path = path.add(&terminal)?;
+    // Notional, running risk and resources are nonnegative by definition;
+    // outward rounding near zero must not take their enclosures below it.
+    let floor = Interval::point(0.0);
+    path.maker_notional = path.maker_notional.max(floor);
+    path.running_risk = path.running_risk.max(floor);
+    for resource in &mut path.resources {
+        *resource = resource.max(floor);
+    }
     let reference = path.hull(&ValueVector::zero())?;
     let residual = path.sub(&reference)?.hull(&ValueVector::zero())?;
     let bounds = ContinuationLotBounds {
