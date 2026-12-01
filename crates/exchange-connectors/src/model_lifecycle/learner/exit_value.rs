@@ -21,6 +21,10 @@ pub(super) struct ExitLearning {
 struct ExitEpisode {
     started_ns: u64,
     ended_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_sequence: Option<u64>,
     position: i64,
     confirmed_opening: Option<bool>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -59,7 +63,7 @@ impl ExitLearning {
         status
     }
 
-    pub(super) fn observe(&mut self, before: &State, after: &State, event: &Event) {
+    pub(super) fn observe(&mut self, sequence: u64, before: &State, after: &State, event: &Event) {
         use mm_core::joint::control::Action;
         let window_start = after.config.mandate.operating.as_ref()
             .map_or(0, |mandate| evidence_window_start(after.clock_ns, mandate));
@@ -100,6 +104,8 @@ impl ExitLearning {
             self.open = Some(ExitEpisode {
                 started_ns: after.clock_ns,
                 ended_ns: after.clock_ns,
+                started_sequence: Some(sequence),
+                ended_sequence: None,
                 position: before.ledger.position,
                 confirmed_opening: Some(before.position_confirmed),
                 market_scope_sha256: before.model.as_deref()
@@ -253,6 +259,7 @@ impl ExitLearning {
             return;
         };
         sample.ended_ns = after.clock_ns;
+        sample.ended_sequence = Some(sequence);
         sample.adjustment = (|| {
             if sample.interrupted {
                 return None;
@@ -280,6 +287,7 @@ impl ExitLearning {
         state: &State,
         model: &Model,
         through: &Watermark,
+        latest_sequence: u64,
         funding: &HorizonFundingEvidence,
         mandate: &OperatingAuthorization,
     ) -> Result<(TerminalExitScope, Vec<TerminalExitRow>)> {
@@ -303,10 +311,12 @@ impl ExitLearning {
             );
         super::super::resource_pressure::check_solver_memory(bytes)?;
         let market_scope_sha256 = trajectory_market_scope(model)?;
+        let latest_cut = through.sequence == latest_sequence;
         let comparable = |sample: &ExitEpisode| {
             sample.started_ns >= start && sample.exit_policy == state.config.mandate.exit_policy
                 && sample.rule_version == Some(state.config.contract.identity.rules_version)
                 && sample.market_scope_sha256.as_ref() == Some(&market_scope_sha256)
+                && sample.started_sequence.is_none_or(|sequence| sequence <= through.sequence)
         };
         if self.open.iter().chain(&self.recent).filter(|p| comparable(p))
             .any(|p| p.confirmed_opening != Some(true)) {
@@ -354,7 +364,15 @@ impl ExitLearning {
                     sample.position == depth.opening_position_atoms
                         && comparable(sample)
                 };
-                if self.open.as_ref().is_some_and(matches) {
+                let samples = by_position.get(&depth.opening_position_atoms).into_iter().flatten();
+                // A retained episode completed after this prefix was still open
+                // at the valuation record. Legacy rows lack that distinction.
+                if self.open.as_ref().is_some_and(matches)
+                    || samples.clone().any(|sample| {
+                        !latest_cut && (sample.started_sequence.is_none()
+                            || sample.ended_sequence.is_none_or(|sequence| sequence > through.sequence))
+                    })
+                {
                     return Err("unresolved comparable exit trajectory".into());
                 }
                 let mut observations = Vec::new();
@@ -366,11 +384,7 @@ impl ExitLearning {
                     Some((*side, *lots, offset))
                 };
                 let target = geometry(&depth).ok_or("exit depth lacks a reduction action")?;
-                for sample in by_position
-                    .get(&depth.opening_position_atoms)
-                    .into_iter()
-                    .flatten()
-                {
+                for sample in samples {
                     let prior = sample.depth.as_ref().ok_or("censored pre-attempt depth")?;
                     if geometry(prior) != Some(target)
                         || prior.displayed_fill_atoms != depth.displayed_fill_atoms
