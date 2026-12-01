@@ -2,6 +2,21 @@
 
 ## 当前唯一工作（接班入口）
 
+- **东京 Real 已切账到新实例（2026-12-01，见 #408）**。旧实例 `binance-SOLUSDC-live-e53794c3`（Core 127）于 11-30 13:03 UTC 停止，冻结锚点 WAL 3435563，WAL、Learner 文件与配置只读保留。不写 Core 127→149 迁移器。新实例 `binance-SOLUSDC-live-b8ca754b-c1` 在空仓边界切账：
+  - `account_inception_ms` 与 `retained_since_ms` 设为启动前一秒，晚于最后一笔成交 443574117。
+  - 首次完整核账把钱包等价现金记一笔期初资本 `binance:opening:<inception_ms>`（#414）。
+  - 授权扣除旧消耗：`maximum_loss_product_atoms` 994694261，`experiment_loss_product_atoms` 454318486，`provenance` 写明切账来源。
+  - client id 命名空间按 deployment 区分，不会重用。
+  - 同日修复并部署：
+    - #412：WAL 预算随实际剩余磁盘调整。
+    - #413：删除识别授权的求解器字段。
+    - #415：Watchdog 启动前清除上次的停止文件。
+    - #416：轻量刷新读取失败时重试，不强制完整核账。
+    - #417：State 热表改用共享结构。
+    - #418：逐仓压力检查计入新增敞口划入的初始保证金。
+    - #419：撤回未发送命令不再报错。
+  - 06:13 UTC 第一张识别单 BUY 0.07 @ 71.43 已到达交易所；随后旧版 #419 缺陷导致 Trader 退出，Watchdog 撤单接管，06:17 UTC 交还给发布 `f7835774`。之后的报价、成交、Learner 安装及 perf 对比见 #408 现场记录。
+
 - **东京停机复查**。统一状态入口只读确认 Real 与 Learner 已停止，旧 Watchdog 处于 failed，三者均无主进程。Watchdog 在 2026 年 11 月 30 日 13:03:45 UTC 收到停机后退出，日志显示应急接管入口拒绝了当次停机写入的停止文件。源码改为在等待接管前拒绝已有停止文件，并在等待或接管期间将新写入的停止文件交给对应的停机路径。未编译、未运行测试或重启服务。东京状态入口的 inactive/failed 查询已完成，运行中进程 RSS 待实机采样。
 
 - **Learner 检查点交接保护**。控制 Learner、公共 Learner 和 Official Mark 在当前格式缺失且目录仍有同类版本检查点时拒绝启动，保留原件供交接。公共 Learner 已有消费水位时，Official Mark 必须有覆盖该水位的检查点。同目录新实例可以从无检查点启动。未编译、未运行测试。
