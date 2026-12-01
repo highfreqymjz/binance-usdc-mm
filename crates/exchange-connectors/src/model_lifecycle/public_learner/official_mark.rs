@@ -336,9 +336,15 @@ pub(in crate::model_lifecycle) fn local_rate(
         .filter(|cursor| !cursor.identified_gap()).and_then(|cursor| cursor.last.as_ref())
         .ok_or("Official Mark source lacks continuous observations")?;
     let basis = market.basis_sha256()?;
-    if !through.covers(&scored) || law.market_basis_sha256 != basis || prior.market_basis_sha256 != basis
-        || prior.record_sequence > scored.sequence
-        || prior.receive_ns != mark.receive_ns || prior.price_atoms != mark.price_atoms
+    // The rate uses only the frozen law and the cut's own coordinates. No
+    // information after the cut enters it when the law was trained before
+    // the cut. The source's latest Mark may postdate the cut (the solve can
+    // stand at an earlier confirmed account cut); it must not predate it, and
+    // the same receipt must agree.
+    if law.trained_through_sequence > through.sequence
+        || law.market_basis_sha256 != basis || prior.market_basis_sha256 != basis
+        || prior.receive_ns < mark.receive_ns
+        || (prior.receive_ns == mark.receive_ns && prior.price_atoms != mark.price_atoms)
         || cursor.sampled_receive_ns != Some(mark.receive_ns)
         || prior.connection != cursor.connection || prior.epoch != cursor.epoch
     {
