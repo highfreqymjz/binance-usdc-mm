@@ -4716,7 +4716,7 @@ impl LearnerState {
                 reconstructed_resting_forecasts,
             );
             inventory_exits.observe(before, after, event);
-            exit_value.observe(before, after, event);
+            exit_value.observe(sequence, before, after, event);
             let origin = match event {
                 Event::Attempt { command_id, .. } => attempt_public_evidence.pending.get(command_id)
                     .filter(|attempt| attempt.origin.through.sequence == sequence)
@@ -5703,8 +5703,11 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     state, &through, authorization.minimum_window_fills,
                 );
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
-                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    current.exit_value.rows(state, m, &through, scope, authorization));
+                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope| {
+                    let (latest_sequence, _, _) = current.position.as_ref()
+                        .ok_or("missing control Learner WAL position")?;
+                    current.exit_value.rows(state, m, &through, *latest_sequence, scope, authorization)
+                });
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)|
                     current.order_value.evidence(state, m, &through, &current.attempt_public_evidence, funding.as_ref().map_err(Clone::clone)?, rows, authorization));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
