@@ -3,7 +3,6 @@
 //! The configured `Venue` selects the production Binance `ExecutionAdapter`.
 pub mod adapter;
 pub mod adapters;
-pub mod alerts;
 pub mod auth;
 pub mod execution;
 pub mod fees;
@@ -154,7 +153,6 @@ pub mod status_server;
 pub mod stream;
 
 pub mod daemon;
-pub mod storage_budget;
 
 pub(crate) mod clock_check;
 pub mod control;

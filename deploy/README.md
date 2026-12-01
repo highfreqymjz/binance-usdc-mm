@@ -134,16 +134,9 @@ Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.
   wal-verify --wal "$CORE_WAL"
 ```
 
-## 告警分级
+## 故障诊断
 
-告警通过 `alerts.rs` 已有命令接口发送到本地文件，并按严重度分级：
-
-| 等级 | 示例 | 处理 |
-|---|---|---|
-| Critical | 未知活动订单且失去核账能力、WAL 不可持久化、独立保护不可用 | 立刻冻结新风险，执行合法保护 |
-| High | 私有源断裂、账户费率失效、重启后状态未核对 | 阻止相关风险动作并通知 |
-| Warning | 尾延迟持续恶化、CPU Burst 额度不足、存储保留时间趋近下限、事故诊断不完整（`incident_diagnostics`） | 提前告警，安排处理 |
-| Info | 发布完成、Real 正常启动 | 不主动刷屏，状态查询可见 |
+停机、故障和保护动作的原因写入服务 stderr（journald）和有界 Runlog，用 `wal_seq` 关联 Core 事实。
 
 决策 Unknown 本身不是故障：区间无法给出相对基准的可证排序时保留 Keep。Trader 在公共覆盖缺口后出现 `ModelUnavailable` 并在缺少适用的绝对记忆上界时拒绝模型决策是符合预期的状态；但 Real 持有未决订单且保护机制无法正常运行，必须按风险处理。
 

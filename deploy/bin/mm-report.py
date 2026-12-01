@@ -3,13 +3,13 @@
 
 usage: mm-report.py RUN_DIR [--out DIR] [--pack]
 
-Reads (never writes) RUN_DIR: config.json, runlog/, both alerts files, report.json,
+Reads (never writes) RUN_DIR: config.json, runlog/, report.json,
 the WAL files' sizes, and the Learner status files named by the run configuration.
 Writes DIR/summary.md and DIR/summary.json
 (DIR defaults to ./mm-report-<run>-<UTC time>).
 Connection, book and latency diagnostics are drawn from the retained runlog.
 With --pack it writes DIR.tar.gz holding
-only the two summaries, the runlog files and the active and previous alerts: no WAL bytes.
+only the two summaries and the runlog files: no WAL bytes.
 
 Standard library only.
 """
@@ -326,20 +326,14 @@ def storage(run, config):
     def journal(path):
         return [path] + [p for p in glob.glob(path + ".seg*") if re.search(r"\.seg\d{6,}$", p)]
 
-    alerts = ((config.get("alerts") or {}).get("file")) or os.path.join(run, "alerts.jsonl")
     runlog = ((config.get("runlog") or {}).get("directory")) or os.path.join(run, "runlog")
     out = {
         "core_wal_bytes": size(journal(core)),
         "checkpoint_bytes": size(glob.glob(core + ".ckpt*")),
-        "alerts_bytes": size([alerts, alerts + ".previous"]),
         "runlog_bytes": size(glob.glob(os.path.join(runlog, "runlog-*.ndjson"))),
         "quarantine_files": len(glob.glob(os.path.join(os.path.dirname(core), "quarantine", "*"))),
     }
-    budget = config.get("storage_budget") or {}
-    for field in ("maximum_instance_bytes", "minimum_free_bytes"):
-        if field in budget:
-            out[field] = budget[field]
-    root = budget.get("directory", run)
+    root = run
     try:
         out["instance_allocated_bytes"] = allocated_bytes(root)
     except OSError:
@@ -369,8 +363,6 @@ def verdict(s):
             reasons.append("trip %s x%d" % (k, v))
     if r["checkpoints"]["failed"]:
         reasons.append("core_checkpoint_failed x%d" % r["checkpoints"]["failed"])
-    for k, v in s["alerts"]["unexpected_by_kind"].items():
-        reasons.append("alert %s x%d" % (k, v))
     last = s.get("last_report") or {}
     if last:
         model = last.get("model")
@@ -464,8 +456,6 @@ def markdown(s):
     w = s["storage"]
     lines += ["", "## 存储", "", "| 项 | 字节 |", "|---|---|"]
     lines += ["| %s | %s |" % (k, "{:,}".format(v)) for k, v in w.items()]
-    a = s["alerts"]
-    lines += ["", "## 告警", "", "按类别：%s；计划外 %d 条。" % (json.dumps(a["by_kind"], ensure_ascii=False), a["unexpected"])]
     if s.get("last_report"):
         lines += ["", "## 最后一次运行报告（report.json）", "", "```", json.dumps(s["last_report"], ensure_ascii=False), "```"]
     return "\n".join(lines) + "\n"
@@ -475,7 +465,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("run_dir")
     ap.add_argument("--out")
-    ap.add_argument("--pack", action="store_true", help="also write OUT.tar.gz (summaries, runlog, alerts)")
+    ap.add_argument("--pack", action="store_true", help="also write OUT.tar.gz (summaries, runlog)")
     a = ap.parse_args(argv)
     run = os.path.abspath(a.run_dir)
     if not os.path.isdir(run):
@@ -490,14 +480,8 @@ def main(argv=None):
         "symbol": contract.get("instrument", "unknown"),
     }
     runlog_dir = ((config.get("runlog") or {}).get("directory")) or os.path.join(run, "runlog")
-    alerts_file = ((config.get("alerts") or {}).get("file")) or os.path.join(run, "alerts.jsonl")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     out = os.path.abspath(a.out or "mm-report-%s-%s" % (os.path.basename(run), stamp))
-    older_alerts, bad_older = read_lines(alerts_file + ".previous")
-    active_alerts, bad_active = read_lines(alerts_file)
-    alerts = older_alerts + active_alerts
-    bad_alerts = bad_older + bad_active
-    unexpected = [x for x in alerts if not (x.get("kind") == "halt" and x.get("reason") in EXPECTED_HALTS)]
     runlog_events = load_runlog(runlog_dir)
     last_report = read_json(os.path.join(run, "report.json"))
     s = {
@@ -507,15 +491,6 @@ def main(argv=None):
         "storage": storage(run, config),
         "runtime": runtime_summary(run, status, last_report, runlog_events[1]),
         "learning": learning_summary(run, config),
-        "alerts": {
-            "count": len(alerts),
-            "unreadable_lines": bad_alerts,
-            "by_kind": dict(collections.Counter(x.get("kind") for x in alerts)),
-            "by_kind_reason": dict(collections.Counter("%s:%s" % (x.get("kind"), x.get("reason")) for x in alerts)),
-            "unexpected": len(unexpected),
-            "unexpected_by_kind": dict(collections.Counter(
-                x.get("kind") if x.get("kind") != "halt" else "halt %s" % x.get("reason") for x in unexpected)),
-        },
         "last_report": last_report,
     }
     s["verdict"] = verdict(s)
@@ -530,11 +505,6 @@ def main(argv=None):
         with tarfile.open(out + ".tar.gz", "w:gz") as t:
             for name in ("summary.md", "summary.json"):
                 t.add(os.path.join(out, name), arcname="%s/%s" % (base, name))
-            for suffix in (".previous", ""):
-                try:
-                    t.add(alerts_file + suffix, arcname="%s/alerts.jsonl%s" % (base, suffix))
-                except FileNotFoundError:
-                    pass
             for f in sorted(glob.glob(os.path.join(runlog_dir, "*"))):
                 if os.path.isfile(f) and (f.endswith(".ndjson") or f.endswith(".json")):
                     t.add(f, arcname="%s/runlog/%s" % (base, os.path.basename(f)))
