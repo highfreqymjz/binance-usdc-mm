@@ -27,9 +27,6 @@ use std::{
 
 const CHECKPOINT: &str = "trader-learning-v1.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
-/// Cycle of the control solve, unchanged from the retired control
-/// Learner's loop: a solve starts at most this often, never while one runs.
-const SOLVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What the event thread spends on learning.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -254,6 +251,13 @@ enum Job {
     Write(PathBuf, Vec<u8>),
 }
 
+#[derive(PartialEq)]
+struct SolveInputs {
+    cut: (u64, [u8; 32]),
+    incumbent: Option<(String, CoreWatermark)>,
+    refresh: Option<mm_core::control::model::Watermark>,
+}
+
 struct SolveJob {
     statistics: LearnerState,
     incumbent: Option<MarketCandidate>,
@@ -315,6 +319,9 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LearningStatus {
     pub formed: String,
+    /// Wall time spent forming the statistics at start (checkpoint replay
+    /// or WAL rebuild).
+    pub formation_ns: u64,
     pub failure: Option<String>,
     pub fit_running: bool,
     pub solve_running: bool,
@@ -331,7 +338,10 @@ pub(crate) struct Host {
     jobs: mpsc::Sender<Job>,
     outcomes: mpsc::Receiver<Outcome>,
     solving: bool,
-    solve_started: Option<Instant>,
+    /// The inputs of the last solve started: the confirmed cut, the public
+    /// incumbent law and the pending continuation refresh. The next solve
+    /// starts once that one has finished and any of these changed.
+    solved_inputs: Option<SolveInputs>,
     status_written: Option<Instant>,
     latest: Option<Arc<Publication>>,
     status: LearningStatus,
@@ -345,6 +355,7 @@ impl Host {
         engine.commit_pending()?;
         let (sequence, hash) = engine.committed_watermark();
         let hash = mm_core::journal::parse_hex(&hash).ok_or("invalid Core head hash")?;
+        let forming = Instant::now();
         let (learning, formed) = match restore(&config, (sequence, hash)) {
             Ok(restored) => restored,
             // Statistics that cannot be formed from history start at the
@@ -383,10 +394,14 @@ impl Host {
             jobs,
             outcomes,
             solving: false,
-            solve_started: None,
+            solved_inputs: None,
             status_written: None,
             latest: None,
-            status: LearningStatus { formed, ..LearningStatus::default() },
+            status: LearningStatus {
+                formed,
+                formation_ns: u64::try_from(forming.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                ..LearningStatus::default()
+            },
         })
     }
 
@@ -456,16 +471,24 @@ impl Host {
         }
         // The continuation and its release stand at a cut with a confirmed
         // position and granted account health; the event thread waits for one.
-        let due = !self.solving && self.solve_started.is_none_or(|at| at.elapsed() >= SOLVE_INTERVAL);
         let state = engine.shared_state();
         let confirmed = state.position_confirmed && state.health.is_some();
         // The observer runs on every accepted record: the latest observed
         // record is the engine's chain head, whose state this is.
         let head = engine.chain_head();
-        if learning.failure.is_none() && due && confirmed
-            && let Some((sequence, hash)) = learning.control.observed()
-            && head == (sequence + 1, hash)
+        let inputs = learning.control.observed().map(|cut| SolveInputs {
+            cut,
+            incumbent: learning.public.incumbent().map(|candidate| {
+                (candidate.parameters_sha256.clone(), candidate.trained_through.clone())
+            }),
+            refresh: learning.control.continuation_refresh_through().cloned(),
+        });
+        if learning.failure.is_none() && !self.solving && confirmed
+            && let Some(inputs) = inputs
+            && self.solved_inputs.as_ref() != Some(&inputs)
+            && head == (inputs.cut.0 + 1, inputs.cut.1)
         {
+            let (sequence, hash) = inputs.cut;
             let started = Instant::now();
             let official_mark = learning.public.official_mark()
                 .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
@@ -478,7 +501,7 @@ impl Host {
             learning.note_snapshot(started);
             self.jobs.send(Job::Solve(Box::new(job))).map_err(|_| "learning thread stopped")?;
             self.solving = true;
-            self.solve_started = Some(Instant::now());
+            self.solved_inputs = Some(inputs);
         }
         if self.status_written.is_none_or(|at| at.elapsed() >= public_learner::STATUS_INTERVAL) {
             self.status_written = Some(Instant::now());

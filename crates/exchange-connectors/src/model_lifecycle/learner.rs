@@ -4189,6 +4189,11 @@ impl LearnerState {
         Ok(())
     }
 
+    /// The cut of a continuation refresh a Decision requested, if pending.
+    pub(super) fn continuation_refresh_through(&self) -> Option<&Watermark> {
+        self.continuation_refresh.as_ref().map(|request| &request.through)
+    }
+
     /// The latest observed record.
     pub(super) fn observed(&self) -> Option<(u64, [u8; 32])> {
         self.previous
