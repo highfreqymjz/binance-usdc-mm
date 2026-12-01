@@ -158,9 +158,6 @@ pub struct ConfigFile {
     /// Kernel state checkpoints of the core WAL (default on).
     #[serde(default)]
     pub core_wal_checkpoint: CheckpointConfig,
-    /// Sample allocated bytes and filesystem headroom before admitting traffic.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub storage_budget: Option<crate::storage_budget::Config>,
     #[serde(default)]
     pub control_socket: Option<PathBuf>,
     /// Read-only status socket (`<instance>/status.sock`). Absent: no status
@@ -171,11 +168,6 @@ pub struct ConfigFile {
     /// Discardable diagnostics log; never read back, never part of recovery.
     #[serde(default)]
     pub runlog: Option<crate::runlog::Config>,
-    /// Local alert sink (`alerts::Config`): one JSON line per halt, fault,
-    /// overload, WAL budget event, failed reconciliation or fatal stop, and
-    /// an optional local command. None (default): off.
-    #[serde(default)]
-    pub alerts: Option<crate::alerts::Config>,
     pub binding: Binding,
     pub core: Config,
     pub core_wal: PathBuf,
@@ -886,9 +878,6 @@ impl ConfigFile {
 
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
-        if let Some(storage) = &self.storage_budget {
-            storage.validate()?;
-        }
         self.validate_liveness()?;
         self.validate_venue_rules(
             std::time::SystemTime::now()
@@ -1003,17 +992,6 @@ impl ConfigFile {
         {
             return Err("invalid service identity/resources/paths".into());
         }
-        if let Some(alerts) = &self.alerts {
-            alerts.validate()?;
-            for path in [&alerts.file, &alerts.previous_file()] {
-                if beside_wal(path, &self.core_wal)
-                    || [&self.core_wal, &self.stop_file]
-                        .iter().any(|other| same_file(path, other))
-                {
-                    return Err("active and rotated alerts must be separate from WAL and stop files".into());
-                }
-            }
-        }
         if let Some(runlog) = &self.runlog {
             runlog.validate()?;
             if [&self.core_wal, &self.stop_file]
@@ -1024,49 +1002,6 @@ impl ConfigFile {
             }
         }
         Ok(())
-    }
-}
-/// `path` made absolute and lexically normalized: `.` dropped and `..`
-/// resolved without consulting the file system.
-fn lexical(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut out = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
-}
-/// Whether `file` names, lexically, `wal` itself or a file kept beside it
-/// (segments, checkpoints, temporaries).
-fn beside_wal(file: &Path, wal: &Path) -> bool {
-    let (file, wal) = (lexical(file), lexical(wal));
-    if file == wal {
-        return true;
-    }
-    let (Some(directory), Some(name)) = (wal.parent(), wal.file_name()) else {
-        return false;
-    };
-    let mut prefix = name.to_os_string();
-    prefix.push(".");
-    file.file_name()
-        .is_some_and(|f| f.as_encoded_bytes().starts_with(prefix.as_encoded_bytes()))
-        && file
-            .parent()
-            .is_some_and(|p| p == directory)
-}
-/// Both paths exist and are the same file (symlinks followed, hard links
-/// included).
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => lexical(a) == lexical(b),
     }
 }
 /// A finite duration stops the service after the interval. None runs until stop_file appears.
@@ -1239,32 +1174,8 @@ pub(crate) fn run_stoppable(
     if config.stop_file.exists() && !(execution.emergency_only && claimed.is_some()) {
         return Err("remove existing stop file before starting service".into());
     }
-    let storage_monitor = config
-        .storage_budget
-        .as_ref()
-        .map(|budget| {
-            let mut paths = vec![config.core_wal.as_path()];
-            if let Some(alerts) = &config.alerts {
-                paths.push(&alerts.file);
-            }
-            let diagnostic_dirs = config.runlog.iter().map(|runlog| runlog.directory.as_path());
-            crate::storage_budget::Monitor::start(budget, &paths, diagnostic_dirs)
-        })
-        .transpose()?;
     // Before WALs are created and before any worker can resolve or connect.
     crate::network::arm(&state_dir(&config))?;
-    let (alerts, alerts_guard) = match &config.alerts {
-        Some(sink) => {
-            let (alerts, guard) = crate::alerts::start(
-                sink,
-                config.binding.venue.name(),
-                &config.binding.contract.identity.instrument,
-            )?;
-            (alerts, Some(guard))
-        }
-        None => (crate::alerts::Alerts::disabled(), None),
-    };
-    let mut alert_watch = crate::alerts::Watch::default();
     let mut repaired_tails = Vec::new();
     let mut resumed_from = None;
     let mut engine = if resume {
@@ -1354,20 +1265,12 @@ pub(crate) fn run_stoppable(
             ("resume", i128::from(resume)),
         ],
     );
-    if runlog_guard.is_none() && config.runlog.is_some() {
-        alerts.emit(
-            crate::alerts::Kind::IncidentDiagnostics,
-            "configured runlog could not start; see service stderr",
-            Some(engine.wal_sequence()),
-        );
-    }
     let mut incident_failure_reported = false;
     let mut report_incident_failure = |sequence| {
         if !incident_failure_reported && runlog.persistence_errors() > 0 {
             incident_failure_reported = true;
             let reason = "runlog diagnostics are incomplete";
-            eprintln!("{reason}");
-            alerts.emit(crate::alerts::Kind::IncidentDiagnostics, reason, Some(sequence));
+            eprintln!("{reason} at {sequence}");
         }
     };
     if resume {
@@ -1377,8 +1280,6 @@ pub(crate) fn run_stoppable(
             &mut engine,
             &mut session,
             &runlog,
-            &alerts,
-            &mut alert_watch,
         )?;
     }
     let mut watch = crate::runlog::Watch::default();
@@ -1396,7 +1297,6 @@ pub(crate) fn run_stoppable(
             .map_or(u64::MAX, |r| r.latency_window_ms),
     );
     watch.observe(&runlog, engine.state(), base_ns);
-    alert_watch.observe(&alerts, &engine);
     // Read-only status for operators (final design §15.7): a Core snapshot
     // written atomically at most once a second; readers never touch the
     // process or its control socket.
@@ -1683,11 +1583,6 @@ pub(crate) fn run_stoppable(
         };
         runlog.emit(event.wal_seq(engine.wal_sequence()));
         if !matches!(outcome, StopExitOutcome::Settled { .. }) {
-            alerts.emit(
-                crate::alerts::Kind::StopExit,
-                &format!("{outcome:?}; venue deadman remains"),
-                Some(engine.wal_sequence()),
-            );
             eprintln!("emergency exit before stop incomplete: {outcome:?}; venue deadman remains");
         }
     };
@@ -1703,26 +1598,15 @@ pub(crate) fn run_stoppable(
                 engine.apply(Event::Trip {
                     reason: "compliance_halt".into(),
                 })?;
-                report_input_fault(&runlog, &alerts, engine.state(), true, notice);
+                report_input_fault(&runlog, engine.state(), true, notice);
                 failures += 1;
                 return Err(
                     "compliance halt; service stopped and restart is refused until the halt file is cleared"
                         .into(),
                 );
             }
-            let storage_fault = if shutdown_deadline.is_none() {
-                storage_monitor.as_ref().and_then(|monitor| monitor.fault())
-            } else {
-                None
-            };
-            if let Some(reason) = &storage_fault {
-                eprintln!("storage budget controlled stop: {reason}");
-                alerts.emit(crate::alerts::Kind::WalBudget, reason, Some(engine.wal_sequence()));
-                runlog.emit(Log::new(Category::Wal, Reason::HaltWalBudget).detail(reason));
-            }
             if shutdown_deadline.is_none()
-                && (storage_fault.is_some()
-                    || startup_interrupted
+                && (startup_interrupted
                     || config.stop_file.exists()
                     || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst))
                     || duration.is_some_and(|d| origin.elapsed() >= d))
@@ -1789,11 +1673,6 @@ pub(crate) fn run_stoppable(
                         .value("mono_gap_ms", jump.mono_gap_ns / 1_000_000)
                         .value("wall_gap_ms", jump.wall_gap_ns / 1_000_000)
                         .detail(&detail),
-                );
-                alerts.emit(
-                    crate::alerts::Kind::ClockJump,
-                    &detail,
-                    Some(engine.wal_sequence()),
                 );
                 // Everything queued was read before the jump was seen: the
                 // public backlog is dropped (as shed records, not as an
@@ -1943,7 +1822,7 @@ pub(crate) fn run_stoppable(
                         Log::new(Category::Connection, Reason::PrivateIngressOverload).stream(true),
                     );
                     session.disconnect(&mut engine, true)?;
-                    report_input_fault(&runlog, &alerts, engine.state(), true, "private ingress overload: evidence lost".into());
+                    report_input_fault(&runlog, engine.state(), true, "private ingress overload: evidence lost".into());
                     failures += 1;
                     engine.commit_pending()?;
                     stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
@@ -1964,7 +1843,7 @@ pub(crate) fn run_stoppable(
                         driver.reset_recovery(&mut engine)?;
                     }
                     restart_public.request(connection);
-                    report_input_fault(&runlog, &alerts, engine.state(), false, format!(
+                    report_input_fault(&runlog, engine.state(), false, format!(
                                 "public ingress overload: backlog of connection {connection} dropped"
                             ));
                     failures += 1;
@@ -2027,7 +1906,7 @@ pub(crate) fn run_stoppable(
                         public_stopped = true;
                         engine.commit_pending()?;
                         session.disconnect_public(&mut engine, PUBLIC_WAL_RESERVE)?;
-                        report_input_fault(&runlog, &alerts, engine.state(), false, format!(
+                        report_input_fault(&runlog, engine.state(), false, format!(
                                     "{PUBLIC_WAL_RESERVE}: public observation stopped for this run"
                                 ));
                         runlog.emit(
@@ -2090,7 +1969,7 @@ pub(crate) fn run_stoppable(
                                 driver.reset_recovery(&mut engine)?;
                             }
                             restart_private.request(record.connection);
-                            report_input_fault(&runlog, &alerts, engine.state(), true, "input delivery deadline exceeded".into());
+                            report_input_fault(&runlog, engine.state(), true, "input delivery deadline exceeded".into());
                             runlog.emit(
                                 Log::new(Category::Connection, Reason::ReconnectDeliveryDeadline)
                                     .stream(true)
@@ -2212,7 +2091,7 @@ pub(crate) fn run_stoppable(
                                 );
                             }
                             failures += 1;
-                            report_input_fault(&runlog, &alerts, engine.state(), record.kind.starts_with("private"), reason);
+                            report_input_fault(&runlog, engine.state(), record.kind.starts_with("private"), reason);
                         }
                     }
                     Err((private, reason)) => {
@@ -2223,7 +2102,7 @@ pub(crate) fn run_stoppable(
                                 .detail(&reason),
                         );
                         session.disconnect(&mut engine, private)?;
-                        report_input_fault(&runlog, &alerts, engine.state(), private, reason);
+                        report_input_fault(&runlog, engine.state(), private, reason);
                         failures += 1;
                         return Err(
                             "stream worker exhausted; service remains recovery-locked".into()
@@ -2446,11 +2325,6 @@ pub(crate) fn run_stoppable(
                         )
                         .detail(&reason),
                 );
-                alerts.emit(
-                    crate::alerts::Kind::FeeScheduleExpired,
-                    &reason,
-                    Some(engine.wal_sequence()),
-                );
             }
             let no_backlog =
                 drained < config.maximum_batch_records && !checkpoint_cut && !drain_cut;
@@ -2574,7 +2448,7 @@ pub(crate) fn run_stoppable(
                 engine.apply(Event::Trip {
                     reason: "driver_failure".into(),
                 })?;
-                report_input_fault(&runlog, &alerts, engine.state(), true, reason.clone());
+                report_input_fault(&runlog, engine.state(), true, reason.clone());
                 failures += 1;
                 return Err(format!("scheduler driver failed: {reason}; service stopped").into());
             }
@@ -2585,7 +2459,6 @@ pub(crate) fn run_stoppable(
                 gate.store(true, Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
-            alert_watch.observe(&alerts, &engine);
             let admission_flushing = engine.journal_flush_in_progress()?;
             if !admission_flushing {
                 latency.record_fsyncs(engine.journal_fsyncs());
@@ -2664,7 +2537,6 @@ pub(crate) fn run_stoppable(
             reason: "private_connection_lost".into(),
         })?;
         watch.observe(&runlog, engine.state(), engine.state().clock_ns);
-        alert_watch.observe(&alerts, &engine);
         // Final order state transitions and stop-exit records are evidence too.
         eprintln!("shutdown: committing final evidence, elapsed_ms={}",
             shutdown_teardown_started.elapsed().as_millis());
@@ -2711,14 +2583,6 @@ pub(crate) fn run_stoppable(
         shutdown_teardown_started.elapsed().as_millis());
     latency.flush(&runlog);
     watch.observe(&runlog, engine.state(), engine.state().clock_ns);
-    alert_watch.observe(&alerts, &engine);
-    if let Err(reason) = &report {
-        alerts.emit(
-            crate::alerts::Kind::ServiceError,
-            reason,
-            Some(engine.wal_sequence()),
-        );
-    }
     crate::runlog::exit(
         &runlog,
         runlog_guard,
@@ -2729,18 +2593,6 @@ pub(crate) fn run_stoppable(
         engine.state(),
     );
     report_incident_failure(engine.state().sequence);
-    if let (Some(guard), Some(sink)) = (alerts_guard, &config.alerts) {
-        // Bounded: a stuck command cannot hold the process past its timeout.
-        if guard
-            .finish(Duration::from_millis(sink.command_timeout_ms + 1_000))
-            .is_none()
-        {
-            eprintln!(
-                "alert sink did not finish; {} alerts dropped",
-                alerts.dropped()
-            );
-        }
-    }
     report
 }
 /// Longest one turn drains ingress before it serves the clock, the driver and
@@ -2770,15 +2622,12 @@ fn begin_stop(
 }
 /// Use the preceding run's final Core record to clear an expected shutdown
 /// after full account reconciliation.
-/// An unclean ending keeps its halt latched and raises an alert.
 fn resume_after_stop(
     config: &ConfigFile,
     last_stop: Option<mm_core::engine::ServiceStop>,
     engine: &mut Engine,
     session: &mut Session,
     runlog: &crate::runlog::RunLog,
-    alerts: &crate::alerts::Alerts,
-    alert_watch: &mut crate::alerts::Watch,
 ) -> Result<()> {
     use crate::runlog::{Category, Event as Log, Reason};
     use mm_core::engine::SHUTDOWN_HALT;
@@ -2803,7 +2652,6 @@ fn resume_after_stop(
                 "handback.json does not describe this WAL (last record {sequence}) after a watchdog takeover"
             ));
         }
-        alert_watch.expect_initial(mm_core::engine::WATCHDOG_TAKEOVER_HALT);
         let consumed = state_dir(config).join("handback.consumed.json");
         std::fs::rename(&marker, &consumed).map_err(|e| format!("{}: {e}", marker.display()))?;
         runlog.emit(
@@ -2819,7 +2667,6 @@ fn resume_after_stop(
                 .value("stop_sequence", stop_sequence);
             if latched {
                 session.set_clear_shutdown_on_reconcile(true);
-                alert_watch.expect_initial(SHUTDOWN_HALT);
                 event = event
                     .value("cleared", 0)
                     .detail("cleared by the first complete reconciliation");
@@ -2849,7 +2696,6 @@ fn resume_after_stop(
                     .wal_seq(sequence)
                     .detail(&reason),
             );
-            alerts.emit(crate::alerts::Kind::UncleanRestart, &reason, Some(sequence));
         }
     }
     Ok(())
@@ -2871,7 +2717,6 @@ fn log_removed_temporaries(runlog: &crate::runlog::RunLog, removed: &[PathBuf]) 
 /// Bounded diagnostics share the canonical fact's committed sequence.
 fn report_input_fault(
     runlog: &crate::runlog::RunLog,
-    alerts: &crate::alerts::Alerts,
     state: &mm_core::engine::State,
     private: bool,
     reason: String,
@@ -2890,7 +2735,6 @@ fn report_input_fault(
         if private { "private" } else { "public" },
         state.sequence
     );
-    alerts.fault(&reason);
 }
 /// Whether the book left by a committed `public` record needs a fresh
 /// subscription: it is invalid, or not usable even at the instant the record
@@ -2986,9 +2830,6 @@ pub fn clear_request_cooldown(
     config.binding.validate()?;
     // A compliance halt is not a rate limit; it has its own release.
     crate::network::halt_file_refusal(&state_dir(config))?;
-    if let Some(sink) = &config.alerts {
-        sink.validate()?;
-    }
     let mut engine = Engine::resume_report(
         &config.core_wal,
         config.maximum_record_bytes,
@@ -3016,15 +2857,6 @@ pub fn clear_request_cooldown(
             }
             Err(reason) => eprintln!("run log unavailable: {reason}"),
         }
-    }
-    if let Some(sink) = &config.alerts {
-        let (alerts, guard) = crate::alerts::start(
-            sink,
-            config.binding.venue.name(),
-            &config.binding.contract.identity.instrument,
-        )?;
-        alerts.emit(crate::alerts::Kind::CooldownCleared, &detail, Some(wal_seq));
-        let _ = guard.finish(Duration::from_secs(2));
     }
     Ok(CooldownCleared {
         cleared: true,

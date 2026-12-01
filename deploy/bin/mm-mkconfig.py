@@ -545,8 +545,6 @@ def prepare_live(args, directory):
     config["execution"]["authority"] = os.path.join(directory, "authority.json")
     config["runlog"] = dict(config.get("runlog") or {}, directory=os.path.join(directory, "runlog"))
     size_core_wal(config, directory)
-    if config.get("alerts") is not None:
-        config["alerts"]["file"] = os.path.join(directory, "alerts.jsonl")
 
     publish_config(directory, config, args.bin, args.venue, args.symbol)
     return {"config": os.path.join(directory, "config.json"), "symbol": args.symbol, "instruments_sha256": digest}
