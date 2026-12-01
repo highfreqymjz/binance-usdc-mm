@@ -23,6 +23,10 @@ pub(super) struct OrderLearning {
 #[serde(deny_unknown_fields)]
 struct Clearance {
     origin_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_sequence: Option<u64>,
     opening_bid_ticks: Option<i64>,
     started_ns: u64,
     end_ns: u64,
@@ -208,7 +212,7 @@ fn clearance_mark(state: &State) -> Option<&OfficialMark> {
 }
 
 impl OrderLearning {
-    pub(super) fn observe(&mut self, before: &State, after: &State, event: &Event, origin: Option<&AttemptOrigin>) {
+    pub(super) fn observe(&mut self, sequence: u64, before: &State, after: &State, event: &Event, origin: Option<&AttemptOrigin>) {
         let window_start = after.config.mandate.operating.as_ref()
             .map_or(0, |mandate| evidence_window_start(after.clock_ns, mandate));
         prune_evidence_window(&mut self.recent, &mut self.evicted_ns, window_start, |row| row.started_ns);
@@ -227,6 +231,7 @@ impl OrderLearning {
             // Censor the old path and measure the new portfolio from this Attempt.
             path.censored = true;
             path.end_ns = before.clock_ns;
+            path.ended_sequence = Some(sequence);
             let started_ns = path.started_ns;
             retain_evidence(&mut self.recent, &mut self.evicted_ns, path, started_ns, window_start);
         }
@@ -239,6 +244,8 @@ impl OrderLearning {
             self.open = Some(Clearance {
                 opening_bid_ticks: origin.and_then(|o| o.external_touch.as_ref()).map(|t| t.bid_ticks),
                 origin_sequence: origin.map(|o| o.through.sequence),
+                started_sequence: Some(sequence),
+                ended_sequence: None,
                 started_ns: after.clock_ns,
                 end_ns: after.clock_ns,
                 market_scope_sha256: before.model.as_deref()
@@ -341,6 +348,7 @@ impl OrderLearning {
         }
         if let Some(mut path) = self.open.take() {
             path.end_ns = after.clock_ns;
+            path.ended_sequence = Some(sequence);
             path.final_position_atoms = after.position_confirmed.then_some(after.ledger.position);
             let accounting = (|| {
                 let (_, mark) = marks?;
@@ -383,6 +391,7 @@ impl OrderLearning {
         state: &State,
         model: &Model,
         through: &Watermark,
+        latest_sequence: u64,
         attempts: &AttemptPublicEvidence,
         funding: &HorizonFundingEvidence,
         rows: &[TerminalExitRow],
@@ -403,11 +412,14 @@ impl OrderLearning {
         let mut variation = 0.0_f64;
         let authorization = fingerprint(&state.config.mandate)?;
         let market_scope_sha256 = trajectory_market_scope(model)?;
+        let latest_cut = through.sequence == latest_sequence;
         let matches = |path: &Clearance| {
             path.market_scope_sha256.as_ref() == Some(&market_scope_sha256)
                 && path.authorization.as_ref() == Some(&authorization)
                 && path.rule_version == contract.identity.rules_version
                 && path.started_ns >= start
+                && path.started_sequence.or(path.origin_sequence)
+                    .is_none_or(|sequence| sequence <= through.sequence)
         };
         if self.evicted_ns.is_some_and(|at| at >= start) {
             return Err("joint clearance evidence window truncated".into());
@@ -427,10 +439,19 @@ impl OrderLearning {
         };
         let mut joint_samples = Vec::new();
         for path in self.recent.iter().filter(|p| matches(p)) {
-            if in_domain(path)? { joint_samples.push(path); }
+            if !in_domain(path)? { continue; }
+            if !latest_cut && path.ended_sequence.is_none_or(|end| end > through.sequence) {
+                return Err("unresolved joint clearance at valuation WAL record".into());
+            }
+            joint_samples.push(path);
         }
         let joint_open = match self.open.as_ref().filter(|p| matches(p)) {
-            Some(path) if in_domain(path)? => Some(path),
+            Some(path) if in_domain(path)? => {
+                if !latest_cut {
+                    return Err("unresolved joint clearance at valuation WAL record".into());
+                }
+                Some(path)
+            }
             _ => None,
         };
         let single_order = |path: &Clearance| path.managed_ids.as_ref().is_some_and(|ids| ids.len() == 1);
@@ -439,7 +460,7 @@ impl OrderLearning {
         let touch = state.external_touch()?;
         let sizes = direct_sizes(&samples, open, units.lot, mandate.minimum_window_fills)?;
         let observations: BTreeMap<_, _> = attempts.samples.iter()
-            .filter(|a| a.regime == attempts.regime && a.retained_through.sequence <= through.sequence)
+            .filter(|a| a.regime == attempts.regime && through.covers(&a.retained_through))
             .map(|a| (a.origin.through.sequence, a)).collect();
         let empty_geometry = CommandQuote::concurrent_order_geometry(Vec::new());
         let mut by_command = BTreeMap::new();
