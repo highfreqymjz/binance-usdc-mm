@@ -4380,27 +4380,34 @@ struct FundingForecastPair {
 impl FundingForecastCalibration {
     /// Conditional one-settlement prediction. The rank interval assumes
     /// exchangeable forecast errors at the same lead and regular cadence.
-    fn prediction(&self, state: &State, minimum: u64) -> Option<mm_core::facts::LocalFundingPrediction> {
+    fn prediction(
+        &self, state: &State, through: &Watermark, minimum: u64,
+    ) -> Option<mm_core::facts::LocalFundingPrediction> {
         let forecast = state.funding_forecast.as_ref()?;
         let history = state.funding_history.as_ref()?;
         let last = history.latest_regular?;
-        if self.latest.as_ref()?.actual != last {
+        let mut covered = self.latest.iter().chain(self.scored.iter().rev())
+            .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
+            .peekable();
+        if covered.peek()?.actual != last {
             return None;
         }
         let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)?;
         let cadence = following_ms - forecast.next_funding_ms;
         let lead = forecast.next_funding_ms.checked_sub(forecast.event_ms)?;
         let mut errors = Vec::new();
+        let mut evidence = Vec::new();
         let mut expected = last.settlement_ms;
-        for pair in self.latest.iter().chain(self.scored.iter().rev()) {
+        for pair in covered {
             if pair.actual.settlement_ms != expected || expected < history.since_ms
                 || expected > history.requested_end_ms { break; }
-            expected = match expected.checked_sub(cadence) { Some(previous) => previous, None => break };
             let old = &pair.forecast.forecast;
             let old_lead = old.next_funding_ms.checked_sub(old.event_ms)?;
             if old_lead.checked_ilog2() == lead.checked_ilog2() {
                 errors.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
+                evidence.push(pair);
             }
+            expected = match expected.checked_sub(cadence) { Some(previous) => previous, None => break };
         }
         // Absolute split-conformal score, 95% marginal prediction interval.
         let rank = ((errors.len() + 1) * 95).div_ceil(100);
@@ -4411,8 +4418,8 @@ impl FundingForecastCalibration {
         Some(mm_core::facts::LocalFundingPrediction {
             target_ms: forecast.next_funding_ms,
             following_ms,
-            rate, evidence_sha256: fingerprint(&("regular-cadence-lead-band-conformal-95-v1",
-                history, forecast, self.latest.as_ref()?, &self.scored, rate)).ok()?,
+            rate, evidence_sha256: fingerprint(&("regular-cadence-lead-band-conformal-95-v2",
+                through, history, forecast, evidence, rate)).ok()?,
         })
     }
 
@@ -5692,7 +5699,9 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             };
             let continuation = authorization.zip(solve_cut.as_ref()).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                let funding_prediction = current.funding_forecast_calibration.prediction(state, authorization.minimum_window_fills);
+                let funding_prediction = current.funding_forecast_calibration.prediction(
+                    state, &through, authorization.minimum_window_fills,
+                );
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     current.exit_value.rows(state, m, &through, scope, authorization));
