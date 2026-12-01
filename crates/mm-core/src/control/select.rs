@@ -1664,7 +1664,7 @@ pub(crate) fn identify(
     let mut evaluated = Vec::new();
     let mut omissions = Vec::new();
     let mut best = None;
-    let mut best_post = None;
+    let mut best_post: Option<(f64, Evaluated)> = None;
     let mut shared_kernel = None;
     let mut evaluation = super::inventory::ResourceLimitedWork::new(
         usize::MAX, check_solver_resources, started, lifetime,
@@ -1791,7 +1791,20 @@ pub(crate) fn identify(
                 if score <= 0.0 || !score.is_finite() {
                     continue;
                 }
-                if best_post.as_ref().is_none_or(|(current, _)| rank > *current) {
+                // Holding inventory, the informative probe nearest the touch
+                // on the side that reduces it wins: it learns the same
+                // execution and is the one likely to bring the inventory
+                // back. The walk visits each side outward from the touch.
+                let reduces = |kind: &CandidateKind| matches!(kind,
+                    CandidateKind::Post { side, .. }
+                        if inputs.inventory_lots != 0 && i64::from(*side) == -inputs.inventory_lots.signum());
+                let replace = match &best_post {
+                    None => true,
+                    Some((_, current)) if reduces(&current.candidate.kind) => false,
+                    Some(_) if reduces(&candidate.kind) => true,
+                    Some((current, _)) => rank > *current,
+                };
+                if replace {
                     best_post = Some((rank, Evaluated {
                         candidate,
                         value: None,
