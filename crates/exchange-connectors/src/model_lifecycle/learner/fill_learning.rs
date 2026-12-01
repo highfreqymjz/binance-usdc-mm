@@ -29,14 +29,52 @@ fn count_interval(count: u64) -> Interval {
     }
 }
 
+/// Confidence set of a Bernoulli proportion from `exact` certain and
+/// `possible` potential successes in `samples` trials. `radius` is the
+/// Hoeffding radius sqrt(L / 2n) of the caller's error budget L; the set is
+/// the Chernoff relative-entropy region {p : n KL(p_hat || p) <= L} at the same
+/// one-sided miss probability exp(-L). By Pinsker it lies inside the
+/// Hoeffding interval, and near 0 or 1 it is much narrower.
 fn count_probability(exact: u64, possible: u64, samples: u64, radius: f64) -> mm_core::Result<Interval> {
     if exact > possible || possible > samples || samples == 0 {
         return Err("invalid conditional evidence counts".into());
     }
-    Interval::new(count_interval(exact).lower, count_interval(possible).upper)?
+    if !radius.is_finite() || radius < 0.0 {
+        return Err("invalid confidence radius".into());
+    }
+    let estimate = Interval::new(count_interval(exact).lower, count_interval(possible).upper)?
         .div_positive(count_interval(samples))?
-        .add(Interval::new(-radius, radius)?)?
-        .probability()
+        .probability()?;
+    let budget = 2.0 * radius * radius;
+    let divergence = |rate: f64, other: f64| -> f64 {
+        let term = |a: f64, b: f64| if a == 0.0 { 0.0 } else if b == 0.0 { f64::INFINITY } else { a * (a / b).ln() };
+        term(rate, other) + term(1.0 - rate, 1.0 - other)
+    };
+    // Bisection keeps the bracket that encloses the boundary; the reported
+    // endpoint is the outer bracket, so rounding only widens the set.
+    let lower = if estimate.lower <= 0.0 {
+        0.0
+    } else {
+        let (mut outside, mut inside) = (0.0, estimate.lower);
+        for _ in 0..f64::MANTISSA_DIGITS + 8 {
+            let middle = outside + (inside - outside) * 0.5;
+            if middle <= outside || middle >= inside { break; }
+            if divergence(estimate.lower, middle) > budget { outside = middle; } else { inside = middle; }
+        }
+        outside
+    };
+    let upper = if estimate.upper >= 1.0 {
+        1.0
+    } else {
+        let (mut inside, mut outside) = (estimate.upper, 1.0);
+        for _ in 0..f64::MANTISSA_DIGITS + 8 {
+            let middle = inside + (outside - inside) * 0.5;
+            if middle <= inside || middle >= outside { break; }
+            if divergence(estimate.upper, middle) > budget { outside = middle; } else { inside = middle; }
+        }
+        outside
+    };
+    Interval::new(lower, upper)?.probability()
 }
 
 fn confidence_radius(samples: u64, estimates: f64) -> mm_core::Result<f64> {
