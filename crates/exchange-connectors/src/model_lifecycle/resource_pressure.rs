@@ -26,6 +26,9 @@ static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
 // admitted while its host files were being read.
 #[cfg(target_os = "linux")]
 static RESERVED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Measured headroom at the latest sample (0 under memory pressure).
+#[cfg(target_os = "linux")]
+static HEADROOM: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
 static RESERVED_ACTIVE: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
@@ -110,15 +113,17 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
             RESERVED_ACTIVE
                 .try_update(SeqCst, SeqCst, |bytes| bytes.checked_add(requested))
                 .map_err(|_| "solver reservation size overflow")?;
-            let admitted = RESERVED_TOTAL
-                .try_update(SeqCst, SeqCst, |bytes| {
-                    bytes.checked_add(requested).filter(|&next| next < limit)
-                })
-                .is_ok_and(|prior| current_limit().is_some_and(|limit| prior + requested < limit));
-            if !admitted {
+            // Each request must fit the measured headroom. The estimates are
+            // of temporary buffers that the solve frees as it runs: charging
+            // their sum refused 570 KB requests at an 870 MiB debit while the
+            // Learner's cgroup peak was 148 MiB with no high/max/OOM events.
+            // Memory stalls and enforced boundaries still refuse (headroom 0),
+            // and the cgroup maximum confines any overrun to the Learner.
+            if requested >= HEADROOM.load(SeqCst) {
                 RESERVED_ACTIVE.fetch_sub(requested, SeqCst);
                 return Err("Unknown: solver buffer exceeds current memory headroom".into());
             }
+            RESERVED_TOTAL.fetch_add(requested, SeqCst);
             reserved.set(Some(next));
             Ok(())
         });
@@ -178,15 +183,13 @@ fn observe_resources(counters: &mut BTreeMap<PathBuf, u64>) {
     let limit = if pressured {
         0
     } else {
-        // The measured headroom already reflects every buffer still resident,
-        // so only reservations made after this observation are charged
-        // against it. Charging every reservation of a solve until it ends
-        // refused 576 KB requests at an 870 MiB debit while the Learner's
-        // cgroup peak was 127 MiB: temporary buffers are freed as it runs.
         host.into_iter().chain(cgroup).min().map_or(0, |headroom| {
             total.saturating_add(headroom)
         })
     };
+    HEADROOM.store(if pressured { 0 } else {
+        host.into_iter().chain(cgroup).min().unwrap_or(0)
+    }, SeqCst);
     RESERVATION_LIMIT.store(limit, SeqCst);
     OBSERVATION_EXPIRES_MS.store(
         observed_ms.saturating_add(MAXIMUM_OBSERVATION_AGE_MS),
