@@ -1,7 +1,7 @@
 //! Self-financing terminal valuation of the authorized exit policy.
 use super::{
     interval::Interval,
-    inventory::{InventoryTerminal, SolverWork, reserve_solver_items},
+    inventory::{InventoryTerminal, SolverWork, TerminalWealthMoments, reserve_solver_items},
     model::{Watermark, is_sha256},
     reward::{CAPITAL_SECONDS, MixtureScratch, REQUESTS, ValueVector},
 };
@@ -180,15 +180,15 @@ impl TerminalExitRow {
         }
     }
 
-    fn conditional_value(
+    fn inventory_terminal(
         &self, opening_mark_domain: Interval, scratch: &mut MixtureScratch,
         work: &mut dyn SolverWork,
-    ) -> Result<ValueVector> {
+    ) -> Result<InventoryTerminal> {
         self.check_opening_mark(opening_mark_domain)?;
         let outcomes = match &self.valuation {
             TerminalExitValuation::ForwardScored(value) => {
                 Self::check_forward_score(value)?;
-                return Ok(value.clone());
+                return Ok(InventoryTerminal { lots: self.inventory_lots, disposal: value.clone(), wealth: None });
             }
             TerminalExitValuation::ConditionalBranches(outcomes) => outcomes,
         };
@@ -196,12 +196,31 @@ impl TerminalExitRow {
         let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
         work.charge(count.checked_mul(16 * (levels as usize + 1)).ok_or("terminal exit work overflow")?)?;
         reserve_solver_items::<(Interval, ValueVector)>(work, count)?;
+        let settled = outcomes.iter().all(|outcome| {
+            outcome.probability.upper == 0.0 || matches!(outcome.remainder, TerminalRemainder::SettledFlat)
+        });
         let outcomes = outcomes.iter().map(|outcome| {
             let value = outcome.valued_branch(self.inventory_lots, opening_mark_domain)?
                 .unwrap_or_else(ValueVector::zero);
             Ok((outcome.probability, value))
         }).collect::<Result<Vec<_>>>()?;
-        ValueVector::conditional_mixture_with(outcomes.iter().map(|(p, value)| (*p, value)), scratch)
+        let mut disposal = ValueVector::conditional_mixture_with(outcomes.iter().map(|(p, value)| (*p, value)), scratch)?;
+        let wealth = if settled {
+            work.charge(count.checked_mul(4 * (levels as usize + 1)).ok_or("terminal wealth work overflow")?)?;
+            let support = outcomes.iter().filter(|(p, _)| p.upper > 0.0)
+                .map(|(_, value)| value.profit).reduce(Interval::hull)
+                .ok_or("terminal wealth lacks a supported branch")?;
+            reserve_solver_items::<(Interval, Interval)>(work, count)?;
+            let squares = outcomes.iter().map(|(p, value)| Ok((*p, value.profit.square()?)))
+                .collect::<Result<Vec<_>>>()?;
+            let second = scratch.interval(squares.iter().copied())?;
+            let moments = TerminalWealthMoments::from_bounds(disposal.profit, second, support)?;
+            disposal.profit = moments.mean;
+            Some(moments)
+        } else {
+            None
+        };
+        Ok(InventoryTerminal { lots: self.inventory_lots, disposal, wealth })
     }
 }
 
@@ -263,14 +282,13 @@ impl TerminalExitEvidence {
         let mut values = Vec::with_capacity(rows.len());
         let mut scratch = MixtureScratch::default();
         for row in rows {
-            let disposal = row.conditional_value(opening_mark_domain, &mut scratch, work)?;
-            values.push(InventoryTerminal { lots: row.inventory_lots, disposal });
+            values.push(row.inventory_terminal(opening_mark_domain, &mut scratch, work)?);
         }
         let evidence = Self {
             conditional_rows_sha256: fingerprint(&(
                 "terminal-exit-reduce-only-rows-v2", &scope, opening_mark_domain, rows,
             ))?,
-            terminal_values_sha256: fingerprint(&("terminal-exit-reduce-only-values-v1", opening_mark_domain, &values))?,
+            terminal_values_sha256: fingerprint(&("terminal-exit-reduce-only-values-v2", opening_mark_domain, &values))?,
             opening_mark_money_per_lot: opening_mark_domain,
             scope,
         };
@@ -283,7 +301,7 @@ impl TerminalExitEvidence {
         if self.scope.operating_end_ns != operating_end_ns || !is_sha256(&self.conditional_rows_sha256)
             || self.opening_mark_money_per_lot.lower <= 0.0
             || self.terminal_values_sha256 != fingerprint(&(
-                "terminal-exit-reduce-only-values-v1", self.opening_mark_money_per_lot, values,
+                "terminal-exit-reduce-only-values-v2", self.opening_mark_money_per_lot, values,
             ))?
         {
             return Err("Unknown: terminal exit evidence differs from the continuation terminal values or deadline".into());

@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 27;
+pub const MODEL_SCHEMA_VERSION: u32 = 32;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -54,21 +54,11 @@ pub enum MarketFeature {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarketQualification {
-    pub records: u64,
     pub events: u64,
     pub exposure_seconds: f64,
-    /// Mean and standard error of the held-out time-rescaled compensator
-    /// increments; absent when no event time could be resolved.
-    pub rescaled_mean: Option<(f64, f64)>,
-    pub rescaled_samples: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub count_calibration: Option<crate::joint::hawkes::batch::CountCalibration>,
-    pub candidate_log_likelihood: f64,
-    pub reference_log_likelihood: f64,
-    pub poisson_log_likelihood: f64,
-    pub promotion_log_evidence_threshold: f64,
-    pub with_reference_market_log_likelihood: f64,
-    pub without_reference_market_log_likelihood: f64,
+    pub count_calibration: crate::joint::hawkes::batch::CountCalibration,
+    /// Likelihood of the sequence of predictable online parameters.
+    pub log_likelihood: f64,
     pub scored_through: Watermark,
 }
 
@@ -193,9 +183,77 @@ pub struct MarketLaw {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_initialization_bound: Option<MemoryInitializationBound>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementMarket {
+    basis_sha256: String,
+    trained_law_sha256: String,
+    trained_through: Watermark,
+}
+
+impl ReplacementMarket {
+    pub(crate) fn new(market: &MarketLaw) -> Result<Self> {
+        Ok(Self {
+            basis_sha256: market.basis_sha256()?,
+            trained_law_sha256: market.trained_law_sha256()?,
+            trained_through: market.trained_through.clone(),
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.trained_through.validate()?;
+        if !is_sha256(&self.basis_sha256) || !is_sha256(&self.trained_law_sha256) {
+            return Err("invalid replacement market identity".into());
+        }
+        Ok(())
+    }
+
+    pub fn covers(&self, market: &MarketLaw) -> Result<bool> {
+        if !market.trained_through.covers(&self.trained_through)
+            || market.basis_sha256()? != self.basis_sha256
+        {
+            return Ok(false);
+        }
+        Ok(market.trained_through.sequence > self.trained_through.sequence
+            || market.trained_law_sha256()? == self.trained_law_sha256)
+    }
+}
+
 impl MarketLaw {
+    /// Identity of a trained law across memory initialization and execution updates.
+    fn trained_law_sha256(&self) -> Result<String> {
+        crate::joint::controller::fingerprint(&(
+            "trained-market-law-v1",
+            self.basis_sha256()?,
+            &self.parameters_sha256,
+            &self.trained_through,
+            &self.qualification,
+        ))
+    }
+
+    pub fn basis_sha256(&self) -> Result<String> {
+        let channels: Vec<_> = self.parameters.channels.iter()
+            .map(|channel| {
+                let bins: Vec<_> = channel.marks.bins.iter()
+                    .map(|bin| (bin.lower, bin.upper, bin.offset))
+                    .collect();
+                (channel.kind, channel.mark_scale, bins, channel.marks.tail_start, channel.marks.tail_offset)
+            })
+            .collect();
+        crate::joint::controller::fingerprint(&(
+            "market-observation-basis-v2",
+            &self.instrument,
+            self.time_origin_ns,
+            &self.features,
+            &self.parameters.beta,
+            channels,
+        ))
+    }
+
     pub fn shares_memory_basis(&self, previous: &Self) -> bool {
-        self.time_origin_ns == previous.time_origin_ns
+        self.instrument == previous.instrument
+            && self.time_origin_ns == previous.time_origin_ns
             && self.features == previous.features
             && self.parameters.beta == previous.parameters.beta
             && self.parameters.channels.len() == previous.parameters.channels.len()
@@ -241,31 +299,16 @@ impl MarketLaw {
         self.trained_through.validate()?;
         if let Some(q) = &self.qualification {
             q.scored_through.validate()?;
-            if !q.exposure_seconds.is_finite()
-                || q.exposure_seconds < 0.0
-                || !q.candidate_log_likelihood.is_finite()
-                || !q.reference_log_likelihood.is_finite()
-                || !q.poisson_log_likelihood.is_finite()
-                || !q.promotion_log_evidence_threshold.is_finite()
-                || q.promotion_log_evidence_threshold <= 0.0
-                || !q.with_reference_market_log_likelihood.is_finite()
-                || q.candidate_log_likelihood != q.with_reference_market_log_likelihood.max(q.without_reference_market_log_likelihood)
-                || !q.without_reference_market_log_likelihood.is_finite()
-                || !(q.candidate_log_likelihood - q.reference_log_likelihood).is_finite()
-                || !(q.candidate_log_likelihood - q.poisson_log_likelihood).is_finite()
-                || q.candidate_log_likelihood - q.reference_log_likelihood < q.promotion_log_evidence_threshold
-                || q.candidate_log_likelihood - q.poisson_log_likelihood < q.promotion_log_evidence_threshold
-                || (!self.features.contains(&MarketFeature::ReferenceImbalance)
-                    && q.candidate_log_likelihood != q.without_reference_market_log_likelihood)
-                || (self.features.contains(&MarketFeature::ReferenceImbalance)
-                    && q.candidate_log_likelihood <= q.without_reference_market_log_likelihood)
-                || q.count_calibration.as_ref().is_some_and(|counts| {
-                    !counts.is_calibrated()
-                        || counts.channels.len() != self.parameters.channels.len()
-                        || counts.channels.iter().try_fold(0u64, |total, channel| {
-                            total.checked_add(u64::try_from(channel.observed_marks).ok()?)
-                        }) != Some(q.events)
-                })
+            if q.scored_through != self.trained_through
+                || !q.exposure_seconds.is_finite()
+                || q.exposure_seconds <= 0.0
+                || !q.log_likelihood.is_finite()
+                || q.events == 0
+                || !q.count_calibration.is_calibrated()
+                || q.count_calibration.channels.len() != self.parameters.channels.len()
+                || q.count_calibration.channels.iter().try_fold(0u64, |total, channel| {
+                    total.checked_add(u64::try_from(channel.observed_marks).ok()?)
+                }) != Some(q.events)
             {
                 return Err("invalid market qualification".into());
             }
@@ -441,7 +484,7 @@ pub const COMMAND_NON_FILL_OUTCOMES: usize = 5;
 pub struct ExecutionQualification {
     pub qualified_at_ns: u64,
     pub valid_until_ns: u64,
-    pub market_parameters_sha256: String,
+    pub market_basis_sha256: String,
     pub trained_through: Watermark,
     pub first_scored_attempt: Watermark,
     pub scored_through: Watermark,
@@ -660,6 +703,18 @@ fn required_execution_qualification<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ExecutionLaw {
+    /// Keep a validated law installed when fresh evidence leaves its execution
+    /// parameters and applicability unchanged.
+    pub fn same_execution_parameters(&self, other: &Self) -> bool {
+        self.service_fraction == other.service_fraction
+            && self.touch_shift_rates == other.touch_shift_rates
+            && self.touch_shift_up_fraction == other.touch_shift_up_fraction
+            && self.qualification == other.qualification
+            && self.fill_cells.len() == other.fill_cells.len()
+            && self.fill_cells.iter().zip(&other.fill_cells)
+                .all(|(cell, other)| cell.same_calibration(other))
+    }
+
     pub fn has_live_fill_evidence(&self, now_ns: u64) -> bool {
         self.fill_cells.iter().any(|cell| now_ns < cell.valid_until_ns
             && (!cell.shared_service || !cell.joint_service_features.is_empty()))
@@ -730,7 +785,7 @@ impl ExecutionLaw {
             proof.first_scored_attempt.validate()?;
             proof.scored_through.validate()?;
             if proof.qualified_at_ns >= proof.valid_until_ns
-                || !is_sha256(&proof.market_parameters_sha256)
+                || !is_sha256(&proof.market_basis_sha256)
                 || proof.trained_through.sequence == 0
                 || proof.first_scored_attempt.sequence <= proof.trained_through.sequence
                 || proof.first_scored_attempt.sequence >= proof.scored_through.sequence
@@ -865,6 +920,13 @@ impl Model {
         cut.covers(&self.built_through)
     }
 
+    /// Compare model evidence already attributed to the same deployment WAL.
+    pub fn covers_model_evidence(&self, previous: &Self) -> bool {
+        self.built_through.covers(&previous.built_through)
+            && self.market.trained_through.covers(&previous.market.trained_through)
+            && self.execution.evidence.through.covers(&previous.execution.evidence.through)
+    }
+
     /// Assemble a model; the identity is computed on first use.
     pub fn new(
         contract_sha256: String,
@@ -914,18 +976,23 @@ impl Model {
         if self.expires_ns <= self.market.time_origin_ns {
             return Err("model authorization end precedes its clock origin".into());
         }
-        if self.execution.fill_cells.iter().any(|cell| {
-            cell.valid_until_ns > self.expires_ns || !self.built_through.covers(&cell.scored_through)
-        }) {
-            return Err("conditional Maker fill law is outside model scope".into());
-        }
-        if self.execution.qualification.as_ref().is_some_and(|proof| {
-            proof.market_parameters_sha256 != self.market.parameters_sha256
-                || proof.qualified_at_ns < self.market.time_origin_ns
-                || proof.valid_until_ns > self.expires_ns
-                || !self.built_through.covers(&proof.scored_through)
-        }) {
-            return Err("execution qualification is outside model scope".into());
+        if !self.execution.fill_cells.is_empty() || self.execution.qualification.is_some() {
+            let market_basis_sha256 = self.market.basis_sha256()?;
+            if self.execution.fill_cells.iter().any(|cell| {
+                cell.market_basis_sha256 != market_basis_sha256
+                    || cell.valid_until_ns > self.expires_ns
+                    || !self.built_through.covers(&cell.scored_through)
+            }) {
+                return Err("conditional Maker fill law is outside model scope".into());
+            }
+            if let Some(proof) = &self.execution.qualification
+                && (proof.market_basis_sha256 != market_basis_sha256
+                    || proof.qualified_at_ns < self.market.time_origin_ns
+                    || proof.valid_until_ns > self.expires_ns
+                    || !self.built_through.covers(&proof.scored_through))
+            {
+                return Err("execution qualification is outside model scope".into());
+            }
         }
         Ok(())
     }

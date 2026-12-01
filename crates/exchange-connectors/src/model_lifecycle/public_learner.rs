@@ -1,9 +1,7 @@
 //! Public market learning from committed public observations.
 //!
 //! A bounded initial window supplies the warmup law. Subsequent observations
-//! update its parameters incrementally. Frozen challengers and incumbents are
-//! scored on the same later observations before promotion. The resulting
-//! market candidate carries no own-order or economic qualification.
+//! score predictable parameters and update the law incrementally.
 use super::*;
 use crate::{
     daemon::ConfigFile,
@@ -30,13 +28,13 @@ use std::{
 
 pub(super) mod official_mark;
 
-const SNAPSHOT: &str = "public-state-v8.json.gz";
+const SNAPSHOT: &str = "public-state-v12.json.gz";
 const WINDOW_FORMAT: &str = "public-runs-v4";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v4";
 const STATUS: &str = "public-learner.json";
 const COMMITTED: &str = "public-committed.json";
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 18;
+const CANDIDATE_VERSION: u32 = 19;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -60,7 +58,7 @@ pub struct PublicLearning {
     /// Accepted records the rolling window holds; the oldest leave as new
     /// ones arrive. A resource bound, not a claim that so many are needed.
     pub window_receipts: usize,
-    /// Accepted records before fitting or refitting. A cadence bound, not a
+    /// Accepted records between warmup fits or online publications. A cadence bound, not a
     /// claim that so many records suffice for qualification.
     pub minimum_records: u64,
     /// Measured execution timescale, when available. Public-only fits use the
@@ -68,7 +66,7 @@ pub struct PublicLearning {
     #[serde(default)]
     pub execution_latency_seconds: Option<f64>,
     pub holdout_fraction: f64,
-    /// Confidence used by stationary-memory bounds and candidate promotion.
+    /// Confidence used by stationary-memory bounds.
     pub statistical_confidence: f64,
 }
 impl PublicLearning {
@@ -114,7 +112,7 @@ pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<Str
 
 fn checkpoint_identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
     mm_core::joint::controller::fingerprint(&(
-        "public-market-checkpoint-v19",
+        "public-market-checkpoint-v23",
         binding,
         policy.time_origin_ns,
         &policy.schema,
@@ -149,36 +147,11 @@ pub struct MarketCandidate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProspectiveEvidence {
-    pub reference_parameters_sha256: String,
-    /// Frozen incumbent law scored on the subsequent observations.
-    pub reference_parameters: Parameters,
     pub scored_through: CoreWatermark,
-    pub last_observation_sequence: u64,
-    pub scoring_origin_time: f64,
-    pub records: u64,
     pub events: u64,
     pub exposure_seconds: f64,
-    /// Mean and standard error of prospective superposed compensator increments.
-    /// Absent when timestamps cannot resolve individual event times.
-    pub rescaled_mean: Option<(f64, f64)>,
-    pub rescaled_samples: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub count_calibration: Option<CountCalibration>,
-    pub candidate_log_likelihood: f64,
-    pub reference_log_likelihood: f64,
-    /// Anytime-valid log-evidence threshold for promotion. The comparison
-    /// spends the declared error probability over all candidate attempts and
-    /// corrects for the full/ablated and incumbent/Poisson comparisons.
-    pub promotion_log_evidence_threshold: f64,
-    pub with_reference_market_log_likelihood: f64,
-    pub without_reference_market_log_likelihood: f64,
-    pub poisson_parameters_sha256: String,
-    /// Frozen training-count baseline scored on the same observations.
-    pub poisson_parameters: Parameters,
-    /// Counts and exposure used to fit the frozen Poisson baseline.
-    pub poisson_training_events: Vec<u64>,
-    pub poisson_training_exposure: f64,
-    pub poisson_log_likelihood: f64,
+    pub count_calibration: CountCalibration,
+    pub log_likelihood: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,32 +183,6 @@ pub struct WarmupEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     holdout_count_calibration: Option<CountCalibration>,
     note: String,
-}
-
-fn sequential_log_evidence_threshold(
-    confidence: f64,
-    attempt: u64,
-    comparisons: f64,
-) -> Result<f64> {
-    if !confidence.is_finite()
-        || !(0.0..1.0).contains(&confidence)
-        || attempt == 0
-        || !comparisons.is_finite()
-        || comparisons < 1.0
-    {
-        return Err("invalid sequential evidence threshold inputs".into());
-    }
-    let attempt = attempt as f64;
-    let alpha = 1.0 - confidence;
-    // The attempt allocations telescope to alpha. Ville's inequality makes
-    // each frozen point-process likelihood ratio valid at any scoring time,
-    // and this threshold applies the union bound across the score comparisons.
-    let allocated_alpha = alpha / (attempt * (attempt + 1.0));
-    let threshold = (comparisons / allocated_alpha).ln();
-    if !threshold.is_finite() || threshold <= 0.0 {
-        return Err("sequential evidence threshold overflow".into());
-    }
-    Ok(threshold)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,8 +241,8 @@ mod evidence_tests {
 /// record accepted since it was fitted.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Scored<C = MarketCandidate> {
-    candidate: C,
+struct Scored {
+    candidate: MarketCandidate,
     score: ProspectiveScore,
 }
 
@@ -310,15 +257,6 @@ struct ProspectiveScore {
 }
 
 impl ProspectiveScore {
-    fn from_seed(filter: OnlineFilter, seed: &Self) -> Self {
-        Self {
-            filter,
-            ordinal: seed.ordinal,
-            last_sampled_trade_ns: seed.last_sampled_trade_ns,
-            failure: None,
-        }
-    }
-
     fn interrupt(&mut self, learned: Option<&mut Parameters>) {
         if self.failure.is_some() {
             return;
@@ -383,7 +321,7 @@ impl ProspectiveScore {
             None
         };
         let events = event.as_slice();
-        if let Some(parameters) = learned
+        if let Some(parameters) = learned.as_deref_mut()
             && let Err(reason) = self
                 .filter
                 .collect_learning_events(parameters, time, events)
@@ -391,8 +329,10 @@ impl ProspectiveScore {
             self.failure = Some(reason);
             return;
         }
+        // The current batch is still pending. Only completed earlier
+        // intervals can change the parameters used to score it.
         if let Err(reason) = self.filter.observe(
-            law,
+            learned.as_deref().unwrap_or(law),
             time,
             events,
             Some(&record.covariates),
@@ -402,28 +342,6 @@ impl ProspectiveScore {
         }
     }
 
-    fn log_likelihood(&self) -> f64 {
-        self.filter.stats.log_likelihood()
-    }
-}
-
-/// The Poisson comparison keeps only its frozen law alongside the score.
-#[derive(Serialize, Deserialize)]
-struct PoissonReference {
-    parameters: Parameters,
-}
-
-/// A fit waiting for the events that decide between it and the incumbent.
-#[derive(Serialize, Deserialize)]
-struct Challenge {
-    scored: Scored,
-    incumbent_reference: ProspectiveScore,
-    without_reference_market: Scored<PoissonReference>,
-    poisson_reference: Scored<PoissonReference>,
-    collected_start: u64,
-    scoring_origin_time: f64,
-    /// Training counts used to freeze the independent Poisson comparison.
-    poisson_training_events: Vec<u64>,
 }
 
 fn without_reference_market(mut parameters: Parameters) -> Parameters {
@@ -433,28 +351,6 @@ fn without_reference_market(mut parameters: Parameters) -> Parameters {
         }
     }
     parameters
-}
-
-fn poisson_reference_parameters(
-    mut poisson: Parameters,
-    events: &[u64],
-    exposure: f64,
-) -> Result<Parameters> {
-    if !exposure.is_finite()
-        || exposure <= 0.0
-        || events.len() != poisson.channels.len()
-        || events.contains(&0)
-    {
-        return Err("invalid Poisson training counts or exposure".into());
-    }
-    for coefficients in poisson.excitation.iter_mut().flatten() {
-        coefficients.fill(0.0);
-    }
-    for (channel, count) in poisson.channels.iter_mut().zip(events) {
-        channel.cap = 2.0 * (*count as f64 / exposure);
-        channel.weights.fill(0.0);
-    }
-    Ok(poisson)
 }
 
 /// Published law and qualification.
@@ -499,13 +395,11 @@ struct PublicState {
     /// `collected` when the last fit was started.
     fitted_at: u64,
     incumbent: Option<Incumbent>,
-    /// Frozen warmup law supplies predictable coordinates while parameters evolve.
+    /// The warmup law fixes the observation basis for the adaptive trainer.
     trainer: Option<(Scored, Parameters)>,
-    challenger: Option<Challenge>,
     fits_started: u64,
     fits_refused: u64,
-    promotions: u64,
-    rejections: u64,
+    parameter_publications: u64,
     last_refusal: Option<String>,
     last_decision: Option<String>,
 }
@@ -517,11 +411,9 @@ struct Recovery {
     wal_sequence: Option<u64>,
     window_records: usize,
     incumbent_parameters_sha256: Option<String>,
-    challenger_parameters_sha256: Option<String>,
 }
 
-/// The incumbent named by a durable public learner checkpoint. Candidate
-/// files can also contain challengers and are not promotion records.
+/// The market parameters named by a durable public learner checkpoint.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Committed<C = MarketCandidate> {
@@ -590,9 +482,7 @@ impl Committed {
                 || candidate.trained_through.sequence >= cut.sequence
                     && candidate.trained_through != *cut
                 || candidate.prospective.as_ref().is_some_and(|proof| {
-                    proof.scored_through.sequence <= candidate.trained_through.sequence
-                        || proof.scored_through.sequence > cut.sequence
-                        || (proof.scored_through.sequence == cut.sequence && proof.scored_through != *cut)
+                    proof.scored_through != candidate.trained_through
                 })
             {
                 return Err("public release disagrees with its checkpoint or candidate identity".into());
@@ -647,14 +537,11 @@ struct Status<'a> {
     fit_running: bool,
     fits_started: u64,
     fits_refused: u64,
-    promotions: u64,
-    rejections: u64,
+    parameter_publications: u64,
     last_refusal: &'a Option<String>,
     last_decision: &'a Option<String>,
     candidate: Option<&'a MarketCandidate>,
     trainer_online: Option<&'a mm_core::joint::online::OnlineStats>,
-    challenger: Option<&'a MarketCandidate>,
-    challenger_online: Option<&'a mm_core::joint::online::OnlineStats>,
     /// None of this is an order outcome or an economic qualification.
     economic_qualification: &'static str,
 }
@@ -689,12 +576,6 @@ impl PublicState {
                 return Err(reason.clone());
             }
         }
-        if let Some(challenge) = &mut self.challenger {
-            challenge.scored.score.interrupt(None);
-            challenge.incumbent_reference.interrupt(None);
-            challenge.without_reference_market.score.interrupt(None);
-            challenge.poisson_reference.score.interrupt(None);
-        }
         Ok(())
     }
 
@@ -709,12 +590,6 @@ impl PublicState {
                     .iter()
                     .map(|(trainer, _)| (&trainer.candidate, Some(&trainer.score.filter))),
             )
-            .chain(self.challenger.iter().map(|challenge| {
-                (
-                    &challenge.scored.candidate,
-                    Some(&challenge.scored.score.filter),
-                )
-            }))
     }
 
     fn candidate_lineage_digest(&self) -> Result<Option<String>> {
@@ -788,40 +663,6 @@ impl PublicState {
                 if let Some(reason) = &trainer.score.failure {
                     return Err(reason.clone());
                 }
-            }
-            if let Some(challenge) = self.challenger.as_mut() {
-                let incumbent = self
-                    .incumbent
-                    .as_ref()
-                    .ok_or("public challenger lacks an incumbent")?;
-                challenge.scored.score.observe(
-                    &challenge.scored.candidate.parameters,
-                    &event,
-                    ordinal,
-                    batch.record_sequence,
-                    None,
-                );
-                challenge.incumbent_reference.observe(
-                    &incumbent.candidate.parameters,
-                    &event,
-                    ordinal,
-                    batch.record_sequence,
-                    None,
-                );
-                challenge.without_reference_market.score.observe(
-                    &challenge.without_reference_market.candidate.parameters,
-                    &event,
-                    ordinal,
-                    batch.record_sequence,
-                    None,
-                );
-                challenge.poisson_reference.score.observe(
-                    &challenge.poisson_reference.candidate.parameters,
-                    &event,
-                    ordinal,
-                    batch.record_sequence,
-                    None,
-                );
             }
             if warming_up {
                 let run = self
@@ -1164,114 +1005,19 @@ impl PublicState {
                         return Err("invalid online public candidate training evidence".into());
                     }
                 }
-                if let Some(evidence) = &candidate.prospective {
-                    if mm_core::journal::parse_hex(&evidence.scored_through.chain_hash).is_none() {
-                        return Err("invalid prospective evidence WAL hash".into());
-                    }
-                    evidence.reference_parameters.validate(0.0, 10000)?;
-                    evidence.poisson_parameters.validate(0.0, 10000)?;
-                    let expected_poisson = poisson_reference_parameters(
-                        candidate.parameters.clone(),
-                        &evidence.poisson_training_events,
-                        evidence.poisson_training_exposure,
-                    )?;
-                    if evidence.reference_parameters_sha256
-                        != mm_core::joint::controller::fingerprint(&evidence.reference_parameters)?
-                        || evidence.poisson_parameters_sha256
-                            != mm_core::joint::controller::fingerprint(
-                                &evidence.poisson_parameters,
-                            )?
-                        || evidence.poisson_parameters_sha256
-                            != mm_core::joint::controller::fingerprint(&expected_poisson)?
-                        || !matches!(&candidate.evidence, CandidateEvidence::Online(OnlineEvidence { exposure_seconds, .. }) if *exposure_seconds == evidence.poisson_training_exposure)
-                        || evidence.scored_through.sequence > *sequence
-                        || (evidence.scored_through.sequence == *sequence
-                            && evidence.scored_through.chain_hash
-                                != mm_core::journal::hex(position_hash))
-                        || evidence.scored_through.sequence <= candidate.trained_through.sequence
-                        || evidence.last_observation_sequence > evidence.scored_through.sequence
-                        || evidence.last_observation_sequence <= candidate.trained_through.sequence
-                        || !evidence.scoring_origin_time.is_finite()
-                        || evidence.records == 0
-                        || evidence.events == 0
+                if let Some(evidence) = &candidate.prospective
+                    && (evidence.scored_through != candidate.trained_through
+                        || !evidence.log_likelihood.is_finite()
                         || !evidence.exposure_seconds.is_finite()
                         || evidence.exposure_seconds <= 0.0
-                        || evidence.rescaled_samples > evidence.events
-                        || !match &evidence.count_calibration {
-                            Some(counts) => usize::try_from(evidence.events).is_ok_and(|events| {
-                                counts_match(counts, candidate.parameters.channels.len(), events)
-                            }),
-                            None => evidence.rescaled_mean.is_some_and(|(mean, error)| {
-                                evidence.rescaled_samples >= 2 && rescaled_mean_calibrated(mean, error)
-                            }),
-                        }
-                        || !evidence.candidate_log_likelihood.is_finite()
-                        || !evidence.reference_log_likelihood.is_finite()
-                        || !evidence.promotion_log_evidence_threshold.is_finite()
-                        || evidence.promotion_log_evidence_threshold <= 0.0
-                        || !evidence.with_reference_market_log_likelihood.is_finite()
-                        || evidence.candidate_log_likelihood != evidence.with_reference_market_log_likelihood.max(evidence.without_reference_market_log_likelihood)
-                        || !evidence.without_reference_market_log_likelihood.is_finite()
-                        || (candidate.parameters.channels.iter().any(|c| c.weights[2] != 0.0)
-                            && evidence.candidate_log_likelihood <= evidence.without_reference_market_log_likelihood)
-                        || evidence.candidate_log_likelihood < evidence.without_reference_market_log_likelihood
-                        || [evidence.reference_log_likelihood, evidence.poisson_log_likelihood]
-                            .into_iter()
-                            .any(|baseline| {
-                                let gain = evidence.candidate_log_likelihood - baseline;
-                                !gain.is_finite() || gain < evidence.promotion_log_evidence_threshold
-                            })
-                    {
-                        return Err("invalid prospective public candidate evidence".into());
-                    }
+                        || !usize::try_from(evidence.events).is_ok_and(|events|
+                            counts_match(&evidence.count_calibration, candidate.parameters.channels.len(), events)))
+                {
+                    return Err("invalid adaptive public scoring evidence".into());
                 }
                 if let Some(filter) = filter {
                     filter.validate_checkpoint(&candidate.parameters, ONLINE_CLOCK, *sequence)?;
                 }
-            }
-            if let Some(challenge) = &current.challenger {
-                let incumbent = current
-                    .incumbent
-                    .as_ref()
-                    .ok_or("public challenger lacks an incumbent")?;
-                let candidate = &challenge.scored.candidate;
-                let CandidateEvidence::Online(OnlineEvidence {
-                    exposure_seconds, ..
-                }) = &candidate.evidence
-                else {
-                    return Err("public challenger lacks online training evidence".into());
-                };
-                let poisson = &challenge.poisson_reference.candidate;
-                poisson.parameters.validate(0.0, 10000)?;
-                let expected_poisson = poisson_reference_parameters(
-                    candidate.parameters.clone(),
-                    &challenge.poisson_training_events,
-                    *exposure_seconds,
-                )?;
-                if challenge.collected_start > current.collected
-                    || !challenge.scoring_origin_time.is_finite()
-                    || mm_core::joint::controller::fingerprint(&poisson.parameters)?
-                        != mm_core::joint::controller::fingerprint(&expected_poisson)?
-                {
-                    return Err("public challenger comparison identity or cut mismatch".into());
-                }
-                challenge.incumbent_reference.filter.validate_checkpoint(
-                    &incumbent.candidate.parameters,
-                    ONLINE_CLOCK,
-                    *sequence,
-                )?;
-                let ablated = &challenge.without_reference_market;
-                if fingerprint(&ablated.candidate.parameters)?
-                    != fingerprint(&without_reference_market(candidate.parameters.clone()))?
-                {
-                    return Err("public challenger reference market ablation identity mismatch".into());
-                }
-                ablated.score.filter.validate_checkpoint(&ablated.candidate.parameters, ONLINE_CLOCK, *sequence)?;
-                challenge
-                    .poisson_reference
-                    .score
-                    .filter
-                    .validate_checkpoint(&poisson.parameters, ONLINE_CLOCK, *sequence)?;
             }
             if let Some((seed, learned)) = &current.trainer {
                 learned.validate(0.0, 10000)?;
@@ -1294,7 +1040,6 @@ impl PublicState {
             }
         } else if current.incumbent.is_some()
             || current.trainer.is_some()
-            || current.challenger.is_some()
             || current.candidate_lineage_sha256.is_some()
         {
             return Err("public learner checkpoint lacks WAL cut".into());
@@ -1307,10 +1052,6 @@ impl PublicState {
                 .incumbent
                 .as_ref()
                 .map(|s| s.candidate.parameters_sha256.clone()),
-            challenger_parameters_sha256: current
-                .challenger
-                .as_ref()
-                .map(|c| c.scored.candidate.parameters_sha256.clone()),
         };
         Ok((current, recovery))
     }
@@ -1343,7 +1084,6 @@ impl PublicState {
         let state = self.position.as_ref().map(|(_, _, state)| state.as_ref());
         let floor = self.incumbent.iter().map(|item| &item.candidate)
             .filter(|candidate| !state.is_some_and(|state| candidate.cuts_received_by(state)))
-            .chain(self.challenger.iter().map(|item| &item.scored.candidate))
             .map(|candidate| candidate.trained_through.sequence)
             .min();
         let bookmark = self
@@ -1417,8 +1157,7 @@ impl PublicState {
                 fit_running,
                 fits_started: self.fits_started,
                 fits_refused: self.fits_refused,
-                promotions: self.promotions,
-                rejections: self.rejections,
+                parameter_publications: self.parameter_publications,
                 last_refusal: &self.last_refusal,
                 last_decision: &self.last_decision,
                 candidate: self
@@ -1429,11 +1168,6 @@ impl PublicState {
                     .trainer
                     .as_ref()
                     .map(|(trainer, _)| &trainer.score.filter.stats),
-                challenger: self.challenger.as_ref().map(|c| &c.scored.candidate),
-                challenger_online: self
-                    .challenger
-                    .as_ref()
-                    .map(|c| &c.scored.score.filter.stats),
                 economic_qualification: "none: public market dynamics only; no own fill, queue, exit or wealth is identified here",
             },
         )
@@ -1645,26 +1379,6 @@ fn counts_match(calibration: &CountCalibration, channels: usize, events: usize) 
         }) == Some(events)
 }
 
-fn prospective_score_is_calibrated(score: &ProspectiveScore, channels: usize) -> bool {
-    let events = score
-        .filter
-        .stats
-        .channels
-        .iter()
-        .map(|channel| channel.events)
-        .sum::<u64>();
-    match &score.filter.stats.count_calibration {
-        Some(counts) => usize::try_from(events)
-            .is_ok_and(|events| counts_match(counts, channels, events)),
-        None => score
-            .filter
-            .stats
-            .rescaling
-            .mean_and_standard_error()
-            .is_some_and(|(mean, error)| rescaled_mean_calibrated(mean, error)),
-    }
-}
-
 fn fit(
     policy: &PublicLearning,
     contract: &str,
@@ -1804,15 +1518,6 @@ fn restore_checkpoint(
             sequence: *sequence, chain_hash: mm_core::journal::hex(hash),
         }),
     )?;
-    if let Some(incumbent) = &restored.0.incumbent
-        && matches!(
-            incumbent.candidate.evidence,
-            CandidateEvidence::Online(_)
-        )
-        && incumbent.candidate.prospective.is_none()
-    {
-        return Err("online incumbent lacks prospective scoring evidence".into());
-    }
     Ok(restored)
 }
 
@@ -1899,7 +1604,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     current.runs = Default::default();
                     current.held = 0;
                     current.aggressors = [0; 2];
-                    current.promotions += 1;
+                    current.parameter_publications += 1;
                     current.last_refusal = None;
                 }
                 Err(reason) => {
@@ -1939,196 +1644,11 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 changed = true;
             }
         }
-        // Candidate and reference laws are frozen before prospective scoring.
-        // Promote or reject only when a time-uniform likelihood-ratio bound
-        // crosses its attempt-allocated threshold. Ambiguous evidence keeps
-        // the challenger pending without a fixed record-count cutoff.
-        if let Some(challenge) = current.challenger.take() {
-            let incumbent = &current
-                .incumbent
-                .as_ref()
-                .ok_or("public challenger lacks an incumbent")?
-                .candidate;
-            let incumbent_gain = challenge.incumbent_reference.log_likelihood();
-            let full_gain = challenge.scored.score.log_likelihood();
-            let ablated_gain = challenge.without_reference_market.score.log_likelihood();
-            let poisson_gain = challenge.poisson_reference.score.log_likelihood();
-            let challenger_attempt = current.promotions.checked_add(current.rejections)
-                .ok_or("public challenger attempt counter overflow")?.max(1);
-            let promotion_log_evidence_threshold = sequential_log_evidence_threshold(
-                policy.statistical_confidence,
-                challenger_attempt,
-                8.0,
-            )?;
-            let finite_scores = [incumbent_gain, full_gain, ablated_gain, poisson_gain]
-                .into_iter().all(f64::is_finite);
-            let promotes_full = finite_scores
-                && full_gain - incumbent_gain >= promotion_log_evidence_threshold
-                && full_gain - poisson_gain >= promotion_log_evidence_threshold;
-            let promotes_ablated = finite_scores
-                && ablated_gain - incumbent_gain >= promotion_log_evidence_threshold
-                && ablated_gain - poisson_gain >= promotion_log_evidence_threshold;
-            let rejects_against_incumbent = finite_scores
-                && incumbent_gain - full_gain >= promotion_log_evidence_threshold
-                && incumbent_gain - ablated_gain >= promotion_log_evidence_threshold;
-            let rejects_against_poisson = finite_scores
-                && poisson_gain - full_gain >= promotion_log_evidence_threshold
-                && poisson_gain - ablated_gain >= promotion_log_evidence_threshold;
-            let irrecoverable = challenge.scored.score.failure.is_some()
-                || challenge.incumbent_reference.failure.is_some()
-                || challenge.without_reference_market.score.failure.is_some()
-                || challenge.poisson_reference.score.failure.is_some()
-                || challenge.scored.score.filter.stats.unsupported_events > 0
-                || challenge.incumbent_reference.filter.stats.unsupported_events > 0
-                || challenge.without_reference_market.score.filter.stats.unsupported_events > 0
-                || challenge.poisson_reference.score.filter.stats.unsupported_events > 0;
-            let full_is_calibrated = prospective_score_is_calibrated(
-                &challenge.scored.score,
-                challenge.scored.candidate.parameters.channels.len(),
-            );
-            let ablated_is_calibrated = prospective_score_is_calibrated(
-                &challenge.without_reference_market.score,
-                challenge.scored.candidate.parameters.channels.len(),
-            );
-            let use_reference = promotes_full && full_is_calibrated
-                && (!promotes_ablated || !ablated_is_calibrated || full_gain >= ablated_gain);
-            let selected = if use_reference {
-                &challenge.scored.score
-            } else {
-                &challenge.without_reference_market.score
-            };
-            let promotion_ready = (promotes_full && full_is_calibrated)
-                || (promotes_ablated && ablated_is_calibrated);
-            let rejection_ready = rejects_against_incumbent || rejects_against_poisson || irrecoverable;
-            if !promotion_ready && !rejection_ready {
-                current.challenger = Some(challenge);
-            } else {
-                let reference = &challenge.incumbent_reference;
-                let ablated = &challenge.without_reference_market.score;
-                let challenger_gain = selected.log_likelihood();
-                let poisson = &challenge.poisson_reference.score;
-                let scored_events: u64 = challenge
-                    .scored
-                    .score
-                    .filter
-                    .stats
-                    .channels
-                    .iter()
-                    .map(|c| c.events)
-                    .sum();
-                let candidate_stats = &selected.filter.stats;
-                let comparable = |filter: &OnlineFilter, failed: bool| {
-                    let stats = &filter.stats;
-                    !failed
-                        && stats.unsupported_events == 0
-                        && stats.watermark == candidate_stats.watermark
-                        && stats.exposure_seconds == candidate_stats.exposure_seconds
-                        && stats.channels.len() == candidate_stats.channels.len()
-                        && stats
-                            .channels
-                            .iter()
-                            .zip(&candidate_stats.channels)
-                            .all(|(left, right)| left.events == right.events)
-                        && stats.covered_intervals == candidate_stats.covered_intervals
-                        && stats.reordered == candidate_stats.reordered
-                        && stats.rescaling.samples == candidate_stats.rescaling.samples
-                        && stats.count_calibration.as_ref().map(|counts| (counts.batches, counts.empty_batches))
-                            == candidate_stats.count_calibration.as_ref().map(|counts| (counts.batches, counts.empty_batches))
-                };
-                let rescaling = candidate_stats.rescaling.mean_and_standard_error();
-                let calibrated = match &candidate_stats.count_calibration {
-                    Some(counts) => usize::try_from(scored_events).is_ok_and(|events| {
-                        counts_match(counts, candidate_stats.channels.len(), events)
-                    }),
-                    None => rescaling.is_some_and(|(mean, error)| rescaled_mean_calibrated(mean, error)),
-                };
-                let usable = challenge.scored.score.failure.is_none()
-                    && comparable(&challenge.scored.score.filter, challenge.scored.score.failure.is_some())
-                    && comparable(&reference.filter, reference.failure.is_some())
-                    && comparable(&poisson.filter, poisson.failure.is_some())
-                    && comparable(&ablated.filter, ablated.failure.is_some())
-                    && calibrated
-                    && candidate_stats.exposure_seconds > 0.0
-                    && candidate_stats.unsupported_events == 0
-                    && scored_events > 0
-                    && [poisson_gain, incumbent_gain, challenger_gain, ablated_gain]
-                        .into_iter()
-                        .all(f64::is_finite);
-                let batches = candidate_stats.count_calibration.as_ref().map(|counts| counts.batches);
-                let verdict = format!(
-                    "challenger {} against candidate {} on {} later scored events ({} unsupported): log-likelihood {challenger_gain:.3} against incumbent {incumbent_gain:.3} and Poisson {poisson_gain:.3}, full model {full_gain:.3}, reference market coefficient zeroed {ablated_gain:.3}, count batches {batches:?}, calibrated {calibrated}",
-                    challenge.scored.candidate.parameters_sha256,
-                    incumbent.parameters_sha256,
-                    scored_events,
-                    challenge.scored.score.filter.stats.unsupported_events,
-                );
-                if usable && (promotes_full || promotes_ablated)
-                    && challenger_gain - incumbent_gain >= promotion_log_evidence_threshold
-                    && challenger_gain - poisson_gain >= promotion_log_evidence_threshold
-                {
-                    let (sequence, hash, _) = current
-                        .position
-                        .as_ref()
-                        .ok_or("scored candidate has no WAL cut")?;
-                    let mut scored = challenge.scored;
-                    if !use_reference {
-                        scored.candidate.parameters = challenge.without_reference_market.candidate.parameters;
-                        scored.candidate.parameters_sha256 = fingerprint(&scored.candidate.parameters)?;
-                        scored.score = challenge.without_reference_market.score;
-                    }
-                    let CandidateEvidence::Online(OnlineEvidence {
-                        exposure_seconds, ..
-                    }) = &scored.candidate.evidence
-                    else {
-                        return Err("public challenger lacks online training evidence".into());
-                    };
-                    scored.candidate.prospective = Some(ProspectiveEvidence {
-                        reference_parameters_sha256: incumbent.parameters_sha256.clone(),
-                        reference_parameters: incumbent.parameters.clone(),
-                        scored_through: CoreWatermark {
-                            sequence: *sequence,
-                            chain_hash: mm_core::journal::hex(hash),
-                        },
-                        last_observation_sequence: scored.score.filter.stats.watermark,
-                        scoring_origin_time: challenge.scoring_origin_time,
-                        records: current.collected - challenge.collected_start,
-                        events: scored_events,
-                        exposure_seconds: scored.score.filter.stats.exposure_seconds,
-                        rescaled_mean: rescaling,
-                        rescaled_samples: scored.score.filter.stats.rescaling.samples,
-                        count_calibration: scored.score.filter.stats.count_calibration.clone(),
-                        candidate_log_likelihood: challenger_gain,
-                        reference_log_likelihood: incumbent_gain,
-                        promotion_log_evidence_threshold,
-                        with_reference_market_log_likelihood: full_gain,
-                        without_reference_market_log_likelihood: ablated_gain,
-                        poisson_parameters_sha256: poisson.filter.stats.parameters_sha256.clone(),
-                        poisson_parameters: challenge.poisson_reference.candidate.parameters,
-                        poisson_training_events: challenge.poisson_training_events,
-                        poisson_training_exposure: *exposure_seconds,
-                        poisson_log_likelihood: poisson_gain,
-                    });
-                    // advance authenticated the scoring suffix before applying
-                    // it. Restored branches were verified before consuming new facts.
-                    current.incumbent = Some(Incumbent {
-                        candidate: scored.candidate,
-                    });
-                    current.promotions += 1;
-                    current.last_decision = Some(format!("replaced: {verdict}"));
-                } else {
-                    current.rejections += 1;
-                    current.last_decision = Some(format!("kept the candidate: {verdict}"));
-                }
-                changed = true;
-                decided = true;
-            }
-        }
         // The same necessary condition as the lifecycle: the physical fit
         // returns no law with fewer events than this.
         let [buys, sells] = current.aggressors;
         if current.incumbent.is_none()
             && running.is_none()
-            && current.challenger.is_none()
             && current.collected >= current.fitted_at.saturating_add(policy.minimum_records)
             && buys >= 2
             && sells >= 2
@@ -2179,75 +1699,53 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             // again from an earlier window.
             decided = true;
         }
-        if current.challenger.is_none()
-            && current.collected >= current.fitted_at.saturating_add(policy.minimum_records)
+        if current.collected >= current.fitted_at.saturating_add(policy.minimum_records)
             && let (Some(incumbent), Some((seed, learned)), Some((sequence, hash, _))) =
                 (&current.incumbent, &current.trainer, &current.position)
-            && let Some(memory) = &seed.score.filter.stats.memory
             && let Some(estimator) = &seed.score.filter.stats.estimator
-            && let Some((poisson_training_events, poisson_training_exposure)) =
-                seed.score.filter.completed_learning_sample()
+            && let Some(exposure_seconds) = seed.score.filter.completed_learning_exposure()
         {
-            let identity = mm_core::joint::controller::fingerprint(learned)?;
-            if identity != incumbent.candidate.parameters_sha256 {
+            let stats = &seed.score.filter.stats;
+            let identity = fingerprint(learned)?;
+            let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(hash) };
+            let events = stats.channels.iter().map(|channel| channel.events).sum::<u64>();
+            let prospective = stats.count_calibration.as_ref().filter(|counts| {
+                usize::try_from(events).is_ok_and(|events| counts_match(counts, learned.channels.len(), events))
+                    && events > 0 && stats.exposure_seconds > 0.0 && stats.exposure_seconds.is_finite()
+                    && stats.log_likelihood().is_finite()
+            }).map(|counts| ProspectiveEvidence {
+                scored_through: cut.clone(),
+                events,
+                exposure_seconds: stats.exposure_seconds,
+                count_calibration: counts.clone(),
+                log_likelihood: stats.log_likelihood(),
+            });
+            if identity != incumbent.candidate.parameters_sha256
+                || prospective.is_some() != incumbent.candidate.prospective.is_some()
+            {
+                learned.validate(0.0, 10000)?;
                 let candidate = MarketCandidate {
-                    version: seed.candidate.version,
+                    version: CANDIDATE_VERSION,
                     instrument: seed.candidate.instrument.clone(),
                     learner_contract: seed.candidate.learner_contract.clone(),
                     time_origin_ns: seed.candidate.time_origin_ns,
                     parameters: learned.clone(),
                     parameters_sha256: identity,
-                    trained_through: CoreWatermark {
-                        sequence: *sequence,
-                        chain_hash: mm_core::journal::hex(hash),
-                    },
-                    training_position: current
-                        .wal_position
-                        .ok_or("public challenger cut has no WAL bookmark")?,
+                    trained_through: cut,
+                    training_position: current.wal_position.ok_or("public update has no WAL bookmark")?,
                     evidence: CandidateEvidence::Online(OnlineEvidence {
                         seed_parameters_sha256: seed.candidate.parameters_sha256.clone(),
                         seed_parameters: seed.candidate.parameters.clone(),
                         seed_cut: seed.candidate.trained_through.clone(),
                         seed_position: seed.candidate.training_position,
                         updates: estimator.updates,
-                        exposure_seconds: poisson_training_exposure,
+                        exposure_seconds,
                     }),
-                    prospective: None,
+                    prospective,
                 };
-                // Freeze the training-count Poisson baseline before any scoring record.
-                let poisson = poisson_reference_parameters(
-                    candidate.parameters.clone(),
-                    &poisson_training_events,
-                    poisson_training_exposure,
-                )?;
-                let filter = &seed.score.filter;
-                let poisson_filter = filter.prospective_from(&poisson, ONLINE_CLOCK)?;
-                let incumbent_filter =
-                    filter.prospective_from(&incumbent.candidate.parameters, ONLINE_CLOCK)?;
-                let challenger_filter =
-                    filter.prospective_from(&candidate.parameters, ONLINE_CLOCK)?;
-                let ablated = without_reference_market(candidate.parameters.clone());
-                let ablated_filter = filter.prospective_from(&ablated, ONLINE_CLOCK)?;
-                current.challenger = Some(Challenge {
-                    poisson_training_events,
-                    without_reference_market: Scored {
-                        candidate: PoissonReference { parameters: ablated },
-                        score: ProspectiveScore::from_seed(ablated_filter, &seed.score),
-                    },
-                    poisson_reference: Scored {
-                        candidate: PoissonReference {
-                            parameters: poisson,
-                        },
-                        score: ProspectiveScore::from_seed(poisson_filter, &seed.score),
-                    },
-                    incumbent_reference: ProspectiveScore::from_seed(incumbent_filter, &seed.score),
-                    collected_start: current.collected,
-                    scoring_origin_time: memory.time,
-                    scored: Scored {
-                        candidate,
-                        score: ProspectiveScore::from_seed(challenger_filter, &seed.score),
-                    },
-                });
+                current.last_decision = Some(format!("published adaptive law {}", candidate.parameters_sha256));
+                current.incumbent = Some(Incumbent { candidate });
+                current.parameter_publications += 1;
                 decided = true;
             }
             current.fitted_at = current.collected;

@@ -2,6 +2,7 @@
 use super::*;
 use mm_core::control::{
     reward::ValueVector,
+    snapshot::HorizonFundingEvidence,
     terminal::{
         TerminalExitOutcome, TerminalExitRow, TerminalExitScope, TerminalExitValuation,
         TerminalRemainder,
@@ -16,12 +17,14 @@ pub(super) struct ExitLearning {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExitEpisode {
     started_ns: u64,
     ended_ns: u64,
     position: i64,
     confirmed_opening: Option<bool>,
-    market: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    market_scope_sha256: Option<String>,
     exit_policy: Option<String>,
     rule_version: Option<u64>,
     depth: Option<mm_core::engine::TerminalDisposalDepth>,
@@ -34,6 +37,9 @@ struct ExitEpisode {
 impl ExitLearning {
     pub(super) fn observe(&mut self, before: &State, after: &State, event: &Event) {
         use mm_core::joint::control::Action;
+        let window_start = after.config.mandate.operating.as_ref()
+            .map_or(0, |mandate| evidence_window_start(after.clock_ns, mandate));
+        prune_evidence_window(&mut self.recent, &mut self.evicted_at_ns, window_start, |row| row.started_ns);
         let attempt = match event {
             Event::Attempt { command_id, .. } => {
                 after.commands.get(command_id).map(|i| &i.command.action)
@@ -61,10 +67,8 @@ impl ExitLearning {
                 ended_ns: after.clock_ns,
                 position: before.ledger.position,
                 confirmed_opening: Some(before.position_confirmed),
-                market: before
-                    .model
-                    .as_ref()
-                    .map(|m| m.market.parameters_sha256.clone()),
+                market_scope_sha256: before.model.as_deref()
+                    .and_then(|model| trajectory_market_scope(model).ok()),
                 exit_policy: before.config.mandate.exit_policy.clone(),
                 rule_version: Some(before.config.contract.identity.rules_version),
                 opening_wealth: TerminalDisposalObservation::observed_wealth(
@@ -94,8 +98,7 @@ impl ExitLearning {
                 let (next, _, _) = after.current_inventory_funding(model, after.clock_ns).ok()?;
                 Some(prior.next_funding_ms == next.next_funding_ms && after.clock_ns < first_possible)
             }).unwrap_or(false)
-            || before.model.as_ref().map(|m| &m.market.parameters_sha256)
-                != after.model.as_ref().map(|m| &m.market.parameters_sha256)
+            || trajectory_market_changed(before, after)
             || after.clock_ns < before.clock_ns
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || attempt.is_some_and(|a| !matches!(a, Action::Reduce { .. }))
@@ -185,10 +188,8 @@ impl ExitLearning {
                 .ok()?;
             Some(value)
         })();
-        if self.recent.len() >= 8192 {
-            self.evicted_at_ns = self.recent.pop_front().map(|s| s.started_ns);
-        }
-        self.recent.push_back(sample);
+        let started_ns = sample.started_ns;
+        retain_evidence(&mut self.recent, &mut self.evicted_at_ns, sample, started_ns, window_start);
     }
 
     pub(super) fn rows(
@@ -196,14 +197,12 @@ impl ExitLearning {
         state: &State,
         model: &Model,
         through: &Watermark,
-        end: u64,
+        funding: &HorizonFundingEvidence,
         mandate: &OperatingAuthorization,
     ) -> Result<(TerminalExitScope, Vec<TerminalExitRow>)> {
         let (lattice, _) = state.funded_continuation_domain(state.clock_ns, model.support.maximum_inventory_lots)?;
         let opening_mark = state.official_mark_support_money_per_lot(model)?;
-        let start = state
-            .clock_ns
-            .saturating_sub((mandate.evidence_window_seconds * 1e9) as u64);
+        let start = evidence_window_start(state.clock_ns, mandate);
         if self.evicted_at_ns.is_some_and(|ns| ns >= start) {
             return Err("exit evidence window truncated".into());
         }
@@ -212,6 +211,8 @@ impl ExitLearning {
             .mandate
             .disposal_cutoff_ns
             .ok_or("missing authorized exit cutoff")?;
+        let end = funding.operating_end_ns;
+        let covers_nonflat_disposal = funding.covers_funding_free_disposal(cutoff);
         let count = self.recent.len().checked_add(1).ok_or("exit observation count overflow")?;
         let bytes = count
             .checked_mul(
@@ -219,10 +220,11 @@ impl ExitLearning {
             )
             .ok_or("exit valuation allocation overflow")?;
         super::super::resource_pressure::check_solver_memory(bytes)?;
+        let market_scope_sha256 = trajectory_market_scope(model)?;
         let comparable = |sample: &ExitEpisode| {
             sample.started_ns >= start && sample.exit_policy == state.config.mandate.exit_policy
                 && sample.rule_version == Some(state.config.contract.identity.rules_version)
-                && sample.market.as_ref() == Some(&model.market.parameters_sha256)
+                && sample.market_scope_sha256.as_ref() == Some(&market_scope_sha256)
         };
         if self.open.iter().chain(&self.recent).filter(|p| comparable(p))
             .any(|p| p.confirmed_opening != Some(true)) {
@@ -240,7 +242,8 @@ impl ExitLearning {
         let mut sizes = by_position.keys().filter_map(|position| {
             let unit = state.config.contract.units().lot;
             (unit > 0 && position % unit == 0).then(|| position / unit)
-        }).filter(|lots| lattice.contains(lots)).collect::<std::collections::BTreeSet<_>>();
+        }).filter(|lots| covers_nonflat_disposal && lattice.contains(lots))
+            .collect::<std::collections::BTreeSet<_>>();
         sizes.insert(0);
         for lots in sizes {
             let zero = Interval::point(0.0);

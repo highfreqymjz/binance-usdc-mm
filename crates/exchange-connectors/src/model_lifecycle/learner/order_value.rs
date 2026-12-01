@@ -5,7 +5,8 @@ use mm_core::control::{
     reward::ValueVector,
     snapshot::{
         ClearanceScope, ContinuationLotBounds, HorizonFundingEvidence, OrderContinuationEvidence,
-        RestingOrderBounds,
+        RestingOrderBounds, RestingPortfolioBounds, RestingPortfolioOrderBounds,
+        RestingPortfolioSubsetBounds,
     },
     terminal::TerminalExitRow,
 };
@@ -19,21 +20,26 @@ pub(super) struct OrderLearning {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Clearance {
     origin_sequence: Option<u64>,
     opening_bid_ticks: Option<i64>,
     started_ns: u64,
     end_ns: u64,
-    market: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    market_scope_sha256: Option<String>,
     rule_version: u64,
     command_scope: Option<(CommandOperation, CommandGeometry, [u8; 32])>,
     authorization: Option<String>,
     gross_order_atoms: i64,
     opening_position_atoms: Option<i64>,
+    final_position_atoms: Option<i64>,
     opening_wealth_18: Option<i128>,
     cash: Option<TerminalCashFlows>,
     resting: Option<RestingCut>,
     partial_resting: Option<RestingCut>,
+    joint_resting: Option<JointRestingCut>,
+    partial_joint_resting: Option<JointRestingCut>,
     net_execution_18: Option<i128>,
     realized_wealth_change_18: Option<i128>,
     managed_ids: Option<Vec<u64>>,
@@ -57,6 +63,81 @@ struct RestingCut {
     funding_at_start: i128,
     other_cash_at_start: i128,
     cleared_profit_18: Option<i128>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JointRestingOrderCut {
+    id: u64,
+    generation: u64,
+    side: i8,
+    price_ticks: i64,
+    total_lots: i64,
+    remaining_lots: i64,
+    queue: Interval,
+    age_ns: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JointRestingCut {
+    orders: Vec<JointRestingOrderCut>,
+    spread: i64,
+    position_lots: i64,
+    opening_wealth_18: i128,
+    funding_at_start: i128,
+    other_cash_at_start: i128,
+    cleared_profit_18: Option<i128>,
+}
+
+impl JointRestingCut {
+    fn capture(state: &State, cash: TerminalCashFlows, mark: &OfficialMark) -> Option<Self> {
+        if !state.position_confirmed || state.ledger.missing_fees() != 0
+            || state.pending_commands().next().is_some() || state.unsettled_terminal_reports().next().is_some()
+            || state.active_orders().count() == 0 || state.active_orders().count() != state.execution.orders.len() {
+            return None;
+        }
+        let touch = state.external_touch().ok()?;
+        let lot = state.config.contract.units().lot;
+        let position = state.ledger.position;
+        if lot <= 0 || position % lot != 0 { return None; }
+        let mut orders = Vec::new();
+        for (&id, order) in &state.execution.orders {
+            if !order.resting || order.command_pending || order.reduce_only { return None; }
+            let managed = state.orders.get(&id)?;
+            let queue = order.queue_ahead_lots?;
+            queue.validate().ok()?;
+            orders.push(JointRestingOrderCut {
+                id,
+                generation: managed.generation,
+                side: order.side,
+                price_ticks: order.price_ticks,
+                total_lots: order.remaining_lots.checked_add(order.filled_lots)?,
+                remaining_lots: order.remaining_lots,
+                queue,
+                age_ns: state.clock_ns.checked_sub(order.confirmed_resting_since_ns?)?,
+            });
+        }
+        // Keep the published coordinate order independent of exchange order IDs
+        // and generations, including portfolios with geometrically identical orders.
+        orders.sort_by_key(|order| (
+            order.side, order.price_ticks, order.total_lots, order.remaining_lots,
+            order.queue.lower.to_bits(), order.queue.upper.to_bits(), order.age_ns,
+        ));
+        Some(Self {
+            orders,
+            spread: touch.spread_ticks(),
+            position_lots: position / lot,
+            opening_wealth_18: TerminalDisposalObservation::observed_wealth(state, true, Some(mark))?,
+            funding_at_start: cash.funding_18,
+            other_cash_at_start: cash.other_trading_cash_18,
+            cleared_profit_18: None,
+        })
+    }
+
+    fn structural_profile(&self) -> Vec<(i8, i64, i64)> {
+        self.orders.iter().map(|order| (
+            order.side, order.price_ticks, order.total_lots,
+        )).collect()
+    }
 }
 
 impl RestingCut {
@@ -94,6 +175,9 @@ fn clearance_mark(state: &State) -> Option<&OfficialMark> {
 
 impl OrderLearning {
     pub(super) fn observe(&mut self, before: &State, after: &State, event: &Event, origin: Option<&AttemptOrigin>) {
+        let window_start = after.config.mandate.operating.as_ref()
+            .map_or(0, |mandate| evidence_window_start(after.clock_ns, mandate));
+        prune_evidence_window(&mut self.recent, &mut self.evicted_ns, window_start, |row| row.started_ns);
         let action = if let Event::Attempt { command_id, .. } = event {
             after.commands.get(command_id).map(|i| &i.command.action)
         } else {
@@ -115,10 +199,8 @@ impl OrderLearning {
                 origin_sequence: origin.map(|o| o.through.sequence),
                 started_ns: after.clock_ns,
                 end_ns: after.clock_ns,
-                market: before
-                    .model
-                    .as_ref()
-                    .map(|m| m.market.parameters_sha256.clone()),
+                market_scope_sha256: before.model.as_deref()
+                    .and_then(|model| trajectory_market_scope(model).ok()),
                 rule_version: before.config.contract.identity.rules_version,
                 command_scope: origin.and_then(|origin| {
                     let op = match origin.action {
@@ -133,11 +215,14 @@ impl OrderLearning {
                 authorization: fingerprint(&before.config.mandate).ok(),
                 gross_order_atoms: gross.unwrap_or(0),
                 opening_position_atoms: before.position_confirmed.then_some(before.ledger.position),
+                final_position_atoms: None,
                 opening_wealth_18: TerminalDisposalObservation::observed_wealth(
                     before, before.position_confirmed, marks.map(|(mark, _)| mark)),
                 cash: TerminalCashFlows::start(before),
                 resting: None,
                 partial_resting: None,
+                joint_resting: None,
+                partial_joint_resting: None,
                 net_execution_18: None,
                 realized_wealth_change_18: None,
                 managed_ids: Some(after.active_orders().map(|(&id, _)| id).collect()),
@@ -172,8 +257,7 @@ impl OrderLearning {
             || unexpected_trade
             || (!Arc::ptr_eq(&before.config, &after.config)
                 && fingerprint(&after.config.mandate).ok() != path.authorization)
-            || before.model.as_ref().map(|m| &m.market.parameters_sha256)
-                != after.model.as_ref().map(|m| &m.market.parameters_sha256)
+            || trajectory_market_changed(before, after)
             || after.clock_ns < before.clock_ns
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || after.config.contract.identity.rules_version != path.rule_version;
@@ -191,6 +275,22 @@ impl OrderLearning {
                 {
                     path.partial_resting = RestingCut::capture(after, cash, b);
                 }
+                if path.joint_resting.is_none() {
+                    path.joint_resting = JointRestingCut::capture(after, cash, b);
+                }
+                if path.partial_joint_resting.is_none()
+                    && path.joint_resting.as_ref().is_some_and(|cut| {
+                        let remaining = cut.orders.iter().try_fold(0i64, |total, order| {
+                            total.checked_add(order.remaining_lots)
+                        });
+                        let original = cut.orders.iter().try_fold(0i64, |total, order| {
+                            total.checked_add(order.total_lots)
+                        });
+                        remaining.zip(original).is_some_and(|(remaining, original)| remaining < original)
+                    })
+                {
+                    path.partial_joint_resting = JointRestingCut::capture(after, cash, b);
+                }
             }
         } else {
             path.censored = true;
@@ -204,6 +304,7 @@ impl OrderLearning {
         }
         if let Some(mut path) = self.open.take() {
             path.end_ns = after.clock_ns;
+            path.final_position_atoms = after.position_confirmed.then_some(after.ledger.position);
             let accounting = (|| {
                 let (_, mark) = marks?;
                 let flows = path.cash?;
@@ -222,6 +323,11 @@ impl OrderLearning {
                         .and_then(|v| v.checked_sub(flows.funding_18.checked_sub(resting.funding_at_start)?))
                         .and_then(|v| v.checked_sub(flows.other_trading_cash_18.checked_sub(resting.other_cash_at_start)?));
                 }
+                for resting in path.joint_resting.iter_mut().chain(&mut path.partial_joint_resting) {
+                    resting.cleared_profit_18 = wealth.checked_sub(resting.opening_wealth_18)
+                        .and_then(|v| v.checked_sub(flows.funding_18.checked_sub(resting.funding_at_start)?))
+                        .and_then(|v| v.checked_sub(flows.other_trading_cash_18.checked_sub(resting.other_cash_at_start)?));
+                }
                 Some((delta, net))
             })();
             if let Some((delta, net)) = accounting {
@@ -230,10 +336,8 @@ impl OrderLearning {
             } else {
                 path.censored = true;
             }
-            if self.recent.len() >= 8192 {
-                self.evicted_ns = self.recent.pop_front().map(|p| p.started_ns);
-            }
-            self.recent.push_back(path);
+            let started_ns = path.started_ns;
+            retain_evidence(&mut self.recent, &mut self.evicted_ns, path, started_ns, window_start);
         }
     }
 
@@ -248,7 +352,7 @@ impl OrderLearning {
         mandate: &OperatingAuthorization,
     ) -> Result<OrderContinuationEvidence> {
         let now = state.clock_ns;
-        let start = now.saturating_sub((mandate.evidence_window_seconds * 1e9) as u64);
+        let start = evidence_window_start(now, mandate);
         let proof = model
             .execution
             .qualification
@@ -261,8 +365,9 @@ impl OrderLearning {
         let mut maximum_requests = 0.0_f64;
         let mut variation = 0.0_f64;
         let authorization = fingerprint(&state.config.mandate)?;
+        let market_scope_sha256 = trajectory_market_scope(model)?;
         let matches = |path: &Clearance| {
-            path.market.as_ref() == Some(&model.market.parameters_sha256)
+            path.market_scope_sha256.as_ref() == Some(&market_scope_sha256)
                 && path.authorization.as_ref() == Some(&authorization)
                 && path.rule_version == contract.identity.rules_version
                 && path.started_ns >= start
@@ -558,6 +663,184 @@ impl OrderLearning {
                 per_second: ValueVector::zero(), before_end_jumps: ValueVector::zero(), disposal: value,
             });
         }
+        let mut joint_groups = BTreeMap::<
+            (i64, i64, Vec<(i8, i64, i64)>),
+            Vec<(&Clearance, &JointRestingCut)>,
+        >::new();
+        let mut ambiguous_joint_cuts = BTreeSet::new();
+        for path in &samples {
+            let mut seen = BTreeMap::new();
+            for cut in path.joint_resting.iter().chain(&path.partial_joint_resting) {
+                let key = (cut.position_lots, cut.spread, cut.structural_profile());
+                if let Some(previous) = seen.get(&key) {
+                    let same_domain = previous.orders.iter().zip(&cut.orders).all(|(left, right)| {
+                        left.remaining_lots == right.remaining_lots
+                            && left.queue == right.queue
+                            && left.age_ns == right.age_ns
+                    });
+                    if !same_domain {
+                        ambiguous_joint_cuts.insert(key);
+                    }
+                    continue;
+                }
+                seen.insert(key.clone(), cut);
+                joint_groups.entry(key).or_default().push((path, cut));
+            }
+        }
+        let joint_cells = joint_groups.len().max(1);
+        let describe = |source_index: usize, member_index: usize, profile: &[(i8, i64, i64)],
+            observations: &[(&Clearance, &JointRestingCut)]| -> Result<RestingPortfolioOrderBounds> {
+            let (side, price_ticks, total_lots) = *profile.get(member_index)
+                .ok_or("joint resting descriptor index is outside its profile")?;
+            let first = observations.first().and_then(|(_, cut)| cut.orders.get(member_index))
+                .ok_or("joint resting descriptor lacks direct observations")?;
+            let (mut queue, mut minimum_remaining, mut maximum_remaining) =
+                (first.queue, first.remaining_lots, first.remaining_lots);
+            let (mut minimum_age, mut maximum_age) = (first.age_ns, first.age_ns);
+            for (_, cut) in &observations[1..] {
+                let order = cut.orders.get(member_index).ok_or("joint portfolio observations have different geometry")?;
+                queue = queue.hull(order.queue)?;
+                minimum_remaining = minimum_remaining.min(order.remaining_lots);
+                maximum_remaining = maximum_remaining.max(order.remaining_lots);
+                minimum_age = minimum_age.min(order.age_ns);
+                maximum_age = maximum_age.max(order.age_ns);
+            }
+            Ok(RestingPortfolioOrderBounds {
+                source_order_index: u32::try_from(source_index).map_err(|_| "joint order index exceeds schema")?,
+                side, price_ticks, total_lots, minimum_remaining_lots: minimum_remaining,
+                maximum_remaining_lots: maximum_remaining, ahead_lots: queue,
+                minimum_resting_age_ns: minimum_age, maximum_resting_age_ns: maximum_age,
+            })
+        };
+        let direct_residual = |observations: &[(&Clearance, &JointRestingCut)], inventory_lots: i64|
+            -> Result<Option<ValueVector>> {
+            let paths = observations.iter().map(|(path, _)| *path).collect::<Vec<_>>();
+            let Some((duration, requests, mark_variation)) = clearance_upper(&paths, mandate.minimum_window_fills)
+                else { return Ok(None) };
+            if duration > maximum_duration || requests > maximum_requests || mark_variation > variation
+                || !clearance_cash_scored(&paths, mandate.minimum_window_fills) {
+                return Ok(None);
+            }
+            let labels = observations.iter().map(|(_, cut)| cut.cleared_profit_18).collect::<Vec<_>>();
+            let Some(mean) = forward_cash_mean(&labels, pre_funding_support, joint_cells, mandate.minimum_window_fills)?
+                else { return Ok(None) };
+            let mut terminal_at_end = None::<Interval>;
+            for (path, _) in observations {
+                let Some(position_atoms) = path.final_position_atoms.filter(|position| *position % units.lot == 0)
+                    else { return Ok(None) };
+                let final_lots = position_atoms / units.lot;
+                let Some(row) = rows.iter().find(|row| row.inventory_lots == final_lots)
+                    else { return Ok(None) };
+                let value = row.clearance_value_envelope(mark)?.profit;
+                terminal_at_end = Some(terminal_at_end.map_or(value, |prior| prior.hull(value)));
+            }
+            if !lattice.contains(&inventory_lots) { return Ok(None); }
+            let terminal_at_end = terminal_at_end.ok_or("joint path has no terminal labels")?;
+            let mut whole_path = bounds.disposal.clone();
+            whole_path.profit = mean.add(funding_span)?.add(terminal_at_end)?
+                .clamp(bounds.disposal.profit.lower, bounds.disposal.profit.upper)?;
+            Ok(Some(whole_path.sub(&reference)?))
+        };
+        let mut joint_resting_portfolios = Vec::new();
+        for ((inventory_lots, spread_ticks, profile), observations) in &joint_groups {
+            let Some(profile_total_lots) = profile.iter().try_fold(0i64, |total, (_, _, lots)| {
+                total.checked_add(i64::from(*lots))
+            }) else {
+                continue;
+            };
+            if ambiguous_joint_cuts.contains(&(*inventory_lots, *spread_ticks, profile.clone()))
+                || profile.len() < 2 || *spread_ticks != touch.spread_ticks()
+                || !lattice.contains(inventory_lots)
+                || profile_total_lots > capacity {
+                continue;
+            }
+            let quotes_supported = profile.iter().all(|&(side, price, lots)| {
+                CommandQuote::from_ticks(side, price, lots, &touch).ok()
+                    .and_then(|quote| depth_at(&quote)).is_some()
+            });
+            if !quotes_supported || direct_residual(observations, *inventory_lots)?.is_none() {
+                continue;
+            }
+            let mut orders = Vec::new();
+            for index in 0..profile.len() {
+                orders.push(describe(index, index, profile, observations)?);
+            }
+            let mut bid_lots = 0i64;
+            let mut ask_lots = 0i64;
+            for order in &orders {
+                if order.side > 0 {
+                    bid_lots = bid_lots.checked_add(order.maximum_remaining_lots)
+                        .ok_or("joint bid successor inventory overflow")?;
+                } else {
+                    ask_lots = ask_lots.checked_add(order.maximum_remaining_lots)
+                        .ok_or("joint ask successor inventory overflow")?;
+                }
+            }
+            let minimum_inventory = inventory_lots.checked_sub(ask_lots).ok_or("joint successor inventory overflow")?;
+            let maximum_inventory = inventory_lots.checked_add(bid_lots).ok_or("joint successor inventory overflow")?;
+            if minimum_inventory < *lattice.start() || maximum_inventory > *lattice.end() {
+                continue;
+            }
+            let subset_count = 1usize.checked_shl(profile.len() as u32)
+                .ok_or("joint successor subset count overflow")?;
+            let reachable_count = usize::try_from(i128::from(maximum_inventory) - i128::from(minimum_inventory) + 1)
+                .map_err(|_| "joint successor inventory domain exceeds address space")?;
+            let required_subsets = subset_count.checked_mul(reachable_count)
+                .ok_or("joint successor coverage size overflow")?;
+            // A direct trajectory is required for every inventory × portfolio subset.
+            // Refuse the composition before allocating when retained observations cannot cover it.
+            if required_subsets > joint_groups.len() { continue; }
+            let mut successor_inventory_lots = Vec::new();
+            successor_inventory_lots.try_reserve_exact(reachable_count)
+                .map_err(|_| "joint successor inventory allocation failed")?;
+            successor_inventory_lots.extend(minimum_inventory..=maximum_inventory);
+            let mut subsets = Vec::new();
+            subsets.try_reserve_exact(required_subsets)
+                .map_err(|_| "joint successor subset allocation failed")?;
+            let mut complete = true;
+            for successor_inventory in &successor_inventory_lots {
+                for mask in 0..subset_count {
+                    let selected = (0..profile.len()).filter(|index| mask & (1usize << index) != 0)
+                        .collect::<Vec<_>>();
+                    if selected.is_empty() {
+                        subsets.push(RestingPortfolioSubsetBounds {
+                            inventory_lots: *successor_inventory, members: Vec::new(), residual: ValueVector::zero(),
+                        });
+                        continue;
+                    }
+                    let subset_profile = selected.iter().map(|&index| profile[index]).collect::<Vec<_>>();
+                    let Some(subset_observations) = joint_groups.get(&(*successor_inventory, *spread_ticks, subset_profile.clone()))
+                        else { complete = false; break };
+                    let Some(residual) = direct_residual(subset_observations, *successor_inventory)?
+                        else { complete = false; break };
+                    let mut members = Vec::new();
+                    for (member_position, &source_index) in selected.iter().enumerate() {
+                        members.push(describe(source_index, member_position, &subset_profile, subset_observations)?);
+                    }
+                    subsets.push(RestingPortfolioSubsetBounds {
+                        inventory_lots: *successor_inventory, members, residual,
+                    });
+                }
+                if !complete { break; }
+            }
+            if complete {
+                joint_resting_portfolios.push(RestingPortfolioBounds {
+                    inventory_lots: *inventory_lots,
+                    spread_ticks: *spread_ticks,
+                    orders,
+                    successor_inventory_lots,
+                    subsets,
+                });
+            }
+        }
+        joint_resting_portfolios.sort_by_key(|portfolio| (
+            portfolio.inventory_lots,
+            portfolio.spread_ticks,
+            portfolio.orders.iter().map(|order| (order.side, order.price_ticks, order.total_lots,
+                order.minimum_remaining_lots, order.maximum_remaining_lots,
+                order.ahead_lots.lower.to_bits(), order.ahead_lots.upper.to_bits(),
+                order.minimum_resting_age_ns, order.maximum_resting_age_ns)).collect::<Vec<_>>(),
+        ));
         Ok(OrderContinuationEvidence {
             through: through.clone(),
             model_sha256: model.sha256()?,
@@ -572,6 +855,7 @@ impl OrderLearning {
                 rows,
                 &bounds,
                 &resting,
+                &joint_resting_portfolios,
             ))?,
             operating_end_ns: end,
             valid_until_ns: end.min(proof.valid_until_ns),
@@ -581,6 +865,7 @@ impl OrderLearning {
             clearance_scopes: by_command.into_keys().collect(),
             clearance_branches: branches.into_iter().collect(),
             resting_orders: resting,
+            joint_resting_portfolios,
             inventory_reference: reference,
             pending_command: bounds.clone(),
             uncovered_command: bounds,

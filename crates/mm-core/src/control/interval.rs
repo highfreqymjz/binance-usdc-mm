@@ -93,6 +93,14 @@ impl Interval {
         )
     }
 
+    pub(super) fn square(self) -> Result<Self> {
+        self.validate()?;
+        let minimum = if self.contains(0.0) { 0.0 } else { self.lower.abs().min(self.upper.abs()) };
+        let maximum = self.lower.abs().max(self.upper.abs());
+        let magnitude = Self::new(minimum, maximum)?;
+        Ok(magnitude.mul(magnitude)?.max(Self::point(0.0)))
+    }
+
     /// Division by an interval strictly above zero, rounded outwards.
     pub fn div_positive(self, other: Self) -> Result<Self> {
         self.validate()?;

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
 const MAX_DIAGNOSTIC_EXPOSURES: usize = 4_096;
-const MAX_CALIBRATION_TRACKS_PER_LAW: usize = 4_096;
+const MAX_CALIBRATION_TRACKS_PER_BASIS: usize = 4_096;
 const MAX_JOINT_SERVICE_FEATURES: usize = 4_096;
 
 // Integer counts remain exact even after they exceed the binary64 mantissa.
@@ -39,30 +39,25 @@ fn count_probability(exact: u64, possible: u64, samples: u64, radius: f64) -> mm
         .probability()
 }
 
-fn confidence_radius(samples: u64, prefix: Option<u64>, estimates: f64) -> mm_core::Result<f64> {
-    let inverse_weight = |count| {
-        let count = count_interval(count);
-        count.mul(count.add(Interval::point(1.0))?)
-    };
+fn confidence_radius(samples: u64, estimates: f64) -> mm_core::Result<f64> {
+    let count = count_interval(samples);
+    let inverse_weight = count.mul(count.add(Interval::point(1.0))?)?;
     let family = Interval::point(estimates).scale(4.0 * INVERSE_COVERAGE_MISSES)?;
-    let mut budget = family.mul(inverse_weight(samples)?)?;
-    if let Some(count) = prefix {
-        budget = budget.mul(inverse_weight(count)?)?;
-    }
-    Ok(budget.ln()?.div_positive(count_interval(samples).scale(2.0)?)?.sqrt()?.upper)
+    let budget = family.mul(inverse_weight)?;
+    Ok(budget.ln()?.div_positive(count.scale(2.0)?)?.sqrt()?.upper)
 }
 
 // Keep JSON object keys at the persistence boundary. Online observations
 // compare the structured service key directly, without allocating a string.
 mod calibration_tracks {
-    use super::{BTreeMap, CalibrationTrack, FillCellKey};
+    use super::{BTreeMap, CalibrationWindow, FillCellKey};
     use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 
     pub(super) fn serialize<S: Serializer>(
-        tracks: &BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>,
+        tracks: &BTreeMap<String, BTreeMap<FillCellKey, CalibrationWindow>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        struct Tracks<'a>(&'a BTreeMap<FillCellKey, CalibrationTrack>);
+        struct Tracks<'a>(&'a BTreeMap<FillCellKey, CalibrationWindow>);
 
         impl Serialize for Tracks<'_> {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -84,8 +79,8 @@ mod calibration_tracks {
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>, D::Error> {
-        let persisted = BTreeMap::<String, BTreeMap<String, CalibrationTrack>>::deserialize(deserializer)?;
+    ) -> Result<BTreeMap<String, BTreeMap<FillCellKey, CalibrationWindow>>, D::Error> {
+        let persisted = BTreeMap::<String, BTreeMap<String, CalibrationWindow>>::deserialize(deserializer)?;
         let mut tracks = BTreeMap::new();
         for (law, cells) in persisted {
             let mut structured = BTreeMap::new();
@@ -113,6 +108,7 @@ struct Origin {
     early_private_trade: Option<(u64, u64)>,
     regime: u64,
     mark_max_age_ns: u64,
+    market_basis_sha256: String,
     market_parameters_sha256: String,
     model_sha256: String,
     decision_sha256: String,
@@ -140,6 +136,11 @@ impl PendingLabel {
     fn prediction(&self) -> Option<&ConditionalFillForecast> {
         self.origin.forecast.conditional.get(self.conditional_index)
             .filter(|row| row.key == self.key)
+    }
+
+    fn structural_fill_tail(&self) -> Option<Interval> {
+        self.prediction()?.structural_fill_tails.first().copied()
+            .filter(|tail| tail.validate().is_ok() && tail.lower >= 0.0 && tail.upper <= 1.0)
     }
 }
 
@@ -250,9 +251,9 @@ pub(super) struct FillLearning {
     regime: u64,
     coverage_gap: bool,
     #[serde(with = "calibration_tracks")]
-    tracks: BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>,
+    tracks: BTreeMap<String, BTreeMap<FillCellKey, CalibrationWindow>>,
     #[serde(with = "calibration_tracks")]
-    service_tracks: BTreeMap<String, BTreeMap<FillCellKey, CalibrationTrack>>,
+    service_tracks: BTreeMap<String, BTreeMap<FillCellKey, CalibrationWindow>>,
     exposures: VecDeque<Exposure>,
     pub(super) forecast_errors: ForecastErrors,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,6 +263,7 @@ pub(super) struct FillLearning {
     pub(super) censored_labels: u64,
     pub(super) diagnostic_exposures_evicted: u64,
     pub(super) labels_untracked_at_capacity: u64,
+    pub(super) resting_forecast_reconstruction_omissions: u64,
 }
 
 /// Retained origins in (start, end], with labels available at the report watermark.
@@ -394,7 +396,7 @@ impl FillLearning {
         });
     }
 
-    fn retain(&mut self, label: PendingLabel, outcome: Option<Outcome>, state: &State, through: &Watermark, reason: ExposureEnd, age_ns: u64, minimum_fills: u64) {
+    fn retain(&mut self, label: PendingLabel, outcome: Option<Outcome>, state: &State, through: &Watermark, reason: ExposureEnd, age_ns: u64) {
         if let Some(outcome) = &outcome {
             self.settled_labels = self.settled_labels.saturating_add(1);
             self.native_fill_forecast_errors.get_or_insert_with(ForecastErrors::default)
@@ -402,47 +404,8 @@ impl FillLearning {
         } else {
             self.censored_labels = self.censored_labels.saturating_add(1);
         }
-        let law = &label.origin.market_parameters_sha256;
-        if !self.tracks.contains_key(law) && self.tracks.len() >= 4 {
-            self.tracks.retain(|_, tracks| tracks.values().any(|track| !track.expired(state.clock_ns, age_ns)));
-        }
-        let mut tracked = false;
-        // Local qualification shares quantity support while retaining every
-        // price, queue and market condition needed by conditional Mark means.
-        let mut shared_key = label.key;
-        shared_key.context.quote.remaining_lots = 1;
-        if self.tracks.contains_key(law) || self.tracks.len() < 4 {
-            let tracks = self.tracks.entry(law.clone()).or_default();
-            if !tracks.contains_key(&shared_key) && tracks.len() >= MAX_CALIBRATION_TRACKS_PER_LAW {
-                tracks.retain(|_, track| !track.expired(state.clock_ns, age_ns));
-            }
-            if tracks.contains_key(&shared_key) || tracks.len() < MAX_CALIBRATION_TRACKS_PER_LAW {
-                let track = tracks.entry(shared_key).or_insert_with(|| CalibrationTrack::new(&label, false));
-                if track.native_trade_evidence_version != NATIVE_TRADE_EVIDENCE_VERSION {
-                    *track = CalibrationTrack::new(&label, false);
-                }
-                track.observe(&label, outcome.as_ref(), through, state.clock_ns, age_ns, minimum_fills);
-                tracked = true;
-            }
-        }
-        if !self.service_tracks.contains_key(law) && self.service_tracks.len() >= 4 {
-            self.service_tracks.retain(|_, tracks| tracks.values()
-                .any(|track| !track.expired(state.clock_ns, age_ns)));
-        }
-        if self.service_tracks.contains_key(law) || self.service_tracks.len() < 4 {
-            let tracks = self.service_tracks.entry(law.clone()).or_default();
-            // The canonical service key has a finite number of arrival/side/
-            // reference families and is independent of exact quote geometry.
-            let track = tracks.entry(label.key.service_key())
-                .or_insert_with(|| CalibrationTrack::new(&label, true));
-            if track.native_trade_evidence_version != NATIVE_TRADE_EVIDENCE_VERSION {
-                *track = CalibrationTrack::new(&label, true);
-            }
-            track.observe(&label, outcome.as_ref(), through, state.clock_ns, age_ns, minimum_fills);
-            tracked = true;
-        }
-        if !tracked {
-            self.labels_untracked_at_capacity = self.labels_untracked_at_capacity.saturating_add(1);
+        if state.clock_ns.saturating_sub(label.origin.started_ns) < age_ns {
+            self.train(&label, outcome.as_ref(), through, state.clock_ns, age_ns);
         }
         let order = state.orders.get(&label.origin.forecast.order.id)
             .filter(|order| order.generation == label.origin.forecast.order.generation);
@@ -462,6 +425,47 @@ impl FillLearning {
         });
     }
 
+    fn train(&mut self, label: &PendingLabel, outcome: Option<&Outcome>, through: &Watermark, now_ns: u64, age_ns: u64) {
+        let basis = &label.origin.market_basis_sha256;
+        let live = |window: &CalibrationWindow| window.live(now_ns, age_ns, label.origin.regime).next().is_some();
+        if !self.tracks.contains_key(basis) && self.tracks.len() >= 4 {
+            self.tracks.retain(|_, tracks| tracks.values().any(&live));
+        }
+        let mut tracked = false;
+        // Local qualification shares quantity support while retaining every
+        // price, queue and market condition needed by conditional Mark means.
+        let mut shared_key = label.key;
+        shared_key.context.quote.remaining_lots = 1;
+        if self.tracks.contains_key(basis) || self.tracks.len() < 4 {
+            let tracks = self.tracks.entry(basis.clone()).or_default();
+            if !tracks.contains_key(&shared_key) && tracks.len() >= MAX_CALIBRATION_TRACKS_PER_BASIS {
+                tracks.retain(|_, window| live(window));
+            }
+            if tracks.contains_key(&shared_key) || tracks.len() < MAX_CALIBRATION_TRACKS_PER_BASIS {
+                let track = tracks.entry(shared_key).or_insert_with(|| CalibrationWindow::new(label, false));
+                track.observe(label, outcome, through, now_ns, age_ns, None);
+                tracked = true;
+            }
+        }
+        if let Some(tail) = label.structural_fill_tail() {
+            if !self.service_tracks.contains_key(basis) && self.service_tracks.len() >= 4 {
+                self.service_tracks.retain(|_, tracks| tracks.values().any(&live));
+            }
+            if self.service_tracks.contains_key(basis) || self.service_tracks.len() < 4 {
+                let tracks = self.service_tracks.entry(basis.clone()).or_default();
+                // The canonical service key has a finite number of arrival/side/
+                // reference families and is independent of exact quote geometry.
+                let track = tracks.entry(label.key.service_key())
+                    .or_insert_with(|| CalibrationWindow::new(label, true));
+                track.observe(label, outcome, through, now_ns, age_ns, Some(tail));
+                tracked = true;
+            }
+        }
+        if !tracked {
+            self.labels_untracked_at_capacity = self.labels_untracked_at_capacity.saturating_add(1);
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         sequence: u64,
@@ -470,6 +474,7 @@ impl FillLearning {
         event: &Event,
         after: &State,
         environment: crate::Environment,
+        reconstructed_resting_forecasts: Option<Result<Vec<OrderForecast>, String>>,
     ) {
         let watermark = || Watermark {
             sequence,
@@ -480,16 +485,16 @@ impl FillLearning {
             .mandate
             .identification
             .as_ref()
-            .map(|scope| (scope.evidence_window_ns, scope.minimum_fills))
+            .map(|scope| scope.evidence_window_ns)
             .or_else(|| {
                 after
                     .config
                     .mandate
                     .operating
                     .as_ref()
-                    .map(|scope| ((scope.evidence_window_seconds * 1e9) as u64, scope.minimum_window_fills))
+                    .map(|scope| (scope.evidence_window_seconds * 1e9) as u64)
             });
-        let Some((age_ns, minimum_fills)) = window else { return };
+        let Some(age_ns) = window else { return };
         let discontinuity = matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
         let coverage_gap = [
             PublicStream::AggregateTrade,
@@ -506,7 +511,7 @@ impl FillLearning {
         if discontinuity || coverage_gap {
             let reason = if discontinuity { ExposureEnd::ClockDiscontinuity } else { ExposureEnd::CoverageGap };
             for (_, label) in std::mem::take(&mut self.awaiting) {
-                self.retain(label, None, after, &watermark(), reason, age_ns, minimum_fills);
+                self.retain(label, None, after, &watermark(), reason, age_ns);
             }
             for (id, origin) in std::mem::take(&mut self.watching) {
                 self.end_exposure(id, origin, after, reason, &watermark());
@@ -537,7 +542,7 @@ impl FillLearning {
                 .collect();
             for (order, outcome, reason) in mature {
                 if let Some(label) = self.awaiting.remove(&order) {
-                    self.retain(label, outcome, after, &watermark(), reason, age_ns, minimum_fills);
+                    self.retain(label, outcome, after, &watermark(), reason, age_ns);
                 }
             }
         }
@@ -662,7 +667,7 @@ impl FillLearning {
             }
             for (order, label) in arrivals {
                 if let Some(outcome) = settle(after, &order, &label, units.lot) {
-                    self.retain(label, outcome, after, &watermark(), ExposureEnd::PublicArrival, age_ns, minimum_fills);
+                    self.retain(label, outcome, after, &watermark(), ExposureEnd::PublicArrival, age_ns);
                 } else {
                     self.awaiting.insert(order.id, label);
                 }
@@ -671,6 +676,15 @@ impl FillLearning {
 
         let Event::Decision { record, now_ns } = event else {
             return;
+        };
+        let reconstructed = match reconstructed_resting_forecasts {
+            Some(Ok(forecasts)) => Some(forecasts),
+            Some(Err(_)) => {
+                self.resting_forecast_reconstruction_omissions =
+                    self.resting_forecast_reconstruction_omissions.saturating_add(1);
+                return;
+            }
+            None => None,
         };
         if discontinuity
             || coverage_gap
@@ -692,7 +706,12 @@ impl FillLearning {
             return;
         }
         let Ok(decision_sha256) = record.sha256() else { return };
-        for forecast in &baseline.resting_forecasts {
+        let resting_forecasts = reconstructed.as_deref().unwrap_or(&baseline.resting_forecasts);
+        if resting_forecasts.is_empty() {
+            return;
+        }
+        let Ok(market_basis_sha256) = model.market.basis_sha256() else { return };
+        for forecast in resting_forecasts {
             let key = &forecast.order;
             let context = forecast.context;
             if record
@@ -739,6 +758,7 @@ impl FillLearning {
                 early_private_trade: None,
                 regime,
                 mark_max_age_ns: model.support.maximum_market_age_ns,
+                market_basis_sha256: market_basis_sha256.clone(),
                 market_parameters_sha256: model.market.parameters_sha256.clone(),
                 model_sha256: record.decision.model_sha256.clone(),
                 decision_sha256: decision_sha256.clone(),
@@ -757,13 +777,12 @@ impl FillLearning {
             .map(|origin| origin.through.sequence);
         let tracks = self.tracks.values().chain(self.service_tracks.values())
             .flat_map(|tracks| tracks.values())
-            .filter(|track| track.regime == self.regime && !track.expired(now_ns, age_ns))
+            .flat_map(|window| window.live(now_ns, age_ns, self.regime))
             .flat_map(|track| {
                 [
-                    track.training.through.as_ref(),
-                    track.scoring.first_origin.as_ref(),
-                    track.scoring.through.as_ref(),
-                    track.published.as_ref().map(|cell| &cell.trained_through),
+                    track.statistics.through.as_ref(),
+                    track.first_scored_at.as_ref(),
+                    track.scored_through.as_ref(),
                 ].into_iter().flatten().map(|cut| cut.sequence)
             });
         active.chain(tracks).min()
@@ -772,21 +791,21 @@ impl FillLearning {
     pub(super) fn qualify(
         &self,
         now_ns: u64,
+        age_ns: u64,
         minimum_fills: u64,
         support: &MarketSupport,
-        market_parameters_sha256: &str,
+        market_basis_sha256: &str,
         expires_ns: u64,
     ) -> Vec<FillCell> {
-        let mut cells = self.tracks.get(market_parameters_sha256).into_iter()
-            .chain(self.service_tracks.get(market_parameters_sha256))
-            .flat_map(|tracks| tracks.values()).filter_map(|track| {
-            if track.regime != self.regime {
-                return None;
-            }
-            let mut cell = track.publish(minimum_fills, support)?;
-            cell.valid_until_ns = cell.valid_until_ns.min(expires_ns);
-            (now_ns < cell.valid_until_ns).then_some(cell)
-        }).collect::<Vec<_>>();
+        let mut cells = self.tracks.get(market_basis_sha256).into_iter()
+            .chain(self.service_tracks.get(market_basis_sha256))
+            .flat_map(|tracks| tracks.values()).filter_map(|window| {
+                window.live(now_ns, age_ns, self.regime).find_map(|track| {
+                    let mut cell = track.publish(minimum_fills, support, age_ns)?;
+                    cell.valid_until_ns = cell.valid_until_ns.min(expires_ns);
+                    (now_ns < cell.valid_until_ns).then_some(cell)
+                })
+            }).collect::<Vec<_>>();
         cells.sort_unstable_by_key(|cell| (cell.shared_service, cell.key));
         cells
     }
@@ -1048,7 +1067,7 @@ impl HazardBucket {
 
 }
 
-// Prospective residual checks use a frozen training correction. The six
+// Prospective residual checks use the correction available at each origin. The six
 // feature projections have at most 129 dyadic signed-integer cells each.
 // Quantity-tail checks add at most 64 cells, without a Cartesian product.
 #[derive(Clone, Serialize, Deserialize)]
@@ -1074,8 +1093,8 @@ impl ServiceCheck {
         });
     }
 
-    fn consistent(&self, training_samples: u64, checks: f64) -> bool {
-        let Ok(radius) = confidence_radius(self.samples, Some(training_samples), checks) else {
+    fn consistent(&self, checks: f64) -> bool {
+        let Ok(radius) = confidence_radius(self.samples, checks) else {
             return false;
         };
         let observed = count_probability(self.positive, self.positive + self.unknown, self.samples, radius);
@@ -1085,15 +1104,6 @@ impl ServiceCheck {
             if observed.lower <= predicted.upper && predicted.lower <= observed.upper)
     }
 
-    fn merge(&mut self, other: &Self) {
-        // These sums summarize the sequence of frozen prospective forecasts.
-        // Each new scoring split starts fresh conditional checks.
-        self.predicted_sum = self.predicted_sum.add(other.predicted_sum)
-            .unwrap_or(Interval { lower: 0.0, upper: count_interval(self.samples + other.samples).upper });
-        self.samples += other.samples;
-        self.positive += other.positive;
-        self.unknown += other.unknown;
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1104,7 +1114,6 @@ struct SufficientStatistics {
     censored: u64,
     price_matches: u64,
     oldest_ns: u64,
-    first_origin: Option<Watermark>,
     through: Option<Watermark>,
     outcomes: Vec<OutcomeStatistics>,
     right_censored_quantities: BTreeMap<i64, RightCensoredQuantity>,
@@ -1127,7 +1136,7 @@ impl SufficientStatistics {
     fn new(key: FillCellKey) -> Self {
         Self {
             samples: 0, positive: 0, censored: 0, price_matches: 0,
-            oldest_ns: u64::MAX, first_origin: None, through: None,
+            oldest_ns: u64::MAX, through: None,
             outcomes: vec![OutcomeStatistics::default(); key.quantity_bands().len()],
             right_censored_quantities: BTreeMap::new(),
             scored_exact: 0, scored_joint: 0, fill_brier: 0.0,
@@ -1142,9 +1151,9 @@ impl SufficientStatistics {
         }
     }
 
-    fn ready(&self, minimum_fills: u64, frozen_training_samples: Option<u64>) -> bool {
+    fn ready(&self, minimum_fills: u64) -> bool {
         self.positive >= minimum_fills
-            && self.fill_given_price_bounds(frozen_training_samples).is_some_and(|bounds| bounds.lower > 0.0)
+            && self.fill_given_price_bounds().is_some_and(|bounds| bounds.lower > 0.0)
             && self.outcomes.iter().skip(1).any(|outcome| outcome.marks > 0)
     }
 
@@ -1177,37 +1186,30 @@ impl SufficientStatistics {
         outcome: Option<&Outcome>,
         through: &Watermark,
         support_key: FillCellKey,
-        shared_service: bool,
+        structural_tail: Option<Interval>,
     ) {
         self.samples += 1;
         self.censored += u64::from(outcome.is_none());
         self.price_matches += u64::from(label.price_match);
         self.oldest_ns = self.oldest_ns.min(label.origin.started_ns);
-        self.first_origin.get_or_insert_with(|| label.origin.through.clone());
         self.through = Some(through.clone());
-        if shared_service && let Some(tail) = label.prediction()
-            .and_then(|forecast| forecast.structural_fill_tails.first())
-        {
-            if tail.validate().is_ok() && tail.lower >= 0.0 && tail.upper <= 1.0 {
-                // p = 1 has infinite cumulative hazard. Preserve that atom
-                // instead of replacing it with an arbitrary finite cap.
-                let upper_hazard = -(-tail.upper).ln_1p();
-                let bucket_key = ((upper_hazard.to_bits() >> 52) & 0x7ff) as u16;
-                let bucket = self.structural_hazard_buckets.entry(bucket_key)
-                    .or_insert(HazardBucket {
-                        samples: 0,
-                        lower_probability: tail.lower,
-                        upper_probability: tail.upper,
-                    });
-                bucket.samples += 1;
-                bucket.lower_probability = bucket.lower_probability.min(tail.lower);
-                bucket.upper_probability = bucket.upper_probability.max(tail.upper);
-                self.structural_hazard_samples += 1;
-                self.structural_positive += u64::from(outcome.is_some_and(|outcome| outcome.filled_lots > 0));
-                self.structural_unknown += u64::from(outcome.is_none());
-            }
-        }
-        if shared_service {
+        if let Some(tail) = structural_tail {
+            // Use the offset frozen at prediction time. Keep p = 1 as an
+            // infinite cumulative hazard rather than capping it.
+            let upper_hazard = -(-tail.upper).ln_1p();
+            let bucket_key = ((upper_hazard.to_bits() >> 52) & 0x7ff) as u16;
+            let bucket = self.structural_hazard_buckets.entry(bucket_key)
+                .or_insert(HazardBucket {
+                    samples: 0,
+                    lower_probability: tail.lower,
+                    upper_probability: tail.upper,
+                });
+            bucket.samples += 1;
+            bucket.lower_probability = bucket.lower_probability.min(tail.lower);
+            bucket.upper_probability = bucket.upper_probability.max(tail.upper);
+            self.structural_hazard_samples += 1;
+            self.structural_positive += u64::from(outcome.is_some_and(|outcome| outcome.filled_lots > 0));
+            self.structural_unknown += u64::from(outcome.is_none());
             return;
         }
         if let Some(outcome) = outcome {
@@ -1246,10 +1248,10 @@ impl SufficientStatistics {
         }
     }
 
-    fn check_service_forecast(&mut self, label: &PendingLabel, outcome: Option<&Outcome>, rate: Interval) {
-        let Some(forecast) = label.prediction() else { return; };
-        let Some(&tail) = forecast.structural_fill_tails.first() else { return; };
-        let Ok(predicted) = calibrate_hazard_tail(tail, rate) else { return; };
+    fn check_service_forecast(&mut self, label: &PendingLabel, outcome: Option<&Outcome>, rate: Interval) -> bool {
+        let Some(forecast) = label.prediction() else { return false; };
+        let Some(&tail) = forecast.structural_fill_tails.first() else { return false; };
+        let Ok(predicted) = calibrate_hazard_tail(tail, rate) else { return false; };
         let signature = label.key.context.service_feature_signature();
         if self.joint_service_checks.len() < MAX_JOINT_SERVICE_FEATURES
             || self.joint_service_checks.contains_key(&signature)
@@ -1269,6 +1271,7 @@ impl SufficientStatistics {
             let check = self.service_tail_checks.entry(minimum).or_insert_with(ServiceCheck::new);
             check.observe(predicted, outcome.map(|outcome| outcome.filled_lots >= minimum));
         }
+        true
     }
 
     fn estimates(&self, key: FillCellKey) -> (f64, f64, f64) {
@@ -1332,15 +1335,13 @@ impl SufficientStatistics {
         }
     }
 
-    fn calibration_radius(&self, samples: u64, frozen_training_samples: Option<u64>) -> mm_core::Result<f64> {
-        // Two tails and two splits for each quantity probability and Mark
-        // numerator, plus price match and fill given price in this cell.
+    fn calibration_radius(&self, samples: u64) -> mm_core::Result<f64> {
+        // Spend a summable weight over looks at each outcome statistic.
         let estimates = 3.0 * self.outcomes.len() as f64 + 2.0;
-        // Spend a summable weight over sample counts and frozen prefixes.
-        confidence_radius(samples, frozen_training_samples, estimates)
+        confidence_radius(samples, estimates)
     }
 
-    fn fill_rate_log_multiplier(&self, frozen_training_samples: u64) -> Option<Interval> {
+    fn fill_rate_log_multiplier(&self) -> Option<Interval> {
         let samples = self.structural_hazard_samples;
         if samples < 2 || self.structural_hazard_buckets.values()
             .map(|bucket| bucket.samples).sum::<u64>() != samples
@@ -1348,7 +1349,7 @@ impl SufficientStatistics {
             return None;
         }
         let n = count_interval(samples);
-        let radius = self.calibration_radius(samples, (frozen_training_samples > 0).then_some(frozen_training_samples)).ok()?;
+        let radius = self.calibration_radius(samples).ok()?;
         let target = count_probability(self.structural_positive,
             self.structural_positive + self.structural_unknown, samples, radius).ok()?;
         // Either endpoint at the probability boundary leaves an unbounded
@@ -1398,12 +1399,11 @@ impl SufficientStatistics {
 
     fn bounds(
         &self, key: FillCellKey, bands: &[(i64, i64)], support: Interval,
-        frozen_training_samples: Option<u64>,
     ) -> mm_core::Result<Vec<(Interval, Interval)>> {
         if self.outcomes.len() != bands.len() {
             return Err("fill statistics do not cover the quantity bands".into());
         }
-        let radius = self.calibration_radius(self.samples, frozen_training_samples)?;
+        let radius = self.calibration_radius(self.samples)?;
         let mut censored = self.right_censored_quantities.range(..key.maximum_lots()).peekable();
         let mut censored_from_lower_bands = 0;
         let mut bounds = Vec::with_capacity(bands.len());
@@ -1451,7 +1451,7 @@ impl SufficientStatistics {
         Ok((probability, mark))
     }
 
-    fn fill_given_price_bounds(&self, frozen_training_samples: Option<u64>) -> Option<Interval> {
+    fn fill_given_price_bounds(&self) -> Option<Interval> {
         if self.price_matches == 0 {
             return None;
         }
@@ -1462,7 +1462,7 @@ impl SufficientStatistics {
         if possible > self.price_matches {
             return None;
         }
-        let radius = self.calibration_radius(self.price_matches, frozen_training_samples).ok()?;
+        let radius = self.calibration_radius(self.price_matches).ok()?;
         count_probability(self.positive, possible, self.price_matches, radius).ok()
     }
 
@@ -1470,7 +1470,6 @@ impl SufficientStatistics {
         &self,
         key: FillCellKey,
         minimum_lots: i64,
-        frozen_training_samples: Option<u64>,
     ) -> Option<Interval> {
         let bands = key.quantity_bands();
         let index = bands.partition_point(|&(_, upper)| upper < minimum_lots);
@@ -1492,62 +1491,62 @@ impl SufficientStatistics {
         if possible > self.samples || self.samples == 0 {
             return None;
         }
-        let margin = self.calibration_radius(self.samples, frozen_training_samples).ok()?;
+        let margin = self.calibration_radius(self.samples).ok()?;
         count_probability(exact, possible, self.samples, margin).ok()
     }
 
-    fn merge(&mut self, other: &Self) {
-        self.samples += other.samples;
-        self.positive += other.positive;
-        self.censored += other.censored;
-        self.price_matches += other.price_matches;
-        self.structural_hazard_samples += other.structural_hazard_samples;
-        self.structural_positive += other.structural_positive;
-        self.structural_unknown += other.structural_unknown;
-        for (&key, source) in &other.service_checks {
-            self.service_checks.entry(key).or_insert_with(ServiceCheck::new).merge(source);
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalibrationWindow {
+    current: CalibrationTrack,
+    #[serde(deserialize_with = "Option::deserialize")]
+    next: Option<Box<CalibrationTrack>>,
+}
+
+impl CalibrationWindow {
+    fn new(label: &PendingLabel, shared_service: bool) -> Self {
+        Self { current: CalibrationTrack::new(label, shared_service), next: None }
+    }
+
+    fn live(&self, now_ns: u64, age_ns: u64, regime: u64) -> impl Iterator<Item = &CalibrationTrack> {
+        std::iter::once(&self.current).chain(self.next.as_deref()).filter(move |track| {
+            track.regime == regime && track.statistics.samples > 0 && !track.expired(now_ns, age_ns)
+        })
+    }
+
+    fn observe(
+        &mut self, label: &PendingLabel, outcome: Option<&Outcome>, through: &Watermark,
+        now_ns: u64, age_ns: u64, structural_tail: Option<Interval>,
+    ) {
+        let shared_service = self.current.shared_service;
+        if self.current.regime != label.origin.regime
+            || self.current.mark_support != label.origin.mark_support
+            || self.current.market_basis_sha256 != label.origin.market_basis_sha256
+        {
+            *self = Self::new(label, shared_service);
         }
-        for (&key, source) in &other.joint_service_checks {
-            if self.joint_service_checks.len() < MAX_JOINT_SERVICE_FEATURES
-                || self.joint_service_checks.contains_key(&key)
-            {
-                self.joint_service_checks.entry(key).or_insert_with(ServiceCheck::new).merge(source);
-            }
+        if outcome.and_then(|outcome| outcome.mark_move_ticks)
+            .is_some_and(|movement| !self.current.mark_support.contains(movement))
+        {
+            *self = Self::new(label, shared_service);
+            return;
         }
-        for (&key, source) in &other.service_tail_checks {
-            self.service_tail_checks.entry(key).or_insert_with(ServiceCheck::new).merge(source);
+        if self.current.expired(now_ns, age_ns) {
+            self.current = self.next.take().filter(|track| !track.expired(now_ns, age_ns))
+                .map(|track| *track)
+                .unwrap_or_else(|| CalibrationTrack::new(label, shared_service));
         }
-        for (&key, source) in &other.structural_hazard_buckets {
-            let target = self.structural_hazard_buckets.entry(key)
-                .or_insert(HazardBucket {
-                    samples: 0,
-                    lower_probability: source.lower_probability,
-                    upper_probability: source.upper_probability,
-                });
-            target.samples += source.samples;
-            target.lower_probability = target.lower_probability.min(source.lower_probability);
-            target.upper_probability = target.upper_probability.max(source.upper_probability);
+        // Accumulate the successor before the current window expires. Each
+        // estimate uses only one window, with its own prospective scores.
+        if self.current.statistics.samples > 0
+            && label.origin.started_ns >= self.current.statistics.oldest_ns.saturating_add(age_ns.div_ceil(2))
+        {
+            self.next.get_or_insert_with(|| Box::new(CalibrationTrack::new(label, shared_service)))
+                .observe(label, outcome, through, structural_tail);
         }
-        self.oldest_ns = self.oldest_ns.min(other.oldest_ns);
-        if let Some(through) = &other.through {
-            self.through = Some(through.clone());
-        }
-        for (target, source) in self.outcomes.iter_mut().zip(&other.outcomes) {
-            target.exact += source.exact;
-            target.possible += source.possible;
-            target.mark_sum_bounds = merged_mark_bounds(target.mark_sum_bounds, target.marks,
-                source.mark_sum_bounds, source.marks);
-            target.marks += source.marks;
-            target.mark_sum += source.mark_sum;
-        }
-        for (&quantity, source) in &other.right_censored_quantities {
-            let target = self.right_censored_quantities.entry(quantity).or_default();
-            target.samples += source.samples;
-            target.mark_sum_bounds = merged_mark_bounds(target.mark_sum_bounds, target.marks,
-                source.mark_sum_bounds, source.marks);
-            target.marks += source.marks;
-            target.mark_sum += source.mark_sum;
-        }
+        self.current.observe(label, outcome, through, structural_tail);
     }
 }
 
@@ -1555,281 +1554,190 @@ impl SufficientStatistics {
 #[serde(deny_unknown_fields)]
 struct CalibrationTrack {
     key: FillCellKey,
+    market_basis_sha256: String,
     shared_service: bool,
-    native_trade_evidence_version: u32,
-    #[serde(deserialize_with = "Option::deserialize")]
-    conditional_context: Option<FillContext>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    frozen_service_rate: Option<Interval>,
-    service_fit_samples: u64,
     regime: u64,
     mark_support: Interval,
-    training: SufficientStatistics,
-    scoring: SufficientStatistics,
-    published: Option<FillCell>,
+    statistics: SufficientStatistics,
+    #[serde(deserialize_with = "Option::deserialize")]
+    service_rate: Option<Interval>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    first_scored_at: Option<Watermark>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    scored_through: Option<Watermark>,
+    scored_samples: u64,
 }
 
 impl CalibrationTrack {
     fn new(label: &PendingLabel, shared_service: bool) -> Self {
-        let mut context = label.key.context;
-        context.quote.remaining_lots = 1;
-        let key = if shared_service { label.key.service_key() } else { label.key };
+        let key = if shared_service {
+            label.key.service_key()
+        } else {
+            label.key
+        };
         Self {
             key,
+            market_basis_sha256: label.origin.market_basis_sha256.clone(),
             shared_service,
-            native_trade_evidence_version: NATIVE_TRADE_EVIDENCE_VERSION,
-            conditional_context: Some(context),
-            frozen_service_rate: None,
-            service_fit_samples: 0,
             regime: label.origin.regime,
             mark_support: label.origin.mark_support,
-            training: SufficientStatistics::new(key),
-            scoring: SufficientStatistics::new(key),
-            published: None,
+            statistics: SufficientStatistics::new(key),
+            service_rate: None,
+            first_scored_at: None,
+            scored_through: None,
+            scored_samples: 0,
         }
     }
 
     fn expired(&self, now_ns: u64, age_ns: u64) -> bool {
-        self.training.samples > 0 && now_ns.saturating_sub(self.training.oldest_ns) >= age_ns
+        self.statistics.samples > 0 && now_ns.saturating_sub(self.statistics.oldest_ns) >= age_ns
     }
 
-    fn observe(&mut self, label: &PendingLabel, outcome: Option<&Outcome>, through: &Watermark, now_ns: u64, age_ns: u64, minimum_fills: u64) {
-        if self.regime != label.origin.regime || self.expired(now_ns, age_ns) {
-            *self = Self::new(label, self.shared_service);
-        }
-        let mut context = label.key.context;
-        context.quote.remaining_lots = 1;
-        if self.conditional_context != Some(context) {
-            self.conditional_context = None;
-        }
-        if self.mark_support != label.origin.mark_support {
-            return;
-        }
-        if outcome.and_then(|outcome| outcome.mark_move_ticks)
-            .is_some_and(|movement| !self.mark_support.contains(movement))
-        {
-            self.published = None;
-            return;
-        }
-        // An accepted label must mature before the next accepted origin.
-        // The scoring cut is newer than training until it is merged.
-        let previous = self.scoring.through.as_ref().or(self.training.through.as_ref());
-        if previous.is_some_and(|cut| cut.sequence >= label.origin.through.sequence) {
+    fn observe(
+        &mut self, label: &PendingLabel, outcome: Option<&Outcome>, through: &Watermark,
+        structural_tail: Option<Interval>,
+    ) {
+        // Only use a prefix that was available before this exposure began.
+        if self.statistics.through.as_ref().is_some_and(|cut| cut.sequence >= label.origin.through.sequence) {
             return;
         }
         if !self.shared_service && label.key.context.quote.remaining_lots > self.key.context.quote.remaining_lots {
             let previous = self.key;
             self.key.context.quote.remaining_lots = label.key.context.quote.remaining_lots;
-            self.training.extend_support(previous, self.key);
-            self.scoring.extend_support(previous, self.key);
+            self.statistics.extend_support(previous, self.key);
         }
-        let hazard_samples = self.training.structural_hazard_samples;
-        if self.shared_service && self.frozen_service_rate.is_none()
-            && self.training.structural_positive >= minimum_fills
-            && hazard_samples >= 2
-            && (self.service_fit_samples == 0 || hazard_samples >= self.service_fit_samples.saturating_mul(2))
-        {
-            self.service_fit_samples = hazard_samples;
-            self.frozen_service_rate = self.training.fill_rate_log_multiplier(0);
-        }
-        let training_ready = if self.shared_service {
-            self.frozen_service_rate.is_some()
-        } else {
-            self.training.ready(minimum_fills, None)
-        };
-        if self.scoring.samples == 0 && !training_ready {
-            self.training.observe(label, outcome, through, self.key, self.shared_service);
-            return;
-        }
-        let forecast = if self.shared_service {
-            label.prediction().map(|prediction| (
-                prediction.moments.probability.midpoint(), prediction.moments.lots.midpoint(),
-                prediction.moments.lot_mark_ticks.map_or(0.0, |joint| joint.midpoint()),
-            )).unwrap_or((0.0, 0.0, 0.0))
-        } else {
-            self.training.estimates(label.key)
-        };
-        self.scoring.observe(label, outcome, through, self.key, self.shared_service);
-        if let Some(outcome) = outcome {
-            self.scoring.score(outcome, forecast);
-        }
-        if let Some(rate) = self.frozen_service_rate {
-            self.scoring.check_service_forecast(label, outcome, rate);
-        }
-        let scoring_ready = if self.shared_service {
-            self.scoring.structural_hazard_samples.is_power_of_two()
-                && self.scoring.fill_rate_log_multiplier(self.training.samples).is_some()
-        } else {
-            self.scoring.ready(0, Some(self.training.samples)) && self.scoring.scored_joint > 0
-        };
-        if scoring_ready {
-            // A failed challenger removes stale operating evidence. All of
-            // its observations still update the next incremental challenger.
-            self.published = if training_ready {
-                if self.shared_service { self.calibrated_service(age_ns, minimum_fills) }
-                else { self.calibrated(age_ns) }
+        let scored = if self.shared_service {
+            if let Some(rate) = self.service_rate {
+                self.statistics.check_service_forecast(label, outcome, rate)
             } else {
-                None
-            };
-            self.training.merge(&self.scoring);
-            self.scoring = SufficientStatistics::new(self.key);
-            self.frozen_service_rate = None;
-            self.service_fit_samples = 0;
+                false
+            }
+        } else if let Some(outcome) = outcome.filter(|_| self.statistics.samples > 0) {
+            let forecast = self.statistics.estimates(label.key);
+            self.statistics.score(outcome, forecast);
+            true
+        } else {
+            false
+        };
+        if scored {
+            self.first_scored_at.get_or_insert_with(|| label.origin.through.clone());
+            self.scored_through = Some(through.clone());
+            self.scored_samples += 1;
+        }
+        self.statistics.observe(label, outcome, through, self.key, structural_tail);
+        if structural_tail.is_some() {
+            self.service_rate = self.statistics.fill_rate_log_multiplier();
         }
     }
 
-    fn calibrated(&self, age_ns: u64) -> Option<FillCell> {
-        self.conditional_context?;
-        let (training, scored) = (&self.training, &self.scoring);
-        let frozen_training_samples = Some(training.samples);
-        if scored.joint_squared_error > scored.zero_joint_squared_error {
+    fn calibrated(&self, minimum_fills: u64) -> Option<(Vec<FillOutcome>, Interval, Vec<Interval>)> {
+        let statistics = &self.statistics;
+        if !statistics.ready(minimum_fills) || statistics.scored_joint == 0
+            || statistics.joint_squared_error > statistics.zero_joint_squared_error
+        {
             return None;
         }
         let bands = self.key.quantity_bands();
-        let trained = training.bounds(self.key, &bands, self.mark_support, None).ok()?;
-        let scored_bounds = scored.bounds(self.key, &bands, self.mark_support, frozen_training_samples).ok()?;
-        let mut outcomes = Vec::with_capacity(bands.len());
-        for (((lower, upper), (probability, mark)), (observed, observed_mark)) in
-            bands.into_iter().zip(trained).zip(scored_bounds)
-        {
-            if probability.lower > observed.upper || observed.lower > probability.upper
-                || mark.lower > observed_mark.upper || observed_mark.lower > mark.upper
-            {
-                return None;
+        let bounds = statistics.bounds(self.key, &bands, self.mark_support).ok()?;
+        let mut outcomes: Vec<_> = bands.iter().zip(bounds).map(|(&(lower, upper), (probability, mark))| {
+            FillOutcome {
+                probability,
+                // A band mean alone does not bound its quantity-weighted Mark.
+                mark_move_ticks: if lower == upper { mark } else { self.mark_support },
             }
-            outcomes.push(FillOutcome {
-                probability: probability.hull(observed),
-                // A mean Mark for a quantity interval cannot bound the
-                // quantity-weighted Mark without its within-band covariance.
-                mark_move_ticks: if lower == upper { mark.hull(observed_mark) } else { self.mark_support },
-            });
-        }
-        let price_bounds = |statistics: &SufficientStatistics, training_samples| {
-            let margin = statistics.calibration_radius(statistics.samples, training_samples).ok()?;
-            count_probability(statistics.price_matches, statistics.price_matches,
-                statistics.samples, margin).ok()
-        };
-        let trained_price = price_bounds(training, None)?;
-        let scored_price = price_bounds(scored, frozen_training_samples)?;
-        if trained_price.upper < scored_price.lower || scored_price.upper < trained_price.lower {
-            return None;
-        }
-        let price_match = trained_price.hull(scored_price);
-        let fill_rate_log_multiplier = None;
-        let trained_fill_given_price = training.fill_given_price_bounds(None)?;
-        let scored_fill_given_price = scored.fill_given_price_bounds(frozen_training_samples)?;
-        if trained_fill_given_price.upper < scored_fill_given_price.lower
-            || scored_fill_given_price.upper < trained_fill_given_price.lower
-        {
-            return None;
-        }
+        }).collect();
+
+        let margin = statistics.calibration_radius(statistics.samples).ok()?;
+        let price_match = count_probability(statistics.price_matches, statistics.price_matches,
+            statistics.samples, margin).ok()?;
         let fill_probability = price_match
-            .mul(trained_fill_given_price.hull(scored_fill_given_price)).ok()?
-            .probability().ok()?;
-        outcomes[0].probability.lower = outcomes[0].probability.lower
+            .mul(statistics.fill_given_price_bounds()?).ok()?.probability().ok()?;
+        let zero = outcomes.first_mut()?;
+        zero.probability.lower = zero.probability.lower
             .max((1.0 - fill_probability.upper).next_down().max(0.0));
-        outcomes[0].probability.upper = outcomes[0].probability.upper
+        zero.probability.upper = zero.probability.upper
             .min((1.0 - fill_probability.lower).next_up().min(1.0));
         let masses: Vec<_> = outcomes.iter().map(|outcome| outcome.probability).collect();
         mm_core::control::interval::nominal_probabilities(&masses).ok()?;
-        let mut fill_tails = Vec::with_capacity(outcomes.len().saturating_sub(1));
-        for &(minimum_lots, _) in self.key.quantity_bands().iter().skip(1) {
-            let predicted = training.fill_tail(self.key, minimum_lots, None)?;
-            let observed = scored.fill_tail(self.key, minimum_lots, frozen_training_samples)?;
-            if predicted.lower > observed.upper || observed.lower > predicted.upper {
-                return None;
-            }
-            let tail = predicted.hull(observed);
-            fill_tails.push(if minimum_lots == 1 {
-                tail.clamp(fill_probability.lower, fill_probability.upper).ok()?
+        let fill_tails = bands.iter().skip(1).map(|&(minimum_lots, _)| {
+            let tail = statistics.fill_tail(self.key, minimum_lots)?;
+            if minimum_lots == 1 {
+                tail.clamp(fill_probability.lower, fill_probability.upper).ok()
             } else {
-                tail
-            });
-        }
-        Some(FillCell {
-            key: self.key, shared_service: false,
-            native_trade_evidence_version: self.native_trade_evidence_version,
-            service_feature_cells: std::array::from_fn(|_| Vec::new()),
-            joint_service_features: Vec::new(),
-            outcomes, price_match, fill_tails,
-            fill_rate_log_multiplier,
-            trained_through: training.through.clone()?,
-            first_scored_at: scored.first_origin.clone()?,
-            scored_through: scored.through.clone()?,
-            valid_until_ns: training.oldest_ns.min(scored.oldest_ns).checked_add(age_ns)?,
-            training_samples: training.samples,
-            scored_samples: scored.samples,
-            censored_samples: training.censored + scored.censored,
-            fill_brier: scored.fill_brier / scored.scored_exact as f64,
-            lots_mse: scored.lots_squared_error / scored.scored_exact as f64,
-            joint_mse: scored.joint_squared_error / scored.scored_joint as f64,
-        })
+                Some(tail)
+            }
+        }).collect::<Option<Vec<_>>>()?;
+        Some((outcomes, price_match, fill_tails))
     }
 
-    fn calibrated_service(&self, age_ns: u64, minimum_fills: u64) -> Option<FillCell> {
-        let (training, scored) = (&self.training, &self.scoring);
-        let trained_rate = self.frozen_service_rate?;
+    fn service_coverage(&self, minimum_fills: u64) -> Option<([Vec<u16>; 6], Vec<u64>)> {
+        let statistics = &self.statistics;
         let checks = (MAX_JOINT_SERVICE_FEATURES + 6 * 256 + i64::BITS as usize) as f64;
-        if scored.service_checks.is_empty() || scored.service_tail_checks.is_empty()
-            || scored.service_checks.values().chain(scored.service_tail_checks.values())
-                .any(|check| !check.consistent(training.samples, checks))
+        if statistics.structural_positive < minimum_fills
+            || statistics.service_checks.is_empty() || statistics.service_tail_checks.is_empty()
+            || statistics.service_checks.values().chain(statistics.service_tail_checks.values())
+                .any(|check| !check.consistent(checks))
         {
             return None;
         }
-        let joint_service_features = scored.joint_service_checks.iter()
+        let joint_features = statistics.joint_service_checks.iter()
             .filter_map(|(&signature, check)| {
-                (training.joint_service_checks.contains_key(&signature)
-                    && check.samples.saturating_sub(check.unknown) >= minimum_fills.max(2)
-                    && check.consistent(training.samples, checks))
-                    .then_some(signature)
+                (check.samples.saturating_sub(check.unknown) >= minimum_fills.max(2)
+                    && check.consistent(checks)).then_some(signature)
             }).collect::<Vec<_>>();
-        if joint_service_features.is_empty() {
+        if joint_features.is_empty() {
             return None;
         }
-        let scored_rate = scored.fill_rate_log_multiplier(training.samples)?;
-        if trained_rate.lower > scored_rate.upper || scored_rate.lower > trained_rate.upper {
-            return None;
-        }
-        let support = Interval { lower: 0.0, upper: 1.0 };
-        let outcome = FillOutcome { probability: support, mark_move_ticks: self.mark_support };
-        Some(FillCell {
-            key: self.key.service_key(),
-            shared_service: true,
-            native_trade_evidence_version: self.native_trade_evidence_version,
-            joint_service_features,
-            service_feature_cells: std::array::from_fn(|index| {
-                scored.service_checks.keys().filter_map(|&key| {
-                    (usize::from(key / 256) == index).then_some(key % 256)
-                }).collect()
-            }),
-            outcomes: vec![outcome; 2],
-            price_match: Interval::point(1.0),
-            fill_tails: vec![support],
-            fill_rate_log_multiplier: Some(trained_rate.hull(scored_rate)),
-            trained_through: training.through.clone()?,
-            first_scored_at: scored.first_origin.clone()?,
-            scored_through: scored.through.clone()?,
-            valid_until_ns: training.oldest_ns.min(scored.oldest_ns).checked_add(age_ns)?,
-            training_samples: training.structural_hazard_samples,
-            scored_samples: scored.structural_hazard_samples,
-            censored_samples: training.censored + scored.censored,
-            fill_brier: scored.fill_brier / scored.scored_exact.max(1) as f64,
-            lots_mse: scored.lots_squared_error / scored.scored_exact.max(1) as f64,
-            joint_mse: scored.joint_squared_error / scored.scored_joint.max(1) as f64,
-        })
+        let feature_cells = std::array::from_fn(|index| {
+            statistics.service_checks.keys().filter_map(|&key| {
+                (usize::from(key / 256) == index).then_some(key % 256)
+            }).collect()
+        });
+        Some((feature_cells, joint_features))
     }
 
-    fn publish(&self, minimum_fills: u64, support: &MarketSupport) -> Option<FillCell> {
-        if self.native_trade_evidence_version != NATIVE_TRADE_EVIDENCE_VERSION {
-            return None;
-        }
-        if !self.shared_service && self.conditional_context.is_none() {
-            return None;
-        }
+    fn publish(&self, minimum_fills: u64, support: &MarketSupport, age_ns: u64) -> Option<FillCell> {
         let width = (support.maximum_mark_ticks - support.minimum_mark_ticks) as f64;
-        let cell = self.published.as_ref()?;
-        (self.mark_support == (Interval { lower: -width, upper: width })
-            && cell.training_samples >= minimum_fills.max(2)).then(|| cell.clone())
+        if self.mark_support != (Interval { lower: -width, upper: width }) {
+            return None;
+        }
+        let statistics = &self.statistics;
+        let first_scored_at = self.first_scored_at.clone()?;
+        let scored_through = self.scored_through.clone()?;
+        let trained_through = statistics.through.clone()?;
+        let (outcomes, price_match, fill_tails, service_feature_cells, joint_service_features, multiplier) =
+            if self.shared_service {
+                let multiplier = self.service_rate?;
+                let (cells, features) = self.service_coverage(minimum_fills)?;
+                let probability = Interval { lower: 0.0, upper: 1.0 };
+                let outcome = FillOutcome { probability, mark_move_ticks: self.mark_support };
+                (vec![outcome; 2], Interval::point(1.0), vec![probability], cells, features, Some(multiplier))
+            } else {
+                let (outcomes, price_match, fill_tails) = self.calibrated(minimum_fills)?;
+                (outcomes, price_match, fill_tails, std::array::from_fn(|_| Vec::new()), Vec::new(), None)
+            };
+        Some(FillCell {
+            key: self.key,
+            market_basis_sha256: self.market_basis_sha256.clone(),
+            shared_service: self.shared_service,
+            native_trade_evidence_version: NATIVE_TRADE_EVIDENCE_VERSION,
+            service_feature_cells,
+            joint_service_features,
+            outcomes,
+            price_match,
+            fill_tails,
+            fill_rate_log_multiplier: multiplier,
+            trained_through,
+            first_scored_at,
+            scored_through,
+            valid_until_ns: statistics.oldest_ns.checked_add(age_ns)?,
+            training_samples: if self.shared_service { statistics.structural_hazard_samples } else { statistics.samples },
+            scored_samples: self.scored_samples,
+            censored_samples: if self.shared_service { statistics.structural_unknown } else { statistics.censored },
+            fill_brier: statistics.fill_brier / statistics.scored_exact.max(1) as f64,
+            lots_mse: statistics.lots_squared_error / statistics.scored_exact.max(1) as f64,
+            joint_mse: statistics.joint_squared_error / statistics.scored_joint.max(1) as f64,
+        })
     }
 }
 

@@ -659,7 +659,6 @@ fn print_learner_recovery(path: &std::path::Path) {
             "wal_sequence",
             "window_records",
             "incumbent_parameters_sha256",
-            "challenger_parameters_sha256",
         ] {
             let value = field(key).filter(|v| !v.is_null()).map(ToString::to_string);
             println!("  {key}: {}", value.as_deref().unwrap_or("Unknown"));

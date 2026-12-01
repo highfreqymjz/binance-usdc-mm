@@ -2,18 +2,18 @@
 //! bounds, including the Learner-selected inventory reference policy.
 use super::interval::Interval;
 use super::inventory::{
-    InventoryBoundary, InventoryReviewPath, InventoryValues,
+    FrozenInventoryPolicy, InventoryBoundary, InventoryReviewPath, InventoryValues,
 };
 use super::kernel::{KernelOrder, RestingAge};
 use super::mark_risk::{MarkVariation, OfficialMarkRiskEvidence};
-use super::model::{Watermark, is_sha256};
+use super::model::{Model, Watermark, is_sha256};
 use super::reward::{OperatingConstraints, ValueVector};
 use super::terminal::TerminalExitEvidence;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 47;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 50;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -89,6 +89,177 @@ pub struct ClearanceScope {
     pub concurrent_orders_sha256: [u8; 32],
 }
 
+/// One resting-order coordinate in a jointly observed portfolio cut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestingPortfolioOrderBounds {
+    pub source_order_index: u32,
+    pub side: i8,
+    pub price_ticks: i64,
+    pub total_lots: i64,
+    pub minimum_remaining_lots: i64,
+    pub maximum_remaining_lots: i64,
+    pub ahead_lots: Interval,
+    pub minimum_resting_age_ns: u64,
+    pub maximum_resting_age_ns: u64,
+}
+
+/// One explicitly observed successor subset of a jointly resting portfolio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestingPortfolioSubsetBounds {
+    pub inventory_lots: i64,
+    pub members: Vec<RestingPortfolioOrderBounds>,
+    pub residual: ValueVector,
+}
+
+/// Joint whole-path residuals indexed by the complete resting portfolio and
+/// every reachable successor subset. Each nonempty subset is independently
+/// observed as a portfolio trajectory, never assembled from marginal orders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestingPortfolioBounds {
+    pub inventory_lots: i64,
+    pub spread_ticks: i64,
+    pub orders: Vec<RestingPortfolioOrderBounds>,
+    pub successor_inventory_lots: Vec<i64>,
+    pub subsets: Vec<RestingPortfolioSubsetBounds>,
+}
+
+impl RestingPortfolioBounds {
+    fn identity(&self) -> (i64, i64, Vec<(i8, i64, i64, i64, i64, u64, u64, u64, u64)>) {
+        (self.inventory_lots, self.spread_ticks, self.orders.iter().map(|order| (
+            order.side, order.price_ticks, order.total_lots,
+            order.minimum_remaining_lots, order.maximum_remaining_lots,
+            order.ahead_lots.lower.to_bits(), order.ahead_lots.upper.to_bits(),
+            order.minimum_resting_age_ns, order.maximum_resting_age_ns,
+        )).collect())
+    }
+
+    fn validate(&self, maximum_gross_lots: u32, maximum_portfolio_lots: u32) -> Result<()> {
+        let count = self.orders.len();
+        if count == 0 || count >= usize::BITS as usize || self.spread_ticks <= 0 {
+            return Err("invalid joint resting portfolio domain".into());
+        }
+        let mut order_total = 0i64;
+        for (index, order) in self.orders.iter().enumerate() {
+            order.ahead_lots.validate()?;
+            order_total = order_total.checked_add(order.total_lots)
+                .ok_or("joint resting order total overflow")?;
+            if order.source_order_index != index as u32
+                || !matches!(order.side, -1 | 1) || order.price_ticks <= 0
+                || order.total_lots <= 0 || order.minimum_remaining_lots <= 0
+                || order.minimum_remaining_lots > order.maximum_remaining_lots
+                || order.maximum_remaining_lots > order.total_lots
+                || order.ahead_lots.lower < 0.0
+                || order.minimum_resting_age_ns > order.maximum_resting_age_ns
+                || (index > 0 && (
+                    self.orders[index - 1].side,
+                    self.orders[index - 1].price_ticks,
+                    self.orders[index - 1].total_lots,
+                ) > (order.side, order.price_ticks, order.total_lots))
+            {
+                return Err("invalid or unsorted joint resting order descriptor".into());
+            }
+        }
+        if order_total > i64::from(maximum_gross_lots)
+            || order_total > i64::from(maximum_portfolio_lots)
+            || self.inventory_lots.unsigned_abs().saturating_add(order_total as u64)
+                > u64::from(maximum_gross_lots)
+        {
+            return Err("joint resting source portfolio exceeds its certified exposure domain".into());
+        }
+        if self.successor_inventory_lots.is_empty()
+            || self.successor_inventory_lots.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.successor_inventory_lots.binary_search(&self.inventory_lots).is_err()
+        {
+            return Err("joint resting successor inventory domain is invalid".into());
+        }
+        if !self.successor_inventory_lots.contains(&self.inventory_lots)
+            || order_total <= 0
+        {
+            return Err("joint resting source inventory or order domain is invalid".into());
+        }
+        let expected = 1usize.checked_shl(count as u32).ok_or("joint resting subset count overflow")?;
+        let expected_total = expected.checked_mul(self.successor_inventory_lots.len())
+            .ok_or("joint resting subset domain overflow")?;
+        if self.subsets.len() != expected_total {
+            return Err("joint resting evidence lacks a reachable successor subset".into());
+        }
+        let mut previous_key = None;
+        for subset in &self.subsets {
+            let mut mask = 0usize;
+            let mut previous_index = None;
+            for member in &subset.members {
+                let index = usize::try_from(member.source_order_index).map_err(|_| "joint resting member index overflow")?;
+                let Some(origin) = self.orders.get(index) else {
+                    return Err("joint resting subset member is outside its source portfolio".into());
+                };
+                if previous_index.is_some_and(|previous| previous >= index)
+                    || member.side != origin.side || member.price_ticks != origin.price_ticks
+                    || member.total_lots != origin.total_lots
+                    || member.minimum_remaining_lots < origin.minimum_remaining_lots
+                    || member.maximum_remaining_lots > origin.maximum_remaining_lots
+                    || member.minimum_remaining_lots <= 0
+                    || member.minimum_remaining_lots > member.maximum_remaining_lots
+                    || member.maximum_remaining_lots > member.total_lots
+                    || member.ahead_lots.validate().is_err()
+                    || member.ahead_lots.lower < 0.0
+                    || member.ahead_lots.upper > origin.ahead_lots.upper
+                    || member.minimum_resting_age_ns < origin.minimum_resting_age_ns
+                    || member.minimum_resting_age_ns > member.maximum_resting_age_ns
+                {
+                    return Err("joint resting subset descriptor escapes its source domain".into());
+                }
+                mask |= 1usize << index;
+                previous_index = Some(index);
+            }
+            let key = (subset.inventory_lots, mask);
+            if previous_key.is_some_and(|previous| previous >= key)
+                || self.successor_inventory_lots.binary_search(&subset.inventory_lots).is_err()
+            {
+                return Err("joint resting successor subsets are unsorted or duplicated".into());
+            }
+            let mut minimum_delta = 0i64;
+            let mut maximum_delta = 0i64;
+            let mut remaining_maximum = 0u64;
+            for (index, origin) in self.orders.iter().enumerate() {
+                let selected = subset.members.iter().find(|member| member.source_order_index as usize == index);
+                // The source inventory already includes fills before this cut.
+                // Only later fills can move its successor inventory.
+                let maximum_fill = selected.map_or(origin.maximum_remaining_lots, |member|
+                    origin.maximum_remaining_lots - member.minimum_remaining_lots);
+                let (minimum, maximum) = if origin.side > 0 {
+                    (0, maximum_fill)
+                } else {
+                    (-maximum_fill, 0)
+                };
+                minimum_delta = minimum_delta.checked_add(minimum).ok_or("joint resting inventory overflow")?;
+                maximum_delta = maximum_delta.checked_add(maximum).ok_or("joint resting inventory overflow")?;
+                if let Some(member) = selected {
+                    remaining_maximum = remaining_maximum.saturating_add(member.maximum_remaining_lots as u64);
+                }
+            }
+            let minimum_inventory = self.inventory_lots.checked_add(minimum_delta)
+                .ok_or("joint resting inventory overflow")?;
+            let maximum_inventory = self.inventory_lots.checked_add(maximum_delta)
+                .ok_or("joint resting inventory overflow")?;
+            if subset.inventory_lots < minimum_inventory || subset.inventory_lots > maximum_inventory
+                || subset.inventory_lots.unsigned_abs().saturating_add(remaining_maximum)
+                    > u64::from(maximum_gross_lots)
+            {
+                return Err("joint resting subset inventory escapes its reachable exposure domain".into());
+            }
+            if mask == 0 && subset.residual != ValueVector::zero() {
+                return Err("empty joint resting successor must have zero residual".into());
+            }
+            subset.residual.validate()?;
+            previous_key = Some(key);
+        }
+        Ok(())
+    }
+}
+
 /// Independently qualified joint execution values for a provisional solve.
 #[derive(Debug, Clone, Serialize)]
 pub struct OrderContinuationEvidence {
@@ -105,6 +276,7 @@ pub struct OrderContinuationEvidence {
     pub clearance_scopes: Vec<ClearanceScope>,
     pub clearance_branches: Vec<(ClearanceScope, super::model::CommandEffectKey, bool)>,
     pub resting_orders: Vec<RestingOrderBounds>,
+    pub joint_resting_portfolios: Vec<RestingPortfolioBounds>,
     pub inventory_reference: ValueVector,
     pub pending_command: ContinuationLotBounds,
     pub uncovered_command: ContinuationLotBounds,
@@ -138,6 +310,16 @@ pub struct HorizonFundingEvidence {
     pub operating_end_ns: u64,
     pub valid_until_ns: u64,
     pub settlements: Vec<HorizonFundingSettlement>,
+}
+
+impl HorizonFundingEvidence {
+    /// Exit samples exclude Funding. Settlements already valued in the
+    /// inventory recursion must end before the exit period starts.
+    pub fn covers_funding_free_disposal(&self, cutoff_ns: u64) -> bool {
+        self.operating_end_ns <= cutoff_ns
+            && cutoff_ns < self.first_excluded_earliest_ns
+            && self.settlements.iter().all(|settlement| settlement.latest_ns <= self.operating_end_ns)
+    }
 }
 
 /// Components produced independently of the reference solve. The core
@@ -218,14 +400,14 @@ pub enum ContinuationApproximation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         valuation_inputs_sha256: Option<String>,
         policy_sha256: String,
+        frozen_policy: FrozenInventoryPolicy,
         provisional_values_sha256: String,
         values_sha256: String,
         wait_coverage_sha256: String,
         residual: ValueVector,
     },
-    /// Internal solve input. A draft cannot be serialized, validated for
-    /// publication, or installed by the Trader.
-    #[serde(skip)]
+    /// Short-term evidence used by a solve or by a transport with a validated
+    /// source value. This cannot qualify as the source of a publication.
     ProvisionalRenewal,
 }
 
@@ -259,6 +441,7 @@ pub struct LocalContinuation {
     pub funding_evidence: Option<HorizonFundingEvidence>,
     pub inventory_boundary: InventoryBoundary,
     pub resting_orders: Vec<RestingOrderBounds>,
+    pub joint_resting_portfolios: Vec<RestingPortfolioBounds>,
     /// Range of inventory-only values over which the resting-order
     /// residual evidence was certified, including all times of use.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -267,11 +450,6 @@ pub struct LocalContinuation {
     /// Covers all effects, fills, Funding, and exit while a command is owed.
     #[serde(deserialize_with = "Option::deserialize")]
     pub pending_command: Option<ContinuationLotBounds>,
-    /// Joint residual relative to the inventory-only reference at review.
-    /// Covers every reachable subset, including the empty set, every generation,
-    /// price and queue in the qualified model and the entire gross/time domain.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub joint_resting_residual: Option<ValueVector>,
     /// Total policy value from the action cut, excluding the initial request,
     /// when its first cut cannot be allocated to a clean result or public event.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -284,14 +462,37 @@ impl LocalContinuation {
             .is_ok_and(|n| self.scored_order_lots.binary_search(&n).is_ok()))
     }
 
-    pub fn matches_solve_inputs(&self, fresh: &Self) -> Result<bool> {
-        match (&self.approximation, &fresh.approximation) {
-            (ContinuationApproximation::LocalReview { inputs_sha256, .. }, ContinuationApproximation::ProvisionalRenewal) =>
-                Ok(inputs_sha256 == &fresh.renewal_inputs_sha256()?),
-            (ContinuationApproximation::ExactSettledFlat, ContinuationApproximation::ExactSettledFlat) =>
-                Ok(self == fresh),
-            _ => Ok(false),
-        }
+    /// Scheduling comparison. Publication validation still binds the full
+    /// evidence, including its source, validity and committed WAL watermark.
+    pub fn matches_solve_inputs(&self, fresh: &Self) -> bool {
+        let flat = |continuation: &Self| {
+            matches!(&continuation.approximation, ContinuationApproximation::ExactSettledFlat)
+        };
+        let mark = |continuation: &Self| {
+            continuation.official_mark_risk.as_ref().map(|mark| (mark.tick_atoms, mark.variation))
+        };
+        let boundary = &self.inventory_boundary;
+        let next_boundary = &fresh.inventory_boundary;
+        flat(self) == flat(fresh)
+            && self.market_parameters_sha256 == fresh.market_parameters_sha256
+            && self.operating_end_ns == fresh.operating_end_ns
+            && self.maximum_gross_lots == fresh.maximum_gross_lots
+            && self.maximum_order_portfolio_lots == fresh.maximum_order_portfolio_lots
+            && self.scored_order_lots == fresh.scored_order_lots
+            && self.clearance_scopes == fresh.clearance_scopes
+            && self.clearance_branches == fresh.clearance_branches
+            && mark(self) == mark(fresh)
+            && self.resting_orders == fresh.resting_orders
+            && self.joint_resting_portfolios == fresh.joint_resting_portfolios
+            && self.resting_inventory_reference == fresh.resting_inventory_reference
+            && self.pending_command == fresh.pending_command
+            && self.uncovered_command == fresh.uncovered_command
+            && boundary.same_cash_boundary(next_boundary)
+            && boundary.maximum_step_seconds == next_boundary.maximum_step_seconds
+            && boundary.poisson_tail_tolerance == next_boundary.poisson_tail_tolerance
+            && boundary.maximum_solver_work == next_boundary.maximum_solver_work
+            && boundary.maximum_command_attempts == next_boundary.maximum_command_attempts
+            && boundary.time_value_tolerance == next_boundary.time_value_tolerance
     }
 
     pub(crate) fn renewal_inputs_sha256(&self) -> Result<String> {
@@ -301,7 +502,7 @@ impl LocalContinuation {
             (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
                 self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
             (&self.clearance_branches, &self.clearance_scopes, &self.official_mark_risk, &self.resting_orders, &self.resting_inventory_reference,
-                &self.pending_command, &self.joint_resting_residual, &self.uncovered_command),
+                &self.joint_resting_portfolios, &self.pending_command, &self.uncovered_command),
             (&self.terminal_exit, &self.funding_evidence, &boundary.terminal,
                 boundary.maximum_step_seconds, boundary.poisson_tail_tolerance,
                 boundary.maximum_solver_work, boundary.maximum_command_attempts,
@@ -319,7 +520,7 @@ impl LocalContinuation {
             ContinuationApproximation::ProvisionalRenewal =>
                 Err("Unknown: provisional renewal cannot be published".into()),
             ContinuationApproximation::LocalReview { review_end_ns, inputs_sha256, cut_sha256, valuation_inputs_sha256, policy_sha256,
-                provisional_values_sha256, values_sha256, wait_coverage_sha256, stationary_wait_inputs, residual } => {
+                provisional_values_sha256, values_sha256, wait_coverage_sha256, stationary_wait_inputs, residual, .. } => {
                 if valuation_inputs_sha256.as_ref().is_some_and(|hash| !is_sha256(hash))
                     || stationary_wait_inputs.as_ref().is_some_and(|hash| !is_sha256(hash))
                     || *review_end_ns <= self.valid_from_ns || *review_end_ns > self.valid_until_ns
@@ -361,8 +562,9 @@ impl LocalContinuation {
         if self.maximum_gross_lots != 0 {
             self.official_mark_risk.as_ref().ok_or("Unknown: nonflat inventory lacks conditional Official Mark risk")?
                 .validate(&self.market_parameters_sha256, self.valid_from_ns, self.operating_end_ns)?;
-            self.terminal_exit.as_ref().ok_or("Unknown: nonflat inventory lacks authorized terminal exit evidence")?
-                .validate(&self.inventory_boundary.terminal, self.operating_end_ns)?;
+            let exit = self.terminal_exit.as_ref()
+                .ok_or("Unknown: nonflat inventory lacks authorized terminal exit evidence")?;
+            exit.validate(&self.inventory_boundary.terminal, self.operating_end_ns)?;
             let funding = self.funding_evidence.as_ref()
                 .ok_or("Unknown: nonflat inventory lacks horizon Funding evidence")?;
             funding.through.validate()?;
@@ -373,6 +575,11 @@ impl LocalContinuation {
                 || funding.settlements.len() != self.inventory_boundary.funding.len()
             {
                 return Err("Unknown: Funding evidence does not cover the continuation horizon".into());
+            }
+            if self.inventory_boundary.terminal.iter().any(|row| row.lots != 0)
+                && !funding.covers_funding_free_disposal(exit.scope.disposal_cutoff_ns)
+            {
+                return Err("Unknown: Funding calendar does not cover nonflat inventory disposal".into());
             }
             for (settlement, cash) in funding.settlements.iter().zip(&self.inventory_boundary.funding) {
                 settlement.rate.validate()?;
@@ -408,9 +615,9 @@ impl LocalContinuation {
                 || self.funding_evidence.is_some()
                 || self.inventory_boundary.model_error != ValueVector::zero()
                 || !self.resting_orders.is_empty()
+                || !self.joint_resting_portfolios.is_empty()
                 || self.resting_inventory_reference.is_some()
                 || self.pending_command.is_some()
-                || self.joint_resting_residual.is_some()
                 || self.uncovered_command.is_some()
                 || !self.inventory_boundary.funding.is_empty())
         {
@@ -418,13 +625,19 @@ impl LocalContinuation {
         }
         if let Some(reference) = &self.resting_inventory_reference {
             reference.validate()?;
-        } else if !self.resting_orders.is_empty() || self.joint_resting_residual.is_some() {
+        } else if !self.resting_orders.is_empty() || !self.joint_resting_portfolios.is_empty() {
             return Err("resting-order evidence lacks an inventory reference domain".into());
         }
-        if let Some(effect) = &self.joint_resting_residual {
-            effect.validate()?;
-            effect.intersect(&ValueVector::zero())
-                .map_err(|_| "joint residual excludes the empty successor portfolio")?;
+        let mut previous_portfolio = None;
+        for portfolio in &self.joint_resting_portfolios {
+            portfolio.validate(self.maximum_gross_lots, self.maximum_order_portfolio_lots)?;
+            if portfolio.orders.iter().map(|order| order.total_lots).sum::<i64>() > i64::from(self.maximum_order_portfolio_lots)
+                || portfolio.orders.iter().map(|order| order.total_lots).sum::<i64>() > i64::from(self.maximum_gross_lots)
+                || previous_portfolio.is_some_and(|previous| previous >= portfolio.identity())
+            {
+                return Err("joint resting portfolios are unsorted or exceed the certified gross domain".into());
+            }
+            previous_portfolio = Some(portfolio.identity());
         }
         if self.inventory_boundary.funding.iter().any(|cash| cash.earliest_remaining_seconds > self.maximum_remaining_seconds
             || cash.settlement_ns > self.operating_end_ns
@@ -481,7 +694,7 @@ impl LocalContinuation {
     }
 
     pub fn validate_inventory_reference(&self, values: &InventoryValues) -> Result<()> {
-        if self.resting_orders.is_empty() && self.joint_resting_residual.is_none()
+        if self.resting_orders.is_empty() && self.joint_resting_portfolios.is_empty()
             && self.pending_command.is_none() && self.uncovered_command.is_none() {
             return Ok(());
         }
@@ -627,11 +840,25 @@ impl LocalContinuation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ContinuationTransport {
+    pub model_sha256: String,
+    pub evidence_through: Watermark,
+    pub valuation_cut_sha256: String,
+    pub continuation: std::sync::Arc<LocalContinuation>,
+    /// Change to the source policy's frozen score under the candidate inputs
+    /// at this transport's valuation cut. Includes zero for stopped branches.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub frozen_score_change: Option<Interval>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlSnapshot {
     #[serde(skip)]
     pub sha256_cache: std::sync::OnceLock<String>,
     pub schema_version: u32,
     pub model_sha256: String,
+    pub market_scope_sha256: String,
     pub authorization_sha256: String,
     /// Exact source valuation facts. Ranking transport is certified only for
     /// this cut, the source clock and the original review duration.
@@ -648,6 +875,8 @@ pub struct ControlSnapshot {
     /// Stationary Wait evidence in inventory lattice order.
     pub stationary_wait_coverage: std::sync::Arc<[bool]>,
     pub constraints: OperatingConstraints,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub transport: Option<ContinuationTransport>,
 }
 
 impl PartialEq for ControlSnapshot {
@@ -656,9 +885,124 @@ impl PartialEq for ControlSnapshot {
     }
 }
 impl ControlSnapshot {
+    pub fn market_scope(model: &Model) -> Result<String> {
+        crate::joint::controller::fingerprint(&(
+            "control-reference-market-scope-v1", model.market.basis_sha256()?, &model.support,
+        ))
+    }
+
+    pub fn active_model_sha256(&self) -> &str {
+        self.transport.as_ref().map_or(self.model_sha256.as_str(), |transport| transport.model_sha256.as_str())
+    }
+
+    pub fn active_evidence_through(&self) -> &Watermark {
+        self.transport.as_ref().map_or(&self.evidence_through, |transport| &transport.evidence_through)
+    }
+
+    pub fn active_published_at_ns(&self) -> u64 {
+        self.transport.as_ref().map_or(self.published_at_ns, |transport| transport.continuation.valid_from_ns)
+    }
+
+    pub fn active_valid_until_ns(&self) -> u64 {
+        let limit = self.valid_until_ns.min(self.active_continuation().valid_until_ns);
+        match &self.continuation.approximation {
+            ContinuationApproximation::LocalReview { review_end_ns, .. } => limit.min(*review_end_ns),
+            _ => limit,
+        }
+    }
+
+    pub(crate) fn frozen_score_change_at(
+        &self, now_ns: u64, valuation_cut_sha256: Option<&str>,
+    ) -> Option<Interval> {
+        let transport = self.transport.as_ref()?;
+        if now_ns != transport.continuation.valid_from_ns
+            || valuation_cut_sha256 != Some(transport.valuation_cut_sha256.as_str())
+        {
+            return None;
+        }
+        transport.frozen_score_change
+    }
+
+    pub fn active_continuation(&self) -> &LocalContinuation {
+        self.transport.as_ref().map_or(self.continuation.as_ref(), |transport| transport.continuation.as_ref())
+    }
+
+    pub fn try_transport(
+        &self, model: &Model, model_sha256: &str, through: &Watermark, valuation_cut_sha256: String,
+        continuation: std::sync::Arc<LocalContinuation>,
+    ) -> Result<Self> {
+        if self.market_scope_sha256 != Self::market_scope(model)?
+            || !through.covers(self.active_evidence_through())
+            || !model.evidence_covered_by(through)
+            || continuation.valid_from_ns < self.active_published_at_ns()
+            || (model_sha256 == self.active_model_sha256()
+                && through.sequence <= self.active_evidence_through().sequence)
+        {
+            return Err("reference transport exceeds the original market scope".into());
+        }
+        let mut result = self.clone();
+        result.sha256_cache = Default::default();
+        result.transport = Some(ContinuationTransport {
+            model_sha256: model_sha256.to_owned(), evidence_through: through.clone(),
+            valuation_cut_sha256, continuation, frozen_score_change: None,
+        });
+        result.validate_transport()?;
+        Ok(result)
+    }
+
+    fn validate_transport(&self) -> Result<()> {
+        let Some(transport) = &self.transport else { return Ok(()) };
+        let fresh = &transport.continuation;
+        let source = &self.continuation;
+        if let Some(change) = transport.frozen_score_change {
+            change.validate()?;
+            if !change.contains(0.0) {
+                return Err("frozen score change must include stopped branches".into());
+            }
+        }
+        transport.evidence_through.validate()?;
+        fresh.validate_inputs()?;
+        if !is_sha256(&transport.model_sha256)
+            || (transport.model_sha256 == self.model_sha256
+                && transport.evidence_through.sequence <= self.evidence_through.sequence)
+            || !is_sha256(&transport.valuation_cut_sha256)
+            || !transport.evidence_through.covers(&self.evidence_through)
+            || !matches!(source.approximation, ContinuationApproximation::LocalReview { .. })
+            || !matches!(fresh.approximation, ContinuationApproximation::ProvisionalRenewal)
+            || !self.covers_source(fresh.valid_from_ns) || self.review_expired(fresh.valid_from_ns)
+            || fresh.operating_end_ns != source.operating_end_ns
+            || !fresh.inventory_boundary.same_schedule(&source.inventory_boundary)
+        {
+            return Err("reference transport differs in time, terminal inventory or Funding domain".into());
+        }
+        if fresh.official_mark_risk.as_ref().is_none_or(|risk| !transport.evidence_through.covers(&risk.through))
+            || fresh.terminal_exit.as_ref().is_none_or(|exit| {
+                !transport.evidence_through.covers(&exit.scope.through)
+                    || exit.scope.authorization_sha256 != self.authorization_sha256
+                    || exit.scope.model_sha256 != transport.model_sha256
+            })
+            || fresh.funding_evidence.as_ref().is_none_or(|funding| {
+                !transport.evidence_through.covers(&funding.through)
+                    || funding.authorization_sha256 != self.authorization_sha256
+                    || funding.model_sha256 != transport.model_sha256
+                    || funding.valuation_cut_sha256 != transport.valuation_cut_sha256
+            })
+        {
+            return Err("reference transport lacks current short-term evidence".into());
+        }
+        fresh.validate_inventory_reference(&self.inventory_values)
+    }
+
+    pub fn transport_requires_frozen_bound(&self) -> bool {
+        self.transport.as_ref().is_some_and(|transport| {
+            !transport.continuation.inventory_boundary.same_cash_boundary(&self.continuation.inventory_boundary)
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.require_current_schema()?;
         if !is_sha256(&self.model_sha256)
+            || !is_sha256(&self.market_scope_sha256)
             || !is_sha256(&self.authorization_sha256)
             || !is_sha256(&self.valuation_cut_sha256)
             || self.valid_until_ns <= self.published_at_ns
@@ -687,7 +1031,8 @@ impl ControlSnapshot {
         }
         self.inventory_values.validate(&self.continuation.inventory_boundary, self.continuation.maximum_remaining_seconds)?;
         self.continuation.validate_inventory_reference(&self.inventory_values)?;
-        if let ContinuationApproximation::LocalReview { cut_sha256, values_sha256, wait_coverage_sha256, .. } = &self.continuation.approximation {
+        if let ContinuationApproximation::LocalReview { cut_sha256, values_sha256, wait_coverage_sha256, frozen_policy, .. } = &self.continuation.approximation {
+            frozen_policy.validate(self.inventory_values.lots())?;
             if self.published_at_ns != self.continuation.valid_from_ns || cut_sha256 != &self.valuation_cut_sha256
                 || *values_sha256 != crate::joint::controller::fingerprint(&self.inventory_values)?
                 || *wait_coverage_sha256 != crate::joint::controller::fingerprint(&self.stationary_wait_coverage)?
@@ -705,6 +1050,12 @@ impl ControlSnapshot {
             return Err("control snapshot exceeds its local continuation evidence".into());
         }
         self.evidence_through.validate()?;
+        self.validate_transport()?;
+        if self.transport_requires_frozen_bound()
+            && self.transport.as_ref().is_none_or(|transport| transport.frozen_score_change.is_none())
+        {
+            return Err("reference transport changes cash boundaries without a frozen score bound".into());
+        }
         self.constraints.validate()
     }
 
@@ -723,10 +1074,17 @@ impl ControlSnapshot {
         Ok(hash)
     }
     pub fn covers(&self, now_ns: u64) -> bool {
-        self.schema_version == SNAPSHOT_SCHEMA_VERSION && now_ns >= self.published_at_ns && now_ns < self.valid_until_ns
+        self.covers_source(now_ns)
+            && self.transport.as_ref().is_none_or(|transport| {
+                (transport.continuation.valid_from_ns..transport.continuation.valid_until_ns).contains(&now_ns)
+            })
     }
 
-    pub(crate) fn review_expired(&self, now_ns: u64) -> bool {
+    pub fn covers_source(&self, now_ns: u64) -> bool {
+        self.schema_version == SNAPSHOT_SCHEMA_VERSION && (self.published_at_ns..self.valid_until_ns).contains(&now_ns)
+    }
+
+    pub fn review_expired(&self, now_ns: u64) -> bool {
         matches!(
             &self.continuation.approximation,
             ContinuationApproximation::LocalReview { review_end_ns, .. } if now_ns >= *review_end_ns

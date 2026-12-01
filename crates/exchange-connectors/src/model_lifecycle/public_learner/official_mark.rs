@@ -4,10 +4,11 @@
 //! clock and omitted-path coverage can qualify an economic risk enclosure.
 use super::*;
 use mm_core::control::interval::Interval;
+use mm_core::control::model::MarketLaw;
 
 const COORDINATES: usize = 5;
 const RESPONSES: usize = 3;
-pub(super) const CHECKPOINT: &str = "official-mark-v2.json.gz";
+pub(super) const CHECKPOINT: &str = "official-mark-v3.json.gz";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,7 +18,7 @@ struct Observation {
     price_atoms: i64,
     epoch: u64,
     connection: Option<u32>,
-    parameters_sha256: String,
+    market_basis_sha256: String,
     coordinates: [f64; COORDINATES],
 }
 
@@ -181,7 +182,7 @@ struct FrozenMoments {
     conditioning_history_sha256: String,
     training_information_sha256: String,
     coordinate_support: [[f64; 2]; COORDINATES],
-    parameters_sha256: String,
+    market_basis_sha256: String,
     trained_through_sequence: u64,
     training_rows: u64,
     coefficients: [[f64; RESPONSES]; COORDINATES],
@@ -263,7 +264,7 @@ pub(super) struct Learning {
     bookmark: Option<ReadPosition>,
     last_observation_sequence: Option<u64>,
     previous: Option<Observation>,
-    parameters_sha256: Option<String>,
+    market_basis_sha256: Option<String>,
     moments: ConditionalMoments,
     coordinate_support: Option<[[f64; 2]; COORDINATES]>,
     frozen: Option<FrozenMoments>,
@@ -319,7 +320,7 @@ pub(super) struct Status<'a> {
 /// Local renewal-reward estimate under a stationary marked receipt clock.
 /// The caller separately checks it against prospectively scored command paths.
 pub(in crate::model_lifecycle) fn local_rate(
-    config: &ConfigFile, policy: &PublicLearning, state: &State, parameters: &str,
+    config: &ConfigFile, policy: &PublicLearning, state: &State, market: &MarketLaw,
     through: &mm_core::control::model::Watermark, minimum: u64,
 ) -> Result<(Interval, String)> {
     let _retention = learner::try_read_retention(&policy.directory)?;
@@ -335,7 +336,8 @@ pub(in crate::model_lifecycle) fn local_rate(
         .filter(|cursor| !cursor.identified_gap()).and_then(|cursor| cursor.last.as_ref())
         .ok_or("Official Mark source lacks continuous observations")?;
     let scores = &law.prospective;
-    if !through.covers(&scored) || law.parameters_sha256 != parameters || prior.parameters_sha256 != parameters
+    let basis = market.basis_sha256()?;
+    if !through.covers(&scored) || law.market_basis_sha256 != basis || prior.market_basis_sha256 != basis
         || prior.receive_ns > mark.receive_ns || (prior.receive_ns == mark.receive_ns && prior.price_atoms != mark.price_atoms)
         || cursor.sampled_receive_ns != Some(mark.receive_ns)
         || prior.connection != cursor.connection || prior.epoch != cursor.epoch
@@ -343,13 +345,7 @@ pub(in crate::model_lifecycle) fn local_rate(
     {
         return Err("Official Mark QR coverage, source or held-out evidence unavailable".into());
     }
-    let current_coordinates = if prior.receive_ns == mark.receive_ns && cut.sequence == through.sequence {
-        prior.coordinates
-    } else {
-        let (basis, coordinates) = coordinates(state, state.clock_ns)?;
-        if basis != parameters { return Err("Official Mark conditioning model changed".into()); }
-        coordinates
-    };
+    let current_coordinates = coordinates_for_market(state, market, state.clock_ns, &basis)?;
     let prediction = law.predict(&current_coordinates).ok_or("Official Mark coordinates outside fitted domain")?;
     // Prediction uncertainty uses held-out RMS errors, in the units of each
     // response. This is a local statistical band, not a pathwise bound.
@@ -359,7 +355,8 @@ pub(in crate::model_lifecycle) fn local_rate(
         Interval::point(prediction[i]).add(Interval::new(-rms, rms)?)?.clamp(0.0, f64::MAX)
     };
     let rate = band(2)?.div_positive(band(0)?)?;
-    Ok((rate, fingerprint(&("local-mark-qr-rms-v1", scored, law, prior, through, current_coordinates, mark, rate))?))
+    Ok((rate, fingerprint(&("local-mark-qr-rms-v2", scored, law, prior, through,
+        &market.parameters_sha256, current_coordinates, mark, rate))?))
 }
 
 impl Learning {
@@ -519,10 +516,10 @@ impl Learning {
             {
                 return Err("Official-Mark receipt clock unresolved".into());
             }
-            let (parameters_sha256, coordinates) = coordinates?;
+            let (market_basis_sha256, coordinates) = coordinates?;
             Ok(Observation { record_sequence: batch.record_sequence,
                 receive_ns: mark.receive_ns, price_atoms: mark.price_atoms,
-                epoch: observation.epoch, connection: observation.connection, parameters_sha256, coordinates })
+                epoch: observation.epoch, connection: observation.connection, market_basis_sha256, coordinates })
         })();
         let current = match qualified {
             Ok(current) => current,
@@ -532,17 +529,16 @@ impl Learning {
                 return Ok(());
             }
         };
-        if self.parameters_sha256.as_ref() != Some(&current.parameters_sha256) {
-            self.interrupt(batch.record_sequence, "Official-Mark public conditioning law changed");
+        if self.market_basis_sha256.as_ref() != Some(&current.market_basis_sha256) {
+            self.interrupt(batch.record_sequence, "Official-Mark market observation basis changed");
             self.complete_score()?;
-            // Coordinates retain their physical meaning across parameter
-            // updates. Preserve all QR information and bind its conditioning
-            // history to the sequence where each new public law first applies.
+            self.moments = ConditionalMoments::default();
+            self.coordinate_support = None;
             self.conditioning_history_sha256 = Some(fingerprint(&(
-                "official-mark-conditioning-history-v2", &self.conditioning_history_sha256,
-                batch.record_sequence, &current.parameters_sha256,
+                "official-mark-conditioning-history-v3", &self.conditioning_history_sha256,
+                batch.record_sequence, &current.market_basis_sha256,
             ))?);
-            self.parameters_sha256 = Some(current.parameters_sha256.clone());
+            self.market_basis_sha256 = Some(current.market_basis_sha256.clone());
         }
         if let Some(previous) = &self.previous {
             // WAL order distinguishes receipts with equal receive timestamps.
@@ -590,15 +586,15 @@ impl Learning {
             });
         if ready && let Some(coefficients) = self.moments.coefficients(self.coordinate_support.is_some_and(|support| support[2] == [0.0, 0.0])) {
             self.complete_score()?;
-            let parameters_sha256 = self.parameters_sha256.clone().ok_or("Official-Mark conditioning identity missing")?;
+            let market_basis_sha256 = self.market_basis_sha256.clone().ok_or("Official-Mark conditioning identity missing")?;
             let coordinate_support = self.coordinate_support.ok_or("Official-Mark training coordinates missing")?;
             let training_information_sha256 = fingerprint(&(
                 &self.moments, coordinate_support, &self.conditioning_history_sha256, batch.record_sequence,
             ))?;
-            let sha256 = fingerprint(&("official-mark-discrete-conditional-moments-v2",
-                &parameters_sha256, &self.conditioning_history_sha256, &training_information_sha256,
+            let sha256 = fingerprint(&("official-mark-discrete-conditional-moments-v3",
+                &market_basis_sha256, &self.conditioning_history_sha256, &training_information_sha256,
                 coordinate_support, batch.record_sequence, self.moments.rows, coefficients))?;
-            self.frozen = Some(FrozenMoments { sha256, parameters_sha256,
+            self.frozen = Some(FrozenMoments { sha256, market_basis_sha256,
                 training_information_sha256, coordinate_support,
                 conditioning_history_sha256: self.conditioning_history_sha256.clone().ok_or("Official-Mark conditioning history missing")?,
                 trained_through_sequence: batch.record_sequence, training_rows: self.moments.rows,
@@ -611,11 +607,11 @@ impl Learning {
         let valid_hash = |value: &str| mm_core::journal::parse_hex(value).is_some();
         if self.through.is_some() != self.bookmark.is_some()
             || self.through.as_ref().is_some_and(|cut| !valid_hash(&cut.chain_hash))
-            || self.parameters_sha256.iter().chain(self.conditioning_history_sha256.iter())
+            || self.market_basis_sha256.iter().chain(self.conditioning_history_sha256.iter())
                 .chain(self.completed_laws_sha256.iter()).any(|value| !valid_hash(value))
-            || self.parameters_sha256.is_some() != self.conditioning_history_sha256.is_some()
+            || self.market_basis_sha256.is_some() != self.conditioning_history_sha256.is_some()
             || (self.observed_updates == 0) != self.last_observation_sequence.is_none()
-            || self.moments.rows != self.covered_increments
+            || self.moments.rows > self.covered_increments
             || self.covered_increments.checked_add(self.uncovered_updates)
                 .and_then(|count| count.checked_add(self.baseline_updates)) != Some(self.observed_updates)
             || self.coordinate_support.is_some() != (self.moments.rows > 0)
@@ -645,9 +641,9 @@ impl Learning {
             }
         }
         if let Some(previous) = &self.previous {
-            if previous.price_atoms <= 0 || !valid_hash(&previous.parameters_sha256)
+            if previous.price_atoms <= 0 || !valid_hash(&previous.market_basis_sha256)
                 || self.last_observation_sequence != Some(previous.record_sequence)
-                || self.parameters_sha256.as_ref() != Some(&previous.parameters_sha256)
+                || self.market_basis_sha256.as_ref() != Some(&previous.market_basis_sha256)
                 || previous.coordinates[0] != 1.0
                 || previous.coordinates.iter().any(|value| !value.is_finite())
             {
@@ -668,7 +664,7 @@ impl Learning {
         }
         if let Some(law) = &self.frozen {
             law.prospective.validate()?;
-            if self.parameters_sha256.as_ref() != Some(&law.parameters_sha256)
+            if self.market_basis_sha256.as_ref() != Some(&law.market_basis_sha256)
                 || self.conditioning_history_sha256.as_ref() != Some(&law.conditioning_history_sha256)
                 || !valid_hash(&law.training_information_sha256)
                 || law.coordinate_support.iter().any(|[lower, upper]|
@@ -685,8 +681,8 @@ impl Learning {
                 || self.completed_scores.last_sequence.is_some_and(|sequence| sequence > law.trained_through_sequence)
                 || self.completed_scores.censored_intervals.checked_add(law.prospective.censored_intervals)
                     .is_none_or(|count| count > self.coverage_breaks)
-                || law.sha256 != fingerprint(&("official-mark-discrete-conditional-moments-v2",
-                    &law.parameters_sha256, &Some(&law.conditioning_history_sha256),
+                || law.sha256 != fingerprint(&("official-mark-discrete-conditional-moments-v3",
+                    &law.market_basis_sha256, &Some(&law.conditioning_history_sha256),
                     &law.training_information_sha256, law.coordinate_support,
                     law.trained_through_sequence, law.training_rows, law.coefficients))?
             {
@@ -731,19 +727,31 @@ impl Learning {
 }
 
 pub(super) fn coordinates(state: &State, receive_ns: u64) -> Result<(String, [f64; COORDINATES])> {
+    let model = state.model.as_ref().ok_or("Official Mark awaits an available installed model")?;
+    let basis = model.market.basis_sha256()?;
+    let coordinates = coordinates_for_market(state, &model.market, receive_ns, &basis)?;
+    Ok((basis, coordinates))
+}
+
+fn coordinates_for_market(
+    state: &State, law: &MarketLaw, receive_ns: u64, basis: &str,
+) -> Result<[f64; COORDINATES]> {
     let installed = state.model.as_ref().filter(|model| receive_ns < model.expires_ns
         && state.model_fault.is_none() && state.model_unavailable.is_none())
         .ok_or("Official Mark awaits an available installed model")?;
     let market = state.market.as_ref().filter(|market| market.degraded.is_none())
         .ok_or("Official Mark current market coordinates unavailable")?;
+    if !std::ptr::eq(law, &installed.market) && installed.market.basis_sha256()? != basis {
+        return Err("Official Mark candidate does not share the installed observation basis".into());
+    }
     let mut memory = market.memory.clone();
-    memory.advance(&installed.market.parameters,
-        mm_core::control::model::model_time(installed.market.time_origin_ns, receive_ns)?)?;
+    memory.advance(&law.parameters,
+        mm_core::control::model::model_time(law.time_origin_ns, receive_ns)?)?;
     let features: [f64; 3] = market.features.as_slice().try_into().map_err(|_| "Official Mark feature dimension")?;
-    let rates = memory.rates(&installed.market.parameters, &features)?;
-    let channel = |kind| installed.market.parameters.channels.iter().position(|c| c.kind == kind)
+    let rates = memory.rates(&law.parameters, &features)?;
+    let channel = |kind| law.parameters.channels.iter().position(|c| c.kind == kind)
         .and_then(|i| rates.get(i)).map(|r| r.ln_1p()).ok_or("missing Official Mark rate");
     let result = [features[0], features[1], features[2], channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?];
     if result.iter().any(|x| !x.is_finite()) { return Err("Official Mark nonfinite public coordinates".into()); }
-    Ok((installed.market.parameters_sha256.clone(), result))
+    Ok(result)
 }

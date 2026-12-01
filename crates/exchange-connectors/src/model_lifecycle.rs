@@ -316,9 +316,10 @@ impl Lifecycle {
             .market
             .as_ref()
             .is_some_and(|market| market.degraded.is_none());
-        if covered && Self::memory_readiness(state).is_ok() && state.control.as_ref().is_some_and(|control| {
-            control.covers(state.clock_ns)
-        }) {
+        if covered && Self::memory_readiness(state).is_ok()
+            && state.model_cuts_verified() && state.control_cuts_verified()
+            && state.applicable_installed_control(state.clock_ns).is_ok()
+        {
             Phase::Active
         } else {
             Phase::Warming
@@ -519,45 +520,49 @@ impl Lifecycle {
                 }
             }
             Some(current) if &current != model_sha256 || !engine.state().model_cuts_verified() => {
-                let current_snapshot = snapshot.as_ref().filter(|snapshot| {
-                    &snapshot.model_sha256 == model_sha256 && snapshot.covers(now_ns)
-                });
-                if current_snapshot.is_none() {
-                    let current_bundle_is_valid = engine.state().model.as_ref().is_some_and(|installed| {
-                        installed.expires_ns > now_ns
-                            && installed.sha256().is_ok_and(|sha| sha == current)
-                    }) && engine.state().model_cuts_verified()
+                let installed = engine.state().model.as_deref().ok_or("market state lacks its installed model")?;
+                if !model.covers_model_evidence(installed) {
+                    self.status.refusal = Some("published model has stale evidence".into());
+                    return Ok(());
+                }
+                let same_basis = model.market.shares_memory_basis(&installed.market);
+                if same_basis {
+                    let installed_control = engine.state().applicable_installed_control(now_ns).ok();
+                    let published_snapshot = snapshot.as_ref().filter(|snapshot| {
+                        snapshot.active_model_sha256() == model_sha256.as_str()
+                            && engine.state().check_control_publication_order(snapshot, now_ns).is_ok()
+                    });
+                    if published_snapshot.is_none()
+                        && engine.state().model_cuts_verified()
                         && engine.state().control_cuts_verified()
-                        && engine.state().control.as_ref().is_some_and(|control| {
-                            control.model_sha256 == current && control.covers(now_ns)
-                        });
-                    if current_bundle_is_valid {
+                        && installed_control.is_some()
+                    {
                         self.status.refusal = Some(
                             "new model awaits a matching applicable control snapshot; retaining the current bundle".into(),
                         );
                         return Ok(());
                     }
-                }
-                if engine.state().model.as_ref().is_some_and(|installed| {
-                    model.market.shares_memory_basis(&installed.market)
-                }) {
-                    let control_copy = current_snapshot.map(|snapshot| {
-                        snapshot_sha256.as_ref().map(|sha| (snapshot, sha))
-                            .ok_or("published snapshot lacks an identity")
-                    }).transpose()?;
-                    match engine.switch_model(model.clone(), current_snapshot.cloned(), now_ns) {
+                    let control = if let Some(snapshot) = published_snapshot {
+                        let sha = snapshot_sha256.clone().ok_or("published snapshot lacks an identity")?;
+                        Some((snapshot.clone(), sha))
+                    } else if &current == model_sha256 && let Some(snapshot) = installed_control {
+                        Some((snapshot.clone(), snapshot.sha256()?))
+                    } else {
+                        None
+                    };
+                    match engine.switch_model(model.clone(), control.as_ref().map(|(snapshot, _)| snapshot.clone()), now_ns) {
                         Ok(_) => {
                             self.status.installs += 1;
-                            self.status.control_installs += u64::from(control_copy.is_some());
+                            self.status.control_installs += u64::from(control.is_some());
                             self.status.model_sha256 = Some(model_sha256.clone());
-                            self.status.control_sha256 = control_copy.map(|(_, sha)| sha.clone());
+                            self.status.control_sha256 = control.as_ref().map(|(_, sha)| sha.clone());
                             self.status.refusal = None;
                             self.write_copy(engine.state(), notes,
                                 format!("model-{:06}-{model_sha256}.json", engine.state().model_epoch),
                                 model, learner::MAX_PUBLICATION_BYTES);
-                            if let Some((snapshot, sha)) = control_copy {
+                            if let Some((snapshot, sha)) = control {
                                 self.write_copy(engine.state(), notes, format!("control-{sha}.json"),
-                                    snapshot, learner::MAX_CONTROL_BYTES);
+                                    &snapshot, learner::MAX_CONTROL_BYTES);
                             }
                             notes.push(Note {
                                 phase: self.phase(engine.state()),
@@ -575,7 +580,7 @@ impl Lifecycle {
                     && engine.state().active_orders().len() == 0
                     && engine.state().pending_commands().count() == 0
                 {
-                    match engine.retire_model("replaced by a newer publication", now_ns) {
+                    match engine.retire_model_for_replacement(model, now_ns) {
                         Ok(_) => {
                             session.clear_model();
                             self.status.retired_epochs += 1;
@@ -598,13 +603,9 @@ impl Lifecycle {
             }
             Some(_) => {
                 if snapshot.is_none() && let Some(installed) = engine.state().control.as_ref() {
-                    let installed_bundle_is_valid = engine.state().model.as_ref().is_some_and(|model| {
-                        model.expires_ns > now_ns
-                            && model.sha256().is_ok_and(|sha| sha == model_sha256.as_str())
-                    }) && engine.state().model_cuts_verified()
+                    let installed_bundle_is_valid = engine.state().model_cuts_verified()
                         && engine.state().control_cuts_verified()
-                        && installed.model_sha256 == *model_sha256
-                        && installed.covers(now_ns);
+                        && engine.state().applicable_installed_control(now_ns).is_ok();
                     if installed_bundle_is_valid {
                         self.status.refusal = Some(
                             "publication has no replacement control snapshot; retaining the current bundle".into(),
@@ -631,12 +632,12 @@ impl Lifecycle {
         // The control snapshot of the installed model.
         if let Some(snapshot) = snapshot {
             let sha = snapshot_sha256.as_ref().ok_or("published snapshot lacks an identity")?;
-            if &snapshot.model_sha256 != model_sha256
+            if snapshot.active_model_sha256() != model_sha256.as_str()
                 || (engine.state().control_cuts_verified() && self.status.control_sha256.as_ref() == Some(sha))
             {
                 return Ok(());
             }
-            if !snapshot.covers(now_ns) {
+            if !snapshot.covers(now_ns) || snapshot.review_expired(now_ns) {
                 self.status.refusal = Some("published control snapshot is outside its validity".into());
                 return Ok(());
             }
@@ -685,10 +686,10 @@ impl Lifecycle {
         }
         self.status.epoch = state.model_epoch;
         if let Some(control) = &state.control {
-            self.status.control_published_ns = Some(control.published_at_ns);
-            self.status.control_valid_until_ns = Some(control.valid_until_ns);
-            self.status.continuation_evidence_sha256 = control.covers(state.clock_ns)
-                .then(|| control.continuation.evidence_sha256.clone());
+            self.status.control_published_ns = Some(control.active_published_at_ns());
+            self.status.control_valid_until_ns = Some(control.active_valid_until_ns());
+            self.status.continuation_evidence_sha256 = (control.covers(state.clock_ns) && !control.review_expired(state.clock_ns))
+                .then(|| control.active_continuation().evidence_sha256.clone());
         } else {
             self.status.control_published_ns = None;
             self.status.control_valid_until_ns = None;

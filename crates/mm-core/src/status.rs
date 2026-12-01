@@ -182,6 +182,7 @@ pub struct DecisionSummary {
     pub identification: bool,
     pub economic_qualification: crate::control::select::EconomicQualification,
     pub learner_refresh_requested: bool,
+    pub continuation_replacement_error_per_second: Option<f64>,
     pub current: bool,
 }
 
@@ -305,6 +306,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 prepared_commands: record.plan.commands.len(),
                 economic_qualification: record.decision.economic_qualification,
                 learner_refresh_requested: record.decision.requests_learner_refresh(),
+                continuation_replacement_error_per_second: record.decision.continuation_replacement_error_per_second,
                 identification: record
                     .certificate
                     .as_ref()
@@ -340,10 +342,10 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .and_then(|model| model.execution.qualification.as_ref())
             .map(|proof| proof.valid_until_ns),
         control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,
-        control_valid_until_ns: state.control.as_ref().map(|control| control.valid_until_ns),
+        control_valid_until_ns: state.control.as_ref().map(|control| control.active_valid_until_ns()),
         control_continuation_evidence_sha256: state.control.as_ref()
-            .filter(|control| control.covers(now_ns))
-            .map(|control| control.continuation.evidence_sha256.clone()),
+            .filter(|control| control.covers(now_ns) && !control.review_expired(now_ns))
+            .map(|control| control.active_continuation().evidence_sha256.clone()),
         control_constraints: state.control.as_ref().map(|control| control.constraints.clone()),
         authority_faults: state.authority_faults.clone(),
         authority_sources: state.authority_sources.clone(),

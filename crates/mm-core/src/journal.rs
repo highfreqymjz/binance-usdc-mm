@@ -1740,6 +1740,20 @@ impl Journal {
     pub fn reader(path: &Path, max_record: usize) -> Result<RecordReader> {
         Self::reader_with_policy(path, max_record, TailPolicy::Strict)
     }
+    /// Begin at the retained suffix so verification never crosses a reclaimed gap.
+    pub(crate) fn retained_suffix_reader(path: &Path, max_record: usize) -> Result<RecordReader> {
+        check_capacity(max_record)?;
+        let mut files = segments(path)?;
+        if files.get(1).is_some_and(|(index, _)| *index > 1) {
+            files.remove(0);
+        }
+        Ok(RecordReader {
+            scan: Scan::open_segments(files, max_record, false)?,
+            policy: TailPolicy::Strict,
+            torn: None,
+            done: false,
+        })
+    }
     /// Read the contiguous range named by the writer. The writer must protect
     /// that range against reclamation until the reader closes it.
     pub(crate) fn reader_for_verification(

@@ -168,6 +168,7 @@ pub const NATIVE_TRADE_EVIDENCE_VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 pub struct FillCell {
     pub key: FillCellKey,
+    pub market_basis_sha256: String,
     pub native_trade_evidence_version: u32,
     /// Shared structural service correction. Conditional price and Mark
     /// estimates are consumed only from a separately qualified local cell.
@@ -196,6 +197,21 @@ pub struct FillCell {
 }
 
 impl FillCell {
+    /// Compare the calibrated law and its applicability independently of its scoring history.
+    pub(super) fn same_calibration(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.market_basis_sha256 == other.market_basis_sha256
+            && self.native_trade_evidence_version == other.native_trade_evidence_version
+            && self.shared_service == other.shared_service
+            && self.service_feature_cells == other.service_feature_cells
+            && self.joint_service_features == other.joint_service_features
+            && self.outcomes == other.outcomes
+            && self.price_match == other.price_match
+            && self.fill_tails == other.fill_tails
+            && self.fill_rate_log_multiplier == other.fill_rate_log_multiplier
+            && self.valid_until_ns == other.valid_until_ns
+    }
+
     pub(super) fn service_applies(&self, key: FillCellKey) -> bool {
         self.shared_service && self.key == key.service_key()
             && self.joint_service_features.binary_search(&key.context.service_feature_signature()).is_ok()
@@ -314,10 +330,11 @@ impl FillCell {
             || self.training_samples == 0
             || self.scored_samples == 0
             || self.valid_until_ns == 0
-            || self.trained_through.sequence >= self.first_scored_at.sequence
             || self.first_scored_at.sequence >= self.scored_through.sequence
-            || self.scored_through.sequence > through.sequence
-            || (self.scored_through.sequence == through.sequence && self.scored_through != *through)
+            || self.scored_samples > self.training_samples
+            || self.censored_samples > self.training_samples
+            || !self.trained_through.covers(&self.scored_through)
+            || !through.covers(&self.trained_through)
             || [self.fill_brier, self.lots_mse, self.joint_mse]
                 .into_iter()
                 .any(|value| !value.is_finite() || value < 0.0)

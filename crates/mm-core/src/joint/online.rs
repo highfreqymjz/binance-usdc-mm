@@ -525,24 +525,6 @@ impl OnlineFilter {
             baseline: BaselineCache::default(),
         })
     }
-    /// Begin a prospective score from the observed state at the frozen cut.
-    /// The first event-to-event rescaling interval starts after this boundary.
-    pub fn prospective_from(&self, parameters: &Parameters, clock: &str) -> Result<Self> {
-        let mut score = Self::new(parameters, clock)?;
-        score.enable_batch_scoring();
-        if let Some(memory) = &self.stats.memory {
-            memory.validate(parameters)?;
-            parameters.baseline(&self.stats.features)?;
-            score.stats.memory = Some(memory.clone());
-            score.stats.features = self.stats.features.clone();
-            score.stats.time = Some(memory.time);
-            score.stats.covered_intervals = 1;
-            // A packet tied with the cut has no predictable left limit under
-            // the new law. It seeds the boundary without contributing a score.
-            score.stats.at_initial_boundary = true;
-        }
-        Ok(score)
-    }
     pub fn enable_batch_scoring(&mut self) {
         self.stats.count_calibration.get_or_insert_with(Default::default);
     }
@@ -649,9 +631,9 @@ impl OnlineFilter {
     pub fn enable_learning(&mut self, parameters: &Parameters) {
         self.stats.estimator = Some(ProjectedNaturalGradient::new(parameters));
     }
-    /// Counts and exposure of the intervals already applied to the estimator.
+    /// Covered exposure of the intervals already applied to the estimator.
     /// The latest reception time can still accumulate more observations.
-    pub fn completed_learning_sample(&self) -> Option<(Vec<u64>, f64)> {
+    pub fn completed_learning_exposure(&self) -> Option<f64> {
         let estimator = self.stats.estimator.as_ref()?;
         if estimator.updates == 0 || self.stats.unsupported_events != 0 {
             return None;
@@ -659,23 +641,7 @@ impl OnlineFilter {
         let pending = self.pending_learning.as_ref();
         let pending_exposure = pending.map_or(0.0, |group| group.end - group.start_memory.time);
         let exposure = self.stats.exposure_seconds - pending_exposure;
-        if !exposure.is_finite() || exposure <= 0.0 {
-            return None;
-        }
-        let counts = self
-            .stats
-            .channels
-            .iter()
-            .enumerate()
-            .map(|(index, channel)| {
-                let pending_count = match pending {
-                    Some(group) => *group.counts.get(index)?,
-                    None => 0,
-                };
-                channel.events.checked_sub(pending_count).filter(|count| *count > 0)
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some((counts, exposure))
+        (exposure.is_finite() && exposure > 0.0).then_some(exposure)
     }
     pub fn finish_learning_interval(&mut self, parameters: &mut Parameters) -> Result<()> {
         if let Some(group) = &self.pending_learning {

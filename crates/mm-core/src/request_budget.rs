@@ -1132,21 +1132,25 @@ impl ManagedRequests {
                 .div_ceil(u128::from(limit.window_ms))
                 .checked_add(1)
                 .ok_or("request window count overflow")?;
-            let capacity = windows
-                .checked_mul(u128::from(limit.capacity))
-                .ok_or("request window capacity overflow")?;
+            // A request must fit in one window. Spare capacity smaller than
+            // its cost does not carry into the next window.
+            let attempts_at_cost = |cost: u64| -> Result<u128> {
+                let per_window = limit.capacity.checked_div(cost).ok_or("zero command cost")?;
+                windows.checked_mul(u128::from(per_window))
+                    .ok_or_else(|| "request window capacity overflow".into())
+            };
             let mut covered = 0;
             let mut minimum_cost = u64::MAX;
             for (bound, kind) in per_kind.iter_mut().zip(command_kinds) {
                 if let Some(&cost) = self.command_costs.get(kind).and_then(|costs| costs.get(dimension)) {
-                    let attempts = capacity.checked_div(u128::from(cost)).ok_or("zero command cost")?;
+                    let attempts = attempts_at_cost(cost)?;
                     *bound = Some(bound.map_or(attempts, |prior| prior.min(attempts)));
                     covered += 1;
                     minimum_cost = minimum_cost.min(cost);
                 }
             }
             if covered == command_kinds.len() {
-                let attempts = capacity / u128::from(minimum_cost);
+                let attempts = attempts_at_cost(minimum_cost)?;
                 shared_bound = Some(shared_bound.map_or(attempts, |prior| prior.min(attempts)));
             }
         }

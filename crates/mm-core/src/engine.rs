@@ -7,8 +7,8 @@ use crate::{
     control::{
         execution::{ExecutionBelief, OrderFact},
         market::{MarketState, Touch},
-        model::Model,
-        select::{Choice, ControlInputs, Decision},
+        model::{Model, ReplacementMarket},
+        select::{CandidateKind, Choice, ControlInputs, Decision},
         snapshot::ControlSnapshot,
     },
     joint::control::{Action, Command, OrderKey, Plan},
@@ -49,7 +49,7 @@ where
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity. Older checkpoints
 /// fail closed at the current loss-budget schema and decision semantics.
-pub const STATE_VERSION: u32 = 136;
+pub const STATE_VERSION: u32 = 149;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halts an operator may release offline (`Event::ClearOperatorHalt`):
@@ -686,6 +686,8 @@ pub enum Event {
     /// is unresolved.
     RetireModel {
         reason: String,
+        #[serde(deserialize_with = "required_option")]
+        replacement_market: Option<ReplacementMarket>,
         now_ns: u64,
     },
     /// Install or replace the immutable control snapshot of the installed
@@ -1072,6 +1074,15 @@ struct ExecutionInputs {
     lot: i64,
 }
 
+pub enum InventoryReferenceResult {
+    Solved(
+        Option<crate::control::snapshot::LocalContinuation>,
+        crate::control::inventory::InventoryValues,
+        Vec<bool>,
+    ),
+    FrozenPerturbation(crate::control::interval::Interval),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -1099,6 +1110,9 @@ pub struct State {
     /// Why filtering/decisions are unavailable; no elapsed wait clears this.
     #[serde(deserialize_with = "required_option")]
     pub model_unavailable: Option<String>,
+    /// Trained market law authenticated before retiring the prior basis.
+    #[serde(deserialize_with = "required_option")]
+    pub replacement_market: Option<ReplacementMarket>,
     /// Durable count of available -> unavailable transitions in this WAL.
     pub model_outages: u64,
     /// Clock the installed model's market state was formed at.
@@ -1566,6 +1580,7 @@ impl State {
             reference_price: None,
             model_fault: None,
             model_unavailable: None,
+            replacement_market: None,
             model_outages: 0,
             model_since_ns: None,
             carried_memory: None,
@@ -2039,10 +2054,14 @@ impl State {
         -> Result<(std::ops::RangeInclusive<i64>, u32)> {
         let supported = u32::try_from(model_limit.min(i64::from(u32::MAX)))
             .map_err(|_| "invalid inventory support")?;
-        let lattice = self.inventory_lattice(now_ns, model_limit, supported)?;
+        let account = self.control_account_cut(now_ns)?;
+        let lattice = self.inventory_lattice_from(
+            now_ns, model_limit, supported, account.reachable, account.margin(),
+        )?;
         let inventory = lattice.start().unsigned_abs().max(lattice.end().unsigned_abs());
         let lot = self.config.contract.units().lot;
-        let outstanding = self.executable_order_quantity()?;
+        let outstanding = account.reachable.1.checked_sub(account.reachable.0)
+            .ok_or("joint order quantity overflow")?;
         if lot <= 0 || outstanding < 0 || outstanding % lot != 0 {
             return Err("order portfolio is outside the funded lot lattice".into());
         }
@@ -2412,7 +2431,8 @@ impl State {
                 official_mark_risk: Some(mark), terminal_exit: Some(terminal_exit), inventory_boundary: boundary,
                 funding_evidence: Some(funding_scope),
                 resting_orders: orders.resting_orders, resting_inventory_reference: Some(orders.inventory_reference),
-                pending_command: Some(orders.pending_command), joint_resting_residual: None,
+                joint_resting_portfolios: orders.joint_resting_portfolios,
+                pending_command: Some(orders.pending_command),
                 uncovered_command: Some(orders.uncovered_command),
             };
             continuation.validate_inputs()?;
@@ -2424,7 +2444,15 @@ impl State {
         // policy has no event transitions and no approximation error.
         let tolerance = Interval::new(0.0, f64::EPSILON)?;
         let boundary = InventoryBoundary {
-            terminal: vec![InventoryTerminal { lots: 0, disposal: ValueVector::zero() }],
+            terminal: vec![InventoryTerminal {
+                lots: 0,
+                disposal: ValueVector::zero(),
+                wealth: Some(crate::control::inventory::TerminalWealthMoments {
+                    mean: Interval::point(0.0),
+                    second: Interval::point(0.0),
+                    support: Interval::point(0.0),
+                }),
+            }],
             maximum_step_seconds: remaining, poisson_tail_tolerance: f64::EPSILON,
             maximum_solver_work: usize::MAX,
             maximum_command_attempts: 0,
@@ -2444,8 +2472,8 @@ impl State {
             maximum_remaining_seconds: remaining, maximum_gross_lots: 0, maximum_order_portfolio_lots: 0, scored_order_lots: vec![], clearance_scopes: vec![], clearance_branches: vec![],
             approximation: ContinuationApproximation::ExactSettledFlat,
             official_mark_risk: None, terminal_exit: None, funding_evidence: None, inventory_boundary: boundary,
-            resting_orders: Vec::new(), resting_inventory_reference: None,
-            pending_command: None, joint_resting_residual: None, uncovered_command: None,
+            resting_orders: Vec::new(), joint_resting_portfolios: Vec::new(), resting_inventory_reference: None,
+            pending_command: None, uncovered_command: None,
         };
         continuation.validate()?;
         self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
@@ -2491,12 +2519,11 @@ impl State {
         started: std::time::Instant,
         check_solver_resources: fn(usize) -> Result<()>,
         renewal_residual: &mut Option<Result<crate::control::inventory::InventoryRenewalResidual>>,
-    ) -> Result<(
-        Option<crate::control::snapshot::LocalContinuation>,
-        crate::control::inventory::InventoryValues,
-        Vec<bool>,
-    )> {
-        use crate::control::inventory::{ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
+        frozen_source: Option<&ControlSnapshot>,
+    ) -> Result<InventoryReferenceResult> {
+        use crate::control::inventory::{FrozenInventoryAction, InventoryState, ResourceLimitedWork, SolverWork, reserve_solver_buffers, reserve_solver_items};
+        use crate::control::interval::Interval;
+        use crate::control::select::{frozen_reference_post, inventory_reference_rows};
         use crate::control::snapshot::ContinuationApproximation;
         use crate::joint::controller::fingerprint;
         check_solver_resources(0)?;
@@ -2577,6 +2604,64 @@ impl State {
             std::time::Duration::from_nanos(certified_until_ns - now_ns))?;
         let count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
             .map_err(|_| "inventory lattice exceeds solver budget")?;
+        if let Some(source) = frozen_source {
+            let ContinuationApproximation::LocalReview { frozen_policy, .. } = &source.continuation.approximation else {
+                return Err("inventory perturbation lacks a frozen source policy".into());
+            };
+            if !provisional_renewal || !source.covers_source(now_ns) || source.review_expired(now_ns)
+                || source.market_scope_sha256 != ControlSnapshot::market_scope(model)?
+                || source.authorization_sha256 != self.authorization_identity()?
+                || !through.covers(source.active_evidence_through())
+                || &source.constraints != constraints
+                || source.continuation.operating_end_ns != continuation.operating_end_ns
+                || !source.continuation.inventory_boundary.same_schedule(settlement)
+            {
+                return Err("inventory perturbation differs from the frozen source domain".into());
+            }
+            work.charge(count)?;
+            reserve_solver_items::<InventoryState>(&mut work, count)?;
+            let (health, base_margin, base_worst_price) = account.funded_account.as_ref()
+                .ok_or("Unknown: frozen reference requires reconciled account margin")?;
+            let mark = inputs.touch.mark_ticks.checked_mul(inputs.tick_atoms).ok_or("reference mark overflow")?;
+            let mut rows = Vec::with_capacity(count);
+            let mut review = None;
+            for ((lots, action), terminal) in frozen_policy.actions().zip(&settlement.terminal) {
+                if lots != terminal.lots {
+                    return Err("frozen reference leaves the terminal domain".into());
+                }
+                let quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
+                    .map_err(|_| "reference waiting exposure overflow")?;
+                let capital = contract.required_margin(contract.notional(mark, quantity)?)? as f64 / money_scale;
+                let post = match action {
+                    FrozenInventoryAction::Wait => None,
+                    FrozenInventoryAction::Post { side, price_ticks, lots: quote_lots } => {
+                        let post = frozen_reference_post(&inputs, model, side, price_ticks, quote_lots, &mut work)?;
+                        if !self.config.mandate.allows_side(side.into())
+                            || !self.check_inventory_reference_quote(
+                                now_ns, &lattice, lots, continuation.maximum_gross_lots,
+                                &account.obligations, account.reachable, *base_margin, *base_worst_price,
+                                health, &post.plan.commands[0].action,
+                            )?
+                        {
+                            return Err("frozen reference post is no longer funded or authorized".into());
+                        }
+                        Some(post)
+                    }
+                };
+                let candidate = post.as_ref();
+                let (waiting, mut posts) = inventory_reference_rows(
+                    &inputs, model, continuation, &lattice, lots, candidate.as_slice(), review_end_ns,
+                    review_deadline, source_remaining, None, Interval::point(capital),
+                    &terminal.disposal, None, post.is_none(), &mut review, &mut work, None,
+                )?;
+                rows.push(waiting.or_else(|| posts.pop()).ok_or("frozen reference action lacks current evidence")?);
+            }
+            let change = frozen_policy.perturbation(
+                &rows, &source.inventory_values, &source.continuation.inventory_boundary, settlement,
+                constraints, &mut work,
+            )?;
+            return Ok(InventoryReferenceResult::FrozenPerturbation(change));
+        }
         work.charge(count)?;
         reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, count.checked_mul(4)
             .ok_or("inventory allocation size overflow")?)?;
@@ -2765,7 +2850,7 @@ impl State {
                 cut_sha256: valuation_cut_sha256.clone(), valuation_inputs_sha256: Some(self.local_review_inputs(
                     &execution_signature, pending_command_headroom,
                 )?),
-                policy_sha256, provisional_values_sha256,
+                policy_sha256, frozen_policy: policy.frozen_reference(&mut work)?, provisional_values_sha256,
                 values_sha256: fingerprint(&values)?, wait_coverage_sha256: fingerprint(&wait_coverage)?, residual,
             };
             Ok(certified)
@@ -2773,7 +2858,7 @@ impl State {
         let continuation = certified.as_ref().unwrap_or(continuation);
         continuation.validate()?;
         continuation.validate_inventory_reference(&values)?;
-        Ok((certified, values, wait_coverage))
+        Ok(InventoryReferenceResult::Solved(certified, values, wait_coverage))
     }
 
     /// Check one passive reference quote at a counterfactual lot coordinate
@@ -3261,13 +3346,14 @@ impl State {
     }
     fn check_control_binding(&self, model: &Model, snapshot: &ControlSnapshot) -> Result<()> {
         snapshot.validate()?;
+        let continuation = snapshot.active_continuation();
         if let crate::control::snapshot::ContinuationApproximation::LocalReview { stationary_wait_inputs: Some(_), .. }
             = &snapshot.continuation.approximation
             && !self.stationary_wait_covered(model, &snapshot.continuation, &snapshot.constraints, &snapshot.stationary_wait_coverage)? {
             return Err("invalid stationary Wait continuation domain".into());
         }
-        self.check_official_mark_risk_units(&snapshot.continuation)?;
-        if let Some(exit) = &snapshot.continuation.terminal_exit {
+        self.check_official_mark_risk_units(continuation)?;
+        if let Some(exit) = &continuation.terminal_exit {
             if Some(exit.scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns {
                 return Err("Unknown: terminal exit evidence uses a different authorized disposal cutoff".into());
             }
@@ -3275,7 +3361,9 @@ impl State {
                 return Err("Unknown: terminal exit evidence uses a different opening Official Mark domain".into());
             }
         }
-        if snapshot.model_sha256 != model.sha256()? {
+        if snapshot.active_model_sha256() != model.sha256()?
+            || snapshot.market_scope_sha256 != ControlSnapshot::market_scope(model)?
+        {
             return Err("control snapshot belongs to another model".into());
         }
         if snapshot.authorization_sha256
@@ -3286,16 +3374,16 @@ impl State {
         if snapshot.expires_ns != model.expires_ns {
             return Err("control snapshot anchors another authorization end".into());
         }
-        if !model.evidence_covered_by(&snapshot.evidence_through) {
+        if !model.evidence_covered_by(snapshot.active_evidence_through()) {
             return Err("control snapshot does not cover the model evidence cut".into());
         }
         let operating = self.config.mandate.operating.as_ref()
             .ok_or("control snapshot without operating authorization")?;
         if snapshot.review_seconds != operating.review_seconds
-            || !snapshot.continuation.applies(
+            || !continuation.applies(
                 &model.market.parameters_sha256,
                 model.expires_ns,
-                snapshot.published_at_ns,
+                continuation.valid_from_ns,
             )
         {
             return Err("control snapshot review horizon or continuation coverage does not match the operating cut".into());
@@ -3471,6 +3559,48 @@ impl State {
         let market = self.market.as_ref().ok_or("no market state")?;
         let account = self.control_account_cut(now_ns)?;
         self.control_inputs_for_model(model, market, now_ns, identification_only, &account)
+    }
+
+    /// Rebuild ordinary resting-order forecasts on the Learner's WAL replay path.
+    /// The exact pre-decision State and its committed record define the forecast cut.
+    pub fn reconstruct_resting_order_forecasts(
+        &self,
+        record: &DecisionRecord,
+    ) -> Result<Vec<crate::control::fill::OrderForecast>> {
+        if record.sequence != self.sequence || record.decision.identification
+            || record.review_ns != record.decision.review_ns
+            || record.decision.now_ns < self.clock_ns
+        {
+            return Err("resting forecast decision does not match its WAL pre-state".into());
+        }
+        let baseline = record.decision.evaluated.get(record.decision.baseline)
+            .ok_or("decision baseline is missing")?;
+        if !matches!(&baseline.candidate.kind, CandidateKind::Keep) {
+            return Err("decision baseline is not Keep".into());
+        }
+        let model = self.model.as_deref().ok_or("no installed model")?;
+        if model.sha256()? != record.decision.model_sha256 {
+            return Err("decision model identity changed before forecast replay".into());
+        }
+        let control = self.control.as_deref().ok_or("no installed control snapshot")?;
+        if !self.control_cuts_verified || control.active_model_sha256() != record.decision.model_sha256
+            || control.sha256()? != record.decision.basis_sha256
+        {
+            return Err("decision control cut is not verified for forecast replay".into());
+        }
+        let request_headroom = self.pending_command_headroom()?;
+        let economic_observation = self.economic_observation_with_headroom(request_headroom)?;
+        if self.execution_signature()? != record.execution_signature
+            || record.economic_observation.as_deref() != Some(economic_observation.as_str())
+        {
+            return Err("decision execution or economic cut changed before forecast replay".into());
+        }
+        let inputs = self.control_inputs(record.decision.now_ns, false)?;
+        let continuation = control.active_continuation();
+        let mut work = continuation.inventory_boundary.maximum_solver_work;
+        crate::control::select::reconstruct_resting_forecasts(
+            &inputs, model, continuation, record.review_ns, &mut work,
+        )
     }
 
     fn control_inputs_for_model(
@@ -3685,16 +3815,18 @@ impl State {
                     &economic_observation,
                 ))
                 .transpose()?;
-            let control = self.economic_control_with_working_cut(
+            let control = self.economic_control(now_ns)?;
+            let reference = self.reference_use(
+                control,
                 now_ns,
                 working_cut.as_deref(),
-                Some(&execution_signature),
-                Some(pending_command_headroom),
+                &execution_signature,
+                pending_command_headroom,
             )?;
             let deadline = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
             let review_ns = now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
-                &inputs, model, control, review_ns, started, check_solver_resources,
+                &inputs, model, control, reference, working_cut.as_deref(), review_ns, started, check_solver_resources,
                 |plan, review_ns| {
                     let [command] = plan.commands.as_slice() else {
                         return Err("live plan needs exactly one command".into());
@@ -3800,11 +3932,7 @@ impl State {
         })
     }
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {
-        let review_limit = match &control.continuation.approximation {
-            crate::control::snapshot::ContinuationApproximation::LocalReview { review_end_ns, .. } => *review_end_ns,
-            _ => control.valid_until_ns,
-        };
-        review_limit.min(control.valid_until_ns).min(model.expires_ns)
+        control.active_valid_until_ns().min(model.expires_ns)
             .min(funding_limit_ns.saturating_sub(1))
             .min(model.execution.qualification.as_ref().map_or(u64::MAX, |proof| proof.valid_until_ns))
     }
@@ -3826,58 +3954,41 @@ impl State {
     }
 
     fn economic_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
-        self.economic_control_with_working_cut(now_ns, None, None, None)
+        self.current_publication(now_ns)
     }
 
-    fn economic_control_with_working_cut(
+    fn reference_use(
         &self,
+        control: &ControlSnapshot,
         now_ns: u64,
         working_cut: Option<&str>,
-        execution_signature: Option<&str>,
-        pending_command_headroom: Option<usize>,
-    ) -> Result<&ControlSnapshot> {
-        let control = self.control.as_deref().ok_or("Unknown: no published local continuation evidence")?;
-        if let crate::control::snapshot::ContinuationApproximation::LocalReview {
-            cut_sha256,
-            valuation_inputs_sha256,
-            stationary_wait_inputs,
-            ..
-        } = &control.continuation.approximation
+        execution_signature: &str,
+        pending_command_headroom: usize,
+    ) -> Result<crate::control::select::ReferenceUse> {
+        use crate::control::{select::ReferenceUse, snapshot::ContinuationApproximation};
+        if control.transport.is_some() {
+            return Ok(ReferenceUse::Approximate);
+        }
+        let ContinuationApproximation::LocalReview {
+            cut_sha256, valuation_inputs_sha256, stationary_wait_inputs, ..
+        } = &control.continuation.approximation else {
+            return Ok(ReferenceUse::Conditional);
+        };
+        if let Some(expected) = stationary_wait_inputs
+            && self.stationary_wait_inputs(execution_signature, pending_command_headroom)? == *expected
         {
-            let cut_matches = match working_cut {
-                Some(cut) => cut == cut_sha256,
-                None => self.working_transition_cut()? == *cut_sha256,
-            };
-            let computed_signature;
-            let execution_signature = match execution_signature {
-                Some(signature) => signature,
-                None => {
-                    computed_signature = self.execution_signature()?;
-                    &computed_signature
-                }
-            };
-            let pending_command_headroom = match pending_command_headroom {
-                Some(headroom) => headroom,
-                None => self.pending_command_headroom()?,
-            };
-            let valuation_inputs_match = now_ns == control.published_at_ns && (
-                cut_matches || valuation_inputs_sha256.as_ref().is_some_and(|expected| {
+            return Ok(ReferenceUse::StationaryWait);
+        }
+        if now_ns == control.published_at_ns
+            && (working_cut == Some(cut_sha256.as_str())
+                || valuation_inputs_sha256.as_ref().is_some_and(|expected| {
                     self.local_review_inputs(execution_signature, pending_command_headroom)
                         .is_ok_and(|actual| actual == *expected)
-                })
-            );
-            let stationary_wait_matches = if let Some(expected) = stationary_wait_inputs {
-                self.stationary_wait_inputs(
-                    execution_signature, pending_command_headroom,
-                )? == *expected
-            } else {
-                false
-            };
-            if !valuation_inputs_match && !stationary_wait_matches {
-                return Err("Unknown: conditional review source facts changed".into());
-            }
+                }))
+        {
+            return Ok(ReferenceUse::Conditional);
         }
-        self.current_publication(now_ns)
+        Ok(ReferenceUse::Approximate)
     }
 
     fn current_publication(&self, now_ns: u64) -> Result<&ControlSnapshot> {
@@ -3893,18 +4004,47 @@ impl State {
         Ok(control)
     }
 
+    /// Applicability of the installed continuation before WAL verification.
+    /// Recovery uses this to select the payload to reauthenticate.
+    pub fn applicable_installed_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
+        self.check_model_available()?;
+        let model = self.model.as_deref().ok_or("no installed model")?;
+        let market = self.market.as_deref().filter(|market| market.degraded.is_none())
+            .ok_or("Unknown: installed continuation lacks covered market memory")?;
+        let control = self.current_publication(now_ns)?;
+        if model.expires_ns <= now_ns || control.active_model_sha256() != market.model_sha256.as_str() {
+            return Err("installed continuation does not cover the current model".into());
+        }
+        Ok(control)
+    }
+
+    /// Check the publication order shared by control installation and model switches.
+    pub fn check_control_publication_order(&self, snapshot: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        let publication_time = snapshot.active_published_at_ns();
+        if !snapshot.covers(now_ns) || snapshot.review_expired(now_ns)
+            || self.control_withdrawn_through_ns.is_some_and(|time| publication_time <= time)
+            || self.control.as_ref().is_some_and(|installed| {
+                publication_time < installed.active_published_at_ns()
+                    || !snapshot.active_evidence_through().covers(installed.active_evidence_through())
+            })
+        {
+            return Err("control snapshot is stale or uncommitted".into());
+        }
+        Ok(())
+    }
+
     /// Tie the next published settlement to the current official forecast.
     /// The schedule encloses the cash over the whole certified mark domain.
     pub fn check_inventory_funding(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
         self.check_inventory_funding_at(
-            model, &control.continuation, now_ns, control.inventory_values.lots().iter().copied(),
+            model, control.active_continuation(), now_ns, control.inventory_values.lots().iter().copied(),
         )
     }
 
     fn check_inventory_funding_current(
         &self, model: &Model, control: &ControlSnapshot, now_ns: u64,
     ) -> Result<()> {
-        let continuation = &control.continuation;
+        let continuation = control.active_continuation();
         if matches!(&continuation.approximation,
             crate::control::snapshot::ContinuationApproximation::ExactSettledFlat)
         {
@@ -3992,10 +4132,10 @@ impl State {
         let mut first_excluded = earliest_ns;
         if earliest_ns <= operating_end_ns {
             if let Some(prediction) = prediction.filter(|p| p.target_ms == forecast.next_funding_ms
-                && p.following_ms > p.target_ms && crate::control::model::is_sha256(&p.evidence_sha256)
-                && self.funding_history.as_ref().is_some_and(|h| h.special.is_none()
-                    && h.latest_regular.is_some_and(|latest| p.target_ms.checked_sub(latest.settlement_ms)
-                        == p.following_ms.checked_sub(p.target_ms))))
+                && crate::control::model::is_sha256(&p.evidence_sha256)
+                && self.funding_history.as_ref()
+                    .and_then(|history| history.following_regular_settlement_ms(p.target_ms))
+                    == Some(p.following_ms))
                 && let Some((following, _)) = clock.exchange_clock_bounds_ns(prediction.following_ms)
                 && latest_ns < following && latest_ns <= operating_end_ns
             {
@@ -4138,6 +4278,20 @@ impl State {
         }
         let scope = continuation.funding_evidence.as_ref()
             .ok_or("Unknown: inventory continuation lacks horizon Funding evidence")?;
+        let first_excluded = match scope.settlements.as_slice() {
+            [] => window.0,
+            [_] => {
+                let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)
+                    .ok_or("Unknown: regular Funding calendar lacks a positive settlement interval")?;
+                clock.exchange_clock_bounds_ns(following_ms)
+                    .filter(|&(earliest, _)| earliest > window.1)
+                    .ok_or("Unknown: following Funding settlement clock is unbounded or overlapping")?.0
+            }
+            _ => return Err("Unknown: Funding calendar exceeds the supported settlement schedule".into()),
+        };
+        if scope.first_excluded_earliest_ns != first_excluded {
+            return Err("Unknown: first excluded Funding settlement differs from the official calendar".into());
+        }
         let expected = if scope.settlements.is_empty() {
             Self::no_settlement_schedule_sha(&scope.through, forecast, clock, window, scope.operating_end_ns)?
         } else {
@@ -4265,10 +4419,15 @@ impl State {
             )
         } else {
             let control = self.economic_control(now_ns)?;
-            (Some(control), control.sha256()?, control.valid_until_ns)
+            (Some(control), control.sha256()?, control.active_valid_until_ns())
         };
         if record.decision.basis_sha256 != basis_sha256 || record.review_ns > latest_review_ns {
             return Err("decision does not bind the current cut".into());
+        }
+        if record.decision.continuation_replacement_error_per_second.is_some_and(|bound| {
+            record.decision.identification || !bound.is_finite() || bound < 0.0
+        }) {
+            return Err("decision has an invalid continuation replacement bound".into());
         }
         if self
             .last_decision
@@ -4298,6 +4457,10 @@ impl State {
                 }
                 if let Some(control) = control {
                     let inputs = self.control_inputs(now_ns, false)?;
+                    let reference = self.reference_use(
+                        control, now_ns, working_transition_cut.as_deref(),
+                        &execution_signature, self.pending_command_headroom()?,
+                    )?;
                     if record.review_ns > Self::economic_review_deadline(control, &model, inputs.funding_review_limit_ns) {
                         return Err("economic decision exceeds its review deadline".into());
                     }
@@ -4314,7 +4477,7 @@ impl State {
                         Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. } => {
                             if working_transition_cut.is_none()
                                 || record.working_transition_cut.as_ref() != working_transition_cut.as_ref()
-                                || !record.decision.economic_admission_matches(chosen.score)
+                                || !record.decision.economic_admission_matches(chosen.score, reference)
                             {
                                 return Err("economic command lacks a positive live advantage estimate".into());
                             }
@@ -6249,6 +6412,7 @@ impl State {
                 self.last_decision = None;
                 self.model_since_ns = None;
                 self.model_unavailable = None;
+                self.replacement_market = None;
                 self.recovery = None;
                 self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
@@ -7002,6 +7166,7 @@ impl State {
                 self.last_decision = None;
                 self.model_since_ns = Some(formed_ns);
                 self.model_unavailable = None;
+                self.replacement_market = None;
                 self.refresh_market(*now_ns)?;
             }
             Event::InstallControl { snapshot, now_ns, cuts_verified } => {
@@ -7012,19 +7177,15 @@ impl State {
                     snapshot,
                     *now_ns,
                 )?;
-                if !snapshot.covers(*now_ns)
-                    || self.control_withdrawn_through_ns.is_some_and(|time| snapshot.published_at_ns <= time)
-                {
-                    return Err("control snapshot is stale or uncommitted".into());
-                }
+                self.check_control_publication_order(snapshot, *now_ns)?;
                 if let Some(installed) = &self.control {
-                    let same_time = snapshot.published_at_ns == installed.published_at_ns;
-                    let reverify = same_time && *cuts_verified && !self.control_cuts_verified
-                        && snapshot.sha256()? == installed.sha256()?;
-                    if snapshot.published_at_ns < installed.published_at_ns
-                        || (same_time && !reverify)
-                        || !snapshot.evidence_through.covers(&installed.evidence_through)
-                    {
+                    let publication_time = snapshot.active_published_at_ns();
+                    let installed_time = installed.active_published_at_ns();
+                    let advances_cut = snapshot.active_evidence_through().sequence
+                        > installed.active_evidence_through().sequence;
+                    let reverify = publication_time == installed_time && *cuts_verified
+                        && !self.control_cuts_verified && snapshot.sha256()? == installed.sha256()?;
+                    if publication_time == installed_time && !advances_cut && !reverify {
                         return Err("control snapshot is stale or uncommitted".into());
                     }
                 }
@@ -7038,7 +7199,7 @@ impl State {
                 if installed.sha256()? != *snapshot_sha256 {
                     return Err("control withdrawal does not bind the installed snapshot".into());
                 }
-                self.control_withdrawn_through_ns = Some(installed.published_at_ns);
+                self.control_withdrawn_through_ns = Some(installed.active_published_at_ns());
                 self.control = None;
                 self.control_cuts_verified = false;
                 self.last_decision = None;
@@ -7054,24 +7215,14 @@ impl State {
                 if let Some(snapshot) = snapshot {
                     self.check_control_binding(model, snapshot)?;
                     self.check_inventory_funding(model, snapshot, *now_ns)?;
-                    if !snapshot.covers(*now_ns)
-                        || self.control_withdrawn_through_ns.is_some_and(|time| snapshot.published_at_ns <= time)
-                        || self.control.as_ref().is_some_and(|installed| {
-                            snapshot.published_at_ns < installed.published_at_ns
-                                || !snapshot.evidence_through.covers(&installed.evidence_through)
-                        })
-                    {
-                        return Err("model switch snapshot is stale or uncommitted".into());
-                    }
+                    self.check_control_publication_order(snapshot, *now_ns)?;
                 }
                 let previous_law = &previous.market;
                 let law = &model.market;
                 if !law.shares_memory_basis(previous_law) {
                     return Err("model switch cannot reuse the current market memory".into());
                 }
-                if !model.built_through.covers(&previous.built_through)
-                    || !model.execution.evidence.through.covers(&previous.execution.evidence.through)
-                {
+                if !model.covers_model_evidence(previous) {
                     return Err("model switch has stale evidence".into());
                 }
                 let market = Arc::make_mut(self.market.as_mut().ok_or("model switch lacks market state")?);
@@ -7107,10 +7258,13 @@ impl State {
                     self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
                 );
             }
-            Event::RetireModel { reason, now_ns } => {
+            Event::RetireModel { reason, replacement_market, now_ns } => {
                 self.clock(*now_ns)?;
                 if reason.is_empty() || self.model.is_none() {
                     return Err("no installed model epoch to retire, or no reason".into());
+                }
+                if let Some(replacement) = replacement_market {
+                    replacement.validate()?;
                 }
                 self.check_model_retirement(*now_ns)?;
                 self.carried_memory = match (&self.model, &self.market, self.model_since_ns) {
@@ -7144,6 +7298,7 @@ impl State {
                     self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
                 );
                 self.model_unavailable = Some(format!("model epoch retired: {reason}"));
+                self.replacement_market = replacement_market.clone();
                 for source in self.public_sources.values_mut() {
                     source.rebase_origin();
                 }
@@ -7447,6 +7602,7 @@ impl State {
                 }
                 self.healthy(self.clock_ns)?;
                 self.model = None;
+                self.replacement_market = None;
                 self.model_cuts_verified = false;
                 self.market = None;
                 self.control = None;
@@ -8539,14 +8695,15 @@ pub fn model_publication_cuts(model: &Model) -> Vec<&crate::control::model::Wate
 
 pub fn snapshot_publication_cuts(snapshot: &ControlSnapshot) -> Vec<&crate::control::model::Watermark> {
     let mut cuts = vec![&snapshot.evidence_through];
-    if let Some(risk) = &snapshot.continuation.official_mark_risk {
-        cuts.push(&risk.through);
+    if let Some(transport) = &snapshot.transport {
+        cuts.push(&transport.evidence_through);
     }
-    if let Some(terminal) = &snapshot.continuation.terminal_exit {
-        cuts.push(&terminal.scope.through);
-    }
-    if let Some(funding) = &snapshot.continuation.funding_evidence {
-        cuts.push(&funding.through);
+    for continuation in std::iter::once(snapshot.continuation.as_ref())
+        .chain(snapshot.transport.iter().map(|transport| transport.continuation.as_ref()))
+    {
+        cuts.extend(continuation.official_mark_risk.iter().map(|risk| &risk.through));
+        cuts.extend(continuation.terminal_exit.iter().map(|exit| &exit.scope.through));
+        cuts.extend(continuation.funding_evidence.iter().map(|funding| &funding.through));
     }
     cuts
 }
@@ -8656,7 +8813,16 @@ fn verify_retained_cuts(
     if cancelled.load(Ordering::Relaxed) {
         return Err("publication WAL verification superseded".into());
     }
-    let mut reader = Journal::reader_for_verification(path, max_record, segments)?;
+    let reader = Journal::reader_for_verification(path, max_record, segments)?;
+    verify_cut_chain(reader, anchor, cuts, cancelled)
+}
+
+fn verify_cut_chain(
+    mut reader: crate::journal::RecordReader,
+    anchor: (u64, [u8; 32]),
+    cuts: &PublicationHashes,
+    cancelled: &AtomicBool,
+) -> Result<()> {
     let mut unmatched = cuts.iter().peekable();
     while !cancelled.load(Ordering::Relaxed) && let Some(record) = reader.next_cut() {
         let (sequence, hash) = record?;
@@ -8676,6 +8842,34 @@ fn verify_retained_cuts(
         }
     }
     Err("publication cut is outside the verified durable Core WAL".into())
+}
+
+/// Authenticate a pending model against a committed Core head during Learner
+/// recovery. The caller holds the retention lock while reading the WAL.
+pub fn verify_pending_model_cuts(
+    path: &Path, max_record: usize, state: &State, head: (u64, [u8; 32]), model: &Model,
+) -> Result<()> {
+    let known = installed_publication_hashes(state)?;
+    let mut missing = BTreeMap::new();
+    for cut in model_publication_cuts(model) {
+        cut.validate()?;
+        let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid publication chain hash")?;
+        if cut.sequence > head.0 || (cut.sequence == head.0 && hash != head.1) {
+            return Err("publication cut lies outside the durable Core WAL".into());
+        }
+        if let Some(actual) = known.get(&cut.sequence) {
+            if *actual != hash {
+                return Err("publication cut has a different Core WAL hash".into());
+            }
+        } else if cut.sequence != head.0 {
+            record_publication_cut(&mut missing, cut.sequence, hash)?;
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let reader = Journal::retained_suffix_reader(path, max_record)?;
+    verify_cut_chain(reader, head, &missing, &AtomicBool::new(false))
 }
 
 fn record_publication_cut(cuts: &mut BTreeMap<u64, [u8; 32]>, sequence: u64, hash: [u8; 32]) -> Result<()> {
@@ -8975,7 +9169,7 @@ impl Engine {
     }
     /// Recently appended records whose cut the Learner may still name: its
     /// publication trails the committed watermark by its own cycle.
-    const APPENDED_CUTS: usize = 1 << 17;
+    pub const APPENDED_CUTS: usize = 1 << 17;
 
     /// Last accepted WAL record, including records awaiting group commit.
     pub fn wal_sequence(&self) -> u64 {
@@ -9494,6 +9688,33 @@ impl Engine {
         Err("awaiting background verification of publication WAL cuts".into())
     }
 
+    fn authenticate_publication_cuts(&mut self, cuts: Vec<&crate::control::model::Watermark>) -> Result<()> {
+        if cuts.is_empty() {
+            return Ok(());
+        }
+        let (next, durable_hash) = self.journal.durable_head();
+        let known = installed_publication_hashes(&self.state)?;
+        let mut claimed = BTreeMap::new();
+        let mut missing = BTreeMap::new();
+        for cut in cuts {
+            cut.validate()?;
+            let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid publication chain hash")?;
+            if cut.sequence >= next {
+                return Err("publication cut lies outside the durable Core WAL".into());
+            }
+            record_publication_cut(&mut claimed, cut.sequence, hash)?;
+            let recent = recent_wal_cut(&self.appended, cut.sequence).map(|(_, _, hash)| hash);
+            if let Some(actual) = recent.or_else(|| known.get(&cut.sequence)) {
+                if *actual != hash {
+                    return Err("publication cut has a different Core WAL hash".into());
+                }
+            } else {
+                record_publication_cut(&mut missing, cut.sequence, hash)?;
+            }
+        }
+        self.verify_publication_cuts((next - 1, durable_hash), missing)
+    }
+
     fn commit_from(&mut self, mut event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
         match &event {
             Event::Prepare { plan, .. } | Event::SafeExit { plan, .. } => self.state.check_new_identities(plan)?,
@@ -9510,30 +9731,7 @@ impl Engine {
                 return Err("memory installation cut differs from its durable Core WAL state".into());
             }
         }
-        let (next, durable_hash) = self.journal.durable_head();
-        let cuts = publication_cuts(&event);
-        if !cuts.is_empty() {
-            let known = installed_publication_hashes(&self.state)?;
-            let mut claimed = BTreeMap::new();
-            let mut missing = BTreeMap::new();
-            for cut in cuts {
-                cut.validate()?;
-                let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid publication chain hash")?;
-                if cut.sequence >= next {
-                    return Err("publication cut lies outside the durable Core WAL".into());
-                }
-                record_publication_cut(&mut claimed, cut.sequence, hash)?;
-                let recent = recent_wal_cut(&self.appended, cut.sequence).map(|(_, _, hash)| hash);
-                if let Some(actual) = recent.or_else(|| known.get(&cut.sequence)) {
-                    if *actual != hash {
-                        return Err("publication cut has a different Core WAL hash".into());
-                    }
-                } else {
-                    record_publication_cut(&mut missing, cut.sequence, hash)?;
-                }
-            }
-            self.verify_publication_cuts((next - 1, durable_hash), missing)?;
-        }
+        self.authenticate_publication_cuts(publication_cuts(&event))?;
         match &mut event {
             Event::InstallModel { cuts_verified, .. }
             | Event::InstallControl { cuts_verified, .. }
@@ -9677,6 +9875,24 @@ impl Engine {
     pub fn retire_model(&mut self, reason: &str, now_ns: u64) -> Result<u64> {
         self.apply(Event::RetireModel {
             reason: reason.into(),
+            replacement_market: None,
+            now_ns,
+        })
+    }
+    pub fn retire_model_for_replacement(&mut self, replacement: &Model, now_ns: u64) -> Result<u64> {
+        self.state.check_model_retirement(now_ns)?;
+        let installed = self.state.model.as_deref().ok_or("model replacement lacks an installed model")?;
+        replacement.validate()?;
+        self.state.check_model_contract(replacement)?;
+        if now_ns >= replacement.expires_ns || !replacement.covers_model_evidence(installed)
+            || replacement.market.shares_memory_basis(&installed.market)
+        {
+            return Err("replacement requires an unexpired model with a new memory basis and current evidence".into());
+        }
+        self.authenticate_publication_cuts(model_publication_cuts(replacement))?;
+        self.apply(Event::RetireModel {
+            reason: "replaced by a newer publication".into(),
+            replacement_market: Some(ReplacementMarket::new(&replacement.market)?),
             now_ns,
         })
     }

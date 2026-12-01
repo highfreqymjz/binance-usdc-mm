@@ -46,6 +46,19 @@ pub struct FundingHistory {
     pub latest_regular: Option<FundingSettlementObservation>,
 }
 
+impl FundingHistory {
+    pub fn following_regular_settlement_ms(&self, next_ms: u64) -> Option<u64> {
+        if !self.complete || self.special.is_some() {
+            return None;
+        }
+        let interval = next_ms.checked_sub(self.latest_regular?.settlement_ms)?;
+        if interval == 0 || self.adjusted_interval_ms.is_some_and(|adjusted| adjusted != interval) {
+            return None;
+        }
+        next_ms.checked_add(interval)
+    }
+}
+
 /// A public settled rate in 10^-18 units. This does not book private cash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
