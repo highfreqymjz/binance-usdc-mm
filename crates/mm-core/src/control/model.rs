@@ -906,11 +906,11 @@ impl PartialEq for Model {
     }
 }
 impl Model {
-    /// Last possible economic use of this model at this cut: the qualified
-    /// public market law carries structural execution valuation. Private
-    /// command evidence, where present, only narrows it.
+    /// Last possible economic use of this model at this cut. The public
+    /// market law carries structural execution valuation; its forward count
+    /// calibration is a misfit diagnostic and an update signal, not an
+    /// approval. Private command evidence, where present, only narrows it.
     pub fn economic_valid_until(&self, now_ns: u64) -> Option<u64> {
-        self.market.qualification.as_ref()?;
         let end = self.expires_ns.min(self.execution.qualification.as_ref()
             .map_or(u64::MAX, |proof| proof.valid_until_ns));
         (now_ns < end).then_some(end)
