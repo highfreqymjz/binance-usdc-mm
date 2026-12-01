@@ -108,7 +108,7 @@ pub(super) struct StepRow {
     shared_fill_moments: Option<(usize, FillMoments)>,
     shared_fill_prefix: Option<SharedFillPrefixKey>,
     structural_execution: Option<(usize, Vec<Interval>)>,
-    aggregate_channel: Option<usize>,
+    pub aggregate_channel: Option<usize>,
     /// Mark change over the step, ticks.
     pub mark_change_ticks: Interval,
 
@@ -190,6 +190,74 @@ fn resting_successor_inventory(
         bounds.1 = bounds.1.saturating_add(delta.1);
     }
     Ok(bounds.0..=bounds.1)
+}
+
+/// Residual after one command review row under structural evidence: the
+/// target generation keeps `target_fill_lots` filled (and rests if it
+/// survives); every other order rests, and only an order on the side this
+/// row's single aggressor reaches, at or inside the touch, may have filled,
+/// and then only when the target did not fill in the same event. A target
+/// whose Cancel is still unconfirmed keeps being served until the cancel law
+/// makes it effective. Each
+/// successor is propagated event by event through the review; the row's
+/// residual is the hull over its successors.
+fn structural_command_residual(
+    valuation: &mut super::resting::RestingValuation<'_, '_>, input: &KernelInput<'_>, row: &StepRow,
+    target: &KernelOrder, target_fill_lots: i64, target_survives: bool, cancel_in_flight: bool,
+    work: &mut dyn SolverWork,
+) -> Result<ValueVector> {
+    if !(0..=target.remaining_lots).contains(&target_fill_lots)
+        || (target_survives && target_fill_lots == target.remaining_lots)
+    {
+        return Err("Unknown: command target fill is incompatible with its successor".into());
+    }
+    let inventory = input.inventory_lots.checked_add(i64::from(target.side) * target_fill_lots)
+        .ok_or("command successor inventory overflow")?;
+    let mut base = Vec::new();
+    if target_survives {
+        let mut survivor = target.clone();
+        survivor.remaining_lots -= target_fill_lots;
+        if target_fill_lots > 0 {
+            survivor.ahead_lots = Interval::point(0.0);
+        }
+        base.push(survivor);
+    }
+    let others: Vec<&KernelOrder> = input.orders.iter().filter(|order| order.key.id != target.key.id).collect();
+    let reached = |order: &KernelOrder| match row.event {
+        EventTag::AggregateTrade { aggressor } => target_fill_lots == 0 && order.side == -aggressor
+            && if order.side > 0 { order.price_ticks >= input.touch.bid_ticks } else { order.price_ticks <= input.touch.ask_ticks },
+        _ => false,
+    };
+    // Successor portfolios: one entry per joint fill of the reached orders.
+    let mut portfolios: Vec<(i64, Vec<KernelOrder>)> = vec![(inventory, base)];
+    for order in others {
+        work.charge(portfolios.len())?;
+        let maximum = if reached(order) { order.remaining_lots } else { 0 };
+        let mut next = Vec::with_capacity(portfolios.len().saturating_mul(maximum as usize + 1));
+        for (inventory, orders) in &portfolios {
+            for lots in 0..=maximum {
+                let mut orders = orders.clone();
+                if lots < order.remaining_lots {
+                    let mut survivor = order.clone();
+                    survivor.remaining_lots -= lots;
+                    if lots > 0 {
+                        survivor.ahead_lots = Interval::point(0.0);
+                    }
+                    orders.push(survivor);
+                }
+                let inventory = inventory.checked_add(i64::from(order.side) * lots)
+                    .ok_or("command successor inventory overflow")?;
+                next.push((inventory, orders));
+            }
+        }
+        portfolios = next;
+    }
+    // An unconfirmed Cancel of the surviving target is in flight since the cut.
+    let cancelled: Vec<_> = (cancel_in_flight && target_survives).then(|| target.key.clone()).into_iter().collect();
+    let roots = portfolios.into_iter()
+        .map(|(inventory, orders)| valuation.successor(row, inventory, orders, &cancelled))
+        .collect::<Result<Vec<_>>>()?;
+    hull_values(&valuation.residuals(&roots, work)?)
 }
 
 fn source_resting_age(order: &KernelOrder) -> Option<u64> {
@@ -728,7 +796,8 @@ impl InventoryReview {
         &mut self, input: &KernelInput<'_>, continuation: &super::snapshot::LocalContinuation,
         fee_rounding_scale: u8, lattice: &std::ops::RangeInclusive<i64>,
         disposal: ValueVector, constraints: &super::reward::OperatingConstraints,
-        work: &mut dyn SolverWork,
+        values: Option<&super::inventory::InventoryValues>, contract: &crate::contracts::Contract,
+        levels: Option<&super::resting::DisplayedLevels>, work: &mut dyn SolverWork,
     ) -> Result<InventoryState> {
         self.require_source(input, continuation.operating_end_ns, Interval::point(input.horizon_seconds))?;
         if fee_rounding_scale > 18 || input.requests != 0.0 {
@@ -768,10 +837,30 @@ impl InventoryReview {
                 Interval::point(input.horizon_seconds), work,
             )?
         };
+        // Structural evidence: the orders that still rest after each row are
+        // propagated event by event through the review (resting.rs).
+        let structural_residuals = if continuation.structural_orders.is_some() {
+            let mut valuation = super::resting::RestingValuation::new(
+                input, values, contract, levels, continuation.operating_end_ns, fee_rounding_scale,
+                continuation.inventory_boundary.time_value_tolerance.profit.upper,
+            )?;
+            let mut roots = Vec::new();
+            let mut spans = Vec::new();
+            for row in rows.iter().filter(|row| row.probability.upper > 0.0) {
+                let start = roots.len();
+                resting_row_successors(&valuation, input, row, &mut roots)?;
+                spans.push(start..roots.len());
+            }
+            let residuals = valuation.residuals(&roots, work)?;
+            Some(spans.into_iter().map(|span| hull_values(&residuals[span]))
+                .collect::<Result<Vec<_>>>()?)
+        } else {
+            None
+        };
         reserve_solver_items::<InventoryReviewRow>(work, rows.len())?;
         reserve_solver_items::<InventoryReviewOutcome>(work, rows.len())?;
         work.charge(rows.len())?;
-        let rows = rows.into_iter().filter(|row| row.probability.upper > 0.0).map(|row| {
+        let rows = rows.into_iter().filter(|row| row.probability.upper > 0.0).enumerate().map(|(row_index, row)| {
             // A public aggregate describes one price on one resting side.
             // Its price is hidden, so take the union of the price blocks.
             let mut price_blocks = row.fills.chunk_by(|a, b| {
@@ -823,7 +912,9 @@ impl InventoryReview {
             let remaining = law.successor_remaining(row.review_timing())?;
             let elapsed_ns = row.time_support_seconds.scale(1e9)?;
             let ages = elapsed_ns.lower.floor() as u64..=elapsed_ns.upper.ceil() as u64;
-            let residual = match input.orders.as_slice() {
+            let residual = if let Some(residuals) = &structural_residuals {
+                residuals.get(row_index).cloned().ok_or("Keep row lacks its resting residual")?
+            } else { match input.orders.as_slice() {
                 [] => ValueVector::zero(),
                 [order] => {
                     let maximum = maximum_filled.min(order.remaining_lots);
@@ -981,7 +1072,7 @@ impl InventoryReview {
                     let combined = combined.ok_or("Unknown: Keep joint residual lacks a reachable successor subset")?;
                     combined
                 }
-            };
+            } };
             let mut reward = row.reward;
             reward.resources[CAPITAL_SECONDS] = Interval::new(0.0, input.capital_money)?
                 .mul(row.time_support_seconds)?.max(Interval::point(0.0));
@@ -1100,6 +1191,42 @@ impl InventoryReview {
     }
 }
 
+/// The cut-level successors of one review row for the resting propagation:
+/// the order its event reaches fills each integer quantity of the row's
+/// support, every other order keeps its generation and remaining quantity.
+fn resting_row_successors(
+    valuation: &super::resting::RestingValuation<'_, '_>, input: &KernelInput<'_>, row: &StepRow,
+    roots: &mut Vec<super::resting::RestingState>,
+) -> Result<()> {
+    match row.fills.as_slice() {
+        [] => roots.push(valuation.successor(row, input.inventory_lots, input.orders.clone(), &[])?),
+        [fill] => {
+            let order = input.orders.get(fill.order).ok_or("resting fill outside the portfolio")?;
+            let low = (fill.lots.lower.ceil().max(0.0) as i64).min(order.remaining_lots);
+            let high = (fill.lots.upper.floor().max(0.0) as i64).min(order.remaining_lots);
+            for lots in low..=high {
+                let mut orders = input.orders.clone();
+                orders[fill.order].remaining_lots -= lots;
+                if lots > 0 {
+                    orders[fill.order].ahead_lots = Interval::point(0.0);
+                }
+                orders.retain(|order| order.remaining_lots > 0);
+                let inventory = input.inventory_lots.checked_add(i64::from(order.side) * lots)
+                    .ok_or("resting successor inventory overflow")?;
+                roots.push(valuation.successor(row, inventory, orders, &[])?);
+            }
+        }
+        _ => return Err("Unknown: resting propagation supports one order on each side".into()),
+    }
+    Ok(())
+}
+
+fn hull_values(values: &[ValueVector]) -> Result<ValueVector> {
+    let mut iter = values.iter();
+    let first = iter.next().ok_or("resting row has no successor")?.clone();
+    iter.try_fold(first, |hull, value| hull.hull(value))
+}
+
 /// Upper bound on margin for the orders and inventory exposed in a review.
 pub(crate) fn gross_capital_money(
     contract: &crate::contracts::Contract, mark_support: Interval, quoted_price: i64, gross_lots: u64,
@@ -1212,65 +1339,111 @@ impl CommandForecast {
 /// other executable orders. The optional forecast measures the command's
 /// target order only, including both generations of an amendment.
 /// The structural command law for one review row, without private command
-/// cells. A same-price aggregate on the order's side reaches it only at or
-/// inside the external touch; its settled fill of k lots has probability at
-/// most τ_k = P(S ≥ A + k) over the queue ahead A, with the visible queue
-/// served by every same-price aggressor lot. The fill-conditional Mark
-/// direction is not identified, so each direction keeps that whole bound.
-/// A Post is rejected with at most the pooled rejection share; the rest of
-/// its mass rests unfilled. A Cancel's confirmation and in-flight states
-/// keep their full support. Amendments have no structural law yet.
+/// cells. The row is one public event. A same-price aggregate on an order's
+/// side reaches it only at or inside the external touch; its settled fill of
+/// k lots has probability at most τ_k = P(S ≥ A + k) over the queue ahead A,
+/// with the visible queue served by every same-price aggressor lot. One
+/// aggregate has one aggressor and one price, so in this event at most one
+/// order generation fills. The fill-conditional Mark direction is not
+/// identified, so each direction keeps that whole bound.
+///
+/// The measured confirmation law bounds below the probability that the
+/// command is effective at the venue by the row's earliest event time:
+/// - Post: rejected with at most the pooled rejection share; the rest rests.
+/// - Cancel: terminal by then with at least that probability, when the order
+///   can no longer fill; otherwise it still rests and can fill.
+/// - Amend: the old generation can fill only while the amendment is in
+///   flight; the new generation fills at its new price from the back of that
+///   level (keeping the old queue only for an unchanged price), and the venue
+///   may terminate the order instead of amending it.
 #[allow(clippy::too_many_arguments)]
 fn structural_command_cell(
     quantity_laws: &[AggregateQuantityLaw], row: &StepRow, key: super::model::CommandEffectKey,
     touch: &Touch, operation: super::model::CommandOperation, order: &KernelOrder,
-    requested: Option<&KernelOrder>, rejection: Interval, maker_fee_millibp: i64, fee_rounding_scale: u8,
+    requested: Option<&KernelOrder>, rejection: Interval,
+    latency: Option<&super::model::ConfirmationLatencyLaw>, maker_fee_millibp: i64, fee_rounding_scale: u8,
 ) -> Result<super::model::CommandEffectCell> {
     use super::model::{CommandEffectCell, CommandFillOutcome, CommandFillShape, CommandOperation};
-    let target = match operation {
-        CommandOperation::Post => requested.ok_or("structural Post lacks its requested order")?,
-        CommandOperation::Cancel => order,
-        CommandOperation::Amend => return Err("Unknown: amendment has no structural command law".into()),
-    };
-    let at_touch = if target.side > 0 { target.price_ticks >= touch.bid_ticks } else { target.price_ticks <= touch.ask_ticks };
-    let channel = match (row.event, row.aggregate_channel) {
-        (EventTag::AggregateTrade { aggressor }, Some(channel)) if i64::from(aggressor) == -i64::from(target.side) && at_touch =>
-            Some(channel),
-        _ => None,
-    };
+    let effective_lower = latency.map_or(0.0, |law| {
+        law.confirmed_by(operation, row.time_support_seconds.lower).lower
+    });
+    let still_live = Interval::point(1.0).sub(Interval::point(effective_lower))?.probability()?.upper;
     let mut settled_fills = Vec::new();
-    let mut any_fill = 0.0_f64;
-    if let Some(channel) = channel {
+    // Upper bound on P(any fill in this event), summed over generations.
+    let mut any_fill = Interval::point(0.0);
+    let mut fills = |target: &KernelOrder, ahead: Interval, live_upper: f64, amended_generation: bool| -> Result<()> {
+        let at_touch = if target.side > 0 { target.price_ticks >= touch.bid_ticks } else { target.price_ticks <= touch.ask_ticks };
+        let channel = match (row.event, row.aggregate_channel) {
+            (EventTag::AggregateTrade { aggressor }, Some(channel))
+                if i64::from(aggressor) == -i64::from(target.side) && at_touch => channel,
+            _ => return Ok(()),
+        };
         let quantities = quantity_laws.get(channel).ok_or("structural command channel outside the market law")?;
-        let service = ServiceTailKey::new(channel, target.ahead_lots, Interval::point(1.0));
+        let service = ServiceTailKey::new(channel, ahead, Interval::point(1.0));
         for lots in 1..=target.remaining_lots {
             let tail = structural_service_tail(quantities, service, lots)?
                 .clamp(0.0, quantities.tail(lots)?.upper)
                 .map_err(|_| "Unknown: structural service contradicts physical quantity support")?;
-            if lots == 1 { any_fill = tail.upper; }
-            if tail.upper <= 0.0 { break; }
+            let upper = Interval::point(tail.upper).mul(Interval::point(live_upper))?.probability()?.upper;
+            if lots == 1 { any_fill = any_fill.add(Interval::point(upper))?; }
+            if upper <= 0.0 { break; }
             for mark_direction in [-1, 0, 1] {
                 settled_fills.push(CommandFillOutcome {
                     shape: CommandFillShape {
-                        lots, terminal: lots == target.remaining_lots, amended_generation: false,
+                        lots, terminal: lots == target.remaining_lots, amended_generation,
                         mark_direction, prior_generation_lots: None,
                     },
-                    probability: Interval::new(0.0, tail.upper)?,
+                    probability: Interval::new(0.0, upper)?,
                     maker_fee_millibp, fee_rounding_scale,
                 });
             }
         }
+        Ok(())
+    };
+    match operation {
+        CommandOperation::Post => {
+            let target = requested.ok_or("structural Post lacks its requested order")?;
+            fills(target, target.ahead_lots, 1.0, false)?;
+        }
+        CommandOperation::Cancel => fills(order, order.ahead_lots, still_live, false)?,
+        CommandOperation::Amend => {
+            let new = requested.ok_or("structural Amend lacks its requested generation")?;
+            fills(order, order.ahead_lots, still_live, false)?;
+            // A changed price loses priority. An unchanged price may keep it.
+            let ahead = if new.price_ticks == order.price_ticks {
+                new.ahead_lots.hull(order.ahead_lots)
+            } else {
+                new.ahead_lots
+            };
+            fills(new, ahead, 1.0, true)?;
+        }
     }
     let zero = Interval::point(0.0);
+    let resting_lower = |excluded: f64| -> Result<f64> { Ok(Interval::point(1.0).sub(any_fill)?.sub(Interval::point(excluded))?
+        .lower.max(0.0)) };
     let probabilities = match operation {
         CommandOperation::Post => [
             zero,
             Interval::new(0.0, rejection.upper)?,
             zero,
-            Interval::new((1.0 - any_fill - rejection.upper).max(0.0), 1.0)?,
+            Interval::new(resting_lower(rejection.upper)?.min(1.0), 1.0)?,
             zero,
         ],
-        _ => [Interval::new(0.0, 1.0)?, zero, zero, Interval::new(0.0, 1.0)?, zero],
+        CommandOperation::Cancel => [
+            Interval::new(effective_lower, 1.0)?,
+            zero,
+            zero,
+            Interval::new(0.0, still_live)?,
+            zero,
+        ],
+        CommandOperation::Amend => {
+            // Termination by this row is at most the measured termination
+            // share; its timing, and so a positive lower bound, is not
+            // identified. Without the share it keeps the whole interval.
+            let terminated = latency.and_then(|law| law.amend_termination)
+                .map_or(Interval::new(0.0, 1.0), |share| Interval::new(0.0, share.upper))?;
+            [zero, zero, terminated, Interval::new(resting_lower(terminated.upper)?.min(1.0), 1.0)?, zero]
+        }
     };
     Ok(CommandEffectCell { key, valid_until_ns: u64::MAX, probabilities, settled_fills })
 }
@@ -1288,6 +1461,8 @@ pub(super) fn command_inventory_state(
     constraints: Option<&super::reward::OperatingConstraints>,
     work: &mut dyn SolverWork,
     contract: &crate::contracts::Contract,
+    values: Option<&super::inventory::InventoryValues>,
+    levels: Option<&super::resting::DisplayedLevels>,
     forecast: Option<&mut CommandForecast>,
 ) -> Result<InventoryState> {
     use super::model::{CommandEffect, CommandGeometry, CommandQuote};
@@ -1356,11 +1531,15 @@ pub(super) fn command_inventory_state(
             .map_err(|_| "command portfolio exceeds lot capacity")?,
         bid_ticks: input.touch.bid_ticks, inventory_lots: input.inventory_lots, operation: command.operation, geometry, concurrent_orders_sha256,
     };
-    if continuation.clearance_scopes.binary_search(&scope).is_err()
-        || other_orders.iter().any(|order| !continuation.covers_order_price(order))
-        || gross_lots > u64::from(continuation.maximum_gross_lots)
-        || (other_orders.is_empty() && continuation.scored_order_lots.binary_search(&scope.portfolio_lots).is_err())
-    {
+    let covered = match continuation.structural_covers_prices(
+        previous.into_iter().chain(requested).chain(other_orders.iter().copied()).map(|quote| quote.price_ticks),
+    ) {
+        Some(prices) => prices && scope.portfolio_lots <= continuation.maximum_order_portfolio_lots,
+        None => continuation.clearance_scopes.binary_search(&scope).is_ok()
+            && other_orders.iter().all(|order| continuation.covers_order_price(order))
+            && (!other_orders.is_empty() || continuation.scored_order_lots.binary_search(&scope.portfolio_lots).is_ok()),
+    };
+    if !covered || gross_lots > u64::from(continuation.maximum_gross_lots) {
         return Err("Unknown: command review outside the certified gross domain".into());
     }
     if let Some(produce) = terminal_paths {
@@ -1479,6 +1658,16 @@ pub(super) fn command_inventory_state(
         data.rows.try_reserve_exact(review.rows.len()).ok()?;
         Some(data)
     });
+    // Structural evidence values what still rests after each command row by
+    // event-by-event propagation through the review (resting.rs).
+    let mut valuation = if continuation.structural_orders.is_some() {
+        Some(super::resting::RestingValuation::new(
+            input, values, contract, levels, continuation.operating_end_ns, fee_rounding_scale,
+            continuation.inventory_boundary.time_value_tolerance.profit.upper,
+        )?)
+    } else {
+        None
+    };
     let review_end_ns = review.review_end_ns();
     let rows = &review.rows;
     let law = &review.law;
@@ -1508,11 +1697,11 @@ pub(super) fn command_inventory_state(
                 .filter(|cell| cell.key == key)
                 .ok_or("Unknown: reference command lacks applicable private execution evidence")?
         } else {
-            work.charge(order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots)).unsigned_abs() as usize * 3 + 5)?;
+            work.charge(order.remaining_lots.saturating_add(requested.map_or(0, |quote| quote.remaining_lots)).unsigned_abs() as usize * 3 + 5)?;
             structural = structural_command_cell(
                 quantity_laws, row, key, &input.touch, command.operation, order, requested,
                 input.execution.post_rejection.ok_or("Unknown: structural command law lacks a rejection enclosure")?,
-                maker_fee_millibp, fee_rounding_scale,
+                input.execution.confirmation_latency.as_ref(), maker_fee_millibp, fee_rounding_scale,
             )?;
             &structural
         };
@@ -1579,6 +1768,22 @@ pub(super) fn command_inventory_state(
                     (0, 0, all_prices, ValueVector::zero())
                 }
                 CommandEffect::OldGenerationTerminated => (0, 0, all_prices, ValueVector::zero()),
+                // Structurally, an outstanding result leaves the target resting
+                // unfilled through this row: the requested order of a Post, the
+                // order of an unconfirmed Cancel, and either generation of an
+                // Amend in flight or refused.
+                CommandEffect::Outstanding if let Some(valuation) = valuation.as_mut() => {
+                    let mut residual = None::<ValueVector>;
+                    for target in previous.into_iter().chain(requested) {
+                        let cancelling = command.operation == super::model::CommandOperation::Cancel;
+                        let value = structural_command_residual(valuation, input, row, target, 0, true, cancelling, work)?;
+                        residual = Some(match residual {
+                            Some(prior) => prior.hull(&value)?,
+                            None => value,
+                        });
+                    }
+                    (0, 0, all_prices, residual.ok_or("outstanding command lacks a target order")?)
+                }
                 CommandEffect::Outstanding | CommandEffect::Unresolved => {
                     // The old and requested generations share cumulative
                     // fills. Other executable orders may fill on either side.
@@ -1627,6 +1832,11 @@ pub(super) fn command_inventory_state(
                     }
                     let continuation_value = if fill.shape.terminal {
                         ValueVector::zero()
+                    } else if let Some(valuation) = valuation.as_mut() {
+                        structural_command_residual(
+                            valuation, input, row, fill_order, fill.shape.lots, true,
+                            command.operation == super::model::CommandOperation::Cancel, work,
+                        )?
                     } else if !other_orders.is_empty() {
                         command_joint_resting_value(
                             continuation, input, fill_order, fill.shape.lots, true,
@@ -1744,7 +1954,16 @@ pub(super) fn command_inventory_state(
                 CommandEffect::SettledFill(fill) => fill.shape.terminal,
                 _ => false,
             };
-            let residual = if target_removed && !other_orders.is_empty() {
+            let residual = if target_removed && !other_orders.is_empty()
+                && let Some(valuation) = valuation.as_mut()
+            {
+                let target = match &effect {
+                    CommandEffect::SettledFill(fill) if fill.shape.amended_generation =>
+                        requested.ok_or("settled amendment lacks a requested order")?,
+                    _ => order,
+                };
+                structural_command_residual(valuation, input, row, target, minimum.min(target.remaining_lots), false, false, work)?
+            } else if target_removed && !other_orders.is_empty() {
                 // The survivor still comes from a concurrent state. Match its
                 // post-review queue and inventory in that state's portfolio.
                 let target = match &effect {
@@ -2139,6 +2358,48 @@ impl InventoryReviewKernel {
         self.review_rows_at_service(
             input, earliest_deadline, input.execution.service_fraction, true, work,
         )
+    }
+
+    /// First-arrival rows whose deadline lies anywhere in
+    /// [earliest, horizon]. Over a fixed market law an arrival bucket gains
+    /// mass as the deadline moves right and the no-arrival branch loses it.
+    pub(super) fn structural_rows(
+        &mut self, input: &KernelInput<'_>, earliest: f64, work: &mut dyn SolverWork,
+    ) -> Result<Vec<StepRow>> {
+        let horizon = input.horizon_seconds;
+        if !(earliest > 0.0 && earliest <= horizon) {
+            return Err("invalid resting review deadline support".into());
+        }
+        let mut rows = self.review_rows_at_service(input, earliest, input.execution.service_fraction, false, work)?;
+        if earliest < horizon {
+            work.charge(rows.len())?;
+            let survival = match self.boundaries.get(&earliest.to_bits()) {
+                Some(boundary) => boundary.survival,
+                None => self.hazards.boundary(earliest)?.survival,
+            };
+            let deadline = Interval::new(earliest, horizon)?;
+            for row in &mut rows {
+                if row.event == EventTag::Horizon {
+                    row.probability = Interval::new(row.probability.lower, survival.upper)?;
+                    row.elapsed_seconds = deadline;
+                    row.time_support_seconds = deadline;
+                } else if row.time_support_seconds.upper > earliest {
+                    row.probability = Interval::new(0.0, row.probability.upper)?;
+                    row.elapsed_seconds = row.time_support_seconds;
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The structural same-price FIFO tail P(S ≥ A + lots) on one aggregate
+    /// channel, capped by the physical quantity tail.
+    pub(super) fn structural_tail(&self, channel: usize, ahead: Interval, lots: i64) -> Result<Interval> {
+        let quantities = self.quantity_laws.get(channel).ok_or("resting channel outside the market law")?;
+        structural_service_tail(quantities, ServiceTailKey::new(channel, ahead, Interval::point(1.0)), lots)?
+            .clamp(0.0, quantities.tail(lots)?.upper)
+            .map_err(|_| "Unknown: structural service contradicts physical quantity support")?
+            .probability()
     }
 
     fn review_rows_at_service(

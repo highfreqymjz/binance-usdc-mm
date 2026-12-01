@@ -13,7 +13,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 50;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 51;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -87,6 +87,35 @@ pub struct ClearanceScope {
     pub operation: super::model::CommandOperation,
     pub geometry: super::model::CommandGeometry,
     pub concurrent_orders_sha256: [u8; 32],
+}
+
+/// Structural resting-order and command domain, without execution history.
+///
+/// Every own order priced inside `[minimum_price_ticks, maximum_price_ticks]`
+/// (the covered displayed book at publication, where a queue is known) whose
+/// portfolio stays within the continuation's gross and order capacity is
+/// valued structurally by the kernel: the review row of the command or Keep,
+/// then the orders that still rest are propagated event by event through the
+/// review (`control::resting`). The command path bounds of the continuation
+/// value only an unresolved command result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructuralOrderDomain {
+    pub minimum_price_ticks: i64,
+    pub maximum_price_ticks: i64,
+}
+
+impl StructuralOrderDomain {
+    pub fn covers_price(&self, price_ticks: i64) -> bool {
+        (self.minimum_price_ticks..=self.maximum_price_ticks).contains(&price_ticks)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.minimum_price_ticks <= 0 || self.minimum_price_ticks > self.maximum_price_ticks {
+            return Err("invalid structural order domain".into());
+        }
+        Ok(())
+    }
 }
 
 /// One resting-order coordinate in a jointly observed portfolio cut.
@@ -290,6 +319,10 @@ pub struct OrderContinuationEvidence {
     /// the outcome branches observed in history.
     #[serde(default)]
     pub structural_clearance: bool,
+    /// Structural valuation of every order and command inside a price
+    /// domain, replacing history-matched resting and clearance evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural_orders: Option<StructuralOrderDomain>,
     pub resting_orders: Vec<RestingOrderBounds>,
     pub joint_resting_portfolios: Vec<RestingPortfolioBounds>,
     pub inventory_reference: ValueVector,
@@ -449,6 +482,8 @@ pub struct LocalContinuation {
     pub clearance_branches: Vec<(ClearanceScope, super::model::CommandEffectKey, bool)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structural_clearance: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural_orders: Option<StructuralOrderDomain>,
     pub approximation: ContinuationApproximation,
     #[serde(deserialize_with = "Option::deserialize")]
     pub official_mark_risk: Option<OfficialMarkRiskEvidence>,
@@ -494,6 +529,7 @@ impl LocalContinuation {
             && self.clearance_scopes == fresh.clearance_scopes
             && self.clearance_branches == fresh.clearance_branches
             && self.structural_clearance == fresh.structural_clearance
+            && self.structural_orders == fresh.structural_orders
             && mark(self) == mark(fresh)
             && self.resting_orders == fresh.resting_orders
             && self.joint_resting_portfolios == fresh.joint_resting_portfolios
@@ -521,10 +557,15 @@ impl LocalContinuation {
                 boundary.maximum_solver_work, boundary.maximum_command_attempts,
                 &boundary.time_value_tolerance, &boundary.funding),
         );
-        if self.scored_order_lots.is_empty() {
-            return crate::joint::controller::fingerprint(&original_inputs);
+        let inputs = if self.scored_order_lots.is_empty() {
+            crate::joint::controller::fingerprint(&original_inputs)?
+        } else {
+            crate::joint::controller::fingerprint(&("scored-order-lots-v1", original_inputs, &self.scored_order_lots))?
+        };
+        match &self.structural_orders {
+            None => Ok(inputs),
+            Some(domain) => crate::joint::controller::fingerprint(&("structural-orders-v1", inputs, domain)),
         }
-        crate::joint::controller::fingerprint(&("scored-order-lots-v1", original_inputs, &self.scored_order_lots))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -629,6 +670,7 @@ impl LocalContinuation {
                 || self.inventory_boundary.model_error != ValueVector::zero()
                 || !self.resting_orders.is_empty()
                 || !self.joint_resting_portfolios.is_empty()
+                || self.structural_orders.is_some()
                 || self.resting_inventory_reference.is_some()
                 || self.pending_command.is_some()
                 || self.uncovered_command.is_some()
@@ -638,8 +680,16 @@ impl LocalContinuation {
         }
         if let Some(reference) = &self.resting_inventory_reference {
             reference.validate()?;
-        } else if !self.resting_orders.is_empty() || !self.joint_resting_portfolios.is_empty() {
+        } else if !self.resting_orders.is_empty() || !self.joint_resting_portfolios.is_empty()
+            || self.structural_orders.is_some()
+        {
             return Err("resting-order evidence lacks an inventory reference domain".into());
+        }
+        if let Some(domain) = &self.structural_orders {
+            domain.validate()?;
+            if !self.structural_clearance || self.pending_command.is_none() || self.uncovered_command.is_none() {
+                return Err("structural order domain lacks its structural command path bounds".into());
+            }
         }
         let mut previous_portfolio = None;
         for portfolio in &self.joint_resting_portfolios {
@@ -685,6 +735,11 @@ impl LocalContinuation {
     }
 
     pub(crate) fn covers_order_price(&self, order: &super::kernel::KernelOrder) -> bool {
+        if let Some(domain) = &self.structural_orders {
+            return domain.covers_price(order.price_ticks)
+                && order.total_lots > 0 && order.remaining_lots > 0
+                && order.total_lots <= i64::from(self.maximum_order_portfolio_lots);
+        }
         self.resting_orders.iter().any(|row| row.order_total_lots == order.total_lots && row.side == order.side && row.price_ticks == order.price_ticks
             && (row.minimum_remaining_lots..=row.maximum_remaining_lots).contains(&order.remaining_lots))
     }
@@ -708,7 +763,7 @@ impl LocalContinuation {
 
     pub fn validate_inventory_reference(&self, values: &InventoryValues) -> Result<()> {
         if self.resting_orders.is_empty() && self.joint_resting_portfolios.is_empty()
-            && self.pending_command.is_none() && self.uncovered_command.is_none() {
+            && self.structural_orders.is_none() && self.pending_command.is_none() && self.uncovered_command.is_none() {
             return Ok(());
         }
         let reference = self.resting_inventory_reference.as_ref()
@@ -720,7 +775,11 @@ impl LocalContinuation {
     pub(super) fn unresolved_command_path(
         &self, scope: ClearanceScope, key: super::model::CommandEffectKey, outstanding: bool, concurrent_lots: u64, initial_requests: f64,
     ) -> Result<InventoryReviewPath> {
-        let covered = if self.structural_clearance {
+        // A structural domain covers every scope whose prices and capacity the
+        // kernel checked against it; older structural evidence lists scopes.
+        let covered = if self.structural_orders.is_some() {
+            true
+        } else if self.structural_clearance {
             self.clearance_scopes.binary_search(&scope).is_ok()
         } else {
             self.clearance_branches.binary_search(&(scope, key, outstanding)).is_ok()
@@ -758,6 +817,10 @@ impl LocalContinuation {
         })
     }
 
+    pub(super) fn structural_covers_prices(&self, mut prices: impl Iterator<Item = i64>) -> Option<bool> {
+        self.structural_orders.as_ref().map(|domain| prices.all(|price| domain.covers_price(price)))
+    }
+
     pub(super) fn existing_order_review_value(
         &self, order: &KernelOrder, remaining: Interval,
         elapsed_ns: std::ops::RangeInclusive<u64>,
@@ -790,6 +853,9 @@ impl LocalContinuation {
         }
         if maximum == 0 {
             return Ok((ValueVector::zero(), u64::MAX));
+        }
+        if self.structural_orders.is_some() {
+            return Err("structural resting orders are valued by the kernel propagation".into());
         }
         let mut age_valid_for_ns = u64::MAX;
         let mut next = minimum.max(1);

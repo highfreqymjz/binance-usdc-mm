@@ -156,7 +156,7 @@ fn evaluate_semantic_at(
     }
     if !record.decision.identification
         && state.config.mandate.operating.is_some()
-        && state.model.as_ref().is_some_and(|model| model.execution.qualified_at(now_ns))
+        && state.economic_control_ready(now_ns)
         && record.certificate.as_ref().is_some_and(|certificate| {
             certificate.risk_increasing && now_ns < certificate.expires_ns
         })

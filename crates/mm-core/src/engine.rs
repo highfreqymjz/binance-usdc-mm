@@ -2439,6 +2439,7 @@ impl State {
                 scored_order_lots: orders.scored_order_lots,
                 clearance_scopes: orders.clearance_scopes, clearance_branches: orders.clearance_branches,
                 structural_clearance: orders.structural_clearance,
+                structural_orders: orders.structural_orders,
                 approximation: ContinuationApproximation::ProvisionalRenewal,
                 official_mark_risk: Some(mark), terminal_exit: Some(terminal_exit), inventory_boundary: boundary,
                 funding_evidence: Some(funding_scope),
@@ -2482,6 +2483,7 @@ impl State {
             market_parameters_sha256: model.market.parameters_sha256.clone(),
             operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
             maximum_remaining_seconds: remaining, maximum_gross_lots: 0, maximum_order_portfolio_lots: 0, scored_order_lots: vec![], clearance_scopes: vec![], clearance_branches: vec![], structural_clearance: false,
+            structural_orders: None,
             approximation: ContinuationApproximation::ExactSettledFlat,
             official_mark_risk: None, terminal_exit: None, funding_evidence: None, inventory_boundary: boundary,
             resting_orders: Vec::new(), joint_resting_portfolios: Vec::new(), resting_inventory_reference: None,
@@ -3989,12 +3991,17 @@ impl State {
         {
             return None;
         }
-        // The authorization funds identification only while the release's
-        // own-execution laws remain NotIdentified. Missing ordinary economic
-        // continuation evidence cannot extend this probe authority.
-        let execution_mature = model.execution.qualified_at(now_ns)
-            && model.execution.has_live_fill_evidence(now_ns);
-        (!execution_mature).then_some(scope)
+        // The authorization funds identification only until the structural
+        // valuation is applicable and an economic control is installed.
+        (!self.economic_control_ready(now_ns)).then_some(scope)
+    }
+
+    /// Ordinary quoting is ready when the installed model is current, so its
+    /// structural market, FIFO, command and exit laws apply, and a current
+    /// economic control with a nonflat gross domain is installed for it.
+    pub fn economic_control_ready(&self, now_ns: u64) -> bool {
+        self.applicable_installed_control(now_ns)
+            .is_ok_and(|control| control.active_continuation().maximum_gross_lots > 0)
     }
 
     fn economic_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
