@@ -233,14 +233,25 @@ pub struct TerminalExitScope {
     pub conditional_exit_law_sha256: String,
     pub operating_end_ns: u64,
     pub disposal_cutoff_ns: u64,
+    /// Set when every non-flat row is the immediate structural exit at the
+    /// operating end: Funding must then be free at that end only, not up to
+    /// the mandate's disposal cutoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immediate_disposal_end_ns: Option<u64>,
 }
 
 impl TerminalExitScope {
+    /// The last time a valued exit can still be running.
+    pub fn disposal_end_ns(&self) -> u64 {
+        self.immediate_disposal_end_ns.unwrap_or(self.disposal_cutoff_ns)
+    }
+
     fn validate(&self) -> Result<()> {
         self.through.validate()?;
         if !is_sha256(&self.model_sha256) || !is_sha256(&self.authorization_sha256)
             || !is_sha256(&self.conditional_exit_law_sha256) || self.operating_end_ns == 0
             || self.disposal_cutoff_ns < self.operating_end_ns
+            || self.immediate_disposal_end_ns.is_some_and(|end| end != self.operating_end_ns)
         {
             return Err("Unknown: terminal exit law lacks applicable model, authorization or cutoff".into());
         }
