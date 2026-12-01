@@ -598,9 +598,11 @@ fn touch_rate(count: u64, exposure_seconds: f64) -> Result<Interval> {
     Interval::new(lower, upper)
 }
 
-fn touch_direction(up: u64, total: u64) -> Result<Interval> {
+/// Two-sided Hoeffding enclosure of a binomial fraction at the touch-law
+/// confidence threshold.
+fn binomial_fraction(up: u64, total: u64) -> Result<Interval> {
     if up > total {
-        return Err("touch improvements exceed observed shifts".into());
+        return Err("binomial successes exceed trials".into());
     }
     if total == 0 {
         return Interval::new(0.0, 1.0);
@@ -1064,10 +1066,11 @@ impl ExecutionStatistics {
                 touch_rate(market.touch_shifts[1], exposure)?,
             ],
             touch_shift_up_fraction: [
-                touch_direction(market.touch_shift_up[0], market.touch_shifts[0])?,
-                touch_direction(market.touch_shift_up[1], market.touch_shifts[1])?,
+                binomial_fraction(market.touch_shift_up[0], market.touch_shifts[0])?,
+                binomial_fraction(market.touch_shift_up[1], market.touch_shifts[1])?,
             ],
             qualification,
+            post_rejection: Some(binomial_fraction(self.rejections, self.attempts_total)?),
             evidence: ExecutionEvidence {
                 attempts: self.attempts_total,
                 fills: self.fills,

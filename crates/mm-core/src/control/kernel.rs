@@ -1211,6 +1211,70 @@ impl CommandForecast {
 /// Build a common public-review cycle for one passive command and the
 /// other executable orders. The optional forecast measures the command's
 /// target order only, including both generations of an amendment.
+/// The structural command law for one review row, without private command
+/// cells. A same-price aggregate on the order's side reaches it only at or
+/// inside the external touch; its settled fill of k lots has probability at
+/// most τ_k = P(S ≥ A + k) over the queue ahead A, with the visible queue
+/// served by every same-price aggressor lot. The fill-conditional Mark
+/// direction is not identified, so each direction keeps that whole bound.
+/// A Post is rejected with at most the pooled rejection share; the rest of
+/// its mass rests unfilled. A Cancel's confirmation and in-flight states
+/// keep their full support. Amendments have no structural law yet.
+#[allow(clippy::too_many_arguments)]
+fn structural_command_cell(
+    quantity_laws: &[AggregateQuantityLaw], row: &StepRow, key: super::model::CommandEffectKey,
+    touch: &Touch, operation: super::model::CommandOperation, order: &KernelOrder,
+    requested: Option<&KernelOrder>, rejection: Interval, maker_fee_millibp: i64, fee_rounding_scale: u8,
+) -> Result<super::model::CommandEffectCell> {
+    use super::model::{CommandEffectCell, CommandFillOutcome, CommandFillShape, CommandOperation};
+    let target = match operation {
+        CommandOperation::Post => requested.ok_or("structural Post lacks its requested order")?,
+        CommandOperation::Cancel => order,
+        CommandOperation::Amend => return Err("Unknown: amendment has no structural command law".into()),
+    };
+    let at_touch = if target.side > 0 { target.price_ticks >= touch.bid_ticks } else { target.price_ticks <= touch.ask_ticks };
+    let channel = match (row.event, row.aggregate_channel) {
+        (EventTag::AggregateTrade { aggressor }, Some(channel)) if i64::from(aggressor) == -i64::from(target.side) && at_touch =>
+            Some(channel),
+        _ => None,
+    };
+    let mut settled_fills = Vec::new();
+    let mut any_fill = 0.0_f64;
+    if let Some(channel) = channel {
+        let quantities = quantity_laws.get(channel).ok_or("structural command channel outside the market law")?;
+        let service = ServiceTailKey::new(channel, target.ahead_lots, Interval::point(1.0));
+        for lots in 1..=target.remaining_lots {
+            let tail = structural_service_tail(quantities, service, lots)?
+                .clamp(0.0, quantities.tail(lots)?.upper)
+                .map_err(|_| "Unknown: structural service contradicts physical quantity support")?;
+            if lots == 1 { any_fill = tail.upper; }
+            if tail.upper <= 0.0 { break; }
+            for mark_direction in [-1, 0, 1] {
+                settled_fills.push(CommandFillOutcome {
+                    shape: CommandFillShape {
+                        lots, terminal: lots == target.remaining_lots, amended_generation: false,
+                        mark_direction, prior_generation_lots: None,
+                    },
+                    probability: Interval::new(0.0, tail.upper)?,
+                    maker_fee_millibp, fee_rounding_scale,
+                });
+            }
+        }
+    }
+    let zero = Interval::point(0.0);
+    let probabilities = match operation {
+        CommandOperation::Post => [
+            zero,
+            Interval::new(0.0, rejection.upper)?,
+            zero,
+            Interval::new((1.0 - any_fill - rejection.upper).max(0.0), 1.0)?,
+            zero,
+        ],
+        _ => [Interval::new(0.0, 1.0)?, zero, zero, Interval::new(0.0, 1.0)?, zero],
+    };
+    Ok(CommandEffectCell { key, valid_until_ns: u64::MAX, probabilities, settled_fills })
+}
+
 pub(super) fn command_inventory_state(
     input: &KernelInput<'_>,
     review: &mut InventoryReview,
@@ -1393,9 +1457,13 @@ pub(super) fn command_inventory_state(
     if variable_deadline {
         return Err("Unknown: variable-deadline command lacks branch-conditional whole-path evidence".into());
     }
+    // Scored private command cells, where current, are used as observed.
+    // Without them each review row gets the structural command law.
     let proof = input.execution.qualification.as_ref().filter(|proof| {
         (proof.qualified_at_ns..proof.valid_until_ns).contains(&input.now_ns)
-    }).ok_or("Unknown: reference command lacks applicable private execution evidence")?;
+    });
+    let maker_fee_millibp = contract.fee_schedule.as_ref()
+        .ok_or("reference command lacks a fee schedule")?.maker_fee_millibp;
     // Old and amended generations share the order's cumulative quantity.
     // The gross bound counts their maximum once and retains every other order.
     let quoted_price = previous.into_iter().chain(requested).chain(other_orders.iter().copied())
@@ -1415,27 +1483,39 @@ pub(super) fn command_inventory_state(
     let rows = &review.rows;
     let law = &review.law;
     let command_cells = &mut review.command_cells;
+    let quantity_laws = &review.kernel.quantity_laws;
     let reviews = rows.iter().filter(|row| row.probability.upper > 0.0).map(|row| {
         let key = row.command_effect_key(command.operation, geometry, concurrent_orders_sha256);
-        // One immutable execution law backs this review. Retain only indices
-        // into actual evidence, so missing quote geometry cannot grow the cache.
-        let cache_levels = usize::BITS - command_cells.len().leading_zeros();
-        work.charge(cache_levels as usize + 1)?;
-        let index = if let Some(&index) = command_cells.get(&key) {
-            index
-        } else {
-            let evidence_levels = usize::BITS - proof.command_effects.len().leading_zeros();
-            work.charge(evidence_levels as usize + 1)?;
-            let index = proof.command_effects.binary_search_by_key(&key, |cell| cell.key)
-                .map_err(|_| "Unknown: reference command lacks applicable private execution evidence")?;
-            reserve_solver_items::<(super::model::CommandEffectKey, usize)>(work, 4)?;
+        let structural;
+        let cell = if let Some(proof) = proof {
+            // One immutable execution law backs this review. Retain only indices
+            // into actual evidence, so missing quote geometry cannot grow the cache.
+            let cache_levels = usize::BITS - command_cells.len().leading_zeros();
             work.charge(cache_levels as usize + 1)?;
-            command_cells.insert(key, index);
-            index
+            let index = if let Some(&index) = command_cells.get(&key) {
+                index
+            } else {
+                let evidence_levels = usize::BITS - proof.command_effects.len().leading_zeros();
+                work.charge(evidence_levels as usize + 1)?;
+                let index = proof.command_effects.binary_search_by_key(&key, |cell| cell.key)
+                    .map_err(|_| "Unknown: reference command lacks applicable private execution evidence")?;
+                reserve_solver_items::<(super::model::CommandEffectKey, usize)>(work, 4)?;
+                work.charge(cache_levels as usize + 1)?;
+                command_cells.insert(key, index);
+                index
+            };
+            proof.command_effects.get(index)
+                .filter(|cell| cell.key == key)
+                .ok_or("Unknown: reference command lacks applicable private execution evidence")?
+        } else {
+            work.charge(order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots)).unsigned_abs() as usize * 3 + 5)?;
+            structural = structural_command_cell(
+                quantity_laws, row, key, &input.touch, command.operation, order, requested,
+                input.execution.post_rejection.ok_or("Unknown: structural command law lacks a rejection enclosure")?,
+                maker_fee_millibp, fee_rounding_scale,
+            )?;
+            &structural
         };
-        let cell = proof.command_effects.get(index)
-            .filter(|cell| cell.key == key)
-            .ok_or("Unknown: reference command lacks applicable private execution evidence")?;
         let covered = if source_remaining == anchor {
             review_end_ns < cell.valid_until_ns
         } else if cell.valid_until_ns > continuation.operating_end_ns {
