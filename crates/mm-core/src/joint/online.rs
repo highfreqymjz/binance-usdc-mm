@@ -25,8 +25,9 @@ pub const ONLINE_STATS_VERSION: u32 = 9;
 #[serde(deny_unknown_fields)]
 pub struct ProjectedNaturalGradient {
     pub updates: u64,
-    /// Per target, upper triangular R with RᵀR = identity + Σ n score scoreᵀ.
-    /// Information accumulates over the covered stream without packet-rate decay.
+    /// Per-target factor with RᵀR equal to the initial metric plus accumulated
+    /// batch Fisher information. Restored trainers keep their previous metric
+    /// as a positive definite preconditioner.
     pub information_factors: Vec<Vec<f64>>,
     /// Dirichlet sufficient masses for the mark categories, including the
     /// geometric tail as the final category for each channel.
@@ -146,19 +147,16 @@ impl ProjectedNaturalGradient {
         mark_counts: &[Vec<u64>],
         tail_excess: &[u64],
     ) -> Result<()> {
-        if !dt.is_finite() || dt < 0.0 || !self.valid_for(parameters) {
+        if !dt.is_finite() || dt <= 0.0 || !self.valid_for(parameters) {
             return Err("online estimator: invalid interval or information factor".into());
         }
         let mut candidate = parameters.clone();
         memory.validate(&candidate)?;
-        // Event likelihood uses the predictable intensity just before the
-        // endpoint. Compensators integrate from the post-event start memory.
-        let mut endpoint = memory.clone();
-        endpoint.advance(&candidate, memory.time + dt)?;
-        let rates = endpoint.rates(&candidate, features)?;
-        if counts.len() != rates.len()
-            || mark_counts.len() != rates.len()
-            || tail_excess.len() != rates.len()
+        candidate.check_baseline_features(features)?;
+        let channels = candidate.channels.len();
+        if counts.len() != channels
+            || mark_counts.len() != channels
+            || tail_excess.len() != channels
         {
             return Err("online estimator: invalid channel counts".into());
         }
@@ -201,38 +199,42 @@ impl ProjectedNaturalGradient {
         let integrals: Vec<f64> = candidate
             .beta
             .iter()
-            .map(|beta| -(-beta * dt).exp_m1() / beta)
+            .map(|&beta| Memory::integrated_decay(beta, dt))
             .collect();
-        for (target, rate) in rates.iter().copied().enumerate() {
-            if !rate.is_finite() || rate <= 0.0 {
-                return Err("online estimator: nonpositive intensity".into());
-            }
-            let count = counts[target] as f64;
+        for (target, &observed) in counts.iter().enumerate() {
             let channel = &mut candidate.channels[target];
-            let predictor = channel
-                .weights
-                .iter()
-                .zip(features)
-                .map(|(w, x)| w * x)
-                .sum();
-            let sigmoid = crate::joint::numeric::sigmoid(predictor);
-            let slope = channel.cap * sigmoid * (1.0 - sigmoid);
+            let fraction = channel.baseline_fraction(features)?;
+            let baseline = channel.cap * fraction;
+            let mean = memory.integrate_excitation(
+                &candidate.excitation[target], |basis| integrals[basis], baseline * dt,
+            );
+            if mean == 0.0 && observed == 0 {
+                continue;
+            }
+            if !mean.is_finite() || mean <= 0.0 {
+                return Err("online estimator: invalid integrated batch intensity".into());
+            }
+            // The marked batch count likelihood contributes (n - mean)
+            // times the derivative of log(mean).
+            let root_mean = mean.sqrt();
+            let normalized_residual = (observed as f64 - mean) / root_mean;
+            let slope = baseline * (1.0 - fraction) * dt;
             let mut gradient = Vec::new();
-            let mut arrival = Vec::new();
-            let mut component = |derivative: f64, compensator: f64| {
-                let score = derivative / rate;
-                arrival.push(count.sqrt() * score);
-                gradient.push(count * score - compensator);
+            let mut fisher_row = Vec::new();
+            let mut component = |derivative: f64| {
+                let normalized = derivative / root_mean;
+                fisher_row.push(normalized);
+                gradient.push(normalized_residual * normalized);
             };
             for feature in features {
-                component(slope * feature, slope * feature * dt);
+                component(slope * feature);
             }
-            for (start, end) in memory.h.iter().zip(&endpoint.h) {
+            for start in &memory.h {
                 for (basis, h) in start.iter().enumerate() {
-                    component(end[basis], h * integrals[basis]);
+                    component(h * integrals[basis]);
                 }
             }
-            let direction = Self::direction(&mut self.information_factors[target], arrival, gradient)?;
+            let direction = Self::direction(&mut self.information_factors[target], fisher_row, gradient)?;
             let (baseline, excitation) = direction.split_at(channel.weights.len());
             for (weight, delta) in channel.weights.iter_mut().zip(baseline) {
                 *weight += delta;
