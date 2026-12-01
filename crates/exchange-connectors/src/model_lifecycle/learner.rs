@@ -4563,6 +4563,10 @@ struct LearnerState {
     /// solved at this cut and the Trader judges its applicability.
     #[serde(skip)]
     account_cut: Option<(u64, [u8; 32], Arc<State>)>,
+    /// The model current when `account_cut` was the latest cut: its
+    /// evidence is covered by that cut, as the continuation requires.
+    #[serde(skip)]
+    account_model: Option<(String, Arc<Model>)>,
     #[serde(deserialize_with = "Option::deserialize")]
     requests_ready: Option<[bool; 2]>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -5731,7 +5735,23 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
             let solve_started = std::time::Instant::now();
-            let continuation = authorization.zip(current.account_cut.as_ref().or(current.position.as_ref())).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
+            let latest_confirmed = current.position.as_ref()
+                .is_some_and(|(_, _, state)| state.position_confirmed && state.health.is_some());
+            if latest_confirmed && current.account_model.as_ref().is_none_or(|(held, _)| held != sha) {
+                current.account_model = Some((sha.clone(), Arc::new(m.clone())));
+            }
+            // The continuation, its model and the publication all stand at
+            // one cut: the latest when it is confirmed, else the account cut.
+            let (solve_cut, held_model) = match (&current.account_cut, &current.account_model) {
+                (Some(cut), Some((held_sha, held))) if !latest_confirmed =>
+                    (Some(cut.clone()), Some((held_sha.clone(), Arc::clone(held)))),
+                _ => (current.position.clone(), None),
+            };
+            let (m, sha): (&Model, &String) = match &held_model {
+                Some((held_sha, held)) => (held.as_ref(), held_sha),
+                None => (m, sha),
+            };
+            let continuation = authorization.zip(solve_cut.as_ref()).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_prediction = current.funding_forecast_calibration.prediction(state, authorization.minimum_window_fills);
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
@@ -5781,7 +5801,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     None
                 }
             };
-            let operating = authorization.zip(current.position.as_ref())
+            let operating = authorization.zip(solve_cut.as_ref())
                 .zip(continuation.as_ref())
                 .map(|((authorization, cut), continuation)| (authorization, cut, continuation));
             if let Some((authorization, (seq, hash, state), continuation)) = operating
