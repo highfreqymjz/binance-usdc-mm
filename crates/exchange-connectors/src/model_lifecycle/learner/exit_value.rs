@@ -444,6 +444,7 @@ impl ExitLearning {
                 authorization_sha256: fingerprint(&state.config.mandate)?,
                 operating_end_ns: end,
                 disposal_cutoff_ns: cutoff,
+                immediate_disposal_end_ns: (!covers_nonflat_disposal).then_some(end),
                 conditional_exit_law_sha256: fingerprint(&(
                     "local-retained-inventory-exit-v2",
                     through,

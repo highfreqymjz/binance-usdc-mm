@@ -590,7 +590,7 @@ impl LocalContinuation {
                 return Err("Unknown: Funding evidence does not cover the continuation horizon".into());
             }
             if self.inventory_boundary.terminal.iter().any(|row| row.lots != 0)
-                && !funding.covers_funding_free_disposal(exit.scope.disposal_cutoff_ns)
+                && !funding.covers_funding_free_disposal(exit.scope.disposal_end_ns())
             {
                 return Err("Unknown: Funding calendar does not cover nonflat inventory disposal".into());
             }
