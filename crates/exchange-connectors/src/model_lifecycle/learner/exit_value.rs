@@ -296,12 +296,11 @@ impl ExitLearning {
             .ok_or("missing authorized exit cutoff")?;
         let end = funding.operating_end_ns;
         let covers_nonflat_disposal = funding.covers_funding_free_disposal(cutoff);
-        let count = self.recent.len().checked_add(1).ok_or("exit observation count overflow")?;
+        let count = self.recent.len().saturating_add(1);
         let bytes = count
-            .checked_mul(
+            .saturating_mul(
                 std::mem::size_of::<TerminalExitRow>() + std::mem::size_of::<TerminalExitOutcome>(),
-            )
-            .ok_or("exit valuation allocation overflow")?;
+            );
         super::super::resource_pressure::check_solver_memory(bytes)?;
         let market_scope_sha256 = trajectory_market_scope(model)?;
         let comparable = |sample: &ExitEpisode| {

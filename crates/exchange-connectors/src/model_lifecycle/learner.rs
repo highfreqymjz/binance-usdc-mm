@@ -3081,7 +3081,7 @@ fn local_mark_risk(
                         if obs.uncovered != 0 || obs.receipt_count_covered_reviews != obs.covered {
                             return Err("Unknown: censored Official Mark receipt count".into());
                         }
-                        count = count.checked_add(obs.observed_receipts).ok_or("Mark count overflow")?;
+                        count = count.saturating_add(obs.observed_receipts);
                         exposure += obs.receipt_count_covered_seconds;
                     }
                     if exposure <= 0.0 || !exposure.is_finite() { return Err("missing Mark clock exposure".into()); }

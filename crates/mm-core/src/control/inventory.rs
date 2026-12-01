@@ -439,7 +439,7 @@ impl InventoryFillContinuationCache {
             return Err("FIFO continuation exceeds its available tail prefix".into());
         }
         let additional = law.maximum_lots.saturating_sub(prefix.values.len());
-        work.charge(additional.checked_mul(4).ok_or("FIFO continuation work overflow")?)?;
+        work.charge(additional.saturating_mul(4))?;
         reserve_solver_items::<(Interval, Interval)>(work, additional)?;
         prefix.values.try_reserve_exact(additional)
             .map_err(|error| format!("FIFO continuation prefix allocation failed: {error}"))?;
@@ -1003,10 +1003,8 @@ impl InventoryState {
             }
         }
         let reviews_per_second = law.reviews_per_second;
-        let outcome_count = rows.iter().try_fold(0usize, |total, row| {
-            total.checked_add(row.outcomes.len()).ok_or("inventory review work overflow")
-        })?;
-        charge(work, outcome_count.checked_add(rows.len()).ok_or("inventory review work overflow")?)?;
+        let outcome_count = rows.iter().map(|row| row.outcomes.len()).sum::<usize>();
+        charge(work, outcome_count.saturating_add(rows.len()))?;
         reserve_solver_items::<ValueVector>(work, outcome_count.checked_add(rows.len())
             .and_then(|count| count.checked_mul(4)).ok_or("inventory allocation size overflow")?)?;
         // Every conditional row and the outer public law require endpoint
@@ -1023,7 +1021,7 @@ impl InventoryState {
         work.charge(mixture_work)?;
         let maximum_outcomes = rows.iter().map(|row| row.outcomes.len()).max().unwrap_or(0);
         let mixture_capacity = maximum_outcomes.max(rows.len())
-            .checked_mul(2).ok_or("inventory mixture allocation overflow")?;
+            .saturating_mul(2);
         reserve_solver_buffers(work, &[
             (mixture_capacity, std::mem::size_of::<(Interval, f64)>()),
             (mixture_capacity, std::mem::size_of::<f64>()),
@@ -1035,8 +1033,7 @@ impl InventoryState {
             let fill_score_count = rows.iter().filter(|row| row.fill_reward.is_some()).count();
             work.charge(fill_score_count)?;
             for reward in rows.iter().filter_map(|row| row.fill_reward.as_ref()) {
-                work.charge(reward.execution_bands.len().checked_mul(2)
-                    .ok_or("fill-conditioned validation work overflow")?)?;
+                work.charge(reward.execution_bands.len().saturating_mul(2))?;
             }
             reserve_solver_buffers(work, &[
                 (rows.len(), std::mem::size_of::<Interval>()),
@@ -1101,12 +1098,10 @@ impl InventoryState {
 
         // Between consecutive support endpoints the support-only laws have
         // the same required, optional and excluded branches.
-        let boundary_count = outcome_count.checked_mul(2).ok_or("inventory boundary count overflow")?;
+        let boundary_count = outcome_count.saturating_mul(2);
         let boundary_levels = usize::BITS - boundary_count.leading_zeros();
-        work.charge(boundary_count.checked_mul(boundary_levels as usize + 1)
-            .ok_or("inventory boundary work overflow")?)?;
-        reserve_solver_items::<(i128, i128)>(work, boundary_count.checked_mul(4)
-            .ok_or("inventory boundary allocation overflow")?)?;
+        work.charge(boundary_count.saturating_mul(boundary_levels as usize + 1))?;
+        reserve_solver_items::<(i128, i128)>(work, boundary_count.saturating_mul(4))?;
         let mut boundaries = BTreeMap::<i128, i128>::new();
         let live_outcomes = rows.iter().filter(|row| row.probability.upper > 0.0)
             .flat_map(|row| &row.outcomes).filter(|outcome| outcome.probability.upper > 0.0);
@@ -1163,8 +1158,7 @@ impl InventoryState {
             let width = end - start - if start <= 0 && end > 0 { 1 } else { 0 };
             let width = usize::try_from(width).map_err(|_| "reference fill support exceeds work budget")?;
             charge(work, width)?;
-            reserve_solver_items::<InventoryJump>(work, jumps.len().checked_add(width)
-                .ok_or("inventory allocation size overflow")?)?;
+            reserve_solver_items::<InventoryJump>(work, jumps.len().saturating_add(width))?;
             for offset in (start..end).filter(|&offset| offset != 0) {
                 let change = i64::try_from(offset).map_err(|_| "reference inventory overflow")?;
                 let intensity = match constant_rate {
@@ -1280,9 +1274,8 @@ impl InventoryState {
     }
 
     fn prepare_quantity_prefix(&self, incumbent: &Self, work: &mut dyn SolverWork) -> Result<()> {
-        let count = self.jumps.len().checked_add(incumbent.jumps.len())
-            .ok_or("quantity prefix work overflow")?;
-        work.charge(count.checked_mul(10).ok_or("quantity prefix work overflow")?)?;
+        let count = self.jumps.len().saturating_add(incumbent.jumps.len());
+        work.charge(count.saturating_mul(10))?;
         reserve_solver_buffers(work, &[
             (count, std::mem::size_of::<(i64, Interval, Interval, Interval)>()),
             (count, std::mem::size_of::<(i64, Interval, Interval)>()),
@@ -1299,9 +1292,8 @@ impl InventoryState {
         {
             let count = left.law.probabilities.len();
             let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
-            let sorting = count.checked_mul(2 * levels as usize + 6)
-                .ok_or("inventory comparison work overflow")?;
-            units = units.checked_add(sorting).ok_or("inventory comparison work overflow")?;
+            let sorting = count.saturating_mul(2 * levels as usize + 6);
+            units = units.saturating_add(sorting);
             reserve_solver_buffers(work, &[
                 (count, std::mem::size_of::<(Interval, f64)>()),
                 (count, std::mem::size_of::<f64>()),
@@ -1340,11 +1332,11 @@ impl InventoryState {
                 start = end;
                 if prefix_only && review.fill_tails[row].is_some() { continue }
                 maximum_branches = maximum_branches.max(count);
-                units = units.checked_add(sorting_work(count)?).ok_or("inventory comparison work overflow")?;
+                units = units.saturating_add(sorting_work(count)?);
                 for outcome in outcomes {
                     if outcome.probability.upper == 0.0 { continue }
                     if outcome.path_score.is_some() {
-                        units = units.checked_add(3).ok_or("inventory comparison work overflow")?;
+                        units = units.saturating_add(3);
                     }
                     let width = i128::from(outcome.signed_fill_lots.1) - i128::from(outcome.signed_fill_lots.0) + 1;
                     let width = usize::try_from(width).map_err(|_| "inventory outcome support exceeds work budget")?;
@@ -1377,7 +1369,7 @@ impl InventoryState {
             })?;
         query_units = query_units.min(shared_query_units).saturating_add(scratch.continuation.tiles.capacity())
             .saturating_add(tail_units);
-        if units.checked_add(query_units).ok_or("inventory comparison work overflow")? > work.remaining() {
+        if units.saturating_add(query_units) > work.remaining() {
             return Ok(false);
         }
         work.charge(units)?;
@@ -1604,8 +1596,7 @@ impl InventoryState {
         mut continuation_difference: impl FnMut(i64) -> Result<Interval>,
     ) -> Result<Interval> {
         let flow = advantage;
-        let capacity = self.jumps.len().checked_add(incumbent.jumps.len())
-            .ok_or("quantity prefix allocation overflow")?;
+        let capacity = self.jumps.len().saturating_add(incumbent.jumps.len());
         prefix.paired_rates.clear();
         prefix.paired_rates.try_reserve_exact(capacity)
             .map_err(|error| format!("paired rate allocation failed: {error}"))?;
@@ -2040,7 +2031,7 @@ impl PoissonWeights {
         loop {
             charge(work, 1)?;
             if terms.len() == terms.capacity() {
-                let capacity = terms.len().checked_mul(2).ok_or("inventory allocation size overflow")?.max(4);
+                let capacity = terms.len().saturating_mul(2).max(4);
                 reserve_solver_items::<(Interval, Interval)>(work, capacity)?;
                 terms.try_reserve_exact(capacity - terms.len())
                     .map_err(|error| format!("inventory solver allocation failed: {error}"))?;
@@ -2063,7 +2054,7 @@ impl PoissonWeights {
 
 impl Propagator {
     fn apply(&self, values: &[ValueVector], work: &mut dyn SolverWork) -> Result<Vec<ValueVector>> {
-        charge(work, values.len().checked_mul(values.len()).ok_or("inventory work overflow")?)?;
+        charge(work, values.len().saturating_mul(values.len()))?;
         // Five component orders each retain two endpoint arrays. Mixture
         // scratch may grow geometrically to less than twice the row length.
         reserve_solver_buffers(work, &[
@@ -2095,7 +2086,7 @@ impl Propagator {
     fn square(&self, work: &mut dyn SolverWork) -> Result<Self> {
         let n = self.flow.len();
         charge(work, n.checked_pow(3).ok_or("inventory work overflow")?)?;
-        let entries = n.checked_mul(n).ok_or("inventory allocation size overflow")?;
+        let entries = n.saturating_mul(n);
         reserve_solver_buffers(work, &[
             (entries, std::mem::size_of::<Interval>()),
             (n, std::mem::size_of::<Vec<Interval>>()),
@@ -2154,7 +2145,7 @@ impl InventoryBoundary {
             }
             Ok(index)
         }).collect::<Result<Vec<_>>>()?;
-        charge(work, indices.len().checked_mul(self.funding.len()).ok_or("inventory funding work overflow")?)?;
+        charge(work, indices.len().saturating_mul(self.funding.len()))?;
         let funding = self.funding.iter().map(|settlement| {
             let cash_by_state = indices.iter().map(|&index| {
                 settlement.cash_by_state.get(index).copied()
@@ -2243,8 +2234,8 @@ impl InventoryPolicy {
 
     fn short_propagator(&self, duration: f64, intensity: f64, work: &mut dyn SolverWork) -> Result<Propagator> {
         let n = self.states.len();
-        charge(work, n.checked_mul(n).ok_or("inventory matrix size overflow")?)?;
-        let matrix_entries = n.checked_mul(n).ok_or("inventory allocation size overflow")?;
+        charge(work, n.saturating_mul(n))?;
+        let matrix_entries = n.saturating_mul(n);
         let sparse_entries = self.states.iter().try_fold(n, |total, state| {
             total.checked_add(state.jumps.len()).ok_or("inventory allocation size overflow")
         })?;
@@ -2409,7 +2400,7 @@ impl InventoryPolicy {
         let mut query = InventoryQuery::new(&values);
         charge(work, self.states.len())?;
         let (points, bands) = values.time_slices(remaining)?;
-        let slices = points.len().checked_add(bands.len()).ok_or("inventory query work overflow")?;
+        let slices = points.len().saturating_add(bands.len());
         reserve_solver_buffers(work, &[
             (self.states.len(), std::mem::size_of::<Option<Interval>>()),
             (self.states.len(), std::mem::size_of::<bool>()),
@@ -2575,7 +2566,7 @@ impl InventoryPolicy {
             }
         }
         let (points, bands) = values.time_slices(remaining)?;
-        let slices = points.len().checked_add(bands.len()).ok_or("inventory query work overflow")?;
+        let slices = points.len().saturating_add(bands.len());
         // Policy improvement changes H at every coordinate. Rebind both the
         // selected quote and the waiting decisions to this final H before
         // publishing any positivity or ranking claim.
@@ -2817,7 +2808,7 @@ impl InventoryPolicy {
             reserve_solver_buffers(work, &[
                 (capacity, std::mem::size_of::<(Interval, ValueVector)>()),
                 (law.probabilities.len(), std::mem::size_of::<(Interval, ValueVector)>()),
-                (capacity.checked_mul(2).ok_or("residual mixture allocation overflow")?,
+                (capacity.saturating_mul(2),
                     std::mem::size_of::<(Interval, f64)>() + std::mem::size_of::<f64>()
                         + std::mem::size_of::<(Interval, Interval)>()),
             ])?;
@@ -2968,8 +2959,7 @@ impl InventoryPolicy {
         if !horizon.is_finite() || horizon <= 0.0
             || self.funding.last().is_some_and(|cash| cash.remaining_seconds > horizon)
         { return Err("invalid inventory solver horizon".into()); }
-        reserve_solver_items::<ValueVector>(work, self.states.len().checked_mul(8)
-            .ok_or("inventory allocation size overflow")?)?;
+        reserve_solver_items::<ValueVector>(work, self.states.len().saturating_mul(8))?;
         let intensity = self.uniformization_rate()?;
         let mut values = self.states.iter().map(|state| state.disposal.clone()).collect::<Vec<_>>();
         let mut result = InventoryValues { horizon, lots: self.states.iter().map(|state| state.lots).collect(),
@@ -2984,8 +2974,7 @@ impl InventoryPolicy {
         let mut funding = self.funding.iter().peekable();
         let mut start = 0.0;
         for end in boundaries {
-            reserve_solver_items::<ValueVector>(work, self.states.len().checked_mul(8)
-                .ok_or("inventory allocation size overflow")?)?;
+            reserve_solver_items::<ValueVector>(work, self.states.len().saturating_mul(8))?;
             if end > start && intensity == 0.0 {
                 charge(work, self.states.len())?;
                 let duration = Interval::point(end).sub(Interval::point(start))?;
@@ -3009,7 +2998,7 @@ impl InventoryPolicy {
                 let n = self.states.len();
                 let entries = self.states.iter().try_fold(n, |sum, state| sum.checked_add(state.jumps.len()))
                     .ok_or("inventory work overflow")?;
-                let sparse_stride = entries.checked_mul(3).ok_or("inventory work overflow")?;
+                let sparse_stride = entries.saturating_mul(3);
                 let steps = 1usize.checked_shl(depth as u32);
                 let estimate_duration = match steps {
                     Some(steps) => Interval::point(end).sub(Interval::point(start))?
@@ -3077,8 +3066,7 @@ impl InventoryPolicy {
     fn publish_segment(&self, start: f64, end: f64, values: &[ValueVector],
         propagation: SegmentPropagation<'_>, work: &mut dyn SolverWork, output: &mut InventoryValues) -> Result<Vec<ValueVector>>
     {
-        reserve_solver_items::<ValueVector>(work, values.len().checked_mul(8)
-            .ok_or("inventory allocation size overflow")?)?;
+        reserve_solver_items::<ValueVector>(work, values.len().saturating_mul(8))?;
         let duration = Interval::point(end).sub(Interval::point(start))?;
         let (mut next, correction_time) = match propagation {
             SegmentPropagation::Dense(powers, level) => (
