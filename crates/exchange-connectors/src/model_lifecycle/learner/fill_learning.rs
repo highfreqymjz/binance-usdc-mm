@@ -553,13 +553,22 @@ impl FillLearning {
         // arrival is labelled against the covariates it actually met. A
         // decision-time exposure ends at the next public message, long
         // before a public trade on SOLUSDC; without this no label formed.
+        // The venue often reports an own fill on the private stream before
+        // its public print: the order then has left the book by the print.
+        // Open the exposure at the private report's left limit instead; the
+        // print later settles it (`isolated_private_trade`).
+        let public_trade = after.last_public_trade.as_ref()
+            .filter(|trade| before.last_public_trade.as_ref() != Some(*trade));
+        let filled_orders: Vec<u64> = after.orders.iter()
+            .filter(|(id, order)| before.orders.get(*id)
+                .is_some_and(|prior| prior.generation == order.generation && order.order.filled > prior.order.filled))
+            .map(|(id, _)| *id)
+            .collect();
         if !discontinuity
             && !coverage_gap
-            && let Some(trade) = after.last_public_trade.as_ref()
-                .filter(|trade| before.last_public_trade.as_ref() != Some(*trade))
+            && (public_trade.is_some() || !filled_orders.is_empty())
             && let Some(model) = before.model.as_deref()
             && let Some(mark) = before.official_mark.as_ref()
-            && before.clock_ns <= trade.receive_ns
             && before.clock_ns.saturating_sub(mark.receive_ns) <= model.support.maximum_market_age_ns
             && let Some(horizon_ns) = before.config.mandate.identification.as_ref().map(|scope| scope.review_ns)
                 .or_else(|| before.config.mandate.operating.as_ref().map(|scope| (scope.review_seconds * 1e9) as u64))
@@ -572,7 +581,8 @@ impl FillLearning {
                 let context = forecast.context;
                 if self.watching.contains_key(&key.id)
                     || self.awaiting.contains_key(&key.id)
-                    || i64::from(context.quote.side) != -i64::from(trade.side)
+                    || !(public_trade.is_some_and(|trade| i64::from(context.quote.side) == -i64::from(trade.side))
+                        || filled_orders.contains(&key.id))
                     || context.quote.remaining_lots <= 0
                     || context.quote.remaining_lots > model.support.maximum_order_lots
                     || forecast.conditional.is_empty()
@@ -649,11 +659,13 @@ impl FillLearning {
                     origin.early_private_trade = Some(early);
                     return true;
                 }
+                // Once the private report proved the fill, the outcome is
+                // fixed at the exposure's left limit: later market or account
+                // changes before the public print do not void it.
+                let open = origin.early_private_trade.is_none();
                 if now >= origin.review_ns
-                    || touch_changed
-                    || overlapping_order
                     || !old.is_some_and(matches_generation)
-                    || intervening_cut
+                    || (open && (touch_changed || overlapping_order || intervening_cut))
                 {
                     let reason = if now >= origin.review_ns { ExposureEnd::Review }
                         else if touch_changed { ExposureEnd::TouchChange }
