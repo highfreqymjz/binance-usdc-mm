@@ -264,6 +264,17 @@ pub(super) struct FillLearning {
     pub(super) diagnostic_exposures_evicted: u64,
     pub(super) labels_untracked_at_capacity: u64,
     pub(super) resting_forecast_reconstruction_omissions: u64,
+    /// Arrivals meeting a confirmed resting own order with no retained
+    /// pre-arrival state (after a restart, gap or discontinuity): censored.
+    /// Censored labels by the end that censored them.
+    #[serde(default)]
+    censored_by_reason: BTreeMap<ExposureEnd, u64>,
+    #[serde(default)]
+    pub(super) left_limit_unavailable: u64,
+    /// Arrivals whose own order changed between the left limit and the
+    /// arrival (generation, command, pending or queue belief): censored.
+    #[serde(default)]
+    pub(super) left_limit_order_changed: u64,
     /// Recent pre-event states, kept for the model's market age: the left
     /// limit of an arrival is the last one before its exchange time.
     #[serde(skip)]
@@ -407,6 +418,8 @@ impl FillLearning {
                 .observe(&label, outcome);
         } else {
             self.censored_labels = self.censored_labels.saturating_add(1);
+            let count = self.censored_by_reason.entry(reason).or_default();
+            *count = count.saturating_add(1);
         }
         if state.clock_ns.saturating_sub(label.origin.started_ns) < age_ns {
             self.train(&label, outcome.as_ref(), through, state.clock_ns, age_ns);
@@ -523,6 +536,9 @@ impl FillLearning {
             if discontinuity || !self.coverage_gap {
                 self.regime = self.regime.saturating_add(1);
             }
+            // No retained state before a gap or discontinuity is a valid
+            // left limit for a later arrival.
+            self.recent_states.clear();
         }
         self.coverage_gap = coverage_gap;
 
@@ -595,9 +611,16 @@ impl FillLearning {
             .or_else(private_lower);
         // The last state the venue's clock proves preceded the execution:
         // never a covariate the arrival itself may have caused.
-        let left_limit = arrival_lower.and_then(|lower| {
-            self.recent_states.iter().rev().find(|state| state.clock_ns <= lower).cloned()
+        let left_index = arrival_lower.and_then(|lower| {
+            self.recent_states.iter().rposition(|state| state.clock_ns <= lower)
         });
+        let left_limit = left_index.map(|index| self.recent_states[index].clone());
+        if !discontinuity && !coverage_gap && left_limit.is_none()
+            && (public_trade.is_some() || !filled_orders.is_empty())
+            && before.execution.orders.values().any(|order| order.resting && !order.command_pending)
+        {
+            self.left_limit_unavailable = self.left_limit_unavailable.saturating_add(1);
+        }
         if !discontinuity
             && !coverage_gap
             && (public_trade.is_some() || !filled_orders.is_empty())
@@ -631,6 +654,19 @@ impl FillLearning {
                     continue;
                 }
                 let Some(order) = before.orders.get(&key.id) else { continue };
+                // The left limit is exact only if the order met the arrival
+                // as it stood there: no later generation, command, pending
+                // transition or queue belief in any intervening state.
+                let unchanged = left_index.is_some_and(|index| {
+                    self.recent_states.iter().skip(index + 1).all(|state| {
+                        state.orders.get(&key.id) == Some(order)
+                            && state.execution.orders.get(key) == before.execution.orders.get(key)
+                    })
+                });
+                if !unchanged {
+                    self.left_limit_order_changed = self.left_limit_order_changed.saturating_add(1);
+                    continue;
+                }
                 self.watching.insert(key.id, Origin {
                     forecast: forecast.clone(),
                     started_ns: before.clock_ns,
@@ -1035,7 +1071,11 @@ fn settle(
         }));
     }
     let mut before_arrival = 0i64;
-    let mut matched_fill = None;
+    // Several own fills inside one aggregate are one execution of this
+    // order at one price and time: the ledger already holds each native id
+    // once, so their quantities and fees add.
+    struct Matched { quantity: i64, price: i64, maker: Option<bool>, fee: Option<i128>, fee_residual: i128 }
+    let mut matched_fill: Option<Matched> = None;
     for (id, quantity) in order.order.trades_in(0, u64::MAX) {
         let fill = state.ledger.recorded_trade(id)?;
         let Some(native_id) = fill.native_trade_id else {
@@ -1047,9 +1087,27 @@ fn settle(
         }
         let execution_ms = fill.execution_ms?;
         if (first..=last).contains(&native_id) {
-            if execution_ms != public_transaction_ms || matched_fill.replace(fill).is_some() {
+            if execution_ms != public_transaction_ms {
                 return Some(None);
             }
+            matched_fill = Some(match matched_fill {
+                None => Matched {
+                    quantity: fill.quantity, price: fill.price, maker: fill.maker,
+                    fee: fill.fee, fee_residual: fill.fee_residual,
+                },
+                Some(prior) => {
+                    if prior.price != fill.price || prior.maker != fill.maker {
+                        return Some(None);
+                    }
+                    Matched {
+                        quantity: prior.quantity.checked_add(fill.quantity)?,
+                        price: prior.price,
+                        maker: prior.maker,
+                        fee: prior.fee.zip(fill.fee).and_then(|(a, b)| a.checked_add(b)),
+                        fee_residual: prior.fee_residual.checked_add(fill.fee_residual)?,
+                    }
+                }
+            });
         } else if execution_ms < public_transaction_ms {
             before_arrival = before_arrival.checked_add(quantity)?;
         } else if execution_ms == public_transaction_ms {
@@ -1080,7 +1138,7 @@ fn settle(
         }
         if fill.maker == Some(false)
             || fill.price != label.trade.price
-            || fill.side != i64::from(label.origin.forecast.context.quote.side)
+            || order.order.side != i64::from(label.origin.forecast.context.quote.side)
         {
             return Some(None);
         }
