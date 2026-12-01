@@ -615,7 +615,33 @@ impl Recovery {
                 }
                 let (mut fills, trade_history_hash) = binance_history_facts::fills(binding, &self.fill_rows, &clients)?;
                 attribute_known_trades(binding, engine.state(), &mut fills)?;
-                let extra = binance_history_facts::cash(binding, &self.cash_rows)?;
+                let mut extra = binance_history_facts::cash(binding, &self.cash_rows)?;
+                // A fresh ledger cut over at a flat boundary after the
+                // account's earlier history: with no trade, cash event,
+                // position or order since inception, the whole wallet is the
+                // capital it opens with. Booked once, as a capital event.
+                let state = engine.state();
+                if state.ledger.trade_count() == 0
+                    && state.ledger.cash_event_count() == 0
+                    && state.ledger.position == 0
+                    && state.orders.is_empty()
+                    && fills.is_empty()
+                    && extra.is_empty()
+                    && orders.is_empty()
+                    && external.is_empty()
+                    && after.position == 0
+                {
+                    extra.push(mm_core::input::Fact::Cash {
+                        id: format!(
+                            "{}:opening:{}",
+                            binding.contract.identity.venue, self.policy.inception_ms
+                        ),
+                        delta: after.equivalent_cash,
+                        residual: 0,
+                        capital: true,
+                        reported_income_ms: Some(self.policy.inception_ms),
+                    });
+                }
                 let bound = engine.state().config.maximum_frame_facts;
                 if bound == 0 {
                     return Err("zero recovery fact bound".into());
