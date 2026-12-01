@@ -1752,6 +1752,16 @@ impl ServiceTailKey {
             service_bits: [service.lower.to_bits(), service.upper.to_bits()],
         }
     }
+
+    /// The calibrated FIFO service family is one hazard multiplier applied to
+    /// a point reference tail: the order behind its whole displayed queue
+    /// with every same-price aggressor lot serving that queue. Cancellations
+    /// ahead and a partial service fraction are what the learned multiplier
+    /// measures; enclosing them in the reference instead leaves [0, 1] for
+    /// every order and the multiplier unidentifiable.
+    fn reference(channel: usize, ahead: Interval) -> Self {
+        Self::new(channel, Interval::point(ahead.upper), Interval::point(1.0))
+    }
 }
 impl InventoryReviewKernel {
     pub(super) fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<Self> {
@@ -1904,8 +1914,7 @@ impl InventoryReviewKernel {
                 .filter(|evidence| evidence.shared_service)
                 .ok_or("shared FIFO execution lacks current service evidence")?;
             let channel = row.aggregate_channel.ok_or("calibrated fill has no aggregate channel")?;
-            let service = ServiceTailKey::new(channel,
-                input.orders[order].ahead_lots, input.execution.service_fraction);
+            let service = ServiceTailKey::reference(channel, input.orders[order].ahead_lots);
             let rate = input.execution.fill_service_rate(fill_key, input.fill_evidence_through_ns())
                 .or(evidence.fill_rate_log_multiplier);
             let key = SharedFillPrefixKey {
@@ -2156,7 +2165,7 @@ impl InventoryReviewKernel {
                 let structural_execution = if include_structural_execution
                     && let [(order, _, ahead)] = ladder.own.as_slice()
                 {
-                    let key = ServiceTailKey::new(channel, *ahead, service_fraction);
+                    let key = ServiceTailKey::reference(channel, *ahead);
                     let maximum = input.orders[*order].remaining_lots;
                     ensure_quantity_bands(&mut self.quantity_bands, maximum, work)?;
                     let bands = self.quantity_bands.get(&maximum)
