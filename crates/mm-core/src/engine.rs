@@ -3882,6 +3882,17 @@ impl State {
                     ) {
                         return Ok(Err(format!("quote gate: {reason}")));
                     }
+                    // Identification learns execution; it does not warehouse
+                    // inventory. Holding a position, new probes go on the side
+                    // that reduces it (Tokyo 06:25–06:35 UTC: seven ask probes
+                    // filled in a row while the bid ranked 2.5% below the
+                    // touch). A decision-time choice only: replayed decisions
+                    // keep the admission they were made under.
+                    if let Action::Post { side, .. } = &command.action
+                        && self.ledger.position.signum() == i64::from(*side)
+                    {
+                        return Ok(Err("identification inventory is already on this side".into()));
+                    }
                     self.admitted_identification_reserve(plan, now_ns)
                 },
             )?;
@@ -4355,13 +4366,6 @@ impl State {
         let obligations = self.execution_obligations()?;
         if obligations.len() >= 2 || obligations.values().any(|order| order.side == i64::from(*side)) {
             return Ok(Err(format!("{} open obligations, one on this side", obligations.len())));
-        }
-        // Identification learns execution; it does not warehouse inventory.
-        // Holding a position, probes go on the side that reduces it (Tokyo
-        // 06:25–06:32 UTC: four ask probes filled in a row, −0.28 SOL, while
-        // the bid probe ranked 2.5% below the touch).
-        if self.ledger.position.signum() == i64::from(*side) {
-            return Ok(Err("identification inventory is already on this side".into()));
         }
         let contract = &self.config.contract;
         let (price_atoms, quantity) = self.units(*price, *lots)?;
@@ -10437,9 +10441,14 @@ impl Engine {
         let mut replay = Replay::scratch();
         // Replay inside the visitor: a repair happens only after every complete
         // record has been accepted by the state machine.
+        let refusals = |reason: String| if rejected.is_empty() {
+            reason
+        } else {
+            format!("{reason}; every checkpoint was refused ({})", rejected.join("; "))
+        };
         let (journal, torn) = Journal::resume_with_policy(path, max_record, policy, |record| {
             replay.visit(record).map(|_| ())
-        })?;
+        }).map_err(refusals)?;
         let (state, mut origin) = replay.finish(journal.head())?;
         origin.rejected = rejected;
         let mut engine = Self::assemble(state, journal, path, None);
