@@ -78,9 +78,6 @@ pub struct OperatingLedger {
     pub attempted: imbl::OrdSet<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attempted_count: Option<usize>,
-    pub identification_orders: imbl::OrdSet<u64>,
-    #[serde(default, skip_serializing_if = "crate::ledger::cold::Index::is_empty")]
-    pub(crate) identification_history: crate::ledger::cold::Index<u64, bool>,
 }
 
 impl OperatingLedger {
@@ -88,17 +85,9 @@ impl OperatingLedger {
         self.attempted_count.unwrap_or(self.attempted.len())
     }
 
-    pub fn is_identification_order(&self, id: u64) -> Result<bool> {
-        Ok(self.identification_orders.contains(&id) || self.identification_history.get(&id)?.is_some())
-    }
-
     pub(crate) fn compact_recovered_metrics(&mut self) -> Result<()> {
         self.attempted_count = Some(self.attempted_count());
         self.attempted.clear();
-        for id in &self.identification_orders {
-            self.identification_history.insert(id, &true)?;
-        }
-        self.identification_orders.clear();
         Ok(())
     }
 
@@ -276,17 +265,6 @@ impl OperatingLedger {
             Event::Decision { record, .. } => {
                 self.decisions += 1;
                 self.decisions_with_plan += usize::from(!record.plan.commands.is_empty());
-                if record
-                    .certificate
-                    .as_ref()
-                    .is_some_and(|certificate| certificate.identification)
-                {
-                    for command in &record.plan.commands {
-                        if let crate::joint::control::Action::Post { key, .. } = &command.action {
-                            self.identification_history.insert(&key.id, &true)?;
-                        }
-                    }
-                }
             }
             Event::Attempt { .. } => {
                 // Core admits only Prepared -> Attempted, once per command identity.

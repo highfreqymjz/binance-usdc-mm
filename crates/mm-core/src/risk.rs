@@ -68,7 +68,7 @@ pub struct RiskMandate {
     /// The operating authorization of the control path (final design §7.2,
     /// §8.3, §14.1): the profit-rate floor, the resource rates, the
     /// multiplier updates and the review horizon. Absent: no ordinary
-    /// operating risk is eligible; identification orders stay possible.
+    /// operating risk is eligible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating: Option<OperatingAuthorization>,
     /// Approves starting the operating period at the first complete flat
@@ -78,7 +78,6 @@ pub struct RiskMandate {
     /// Optional additional net exposure limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_absolute_quantity_atoms: Option<i64>,
-    pub experiment_loss_product_atoms: i128,
     pub provenance: String,
     /// Final design §4.3: what the user must state explicitly before any
     /// new risk (explicit null: no new risk, protection stays available). The
@@ -99,17 +98,6 @@ pub struct RiskMandate {
     /// Identity of the approved terminal/exit policy g (what happens at T).
     #[serde(deserialize_with = "required_nullable")]
     pub exit_policy: Option<String>,
-    /// The explicit authorization to obtain own-order execution evidence
-    /// (final production contract §10): until `expires_ns` (at most the
-    /// mandate's T), passive post-only Maker orders of the venue's smallest
-    /// legal size may be sent while the release's own-execution laws are
-    /// still NotIdentified, each funded by the experiment budget
-    /// (`experiment_loss_product_atoms`) at its worst-case exit cost, and
-    /// only where observation, belief, full-horizon path risk and every
-    /// hard authorization check are ready. These are identification orders,
-    /// never economically qualified market making. Absent: none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identification: Option<IdentificationScope>,
 }
 
 /// The operating authorization the Learner evaluates and updates the
@@ -226,19 +214,6 @@ impl CapitalAuthorization {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IdentificationScope {
-    pub expires_ns: u64,
-    /// Maximum elapsed nanoseconds between reviews of an identification order.
-    pub review_ns: u64,
-    /// Real own-order fills required for service qualification.
-    pub minimum_fills: u64,
-    /// Maximum age of observations in the current execution regime.
-    pub evidence_window_ns: u64,
-    /// Minimum physically timed outcomes required per command operation.
-    pub minimum_effect_samples: u64,
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuoteSides {
@@ -265,7 +240,6 @@ impl RiskMandate {
                 .checked_sub(self.protected_product_atoms)
                 .is_none_or(|available| available < self.maximum_loss_product_atoms)
             || self.max_absolute_quantity_atoms.is_some_and(|net| net <= 0)
-            || self.experiment_loss_product_atoms < 0
             || self
                 .capital_authorization
                 .dedicated_limit()
@@ -273,7 +247,6 @@ impl RiskMandate {
                     self.protected_product_atoms > limit
                         || self.maximum_loss_product_atoms > limit - self.protected_product_atoms
                 })
-            || self.experiment_loss_product_atoms > self.maximum_loss_product_atoms
             || self.expires_ns == Some(0)
             || self.disposal_cutoff_ns.is_some_and(|cutoff| {
                 self.expires_ns.is_none_or(|end| cutoff < end) || self.exit_policy.is_none()
@@ -287,20 +260,6 @@ impl RiskMandate {
                 .is_some_and(|p| p.trim().is_empty())
         {
             return Err("invalid externally supplied risk mandate".into());
-        }
-        if let Some(scope) = &self.identification
-            && (self.experiment_loss_product_atoms <= 0
-                || scope.expires_ns == 0
-                || scope.review_ns == 0
-                || scope.evidence_window_ns < scope.review_ns
-                || scope.minimum_fills == 0
-                || scope.minimum_effect_samples == 0
-                || self.expires_ns.is_none_or(|t| scope.expires_ns > t))
-        {
-            return Err(
-                "identification needs an experiment budget and an end within the mandate's T"
-                    .into(),
-            );
         }
         Ok(())
     }

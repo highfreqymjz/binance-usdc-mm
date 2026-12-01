@@ -4,7 +4,6 @@ use super::interval::Interval;
 use super::inventory::{
     FrozenInventoryPolicy, InventoryBoundary, InventoryReviewPath, InventoryValues,
 };
-use super::kernel::{KernelOrder, RestingAge};
 use super::mark_risk::{MarkVariation, OfficialMarkRiskEvidence};
 use super::model::{Model, Watermark, is_sha256};
 use super::reward::{OperatingConstraints, ValueVector};
@@ -13,7 +12,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 51;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 52;
 
 /// Whole-path command value under the conditioning of the containing evidence.
 /// Rate bounds apply until T; disposal bounds cover obligations from T
@@ -54,41 +53,6 @@ impl ContinuationLotBounds {
     }
 }
 
-/// Whole-order residual under the snapshot's reference policy, after subtracting
-/// inventory continuation. The queue is the belief at the action cut. Evidence
-/// must cover subsequent queue motion, as well as coupling with other orders
-/// and inventory throughout the certified gross domain.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RestingOrderBounds {
-    pub side: i8,
-    pub price_ticks: i64,
-    pub ahead_lots: Interval,
-    /// A statistical row conditioned on this observed queue enclosure.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub exact_queue: bool,
-    #[serde(default)]
-    pub order_total_lots: i64,
-    pub minimum_observed_age_ns: u64,
-    pub maximum_observed_age_ns: u64,
-    pub minimum_remaining_lots: i64,
-    pub maximum_remaining_lots: i64,
-    pub per_second: ValueVector,
-    pub before_end_jumps: ValueVector,
-    pub disposal: ValueVector,
-}
-
-/// An action cut with forward-scored cash and clearance at this exact exposure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ClearanceScope {
-    pub portfolio_lots: u32,
-    pub bid_ticks: i64,
-    pub inventory_lots: i64,
-    pub operation: super::model::CommandOperation,
-    pub geometry: super::model::CommandGeometry,
-    pub concurrent_orders_sha256: [u8; 32],
-}
-
 /// Structural resting-order and command domain, without execution history.
 ///
 /// Every own order priced inside `[minimum_price_ticks, maximum_price_ticks]`
@@ -118,188 +82,7 @@ impl StructuralOrderDomain {
     }
 }
 
-/// One resting-order coordinate in a jointly observed portfolio cut.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RestingPortfolioOrderBounds {
-    pub source_order_index: u32,
-    pub side: i8,
-    pub price_ticks: i64,
-    pub total_lots: i64,
-    pub minimum_remaining_lots: i64,
-    pub maximum_remaining_lots: i64,
-    pub ahead_lots: Interval,
-    pub minimum_resting_age_ns: u64,
-    pub maximum_resting_age_ns: u64,
-}
-
-/// One explicitly observed successor subset of a jointly resting portfolio.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RestingPortfolioSubsetBounds {
-    pub inventory_lots: i64,
-    pub members: Vec<RestingPortfolioOrderBounds>,
-    pub residual: ValueVector,
-}
-
-/// Joint whole-path residuals indexed by source portfolio and observed
-/// successor. The kernel checks coverage against each live branch.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RestingPortfolioBounds {
-    pub inventory_lots: i64,
-    pub spread_ticks: i64,
-    pub orders: Vec<RestingPortfolioOrderBounds>,
-    pub successor_inventory_lots: Vec<i64>,
-    pub subsets: Vec<RestingPortfolioSubsetBounds>,
-}
-
-impl RestingPortfolioBounds {
-    fn identity(&self) -> (i64, i64, Vec<(i8, i64, i64, i64, i64, u64, u64, u64, u64)>) {
-        (self.inventory_lots, self.spread_ticks, self.orders.iter().map(|order| (
-            order.side, order.price_ticks, order.total_lots,
-            order.minimum_remaining_lots, order.maximum_remaining_lots,
-            order.ahead_lots.lower.to_bits(), order.ahead_lots.upper.to_bits(),
-            order.minimum_resting_age_ns, order.maximum_resting_age_ns,
-        )).collect())
-    }
-
-    fn validate(&self, maximum_gross_lots: u32, maximum_portfolio_lots: u32) -> Result<()> {
-        let count = self.orders.len();
-        if count == 0 || count >= usize::BITS as usize || self.spread_ticks <= 0 {
-            return Err("invalid joint resting portfolio domain".into());
-        }
-        let mut order_total = 0i64;
-        for (index, order) in self.orders.iter().enumerate() {
-            order.ahead_lots.validate()?;
-            order_total = order_total.checked_add(order.total_lots)
-                .ok_or("joint resting order total overflow")?;
-            if order.source_order_index != index as u32
-                || !matches!(order.side, -1 | 1) || order.price_ticks <= 0
-                || order.total_lots <= 0 || order.minimum_remaining_lots <= 0
-                || order.minimum_remaining_lots > order.maximum_remaining_lots
-                || order.maximum_remaining_lots > order.total_lots
-                || order.ahead_lots.lower < 0.0
-                || order.minimum_resting_age_ns > order.maximum_resting_age_ns
-                || (index > 0 && (
-                    self.orders[index - 1].side,
-                    self.orders[index - 1].price_ticks,
-                    self.orders[index - 1].total_lots,
-                ) > (order.side, order.price_ticks, order.total_lots))
-            {
-                return Err("invalid or unsorted joint resting order descriptor".into());
-            }
-        }
-        if order_total > i64::from(maximum_gross_lots)
-            || order_total > i64::from(maximum_portfolio_lots)
-            || self.inventory_lots.unsigned_abs().saturating_add(order_total as u64)
-                > u64::from(maximum_gross_lots)
-        {
-            return Err("joint resting source portfolio exceeds its certified exposure domain".into());
-        }
-        if self.successor_inventory_lots.is_empty()
-            || self.successor_inventory_lots.windows(2).any(|pair| pair[0] >= pair[1])
-            || self.successor_inventory_lots.binary_search(&self.inventory_lots).is_err()
-        {
-            return Err("joint resting successor inventory domain is invalid".into());
-        }
-        if self.subsets.is_empty() {
-            return Err("joint resting evidence has no observed successors".into());
-        }
-        let mut previous_key = None;
-        for subset in &self.subsets {
-            subset.validate_successor(self.inventory_lots, &self.orders, maximum_gross_lots)?;
-            let key = subset.key();
-            if previous_key.is_some_and(|previous| previous >= key)
-                || self.successor_inventory_lots.binary_search(&subset.inventory_lots).is_err()
-            {
-                return Err("joint resting successor subsets are unsorted or duplicated".into());
-            }
-            previous_key = Some(key);
-        }
-        Ok(())
-    }
-}
-
-impl RestingPortfolioSubsetBounds {
-    pub fn key(&self) -> (i64, usize) {
-        (self.inventory_lots, self.members.iter()
-            .fold(0usize, |mask, member| mask | (1usize << member.source_order_index)))
-    }
-
-    pub fn validate_successor(
-        &self,
-        source_inventory: i64,
-        orders: &[RestingPortfolioOrderBounds],
-        maximum_gross_lots: u32,
-    ) -> Result<()> {
-        if orders.len() >= usize::BITS as usize {
-            return Err("joint resting portfolio exceeds subset mask capacity".into());
-        }
-        let mut mask = 0usize;
-        let mut previous_index = None;
-        for member in &self.members {
-            let index = usize::try_from(member.source_order_index).map_err(|_| "joint resting member index overflow")?;
-            let Some(origin) = orders.get(index) else {
-                return Err("joint resting subset member is outside its source portfolio".into());
-            };
-            if previous_index.is_some_and(|previous| previous >= index)
-                || member.side != origin.side || member.price_ticks != origin.price_ticks
-                || member.total_lots != origin.total_lots
-                || member.maximum_remaining_lots > origin.maximum_remaining_lots
-                || member.minimum_remaining_lots <= 0
-                || member.minimum_remaining_lots > member.maximum_remaining_lots
-                || member.maximum_remaining_lots > member.total_lots
-                || member.ahead_lots.validate().is_err()
-                || member.ahead_lots.lower < 0.0
-                || member.ahead_lots.upper > origin.ahead_lots.upper
-                || member.minimum_resting_age_ns < origin.minimum_resting_age_ns
-                || member.minimum_resting_age_ns > member.maximum_resting_age_ns
-            {
-                return Err("joint resting subset descriptor escapes its source domain".into());
-            }
-            mask |= 1usize << index;
-            previous_index = Some(index);
-        }
-        let mut minimum_delta = 0i64;
-        let mut maximum_delta = 0i64;
-        let mut remaining_maximum = 0u64;
-        for (index, origin) in orders.iter().enumerate() {
-            let selected = self.members.iter().find(|member| member.source_order_index as usize == index);
-            // The source inventory already includes fills before this cut.
-            // Only later fills can move its successor inventory.
-            let maximum_fill = selected.map_or(origin.maximum_remaining_lots, |member|
-                origin.maximum_remaining_lots - member.minimum_remaining_lots);
-            let (minimum, maximum) = if origin.side > 0 {
-                (0, maximum_fill)
-            } else {
-                (-maximum_fill, 0)
-            };
-            minimum_delta = minimum_delta.checked_add(minimum).ok_or("joint resting inventory overflow")?;
-            maximum_delta = maximum_delta.checked_add(maximum).ok_or("joint resting inventory overflow")?;
-            if let Some(member) = selected {
-                remaining_maximum = remaining_maximum.saturating_add(member.maximum_remaining_lots as u64);
-            }
-        }
-        let minimum_inventory = source_inventory.checked_add(minimum_delta)
-            .ok_or("joint resting inventory overflow")?;
-        let maximum_inventory = source_inventory.checked_add(maximum_delta)
-            .ok_or("joint resting inventory overflow")?;
-        if self.inventory_lots < minimum_inventory || self.inventory_lots > maximum_inventory
-            || self.inventory_lots.unsigned_abs().saturating_add(remaining_maximum)
-                > u64::from(maximum_gross_lots)
-        {
-            return Err("joint resting subset inventory escapes its reachable exposure domain".into());
-        }
-        if mask == 0 && self.residual != ValueVector::zero() {
-            return Err("empty joint resting successor must have zero residual".into());
-        }
-        self.residual.validate()?;
-        Ok(())
-    }
-}
-
-/// Independently qualified joint execution values for a provisional solve.
+/// Structural order and command evidence for a provisional solve.
 #[derive(Debug, Clone, Serialize)]
 pub struct OrderContinuationEvidence {
     pub through: Watermark,
@@ -311,22 +94,9 @@ pub struct OrderContinuationEvidence {
     pub valid_until_ns: u64,
     pub maximum_gross_lots: u32,
     pub maximum_order_portfolio_lots: u32,
-    pub scored_order_lots: Vec<u32>,
-    pub clearance_scopes: Vec<ClearanceScope>,
-    pub clearance_branches: Vec<(ClearanceScope, super::model::CommandEffectKey, bool)>,
-    /// Every command outcome in a listed scope is enclosed by the structural
-    /// whole-path bounds (`pending_command`, `uncovered_command`), not only
-    /// the outcome branches observed in history.
-    #[serde(default)]
-    pub structural_clearance: bool,
-    /// Structural valuation of every order and command inside a price
-    /// domain, replacing history-matched resting and clearance evidence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub structural_orders: Option<StructuralOrderDomain>,
-    pub resting_orders: Vec<RestingOrderBounds>,
-    pub joint_resting_portfolios: Vec<RestingPortfolioBounds>,
+    /// Structural valuation of every order and command inside a price domain.
+    pub structural_orders: StructuralOrderDomain,
     pub inventory_reference: ValueVector,
-    pub pending_command: ContinuationLotBounds,
     pub uncovered_command: ContinuationLotBounds,
 }
 
@@ -474,15 +244,9 @@ pub struct LocalContinuation {
     pub maximum_remaining_seconds: f64,
     pub maximum_gross_lots: u32,
     pub maximum_order_portfolio_lots: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scored_order_lots: Vec<u32>,
-    #[serde(default)]
-    pub clearance_scopes: Vec<ClearanceScope>,
-    #[serde(default)]
-    pub clearance_branches: Vec<(ClearanceScope, super::model::CommandEffectKey, bool)>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub structural_clearance: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Every own order and command priced inside this domain is valued
+    /// structurally; absent only for the exact settled flat policy.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub structural_orders: Option<StructuralOrderDomain>,
     pub approximation: ContinuationApproximation,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -492,16 +256,10 @@ pub struct LocalContinuation {
     #[serde(deserialize_with = "Option::deserialize")]
     pub funding_evidence: Option<HorizonFundingEvidence>,
     pub inventory_boundary: InventoryBoundary,
-    pub resting_orders: Vec<RestingOrderBounds>,
-    pub joint_resting_portfolios: Vec<RestingPortfolioBounds>,
     /// Range of inventory-only values over which the resting-order
     /// residual evidence was certified, including all times of use.
     #[serde(deserialize_with = "Option::deserialize")]
     pub resting_inventory_reference: Option<ValueVector>,
-    /// Total policy value from the action cut, excluding the initial request.
-    /// Covers all effects, fills, Funding, and exit while a command is owed.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub pending_command: Option<ContinuationLotBounds>,
     /// Total policy value from the action cut, excluding the initial request,
     /// when its first cut cannot be allocated to a clean result or public event.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -525,16 +283,9 @@ impl LocalContinuation {
             && self.operating_end_ns == fresh.operating_end_ns
             && self.maximum_gross_lots == fresh.maximum_gross_lots
             && self.maximum_order_portfolio_lots == fresh.maximum_order_portfolio_lots
-            && self.scored_order_lots == fresh.scored_order_lots
-            && self.clearance_scopes == fresh.clearance_scopes
-            && self.clearance_branches == fresh.clearance_branches
-            && self.structural_clearance == fresh.structural_clearance
             && self.structural_orders == fresh.structural_orders
             && mark(self) == mark(fresh)
-            && self.resting_orders == fresh.resting_orders
-            && self.joint_resting_portfolios == fresh.joint_resting_portfolios
             && self.resting_inventory_reference == fresh.resting_inventory_reference
-            && self.pending_command == fresh.pending_command
             && self.uncovered_command == fresh.uncovered_command
             && boundary.same_cash_boundary(next_boundary)
             && boundary.maximum_step_seconds == next_boundary.maximum_step_seconds
@@ -546,26 +297,17 @@ impl LocalContinuation {
 
     pub(crate) fn renewal_inputs_sha256(&self) -> Result<String> {
         let boundary = &self.inventory_boundary;
-        let original_inputs = (
-            "renewal-continuation-inputs-v4",
+        crate::joint::controller::fingerprint(&(
+            "renewal-continuation-inputs-v5",
             (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
                 self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
-            (&self.clearance_branches, self.structural_clearance, &self.clearance_scopes, &self.official_mark_risk, &self.resting_orders, &self.resting_inventory_reference,
-                &self.joint_resting_portfolios, &self.pending_command, &self.uncovered_command),
+            (&self.structural_orders, &self.official_mark_risk, &self.resting_inventory_reference,
+                &self.uncovered_command),
             (&self.terminal_exit, &self.funding_evidence, &boundary.terminal,
                 boundary.maximum_step_seconds, boundary.poisson_tail_tolerance,
                 boundary.maximum_solver_work, boundary.maximum_command_attempts,
                 &boundary.time_value_tolerance, &boundary.funding),
-        );
-        let inputs = if self.scored_order_lots.is_empty() {
-            crate::joint::controller::fingerprint(&original_inputs)?
-        } else {
-            crate::joint::controller::fingerprint(&("scored-order-lots-v1", original_inputs, &self.scored_order_lots))?
-        };
-        match &self.structural_orders {
-            None => Ok(inputs),
-            Some(domain) => crate::joint::controller::fingerprint(&("structural-orders-v1", inputs, domain)),
-        }
+        ))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -592,18 +334,7 @@ impl LocalContinuation {
     }
 
     pub(crate) fn validate_inputs(&self) -> Result<()> {
-        if !self.clearance_branches.windows(2).all(|pair| pair[0] < pair[1])
-            || self.clearance_branches.iter().any(|(scope, key, _)| self.clearance_scopes.binary_search(scope).is_err()
-                || (key.operation, key.geometry, key.concurrent_orders_sha256) != (scope.operation, scope.geometry, scope.concurrent_orders_sha256))
-            || !self.clearance_scopes.windows(2).all(|pair| pair[0] < pair[1])
-            || self.clearance_scopes.iter().any(|scope| scope.portfolio_lots == 0
-                || scope.portfolio_lots > self.maximum_order_portfolio_lots
-                || scope.inventory_lots.unsigned_abs().saturating_add(u64::from(scope.portfolio_lots)) > u64::from(self.maximum_gross_lots)) {
-            return Err("invalid direct clearance evidence domain".into());
-        }
-        if self.scored_order_lots.windows(2).any(|pair| pair[0] >= pair[1])
-            || self.scored_order_lots.iter().any(|n| *n == 0 || *n > self.maximum_order_portfolio_lots)
-            || self.maximum_order_portfolio_lots > self.maximum_gross_lots || !is_sha256(&self.evidence_sha256)
+        if self.maximum_order_portfolio_lots > self.maximum_gross_lots || !is_sha256(&self.evidence_sha256)
             || !is_sha256(&self.market_parameters_sha256)
             || self.valid_from_ns >= self.valid_until_ns
             || self.valid_until_ns > self.operating_end_ns
@@ -668,11 +399,8 @@ impl LocalContinuation {
                 || self.terminal_exit.is_some()
                 || self.funding_evidence.is_some()
                 || self.inventory_boundary.model_error != ValueVector::zero()
-                || !self.resting_orders.is_empty()
-                || !self.joint_resting_portfolios.is_empty()
                 || self.structural_orders.is_some()
                 || self.resting_inventory_reference.is_some()
-                || self.pending_command.is_some()
                 || self.uncovered_command.is_some()
                 || !self.inventory_boundary.funding.is_empty())
         {
@@ -680,27 +408,14 @@ impl LocalContinuation {
         }
         if let Some(reference) = &self.resting_inventory_reference {
             reference.validate()?;
-        } else if !self.resting_orders.is_empty() || !self.joint_resting_portfolios.is_empty()
-            || self.structural_orders.is_some()
-        {
+        } else if self.structural_orders.is_some() {
             return Err("resting-order evidence lacks an inventory reference domain".into());
         }
         if let Some(domain) = &self.structural_orders {
             domain.validate()?;
-            if !self.structural_clearance || self.pending_command.is_none() || self.uncovered_command.is_none() {
+            if self.uncovered_command.is_none() {
                 return Err("structural order domain lacks its structural command path bounds".into());
             }
-        }
-        let mut previous_portfolio = None;
-        for portfolio in &self.joint_resting_portfolios {
-            portfolio.validate(self.maximum_gross_lots, self.maximum_order_portfolio_lots)?;
-            if portfolio.orders.iter().map(|order| order.total_lots).sum::<i64>() > i64::from(self.maximum_order_portfolio_lots)
-                || portfolio.orders.iter().map(|order| order.total_lots).sum::<i64>() > i64::from(self.maximum_gross_lots)
-                || previous_portfolio.is_some_and(|previous| previous >= portfolio.identity())
-            {
-                return Err("joint resting portfolios are unsorted or exceed the certified gross domain".into());
-            }
-            previous_portfolio = Some(portfolio.identity());
         }
         if self.inventory_boundary.funding.iter().any(|cash| cash.earliest_remaining_seconds > self.maximum_remaining_seconds
             || cash.settlement_ns > self.operating_end_ns
@@ -710,22 +425,7 @@ impl LocalContinuation {
         {
             return Err("Funding schedule exceeds continuation horizon".into());
         }
-        for bounds in &self.resting_orders {
-            bounds.ahead_lots.validate()?;
-            if !matches!(bounds.side, -1 | 1) || bounds.price_ticks <= 0
-                || bounds.ahead_lots.lower < 0.0 || bounds.minimum_remaining_lots <= 0
-                || bounds.minimum_observed_age_ns > bounds.maximum_observed_age_ns
-                || bounds.order_total_lots < bounds.maximum_remaining_lots
-                || bounds.maximum_remaining_lots < bounds.minimum_remaining_lots
-                || bounds.maximum_remaining_lots > i64::from(self.maximum_gross_lots)
-            {
-                return Err("invalid resting-order continuation domain".into());
-            }
-            bounds.per_second.validate()?;
-            bounds.before_end_jumps.validate()?;
-            bounds.disposal.validate()?;
-        }
-        for bounds in [self.pending_command.as_ref(), self.uncovered_command.as_ref()].into_iter().flatten() {
+        if let Some(bounds) = self.uncovered_command.as_ref() {
             bounds.validate(self.maximum_remaining_seconds)?;
             if bounds.maximum_concurrent_lots.is_some_and(|lots| lots > self.maximum_gross_lots) {
                 return Err("command path concurrency exceeds its certified gross domain".into());
@@ -735,13 +435,9 @@ impl LocalContinuation {
     }
 
     pub(crate) fn covers_order_price(&self, order: &super::kernel::KernelOrder) -> bool {
-        if let Some(domain) = &self.structural_orders {
-            return domain.covers_price(order.price_ticks)
-                && order.total_lots > 0 && order.remaining_lots > 0
-                && order.total_lots <= i64::from(self.maximum_order_portfolio_lots);
-        }
-        self.resting_orders.iter().any(|row| row.order_total_lots == order.total_lots && row.side == order.side && row.price_ticks == order.price_ticks
-            && (row.minimum_remaining_lots..=row.maximum_remaining_lots).contains(&order.remaining_lots))
+        self.structural_orders.as_ref().is_some_and(|domain| domain.covers_price(order.price_ticks)
+            && order.total_lots > 0 && order.remaining_lots > 0
+            && order.total_lots <= i64::from(self.maximum_order_portfolio_lots))
     }
 
     pub fn applies(&self, market_parameters_sha256: &str, operating_end_ns: u64, now_ns: u64) -> bool {
@@ -762,8 +458,7 @@ impl LocalContinuation {
     }
 
     pub fn validate_inventory_reference(&self, values: &InventoryValues) -> Result<()> {
-        if self.resting_orders.is_empty() && self.joint_resting_portfolios.is_empty()
-            && self.structural_orders.is_none() && self.pending_command.is_none() && self.uncovered_command.is_none() {
+        if self.structural_orders.is_none() && self.uncovered_command.is_none() {
             return Ok(());
         }
         let reference = self.resting_inventory_reference.as_ref()
@@ -772,23 +467,16 @@ impl LocalContinuation {
     }
 
     /// Time support and whole-path cash from the action cut through disposal.
+    /// An unresolved command result inside the structural domain, whose
+    /// prices and capacity the kernel checked against it.
     pub(super) fn unresolved_command_path(
-        &self, scope: ClearanceScope, key: super::model::CommandEffectKey, outstanding: bool, concurrent_lots: u64, initial_requests: f64,
+        &self, concurrent_lots: u64, initial_requests: f64,
     ) -> Result<InventoryReviewPath> {
-        // A structural domain covers every scope whose prices and capacity the
-        // kernel checked against it; older structural evidence lists scopes.
-        let covered = if self.structural_orders.is_some() {
-            true
-        } else if self.structural_clearance {
-            self.clearance_scopes.binary_search(&scope).is_ok()
-        } else {
-            self.clearance_branches.binary_search(&(scope, key, outstanding)).is_ok()
-        };
-        if !covered {
-            return Err("Unknown: missing conditional clearance for command review outcome".into());
+        if self.structural_orders.is_none() {
+            return Err("Unknown: missing structural clearance for command review outcome".into());
         }
-        let bounds = if outstanding { &self.pending_command } else { &self.uncovered_command };
-        let bounds = bounds.as_ref().ok_or("Unknown: unresolved command lacks conditional path evidence")?;
+        let bounds = self.uncovered_command.as_ref()
+            .ok_or("Unknown: unresolved command lacks conditional path evidence")?;
         Self::command_path(bounds, concurrent_lots, initial_requests)
     }
 
@@ -817,108 +505,8 @@ impl LocalContinuation {
         })
     }
 
-    pub(super) fn structural_covers_prices(&self, mut prices: impl Iterator<Item = i64>) -> Option<bool> {
-        self.structural_orders.as_ref().map(|domain| prices.all(|price| domain.covers_price(price)))
-    }
-
-    pub(super) fn existing_order_review_value(
-        &self, order: &KernelOrder, remaining: Interval,
-        elapsed_ns: std::ops::RangeInclusive<u64>,
-    ) -> Result<ValueVector> {
-        self.resting_residual_after_review(order, order.remaining_lots, order.remaining_lots, remaining, elapsed_ns)
-    }
-
-    pub(super) fn resting_residual_after_review(
-        &self, order: &KernelOrder, minimum: i64, maximum: i64, remaining: Interval,
-        elapsed_ns: std::ops::RangeInclusive<u64>,
-    ) -> Result<ValueVector> {
-        let age = match order.resting_age {
-            RestingAge::Entry => 0,
-            RestingAge::Confirmed(age) => age,
-            RestingAge::Unknown => return Err("Unknown: order lacks a confirmed resting clock".into()),
-        };
-        let youngest = age.checked_add(*elapsed_ns.start()).ok_or("review resting age overflow")?;
-        let oldest = age.checked_add(*elapsed_ns.end()).ok_or("review resting age overflow")?;
-        self.resting_order_value_at_ages(
-            order, minimum, maximum, remaining, youngest..=oldest,
-        ).map(|(value, _)| value)
-    }
-
-    pub(super) fn resting_order_value_at_ages(
-        &self, order: &KernelOrder, minimum: i64, maximum: i64, remaining: Interval,
-        ages: std::ops::RangeInclusive<u64>,
-    ) -> Result<(ValueVector, u64)> {
-        if minimum < 0 || maximum < minimum || maximum > order.remaining_lots || ages.is_empty() {
-            return Err("invalid resting order residual range".into());
-        }
-        if maximum == 0 {
-            return Ok((ValueVector::zero(), u64::MAX));
-        }
-        if self.structural_orders.is_some() {
-            return Err("structural resting orders are valued by the kernel propagation".into());
-        }
-        let mut age_valid_for_ns = u64::MAX;
-        let mut next = minimum.max(1);
-        let mut residual = (minimum == 0).then(ValueVector::zero);
-        let mut bands = Vec::new();
-        for bound in self.resting_orders.iter().filter(|bound| {
-            bound.order_total_lots == order.total_lots && bound.side == order.side && bound.price_ticks == order.price_ticks
-                && (!bound.exact_queue || bound.ahead_lots == order.ahead_lots)
-                && bound.ahead_lots.lower <= order.ahead_lots.lower
-                && bound.ahead_lots.upper >= order.ahead_lots.upper
-                && bound.minimum_remaining_lots <= maximum
-                && bound.maximum_remaining_lots >= next
-        }) {
-            if *ages.start() < bound.minimum_observed_age_ns {
-                if matches!(order.resting_age, RestingAge::Confirmed(_)) {
-                    age_valid_for_ns = age_valid_for_ns.min(bound.minimum_observed_age_ns - *ages.start());
-                }
-                continue;
-            }
-            if *ages.end() > bound.maximum_observed_age_ns {
-                continue;
-            }
-            if matches!(order.resting_age, RestingAge::Confirmed(_)) {
-                let valid_for_ns = (bound.maximum_observed_age_ns - *ages.end()).saturating_add(1);
-                age_valid_for_ns = age_valid_for_ns.min(valid_for_ns);
-            }
-            let mut branch = bound.per_second.scale(remaining)?.add(&bound.disposal)?;
-            if remaining.upper > 0.0 {
-                let jumps = if remaining.lower > 0.0 {
-                    bound.before_end_jumps.clone()
-                } else {
-                    bound.before_end_jumps.hull(&ValueVector::zero())?
-                };
-                branch = branch.add(&jumps)?;
-            }
-            bands.push((bound.minimum_remaining_lots, bound.maximum_remaining_lots, branch));
-        }
-        // Within each quantity segment all matching certificates bound the
-        // same continuation. Across segments the remaining quantity is unknown.
-        while next <= maximum {
-            let mut boundary = maximum + 1;
-            let mut segment: Option<ValueVector> = None;
-            for (lower, upper, branch) in &bands {
-                if *lower > next {
-                    boundary = boundary.min(*lower);
-                } else if *upper >= next {
-                    boundary = boundary.min(*upper + 1);
-                    segment = Some(match segment {
-                        Some(prior) => prior.intersect(branch)
-                            .map_err(|_| "Unknown: conflicting queue-conditioned continuation evidence")?,
-                        None => branch.clone(),
-                    });
-                }
-            }
-            let branch = segment.ok_or("Unknown: order lacks queue-conditioned continuation evidence")?;
-            residual = Some(match residual {
-                Some(prior) => prior.hull(&branch)?,
-                None => branch,
-            });
-            next = boundary;
-        }
-        let value = residual.ok_or("invalid resting order residual range")?;
-        Ok((value, age_valid_for_ns))
+    pub(super) fn structural_covers_prices(&self, mut prices: impl Iterator<Item = i64>) -> bool {
+        self.structural_orders.as_ref().is_some_and(|domain| prices.all(|price| domain.covers_price(price)))
     }
 }
 

@@ -437,7 +437,7 @@ impl Session {
             engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
             return Ok(());
         }
-        if state.control.is_none() && state.active_identification_scope(now_ns).is_none() {
+        if state.control.is_none() {
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no applicable economic control snapshot");
             }
@@ -459,8 +459,7 @@ impl Session {
             return Ok(());
         }
         let inactive_publication = evaluate_economics
-            && state.control.as_ref().is_some_and(|control| !control.covers(now_ns))
-            && state.active_identification_scope(now_ns).is_none();
+            && state.control.as_ref().is_some_and(|control| !control.covers(now_ns));
         if !evaluate_economics || inactive_publication {
             if inactive_publication {
                 self.record_statistical_unknown(engine, trigger, now_ns,
@@ -498,11 +497,9 @@ impl Session {
             Ok(record) => {
                 crate::stage_marks::stamp(crate::stage_marks::Mark::Decide);
                 self.decisions.set(self.decisions.get() + 1);
-                if !record.decision.identification {
-                    self.economic_candidates.set(self.economic_candidates.get().saturating_add(
-                        record.decision.candidate_count().saturating_sub(1) as u64,
-                    ));
-                }
+                self.economic_candidates.set(self.economic_candidates.get().saturating_add(
+                    record.decision.candidate_count().saturating_sub(1) as u64,
+                ));
                 match record.decision.choice {
                     mm_core::control::select::Choice::Candidate(_) => {
                         self.decisions_chosen.set(self.decisions_chosen.get() + 1);

@@ -1,7 +1,6 @@
 //! Strategy-independent execution interlocks. All times are local monotonic
 //! milliseconds in one process epoch. Restart invalidates every health permit.
 use crate::Result;
-use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,17 +138,9 @@ pub struct Safety {
     #[serde(deserialize_with = "Option::deserialize")]
     pub confirmed: Option<Renewal>,
     pub renewal_generation: u64,
-    /// Outstanding disposal cost reserved by identification orders.
-    pub reservations: OrdMap<String, i128>,
     /// Loss already consumed cannot be replenished by a health tick or profits.
     pub consumed_loss: i128,
-    pub consumed_experiment: i128,
     pub emergency_reason: Option<String>,
-    /// Active identification order reservations, keyed by reservation id.
-    pub identification_cycles: OrdMap<String, u64>,
-    /// Capital-neutral wealth at the start of the overlapping identification interval.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub identification_start_wealth_18: Option<i128>,
 }
 impl Safety {
     pub fn new(policy: Policy) -> Result<Self> {
@@ -161,12 +152,8 @@ impl Safety {
             renewal: None,
             confirmed: None,
             renewal_generation: 0,
-            reservations: OrdMap::new(),
             consumed_loss: 0,
-            consumed_experiment: 0,
             emergency_reason: None,
-            identification_cycles: OrdMap::new(),
-            identification_start_wealth_18: None,
         })
     }
     pub fn tick(&mut self, now: u64) -> Result<()> {
@@ -263,20 +250,6 @@ impl Safety {
                     < self.policy.countdown_ms - self.policy.delivery_budget_ms
         })
     }
-    pub fn reserve(&mut self, id: &str, reservation: i128) -> Result<()> {
-        if id.is_empty() || reservation < 0 {
-            return Err("invalid risk reservation".into());
-        }
-        if let Some(old) = self.reservations.get(id) {
-            return if *old == reservation {
-                Ok(())
-            } else {
-                Err("reservation identity conflict".into())
-            };
-        }
-        self.reservations.insert(id.into(), reservation);
-        Ok(())
-    }
     pub fn check_budget(&self, mandate: &crate::risk::RiskMandate) -> Result<()> {
         self.check_budget_with_loss(mandate, 0, 0)
     }
@@ -287,35 +260,21 @@ impl Safety {
         contingent_loss: i128,
     ) -> Result<()> {
         let h = self.health.as_ref().ok_or("missing account risk evidence")?;
-        let reserved = self.reserved_experiment()?;
         let loss = self.consumed_loss.max(observed_loss)
-            .checked_add(contingent_loss).and_then(|loss| loss.checked_add(reserved))
+            .checked_add(contingent_loss)
             .ok_or("loss reservation overflow")?;
-        let experiment = self.consumed_experiment.checked_add(reserved)
-            .ok_or("experiment reservation overflow")?;
         if loss > mandate.maximum_loss_product_atoms
-            || experiment > mandate.experiment_loss_product_atoms
             || h.free_margin < 0
             || h.isolated_equity < h.maintenance_and_exit
         {
             return Err(format!(
-                "shared loss/experiment/margin budget exceeded: loss {loss}/{} experiment \
-                 {experiment}/{} free margin {} isolated equity {}/{} over {} reservations",
+                "shared loss/margin budget exceeded: loss {loss}/{} free margin {} isolated equity {}/{}",
                 mandate.maximum_loss_product_atoms,
-                mandate.experiment_loss_product_atoms,
                 h.free_margin,
                 h.isolated_equity,
                 h.maintenance_and_exit,
-                self.reservations.len(),
             ));
         }
         Ok(())
-    }
-    pub(crate) fn reserved_experiment(&self) -> Result<i128> {
-        self.reservations.values().try_fold(0_i128, |sum, &reserved|
-            sum.checked_add(reserved).ok_or_else(|| "experiment reserve total overflow".into()))
-    }
-    pub fn release(&mut self, id: &str) {
-        self.reservations.remove(id);
     }
 }

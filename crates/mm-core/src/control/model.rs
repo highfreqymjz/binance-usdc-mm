@@ -1,13 +1,13 @@
 //! The released model: the public market law, the own-execution law and the
 //! market support they were calibrated on. A model is data the Learner
 //! publishes and the Trader installs; it authorizes no send by itself.
-use super::{fill::{FillCell, FillCellKey}, interval::Interval};
+use super::interval::Interval;
 use crate::Result;
 use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 32;
+pub const MODEL_SCHEMA_VERSION: u32 = 33;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -304,7 +304,6 @@ impl MarketLaw {
                 || q.exposure_seconds <= 0.0
                 || !q.log_likelihood.is_finite()
                 || q.events == 0
-                || !q.count_calibration.is_calibrated()
                 || q.count_calibration.channels.len() != self.parameters.channels.len()
                 || q.count_calibration.channels.iter().try_fold(0u64, |total, channel| {
                     total.checked_add(u64::try_from(channel.observed_marks).ok()?)
@@ -481,34 +480,7 @@ pub const COMMAND_NON_FILL_OUTCOMES: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExecutionQualification {
-    pub qualified_at_ns: u64,
-    pub valid_until_ns: u64,
-    pub market_basis_sha256: String,
-    pub trained_through: Watermark,
-    pub first_scored_attempt: Watermark,
-    pub scored_through: Watermark,
-    pub command_effects: Vec<CommandEffectCell>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandEffectKey {
-    pub operation: CommandOperation,
-    pub geometry: CommandGeometry,
-    /// The sorted price and quantity geometry of the other confirmed orders.
-    /// An empty order set has its own digest.
-    pub concurrent_orders_sha256: [u8; 32],
-    pub event: super::kernel::EventTag,
-    pub start_ns: u64,
-    pub end_ns: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CommandEffectCell {
-    pub key: CommandEffectKey,
-    pub valid_until_ns: u64,
     /// Terminal Cancel, terminal rejection of a Post, amend cancelled,
     /// result outstanding, and unresolved.
     pub probabilities: [Interval; COMMAND_NON_FILL_OUTCOMES],
@@ -552,32 +524,6 @@ pub struct CommandFillShape {
     pub prior_generation_lots: Option<i64>,
 }
 
-impl CommandFillShape {
-    fn covered_by(self, key: CommandEffectKey) -> bool {
-        if self.lots <= 0 || !matches!(self.mark_direction, -1..=1) {
-            return false;
-        }
-        let prior_lots = self.prior_generation_lots.unwrap_or(0);
-        if self.prior_generation_lots.is_some_and(|lots| lots <= 0 || lots >= self.lots)
-            || (prior_lots > 0 && !self.amended_generation)
-        {
-            return false;
-        }
-        let quote = if self.amended_generation {
-            if key.operation != CommandOperation::Amend
-                || !key.geometry.previous.is_some_and(|old| prior_lots < old.remaining_lots)
-            {
-                return false;
-            }
-            key.geometry.requested
-        } else {
-            key.geometry.previous.or(key.geometry.requested)
-        };
-        quote.is_some_and(|quote| self.lots <= quote.remaining_lots
-            && (self.terminal || self.lots < quote.remaining_lots))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandFillOutcome {
@@ -595,84 +541,6 @@ pub enum CommandOperation {
     Amend,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandQuote {
-    pub side: i8,
-    pub passive_offset_ticks: i64,
-    pub remaining_lots: i64,
-}
-
-impl CommandQuote {
-    pub fn concurrent_order_geometry(mut quotes: Vec<Self>) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-
-        quotes.sort_unstable();
-        let mut hash = Sha256::new();
-        for quote in quotes {
-            hash.update(quote.side.to_be_bytes());
-            hash.update(quote.passive_offset_ticks.to_be_bytes());
-            hash.update(quote.remaining_lots.to_be_bytes());
-        }
-        hash.finalize().into()
-    }
-
-    pub fn at_touch(order: &super::kernel::KernelOrder, touch: &super::market::Touch) -> Result<Self> {
-        Self::from_ticks(order.side, order.price_ticks, order.remaining_lots, touch)
-    }
-
-    pub fn from_ticks(side: i8, price_ticks: i64, remaining_lots: i64, touch: &super::market::Touch) -> Result<Self> {
-        if price_ticks <= 0 || remaining_lots <= 0 {
-            return Err("invalid command quote price or quantity".into());
-        }
-        let passive_offset_ticks = match side {
-            1 => touch.bid_ticks.checked_sub(price_ticks),
-            -1 => price_ticks.checked_sub(touch.ask_ticks),
-            _ => return Err("invalid command quote side".into()),
-        }.ok_or("command quote offset overflow")?;
-        Ok(Self { side, passive_offset_ticks, remaining_lots })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandGeometry {
-    pub spread_ticks: i64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub previous: Option<CommandQuote>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub requested: Option<CommandQuote>,
-}
-
-impl CommandGeometry {
-    pub fn at_touch(
-        touch: &super::market::Touch,
-        previous: Option<&super::kernel::KernelOrder>,
-        requested: Option<&super::kernel::KernelOrder>,
-    ) -> Result<Self> {
-        Ok(Self {
-            spread_ticks: touch.spread_ticks(),
-            previous: previous.map(|order| CommandQuote::at_touch(order, touch)).transpose()?,
-            requested: requested.map(|order| CommandQuote::at_touch(order, touch)).transpose()?,
-        })
-    }
-
-    fn validate(self, operation: CommandOperation) -> Result<()> {
-        let shape_matches = match (operation, self.previous, self.requested) {
-            (CommandOperation::Post, None, Some(_)) | (CommandOperation::Cancel, Some(_), None) => true,
-            (CommandOperation::Amend, Some(old), Some(new)) => old.side == new.side,
-            _ => false,
-        };
-        if self.spread_ticks <= 0 || !shape_matches
-            || self.previous.into_iter().chain(self.requested)
-                .any(|quote| !matches!(quote.side, -1 | 1) || quote.remaining_lots <= 0)
-        {
-            return Err("invalid command geometry".into());
-        }
-        Ok(())
-    }
-}
-
 /// The own-execution law (final design §5): what the public aggressor
 /// stream does to an own passive order, as far as real own-order
 /// lifecycles identify it. Every unidentified quantity keeps its full
@@ -683,16 +551,11 @@ pub struct ExecutionLaw {
     /// Share of the aggregate quantity at an own order's price that served
     /// the queue ahead of it and then the order: [0, 1] while unidentified.
     pub service_fraction: Interval,
-    /// Chronologically scored joint execution/Mark cells, sorted by key.
-    pub fill_cells: Vec<FillCell>,
     /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
     pub touch_shift_rates: [Interval; 2],
     /// Share of those shifts that improve the touch (a better-priced
     /// arrival) rather than remove it.
     pub touch_shift_up_fraction: [Interval; 2],
-    /// Forward evidence qualifying service and conditional command effects.
-    #[serde(deserialize_with = "required_execution_qualification")]
-    pub qualification: Option<ExecutionQualification>,
     /// Enclosure of the share of own Maker attempts the venue rejected,
     /// pooled over geometries: the structural command law's rejection mass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -785,12 +648,6 @@ impl ConfirmationLatencyLaw {
     }
 }
 
-fn required_execution_qualification<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<ExecutionQualification>, D::Error> {
-    Option::deserialize(deserializer)
-}
-
 impl ExecutionLaw {
     /// Keep a validated law installed when fresh evidence leaves its execution
     /// parameters and applicability unchanged.
@@ -798,44 +655,8 @@ impl ExecutionLaw {
         self.service_fraction == other.service_fraction
             && self.touch_shift_rates == other.touch_shift_rates
             && self.touch_shift_up_fraction == other.touch_shift_up_fraction
-            && self.qualification == other.qualification
             && self.post_rejection == other.post_rejection
             && self.confirmation_latency == other.confirmation_latency
-            && self.fill_cells.len() == other.fill_cells.len()
-            && self.fill_cells.iter().zip(&other.fill_cells)
-                .all(|(cell, other)| cell.same_calibration(other))
-    }
-
-    pub fn has_live_fill_evidence(&self, now_ns: u64) -> bool {
-        self.fill_cells.iter().any(|cell| now_ns < cell.valid_until_ns
-            && (!cell.shared_service || !cell.joint_service_features.is_empty()))
-    }
-
-    /// Prefer qualified conditional price/Mark evidence. The shared FIFO
-    /// correction remains usable for other quantities and queue geometries.
-    pub fn fill_cell(&self, key: FillCellKey, now_ns: u64) -> Option<&FillCell> {
-        self.current_fill_cell(false, key, now_ns).or_else(|| self.shared_fill_cell(key, now_ns))
-    }
-
-    fn current_fill_cell(&self, shared: bool, key: FillCellKey, now_ns: u64) -> Option<&FillCell> {
-        let index = self.fill_cells.binary_search_by_key(
-            &(shared, key), |cell| (cell.shared_service, cell.key),
-        ).ok()?;
-        self.fill_cells.get(index).filter(|cell| now_ns < cell.valid_until_ns)
-    }
-
-    pub(super) fn shared_fill_cell(&self, key: FillCellKey, now_ns: u64) -> Option<&FillCell> {
-        self.current_fill_cell(true, key.service_key(), now_ns).filter(|cell| cell.service_applies(key))
-    }
-
-    pub(super) fn fill_service_rate(&self, key: FillCellKey, now_ns: u64) -> Option<Interval> {
-        self.shared_fill_cell(key, now_ns)?.fill_rate_log_multiplier
-    }
-
-    pub fn qualified_at(&self, now_ns: u64) -> bool {
-        self.qualification.as_ref().is_some_and(|proof| {
-            (proof.qualified_at_ns..proof.valid_until_ns).contains(&now_ns)
-        })
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -872,72 +693,6 @@ impl ExecutionLaw {
             return Err("invalid execution evidence".into());
         }
         self.evidence.through.validate()?;
-        if self.fill_cells.windows(2).any(|cells| {
-            (cells[0].shared_service, cells[0].key) >= (cells[1].shared_service, cells[1].key)
-        }) {
-            return Err("conditional Maker fill cells have mixed attribution versions, are duplicated or are unsorted".into());
-        }
-        for cell in &self.fill_cells {
-            cell.validate(&self.evidence.through)?;
-        }
-        if let Some(proof) = &self.qualification {
-            proof.trained_through.validate()?;
-            proof.first_scored_attempt.validate()?;
-            proof.scored_through.validate()?;
-            if proof.qualified_at_ns >= proof.valid_until_ns
-                || !is_sha256(&proof.market_basis_sha256)
-                || proof.trained_through.sequence == 0
-                || proof.first_scored_attempt.sequence <= proof.trained_through.sequence
-                || proof.first_scored_attempt.sequence >= proof.scored_through.sequence
-                || proof.scored_through.sequence > self.evidence.through.sequence
-                || (proof.scored_through.sequence == self.evidence.through.sequence
-                    && proof.scored_through != self.evidence.through)
-            {
-                return Err("invalid execution qualification".into());
-            }
-            if proof.command_effects.is_empty()
-                || proof.command_effects.windows(2).any(|cells| cells[0].key >= cells[1].key)
-            {
-                return Err("command effect cells are empty, duplicated or unsorted".into());
-            }
-            if proof.command_effects.iter().map(|cell| cell.valid_until_ns).max() != Some(proof.valid_until_ns) {
-                return Err("execution horizon differs from its command cells".into());
-            }
-            for cell in &proof.command_effects {
-                if cell.valid_until_ns <= proof.qualified_at_ns {
-                    return Err("invalid command cell evidence horizon".into());
-                }
-                let key = cell.key;
-                key.geometry.validate(key.operation)?;
-                use super::kernel::EventTag;
-                let valid_row = match key.event {
-                    EventTag::Horizon => key.start_ns == key.end_ns,
-                    EventTag::TouchShift { side: -1 | 1, .. }
-                    | EventTag::AggregateTrade { aggressor: -1 | 1 } => key.start_ns < key.end_ns,
-                    _ => false,
-                };
-                if key.end_ns == 0 || !valid_row
-                    || (key.operation != CommandOperation::Amend && cell.probabilities[2].upper != 0.0)
-                {
-                    return Err("invalid conditional command effect row".into());
-                }
-                if (key.operation != CommandOperation::Cancel && cell.probabilities[0].upper != 0.0)
-                    || (key.operation != CommandOperation::Post && cell.probabilities[1].upper != 0.0)
-                {
-                    return Err("uncertified active-order zero-fill probability".into());
-                }
-                if cell.settled_fills.windows(2).any(|pair| pair[0].shape >= pair[1].shape)
-                    || cell.settled_fills.iter().any(|fill| {
-                        !fill.shape.covered_by(key) || fill.fee_rounding_scale > 18
-                    })
-                {
-                    return Err("invalid settled command fill support".into());
-                }
-                let mut probabilities = cell.probabilities.to_vec();
-                probabilities.extend(cell.settled_fills.iter().map(|fill| fill.probability));
-                super::interval::nominal_probabilities(&probabilities)?;
-            }
-        }
         Ok(())
     }
 }
@@ -1072,24 +827,6 @@ impl Model {
         }
         if self.expires_ns <= self.market.time_origin_ns {
             return Err("model authorization end precedes its clock origin".into());
-        }
-        if !self.execution.fill_cells.is_empty() || self.execution.qualification.is_some() {
-            let market_basis_sha256 = self.market.basis_sha256()?;
-            if self.execution.fill_cells.iter().any(|cell| {
-                cell.market_basis_sha256 != market_basis_sha256
-                    || cell.valid_until_ns > self.expires_ns
-                    || !self.built_through.covers(&cell.scored_through)
-            }) {
-                return Err("conditional Maker fill law is outside model scope".into());
-            }
-            if let Some(proof) = &self.execution.qualification
-                && (proof.market_basis_sha256 != market_basis_sha256
-                    || proof.qualified_at_ns < self.market.time_origin_ns
-                    || proof.valid_until_ns > self.expires_ns
-                    || !self.built_through.covers(&proof.scored_through))
-            {
-                return Err("execution qualification is outside model scope".into());
-            }
         }
         Ok(())
     }

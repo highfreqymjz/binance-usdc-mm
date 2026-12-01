@@ -69,7 +69,7 @@ fn decision_current(state: &State, record: &DecisionRecord, now_ns: u64) -> Resu
         return Ok(false);
     };
     Ok(record.decision.model_sha256 == model.sha256()?
-        && state.decision_basis_sha256(record.decision.identification, now_ns)
+        && state.decision_basis_sha256(now_ns)
             .is_ok_and(|basis| basis == record.decision.basis_sha256)
         && record.decision.now_ns <= now_ns
         && now_ns < record.review_ns
@@ -154,8 +154,7 @@ fn evaluate_semantic_at(
     if !execution_ok {
         return StatusSemantic::ModelSupported;
     }
-    if !record.decision.identification
-        && state.config.mandate.operating.is_some()
+    if state.config.mandate.operating.is_some()
         && state.economic_control_ready(now_ns)
         && record.certificate.as_ref().is_some_and(|certificate| {
             certificate.risk_increasing && now_ns < certificate.expires_ns
@@ -179,7 +178,6 @@ pub struct DecisionSummary {
     pub candidates: usize,
     pub omissions: usize,
     pub prepared_commands: usize,
-    pub identification: bool,
     pub economic_qualification: crate::control::select::EconomicQualification,
     pub learner_refresh_requested: bool,
     pub continuation_replacement_error_per_second: Option<f64>,
@@ -201,7 +199,6 @@ pub struct RetainedFacts {
 pub enum OperatingPhase {
     #[default]
     Observation,
-    Identification,
     Operating,
 }
 
@@ -217,8 +214,6 @@ pub struct Status {
     pub model_outages: u64,
     pub market_degraded: Option<String>,
     pub market_trades: Option<u64>,
-    pub execution_qualified: Option<bool>,
-    pub execution_qualification_valid_until_ns: Option<u64>,
     pub control_sha256: Option<String>,
     pub control_valid_until_ns: Option<u64>,
     pub control_continuation_evidence_sha256: Option<String>,
@@ -249,15 +244,6 @@ pub struct Status {
     pub health_remaining_ns: Option<u64>,
     pub deadman_armed: bool,
     pub consumed_loss: i128,
-    pub consumed_experiment: i128,
-    #[serde(default)]
-    pub reserved_experiment: i128,
-    #[serde(default)]
-    pub identification_intervals_open: usize,
-    /// Current marked exit cost for the open interval, in product atoms.
-    /// Unavailable when the mark or fee schedule is stale.
-    #[serde(default)]
-    pub identification_exit_reserve: Option<i128>,
     pub recovery_issues: Vec<String>,
     pub halt_reasons: Vec<String>,
     pub last_decision: Option<DecisionSummary>,
@@ -307,10 +293,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 economic_qualification: record.decision.economic_qualification,
                 learner_refresh_requested: record.decision.requests_learner_refresh(),
                 continuation_replacement_error_per_second: record.decision.continuation_replacement_error_per_second,
-                identification: record
-                    .certificate
-                    .as_ref()
-                    .is_some_and(|certificate| certificate.identification),
                 current: decision_current(state, record, now_ns)?,
             })
         })
@@ -320,9 +302,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
     );
     let phase = match semantic {
         StatusSemantic::SafeToAddRisk => OperatingPhase::Operating,
-        StatusSemantic::ExecutionAuthorized if state.halted.is_empty()
-            && state.last_decision.as_ref().is_some_and(|record| record.decision.identification
-                && !matches!(record.decision.choice, Choice::Unknown(_))) => OperatingPhase::Identification,
         _ => OperatingPhase::Observation,
     };
     Ok(Status {
@@ -337,10 +316,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         model_outages: state.model_outages,
         market_degraded: state.market.as_ref().and_then(|market| market.degraded.clone()),
         market_trades: state.market.as_ref().map(|market| market.trades),
-        execution_qualified: state.model.as_ref().map(|model| model.execution.qualified_at(now_ns)),
-        execution_qualification_valid_until_ns: state.model.as_ref()
-            .and_then(|model| model.execution.qualification.as_ref())
-            .map(|proof| proof.valid_until_ns),
         control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,
         control_valid_until_ns: state.control.as_ref().map(|control| control.active_valid_until_ns()),
         control_continuation_evidence_sha256: state.control.as_ref()
@@ -404,10 +379,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .map(|h| h.valid_until_ns.saturating_sub(now_ns)),
         deadman_armed: safety.armed(),
         consumed_loss: safety.consumed_loss,
-        consumed_experiment: safety.consumed_experiment,
-        reserved_experiment: safety.reserved_experiment()?,
-        identification_intervals_open: usize::from(!safety.identification_cycles.is_empty()),
-        identification_exit_reserve: state.identification_exit_reserve(now_ns),
         recovery_issues: state.recovery.as_ref().map_or_else(
             || vec!["reconciliation_required".into()],
             |r| r.issues.clone(),
