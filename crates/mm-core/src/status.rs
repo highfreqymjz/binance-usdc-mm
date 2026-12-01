@@ -366,7 +366,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             .filter(|source| !state.authority_sources.contains_key(*source))
             .map(str::to_owned)
             .collect(),
-        public_sources: state.public_sources.clone(),
+        public_sources: state.public_sources.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         funding_forecast: state.funding_forecast.clone(),
         official_mark: state.official_mark.clone(),
         sequence: state.sequence,
