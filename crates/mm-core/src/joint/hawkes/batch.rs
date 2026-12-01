@@ -52,19 +52,6 @@ pub struct ChannelCountCalibration {
 }
 
 impl CountCalibration {
-    pub fn is_calibrated(&self) -> bool {
-        self.is_valid()
-            && self.batches >= 2
-            && self.channels.iter().all(|channel| {
-                channel.expected_marks.is_finite()
-                    && channel.expected_marks > 0.0
-                    && (channel.observed_marks as f64 - channel.expected_marks).abs()
-                        <= 2.0 * channel.expected_marks.sqrt()
-            })
-            && (self.empty_batches as f64 - self.expected_empty_batches).abs()
-                <= 2.0 * self.empty_batch_variance.sqrt()
-    }
-
     pub fn is_valid(&self) -> bool {
         let batch_count = self.batches as f64;
         let roundoff = batch_count.max(1.0) * 1e-12;

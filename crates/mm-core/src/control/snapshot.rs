@@ -155,7 +155,6 @@ pub struct ContinuationInputs<'a> {
 #[serde(deny_unknown_fields)]
 pub struct ContinuationSolverSettings {
     pub maximum_solver_work: usize,
-    pub maximum_step_seconds: f64,
     pub poisson_tail_tolerance: f64,
     pub time_value_tolerance: ValueVector,
 }
@@ -178,7 +177,6 @@ impl ContinuationSolverSettings {
                 cells.checked_mul(usize::try_from(cells.checked_ilog2().unwrap_or(0) + 1)
                     .map_err(|_| "solver level count overflow")?).ok_or("solver work bound overflow")?
             },
-            maximum_step_seconds: seconds,
             poisson_tail_tolerance: f64::EPSILON,
             time_value_tolerance: ValueVector {
                 maker_notional: band(atom)?,
@@ -196,7 +194,7 @@ impl ContinuationSolverSettings {
 
     pub fn validate(&self) -> Result<()> {
         super::inventory::validate_solver_settings(
-            self.maximum_solver_work, self.maximum_step_seconds, self.poisson_tail_tolerance,
+            self.maximum_solver_work, self.poisson_tail_tolerance,
             &self.time_value_tolerance,
         )
     }
@@ -288,7 +286,6 @@ impl LocalContinuation {
             && self.resting_inventory_reference == fresh.resting_inventory_reference
             && self.uncovered_command == fresh.uncovered_command
             && boundary.same_cash_boundary(next_boundary)
-            && boundary.maximum_step_seconds == next_boundary.maximum_step_seconds
             && boundary.poisson_tail_tolerance == next_boundary.poisson_tail_tolerance
             && boundary.maximum_solver_work == next_boundary.maximum_solver_work
             && boundary.maximum_command_attempts == next_boundary.maximum_command_attempts
@@ -304,7 +301,7 @@ impl LocalContinuation {
             (&self.structural_orders, &self.official_mark_risk, &self.resting_inventory_reference,
                 &self.uncovered_command),
             (&self.terminal_exit, &self.funding_evidence, &boundary.terminal,
-                boundary.maximum_step_seconds, boundary.poisson_tail_tolerance,
+                boundary.poisson_tail_tolerance,
                 boundary.maximum_solver_work, boundary.maximum_command_attempts,
                 &boundary.time_value_tolerance, &boundary.funding),
         ))

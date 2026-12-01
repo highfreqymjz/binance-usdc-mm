@@ -2419,7 +2419,6 @@ impl State {
             )?;
             let boundary = InventoryBoundary {
                 terminal, funding, model_error: ValueVector::zero(),
-                maximum_step_seconds: solver.maximum_step_seconds,
                 poisson_tail_tolerance: solver.poisson_tail_tolerance,
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
@@ -2458,7 +2457,7 @@ impl State {
                     support: Interval::point(0.0),
                 }),
             }],
-            maximum_step_seconds: remaining, poisson_tail_tolerance: f64::EPSILON,
+            poisson_tail_tolerance: f64::EPSILON,
             maximum_solver_work: usize::MAX,
             maximum_command_attempts: 0,
             time_value_tolerance: ValueVector {
@@ -9818,12 +9817,13 @@ impl Engine {
         let first_retained = Journal::reader(path, max_record)?.head().0;
         if gap.is_some() || first_retained > 1 {
             // Early segments were reclaimed: a consumer without its own state
-            // (a new or rebuilt Learner) starts at the newest Core checkpoint
-            // at or before the cut, the same verified state the Core itself
-            // resumes from, and observes the retained records after it.
+            // (a new or rebuilt learning state) starts at the oldest retained
+            // Core checkpoint at or before the cut, a verified state the Core
+            // could resume from, and observes every retained record after it:
+            // the maximum retained history.
             let mut refusal = None;
             let decoded = decoded_events.ok_or("checkpoint replay needs decoded events")?;
-            for (anchor, candidate) in crate::checkpoint::list(path)? {
+            for (anchor, candidate) in crate::checkpoint::list(path)?.into_iter().rev() {
                 if anchor > sequence {
                     continue;
                 }

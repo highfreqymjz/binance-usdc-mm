@@ -136,6 +136,13 @@ A、B、C 三个包互不重叠，立即并行。D 先做宿主和线程骨架�
 - 就绪：`State::economic_control_ready`（模型当前 + 非平坦经济 control 已安装）替换 `qualified_at` / `has_live_fill_evidence`。
 - 候选排序仍为“区间中点 + 下界”，这是明示近似，不是条件期望。
 
+**E 进度（分支 `wp-e/delete-legacy`）**：删除全部旧机制，只保留一条结构估值/决策路径；约 9,750 行删除。
+- 执行资格（ExecutionQualification、command_effects、qualified_at、AttemptPublicEvidence::qualify 及全部 attempt 证据）、成交格与服务校准（FillCell、fill_learning.rs 整个文件、OrderForecast/resting_forecasts）、历史清算与退出（order_value 历史路径、Clearance 采集、scored_exit_value、ForwardScored）、识别阶段（mandate.identification、实验预算 experiment_loss_product_atoms、Safety 预留/识别区间、operating_ledger 识别订单、identify、DecisionCertificate.identification、状态 Identification 阶段、mkconfig/mm-real-run）、MarketQualification 计数门槛（is_calibrated）。
+- LocalContinuation 只保留 `structural_orders` 与 `uncovered_command`；删除 scored_order_lots、clearance_*、resting_orders、joint_resting_portfolios、pending_command；删除 InventoryBoundary.maximum_step_seconds。
+- 参考求解：结构余量在安装中的 control 的 H 下估值（同授权、同终点、覆盖格点），仅首次求解按撤单下界。学习无自身检查点时从最早保留的 Core 检查点重建。
+- 格式：STATE_VERSION 149→150、MODEL 32→33、SNAPSHOT 51→52、trader-learning v1→v2。检查点要求逐字节重编码，旧状态不能原地读取，部署须在空仓边界切到新实例。
+- `cargo check --workspace --all-features`（含 `--tests`）无警告；未运行测试、未回放、未部署。
+
 #### 8. 验收
 
 - **离线（东京快照，同一 release）**：

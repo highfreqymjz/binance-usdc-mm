@@ -1246,8 +1246,10 @@ fn public_segment(start: f64, covariates: [f64; 2]) -> fitting::EventWindow {
     }
 }
 
+/// The count calibration is a diagnostic of the prospective score, not a
+/// gate: it only has to describe the scored channels and events.
 fn counts_match(calibration: &CountCalibration, channels: usize, events: usize) -> bool {
-    calibration.is_calibrated()
+    calibration.is_valid()
         && calibration.channels.len() == channels
         && calibration.channels.iter().try_fold(0usize, |total, channel| {
             total.checked_add(channel.observed_marks)
