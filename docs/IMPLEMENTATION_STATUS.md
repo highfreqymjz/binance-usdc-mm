@@ -2,6 +2,147 @@
 
 ## 当前唯一工作（接班入口）
 
+### 最终交付计划（负责人 Claude，截止 2026-12-02 20:00 EST）
+负责人：Claude。交付：2026-12-02 20:00 EST。
+原则：一次写成最终形态，不为旧拓扑打补丁；用东京真实数据离线回放验证，验证通过后只部署一次。
+
+#### 0. 目标与现状
+
+目标：SOLUSDC 双边普通 Maker 由一个经济决策器驱动，按真实净财富决定挂不挂、挂哪、挂多少、撤不撤，并且学习持续进行。
+
+现状（12-01 晚）：
+- 实盘只跑识别探针。
+- 经济 control 从未安装：独立 Learner 的链路最后卡在库存求解，633 状态的稠密传播在 2 vCPU 上超时；之前的各道门已在 #446–#483 拆除。
+- 结构估值组件大部分已有：同价 FIFO 服务尾、结构命令单元、结构清算、结构退出。
+- 仍缺三个部件，见第 4 节。
+
+#### 1. 进程与线程（最终拓扑）
+
+- 一个二进制，两个进程：**Trader**（唯一状态与账本写者、唯一发送者）和独立 **Watchdog**（保持不变）。
+- Trader 内有三条执行线：
+  1. **事件线程（热路径）**：沿用现有的 session/daemon 循环。依次执行：应用已提交事件 → `learning.observe(before, event, after)` 增量更新统计 → 用当前已安装的模型和 control 决策 → 发送。热路径上不做重型求解。
+  2. **后台求解线程**：从事件线程接收不可变快照（`Arc<State>` 加统计快照），完成以下工作：
+     - Hawkes 预热与重拟合
+     - Official Mark QR 冻结
+     - continuation 与库存参考求解
+
+     产出的 `Model` / `ControlSnapshot` 通过 channel 交回事件线程，由事件线程以现有 Core 事件 `install_model` / `install_control` 记账。发送前持久化、重放确定性这两条性质都保留。
+  3. 现有的 WAL 刷盘线程和检查点线程，不变。
+- `resource_pressure` 改为进程内仲裁：后台求解让位于事件线程和检查点。
+
+#### 2. 学习（替代独立 Learner 的 WAL 重放）
+
+- 统一入口 `learning.observe(&State before, &Event, &State after)`，与现有 Learner `advance` 中 `visit` 的三元组一致。各统计模块迁入 Trader，算法不变：
+  - 公共 Hawkes 在线估计器
+  - Official Mark QR
+  - 触盘移动与暴露
+  - 执行计数与确认延迟（新增：从这里产出 ACK 延迟律）
+  - 成交学习：只保留诊断和对结构律的修正，不再作为准入
+  - 退出与清场观测
+  - Funding 校准
+  - 经营窗口约束（运行风险、资源价格）
+- 持久化：统计状态写进 Core 检查点，与 WAL 用同一个水位。删除独立 Learner 检查点、retention 锁和水位协议、跨进程发布、第二份 Core 重放、账户切面与发布切面绑定。
+- 冷启动：没有统计检查点时，从现存 WAL 增量重建一次，之后只走增量。
+- 遗忘率 κ（#409）：重新做。
+  - 先验质量单独保存，只对超出先验的部分做折扣。
+  - 灵敏度递推照 Jacky 给出的方程。
+  - 先用真实 WAL 离线做有限差分核对，通过后再接入。
+- 标记尺度限定在观测成交量范围内，#455 已完成。
+
+#### 3. 估值（结构模型，不使用历史资格）
+
+- **市场**：公共 Hawkes 律，包括买卖两侧主动成交通道、数量标记和 Official Mark QR。
+- **成交**：同价 FIFO（#446/#447/#449）。
+  - 队列前方 A 取本档区间 [0, A↑]，A↑ 是入场后本档量的运行最小值。
+  - 一个复核步内，同价聚合成交只服务挂在外部盘口价或更优价的订单。
+  - 成交 k 手的尾概率 τ_k = P(S ≥ A + k)，以物理数量尾为上界。
+- **命令律**：
+  - 拒单概率：全部几何合并计数的区间（`post_rejection`）。
+  - 新增 ACK 延迟律：用实测确认延迟分布给出“到行事件时订单是否已生效”的概率，替代目前取 [0, 1] 的做法。
+  - 新增 Amend：旧代际在途期间的成交加新代际的成交，同样服从同价 FIFO；改价后的队列从新价位队尾开始。
+- **挂单续值**（新写，替代历史 `resting_orders` / `joint_resting_portfolios`）：
+  - 一次聚合成交只有一个主动方，所以同一行事件里至多一侧成交，两侧成交在每一步内互斥。
+  - 联合续值因此可以用每步互斥的单侧结构成交，加上库存续值 H 递推得到，不需要联合成交历史，也不假设独立。
+  - 复核结束后仍挂着的部分：下界取“随时可撤”的期权价值，上界取结构全路径包络。
+- **退出**：盘口扫单作为零延迟参考 G⁽⁰⁾(q)，并加入未成交余量责任。
+  - 深度不足或延迟内深度撤离时，剩余库存按 Outstanding 处理，价值区间由下一档盘口与 Mark 支持给出。
+  - 不再假设一定能全部成交。
+- **风险**：Mark 二阶矩按速率乘路径时长积分（#477）。局部速率只是估计值，作为近似排序使用，不当作严格上界。
+
+#### 4. 仍缺、必须新写的部件
+
+1. 双边联合挂单续值。涉及 `kernel.rs::keeping_state`（:727–1066，:895 报 Unknown）和 `command_joint_resting_value`（:203–376，:325 报 Unknown），以及 order_value 的结构产出。
+2. Amend 结构命令律（kernel.rs:1233），加上 Amend 清算范围。
+3. 就绪条件：`status.rs:159` 的 SafeToAddRisk 和 `engine.rs:3995`，改为“结构适用域 + 经济 control 已安装”。
+4. ACK 延迟律（执行律新字段），以及结构命令单元的生效时刻。
+5. 求解器性能：转移矩阵是带状的，带宽约等于报单量 J（≈7 手）。
+   - 稠密平方 O(n³) 改为带状平方 O(n·J²)。
+   - 每个 Poisson 项不再重建并分配 n×n 矩阵。
+   - `improve_reference` 的 W×P 候选扫描改为逐状态增量。
+   - 目标：±316 手在 1 个 vCPU 上于一个复核周期内完成。不缩小资金域，不加固定截断。
+
+#### 5. 决策（唯一经济优化器）
+
+- `optimize_live_quotes`：在实际合法的价量域上搜索 Keep、Post、Cancel、Amend，对比基准为 Keep 或 Wait。
+- 排序暂时沿用“区间中点 + 下界”，这是明示的近似。双边成交互斥建好之后，再评估改用条件期望。
+- 删除识别回退和 `identify`。识别阶段整体退役：冷启动时没有经济 control 就保持空仓、不报价，直到第一份 control 安装。
+- 硬约束不变：合法性、资金、保证金、请求预算、发送前持久化。
+
+#### 6. 删除清单（已有结构替代，整块删除）
+
+- **执行资格**：ExecutionQualification、command_effects、qualified_at，以及 AttemptPublicEvidence::qualify 和 minimum_effect_samples。
+  - 位置：model.rs:484–818，learner.rs:3487–3636。
+  - 消费者：kernel.rs:1460、select.rs:1315、engine.rs:3995/8761、status.rs:159/340。
+  - 保留 `binomial_fraction`。
+- **成交格子与服务校准**：FillCell 和全部服务校准机制。
+  - fill.rs:169–390；model.rs:687、718–746。
+  - fill_learning.rs 中的 service_tracks、KL/Hoeffding 计数界、ServiceCheck、SufficientStatistics、CalibrationWindow/Track、qualify。
+  - 消费者：kernel.rs:1993/2094/2221，select.rs:752。
+- **历史清算与退出**：order_value 的历史路径（389–870）及其 Clearance 采集；exit_value 的 scored_exit_value 和可比 episode 匹配。
+- **市场资格与样本数门槛**：
+  - MarketQualification 作为准入，以及 prospective 准入；
+  - minimum_effect_samples、IdentificationScope.minimum_fills；
+  - minimum_window_fills 在 order/exit 中的用法。
+- **识别阶段全部**：
+  - risk.rs:112、231–301；
+  - select.rs 的 identify 和 identification_only；
+  - engine.rs 3824–3998、4354–4561、5200–5214、5422–5454、5812–5816、6080–6160、3065–3136、3582–3785、8404–8421；
+  - safety.rs:142–169；operating_ledger.rs:81–101、282–286；
+  - status、session、daemon、auto_recovery、status_server、operating_report、watchdog 中的相关部分；
+  - mkconfig 408–423；mm-real-run。
+- **独立 Learner 进程**：`binary learner` 模式、两个 `serve`、core-committed 轮询、retention 协议、跨进程发布、发布切面绑定、审计拷贝、Learner 检查点、`mm-learner@` systemd 单元。
+- **其余**：#422/#423/#424 的临时识别规则；#426 的取整容差，改为逐笔归因。
+
+#### 7. 工作包与并行安排
+
+| 包 | 内容 | 主要文件 | 依赖 |
+|---|---|---|---|
+| A | 结构估值补全：联合挂单续值、Amend 命令律、ACK 延迟律、结构退出余量、就绪条件 | mm-core: kernel.rs, snapshot.rs, model.rs, terminal.rs, status.rs；exchange-connectors: order_value.rs, exit_value.rs | 无 |
+| B | 求解器性能：带状传播、去除逐步分配、improve_reference 增量化 | mm-core: inventory.rs | 无 |
+| C | κ 重做与离线有限差分核对 | mm-core: joint/online.rs, hawkes/batch.rs | 无 |
+| D | Trader 内学习宿主：observe 入口、后台求解线程、安装通道、统计并入 Core 检查点；删除独立 Learner 进程与跨进程协议 | exchange-connectors: model_lifecycle/*, daemon.rs, session.rs, main.rs, deploy/systemd | A 完成后再迁 order_value/exit_value |
+| E | 删除识别阶段与统计资格（第 6 节） | engine.rs, select.rs, risk.rs, safety.rs, status.rs, fill.rs, fill_learning.rs, mkconfig 等 | A、D 之后 |
+| F | 离线回放验证与部署 | scratchpad/replay；deploy | A–E |
+
+A、B、C 三个包互不重叠，立即并行。D 先做宿主和线程骨架，等 A 完成后再迁移估值模块。E 最后统一删除。F 贯穿全程：每个包完成后都用真实快照离线回放一次。
+
+#### 8. 验收
+
+- **离线（东京快照，同一 release）**：
+  - 首次 control 安装成功；
+  - 决策中 Post、Keep、Cancel、Amend 的选择分布与原因；
+  - 求解内存不超过 Learner 现在的峰值量级，耗时在一个复核周期内；
+  - 风险约束和请求预算正常。
+- **实盘**：
+  - 普通双边报价真实下单；
+  - 发送、ACK、成交漏斗；
+  - 库存周转；
+  - 扣除费用后的净财富、成交后的 Mark 变化。
+  - 事件线程决策延迟保持在 5 ms 级。
+- **迁移**：保留未结义务、已用额度和历史证据；按状态格式兼容性决定原地升级还是新实例切账。
+
+### 此前记录
+
 - **#407 部分减仓的冻结盘口估值**。源码基线 `6cac1499`。退出取证按实际入账成交量计算冻结外部深度的现金及费前财富变化，并保留真实费用与剩余库存。超出可见深度的成交不生成冻结盘口估值。该观测尚未接入跨库存规模的退出模型，延迟、剩余库存续值和一维库存格仍待接通。未测试、未编译、未部署。
 
 - **#407 清场轨迹估值水位**。源码基线 `f54ca04b`。控制 Learner 记录清场轨迹开始以及结清或截断的 WAL 序号。较早的账户估值排除之后开始的轨迹，对当时未决或无法确认已结束的适用轨迹返回缺证。旧检查点可继续用于最新切面。下一步是把已有减仓规则和条件退出价值接入资金支持的一维库存格。未测试、未编译、未部署。
