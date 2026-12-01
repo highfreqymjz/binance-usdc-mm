@@ -1754,6 +1754,7 @@ pub(crate) fn recovery_cycle_failed(reason: &str) -> bool {
     matches!(
         reason,
         crate::service::QUERY_REJECTED
+            | crate::service::QUERY_LATE
             | crate::auto_recovery::EXCHANGE_FACTS_UNAVAILABLE
             | "REST transport failed; mutation outcome unknown"
             | "recovery read worker lost"

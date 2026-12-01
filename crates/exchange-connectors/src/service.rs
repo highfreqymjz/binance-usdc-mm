@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 /// Error returned for a complete but non-2xx or error-body read reply: no
 /// evidence either way. Recovery matches on it, so keep it a single constant.
 pub const QUERY_REJECTED: &str = "query incomplete/rejected; recovery remains blocked";
+/// A query response that arrived after its completion deadline.
+pub const QUERY_LATE: &str = "query response exceeded its bounded completion deadline";
 
 fn persist_response(
     engine: &mut Engine,
@@ -321,9 +323,15 @@ impl AsyncReads {
                             id: pending.id,
                             evidence_hash: None,
                         })?;
-                        return Err(
+                        // A late read says nothing about the account: the
+                        // cycle is retried (`driver::recovery_cycle_failed`).
+                        // Tokyo 07:35 UTC: one late account read stopped the
+                        // Trader. A late protective request stays fatal.
+                        return Err(if pending.kind.is_query() {
+                            QUERY_LATE.into()
+                        } else {
                             "service response exceeded its bounded completion deadline".into()
-                        );
+                        });
                     }
                     // A lost authority can never use a stale worker result to
                     // unlock the account. Keep its durable attempt unresolved.
