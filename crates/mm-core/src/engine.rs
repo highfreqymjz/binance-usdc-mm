@@ -7604,9 +7604,12 @@ impl State {
                     }
                     Ok(())
                 });
-                let Err(reason) = eligibility else {
-                    return Err("quote still passes its admission gates; not withdrawn".into());
-                };
+                // Withdrawing an unsent command is always safe. The scheduler
+                // also withdraws still-admissible Maker children once a
+                // protective cancel is pending (Tokyo 06:13 UTC: stale feed
+                // right after a decision); refusing that stopped the Trader.
+                let reason = eligibility.err()
+                    .unwrap_or_else(|| "withdrawn by protective scheduling".into());
                 if intent.status == CommandStatus::Prepared {
                     let order_id = Self::command_order_id(&intent.command);
                     let order = self
