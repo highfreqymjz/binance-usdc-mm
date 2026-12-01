@@ -28,11 +28,9 @@ pub struct Session {
     last_private_connection: Option<u32>,
     market: MarketAdapter,
     last_managed_trade_ms: Option<u64>,
-    /// Venue time of the last own fill reported without its fee
-    /// (TRADE_LITE): its ACCOUNT_UPDATE arrives before the fee does.
-    last_lite_trade_ms: Option<u64>,
-    /// That ACCOUNT_UPDATE, checked once the fill's fee is booked.
-    deferred_account: Option<(u64, serde_json::Value)>,
+    /// An order-caused ACCOUNT_UPDATE that arrived before its fill was
+    /// fully booked, corroborated once it is.
+    deferred_account: Option<serde_json::Value>,
     /// The lifecycle's protection policy for the installed model.
     model: Option<ModelConfig>,
     /// Set only by the dedicated daemon entry point, never by service JSON.
@@ -270,7 +268,6 @@ impl Session {
             last_private_connection: None,
             market,
             last_managed_trade_ms: None,
-            last_lite_trade_ms: None,
             deferred_account: None,
             model: None,
             defer_economic_review: false,
@@ -1204,30 +1201,27 @@ impl Session {
             .first()
             .filter(|f| external == 0 && f.fee.is_some() && evidence.fills.len() == 1)
             .map(|f| f.event_ms);
-        let last_lite_trade_ms = evidence
-            .fills
-            .first()
-            .filter(|f| external == 0 && f.fee.is_none() && evidence.fills.len() == 1)
-            .map(|f| f.event_ms);
-        // Binance sends TRADE_LITE, then ACCOUNT_UPDATE, then the fee-bearing
-        // ORDER_TRADE_UPDATE (Tokyo: 15 us apart). The ACCOUNT_UPDATE of a
-        // fill still missing its fee is checked once that fee is booked; the
-        // fill has already voided the account health, so no risk is admitted
-        // meanwhile. Every own fill used to force a minute-spaced full
-        // reconciliation.
+        // A fill reaches us as TRADE_LITE (no fee), ORDER_TRADE_UPDATE (fee)
+        // and an order-caused ACCOUNT_UPDATE, in any order and with venue
+        // times up to a millisecond apart (Tokyo WAL). An ACCOUNT_UPDATE that
+        // cannot pair yet is held and corroborated against the ledger once
+        // the own fill frames have booked it; any other private event first,
+        // or a mismatch once the fee is booked, latches the refresh. The fill
+        // voids the account health, so no risk is admitted meanwhile. Every
+        // own fill used to force a minute-spaced full reconciliation.
         let deferred = self.deferred_account.take();
-        let completes_deferred = deferred.as_ref().is_some_and(|(time, _)| {
-            event == Some("ORDER_TRADE_UPDATE") && last_managed_trade_ms == Some(*time)
-        });
-        if deferred.is_some() && !completes_deferred {
-            eprintln!("account refresh required: deferred ACCOUNT_UPDATE not followed by its fill's fee");
+        let own_fill_frame = !evidence.fills.is_empty() && external == 0;
+        let fee_booked = evidence.fills.iter().any(|f| f.fee.is_some());
+        if deferred.is_some() && !own_fill_frame {
+            eprintln!("account refresh required: held ACCOUNT_UPDATE not followed by its fill");
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
         }
+        let deferred = deferred.filter(|_| own_fill_frame);
         let defer_account = event == Some("ACCOUNT_UPDATE")
             && !paired_account
-            && v["T"].as_u64().is_some_and(|t| Some(t) == self.last_lite_trade_ms);
+            && v["a"]["m"] == "ORDER";
         // The fill classifier cannot see an external resting order before its
         // first execution. A namespace match alone is not proof of ownership.
         let unknown_order = evidence.orders.iter().any(|order| {
@@ -1331,24 +1325,26 @@ impl Session {
         if committed {
             // A post-commit model or health error cannot roll back the facts.
             self.last_managed_trade_ms = last_managed_trade_ms;
-            self.last_lite_trade_ms = last_lite_trade_ms;
             self.last_private_transport_ns = receive_ns;
+            // Arriving last, the fill is already booked: corroborate now.
             if defer_account
-                && let Some(time) = v["T"].as_u64()
+                && !crate::binance_account::corroborates_fill(&self.binding, engine.state(), v).unwrap_or(false)
             {
-                self.deferred_account = Some((time, v.clone()));
+                self.deferred_account = Some(v.clone());
             }
-            if completes_deferred
-                && let Some((_, packet)) = &deferred
-                && !crate::binance_account::corroborates_fill(&self.binding, engine.state(), packet)
-                    .unwrap_or(false)
-            {
-                eprintln!("account refresh required: deferred ACCOUNT_UPDATE does not match the booked fill");
-                engine.apply(Event::Trip {
-                    reason: "account_refresh_required".into(),
-                })?;
+            if let Some(packet) = deferred {
+                let corroborated = crate::binance_account::corroborates_fill(&self.binding, engine.state(), &packet)
+                    .unwrap_or(false);
+                if !corroborated && !fee_booked {
+                    self.deferred_account = Some(packet);
+                } else if !corroborated {
+                    eprintln!("account refresh required: held ACCOUNT_UPDATE does not match the booked fill");
+                    engine.apply(Event::Trip {
+                        reason: "account_refresh_required".into(),
+                    })?;
+                }
             }
-        } else if defer_account || completes_deferred {
+        } else if defer_account || deferred.is_some() {
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
@@ -1359,7 +1355,6 @@ impl Session {
         self.binding.bind_engine(engine)?;
         if private {
             self.last_managed_trade_ms = None;
-            self.last_lite_trade_ms = None;
             self.deferred_account = None;
             engine.apply(Event::Trip {
                 reason: "private_connection_lost".into(),
