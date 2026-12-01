@@ -511,31 +511,15 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     }
 
 
-# Measured on the Tokyo SOLUSDC Live run (2026-11-30): about 8 MB of Core WAL per
-# minute, 90% public evidence. 25% headroom.
-CORE_WAL_BYTES_PER_SECOND = 175_000
-MINIMUM_FREE_BYTES = 4 << 30
-
-
-def size_core_wal(config, mandate, directory):
-    """Learners keep the WAL their evidence window cites. Size the WAL so that
-    window fits below the soft watermark (one eighth below the maximum),
-    and stop on the storage budget before the disk fills."""
-    window = 0
-    if mandate.get("identification"):
-        window = mandate["identification"]["evidence_window_ns"] // 1_000_000_000
-    if mandate.get("operating"):
-        window = max(window, math.ceil(mandate["operating"]["evidence_window_seconds"]))
+def size_core_wal(config, directory):
+    """Learners keep the WAL their evidence windows cite, so the Core WAL may
+    use the instance disk. One segment stays free for learner files; the
+    Core's own soft watermark stops new risk before the hard limit."""
     segment = config["core_wal_segment_bytes"]
-    needed = window * CORE_WAL_BYTES_PER_SECOND * 8 // 7 + 2 * segment
-    wal = max(1 << 30, -(-needed // segment) * segment)
-    instance = wal + (2 << 30)
-    free = shutil.disk_usage(directory).free
-    if free < instance + MINIMUM_FREE_BYTES:
-        raise Refused(f"disk has {free} free bytes; the evidence window needs {instance} plus {MINIMUM_FREE_BYTES} reserve")
+    wal = (shutil.disk_usage(directory).free - segment) // segment * segment
+    if wal < 1 << 30:
+        raise Refused(f"instance disk leaves {wal} bytes for the Core WAL")
     config["maximum_core_wal_bytes"] = wal
-    config["storage_budget"] = {"directory": directory, "maximum_instance_bytes": instance,
-                                "minimum_free_bytes": MINIMUM_FREE_BYTES}
 
 
 def prepare_live(args, directory):
@@ -560,7 +544,7 @@ def prepare_live(args, directory):
         config[field] = os.path.join(directory, filename)
     config["execution"]["authority"] = os.path.join(directory, "authority.json")
     config["runlog"] = dict(config.get("runlog") or {}, directory=os.path.join(directory, "runlog"))
-    size_core_wal(config, policy["mandate"], directory)
+    size_core_wal(config, directory)
     if config.get("alerts") is not None:
         config["alerts"]["file"] = os.path.join(directory, "alerts.jsonl")
 
