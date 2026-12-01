@@ -1656,8 +1656,6 @@ pub(crate) fn identify(
     review_ns: u64,
     started: std::time::Instant,
     lifetime: std::time::Duration,
-    maximum_solver_time: std::time::Duration,
-    maximum_solver_work: usize,
     check_solver_resources: fn(usize) -> Result<()>,
     admitted_reserve: impl Fn(&Plan) -> Result<std::result::Result<i128, String>>,
 ) -> Result<Decision> {
@@ -1669,7 +1667,7 @@ pub(crate) fn identify(
     let mut best_post = None;
     let mut shared_kernel = None;
     let mut evaluation = super::inventory::ResourceLimitedWork::new(
-        maximum_solver_work, check_solver_resources, started, lifetime.min(maximum_solver_time),
+        usize::MAX, check_solver_resources, started, lifetime,
     )?;
     IDENTIFICATION_PROBE_TRACE.with(|trace| trace.borrow_mut().take());
     // Walk outward from the passive touch on each side. Keeping two cursors
