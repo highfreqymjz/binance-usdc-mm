@@ -747,9 +747,9 @@ impl PublicState {
             let mut visit = |sequence: u64,
                              _chain_hash: [u8; 32],
                              _,
-                             before: &State,
+                             before: &std::sync::Arc<State>,
                              event: &Event,
-                             after: &State|
+                             after: &std::sync::Arc<State>|
              -> Result<()> {
                 let coverage_break = match event {
                     Event::Restart => Some("canonical_restart"),
