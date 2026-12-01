@@ -4557,6 +4557,12 @@ impl ContinuationRefresh {
 #[serde(deny_unknown_fields)]
 struct LearnerState {
     position: Option<(u64, [u8; 32], Arc<State>)>,
+    /// The latest cut with a confirmed position and granted account health.
+    /// Every fill, receipt or close clears both until the next recovery
+    /// cycle, so the WAL tail is often between them; the continuation is
+    /// solved at this cut and the Trader judges its applicability.
+    #[serde(skip)]
+    account_cut: Option<(u64, [u8; 32], Arc<State>)>,
     #[serde(deserialize_with = "Option::deserialize")]
     requests_ready: Option<[bool; 2]>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -4824,6 +4830,9 @@ impl LearnerState {
         }
         config.binding.check_state(&state)?;
         self.wal_position = wal_position;
+        if state.position_confirmed && state.health.is_some() {
+            self.account_cut = Some((cut.sequence, hash, state.clone()));
+        }
         self.position = Some((cut.sequence, hash, state));
         Ok(memory_continuity_interrupted)
     }
@@ -5722,7 +5731,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
             let solve_started = std::time::Instant::now();
-            let continuation = authorization.zip(current.position.as_ref()).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
+            let continuation = authorization.zip(current.account_cut.as_ref().or(current.position.as_ref())).map(|(authorization, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_prediction = current.funding_forecast_calibration.prediction(state, authorization.minimum_window_fills);
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
