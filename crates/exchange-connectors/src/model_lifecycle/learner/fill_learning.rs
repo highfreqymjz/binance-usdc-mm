@@ -924,9 +924,9 @@ fn isolated_private_trade(
 fn transaction_lower(
     state: &State, event: &Event, trade: &PublicTrade, environment: crate::Environment,
 ) -> Option<(u64, u64)> {
-    if !trade.trade_ids.is_some_and(|(first, last)| first == last) {
-        return None;
-    }
+    // A Binance aggregate trade fills one taker at one price and one time:
+    // its transaction time holds for every trade id in its range.
+    trade.trade_ids?;
     let Event::EvidenceApplied { frame, .. } = event else {
         return None;
     };
