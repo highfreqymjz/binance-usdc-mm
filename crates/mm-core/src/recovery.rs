@@ -47,7 +47,8 @@ fn is_zero(v: &i128) -> bool {
 /// Whether the account's `equivalent_cash` agrees with the ledger: the
 /// ledger's exact cash is its booked atoms minus the accumulated fee
 /// rounding residual (`Ledger::fee_residual`, `10^-18` units), and the two
-/// may differ by at most `equivalent_cash_tolerance` atoms. All in integers
+/// may differ by at most `equivalent_cash_tolerance` atoms plus one atom of
+/// venue rounding per own trade. All in integers
 /// at `10^-18`; an overflow counts as a difference.
 fn cash_agrees(state: &State, snapshot: &Snapshot) -> bool {
     equivalent_cash_agrees(state, snapshot.money_decimals, snapshot.equivalent_cash, snapshot.equivalent_cash_tolerance)
@@ -62,7 +63,11 @@ pub fn equivalent_cash_agrees(state: &State, money_decimals: u8, cash: i128, tol
         .checked_sub(state.ledger.cash_product_atoms)
         .and_then(|d| d.checked_mul(factor))
         .and_then(|d| d.checked_add(state.ledger.fee_residual()));
-    let allowed = tolerance.checked_mul(factor);
+    // The venue settles each own trade's realized PnL in whole money atoms
+    // (Binance booked 0.00069999 for an exact 0.0007 on Tokyo, 07:03 UTC),
+    // so the wallet may stray from the exact ledger by one atom per trade.
+    let rounding = i128::try_from(state.ledger.trade_count()).unwrap_or(i128::MAX);
+    let allowed = tolerance.checked_add(rounding).and_then(|t| t.checked_mul(factor));
     match (diff, allowed) {
         (Some(d), Some(a)) if a >= 0 => d.checked_abs().is_some_and(|d| d <= a),
         _ => false,
