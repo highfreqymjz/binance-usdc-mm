@@ -1334,6 +1334,8 @@ struct TerminalReductionOutcome {
     gross_fill_cash_18: Option<i128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gross_cash_difference_18: Option<Result<i128>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displayed_marked_change_before_fees_18: Option<Result<i128>>,
     booked_fill_fees_18: Option<i128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fee_through: Option<Watermark>,
@@ -1479,23 +1481,27 @@ impl TerminalReductions {
             let Some((id, result, booked_fill_atoms, gross_fill_cash_18, booked_fill_fees_18)) = resolved else { break };
             let Some(mut attempt) = self.pending.remove(&id) else { break };
             let sweep = attempt.sweep.take();
-            let gross_cash_difference_18 = (|| {
+            let displayed_fill = (|| -> Result<(i128, i128)> {
+                if booked_fill_atoms == 0 {
+                    return Ok((0, 0));
+                }
+                let depth = attempt.pre_attempt_depth.as_ref().ok_or("pre-attempt depth unavailable")?
+                    .depth.as_ref().map_err(Clone::clone)?;
+                sweep.as_ref().ok_or("pre-attempt depth prefix unavailable")?
+                    .displayed_fill_18(booked_fill_atoms, depth.mark_price_atoms)
+            })();
+            let gross_cash_difference_18 = (|| -> Result<i128> {
                 if booked_fill_atoms == 0 {
                     return Ok(0);
                 }
                 let ledger_cash = gross_fill_cash_18.ok_or("booked gross cash unavailable")?;
-                let sweep = sweep.as_ref().ok_or_else(|| {
-                    attempt.pre_attempt_depth.as_ref()
-                        .and_then(|observation| observation.depth.as_ref().err())
-                        .cloned().unwrap_or_else(|| "pre-attempt depth prefix unavailable".to_owned())
-                })?;
-                let displayed_cash = sweep.displayed_gross_cash_18(booked_fill_atoms)?;
-                ledger_cash.checked_sub(displayed_cash)
-                    .ok_or_else(|| "terminal gross cash difference overflow".into())
+                let &(displayed_cash, _) = displayed_fill.as_ref().map_err(Clone::clone)?;
+                ledger_cash.checked_sub(displayed_cash).ok_or("terminal gross cash difference overflow".into())
             })();
             let outcome = TerminalReductionOutcome {
                 attempt, through: watermark(), observed_ns: after.clock_ns, result, booked_fill_atoms,
                 gross_fill_cash_18, gross_cash_difference_18: Some(gross_cash_difference_18),
+                displayed_marked_change_before_fees_18: Some(displayed_fill.map(|(_, marked)| marked)),
                 booked_fill_fees_18,
                 fee_through: booked_fill_fees_18.map(|_| watermark()),
                 remaining_position_atoms: after.ledger.position,
