@@ -23,8 +23,13 @@ pub struct OrderBelief {
     pub side: i8,
     pub price_ticks: i64,
     pub remaining_lots: i64,
-    /// External lots ahead of the order at its price: an enclosure.
+    /// External lots ahead of the order: an enclosure.
     pub queue_ahead_lots: Option<Interval>,
+    /// Upper bound on the external lots ahead of this generation at its own
+    /// price. Later arrivals at the price join behind it under price-time
+    /// priority, so the bound only falls: the running minimum of the level.
+    #[serde(default)]
+    pub same_level_ahead_lots: Option<i64>,
     pub filled_lots: i64,
     /// The order is confirmed resting at the venue (a placement that is
     /// still pending or unknown is reachable exposure, not a resting quote).
@@ -120,10 +125,24 @@ impl ExecutionBelief {
             let price_ticks = fact.price_atoms / tick;
             let remaining_lots = fact.remaining_atoms / lot;
             let displayed = covered_depth_lots(book, fact.side, fact.price_atoms, lot);
-            // A covered depth update supplies a displayed-queue range.
-            // The public book cannot identify the order's exact priority.
-            let ahead = displayed.map(|lots| {
-                Interval::point(0.0).hull(Interval::from_integer(i128::from(lots)))
+            let level = displayed.map(|_| {
+                let levels = if fact.side > 0 { &book.bids } else { &book.asks };
+                levels.get(&fact.price_atoms).copied().unwrap_or(0) / lot
+            });
+            // Better levels are wholly ahead and read from the book. At the
+            // order's own price the level bounds the external queue ahead
+            // from above, and that bound never rises for one generation:
+            // trades and cancellations are already in the level, so they are
+            // not deducted again. Cancellations cannot be attributed to the
+            // front or the back of the queue, so the lower end stays 0.
+            let prior_same = self.orders.get(&key).and_then(|prior| prior.same_level_ahead_lots);
+            let same_level_ahead_lots = match (prior_same, level) {
+                (Some(prior), Some(level)) => Some(prior.min(level)),
+                (prior, level) => prior.or(level),
+            };
+            let ahead = displayed.zip(level).zip(same_level_ahead_lots).map(|((total, level), same)| {
+                let better = total - level;
+                Interval::point(0.0).hull(Interval::from_integer(i128::from(better + same)))
             });
             let confirmed_resting_since_ns = if fact.resting {
                 Some(self.orders.get(&key)
@@ -141,6 +160,7 @@ impl ExecutionBelief {
                     price_ticks,
                     remaining_lots,
                     queue_ahead_lots: ahead,
+                    same_level_ahead_lots,
                     filled_lots: fact.filled_atoms / lot,
                     resting: fact.resting,
                     confirmed_resting_since_ns,

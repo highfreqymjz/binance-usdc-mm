@@ -720,6 +720,7 @@ impl FillLearning {
                 let own = |belief: Option<&mm_core::control::execution::OrderBelief>| belief.map(|belief| {
                     let mut belief = belief.clone();
                     belief.queue_ahead_lots = None;
+                    belief.same_level_ahead_lots = None;
                     belief
                 });
                 let at_left = own(before.execution.orders.get(key));
