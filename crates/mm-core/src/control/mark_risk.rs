@@ -1,4 +1,4 @@
-//! Enclosures of Official Mark quadratic variation over a stopped review.
+//! Official Mark variation used to value a stopped review.
 use super::interval::Interval;
 use super::model::{Watermark, is_sha256};
 use super::reward::conditional_interval_mixture;
@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum MarkClock {
+    /// Local renewal-reward proxy evaluated at the committed market state.
+    /// Bounds here enclose the numerical evaluation of the fitted rate.
+    LocalRenewalEstimate { ticks_squared_per_second: Interval },
     /// The conditional accumulated second-moment density is bounded per second.
     Continuous { ticks_squared_per_second: Interval },
     /// Bound the count in every half-open window of this width, including
@@ -70,6 +73,14 @@ impl MarkVariation {
 
     pub fn validate(self) -> Result<()> {
         let clock_bound = match self.clock {
+            MarkClock::LocalRenewalEstimate { ticks_squared_per_second } => {
+                if self.uncovered_mass != (Interval { lower: 0.0, upper: 1.0 })
+                    || self.uncovered_review_ticks_squared.is_some()
+                {
+                    return Err("local Official Mark estimate cannot assert stopped-path coverage".into());
+                }
+                ticks_squared_per_second
+            }
             MarkClock::Continuous { ticks_squared_per_second } => ticks_squared_per_second,
             MarkClock::Discrete { window_ns, maximum_updates_per_window, conditional_ticks_squared_per_update } => {
                 if window_ns == 0 || maximum_updates_per_window == 0 {
@@ -87,7 +98,9 @@ impl MarkVariation {
             if omitted.lower != 0.0 {
                 return Err("Official Mark omitted prefix enclosure must include zero".into());
             }
-        } else if self.uncovered_mass.upper > 0.0 {
+        } else if self.uncovered_mass.upper > 0.0
+            && !matches!(self.clock, MarkClock::LocalRenewalEstimate { .. })
+        {
             return Err("Unknown: Official Mark lacks an omitted-path second moment bound".into());
         }
         if clock_bound.lower < 0.0 {
@@ -102,6 +115,9 @@ impl MarkVariation {
             return Err("negative Official Mark review duration".into());
         }
         let covered = match self.clock {
+            MarkClock::LocalRenewalEstimate { ticks_squared_per_second } => {
+                return Ok(ticks_squared_per_second.mul(elapsed_seconds)?.max(Interval::point(0.0)));
+            }
             MarkClock::Continuous { ticks_squared_per_second } =>
                 ticks_squared_per_second.mul(elapsed_seconds)?,
             MarkClock::Discrete { window_ns, maximum_updates_per_window, conditional_ticks_squared_per_update } => {

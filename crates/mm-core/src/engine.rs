@@ -3998,7 +3998,12 @@ impl State {
         pending_command_headroom: usize,
     ) -> Result<crate::control::select::ReferenceUse> {
         use crate::control::{select::ReferenceUse, snapshot::ContinuationApproximation};
-        if control.transport.is_some() {
+        use crate::control::mark_risk::MarkClock;
+        if control.transport.is_some()
+            || control.continuation.official_mark_risk.as_ref().is_some_and(|mark| {
+                matches!(mark.variation.clock, MarkClock::LocalRenewalEstimate { .. })
+            })
+        {
             return Ok(ReferenceUse::Approximate);
         }
         let ContinuationApproximation::LocalReview {
@@ -4122,27 +4127,17 @@ impl State {
         ))
     }
 
-    /// Positive review coverage in a prospectively scored execution stratum
-    /// is a ceiling. Candidate valuation still requires its own cell.
+    /// Common structural review horizon. Optional execution cells retain
+    /// their own validity when a candidate uses them.
     pub fn conditional_review_end(&self, model: &Model, now: u64) -> Result<u64> {
-        use crate::control::kernel::EventTag;
-        // The authorized review horizon bounds the local evaluation. Scored
-        // private command evidence, where current, can only shorten it.
         let authorized = self.config.mandate.operating.as_ref()
             .map(|scope| (scope.review_seconds * 1e9).ceil() as u64)
             .filter(|ns| *ns > 0)
             .ok_or("Unknown: no authorized operating review horizon")?;
-        let scored = model.execution.qualification.as_ref()
-            .filter(|_| model.execution.qualified_at(now))
-            .and_then(|proof| proof.command_effects.iter()
-                .filter(|cell| cell.key.event == EventTag::Horizon
-                    && now.saturating_add(cell.key.end_ns) < cell.valid_until_ns)
-                .map(|cell| cell.key.end_ns).max());
-        let duration = scored.map_or(authorized, |scored| scored.min(authorized));
         let account = self.reconciled(now)?;
         let (forecast, clock, _) = self.current_inventory_funding(model, now)?;
         let model_end = model.economic_valid_until(now).ok_or("Unknown: no current economic model horizon")?;
-        let end = now.saturating_add(duration).min(model_end)
+        let end = now.saturating_add(authorized).min(model_end)
             .min(self.config.mandate.expires_ns.ok_or("missing operating mandate end")?)
             .min(account.valid_until_ns).min(account.public_valid_until_ns).min(account.private_valid_until_ns)
             .min(clock.valid_until_ns.unwrap_or(now).saturating_sub(1))

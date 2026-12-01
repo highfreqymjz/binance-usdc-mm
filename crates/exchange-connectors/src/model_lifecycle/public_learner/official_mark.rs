@@ -318,11 +318,10 @@ pub(super) struct Status<'a> {
     qualification: &'static str,
 }
 
-/// Local renewal-reward estimate under a stationary marked receipt clock.
-/// The caller separately checks it against prospectively scored command paths.
+/// Local renewal-reward estimate at a committed discrete receipt cut.
 pub(in crate::model_lifecycle) fn local_rate(
     config: &ConfigFile, policy: &PublicLearning, state: &State, market: &MarketLaw,
-    through: &mm_core::control::model::Watermark, minimum: u64,
+    through: &mm_core::control::model::Watermark,
 ) -> Result<(Interval, String)> {
     let _retention = learner::try_read_retention(&policy.directory)?;
     let identity = checkpoint_identity(policy, &config.binding)?;
@@ -336,31 +335,21 @@ pub(in crate::model_lifecycle) fn local_rate(
     let cursor = state.public_sources.get(mm_core::input::PublicStream::Mark.source())
         .filter(|cursor| !cursor.identified_gap()).and_then(|cursor| cursor.last.as_ref())
         .ok_or("Official Mark source lacks continuous observations")?;
-    let scores = &law.prospective;
     let basis = market.basis_sha256()?;
     if !through.covers(&scored) || law.market_basis_sha256 != basis || prior.market_basis_sha256 != basis
-        // A later Mark observation than the solve cut's shows coverage stayed
-        // continuous past that cut; the same receipt must agree on price.
-        || (prior.receive_ns == mark.receive_ns && prior.price_atoms != mark.price_atoms)
+        || prior.record_sequence > scored.sequence
+        || prior.receive_ns != mark.receive_ns || prior.price_atoms != mark.price_atoms
         || cursor.sampled_receive_ns != Some(mark.receive_ns)
         || prior.connection != cursor.connection || prior.epoch != cursor.epoch
-        // A censored interval (a coverage gap) is excluded from the forward
-        // score; it says nothing against the law, so it does not void it.
-        || scores.observations < minimum.max(2) || scores.unsupported_predictions != 0
     {
-        return Err("Official Mark QR coverage, source or held-out evidence unavailable".into());
+        return Err("Official Mark QR source does not match the committed valuation cut".into());
     }
     let current_coordinates = coordinates_for_market(state, market, state.clock_ns, &basis)?;
     let prediction = law.predict(&current_coordinates).ok_or("Official Mark coordinates outside fitted domain")?;
-    // Prediction uncertainty uses held-out RMS errors, in the units of each
-    // response. This is a local statistical band, not a pathwise bound.
-    let band = |i: usize| -> Result<Interval> {
-        let rms = Interval::point(scores.residual_square_sum[i])
-            .div_positive(Interval::from_integer(i128::from(scores.observations)))?.sqrt()?.upper;
-        Interval::point(prediction[i]).add(Interval::new(-rms, rms)?)?.clamp(0.0, f64::MAX)
-    };
-    let rate = band(2)?.div_positive(band(0)?)?;
-    Ok((rate, fingerprint(&("local-mark-qr-rms-v2", scored, law, prior, through,
+    // The prospective residuals remain in the fitted law and public status.
+    // A residual band for single receipts cannot bound a stopped review.
+    let rate = Interval::point(prediction[2]).div_positive(Interval::point(prediction[0]))?;
+    Ok((rate, fingerprint(&("local-mark-qr-renewal-v1", scored, law, prior, through,
         &market.parameters_sha256, current_coordinates, mark, rate))?))
 }
 
