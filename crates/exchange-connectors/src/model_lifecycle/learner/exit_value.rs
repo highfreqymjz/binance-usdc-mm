@@ -34,7 +34,31 @@ struct ExitEpisode {
     interrupted: bool,
 }
 
+#[derive(Serialize)]
+pub(super) struct ExitEvidenceStatus {
+    open_position_atoms: Option<i64>,
+    settled_by_position_atoms: BTreeMap<i64, usize>,
+    censored_by_position_atoms: BTreeMap<i64, usize>,
+}
+
 impl ExitLearning {
+    pub(super) fn status(&self) -> ExitEvidenceStatus {
+        let mut status = ExitEvidenceStatus {
+            open_position_atoms: self.open.as_ref().map(|episode| episode.position),
+            settled_by_position_atoms: BTreeMap::new(),
+            censored_by_position_atoms: BTreeMap::new(),
+        };
+        for episode in &self.recent {
+            let counts = if episode.adjustment.is_some() {
+                &mut status.settled_by_position_atoms
+            } else {
+                &mut status.censored_by_position_atoms
+            };
+            *counts.entry(episode.position).or_default() += 1;
+        }
+        status
+    }
+
     pub(super) fn observe(&mut self, before: &State, after: &State, event: &Event) {
         use mm_core::joint::control::Action;
         let window_start = after.config.mandate.operating.as_ref()
@@ -62,6 +86,17 @@ impl ExitLearning {
                         .ok()
                 })
                 .map(|(d, _)| d);
+            let opening_wealth = TerminalDisposalObservation::observed_wealth(
+                before,
+                before.position_confirmed,
+                before.official_mark.as_ref(),
+            );
+            let interrupted = depth.is_none()
+                || opening_wealth.is_none()
+                || before.ledger.missing_fees() != 0
+                || before.active_orders().any(|(id, _)| !matches!(event, Event::Attempt { command_id, .. } if id == command_id))
+                || before.pending_commands().any(|(id, _)| !matches!(event, Event::Attempt { command_id, .. } if id == *command_id))
+                || before.unsettled_terminal_reports().next().is_some();
             self.open = Some(ExitEpisode {
                 started_ns: after.clock_ns,
                 ended_ns: after.clock_ns,
@@ -71,33 +106,73 @@ impl ExitLearning {
                     .and_then(|model| trajectory_market_scope(model).ok()),
                 exit_policy: before.config.mandate.exit_policy.clone(),
                 rule_version: Some(before.config.contract.identity.rules_version),
-                opening_wealth: TerminalDisposalObservation::observed_wealth(
-                    before,
-                    before.position_confirmed,
-                    before.official_mark.as_ref(),
-                ),
+                opening_wealth,
                 depth,
                 adjustment: None,
                 cost: ValueVector::zero(),
-                interrupted: before.active_orders().any(|(id, _)| !matches!(event, Event::Attempt { command_id, .. } if id == command_id))
-                    || before.pending_commands().any(|(id, _)| !matches!(event, Event::Attempt { command_id, .. } if id == *command_id))
-                    || before.unsettled_terminal_reports().next().is_some(),
+                interrupted,
             });
         }
         let Some(sample) = self.open.as_mut() else {
             return;
         };
-        let dt = after.clock_ns.saturating_sub(before.clock_ns);
-        sample.interrupted |= sample.exit_policy.is_none()
-            || sample.exit_policy != after.config.mandate.exit_policy
-            || sample.rule_version != Some(after.config.contract.identity.rules_version)
-            || before.ledger.new_cash_ids(&after.ledger).any(mm_core::input::is_funding_cash_identity)
-            || !before.model.as_ref().and_then(|model| {
+        // The opening Mark and depth come from the pre-attempt cut, but
+        // time before the durable attempt is outside the exit episode.
+        let dt = after.clock_ns.saturating_sub(before.clock_ns.max(sample.started_ns));
+        let position_change = i128::from(after.ledger.position) - i128::from(before.ledger.position);
+        let booked_position_change = before.ledger.trade_changes(&after.ledger)
+            .try_fold(0_i128, |total, (prior, trade)| {
+                let reduction_side = trade.managed_order_id.and_then(|id| {
+                    let intent = after.commands.get(&id)?;
+                    let Action::Reduce { side, .. } = &intent.command.action else {
+                        return None;
+                    };
+                    if intent.attempted_ns.is_none_or(|ns| ns < sample.started_ns)
+                        || !after.orders.get(&id).is_some_and(|order| order.reduce_only)
+                    {
+                        return None;
+                    }
+                    Some(i64::from(*side))
+                });
+                // Reconciling an old trade's metadata may leave both cash
+                // and inventory untouched. A newly booked fee changes cash.
+                if let Some(prior) = prior {
+                    let booked_fee = prior.fee.is_none() && trade.fee.is_some();
+                    if !booked_fee && reduction_side.is_none() {
+                        return Some(total);
+                    }
+                }
+                if reduction_side != Some(trade.side)
+                    || trade.side != -sample.position.signum()
+                    || trade.quantity <= 0
+                    || trade.maker == Some(true)
+                {
+                    return None;
+                }
+                if prior.is_some() {
+                    return Some(total);
+                }
+                total.checked_add(i128::from(trade.side) * i128::from(trade.quantity))
+            });
+        let other_trading_cash = before.ledger.new_cash_ids(&after.ledger).any(|id| {
+            mm_core::input::is_funding_cash_identity(id)
+                || !after.ledger.recorded_cash(id).is_some_and(|(_, _, capital)| capital)
+        });
+        // Fee reconciliation can continue after the last fill. Only
+        // transitions carrying inventory require a Funding clock enclosure.
+        let funding_free = (before.ledger.position == 0 && after.ledger.position == 0)
+            || before.model.as_ref().and_then(|model| {
                 let (prior, _, (first_possible, _)) =
                     before.current_inventory_funding(model, before.clock_ns).ok()?;
                 let (next, _, _) = after.current_inventory_funding(model, after.clock_ns).ok()?;
                 Some(prior.next_funding_ms == next.next_funding_ms && after.clock_ns < first_possible)
-            }).unwrap_or(false)
+            }).unwrap_or(false);
+        sample.interrupted |= sample.exit_policy.is_none()
+            || sample.exit_policy != after.config.mandate.exit_policy
+            || sample.rule_version != Some(after.config.contract.identity.rules_version)
+            || booked_position_change != Some(position_change)
+            || other_trading_cash
+            || !funding_free
             || trajectory_market_changed(before, after)
             || after.clock_ns < before.clock_ns
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
@@ -162,7 +237,15 @@ impl ExitLearning {
             Ok(())
         })();
         sample.interrupted |= update.is_err();
-        if !after.session_settled() || !after.position_confirmed || after.ledger.missing_fees() != 0
+        // Once this attempt has no remaining execution obligations, stop an
+        // interrupted sample even with inventory so the next Reduce can
+        // start its own sample at the actual residual quantity.
+        if !after.position_confirmed
+            || after.ledger.missing_fees() != 0
+            || after.active_orders().next().is_some()
+            || after.pending_commands().next().is_some()
+            || after.unsettled_terminal_reports().next().is_some()
+            || (after.ledger.position != 0 && !sample.interrupted)
         {
             return;
         }

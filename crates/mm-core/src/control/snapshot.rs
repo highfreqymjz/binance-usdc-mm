@@ -113,9 +113,8 @@ pub struct RestingPortfolioSubsetBounds {
     pub residual: ValueVector,
 }
 
-/// Joint whole-path residuals indexed by the complete resting portfolio and
-/// every reachable successor subset. Each nonempty subset is independently
-/// observed as a portfolio trajectory, never assembled from marginal orders.
+/// Joint whole-path residuals indexed by source portfolio and observed
+/// successor. The kernel checks coverage against each live branch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestingPortfolioBounds {
@@ -175,87 +174,98 @@ impl RestingPortfolioBounds {
         {
             return Err("joint resting successor inventory domain is invalid".into());
         }
-        if !self.successor_inventory_lots.contains(&self.inventory_lots)
-            || order_total <= 0
-        {
-            return Err("joint resting source inventory or order domain is invalid".into());
-        }
-        let expected = 1usize.checked_shl(count as u32).ok_or("joint resting subset count overflow")?;
-        let expected_total = expected.checked_mul(self.successor_inventory_lots.len())
-            .ok_or("joint resting subset domain overflow")?;
-        if self.subsets.len() != expected_total {
-            return Err("joint resting evidence lacks a reachable successor subset".into());
+        if self.subsets.is_empty() {
+            return Err("joint resting evidence has no observed successors".into());
         }
         let mut previous_key = None;
         for subset in &self.subsets {
-            let mut mask = 0usize;
-            let mut previous_index = None;
-            for member in &subset.members {
-                let index = usize::try_from(member.source_order_index).map_err(|_| "joint resting member index overflow")?;
-                let Some(origin) = self.orders.get(index) else {
-                    return Err("joint resting subset member is outside its source portfolio".into());
-                };
-                if previous_index.is_some_and(|previous| previous >= index)
-                    || member.side != origin.side || member.price_ticks != origin.price_ticks
-                    || member.total_lots != origin.total_lots
-                    || member.minimum_remaining_lots < origin.minimum_remaining_lots
-                    || member.maximum_remaining_lots > origin.maximum_remaining_lots
-                    || member.minimum_remaining_lots <= 0
-                    || member.minimum_remaining_lots > member.maximum_remaining_lots
-                    || member.maximum_remaining_lots > member.total_lots
-                    || member.ahead_lots.validate().is_err()
-                    || member.ahead_lots.lower < 0.0
-                    || member.ahead_lots.upper > origin.ahead_lots.upper
-                    || member.minimum_resting_age_ns < origin.minimum_resting_age_ns
-                    || member.minimum_resting_age_ns > member.maximum_resting_age_ns
-                {
-                    return Err("joint resting subset descriptor escapes its source domain".into());
-                }
-                mask |= 1usize << index;
-                previous_index = Some(index);
-            }
-            let key = (subset.inventory_lots, mask);
+            subset.validate_successor(self.inventory_lots, &self.orders, maximum_gross_lots)?;
+            let key = subset.key();
             if previous_key.is_some_and(|previous| previous >= key)
                 || self.successor_inventory_lots.binary_search(&subset.inventory_lots).is_err()
             {
                 return Err("joint resting successor subsets are unsorted or duplicated".into());
             }
-            let mut minimum_delta = 0i64;
-            let mut maximum_delta = 0i64;
-            let mut remaining_maximum = 0u64;
-            for (index, origin) in self.orders.iter().enumerate() {
-                let selected = subset.members.iter().find(|member| member.source_order_index as usize == index);
-                // The source inventory already includes fills before this cut.
-                // Only later fills can move its successor inventory.
-                let maximum_fill = selected.map_or(origin.maximum_remaining_lots, |member|
-                    origin.maximum_remaining_lots - member.minimum_remaining_lots);
-                let (minimum, maximum) = if origin.side > 0 {
-                    (0, maximum_fill)
-                } else {
-                    (-maximum_fill, 0)
-                };
-                minimum_delta = minimum_delta.checked_add(minimum).ok_or("joint resting inventory overflow")?;
-                maximum_delta = maximum_delta.checked_add(maximum).ok_or("joint resting inventory overflow")?;
-                if let Some(member) = selected {
-                    remaining_maximum = remaining_maximum.saturating_add(member.maximum_remaining_lots as u64);
-                }
-            }
-            let minimum_inventory = self.inventory_lots.checked_add(minimum_delta)
-                .ok_or("joint resting inventory overflow")?;
-            let maximum_inventory = self.inventory_lots.checked_add(maximum_delta)
-                .ok_or("joint resting inventory overflow")?;
-            if subset.inventory_lots < minimum_inventory || subset.inventory_lots > maximum_inventory
-                || subset.inventory_lots.unsigned_abs().saturating_add(remaining_maximum)
-                    > u64::from(maximum_gross_lots)
-            {
-                return Err("joint resting subset inventory escapes its reachable exposure domain".into());
-            }
-            if mask == 0 && subset.residual != ValueVector::zero() {
-                return Err("empty joint resting successor must have zero residual".into());
-            }
-            subset.residual.validate()?;
             previous_key = Some(key);
         }
+        Ok(())
+    }
+}
+
+impl RestingPortfolioSubsetBounds {
+    pub fn key(&self) -> (i64, usize) {
+        (self.inventory_lots, self.members.iter()
+            .fold(0usize, |mask, member| mask | (1usize << member.source_order_index)))
+    }
+
+    pub fn validate_successor(
+        &self,
+        source_inventory: i64,
+        orders: &[RestingPortfolioOrderBounds],
+        maximum_gross_lots: u32,
+    ) -> Result<()> {
+        if orders.len() >= usize::BITS as usize {
+            return Err("joint resting portfolio exceeds subset mask capacity".into());
+        }
+        let mut mask = 0usize;
+        let mut previous_index = None;
+        for member in &self.members {
+            let index = usize::try_from(member.source_order_index).map_err(|_| "joint resting member index overflow")?;
+            let Some(origin) = orders.get(index) else {
+                return Err("joint resting subset member is outside its source portfolio".into());
+            };
+            if previous_index.is_some_and(|previous| previous >= index)
+                || member.side != origin.side || member.price_ticks != origin.price_ticks
+                || member.total_lots != origin.total_lots
+                || member.maximum_remaining_lots > origin.maximum_remaining_lots
+                || member.minimum_remaining_lots <= 0
+                || member.minimum_remaining_lots > member.maximum_remaining_lots
+                || member.maximum_remaining_lots > member.total_lots
+                || member.ahead_lots.validate().is_err()
+                || member.ahead_lots.lower < 0.0
+                || member.ahead_lots.upper > origin.ahead_lots.upper
+                || member.minimum_resting_age_ns < origin.minimum_resting_age_ns
+                || member.minimum_resting_age_ns > member.maximum_resting_age_ns
+            {
+                return Err("joint resting subset descriptor escapes its source domain".into());
+            }
+            mask |= 1usize << index;
+            previous_index = Some(index);
+        }
+        let mut minimum_delta = 0i64;
+        let mut maximum_delta = 0i64;
+        let mut remaining_maximum = 0u64;
+        for (index, origin) in orders.iter().enumerate() {
+            let selected = self.members.iter().find(|member| member.source_order_index as usize == index);
+            // The source inventory already includes fills before this cut.
+            // Only later fills can move its successor inventory.
+            let maximum_fill = selected.map_or(origin.maximum_remaining_lots, |member|
+                origin.maximum_remaining_lots - member.minimum_remaining_lots);
+            let (minimum, maximum) = if origin.side > 0 {
+                (0, maximum_fill)
+            } else {
+                (-maximum_fill, 0)
+            };
+            minimum_delta = minimum_delta.checked_add(minimum).ok_or("joint resting inventory overflow")?;
+            maximum_delta = maximum_delta.checked_add(maximum).ok_or("joint resting inventory overflow")?;
+            if let Some(member) = selected {
+                remaining_maximum = remaining_maximum.saturating_add(member.maximum_remaining_lots as u64);
+            }
+        }
+        let minimum_inventory = source_inventory.checked_add(minimum_delta)
+            .ok_or("joint resting inventory overflow")?;
+        let maximum_inventory = source_inventory.checked_add(maximum_delta)
+            .ok_or("joint resting inventory overflow")?;
+        if self.inventory_lots < minimum_inventory || self.inventory_lots > maximum_inventory
+            || self.inventory_lots.unsigned_abs().saturating_add(remaining_maximum)
+                > u64::from(maximum_gross_lots)
+        {
+            return Err("joint resting subset inventory escapes its reachable exposure domain".into());
+        }
+        if mask == 0 && self.residual != ValueVector::zero() {
+            return Err("empty joint resting successor must have zero residual".into());
+        }
+        self.residual.validate()?;
         Ok(())
     }
 }
@@ -457,11 +467,6 @@ pub struct LocalContinuation {
 }
 
 impl LocalContinuation {
-    pub(super) fn covers_order_portfolio(&self, lots: u64, has_other_orders: bool) -> bool {
-        !has_other_orders && (lots == 0 || u32::try_from(lots)
-            .is_ok_and(|n| self.scored_order_lots.binary_search(&n).is_ok()))
-    }
-
     /// Scheduling comparison. Publication validation still binds the full
     /// evidence, including its source, validity and committed WAL watermark.
     pub fn matches_solve_inputs(&self, fresh: &Self) -> bool {

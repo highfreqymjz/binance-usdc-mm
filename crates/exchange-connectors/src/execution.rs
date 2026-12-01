@@ -746,6 +746,9 @@ impl AsyncDispatch {
     pub(crate) fn is_cancel(&self) -> bool {
         self.cancel
     }
+    pub(crate) fn command_id(&self) -> u64 {
+        self.id
+    }
     /// Whether the write, still unsent, may go on `state` at `now_ns`: the
     /// checks of its admission (`State::attempt_still_admissible`) and a
     /// request that completes before its intent and health deadlines.

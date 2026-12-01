@@ -92,6 +92,7 @@ fn emit_decision_notes(runlog: &crate::runlog::RunLog, session: &mut Session) {
                     "horizon_seconds": record.decision.horizon_seconds,
                     "review_ns": record.review_ns,
                     "prepared_commands": record.plan.commands.len(),
+                    "prepared_command_ids": record.plan.commands.iter().map(|command| command.id).collect::<Vec<_>>(),
                     "certificate": record.certificate,
                 });
                 runlog.emit(
@@ -1233,7 +1234,9 @@ pub(crate) fn run_stoppable(
         )?;
         config.binding.check_state(&state)?;
     }
-    if config.stop_file.exists() {
+    // The watchdog checks for a stale stop file before waiting for its
+    // lease. A stop arriving during its takeover is a live shutdown request.
+    if config.stop_file.exists() && !(execution.emergency_only && claimed.is_some()) {
         return Err("remove existing stop file before starting service".into());
     }
     let storage_monitor = config
@@ -1459,14 +1462,16 @@ pub(crate) fn run_stoppable(
         wall() / 1_000_000,
         execution.server_uncertainty_ms,
     )?;
-    // A stop requested during startup (SIGTERM/SIGINT through
-    // `stop_requested`) is taken at every remaining startup step, not only
+    // A stop file or signal received during startup is taken at every
+    // remaining startup step, not only
     // once the service loop runs: from the first step that sees it no venue
     // link is built, no startup request sent and no stream connected, and
     // the loop goes straight to the controlled stop (`shutdown_requested`,
     // `Stopped`). WAL replay above is not interrupted; the flag is read
     // right after it.
-    let startup_stop = || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst));
+    let startup_stop = || {
+        stop_requested.is_some_and(|s| s.load(Ordering::SeqCst)) || config.stop_file.exists()
+    };
     let mut startup_interrupted = startup_stop();
     let mut driver = (!startup_interrupted)
         .then(|| {

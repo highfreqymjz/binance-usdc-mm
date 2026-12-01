@@ -7081,6 +7081,11 @@ impl State {
                 if self.model_fault.is_some() {
                     return Err("model installation while a model fault is latched".into());
                 }
+                if let Some(expected) = &self.replacement_market
+                    && !expected.covers(&model.market)?
+                {
+                    return Err("model installation does not match the recorded replacement market".into());
+                }
                 if memory_cut.is_some_and(|cut| cut > self.sequence) {
                     return Err("model installation cut is ahead of the Core state".into());
                 }

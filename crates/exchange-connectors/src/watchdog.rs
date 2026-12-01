@@ -414,6 +414,10 @@ fn run_until(
     {
         return Err("watchdog requires bounded independent emergency storage".into());
     }
+    let emergency_stop_file = emergency_wal.with_extension("stop");
+    if emergency_stop_file.try_exists().map_err(|e| format!("inspect emergency stop file: {e}"))? {
+        return Err("remove existing stop file before starting service".into());
+    }
     let credentials = crate::auth::Credentials::from_env(config.binding.venue)?;
     let primary_execution = &config.execution;
     if primary_execution.emergency_only {
@@ -491,6 +495,7 @@ fn run_until(
     let term = loop {
         if duration.is_some_and(|d| started.elapsed() >= d)
             || stop.load(std::sync::atomic::Ordering::SeqCst)
+            || emergency_stop_file.exists()
         {
             return Ok(Outcome {
                 source_torn_tail: None,
@@ -606,7 +611,7 @@ fn run_until(
         drop(engine);
         torn_tail
     };
-    config.stop_file = emergency_wal.with_extension("stop");
+    config.stop_file = emergency_stop_file;
     config.core_wal = emergency_wal;
     config.control_socket = None;
     let remaining = duration.map(|d| d.saturating_sub(started.elapsed()));

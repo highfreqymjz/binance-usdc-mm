@@ -630,7 +630,11 @@ impl Driver {
                 // handoff point. Report revocation only if this thread won it.
                 let revoked = task.cancel_unsent();
                 if revoked {
-                    eprintln!("unsent write revoked on recheck: {reason}");
+                    use crate::runlog::{Category, Event, Reason};
+                    self.runlog.emit(Event::new(Category::Command, Reason::CommandRevokedAfterAttempt)
+                        .command(task.command_id())
+                        .state_sequence(engine.state().sequence)
+                        .detail(&reason));
                 }
                 Ok(revoked)
             }
@@ -1678,10 +1682,18 @@ impl Driver {
                 engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: at_ns })?;
                 Ok(crate::session::Step::Progress)
             }
-            // A prepared quote the fee gate no longer admits is withdrawn,
-            // never sent.
             mm_core::engine::Work::Withdraw { command_id } => {
-                engine.withdraw_unsent(command_id, now)?;
+                use crate::runlog::{Category, Event, Reason};
+                let sequence = engine.withdraw_unsent(command_id, now)?;
+                let state = engine.state();
+                let reason = state.commands.get(&command_id)
+                    .and_then(|intent| intent.resolved_evidence.as_deref())
+                    .unwrap_or("unknown");
+                self.runlog.emit(Event::new(Category::Command, Reason::CommandWithdrawnBeforeAttempt)
+                    .command(command_id)
+                    .wal_seq(sequence)
+                    .state_sequence(state.sequence)
+                    .detail(reason));
                 Ok(crate::session::Step::Progress)
             }
             mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {

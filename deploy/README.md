@@ -23,7 +23,7 @@ Live Execution 使用 `mm-real@` 单元模板、独立启动授权和对应的 `
 在构建机使用统一入口。SSH 用户需要具备目标安装目录的写权限。下列变量分别指定目标主机、持久构建输出目录和已安装的精确 Rust 版本。
 
 ```sh
-bash deploy/bin/mm-deploy.sh "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_VERSION"
+bash deploy/bin/mm-deploy.sh deploy "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_VERSION"
 ```
 
 脚本从目标机读取当前发布清单，核验摘要后比较源码提交。工作树须干净。仅文档变化时，构建、上传和安装均跳过。有运行文件变化时，默认将验证后的代码包并排安装，当前服务继续使用原版本。交叉编译时，在同一命令后追加下文的目标和 glibc 参数。
@@ -31,6 +31,14 @@ bash deploy/bin/mm-deploy.sh "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_V
 若本次安装需要同时激活，先完成旧发送者隔离、未决命令核账并停止相关服务，然后将 `--switch` 放在输出目录与 `--toolchain` 之间。安装器复核服务状态及单元 cgroup 的残留进程。停止超时时，从 journal 的 shutdown 阶段记录定位主循环、行情 worker、Core 提交或检查点处理，再核清实际进程和状态目录归属。安装器切换当前发布并执行 daemon-reload。Real 实例启动前须取得绑定该发布和配置的启动许可。若已经并排安装，直接通过安装器切换到已核验的版本目录即可。
 
 代码包不携带模型。模型就绪由实时 Learner 发布的版本及 Trader 对当前域的核验确定。
+
+同一个入口可查询目标机当前发布及该实例的 Trader、Learner、Watchdog 状态。状态查询输出服务 cgroup、累计 CPU 时间、当前及峰值内存，以及主进程当前和峰值 RSS（字节）。主进程不存在或不可读时显示 unavailable。经营窗口的 CPU 使用量取同一启动时间的起止读数之差。完成交接、Watchdog 核验及 Real 启动授权后，`start` 交由现有 Real systemd 单元检查授权并拉起 Learner。`stop` 调用该单元原有的撤单、核账和退出流程，独立 Watchdog 继续按自身权限运行。
+
+```sh
+bash deploy/bin/mm-deploy.sh status "$TARGET_HOST" "$INSTANCE"
+bash deploy/bin/mm-deploy.sh start "$TARGET_HOST" "$INSTANCE"
+bash deploy/bin/mm-deploy.sh stop "$TARGET_HOST" "$INSTANCE"
+```
 
 目标机可运行发布包内的 `mm-preflight.sh --required-free-gb N` 核对时钟、磁盘余量、文件描述符、运行时启动及服务用户写入状态目录的能力。`N` 为按检查点写入和消费者积压测量确定的可用空间预算，单位 GiB。持续吞吐、提交延迟和积压在目标机的连续运行窗口测量。
 

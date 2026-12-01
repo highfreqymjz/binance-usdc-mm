@@ -167,21 +167,55 @@ pub struct TerminalCommandReview<'a, 'model> {
     pub branches: &'a [TerminalCommandPublicBranch],
 }
 
+// Each surviving order retains at least one lot. A removed order has filled
+// its remaining quantity unless the command outcome specifies its fill.
+fn resting_successor_inventory(
+    inventory: i64,
+    orders: &[(usize, &KernelOrder)],
+    remaining: &[(i64, i64)],
+    mask: usize,
+    command_fill: Option<(usize, i64)>,
+) -> Result<std::ops::RangeInclusive<i64>> {
+    let mut bounds = (inventory, inventory);
+    for (index, ((_, order), &(minimum, maximum))) in orders.iter().zip(remaining).enumerate() {
+        let (low, high) = if let Some((_, filled)) = command_fill.filter(|(target, _)| *target == index) {
+            (filled, filled)
+        } else if mask & (1usize << index) != 0 {
+            (order.remaining_lots - maximum, order.remaining_lots - minimum.max(1))
+        } else {
+            (order.remaining_lots, order.remaining_lots)
+        };
+        let delta = if order.side > 0 { (low, high) } else { (-high, -low) };
+        bounds.0 = bounds.0.checked_add(delta.0).ok_or("resting successor inventory overflow")?;
+        bounds.1 = bounds.1.checked_add(delta.1).ok_or("resting successor inventory overflow")?;
+    }
+    Ok(bounds.0..=bounds.1)
+}
+
+fn source_resting_age(order: &KernelOrder) -> Option<u64> {
+    match order.resting_age {
+        RestingAge::Entry => Some(0),
+        RestingAge::Confirmed(age) => Some(age),
+        RestingAge::Unknown => None,
+    }
+}
+
 fn command_joint_resting_value(
     continuation: &super::snapshot::LocalContinuation,
     input: &KernelInput<'_>,
-    fills: &[Fill],
-    target_key: &OrderKey,
+    target: &KernelOrder,
     target_fill_lots: i64,
-    target_survivor: Option<&KernelOrder>,
+    target_survives: bool,
     source_age_ns: std::ops::RangeInclusive<u64>,
     work: &mut dyn SolverWork,
 ) -> Result<ValueVector> {
-    reserve_solver_items::<(usize, &KernelOrder)>(work, input.orders.len())?;
+    let order_count = input.orders.len().checked_add(1).ok_or("command portfolio size overflow")?;
+    reserve_solver_items::<(usize, &KernelOrder)>(work, order_count)?;
     let mut ordered = Vec::new();
-    ordered.try_reserve_exact(input.orders.len())
+    ordered.try_reserve_exact(order_count)
         .map_err(|_| "command portfolio order allocation failed")?;
-    ordered.extend(input.orders.iter().enumerate());
+    ordered.extend(input.orders.iter().enumerate().filter(|(_, order)| order.key.id != target.key.id));
+    ordered.push((input.orders.len(), target));
     ordered.sort_by_key(|(_, order)| (
         order.side, order.price_ticks, order.total_lots, order.remaining_lots,
         order.ahead_lots.lower.to_bits(), order.ahead_lots.upper.to_bits(),
@@ -203,8 +237,16 @@ fn command_joint_resting_value(
     }) {
         return Err("Unknown: command source portfolio contains indistinguishable orders".into());
     }
-    let target_index = ordered.iter().position(|(_, order)| order.key == *target_key)
+    let target_index = ordered.iter().position(|(_, order)| order.key == target.key)
         .ok_or("Unknown: command target is outside the source portfolio")?;
+    let ages_at_review = |order: &KernelOrder| match order.resting_age {
+        RestingAge::Entry => Some((0, *source_age_ns.end())),
+        RestingAge::Confirmed(age) => Some((
+            age.checked_add(*source_age_ns.start())?,
+            age.checked_add(*source_age_ns.end())?,
+        )),
+        RestingAge::Unknown => None,
+    };
     let portfolio_match_work = continuation.joint_resting_portfolios.len()
         .checked_mul(ordered.len())
         .ok_or("command portfolio match work overflow")?;
@@ -215,70 +257,40 @@ fn command_joint_resting_value(
             && portfolio.orders.len() == ordered.len()
             && ordered.iter().enumerate().all(|(index, (_, order))| {
                 let descriptor = &portfolio.orders[index];
-                let age = match order.resting_age {
-                    RestingAge::Entry => Some(0),
-                    RestingAge::Confirmed(age) => Some(age),
-                    RestingAge::Unknown => None,
-                };
-                let ages = age.and_then(|age| Some((
-                    age.checked_add(*source_age_ns.start())?,
-                    age.checked_add(*source_age_ns.end())?,
-                )));
                 descriptor.side == order.side && descriptor.price_ticks == order.price_ticks
                     && descriptor.total_lots == order.total_lots
                     && descriptor.minimum_remaining_lots <= order.remaining_lots
                     && descriptor.maximum_remaining_lots >= order.remaining_lots
                     && descriptor.ahead_lots.lower <= order.ahead_lots.lower
                     && descriptor.ahead_lots.upper >= order.ahead_lots.upper
-                    && ages.is_some_and(|(youngest, oldest)| descriptor.minimum_resting_age_ns <= youngest
-                        && descriptor.maximum_resting_age_ns >= oldest)
+                    && source_resting_age(order).is_some_and(|age| {
+                        (descriptor.minimum_resting_age_ns..=descriptor.maximum_resting_age_ns).contains(&age)
+                    })
             })
     });
-    let portfolio = portfolios.next().ok_or("Unknown: command lacks an exact joint resting portfolio")?;
-    if portfolios.next().is_some() {
-        return Err("Unknown: command joint resting portfolio match is ambiguous".into());
-    }
-
     let mut possible_masks = Vec::new();
     possible_masks.try_reserve_exact(mask_capacity)
         .map_err(|_| "command successor mask allocation failed")?;
     possible_masks.push(0usize);
-    let mut inventory_fill = (0i64, 0i64);
     reserve_solver_items::<(i64, i64)>(work, ordered.len())?;
     work.charge(ordered.len())?;
     let mut survivor_remaining = Vec::new();
     survivor_remaining.try_reserve_exact(ordered.len())
         .map_err(|_| "command successor quantity allocation failed")?;
-    for (index, (input_index, order)) in ordered.iter().enumerate() {
-        let (minimum_fill, maximum_fill, minimum_remaining, maximum_remaining) = if index == target_index {
-            let remaining = target_survivor.map_or(0, |survivor| survivor.remaining_lots);
-            let expected_remaining = order.remaining_lots.checked_sub(target_fill_lots)
-                .ok_or("Unknown: command target fill exceeds its source quantity")?;
-            if remaining != expected_remaining {
-                return Err("Unknown: command target successor quantity differs from its source fill".into());
+    for (index, (_, order)) in ordered.iter().enumerate() {
+        let (minimum_remaining, maximum_remaining) = if index == target_index {
+            if !(0..=order.remaining_lots).contains(&target_fill_lots)
+                || target_survives && target_fill_lots == order.remaining_lots
+            {
+                return Err("Unknown: command target fill is incompatible with its successor".into());
             }
-            (target_fill_lots, target_fill_lots, remaining, remaining)
+            let remaining = if target_survives { order.remaining_lots - target_fill_lots } else { 0 };
+            (remaining, remaining)
         } else {
-            let observed = fills.iter().find(|fill| fill.order == *input_index);
-            let minimum = observed.map_or(0, |fill| fill.lots.lower.floor().max(0.0) as i64)
-                .min(order.remaining_lots);
-            // Private concurrent fills are only jointly bounded, so any one
-            // source order may supply the remaining supported quantity.
-            let maximum = order.remaining_lots;
-            (minimum, maximum, order.remaining_lots - maximum, order.remaining_lots - minimum)
+            // The common public review does not identify private concurrent fills.
+            (0, order.remaining_lots)
         };
-        if minimum_fill < 0 || maximum_fill < minimum_fill || maximum_fill > order.remaining_lots {
-            return Err("Unknown: command fill support cannot be mapped to source orders".into());
-        }
-        let signed_minimum = minimum_fill.checked_mul(i64::from(order.side))
-            .ok_or("Unknown: command minimum inventory overflow")?;
-        let signed_maximum = maximum_fill.checked_mul(i64::from(order.side))
-            .ok_or("Unknown: command maximum inventory overflow")?;
-        inventory_fill.0 = inventory_fill.0.checked_add(signed_minimum.min(signed_maximum))
-            .ok_or("Unknown: command minimum inventory overflow")?;
-        inventory_fill.1 = inventory_fill.1.checked_add(signed_minimum.max(signed_maximum))
-            .ok_or("Unknown: command maximum inventory overflow")?;
-        survivor_remaining.push((minimum_remaining.max(0), maximum_remaining.max(0)));
+        survivor_remaining.push((minimum_remaining, maximum_remaining));
 
         reserve_solver_items::<usize>(work, mask_capacity)?;
         work.charge(mask_capacity)?;
@@ -297,69 +309,60 @@ fn command_joint_resting_value(
         next_masks.dedup();
         possible_masks = next_masks;
     }
-    if target_survivor.is_some() && survivor_remaining[target_index].0 == 0 {
-        return Err("Unknown: command target successor quantity is not positive".into());
-    }
-    let inventory_low = input.inventory_lots.checked_add(inventory_fill.0)
-        .ok_or("Unknown: command minimum successor inventory overflow")?;
-    let inventory_high = input.inventory_lots.checked_add(inventory_fill.1)
-        .ok_or("Unknown: command maximum successor inventory overflow")?;
-    work.charge(portfolio.successor_inventory_lots.len())?;
-    let mut reachable_inventory = Vec::new();
-    reachable_inventory.try_reserve_exact(portfolio.successor_inventory_lots.len())
-        .map_err(|_| "command successor inventory allocation failed")?;
-    reachable_inventory.extend(portfolio.successor_inventory_lots.iter().copied()
-        .filter(|inventory| *inventory >= inventory_low && *inventory <= inventory_high));
-    let expected_inventory_count = i128::from(inventory_high) - i128::from(inventory_low) + 1;
-    if expected_inventory_count <= 0
-        || usize::try_from(expected_inventory_count).ok() != Some(reachable_inventory.len())
-        || reachable_inventory.first() != Some(&inventory_low)
-        || reachable_inventory.last() != Some(&inventory_high)
-    {
-        return Err("Unknown: command joint evidence does not cover the complete successor inventory range".into());
-    }
-
     let mut residual = None::<ValueVector>;
-    let subset_search_levels = usize::BITS - portfolio.subsets.len().leading_zeros();
-    let subset_search_work = (subset_search_levels as usize + 1)
-        .checked_mul(ordered.len())
-        .ok_or("command subset search work overflow")?;
-    for mask in &possible_masks {
-        for inventory in &reachable_inventory {
+    let mut joint_portfolio = None;
+    for mask in possible_masks {
+        if mask == 0 {
+            let value = ValueVector::zero();
+            residual = Some(match residual {
+                Some(prior) => prior.hull(&value)?,
+                None => value,
+            });
+            continue;
+        }
+        let portfolio = match joint_portfolio {
+            Some(portfolio) => portfolio,
+            None => {
+                let portfolio = portfolios.next().ok_or("Unknown: command lacks an exact joint resting portfolio")?;
+                if portfolios.next().is_some() {
+                    return Err("Unknown: command joint resting portfolio match is ambiguous".into());
+                }
+                joint_portfolio = Some(portfolio);
+                portfolio
+            }
+        };
+        let subset_search_levels = usize::BITS - portfolio.subsets.len().leading_zeros();
+        let subset_search_work = (subset_search_levels as usize + 1)
+            .checked_mul(ordered.len())
+            .ok_or("command subset search work overflow")?;
+        work.charge(ordered.len())?;
+        for inventory in resting_successor_inventory(
+            input.inventory_lots, &ordered, &survivor_remaining, mask, Some((target_index, target_fill_lots)),
+        )? {
             work.charge(subset_search_work)?;
-            let subset_index = portfolio.subsets.binary_search_by_key(&(*inventory, *mask), |subset| {
-                (subset.inventory_lots, subset.members.iter()
-                    .fold(0usize, |members, member| members | (1usize << member.source_order_index)))
-            }).map_err(|_| "Unknown: command joint evidence lacks a reachable survivor subset")?;
+            let subset_index = portfolio.subsets.binary_search_by_key(
+                &(inventory, mask), super::snapshot::RestingPortfolioSubsetBounds::key,
+            ).map_err(|_| "Unknown: command joint evidence lacks a reachable survivor subset")?;
             let subset = &portfolio.subsets[subset_index];
             work.charge(subset.members.len())?;
             for member in &subset.members {
                 let source_index = member.source_order_index as usize;
                 let descriptor = portfolio.orders.get(source_index)
                     .ok_or("Unknown: command subset member is outside the source portfolio")?;
+                let source_order = ordered.get(source_index)
+                    .ok_or("Unknown: command subset member is outside the current portfolio")?.1;
                 let remaining = survivor_remaining.get(source_index)
                     .ok_or("Unknown: command survivor is outside the source portfolio")?;
-                if remaining.0 == 0 || member.side != descriptor.side || member.price_ticks != descriptor.price_ticks
+                if member.side != descriptor.side || member.price_ticks != descriptor.price_ticks
                     || member.total_lots != descriptor.total_lots
-                    || member.minimum_remaining_lots > remaining.0
+                    || member.minimum_remaining_lots > remaining.0.max(1)
                     || member.maximum_remaining_lots < remaining.1
                     || member.ahead_lots.lower > 0.0
-                    || member.ahead_lots.upper < descriptor.ahead_lots.upper
+                    || member.ahead_lots.upper < source_order.ahead_lots.upper
                 {
                     return Err("Unknown: command joint subset does not cover its survivor quantity".into());
                 }
-                let source_order = ordered.get(source_index)
-                    .ok_or("Unknown: command subset age is outside the source portfolio")?.1;
-                let source_age = match source_order.resting_age {
-                    RestingAge::Entry => Some(0),
-                    RestingAge::Confirmed(age) => Some(age),
-                    RestingAge::Unknown => None,
-                };
-                let successor_ages = source_age.and_then(|age| Some((
-                    age.checked_add(*source_age_ns.start())?,
-                    age.checked_add(*source_age_ns.end())?,
-                )));
-                if !successor_ages.is_some_and(|(youngest, oldest)| {
+                if !ages_at_review(source_order).is_some_and(|(youngest, oldest)| {
                     member.minimum_resting_age_ns <= youngest
                         && member.maximum_resting_age_ns >= oldest
                 }) {
@@ -885,22 +888,21 @@ impl InventoryReview {
                             && portfolio.orders.len() == ordered.len()
                             && ordered.iter().enumerate().all(|(index, (_, order))| {
                                 let descriptor = &portfolio.orders[index];
-                                let ages = age_bounds(order).ok();
                                 descriptor.side == order.side && descriptor.price_ticks == order.price_ticks
                                     && descriptor.total_lots == order.total_lots
                                     && descriptor.minimum_remaining_lots <= order.remaining_lots
                                     && descriptor.maximum_remaining_lots >= order.remaining_lots
                                     && descriptor.ahead_lots.lower <= order.ahead_lots.lower
                                     && descriptor.ahead_lots.upper >= order.ahead_lots.upper
-                                    && ages.is_some_and(|(youngest, oldest)| descriptor.minimum_resting_age_ns <= youngest
-                                        && descriptor.maximum_resting_age_ns >= oldest)
+                                    && source_resting_age(order).is_some_and(|age| {
+                                        (descriptor.minimum_resting_age_ns..=descriptor.maximum_resting_age_ns).contains(&age)
+                                    })
                             })
                     });
                     let portfolio = matching.next().ok_or("Unknown: Keep lacks an exact joint portfolio residual")?;
                     if matching.next().is_some() {
                         return Err("Unknown: Keep joint portfolio match is ambiguous".into());
                     }
-                    let mut signed_fill = (0i64, 0i64);
                     let mask_capacity = 1usize.checked_shl(ordered.len() as u32)
                         .ok_or("Keep successor subset count overflow")?;
                     reserve_solver_items::<usize>(work, mask_capacity)?;
@@ -909,23 +911,21 @@ impl InventoryReview {
                     possible_masks.try_reserve_exact(mask_capacity)
                         .map_err(|_| "Keep successor subset allocation failed")?;
                     possible_masks.push(0usize);
+                    reserve_solver_items::<(i64, i64)>(work, ordered.len())?;
+                    let mut survivor_remaining = Vec::new();
+                    survivor_remaining.try_reserve_exact(ordered.len())
+                        .map_err(|_| "Keep successor quantity allocation failed")?;
+                    work.charge(row.fills.len())?;
+                    let single_price = row.fills.first().is_none_or(|first| row.fills.iter().all(|fill| {
+                        input.orders[fill.order].price_ticks == input.orders[first.order].price_ticks
+                    }));
                     for (source_index, (input_index, order)) in ordered.iter().enumerate() {
                         let fill = row.fills.iter().find(|fill| fill.order == *input_index);
                         let (minimum_fill, maximum_fill) = fill.map_or((0i64, 0i64), |fill| (
-                            fill.lots.lower.floor().max(0.0) as i64,
+                            if single_price { fill.lots.lower.floor().max(0.0) as i64 } else { 0 },
                             fill.lots.upper.ceil().min(order.remaining_lots as f64).max(0.0) as i64,
                         ));
-                        if order.side > 0 {
-                            signed_fill.0 = signed_fill.0.checked_add(minimum_fill)
-                                .ok_or("Keep minimum successor inventory overflow")?;
-                            signed_fill.1 = signed_fill.1.checked_add(maximum_fill)
-                                .ok_or("Keep maximum successor inventory overflow")?;
-                        } else {
-                            signed_fill.0 = signed_fill.0.checked_sub(maximum_fill)
-                                .ok_or("Keep minimum successor inventory overflow")?;
-                            signed_fill.1 = signed_fill.1.checked_sub(minimum_fill)
-                                .ok_or("Keep maximum successor inventory overflow")?;
-                        }
+                        survivor_remaining.push((order.remaining_lots - maximum_fill, order.remaining_lots - minimum_fill));
                         let mut next_masks = Vec::new();
                         reserve_solver_items::<usize>(work, mask_capacity)?;
                         work.charge(mask_capacity)?;
@@ -944,48 +944,33 @@ impl InventoryReview {
                         next_masks.dedup();
                         possible_masks = next_masks;
                     }
-                    let inventory_low = input.inventory_lots.checked_add(signed_fill.0)
-                        .ok_or("Keep minimum successor inventory overflow")?;
-                    let inventory_high = input.inventory_lots.checked_add(signed_fill.1)
-                        .ok_or("Keep maximum successor inventory overflow")?;
-                    work.charge(portfolio.successor_inventory_lots.len())?;
-                    let mut reachable_inventory = Vec::new();
-                    reachable_inventory.try_reserve_exact(portfolio.successor_inventory_lots.len())
-                        .map_err(|_| "Keep successor inventory allocation failed")?;
-                    reachable_inventory.extend(portfolio.successor_inventory_lots.iter()
-                        .copied().filter(|inventory| *inventory >= inventory_low && *inventory <= inventory_high));
-                    if reachable_inventory.is_empty() {
-                        return Err("Unknown: Keep joint residual does not cover every reachable successor".into());
-                    }
                     let mut combined = None::<ValueVector>;
                     let subset_search_levels = usize::BITS - portfolio.subsets.len().leading_zeros();
                     let subset_search_work = (subset_search_levels as usize + 1)
                         .checked_mul(ordered.len())
                         .ok_or("Keep subset search work overflow")?;
-                    for inventory in &reachable_inventory {
-                        for mask in &possible_masks {
+                    for mask in possible_masks {
+                        if mask == 0 {
+                            combined = Some(combined.map_or(Ok(ValueVector::zero()), |value| value.hull(&ValueVector::zero()))?);
+                            continue;
+                        }
+                        work.charge(ordered.len())?;
+                        for inventory in resting_successor_inventory(
+                            input.inventory_lots, &ordered, &survivor_remaining, mask, None,
+                        )? {
                             work.charge(subset_search_work)?;
-                            let subset_index = portfolio.subsets.binary_search_by_key(&(*inventory, *mask), |subset| {
-                                (subset.inventory_lots, subset.members.iter()
-                                    .fold(0usize, |members, member| members | (1usize << member.source_order_index)))
-                            }).map_err(|_| "Unknown: Keep joint residual does not cover every reachable successor")?;
+                            let subset_index = portfolio.subsets.binary_search_by_key(
+                                &(inventory, mask), super::snapshot::RestingPortfolioSubsetBounds::key,
+                            ).map_err(|_| "Unknown: Keep joint residual does not cover every reachable successor")?;
                             let subset = &portfolio.subsets[subset_index];
                             work.charge(subset.members.len())?;
                             for member in &subset.members {
                                 let source_index = member.source_order_index as usize;
-                                let (input_index, order) = ordered.get(source_index)
+                                let (_, order) = ordered.get(source_index)
                                     .ok_or("Unknown: Keep successor member is outside its source portfolio")?;
-                                let fill = row.fills.iter().find(|fill| fill.order == *input_index);
-                                let (minimum_fill, maximum_fill) = fill.map_or((0i64, 0i64), |fill| (
-                                    fill.lots.lower.floor().max(0.0) as i64,
-                                    fill.lots.upper.ceil().min(order.remaining_lots as f64).max(0.0) as i64,
-                                ));
-                                let minimum_remaining = order.remaining_lots.checked_sub(maximum_fill)
-                                    .ok_or("Keep successor remaining quantity underflow")?;
-                                let maximum_remaining = order.remaining_lots.checked_sub(minimum_fill)
-                                    .ok_or("Keep successor remaining quantity underflow")?;
+                                let (minimum_remaining, maximum_remaining) = survivor_remaining[source_index];
                                 let (minimum_age, maximum_age) = age_bounds(order)?;
-                                if member.minimum_remaining_lots > minimum_remaining
+                                if member.minimum_remaining_lots > minimum_remaining.max(1)
                                     || member.maximum_remaining_lots < maximum_remaining
                                     || member.minimum_resting_age_ns > minimum_age
                                     || member.maximum_resting_age_ns < maximum_age
@@ -1321,7 +1306,8 @@ pub(super) fn command_inventory_state(
     if continuation.clearance_scopes.binary_search(&scope).is_err()
         || other_orders.iter().any(|order| !continuation.covers_order_price(order))
         || gross_lots > u64::from(continuation.maximum_gross_lots)
-        || !continuation.covers_order_portfolio(gross_lots - input.inventory_lots.unsigned_abs(), other_fee_lots != 0) {
+        || (other_orders.is_empty() && continuation.scored_order_lots.binary_search(&scope.portfolio_lots).is_err())
+    {
         return Err("Unknown: command review outside the certified gross domain".into());
     }
     if let Some(produce) = terminal_paths {
@@ -1520,10 +1506,7 @@ pub(super) fn command_inventory_state(
             };
             let (minimum, maximum, price, continuation_value) = match effect {
                 CommandEffect::Applied => {
-                    // A confirmed Cancel has removed the referenced generation.
-                    // Its later execution mass is zero. Any fill ordered before
-                    // the cancellation is represented by the separate settled
-                    // fill outcomes, so no residual-order continuation applies.
+                    // This cell is reserved for a confirmed terminal Cancel.
                     (0, 0, all_prices, ValueVector::zero())
                 }
                 CommandEffect::Rejected => {
@@ -1579,15 +1562,9 @@ pub(super) fn command_inventory_state(
                     let continuation_value = if fill.shape.terminal {
                         ValueVector::zero()
                     } else if !other_orders.is_empty() {
-                        if fill.shape.amended_generation {
-                            return Err("Unknown: amended successor generation is outside the joint source portfolio".into());
-                        }
-                        let mut residual_order = fill_order.clone();
-                        residual_order.remaining_lots = residual_order.remaining_lots
-                            .checked_sub(fill.shape.lots).ok_or("settled reference fill exceeds order quantity")?;
                         command_joint_resting_value(
-                            continuation, input, &row.fills, &order.key, fill.shape.lots,
-                            Some(&residual_order), key.start_ns..=key.end_ns, work,
+                            continuation, input, fill_order, fill.shape.lots, true,
+                            key.start_ns..=key.end_ns, work,
                         )?
                     } else {
                         let mut residual = fill_order.clone();
@@ -1701,22 +1678,20 @@ pub(super) fn command_inventory_state(
                 CommandEffect::SettledFill(fill) => fill.shape.terminal,
                 _ => false,
             };
-            let residual = match (target_removed, other_orders.as_slice()) {
-                (true, [order]) => continuation.resting_residual_after_review(
-                    order, 0, order.remaining_lots, remaining, key.start_ns..=key.end_ns,
-                )?,
-                (true, [_, _, ..]) => {
-                    if matches!(&effect, CommandEffect::OldGenerationTerminated)
-                        || matches!(&effect, CommandEffect::SettledFill(fill) if fill.shape.amended_generation)
-                    {
-                        return Err("Unknown: amended successor generation is outside the joint source portfolio".into());
-                    }
-                    command_joint_resting_value(
-                        continuation, input, &row.fills, &order.key, minimum, None,
-                        key.start_ns..=key.end_ns, work,
-                    )?
-                },
-                _ => continuation_value,
+            let residual = if target_removed && !other_orders.is_empty() {
+                // The survivor still comes from a concurrent state. Match its
+                // post-review queue and inventory in that state's portfolio.
+                let target = match &effect {
+                    CommandEffect::SettledFill(fill) if fill.shape.amended_generation =>
+                        requested.ok_or("settled amendment lacks a requested order")?,
+                    _ => order,
+                };
+                command_joint_resting_value(
+                    continuation, input, target, minimum, false,
+                    key.start_ns..=key.end_ns, work,
+                )?
+            } else {
+                continuation_value
             };
             let reward = ValueVector {
                 maker_notional, profit, running_risk,

@@ -4,7 +4,8 @@
 usage: mm-report.py RUN_DIR [--out DIR] [--pack]
 
 Reads (never writes) RUN_DIR: config.json, runlog/, both alerts files, report.json,
-the WAL files' sizes. Writes DIR/summary.md and DIR/summary.json
+the WAL files' sizes, and the Learner status files named by the run configuration.
+Writes DIR/summary.md and DIR/summary.json
 (DIR defaults to ./mm-report-<run>-<UTC time>).
 Connection, book and latency diagnostics are drawn from the retained runlog.
 With --pack it writes DIR.tar.gz holding
@@ -126,6 +127,76 @@ def ingress_batch_summary(events):
     }
 
 
+def command_dispatch_summary(events):
+    dispatches = 0
+    started = 0
+    acks = 0
+    prepared = 0
+    withdrawals = collections.Counter()
+    revocations = collections.Counter()
+    for event in events:
+        reason = event.get("reason")
+        if reason == "command_dispatch_finished":
+            values = event.get("values") or {}
+            dispatches += 1
+            started += int(values.get("transport_started") == 1)
+            acks += int(values.get("exchange_ack") == 1)
+        elif reason == "decision_taken":
+            prepared += (event.get("diagnostic") or {}).get("prepared_commands", 0)
+        elif reason == "command_withdrawn_before_attempt":
+            withdrawals[event.get("detail") or "unknown"] += 1
+        elif reason == "command_revoked_after_attempt":
+            revocations[event.get("detail") or "unknown"] += 1
+    return {
+        "dispatches_observed": dispatches,
+        "prepared_by_decisions": prepared,
+        "transport_started": started,
+        "exchange_ack": acks,
+        "withdrawn_before_attempt_by_reason": dict(withdrawals),
+        "revoked_after_attempt_by_reason": dict(revocations),
+    }
+
+
+def learning_summary(run, config):
+    committed = read_json(os.path.join(run, "core-committed.json"), {}) or {}
+    lifecycle = read_json(os.path.join(run, "model_lifecycle.json"), {}) or {}
+    control_dir = (config.get("model_lifecycle") or {}).get("learner_directory")
+    public_dir = (config.get("public_learning") or {}).get("directory")
+    control = read_json(os.path.join(control_dir, "control-learner.json")) if control_dir else None
+    public = read_json(os.path.join(public_dir, "public-learner.json")) if public_dir else None
+    head = committed.get("sequence")
+    operating_samples = lifecycle.get("operating_continuation_samples")
+    applicable_samples = lifecycle.get("applicable_continuation_samples")
+
+    def worker(status, fields):
+        if not isinstance(status, dict):
+            return None
+        sequence = status.get("wal_sequence")
+        result = {field: status.get(field) for field in fields}
+        result["wal_sequence"] = sequence
+        result["backlog_records"] = head - sequence if (
+            isinstance(head, int) and isinstance(sequence, int) and head >= sequence
+        ) else None
+        return result
+
+    return {
+        "trader_committed_wal_sequence": head,
+        "control": worker(control, ("joint_fill_labels", "pending_fill_labels", "published_fill_cells",
+                                   "published_model", "published_snapshot", "last_inventory_solve_ns",
+                                   "exit_evidence", "last_refusal")),
+        "public": worker(public, ("collected_records", "parameter_publications", "fit_running", "last_refusal")),
+        "trader": {field: lifecycle.get(field) for field in (
+            "published_model_sha256", "published_control_sha256", "model_sha256", "control_sha256",
+            "installs", "control_installs", "publication_lag_records", "last_control_cut_to_install_ns",
+            "operating_continuation_samples", "applicable_continuation_samples",
+        )},
+        "sampled_continuation_availability": applicable_samples / operating_samples if (
+            isinstance(operating_samples, int) and isinstance(applicable_samples, int)
+            and 0 <= applicable_samples <= operating_samples and operating_samples > 0
+        ) else None,
+    }
+
+
 def runtime_summary(run, status, last_report, events):
     rates = operational_summary(events)
     report = last_report if isinstance(last_report, dict) else {}
@@ -144,6 +215,7 @@ def runtime_summary(run, status, last_report, events):
         "last_decision": status.get("last_decision"),
         "semantic": status.get("semantic"),
         "operational_rates": rates,
+        "command_dispatch": command_dispatch_summary(events),
         "ingress_batch": ingress_batch_summary(events),
         "latency": latency_summary(events),
         "peak_rss_bytes": report.get("peak_rss_bytes"),
@@ -349,6 +421,7 @@ def markdown(s):
                                            lag["records_per_s_max"])]
     runtime = s.get("runtime") or {}
     rates = runtime.get("operational_rates") or {}
+    dispatch = runtime.get("command_dispatch") or {}
     lines += ["", "## 模型与控制快照", "", "| 项 | 值 |", "|---|---|",
               "| model_sha256 / epoch | %s / %s |" % (runtime.get("model_sha256"), runtime.get("model_epoch")),
               "| model_fault | %s |" % runtime.get("model_fault"),
@@ -368,7 +441,13 @@ def markdown(s):
               "| unknown | %s |" % rates.get("unknown", 0),
               "| refusals | %s |" % rates.get("refusals", 0),
               "| ingress batch | %s |" % json.dumps(runtime.get("ingress_batch", {}), ensure_ascii=False),
-              "| Send | %s |" % rates.get("sends", 0),
+              "| 决策产生的 Prepared | %s |" % dispatch.get("prepared_by_decisions"),
+              "| Attempt | %s |" % rates.get("sends", 0),
+              "| 完成观测的传输任务 | %s |" % dispatch.get("dispatches_observed"),
+              "| 已进入传输 | %s |" % dispatch.get("transport_started"),
+              "| 与响应证据匹配的交易所 ACK | %s |" % dispatch.get("exchange_ack"),
+              "| Attempt 前撤回及原因 | %s |" % json.dumps(dispatch.get("withdrawn_before_attempt_by_reason"), ensure_ascii=False),
+              "| Attempt 后撤回及原因 | %s |" % json.dumps(dispatch.get("revoked_after_attempt_by_reason"), ensure_ascii=False),
               "| Fill | %s |" % rates.get("fills", 0),
               "| Peak RSS bytes | %s |" % runtime.get("peak_rss_bytes"),
               "| maximum ingress lag ns | %s |" % runtime.get("maximum_ingress_lag_ns"),
@@ -380,6 +459,8 @@ def markdown(s):
             lines.append("| %s | %s | %s | %s |" % (
                 stage, values.get("records", 0), values.get("p999_ms"), values.get("max_ms")))
         lines.append("分位数是 log2 直方图桶上界。样本不足时不据此宣称 P99.9 达标。")
+    learning = s["learning"]
+    lines += ["", "## 学习和安装状态", "", "```json", json.dumps(learning, ensure_ascii=False, indent=2), "```"]
     w = s["storage"]
     lines += ["", "## 存储", "", "| 项 | 字节 |", "|---|---|"]
     lines += ["| %s | %s |" % (k, "{:,}".format(v)) for k, v in w.items()]
@@ -425,6 +506,7 @@ def main(argv=None):
         "runlog": runlog_summary(runlog_dir, runlog_events),
         "storage": storage(run, config),
         "runtime": runtime_summary(run, status, last_report, runlog_events[1]),
+        "learning": learning_summary(run, config),
         "alerts": {
             "count": len(alerts),
             "unreadable_lines": bad_alerts,

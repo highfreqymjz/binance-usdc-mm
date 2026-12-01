@@ -145,6 +145,9 @@ pub enum Reason {
     GateBlockedRequestCooldown,
     CommandRejected,
     CommandUnknown,
+    CommandWithdrawnBeforeAttempt,
+    CommandRevokedAfterAttempt,
+    CommandDispatchFinished,
     HaltShutdownRequested,
     HaltDriverFailure,
     HaltPrivateConnectionLost,
@@ -378,6 +381,9 @@ const REASON_CODES: &[(Reason, &str)] = &[
     ),
     (Reason::CommandRejected, "command_rejected"),
     (Reason::CommandUnknown, "command_unknown"),
+    (Reason::CommandWithdrawnBeforeAttempt, "command_withdrawn_before_attempt"),
+    (Reason::CommandRevokedAfterAttempt, "command_revoked_after_attempt"),
+    (Reason::CommandDispatchFinished, "command_dispatch_finished"),
     (Reason::HaltShutdownRequested, "halt_shutdown_requested"),
     (Reason::HaltDriverFailure, "halt_driver_failure"),
     (
@@ -1785,13 +1791,24 @@ impl Connections {
     }
 }
 
-/// Logs a dispatched command that ended rejected or unknown.
+/// Logs completed transport outcomes and rejected or unknown commands.
 pub fn note_step(log: &RunLog, step: &crate::session::Step, state: &mm_core::engine::State) {
     use mm_core::engine::CommandStatus as S;
     let crate::session::Step::Sent(outcome) = step else {
         return;
     };
-    let Some(intent) = state.commands.get(&outcome.command_id) else {
+    let intent = state.commands.get(&outcome.command_id);
+    let ack = outcome.response.as_ref().is_some_and(|response| {
+        intent.and_then(|intent| intent.receipt.as_ref()).is_some_and(|receipt| {
+            receipt.outcome.confirms_command() && receipt.evidence == response.evidence_hash
+        })
+    });
+    log.emit(Event::new(Category::Command, Reason::CommandDispatchFinished)
+        .command(outcome.command_id)
+        .state_sequence(state.sequence)
+        .value("transport_started", u8::from(outcome.sent))
+        .value("exchange_ack", u8::from(ack)));
+    let Some(intent) = intent else {
         return;
     };
     let reason = match intent.status {

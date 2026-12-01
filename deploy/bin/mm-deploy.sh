@@ -1,16 +1,76 @@
 #!/usr/bin/env bash
-# Run on the build host. Install as the SSH user; activation requires stopped services.
+# Run on the operator host. Deployment activation requires stopped services.
 set -euo pipefail
-if (( $# < 3 )); then
-  echo 'usage: bash mm-deploy.sh HOST OUT_DIR [--switch] --toolchain VERSION [cross-build options]' >&2
+usage() {
+  echo 'usage: bash mm-deploy.sh deploy HOST OUT_DIR [--switch] --toolchain VERSION [cross-build options]' >&2
+  echo '       bash mm-deploy.sh {start|status|stop} HOST INSTANCE' >&2
   exit 64
-fi
-host=$1
-out=$2
+}
+(( $# >= 2 )) || usage
+operation=$1
+host=$2
 shift 2
 [[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]] || exit 64
+case "$operation" in
+  start|status|stop)
+    (( $# == 1 )) || usage
+    instance=$1
+    [[ $instance =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || usage
+    real="mm-real@$instance.service"
+    learner="mm-learner@$instance.service"
+    watchdog="mm-watchdog@$instance.service"
+    if [[ $operation == status ]]; then
+      exec ssh -o BatchMode=yes "$host" "python3 -I - '$real' '$learner' '$watchdog'" <<'PY_STATUS'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+print(os.readlink("/opt/mm/current"), flush=True)
+properties = (
+    "Id,ActiveState,SubState,MainPID,ExecMainStartTimestampMonotonic,"
+    "Result,ControlGroup,CPUUsageNSec,MemoryCurrent,MemoryPeak"
+)
+output = subprocess.run(
+    ["systemctl", "show", "--property", properties, *sys.argv[1:]],
+    check=True, text=True, stdout=subprocess.PIPE,
+).stdout
+for block in output.strip().split("\n\n"):
+    fields = dict(line.split("=", 1) for line in block.splitlines())
+    rss = peak_rss = "unavailable"
+    pid = fields.get("MainPID", "")
+    if pid.isdecimal() and int(pid) > 0 and fields.get("ControlGroup"):
+        process = Path("/proc") / pid
+        try:
+            groups = (process / "cgroup").read_text().splitlines()
+            if any(group.rsplit(":", 1)[-1] == fields["ControlGroup"] for group in groups):
+                memory = {}
+                for line in (process / "status").read_text().splitlines():
+                    key, _, value = line.partition(":")
+                    if key in ("VmRSS", "VmHWM"):
+                        number, unit = value.split()
+                        if unit == "kB":
+                            memory[key] = int(number) * 1024
+                rss = memory.get("VmRSS", rss)
+                peak_rss = memory.get("VmHWM", peak_rss)
+        except OSError:
+            pass
+    print(block)
+    print(f"MainRSSBytes={rss}\nMainPeakRSSBytes={peak_rss}\n")
+PY_STATUS
+    fi
+    exec ssh -o BatchMode=yes "$host" "sudo -n systemctl '$operation' '$real'"
+    ;;
+  deploy)
+    (( $# >= 2 )) || usage
+    ;;
+  *) usage ;;
+esac
+out=$1
+shift
 activate=
 if [[ $1 == --switch ]]; then activate=--switch; shift; fi
+(( $# > 0 )) || usage
 for arg in "$@"; do
   case $arg in --out|--deployed-commit|--deployed-build-key|-h|--help) echo "invalid build argument: $arg" >&2; exit 64;; esac
 done

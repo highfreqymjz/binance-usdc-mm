@@ -29,6 +29,7 @@ use std::{
 pub(super) mod official_mark;
 
 const SNAPSHOT: &str = "public-state-v12.json.gz";
+const SNAPSHOT_PREFIX: &str = "public-state-v";
 const WINDOW_FORMAT: &str = "public-runs-v4";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v4";
 const STATUS: &str = "public-learner.json";
@@ -845,7 +846,7 @@ impl PublicState {
         time_origin_ns: u64,
         lot: i64,
     ) -> Result<(Self, Recovery)> {
-        let saved = evidence_checkpoint::read_state::<Self>(directory, SNAPSHOT, checkpoint)?;
+        let saved = evidence_checkpoint::read_state::<Self>(directory, SNAPSHOT, checkpoint, SNAPSHOT_PREFIX)?;
         let checkpoint_loaded = saved.is_some();
         let mut current = saved.unwrap_or_default();
         if let Some(gate) = &mut current.gate {
@@ -1071,7 +1072,7 @@ impl PublicState {
         evidence_checkpoint::publish_state(directory, SNAPSHOT, checkpoint, self)?;
         evidence_checkpoint::remove_stale_artifacts(
             directory,
-            "public-state-v",
+            SNAPSHOT_PREFIX,
             ".json.gz",
             SNAPSHOT,
         )?;
@@ -1550,13 +1551,13 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     if recovery.checkpoint_loaded && current.position.is_some() {
         evidence_checkpoint::remove_stale_artifacts(
             directory,
-            "public-state-v",
+            SNAPSHOT_PREFIX,
             ".json.gz",
             SNAPSHOT,
         )?;
         evidence_checkpoint::remove_stale_artifacts(
             directory,
-            "official-mark-v",
+            official_mark::CHECKPOINT_PREFIX,
             ".json.gz",
             official_mark::CHECKPOINT,
         )?;

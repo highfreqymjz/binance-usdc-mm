@@ -8,7 +8,7 @@
 # The worker has no account, credentials or IP network. Killing it, or its
 # memory limit doing so, leaves the Trader running on its installed snapshot
 # until that expires; the Trader keeps the WAL the learner has not
-# acknowledged (retention-v5.json).
+# acknowledged (retention-v12.json).
 #
 # Instance name = run directory under /var/lib/mm, e.g.
 #   mm-learner@<instance>.service reads /var/lib/mm/<instance>

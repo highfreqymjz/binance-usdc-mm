@@ -55,6 +55,7 @@ pub(super) fn read_state<T: serde::de::DeserializeOwned>(
     directory: &Path,
     name: &str,
     binding: &str,
+    version_prefix: &str,
 ) -> Result<Option<T>> {
     let path = directory.join(name);
     let file = match OpenOptions::new()
@@ -63,7 +64,22 @@ pub(super) fn read_state<T: serde::de::DeserializeOwned>(
         .open(&path)
     {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            for entry in fs::read_dir(directory).map_err(|e| format!("{}: {e}", directory.display()))? {
+                let entry = entry.map_err(|e| format!("{}: {e}", directory.display()))?;
+                if entry.file_name().to_str().is_some_and(|name| {
+                    name.strip_prefix(version_prefix)
+                        .and_then(|name| name.strip_suffix(".json.gz"))
+                        .is_some_and(|version| version.parse::<u32>().is_ok())
+                }) {
+                    return Err(format!(
+                        "{} is missing with a versioned checkpoint present at {}; restore the current format before starting",
+                        path.display(), entry.path().display(),
+                    ));
+                }
+            }
+            return Ok(None);
+        }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let meta = file.metadata().map_err(|e| e.to_string())?;

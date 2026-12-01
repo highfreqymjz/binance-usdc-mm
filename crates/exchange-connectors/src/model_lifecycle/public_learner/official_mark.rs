@@ -9,6 +9,7 @@ use mm_core::control::model::MarketLaw;
 const COORDINATES: usize = 5;
 const RESPONSES: usize = 3;
 pub(super) const CHECKPOINT: &str = "official-mark-v3.json.gz";
+pub(super) const CHECKPOINT_PREFIX: &str = "official-mark-v";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -425,8 +426,9 @@ impl Learning {
     }
 
     pub(super) fn restore(directory: &Path, checkpoint: &str, public_cut: Option<CoreWatermark>) -> Result<Self> {
-        let current: Self = evidence_checkpoint::read_state(directory, CHECKPOINT, checkpoint)?.unwrap_or_default();
-        if current.through.as_ref().is_some_and(|cut| public_cut.as_ref().is_some_and(|public|
+        let current: Self = evidence_checkpoint::read_state(directory, CHECKPOINT, checkpoint, CHECKPOINT_PREFIX)?
+            .unwrap_or_default();
+        if public_cut.as_ref().is_some_and(|public| current.through.as_ref().is_none_or(|cut|
             cut.sequence < public.sequence
                 || (cut.sequence == public.sequence && cut.chain_hash != public.chain_hash)))
             || current.through.is_some() != current.bookmark.is_some()
@@ -463,7 +465,7 @@ impl Learning {
         evidence_checkpoint::publish_state(directory, CHECKPOINT, checkpoint, &committed)?;
         evidence_checkpoint::remove_stale_artifacts(
             directory,
-            "official-mark-v",
+            CHECKPOINT_PREFIX,
             ".json.gz",
             CHECKPOINT,
         )?;

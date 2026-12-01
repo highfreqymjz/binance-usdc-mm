@@ -67,7 +67,7 @@ Core（`mm-core`）：`engine.rs` 持有权威账本、订单、命令、模型�
 
 私有成交在 connector 转换为带 managed-order identity 的 `Fact::Fill`，Core 校验事件订单与成交身份一致后写入 Ledger。REST 历史回补只通过已记账成交的 canonical owner 找回 client order id；身份缺失即拒绝恢复，不再扫描订单执行记录推断旧归属。Ledger 的 native trade identity 和 managed-order identity 在当前格式中必须显式出现。
 
-旧逐订单识别结算和起始财富没有当前可用的 Core WAL 迁移器。Core 135 只保留聚合已用额度，无法从旧逐命令收费身份自行证明共同区间起点及交接完整性。现场旧 Core WAL、检查点及 Learner 统计必须先基于权威交易所账务和原始订单事实完成可核验交接，再按现场回收合同清理。当前 Learner 成功认证并持久化当前检查点后会清除同目录中更低编号的旧学习快照；旧格式没有兼容读者。Core 127–135 → 136、Model 24–26 → 27、ControlSnapshot 40–46 → 47 和 Learner v33–v36 的现场交接均为 `NotVerified`。含已退役损失触达概率字段的旧授权须重新审核并按当前格式签发，配置读者会拒绝该旧字段。
+旧逐订单识别结算和起始财富没有当前可用的 Core WAL 迁移器。Core 135 只保留聚合已用额度，无法从旧逐命令收费身份自行证明共同区间起点及交接完整性。现场旧 Core WAL、检查点及 Learner 统计必须先基于权威交易所账务和原始订单事实完成可核验交接，再按现场回收合同清理。同类旧检查点仍在目录中且当前格式缺失时，Learner 拒绝启动并保留原件。公共 Learner 已有消费水位时，Official Mark 检查点必须覆盖该水位。认证当前检查点后，Learner 才清理同目录中的退役学习快照。旧格式没有生产读者。Core 127–135 → 136、Model 24–26 → 27、ControlSnapshot 40–46 → 47 和 Learner v33–v36 的现场交接均为 `NotVerified`。含已退役损失触达概率字段的旧授权须重新审核并按当前格式签发，配置读者会拒绝该旧字段。
 
 控制 Learner 检查点使用 control-learner-v52 绑定，留存确认写入 `retention-v12.json`。检查点保存待处理续值刷新请求、终端和清场轨迹作用域、尝试切面的市场观测基底和原始 Mark atoms、复核终点 Mark 及接收时间、命令竞态证据、带交易所时钟区间和同切面订单后继的命令成交标签、未成熟的在簿成交标签、待成熟 Markout、暴露记录及联合校准充分统计。共享 FIFO 校准使用每笔在簿暴露的冻结结构成交尾概率。普通 resting forecast 在 WAL 重放期间从决策前置状态重建，重建 omission 持久化。发现合同身份不匹配时拒绝启动。公共 Learner 检查点使用 public-market-checkpoint-v23 绑定。
 

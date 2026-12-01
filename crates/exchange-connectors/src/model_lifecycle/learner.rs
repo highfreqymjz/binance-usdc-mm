@@ -38,6 +38,7 @@ use std::{
 };
 
 const CHECKPOINT: &str = "control-learner-v21.json.gz";
+const CHECKPOINT_PREFIX: &str = "control-learner-v";
 const PUBLICATION_FILE: &str = "control-publication.json";
 const STATUS_FILE: &str = "control-learner.json";
 const RETENTION: &str = "retention-v12.json";
@@ -4582,7 +4583,8 @@ struct LearnerState {
 
 impl LearnerState {
     fn restore(directory: &Path, contract: &str) -> Result<Self> {
-        let mut current: Self = evidence_checkpoint::read_state(directory, CHECKPOINT, contract)?.unwrap_or_default();
+        let mut current: Self = evidence_checkpoint::read_state(directory, CHECKPOINT, contract, CHECKPOINT_PREFIX)?
+            .unwrap_or_default();
         if let Some(request) = &current.continuation_refresh {
             request.through.validate()?;
             let (sequence, hash, state) = current.position.as_ref()
@@ -4621,7 +4623,7 @@ impl LearnerState {
         evidence_checkpoint::publish_state(directory, CHECKPOINT, contract, self)?;
         evidence_checkpoint::remove_stale_artifacts(
             directory,
-            "control-learner-v",
+            CHECKPOINT_PREFIX,
             ".json.gz",
             CHECKPOINT,
         )?;
@@ -5283,6 +5285,8 @@ struct Status<'a> {
     funding_forecasts_evicted_before_label: u64,
     latest_funding_forecast_pair: Option<&'a FundingForecastPair>,
     inventory_exits: &'a InventoryExitStatistics,
+    exit_evidence: exit_value::ExitEvidenceStatus,
+    last_inventory_solve_ns: Option<u64>,
     inventory_renewal_residual: Option<&'a RenewalResidualObservation>,
     inventory_replacement: Option<&'a InventoryReplacementObservation>,
     latest_zero_time_observation: Option<&'a ZeroTimeObservation>,
@@ -5379,7 +5383,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     if current.position.is_some() {
         evidence_checkpoint::remove_stale_artifacts(
             directory,
-            "control-learner-v",
+            CHECKPOINT_PREFIX,
             ".json.gz",
             CHECKPOINT,
         )?;
@@ -5436,6 +5440,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     let mut command_review_mark_observations = Vec::new();
     let mut renewal_residual: Option<RenewalResidualObservation> = None;
     let mut inventory_replacement: Option<InventoryReplacementObservation> = None;
+    let mut last_inventory_solve_ns = None;
     loop {
         let authorization = config.core.mandate.operating.as_ref();
         let cut = CoreWatermark::read(config)?;
@@ -5457,6 +5462,15 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             }
         }
         let replay_state = current.position.as_ref().map(|(_, _, state)| state.as_ref());
+        let replacement = replay_state.and_then(|state| state.replacement_market.as_ref());
+        let matches_replacement = |market: &MarketLaw| {
+            replacement.is_none_or(|expected| expected.covers(market).unwrap_or(false))
+        };
+        if model.as_ref().is_some_and(|(model, _)| !matches_replacement(&model.market)) {
+            model = None;
+            pending_memory_cut = None;
+            execution_evaluated_cut = None;
+        }
         let expires_ns = config.core.mandate.expires_ns;
         if model.is_none()
             && let Some(state) = replay_state
@@ -5486,9 +5500,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     && state.market.as_ref().is_some_and(|market| market.degraded.is_none())
                     && pending.market.shares_memory_basis(&installed.market)
                     && pending.covers_model_evidence(installed),
-                None => state.replacement_market.as_ref().is_some_and(|expected| {
-                    expected.covers(&pending.market).unwrap_or(false)
-                }),
+                None => replacement.is_some() && matches_replacement(&pending.market),
             }
         {
             if checkpointed_release {
@@ -5512,8 +5524,12 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             super::public_learner::Committed::read(config, public, replay_state, cut).ok()
         });
         let candidate = public_release.as_ref().and_then(|release| release.incumbent()).filter(|candidate| {
+            if replacement.is_some() && !matches_replacement(&market_law(candidate, public.imbalance_levels)) {
+                return false;
+            }
             let incumbent = model.as_ref().map(|(model, _)| model)
-                .or_else(|| last_publication.as_ref().map(|release| &release.model));
+                .or_else(|| last_publication.as_ref().map(|release| &release.model)
+                    .filter(|model| matches_replacement(&model.market)));
             incumbent.is_none_or(|model| {
                 let trained = &model.market.trained_through;
                 candidate.trained_through.sequence > trained.sequence
@@ -5608,9 +5624,7 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
             && state.model_fault.is_none()
             && state.clock_ns < pending.expires_ns
             && (pending.market.memory_initialization_bound.is_none() || pending_memory_cut.is_some()
-                || state.replacement_market.as_ref().is_some_and(|expected| {
-                    expected.covers(&pending.market).unwrap_or(false)
-                }))
+                || replacement.is_some())
             && cold_start_needs_memory(&pending.market, *sequence, state)
         {
             let through = Watermark { sequence: *sequence, chain_sha256: mm_core::journal::hex(hash) };
@@ -5859,10 +5873,12 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     };
                     let inventory_values = if let Some(_slot) = solve_slot {
                         let mut residual = None;
+                        let started = std::time::Instant::now();
                         let result = super::resource_pressure::with_solver_memory(|| state.solve_inventory_reference(
                             now_ns, m, continuation, &evidence_through, &constraints, authorization.review_seconds,
                             valid_until_ns, solve_started, super::resource_pressure::check_solver_memory, &mut residual, None,
                         ));
+                        last_inventory_solve_ns = Some(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
                         if let Some(result) = residual {
                             let residual = result.as_ref().ok();
                             let weighted_residual_per_second = residual.and_then(|residual| {
@@ -6290,6 +6306,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                 funding_forecasts_evicted_before_label: current.funding_forecast_calibration.skipped_unlabelled,
                 latest_funding_forecast_pair: current.funding_forecast_calibration.latest.as_ref(),
                 inventory_exits: &current.inventory_exits,
+                exit_evidence: current.exit_value.status(),
+                last_inventory_solve_ns,
                 inventory_renewal_residual: renewal_residual.as_ref().filter(|observation| {
                     current.position.as_ref().is_some_and(|(sequence, _, _)| *sequence >= observation.wal_sequence)
                         && model.as_ref().is_some_and(|(_, sha)| sha == &observation.model_sha256)

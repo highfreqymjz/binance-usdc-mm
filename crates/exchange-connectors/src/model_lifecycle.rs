@@ -110,6 +110,9 @@ pub struct Status {
     pub published_control_sha256: Option<String>,
     pub installs: u64,
     pub control_installs: u64,
+    pub last_control_cut_to_install_ns: Option<u64>,
+    pub operating_continuation_samples: u64,
+    pub applicable_continuation_samples: u64,
     pub retired_epochs: u64,
     pub market_recoveries: u64,
     pub refusal: Option<String>,
@@ -265,6 +268,9 @@ impl Lifecycle {
                 published_control_sha256: None,
                 installs: 0,
                 control_installs: 0,
+                last_control_cut_to_install_ns: None,
+                operating_continuation_samples: 0,
+                applicable_continuation_samples: 0,
                 retired_epochs: 0,
                 market_recoveries: 0,
                 refusal: None,
@@ -430,7 +436,20 @@ impl Lifecycle {
         self.finish(engine.state(), &mut notes);
         if now_ns.saturating_sub(self.observed_ns) >= 1_000_000_000 {
             self.observed_ns = now_ns;
-            let bridge = &engine.state().public_trade_bridge;
+            let state = engine.state();
+            let mandate = &state.config.mandate;
+            if mandate.operating.is_some()
+                && state.operating_opening.as_ref().is_some_and(|opening| opening.completed_ns <= now_ns)
+                && mandate.expires_ns.is_some_and(|end| now_ns < end)
+            {
+                self.status.operating_continuation_samples = self.status.operating_continuation_samples.saturating_add(1);
+                if self.status.phase == Phase::Active
+                    && state.applicable_installed_control(now_ns).is_ok()
+                {
+                    self.status.applicable_continuation_samples = self.status.applicable_continuation_samples.saturating_add(1);
+                }
+            }
+            let bridge = &state.public_trade_bridge;
             self.status.bridge_trades = bridge.trades.len();
             self.status.bridge_oldest_age_ns = bridge.trades.front()
                 .map(|(_, trade)| now_ns.saturating_sub(trade.receive_ns));
@@ -554,6 +573,9 @@ impl Lifecycle {
                         Ok(_) => {
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
+                            if let Some((snapshot, _)) = &control {
+                                self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
+                            }
                             self.status.model_sha256 = Some(model_sha256.clone());
                             self.status.control_sha256 = control.as_ref().map(|(_, sha)| sha.clone());
                             self.status.refusal = None;
@@ -644,6 +666,7 @@ impl Lifecycle {
             match engine.install_control(snapshot.clone(), now_ns) {
                 Ok(_) => {
                     self.status.control_installs += 1;
+                    self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
                     self.status.control_sha256 = Some(sha.clone());
                     self.status.refusal = None;
                     self.write_copy(engine.state(), notes, format!("control-{sha}.json"),
