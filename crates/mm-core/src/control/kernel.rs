@@ -196,12 +196,15 @@ fn resting_successor_inventory(
 /// target generation keeps `target_fill_lots` filled (and rests if it
 /// survives); every other order rests, and only an order on the side this
 /// row's single aggressor reaches, at or inside the touch, may have filled,
-/// and then only when the target did not fill in the same event. Each
+/// and then only when the target did not fill in the same event. A target
+/// whose Cancel is still unconfirmed keeps being served until the cancel law
+/// makes it effective. Each
 /// successor is propagated event by event through the review; the row's
 /// residual is the hull over its successors.
 fn structural_command_residual(
     valuation: &mut super::resting::RestingValuation<'_, '_>, input: &KernelInput<'_>, row: &StepRow,
-    target: &KernelOrder, target_fill_lots: i64, target_survives: bool, work: &mut dyn SolverWork,
+    target: &KernelOrder, target_fill_lots: i64, target_survives: bool, cancel_in_flight: bool,
+    work: &mut dyn SolverWork,
 ) -> Result<ValueVector> {
     if !(0..=target.remaining_lots).contains(&target_fill_lots)
         || (target_survives && target_fill_lots == target.remaining_lots)
@@ -249,8 +252,10 @@ fn structural_command_residual(
         }
         portfolios = next;
     }
+    // An unconfirmed Cancel of the surviving target is in flight since the cut.
+    let cancelled: Vec<_> = (cancel_in_flight && target_survives).then(|| target.key.clone()).into_iter().collect();
     let roots = portfolios.into_iter()
-        .map(|(inventory, orders)| valuation.successor(row, inventory, orders))
+        .map(|(inventory, orders)| valuation.successor(row, inventory, orders, &cancelled))
         .collect::<Result<Vec<_>>>()?;
     hull_values(&valuation.residuals(&roots, work)?)
 }
@@ -792,7 +797,7 @@ impl InventoryReview {
         fee_rounding_scale: u8, lattice: &std::ops::RangeInclusive<i64>,
         disposal: ValueVector, constraints: &super::reward::OperatingConstraints,
         values: Option<&super::inventory::InventoryValues>, contract: &crate::contracts::Contract,
-        work: &mut dyn SolverWork,
+        levels: Option<&super::resting::DisplayedLevels>, work: &mut dyn SolverWork,
     ) -> Result<InventoryState> {
         self.require_source(input, continuation.operating_end_ns, Interval::point(input.horizon_seconds))?;
         if fee_rounding_scale > 18 || input.requests != 0.0 {
@@ -836,7 +841,7 @@ impl InventoryReview {
         // propagated event by event through the review (resting.rs).
         let structural_residuals = if continuation.structural_orders.is_some() {
             let mut valuation = super::resting::RestingValuation::new(
-                input, values, contract, continuation.operating_end_ns, fee_rounding_scale,
+                input, values, contract, levels, continuation.operating_end_ns, fee_rounding_scale,
                 continuation.inventory_boundary.time_value_tolerance.profit.upper,
             )?;
             let mut roots = Vec::new();
@@ -1194,7 +1199,7 @@ fn resting_row_successors(
     roots: &mut Vec<super::resting::RestingState>,
 ) -> Result<()> {
     match row.fills.as_slice() {
-        [] => roots.push(valuation.successor(row, input.inventory_lots, input.orders.clone())?),
+        [] => roots.push(valuation.successor(row, input.inventory_lots, input.orders.clone(), &[])?),
         [fill] => {
             let order = input.orders.get(fill.order).ok_or("resting fill outside the portfolio")?;
             let low = (fill.lots.lower.ceil().max(0.0) as i64).min(order.remaining_lots);
@@ -1208,7 +1213,7 @@ fn resting_row_successors(
                 orders.retain(|order| order.remaining_lots > 0);
                 let inventory = input.inventory_lots.checked_add(i64::from(order.side) * lots)
                     .ok_or("resting successor inventory overflow")?;
-                roots.push(valuation.successor(row, inventory, orders)?);
+                roots.push(valuation.successor(row, inventory, orders, &[])?);
             }
         }
         _ => return Err("Unknown: resting propagation supports one order on each side".into()),
@@ -1457,6 +1462,7 @@ pub(super) fn command_inventory_state(
     work: &mut dyn SolverWork,
     contract: &crate::contracts::Contract,
     values: Option<&super::inventory::InventoryValues>,
+    levels: Option<&super::resting::DisplayedLevels>,
     forecast: Option<&mut CommandForecast>,
 ) -> Result<InventoryState> {
     use super::model::{CommandEffect, CommandGeometry, CommandQuote};
@@ -1656,7 +1662,7 @@ pub(super) fn command_inventory_state(
     // event-by-event propagation through the review (resting.rs).
     let mut valuation = if continuation.structural_orders.is_some() {
         Some(super::resting::RestingValuation::new(
-            input, values, contract, continuation.operating_end_ns, fee_rounding_scale,
+            input, values, contract, levels, continuation.operating_end_ns, fee_rounding_scale,
             continuation.inventory_boundary.time_value_tolerance.profit.upper,
         )?)
     } else {
@@ -1769,7 +1775,8 @@ pub(super) fn command_inventory_state(
                 CommandEffect::Outstanding if let Some(valuation) = valuation.as_mut() => {
                     let mut residual = None::<ValueVector>;
                     for target in previous.into_iter().chain(requested) {
-                        let value = structural_command_residual(valuation, input, row, target, 0, true, work)?;
+                        let cancelling = command.operation == super::model::CommandOperation::Cancel;
+                        let value = structural_command_residual(valuation, input, row, target, 0, true, cancelling, work)?;
                         residual = Some(match residual {
                             Some(prior) => prior.hull(&value)?,
                             None => value,
@@ -1826,7 +1833,10 @@ pub(super) fn command_inventory_state(
                     let continuation_value = if fill.shape.terminal {
                         ValueVector::zero()
                     } else if let Some(valuation) = valuation.as_mut() {
-                        structural_command_residual(valuation, input, row, fill_order, fill.shape.lots, true, work)?
+                        structural_command_residual(
+                            valuation, input, row, fill_order, fill.shape.lots, true,
+                            command.operation == super::model::CommandOperation::Cancel, work,
+                        )?
                     } else if !other_orders.is_empty() {
                         command_joint_resting_value(
                             continuation, input, fill_order, fill.shape.lots, true,
@@ -1952,7 +1962,7 @@ pub(super) fn command_inventory_state(
                         requested.ok_or("settled amendment lacks a requested order")?,
                     _ => order,
                 };
-                structural_command_residual(valuation, input, row, target, minimum.min(target.remaining_lots), false, work)?
+                structural_command_residual(valuation, input, row, target, minimum.min(target.remaining_lots), false, false, work)?
             } else if target_removed && !other_orders.is_empty() {
                 // The survivor still comes from a concurrent state. Match its
                 // post-review queue and inventory in that state's portfolio.

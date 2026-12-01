@@ -341,6 +341,9 @@ pub struct Decision {
     /// or a replacement inside the common reference envelope.
     #[serde(deserialize_with = "Option::deserialize")]
     pub continuation_replacement_error_per_second: Option<f64>,
+    /// Work of the event-by-event resting propagation in this evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resting_propagation: Option<super::resting::RestingPropagationStats>,
 }
 impl Decision {
     pub fn candidate_count(&self) -> usize {
@@ -1013,7 +1016,7 @@ pub(crate) fn inventory_reference_rows(
                 lattice, disposal.clone(), constraints, work, inputs.contract,
                 // The inventory continuation is being solved from these rows:
                 // a resting remainder is cancelled at the next cut.
-                None, forecast.as_ref().map(|_| &mut forecast_data),
+                None, None, forecast.as_ref().map(|_| &mut forecast_data),
             )?;
             if let Some(output) = forecast.as_deref_mut() {
                 *output = forecast_data.evaluate(work).unwrap_or_default();
@@ -1390,8 +1393,9 @@ pub(crate) fn optimize_live_quotes(
         review_ns, omissions: Vec::new(), horizon_seconds: horizon, identification: false,
         economic_qualification: EconomicQualification::NotApplicable,
         continuation_affects_choice: false,
-        continuation_replacement_error_per_second: None,
+        continuation_replacement_error_per_second: None, resting_propagation: None,
     };
+    super::resting::take_propagation_stats();
     let execute = (|| -> Result<()> {
         if inputs.unallocated_execution || !inputs.unresolved_order_ids.is_empty()
             || inputs.orders.iter().any(|order| order.remaining_lots > 0
@@ -1433,6 +1437,11 @@ pub(crate) fn optimize_live_quotes(
         if probe.orders.is_empty() {
             probe.capital_money = inputs.capital_money;
         }
+        // The cut's displayed book, own quantity removed: the levels a
+        // receding touch moves to in the resting propagation.
+        let levels = super::resting::DisplayedLevels::from_book(
+            inputs.book, inputs.tick_atoms, inputs.lot_atoms, &probe.orders,
+        );
         let public_probe = KernelInput { orders: Vec::new(), touch: probe.touch.clone(), ..probe };
         let mut review = kernel::InventoryReview::new(
             &public_probe, continuation.operating_end_ns, review_ns, Interval::point(horizon), &mut work,
@@ -1453,7 +1462,7 @@ pub(crate) fn optimize_live_quotes(
         } else {
             review.keeping_state(
                 &probe, continuation, fee_scale, &lattice, disposal.clone(), constraints,
-                Some(values.as_ref()), inputs.contract, &mut work,
+                Some(values.as_ref()), inputs.contract, levels.as_ref(), &mut work,
             )?
         };
         let command_probe = KernelInput { requests: 1.0, ..probe };
@@ -1512,7 +1521,7 @@ pub(crate) fn optimize_live_quotes(
                 let action = kernel::command_inventory_state(
                     &command_probe, &mut review, &command, continuation, Interval::point(remaining.upper), None,
                     fee_scale, &lattice, disposal.clone(), Some(constraints), work, inputs.contract,
-                    Some(values.as_ref()), Some(&mut forecast),
+                    Some(values.as_ref()), levels.as_ref(), Some(&mut forecast),
                 )?;
                 let (score, inventory_jump) = action.compare_review(
                     &baseline, constraints, &mut scratch, origin_score, work,
@@ -1668,6 +1677,8 @@ pub(crate) fn optimize_live_quotes(
         decision.choice = Choice::Unknown(reason);
         decision.desired_state = None;
     }
+    let propagation = super::resting::take_propagation_stats();
+    decision.resting_propagation = (propagation != Default::default()).then_some(propagation);
     Ok(decision)
 }
 
@@ -1984,6 +1995,6 @@ pub(crate) fn identify(
         identification: true,
         economic_qualification: EconomicQualification::NotApplicable,
         continuation_affects_choice: false,
-        continuation_replacement_error_per_second: None,
+        continuation_replacement_error_per_second: None, resting_propagation: None,
     })
 }
