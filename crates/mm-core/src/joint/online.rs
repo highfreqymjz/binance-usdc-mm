@@ -21,13 +21,238 @@ use serde::{Deserialize, Serialize};
 
 pub const ONLINE_STATS_VERSION: u32 = 9;
 
+/// Time-discounted information and the forgetting rate κ (1/s) learned from
+/// the frozen forward likelihood.
+///
+/// Per target e with parameters θ (baseline weights, then excitation) and an
+/// interval of Δt covered seconds with count n and predictable mean μ(θ):
+///
+/// ```text
+///   ρ  = exp(−κ Δt)
+///   I' = ρ I + (1 − ρ) I₀ + J,         J = f fᵀ, f = ∇μ / √μ, I₀ = identity
+///   D' = ρ D − Δt ρ (I − I₀) + dJ[v],  D = ∂I/∂κ, dJ[v] = (∂f v) fᵀ + f (∂f v)ᵀ
+///   A  = I'⁻¹ g,                        g = (n − μ) ∇μ / μ
+///   dA = I'⁻¹ (∇g v − D' A),            ∇g = −n ∇μ∇μᵀ / μ² + (n/μ − 1) ∇²μ
+///   θ' = (1 − α) θ + α Π(θ + A)
+///   v' = v + α dA on free coordinates, (1 − α) v where Π clamps to 0
+/// ```
+///
+/// ∇g and ∂f are exact for this count likelihood: the memory h does not
+/// depend on θ (only on β and the mark scale), μ is linear in the
+/// excitation and logistic in the baseline weights. α is the accepted
+/// stability backtrack fraction and is held fixed (no derivative through
+/// the backtrack search); Π's clamped coordinates have a stopped gradient.
+///
+/// Mark Dirichlet and geometric-tail Beta masses are m = π + e with the
+/// prior π stored explicitly and only the excess discounted:
+/// e' = ρ e + n, ∂e'/∂κ = ρ ∂e/∂κ − Δt ρ e. No mass falls below its prior.
+///
+/// The forward score s_t = ∂ℓ_t(θ_t, m_t)/∂κ of the next interval's count
+/// and mark log-likelihood under the parameters frozen before it is the
+/// κ-gradient. Its Fisher curvature along κ, h_t = (fᵀv)² plus the mark
+/// terms, accumulates with the same discount, H' = ρ H + h_t. The step is
+/// Newton on that curvature within a trust region:
+///
+/// ```text
+///   κ' = max(0, κ + clamp(s_t / H', −1/τ, u)),  u = 1/τ or 0
+/// ```
+///
+/// τ is the largest information-weighted mean age of any discounted state
+/// (retained information and excess mark masses). The weights exp(−κ·age)
+/// are linear in κ only for |Δκ|·τ ≲ 1, so one e-fold of the oldest
+/// retained information per step is the region in which the propagated
+/// sensitivities hold.
+/// κ is raised (u = 1/τ) only while every discounted state retains more
+/// data than prior (tr(I − I₀) > tr I₀, excess mass > prior mass). Beyond
+/// that edge the estimator is prior dominated, θ stops depending on κ and
+/// the forward likelihood is flat in κ, so κ would be unidentified and
+/// could not be brought back by its own gradient. κ can leave 0 whenever
+/// s_t > 0 inside that region.
+///
+/// The sensitivities differentiate with κ held constant along the stream
+/// (real-time recurrent learning): the history of κ itself is not
+/// differentiated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forgetting {
+    /// κ in 1/s.
+    pub rate: f64,
+    /// Discounted Fisher information of the forward likelihood along κ (s²).
+    pub rate_information: f64,
+    /// Per target D = ∂I/∂κ, dense n×n row major.
+    pub information_sensitivity: Vec<Vec<f64>>,
+    /// Per target Σ age · tr(J) of the retained information (s), whose
+    /// ratio to tr(I − I₀) is its information-weighted mean age.
+    pub information_age: Vec<f64>,
+    /// Per target v = ∂θ/∂κ in the information's parameter order.
+    pub parameter_sensitivity: Vec<Vec<f64>>,
+    pub mark_prior_category_mass: Vec<Vec<f64>>,
+    pub mark_prior_tail_success_mass: Vec<f64>,
+    pub mark_prior_tail_failure_mass: Vec<f64>,
+    /// ∂m/∂κ for the corresponding masses.
+    pub mark_category_sensitivity: Vec<Vec<f64>>,
+    pub mark_tail_success_sensitivity: Vec<f64>,
+    pub mark_tail_failure_sensitivity: Vec<f64>,
+    /// Σ_t ℓ_t of the frozen forward likelihood (κ-dependent part: count
+    /// n ln μ − μ and mark log-probabilities) and Σ_t s_t.
+    pub forward_log_likelihood: f64,
+    pub forward_rate_score: f64,
+}
+
+impl Forgetting {
+    /// State for a fresh estimator, or for a checkpoint written before κ
+    /// existed. Prior masses keep the declared concentration at the current
+    /// probabilities (for a fresh estimator these are the masses
+    /// themselves). The accumulated information is taken to have accrued
+    /// uniformly over the `history` covered seconds (mean age history/2).
+    fn reconstruct(estimator: &ProjectedNaturalGradient, history: f64) -> Self {
+        let mean_age = 0.5 * history;
+        let concentration = ProjectedNaturalGradient::MARK_PRIOR_CONCENTRATION;
+        let mut information_sensitivity = Vec::new();
+        let mut information_age = Vec::new();
+        let mut parameter_sensitivity = Vec::new();
+        for r in &estimator.information_factors {
+            let n = (r.len() as f64).sqrt() as usize;
+            let excess = ProjectedNaturalGradient::excess_information(r, n);
+            information_age.push(mean_age * (0..n).map(|i| excess[i * n + i]).sum::<f64>());
+            information_sensitivity.push(excess.into_iter().map(|value| -mean_age * value).collect());
+            parameter_sensitivity.push(vec![0.0; n]);
+        }
+        let mark_prior_category_mass: Vec<Vec<f64>> = estimator.mark_category_mass.iter().map(|mass| {
+            let total = mass.iter().sum::<f64>();
+            let scale = (concentration / total).min(1.0);
+            mass.iter().map(|value| value * scale).collect()
+        }).collect();
+        let tails = estimator.mark_tail_success_mass.iter().zip(&estimator.mark_tail_failure_mass);
+        let mark_prior_tail_success_mass = tails.clone()
+            .map(|(success, failure)| success * (concentration / (success + failure)).min(1.0)).collect::<Vec<_>>();
+        let mark_prior_tail_failure_mass = tails
+            .map(|(success, failure)| failure * (concentration / (success + failure)).min(1.0)).collect::<Vec<_>>();
+        let sensitivity = |mass: f64, prior: f64| -mean_age * (mass - prior).max(0.0);
+        Self {
+            rate: 0.0,
+            rate_information: 0.0,
+            information_sensitivity,
+            information_age,
+            parameter_sensitivity,
+            mark_category_sensitivity: estimator.mark_category_mass.iter().zip(&mark_prior_category_mass)
+                .map(|(mass, prior)| mass.iter().zip(prior).map(|(m, p)| sensitivity(*m, *p)).collect())
+                .collect(),
+            mark_tail_success_sensitivity: estimator.mark_tail_success_mass.iter()
+                .zip(&mark_prior_tail_success_mass).map(|(m, p)| sensitivity(*m, *p)).collect(),
+            mark_tail_failure_sensitivity: estimator.mark_tail_failure_mass.iter()
+                .zip(&mark_prior_tail_failure_mass).map(|(m, p)| sensitivity(*m, *p)).collect(),
+            mark_prior_category_mass,
+            mark_prior_tail_success_mass,
+            mark_prior_tail_failure_mass,
+            forward_log_likelihood: 0.0,
+            forward_rate_score: 0.0,
+        }
+    }
+
+    fn valid_for(&self, estimator: &ProjectedNaturalGradient) -> bool {
+        let finite = |values: &[f64]| values.iter().all(|value| value.is_finite());
+        let channels = estimator.mark_category_mass.len();
+        self.rate.is_finite()
+            && self.rate >= 0.0
+            && self.rate_information.is_finite()
+            && self.rate_information >= 0.0
+            && self.forward_log_likelihood.is_finite()
+            && self.forward_rate_score.is_finite()
+            && self.information_sensitivity.len() == estimator.information_factors.len()
+            && self.information_age.len() == estimator.information_factors.len()
+            && self.parameter_sensitivity.len() == estimator.information_factors.len()
+            && estimator.information_factors.iter().enumerate().all(|(target, r)| {
+                let n = self.parameter_sensitivity[target].len();
+                n.checked_mul(n) == Some(r.len())
+                    && self.information_sensitivity[target].len() == r.len()
+                    && finite(&self.information_sensitivity[target])
+                    && finite(&self.parameter_sensitivity[target])
+                    && self.information_age[target].is_finite()
+                    && self.information_age[target] >= 0.0
+            })
+            && self.mark_prior_category_mass.len() == channels
+            && self.mark_category_sensitivity.len() == channels
+            && self.mark_prior_tail_success_mass.len() == channels
+            && self.mark_prior_tail_failure_mass.len() == channels
+            && self.mark_tail_success_sensitivity.len() == channels
+            && self.mark_tail_failure_sensitivity.len() == channels
+            && (0..channels).all(|channel| {
+                let mass = &estimator.mark_category_mass[channel];
+                let prior = &self.mark_prior_category_mass[channel];
+                prior.len() == mass.len()
+                    && self.mark_category_sensitivity[channel].len() == mass.len()
+                    && finite(&self.mark_category_sensitivity[channel])
+                    && prior.iter().zip(mass).all(|(p, m)| p.is_finite() && *p >= 0.0 && *p <= *m)
+                    && prior.iter().sum::<f64>() > 0.0
+                    && self.mark_prior_tail_success_mass[channel] > 0.0
+                    && self.mark_prior_tail_failure_mass[channel] > 0.0
+                    && self.mark_prior_tail_success_mass[channel] <= estimator.mark_tail_success_mass[channel]
+                    && self.mark_prior_tail_failure_mass[channel] <= estimator.mark_tail_failure_mass[channel]
+                    && self.mark_tail_success_sensitivity[channel].is_finite()
+                    && self.mark_tail_failure_sensitivity[channel].is_finite()
+            })
+    }
+
+    /// Discount the excess of one mass over its prior and propagate ∂m/∂κ.
+    fn discount(mass: &mut f64, prior: f64, sensitivity: &mut f64, observed: f64, rho: f64, dt: f64) {
+        let excess = (*mass - prior).max(0.0);
+        *sensitivity = rho * *sensitivity - dt * rho * excess;
+        *mass = if rho == 1.0 { *mass + observed } else { prior + (rho * excess + observed) };
+    }
+
+    /// Frozen forward score, Fisher curvature along κ and log-likelihood of
+    /// categorical counts under Dirichlet-mean probabilities m / Σm.
+    fn categorical_forward(mass: &[f64], sensitivity: &[f64], counts: &[u64]) -> (f64, f64, f64) {
+        let total = mass.iter().sum::<f64>();
+        let total_sensitivity = sensitivity.iter().sum::<f64>();
+        let observed = mass.iter().zip(counts)
+            .filter(|(mass, _)| **mass > 0.0)
+            .map(|(_, count)| *count as f64)
+            .sum::<f64>();
+        if total <= 0.0 || observed == 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let (mut score, mut curvature, mut likelihood) = (-observed * total_sensitivity / total, 0.0, 0.0);
+        for ((m, q), count) in mass.iter().zip(sensitivity).zip(counts) {
+            if *m <= 0.0 {
+                continue;
+            }
+            let probability = m / total;
+            let derivative = (q - probability * total_sensitivity) / total;
+            curvature += observed * derivative * derivative / probability;
+            if *count > 0 {
+                score += *count as f64 * q / m;
+                likelihood += *count as f64 * probability.ln();
+            }
+        }
+        (score, curvature, likelihood)
+    }
+
+    /// The same for the geometric tail: successes (tail events) and
+    /// failures (excess lots) under p = a / (a + b).
+    fn geometric_forward(success: f64, failure: f64, ds: f64, df: f64, events: u64, excess: u64) -> (f64, f64, f64) {
+        if events == 0 && excess == 0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let total = success + failure;
+        let p = success / total;
+        let derivative = (ds * failure - success * df) / (total * total);
+        let (events, excess) = (events as f64, excess as f64);
+        let score = (events / p - excess / (1.0 - p)) * derivative;
+        let curvature = events * derivative * derivative / (p * p * (1.0 - p));
+        let likelihood = events * p.ln() + if excess > 0.0 { excess * (1.0 - p).ln() } else { 0.0 };
+        (score, curvature, likelihood)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectedNaturalGradient {
     pub updates: u64,
-    /// Per-target factor with RᵀR equal to the initial metric plus accumulated
-    /// batch Fisher information. Restored trainers keep their previous metric
-    /// as a positive definite preconditioner.
+    /// Per target, upper triangular R with RᵀR = I_t, the time-discounted
+    /// information of `Forgetting`. With κ = 0 this is the initial metric
+    /// plus all accumulated batch Fisher information.
     pub information_factors: Vec<Vec<f64>>,
     /// Dirichlet sufficient masses for the mark categories, including the
     /// geometric tail as the final category for each channel.
@@ -35,11 +260,15 @@ pub struct ProjectedNaturalGradient {
     /// Beta sufficient masses for the geometric-tail success probability.
     pub mark_tail_success_mass: Vec<f64>,
     pub mark_tail_failure_mass: Vec<f64>,
+    /// Absent in checkpoints written before κ: reconstructed at the next
+    /// update with κ = 0, which continues the previous estimator.
+    #[serde(default)]
+    pub forgetting: Option<Forgetting>,
 }
 impl ProjectedNaturalGradient {
     // The fitted mark law contributes one prior pseudo-observation. This
-    // preserves its supported categories while letting cumulative observed
-    // counts determine the asymptotic estimate.
+    // preserves its supported categories while letting observed counts
+    // above the prior determine the estimate.
     const MARK_PRIOR_CONCENTRATION: f64 = 1.0;
     fn dimensions(parameters: &Parameters) -> impl Iterator<Item = usize> + '_ {
         parameters
@@ -71,13 +300,16 @@ impl ProjectedNaturalGradient {
         let mark_tail_failure_mass = parameters.channels.iter().map(|channel| {
             Self::MARK_PRIOR_CONCENTRATION * (1.0 - channel.marks.tail_success)
         }).collect();
-        Self {
+        let mut estimator = Self {
             updates: 0,
             information_factors,
             mark_category_mass,
             mark_tail_success_mass,
             mark_tail_failure_mass,
-        }
+            forgetting: None,
+        };
+        estimator.forgetting = Some(Forgetting::reconstruct(&estimator, 0.0));
+        estimator
     }
     fn valid_for(&self, parameters: &Parameters) -> bool {
         self.information_factors.len() == parameters.channels.len()
@@ -104,51 +336,83 @@ impl ProjectedNaturalGradient {
                             r[i * n + i] > 0.0 && r[i * n..i * n + i].iter().all(|v| *v == 0.0)
                         })
                 })
+            && self.forgetting.as_ref().is_none_or(|forgetting| forgetting.valid_for(self))
     }
-    /// Stack the new score below R and apply plane rotations, then solve
-    /// Rᵀ R direction = gradient by triangular substitution.
-    fn direction(r: &mut [f64], mut score: Vec<f64>, mut gradient: Vec<f64>) -> Result<Vec<f64>> {
-        let n = score.len();
+    /// RᵀR − I₀, dense row major.
+    fn excess_information(r: &[f64], n: usize) -> Vec<f64> {
+        (0..n * n).map(|index| {
+            let (i, j) = (index / n, index % n);
+            let value = (0..=i.min(j)).map(|k| r[k * n + i] * r[k * n + j]).sum::<f64>();
+            if i == j { value - 1.0 } else { value }
+        }).collect()
+    }
+    /// Stack a row below R and restore the triangle by plane rotations:
+    /// RᵀR gains rowᵀrow.
+    fn rank_one(r: &mut [f64], row: &mut [f64]) {
+        let n = row.len();
         for i in 0..n {
-            if score[i] == 0.0 {
+            if row[i] == 0.0 {
                 continue;
             }
-            let pivot = r[i * n + i].hypot(score[i]);
+            let pivot = r[i * n + i].hypot(row[i]);
             let cosine = r[i * n + i] / pivot;
-            let sine = score[i] / pivot;
+            let sine = row[i] / pivot;
             r[i * n + i] = pivot;
             for j in i + 1..n {
                 let old = r[i * n + j];
-                r[i * n + j] = cosine * old + sine * score[j];
-                score[j] = cosine * score[j] - sine * old;
+                r[i * n + j] = cosine * old + sine * row[j];
+                row[j] = cosine * row[j] - sine * old;
             }
         }
+    }
+    /// Solve RᵀR x = b by triangular substitution.
+    fn solve(r: &[f64], mut b: Vec<f64>) -> Result<Vec<f64>> {
+        let n = b.len();
         for i in 0..n {
-            let cross = (0..i).map(|j| r[j * n + i] * gradient[j]).sum::<f64>();
-            gradient[i] = (gradient[i] - cross) / r[i * n + i];
+            let cross = (0..i).map(|j| r[j * n + i] * b[j]).sum::<f64>();
+            b[i] = (b[i] - cross) / r[i * n + i];
         }
         for i in (0..n).rev() {
-            let cross = (i + 1..n).map(|j| r[i * n + j] * gradient[j]).sum::<f64>();
-            gradient[i] = (gradient[i] - cross) / r[i * n + i];
+            let cross = (i + 1..n).map(|j| r[i * n + j] * b[j]).sum::<f64>();
+            b[i] = (b[i] - cross) / r[i * n + i];
         }
-        if gradient.iter().chain(r.iter()).any(|v| !v.is_finite()) {
+        if b.iter().chain(r.iter()).any(|v| !v.is_finite()) {
             return Err("online estimator: nonfinite information solve".into());
         }
-        Ok(gradient)
+        Ok(b)
     }
     /// Apply to a staged estimator. Publish the parameters only after validation.
+    /// `history` is the covered time already learned from, used only to
+    /// reconstruct κ state for a checkpoint written before it existed.
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         parameters: &mut Parameters,
         memory: &Memory,
         features: &[f64],
         dt: f64,
+        history: f64,
         counts: &[u64],
         mark_counts: &[Vec<u64>],
         tail_excess: &[u64],
     ) -> Result<()> {
         if !dt.is_finite() || dt <= 0.0 || !self.valid_for(parameters) {
             return Err("online estimator: invalid interval or information factor".into());
+        }
+        let mut forgetting = match self.forgetting.take() {
+            Some(forgetting) => forgetting,
+            None => {
+                let restored = Forgetting::reconstruct(self, if history.is_finite() { history.max(0.0) } else { 0.0 });
+                if !restored.valid_for(self) {
+                    return Err("online estimator: cannot restore forgetting state".into());
+                }
+                restored
+            }
+        };
+        let kappa = forgetting.rate;
+        let rho = (-kappa * dt).exp();
+        if !(0.0..=1.0).contains(&rho) {
+            return Err("online estimator: invalid forgetting factor".into());
         }
         let mut candidate = parameters.clone();
         memory.validate(&candidate)?;
@@ -160,18 +424,56 @@ impl ProjectedNaturalGradient {
         {
             return Err("online estimator: invalid channel counts".into());
         }
+        // Forward score, its Fisher curvature along κ, and the forward
+        // log-likelihood, all at the state frozen before this interval.
+        let mut score = 0.0;
+        let mut curvature = 0.0;
+        let mut forward = 0.0;
         for (channel_index, channel) in candidate.channels.iter_mut().enumerate() {
-            if mark_counts[channel_index].len() != channel.marks.bins.len() + 1 {
+            let observed = &mark_counts[channel_index];
+            if observed.len() != channel.marks.bins.len() + 1 {
                 return Err("online estimator: invalid mark category counts".into());
             }
-            for (mass, observed) in self.mark_category_mass[channel_index]
-                .iter_mut().zip(&mark_counts[channel_index])
+            let (s, h, l) = Forgetting::categorical_forward(
+                &self.mark_category_mass[channel_index],
+                &forgetting.mark_category_sensitivity[channel_index],
+                observed,
+            );
+            let tail_events = observed.last().copied().unwrap_or(0);
+            let (ts, th, tl) = Forgetting::geometric_forward(
+                self.mark_tail_success_mass[channel_index],
+                self.mark_tail_failure_mass[channel_index],
+                forgetting.mark_tail_success_sensitivity[channel_index],
+                forgetting.mark_tail_failure_sensitivity[channel_index],
+                tail_events,
+                tail_excess[channel_index],
+            );
+            score += s + ts;
+            curvature += h + th;
+            forward += l + tl;
+            for ((mass, prior), (sensitivity, count)) in self.mark_category_mass[channel_index]
+                .iter_mut()
+                .zip(&forgetting.mark_prior_category_mass[channel_index])
+                .zip(forgetting.mark_category_sensitivity[channel_index].iter_mut().zip(observed))
             {
-                *mass += *observed as f64;
+                Forgetting::discount(mass, *prior, sensitivity, *count as f64, rho, dt);
             }
-            self.mark_tail_success_mass[channel_index] +=
-                mark_counts[channel_index].last().copied().unwrap_or(0) as f64;
-            self.mark_tail_failure_mass[channel_index] += tail_excess[channel_index] as f64;
+            Forgetting::discount(
+                &mut self.mark_tail_success_mass[channel_index],
+                forgetting.mark_prior_tail_success_mass[channel_index],
+                &mut forgetting.mark_tail_success_sensitivity[channel_index],
+                tail_events as f64,
+                rho,
+                dt,
+            );
+            Forgetting::discount(
+                &mut self.mark_tail_failure_mass[channel_index],
+                forgetting.mark_prior_tail_failure_mass[channel_index],
+                &mut forgetting.mark_tail_failure_sensitivity[channel_index],
+                tail_excess[channel_index] as f64,
+                rho,
+                dt,
+            );
             let total = self.mark_category_mass[channel_index].iter().sum::<f64>();
             if !total.is_finite() || total <= 0.0 {
                 return Err("online estimator: invalid mark category mass".into());
@@ -201,6 +503,8 @@ impl ProjectedNaturalGradient {
             .iter()
             .map(|&beta| Memory::integrated_decay(beta, dt))
             .collect();
+        // Per target: ∂A/∂κ and which coordinates the projection clamped.
+        let mut tangents = Vec::with_capacity(channels);
         for (target, &observed) in counts.iter().enumerate() {
             let channel = &mut candidate.channels[target];
             let fraction = channel.baseline_fraction(features)?;
@@ -208,48 +512,105 @@ impl ProjectedNaturalGradient {
             let mean = memory.integrate_excitation(
                 &candidate.excitation[target], |basis| integrals[basis], baseline * dt,
             );
-            if mean == 0.0 && observed == 0 {
-                continue;
+            let weights = channel.weights.len();
+            let n = weights + candidate.excitation[target].iter().map(Vec::len).sum::<usize>();
+            let v = &forgetting.parameter_sensitivity[target];
+            if v.len() != n || features.len() != weights {
+                return Err("online estimator: information dimension mismatch".into());
             }
-            if !mean.is_finite() || mean <= 0.0 {
+            let informative = !(mean == 0.0 && observed == 0);
+            if informative && (!mean.is_finite() || mean <= 0.0) {
                 return Err("online estimator: invalid integrated batch intensity".into());
             }
-            // The marked batch count likelihood contributes (n - mean)
-            // times the derivative of log(mean).
-            let root_mean = mean.sqrt();
-            let normalized_residual = (observed as f64 - mean) / root_mean;
+            // ∇μ: baseline weights (logistic), then excitation (linear).
             let slope = baseline * (1.0 - fraction) * dt;
-            let mut gradient = Vec::new();
-            let mut fisher_row = Vec::new();
-            let mut component = |derivative: f64| {
-                let normalized = derivative / root_mean;
-                fisher_row.push(normalized);
-                gradient.push(normalized_residual * normalized);
-            };
-            for feature in features {
-                component(slope * feature);
-            }
+            let mut mean_gradient = Vec::with_capacity(n);
+            mean_gradient.extend(features.iter().map(|feature| slope * feature));
             for start in &memory.h {
                 for (basis, h) in start.iter().enumerate() {
-                    component(h * integrals[basis]);
+                    mean_gradient.push(h * integrals[basis]);
                 }
             }
-            let direction = Self::direction(&mut self.information_factors[target], fisher_row, gradient)?;
-            let (baseline, excitation) = direction.split_at(channel.weights.len());
+            // ∇²μ = bend · x xᵀ on the weight block, 0 elsewhere.
+            let bend = slope * (1.0 - 2.0 * fraction);
+            let mut gradient = vec![0.0; n];
+            let mut fisher_row = vec![0.0; n];
+            let mut gradient_tangent = vec![0.0; n];
+            let mut fisher_tangent = vec![0.0; n];
+            if informative {
+                // The marked batch count likelihood n ln μ − μ contributes
+                // (n − μ) times the derivative of ln μ.
+                let count = observed as f64;
+                let root_mean = mean.sqrt();
+                let normalized_residual = (count - mean) / root_mean;
+                let mean_v = mean_gradient.iter().zip(v).map(|(a, b)| a * b).sum::<f64>();
+                let feature_v = features.iter().zip(v).map(|(a, b)| a * b).sum::<f64>();
+                for i in 0..n {
+                    let bend_v = if i < weights { bend * features[i] * feature_v } else { 0.0 };
+                    fisher_row[i] = mean_gradient[i] / root_mean;
+                    gradient[i] = normalized_residual * fisher_row[i];
+                    gradient_tangent[i] = -count / (mean * mean) * mean_gradient[i] * mean_v
+                        + (count / mean - 1.0) * bend_v;
+                    fisher_tangent[i] = bend_v / root_mean
+                        - mean_gradient[i] * mean_v / (2.0 * mean * root_mean);
+                }
+                let fisher_v = mean_v / root_mean;
+                score += gradient.iter().zip(v).map(|(a, b)| a * b).sum::<f64>();
+                curvature += fisher_v * fisher_v;
+                forward += count * mean.ln() - mean;
+            }
+            // D' = ρ D − Δt ρ (I − I₀) + (∂f v) fᵀ + f (∂f v)ᵀ.
+            let r = &mut self.information_factors[target];
+            let excess = Self::excess_information(r, n);
+            let sensitivity = &mut forgetting.information_sensitivity[target];
+            for i in 0..n {
+                for j in 0..n {
+                    let index = i * n + j;
+                    sensitivity[index] = rho * sensitivity[index] - dt * rho * excess[index]
+                        + fisher_tangent[i] * fisher_row[j] + fisher_row[i] * fisher_tangent[j];
+                }
+            }
+            forgetting.information_age[target] = rho * forgetting.information_age[target]
+                + dt * rho * (0..n).map(|i| excess[i * n + i]).sum::<f64>().max(0.0);
+            // I' = ρ I + (1 − ρ) I₀ + J by rotations of the triangular factor.
+            if rho < 1.0 {
+                let scale = rho.sqrt();
+                r.iter_mut().for_each(|value| *value *= scale);
+                let prior = (1.0 - rho).sqrt();
+                for i in 0..n {
+                    let mut row = vec![0.0; n];
+                    row[i] = prior;
+                    Self::rank_one(r, &mut row);
+                }
+            }
+            if informative {
+                Self::rank_one(r, &mut fisher_row.clone());
+            }
+            let direction = Self::solve(r, gradient)?;
+            let correction: Vec<f64> = (0..n).map(|i| {
+                gradient_tangent[i]
+                    - (0..n).map(|j| sensitivity[i * n + j] * direction[j]).sum::<f64>()
+            }).collect();
+            let direction_tangent = Self::solve(r, correction)?;
+            let (baseline, excitation) = direction.split_at(weights);
             for (weight, delta) in channel.weights.iter_mut().zip(baseline) {
                 *weight += delta;
             }
-            for (coefficient, delta) in candidate.excitation[target]
+            let mut clamped = vec![false; n];
+            for ((coefficient, delta), clamp) in candidate.excitation[target]
                 .iter_mut()
                 .flatten()
                 .zip(excitation)
+                .zip(&mut clamped[weights..])
             {
                 let next = *coefficient + delta;
                 if !next.is_finite() {
                     return Err("online estimator: excitation overflow".into());
                 }
+                *clamp = next < 0.0;
                 *coefficient = next.max(0.0);
             }
+            tangents.push((direction_tangent, clamped));
         }
         if candidate
             .channels
@@ -268,6 +629,7 @@ impl ProjectedNaturalGradient {
         // The natural-gradient direction can leave the subcritical domain.
         // Backtrack along that direction until the same stability certificate
         // used for published laws accepts the update.
+        let mut accepted = 1.0;
         if candidate.validate(0.0, 10000).is_err() {
             let proposed = candidate;
             let mut fraction = 0.5;
@@ -291,6 +653,7 @@ impl ProjectedNaturalGradient {
                     }
                 }
                 if candidate.validate(0.0, 10000).is_ok() {
+                    accepted = fraction;
                     break;
                 }
                 fraction *= 0.5;
@@ -299,6 +662,75 @@ impl ProjectedNaturalGradient {
                 }
             }
         }
+        // v' = v + α dA; a clamped coordinate is (1 − α) θ + α·0.
+        for (v, (tangent, clamped)) in forgetting.parameter_sensitivity.iter_mut().zip(tangents) {
+            for ((value, delta), clamp) in v.iter_mut().zip(tangent).zip(clamped) {
+                *value = if clamp { (1.0 - accepted) * *value } else { *value + accepted * delta };
+            }
+        }
+        // κ step: Newton on the discounted forward curvature, bounded by
+        // the age of the retained information, and raised only while every
+        // discounted state still holds more data than prior.
+        forgetting.rate_information = rho * forgetting.rate_information + curvature;
+        let mut age = 0.0_f64;
+        let mut data_dominates = true;
+        for (target, r) in self.information_factors.iter().enumerate() {
+            let n = forgetting.parameter_sensitivity[target].len();
+            let retained = (0..n)
+                .map(|i| (0..=i).map(|k| r[k * n + i] * r[k * n + i]).sum::<f64>() - 1.0)
+                .sum::<f64>();
+            data_dominates &= retained > n as f64;
+            if retained > 0.0 {
+                age = age.max(forgetting.information_age[target] / retained);
+            }
+        }
+        let mut mark_age = |masses: &[f64], priors: &[f64], sensitivities: &[f64]| {
+            let excess = masses.iter().zip(priors).map(|(m, p)| (m - p).max(0.0)).sum::<f64>();
+            data_dominates &= excess > priors.iter().sum::<f64>();
+            let aged = -sensitivities.iter().sum::<f64>();
+            if excess > 0.0 && aged > 0.0 {
+                age = age.max(aged / excess);
+            }
+        };
+        for channel in 0..channels {
+            mark_age(
+                &self.mark_category_mass[channel],
+                &forgetting.mark_prior_category_mass[channel],
+                &forgetting.mark_category_sensitivity[channel],
+            );
+            mark_age(
+                &[self.mark_tail_success_mass[channel], self.mark_tail_failure_mass[channel]],
+                &[
+                    forgetting.mark_prior_tail_success_mass[channel],
+                    forgetting.mark_prior_tail_failure_mass[channel],
+                ],
+                &[
+                    forgetting.mark_tail_success_sensitivity[channel],
+                    forgetting.mark_tail_failure_sensitivity[channel],
+                ],
+            );
+        }
+        if age > 0.0 && age.is_finite() && forgetting.rate_information > 0.0 {
+            let bound = age.recip();
+            let upper = if data_dominates { bound } else { 0.0 };
+            let change = (score / forgetting.rate_information).clamp(-bound, upper);
+            if change.is_finite() {
+                forgetting.rate = (kappa + change).max(0.0);
+            }
+        }
+        forgetting.forward_log_likelihood += forward;
+        forgetting.forward_rate_score += score;
+        if !forgetting.rate.is_finite()
+            || !forgetting.rate_information.is_finite()
+            || !forgetting.forward_log_likelihood.is_finite()
+            || !forgetting.forward_rate_score.is_finite()
+            || forgetting.parameter_sensitivity.iter().flatten()
+                .chain(forgetting.information_sensitivity.iter().flatten())
+                .any(|value| !value.is_finite())
+        {
+            return Err("online estimator: nonfinite forgetting update".into());
+        }
+        self.forgetting = Some(forgetting);
         self.updates = self.updates.saturating_add(1);
         *parameters = candidate;
         Ok(())
@@ -648,11 +1080,13 @@ impl OnlineFilter {
     pub fn finish_learning_interval(&mut self, parameters: &mut Parameters) -> Result<()> {
         if let Some(group) = &self.pending_learning {
             let mut estimator = self.stats.estimator.clone().ok_or("missing online estimator")?;
+            let dt = group.end - group.start_memory.time;
             estimator.step(
                 parameters,
                 &group.start_memory,
                 &group.features,
-                group.end - group.start_memory.time,
+                dt,
+                self.stats.exposure_seconds - dt,
                 &group.counts,
                 &group.mark_counts,
                 &group.tail_excess,
@@ -822,8 +1256,12 @@ impl OnlineFilter {
             let elapsed = time - memory.time;
             memory.compensate_and_advance(parameters, time, &mut compensators)?;
             self.stats.left_rates.clear();
+            // Count calibration discounts with the learned forgetting rate.
+            let rho = self.stats.estimator.as_ref()
+                .and_then(|estimator| estimator.forgetting.as_ref())
+                .map_or(1.0, |forgetting| (-forgetting.rate * elapsed).exp());
             if let Some(calibration) = self.stats.count_calibration.as_mut() {
-                calibration.begin_interval(&compensators)?;
+                calibration.begin_interval(&compensators, rho)?;
                 self.stats.left_rates.clone_from(&compensators);
             } else {
                 self.stats.rescaling.pending_compensator += compensators.iter().sum::<f64>();
