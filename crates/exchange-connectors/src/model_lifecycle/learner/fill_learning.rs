@@ -655,12 +655,20 @@ impl FillLearning {
                 }
                 let Some(order) = before.orders.get(&key.id) else { continue };
                 // The left limit is exact only if the order met the arrival
-                // as it stood there: no later generation, command, pending
-                // transition or queue belief in any intervening state.
+                // as it stood there: no later generation, fill, command or
+                // pending transition in any intervening state. The queue
+                // ahead is market state the arrival itself consumes; it is
+                // read at the left limit and not compared.
+                let own = |belief: Option<&mm_core::control::execution::OrderBelief>| belief.map(|belief| {
+                    let mut belief = belief.clone();
+                    belief.queue_ahead_lots = None;
+                    belief
+                });
+                let at_left = own(before.execution.orders.get(key));
                 let unchanged = left_index.is_some_and(|index| {
                     self.recent_states.iter().skip(index + 1).all(|state| {
                         state.orders.get(&key.id) == Some(order)
-                            && state.execution.orders.get(key) == before.execution.orders.get(key)
+                            && own(state.execution.orders.get(key)) == at_left
                     })
                 });
                 if !unchanged {
