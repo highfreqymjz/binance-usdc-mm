@@ -3089,15 +3089,31 @@ impl State {
             .ok_or("stress loss overflow")?;
         let stressed_wealth = wealth.checked_sub(loss).ok_or("stress wealth overflow")?;
         let held_notional = contract.notional(upper_mark, held)?;
-        let (equity, required) = self.position_margin(health, held_notional)?;
-        let held_exit = contract.exit_reserve(held_notional)?;
+        let (equity, required, covered_exit) = if let Some(own) = health.position_equity {
+            // Isolated: filling the obligations moves their initial margin
+            // from free margin (checked below by `check_obligations`) into
+            // the position's own wallet, which must then cover maintenance
+            // and the exit of the whole reachable inventory. Flat, the
+            // position's own equity is zero until that first margin arrives.
+            let added = maximum_inventory.saturating_sub(held);
+            let posted = contract.margin_requirement(contract.notional(price.min(mark), added)?)?;
+            let reachable_notional = contract.notional(upper_mark, maximum_inventory)?;
+            (
+                own.checked_add(posted).ok_or("isolated equity overflow")?,
+                contract.maintenance_and_exit(reachable_notional)?,
+                contract.exit_reserve(reachable_notional)?,
+            )
+        } else {
+            let (equity, required) = self.position_margin(health, held_notional)?;
+            (equity, required, contract.exit_reserve(held_notional)?)
+        };
         // Account margin already reserves exit slippage and the Maker fees.
         let additional_funding = endpoint_price_loss[0].max(endpoint_price_loss[1])
             .checked_add(disposal_fee).ok_or("stress funding overflow")?;
         funding.reserve_fee(additional_funding)?;
         if stress.is_some_and(|scenario| loss > scenario.maximum_incremental_loss_product_atoms)
             || stressed_wealth < mandate.protected_product_atoms
-            || equity.checked_sub(loss - held_exit).is_none_or(|left| left < required)
+            || equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required)
         {
             return Err("contingent loss exceeds authorized resources".into());
         }
