@@ -10218,8 +10218,13 @@ impl Engine {
                 state.active_order_ids();
                 state.unsettled_terminal_ids();
                 let mut at = Some(bookmark);
+                let mut delivered = false;
                 match Self::inspect_history_after_bookmarks(
-                    path, max_record, state, (anchor, hash), sequence, &mut at, decoded, &observes, &mut visit,
+                    path, max_record, state, (anchor, hash), sequence, &mut at, decoded, &observes,
+                    |sequence, hash, position, before, event, after| {
+                        delivered = true;
+                        visit(sequence, hash, position, before, event, after)
+                    },
                 ) {
                     Ok((state, actual)) => {
                         if chain_hash.is_some_and(|expected| expected != actual) {
@@ -10228,6 +10233,9 @@ impl Engine {
                         *position = at;
                         return Ok(state);
                     }
+                    // The visitor may already have updated Learner statistics.
+                    // Retrying from another anchor would mix both histories.
+                    Err(reason) if delivered => return Err(reason),
                     Err(reason) => refusal = Some(reason),
                 }
             }
