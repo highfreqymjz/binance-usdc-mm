@@ -1216,6 +1216,11 @@ impl Session {
         // model. Otherwise a stale account health snapshot could authorize a
         // decision in between observing the event and applying its halt.
         if requires_account_refresh {
+            eprintln!(
+                "account refresh required: private event {event:?}, external {external}, unknown order \
+                 {unknown_order}, foreign contract {foreign_contract_event}, unknown generation \
+                 {terminal_generation_unknown}"
+            );
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
