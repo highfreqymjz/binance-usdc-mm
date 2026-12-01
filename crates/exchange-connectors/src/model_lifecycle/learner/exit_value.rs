@@ -304,6 +304,10 @@ impl ExitLearning {
             .ok_or("missing authorized exit cutoff")?;
         let end = funding.operating_end_ns;
         let covers_nonflat_disposal = funding.covers_funding_free_disposal(cutoff);
+        // The structural exit sweeps at the operating end, so only a
+        // settlement at that end can reach it, not every one before the
+        // mandate's disposal cutoff.
+        let covers_immediate_disposal = funding.covers_funding_free_disposal(end);
         let count = self.recent.len().saturating_add(1);
         let bytes = count
             .saturating_mul(
@@ -332,7 +336,7 @@ impl ExitLearning {
         // Publish the contiguous component around flat. An inventory with a
         // forward-scored exit history uses it; any other inventory in the
         // funded lattice is valued structurally by the displayed exit sweep.
-        let mut sizes = if covers_nonflat_disposal {
+        let mut sizes = if covers_nonflat_disposal || covers_immediate_disposal {
             lattice.clone().collect::<std::collections::BTreeSet<_>>()
         } else {
             std::collections::BTreeSet::new()
@@ -366,7 +370,9 @@ impl ExitLearning {
                         && comparable(sample)
                 };
                 let samples = by_position.get(&depth.opening_position_atoms).into_iter().flatten();
-                if samples.clone().next().is_none() && !self.open.as_ref().is_some_and(matches) {
+                if !covers_nonflat_disposal
+                    || (samples.clone().next().is_none() && !self.open.as_ref().is_some_and(matches))
+                {
                     return structural_exit(&depth, lots, opening_mark, state.config.contract.units().lot);
                 }
                 // A retained episode completed after this prefix was still open
