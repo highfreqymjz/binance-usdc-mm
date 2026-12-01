@@ -3050,7 +3050,20 @@ fn local_mark_risk(
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
     let (mut rate, law) = super::public_learner::official_mark::local_rate(config, public, state,
         &model.market, through, minimum)?;
-    let proof = model.execution.qualification.as_ref().ok_or("missing execution qualification")?;
+    // The Official Mark QR law gives the second-moment rate. Scored private
+    // command strata, where present, can only widen it by their observed
+    // conditional rates; without them the structural rate stands.
+    let Some(proof) = model.execution.qualification.as_ref() else {
+        return Ok(OfficialMarkRiskEvidence {
+            through: through.clone(), conditional_law_sha256: law,
+            future_domain_evidence_sha256: fingerprint(&("local-stationary-qr-rate-v1",
+                state.working_transition_cut()?, end))?,
+            market_parameters_sha256: model.market.parameters_sha256.clone(),
+            tick_atoms: state.config.contract.units().tick, valid_from_ns: state.clock_ns, operating_end_ns: end,
+            variation: MarkVariation { clock: MarkClock::Continuous { ticks_squared_per_second: rate },
+                uncovered_mass: Interval::point(0.0), uncovered_review_ticks_squared: None },
+        });
+    };
     if observations.is_empty() || observations.len() != proof.command_effects.len() {
         return Err("no matching scored command Mark strata".into());
     }

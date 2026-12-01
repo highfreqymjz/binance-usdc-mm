@@ -339,7 +339,9 @@ pub(in crate::model_lifecycle) fn local_rate(
     let scores = &law.prospective;
     let basis = market.basis_sha256()?;
     if !through.covers(&scored) || law.market_basis_sha256 != basis || prior.market_basis_sha256 != basis
-        || prior.receive_ns > mark.receive_ns || (prior.receive_ns == mark.receive_ns && prior.price_atoms != mark.price_atoms)
+        // A later Mark observation than the solve cut's shows coverage stayed
+        // continuous past that cut; the same receipt must agree on price.
+        || (prior.receive_ns == mark.receive_ns && prior.price_atoms != mark.price_atoms)
         || cursor.sampled_receive_ns != Some(mark.receive_ns)
         || prior.connection != cursor.connection || prior.epoch != cursor.epoch
         // A censored interval (a coverage gap) is excluded from the forward
