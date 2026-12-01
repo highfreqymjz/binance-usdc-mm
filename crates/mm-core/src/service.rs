@@ -27,6 +27,11 @@ impl Kind {
     pub fn is_query(self) -> bool {
         matches!(self, Self::QueryWeighted { .. })
     }
+    /// Requests that cannot change venue state: account queries, public
+    /// reads, WebSocket connects and messages (pings, subscriptions).
+    pub fn reads_only(self) -> bool {
+        matches!(self, Self::QueryWeighted { .. } | Self::PublicRead | Self::WsConnect | Self::WsMessage)
+    }
     /// Runtime reservations and protective footprint calculations share this
     /// exact cost derivation, including every configured weight window.
     pub fn costs(self, requests: &ManagedRequests) -> Result<Costs> {
