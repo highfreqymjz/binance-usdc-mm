@@ -5402,8 +5402,8 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
     };
     let mut saved_progress = progress(&current);
     let mut previous_progress = saved_progress;
-    let checkpoint_records = config.core_wal_checkpoint.every_records;
-    let checkpoint_bytes = match config.core_wal_checkpoint.every_bytes {
+    let checkpoint_records = crate::daemon::CheckpointConfig::default().every_records;
+    let checkpoint_bytes = match crate::daemon::CheckpointConfig::default().every_bytes {
         0 => config.core_wal_reserves().0.max(config.maximum_record_bytes as u64),
         bytes => bytes,
     };
