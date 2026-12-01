@@ -787,9 +787,9 @@ impl ConfigFile {
         if self.execution.emergency_only
             || self.control_socket.is_none()
             || self.runlog.is_none()
-            || (self.core.mandate.operating.is_none() && self.core.mandate.identification.is_none())
+            || self.core.mandate.operating.is_none()
         {
-            return Err("execution requires a primary sender, private evidence, a control socket, a runlog and an operating or identification mandate".into());
+            return Err("execution requires a primary sender, private evidence, a control socket, a runlog and an operating mandate".into());
         }
         Ok(())
     }

@@ -2,8 +2,8 @@
 # Start one Real Run (ExecStart of mm-real@.service): authorized Live account execution.
 # The instance config requires model_lifecycle (the Trader learns in process
 # and installs the model and control snapshot of its background solver),
-# execution (private feed + durable-before-send) and an operating or
-# identification authorization in core.mandate. Credentials come only from
+# execution (private feed + durable-before-send) and an operating
+# authorization in core.mandate. Credentials come only from
 # /etc/mm/INSTANCE.env (BINANCE_API_KEY and BINANCE_API_SECRET).
 #
 # usage: mm-real-run INSTANCE
@@ -94,8 +94,8 @@ lifecycle = c.get("model_lifecycle")
 if not isinstance(lifecycle, dict):
     problems.append("Real requires model_lifecycle")
 mandate = c["core"].get("mandate") or {}
-if mandate.get("operating") is None and mandate.get("identification") is None:
-    problems.append("Real requires an operating authorization or an identification authorization in core.mandate")
+if mandate.get("operating") is None:
+    problems.append("Real requires an operating authorization in core.mandate")
 for name in ("binding", "core"):
     contract = c[name]["contract"]
     caps = contract.get("capabilities") or {}

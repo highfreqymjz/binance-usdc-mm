@@ -119,9 +119,6 @@ impl TerminalExitOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum TerminalExitValuation {
     ConditionalBranches(Vec<TerminalExitOutcome>),
-    /// A forward-scored estimate of the whole exit value. Its prediction
-    /// interval has statistical coverage and carries no path probability.
-    ForwardScored(ValueVector),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -145,39 +142,20 @@ impl TerminalExitRow {
         Ok(())
     }
 
-    fn check_forward_score(value: &ValueVector) -> Result<()> {
-        value.validate()?;
-        if value.maker_notional != Interval::point(0.0)
-            || value.running_risk.lower < 0.0
-            || value.resources.iter().any(|resource| resource.lower < 0.0)
-        {
-            return Err("invalid forward-scored reduce-only exit value".into());
-        }
-        Ok(())
-    }
-
-    /// Enclose exit values in the legacy clearance calculation. A forward
-    /// score retains its prediction coverage when included in this envelope.
+    /// Enclose exit values over every branch with positive probability.
     pub fn clearance_value_envelope(&self, opening_mark_domain: Interval) -> Result<ValueVector> {
         self.check_opening_mark(opening_mark_domain)?;
-        match &self.valuation {
-            TerminalExitValuation::ForwardScored(value) => {
-                Self::check_forward_score(value)?;
-                Ok(value.clone())
-            }
-            TerminalExitValuation::ConditionalBranches(outcomes) => {
-                let mut envelope: Option<ValueVector> = None;
-                for outcome in outcomes {
-                    if let Some(value) = outcome.valued_branch(self.inventory_lots, opening_mark_domain)? {
-                        envelope = Some(match envelope {
-                            Some(prior) => prior.hull(&value)?,
-                            None => value,
-                        });
-                    }
-                }
-                envelope.ok_or_else(|| "terminal exit lacks a branch with positive probability".into())
+        let TerminalExitValuation::ConditionalBranches(outcomes) = &self.valuation;
+        let mut envelope: Option<ValueVector> = None;
+        for outcome in outcomes {
+            if let Some(value) = outcome.valued_branch(self.inventory_lots, opening_mark_domain)? {
+                envelope = Some(match envelope {
+                    Some(prior) => prior.hull(&value)?,
+                    None => value,
+                });
             }
         }
+        envelope.ok_or_else(|| "terminal exit lacks a branch with positive probability".into())
     }
 
     fn inventory_terminal(
@@ -185,13 +163,7 @@ impl TerminalExitRow {
         work: &mut dyn SolverWork,
     ) -> Result<InventoryTerminal> {
         self.check_opening_mark(opening_mark_domain)?;
-        let outcomes = match &self.valuation {
-            TerminalExitValuation::ForwardScored(value) => {
-                Self::check_forward_score(value)?;
-                return Ok(InventoryTerminal { lots: self.inventory_lots, disposal: value.clone(), wealth: None });
-            }
-            TerminalExitValuation::ConditionalBranches(outcomes) => outcomes,
-        };
+        let TerminalExitValuation::ConditionalBranches(outcomes) = &self.valuation;
         let count = outcomes.len();
         let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
         work.charge(count.saturating_mul(16 * (levels as usize + 1)))?;

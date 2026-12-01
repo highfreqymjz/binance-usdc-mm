@@ -1,6 +1,6 @@
 # Execution on the selected Live account, separately authorized.
 # The config must carry model_lifecycle, execution (private feed +
-# durable-before-send) and an operating or identification authorization in
+# durable-before-send) and an operating authorization in
 # core.mandate. This unit can send orders; it is started only after the user
 # has explicitly authorized account, market, capital, risk mandate, exit
 # policy and deadman/watchdog on this host.

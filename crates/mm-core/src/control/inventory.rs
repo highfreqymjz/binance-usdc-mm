@@ -85,10 +85,10 @@ pub(crate) fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usiz
 const MAXIMUM_STEP_POISSON_MEAN: f64 = 708.0;
 
 pub(super) fn validate_solver_settings(
-    maximum_work: usize, maximum_step: f64, poisson_tail: f64, tolerance: &ValueVector,
+    maximum_work: usize, poisson_tail: f64, tolerance: &ValueVector,
 ) -> Result<()> {
     tolerance.validate()?;
-    if maximum_work == 0 || !maximum_step.is_finite() || maximum_step <= 0.0
+    if maximum_work == 0
         || !(0.0 < poisson_tail && poisson_tail < 1.0)
         || [tolerance.maker_notional, tolerance.profit, tolerance.running_risk].iter()
             .chain(&tolerance.resources).any(|bound| bound.lower != 0.0 || bound.upper <= 0.0)
@@ -1656,7 +1656,6 @@ pub struct InventoryTerminal {
 #[serde(deny_unknown_fields)]
 pub struct InventoryBoundary {
     pub terminal: Vec<InventoryTerminal>,
-    pub maximum_step_seconds: f64,
     pub poisson_tail_tolerance: f64,
     pub maximum_solver_work: usize,
     /// Upper bound on place, amend, cancel and reduce requests through T,
@@ -2136,7 +2135,7 @@ impl InventoryBoundary {
     pub(super) fn validate(&self) -> Result<()> {
         self.model_error.validate()?;
         validate_solver_settings(
-            self.maximum_solver_work, self.maximum_step_seconds, self.poisson_tail_tolerance,
+            self.maximum_solver_work, self.poisson_tail_tolerance,
             &self.time_value_tolerance,
         )?;
         if self.terminal.is_empty()

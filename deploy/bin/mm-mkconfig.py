@@ -397,22 +397,8 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     if policy["account_product_access_confirmed"] is not True:
         raise Refused("account product eligibility must be confirmed")
     mandate = policy["mandate"]
-    if not (mandate.get("operating") or mandate.get("identification")):
+    if not mandate.get("operating"):
         raise Refused("missing Live risk mandate")
-    identification = mandate.get("identification")
-    if identification is not None:
-        required_identification = {
-            "expires_ns", "review_ns", "minimum_fills", "evidence_window_ns", "minimum_effect_samples",
-        }
-        if not isinstance(identification, dict) or set(identification) != required_identification:
-            raise Refused("identification authorization requires " + ", ".join(sorted(required_identification)))
-        for field in required_identification:
-            if type(identification[field]) is not int or identification[field] <= 0:
-                raise Refused("identification authorization requires a positive integer for " + field)
-        if (identification["evidence_window_ns"] < identification["review_ns"]
-                or type(mandate.get("expires_ns")) is not int
-                or identification["expires_ns"] > mandate["expires_ns"]):
-            raise Refused("identification evidence window or end exceeds its authorization")
     end = mandate.get("expires_ns")
     cutoff = mandate.get("disposal_cutoff_ns")
     if type(end) is not int or type(cutoff) is not int or not time.time_ns() < end <= cutoff <= U64:

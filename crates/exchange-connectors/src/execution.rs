@@ -392,7 +392,7 @@ pub(crate) fn write_deadline(state: &mm_core::engine::State, id: u64) -> Result<
         let h = state.health.as_ref().ok_or("account health missing")?;
         deadline = [
             deadline,
-            state.feedback_send_deadline_ns(id).map_err(|_| WRITE_NOT_COVERED)?,
+            state.feedback_review_deadline_ns(id).map_err(|_| WRITE_NOT_COVERED)?,
             h.valid_until_ns,
             h.public_valid_until_ns,
             h.private_valid_until_ns,

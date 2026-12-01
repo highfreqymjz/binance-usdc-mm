@@ -36,8 +36,6 @@ pub struct Report {
     pub booked_notional_atoms: i128,
     /// Maker notional of fills the venue flagged Maker, money atoms.
     pub maker_notional_atoms: i128,
-    pub identification_maker_notional_atoms: i128,
-    pub non_identification_maker_notional_atoms: i128,
     /// Margin occupied by the position and the resting orders, averaged
     /// over the elapsed period (money units), and the net profit per unit
     /// of occupied capital per elapsed second.
@@ -116,7 +114,6 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     let mut gross_18 = 0i128;
     let mut booked_notional = 0i128;
     let mut maker_notional = 0i128;
-    let mut identification_notional = 0i128;
     let mut funding_receipts = 0usize;
     let mut funding_without_time = 0usize;
     let mut funding_18 = 0i128;
@@ -125,8 +122,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     let mut capital_receipts = 0usize;
     let mut external_capital_18 = 0i128;
     let mut unresolved = Vec::new();
-    // Liquidity and ownership metadata can arrive after the first booking.
-    let mut booked_trade_metadata = BTreeMap::<u64, (i128, Option<bool>, Option<u64>)>::new();
+    // Liquidity metadata can arrive after the first booking.
+    let mut booked_trade_metadata = BTreeMap::<u64, (i128, Option<bool>)>::new();
     projection.visit_bookings(|sequence, batch| {
         if sequence <= opening_sequence || sequence > closing_sequence {
             return Err("operating booking is outside the closing reconciliation range".into());
@@ -136,9 +133,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
                 .checked_add(trade.fee_delta_18)
                 .ok_or("period fee overflow")?;
             if !trade.newly_booked {
-                if let Some((_, maker, order_id)) = booked_trade_metadata.get_mut(&trade.trade_id) {
+                if let Some((_, maker)) = booked_trade_metadata.get_mut(&trade.trade_id) {
                     *maker = (*maker).or(trade.maker);
-                    *order_id = (*order_id).or(trade.order_id);
                 }
                 continue;
             }
@@ -148,7 +144,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
                 .ok_or("period gross cash overflow")?;
             booked_notional = booked_notional.checked_add(trade.notional_atoms)
                 .ok_or("period notional overflow")?;
-            if booked_trade_metadata.insert(trade.trade_id, (trade.notional_atoms, trade.maker, trade.order_id)).is_some() {
+            if booked_trade_metadata.insert(trade.trade_id, (trade.notional_atoms, trade.maker)).is_some() {
                 return Err("operating ledger contains a duplicate initial trade booking".into());
             }
         }
@@ -172,15 +168,11 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         }
         Ok(())
     })?;
-    for (notional, maker, order_id) in booked_trade_metadata.into_values() {
+    for (notional, maker) in booked_trade_metadata.into_values() {
         match maker {
             Some(true) => {
                 maker_fills += 1;
                 maker_notional = maker_notional.checked_add(notional).ok_or("Maker notional overflow")?;
-                if order_id.map(|id| projection.is_identification_order(id)).transpose()?.unwrap_or(false) {
-                    identification_notional = identification_notional.checked_add(notional)
-                        .ok_or("identification notional overflow")?;
-                }
             }
             Some(false) => taker_fills += 1,
             None => unflagged += 1,
@@ -233,8 +225,6 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         booked_gross_execution_cash_18: gross_18,
         booked_notional_atoms: booked_notional,
         maker_notional_atoms: maker_notional,
-        identification_maker_notional_atoms: identification_notional,
-        non_identification_maker_notional_atoms: maker_notional - identification_notional,
         capital_mean_money,
         capital_return_rate: (capital_mean_money > 0.0 && elapsed > 0.0)
             .then(|| profit_money / capital_mean_money / elapsed),
@@ -324,7 +314,7 @@ mod tests {
                 "loss_reference_equity_product_atoms": 100,
                 "capital_authorization": CapitalAuthorization::AccountEquity,
                 "protected_product_atoms": 0, "maximum_loss_product_atoms": 10,
-                "experiment_loss_product_atoms": 0, "provenance": "report test",
+                "provenance": "report test",
                 "expires_ns": null, "quote_sides": null, "exit_policy": null
             },
             "maximum_orders": 1, "maximum_book_levels": 1, "maximum_frame_facts": 1,
