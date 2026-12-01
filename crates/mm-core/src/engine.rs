@@ -4356,6 +4356,13 @@ impl State {
         if obligations.len() >= 2 || obligations.values().any(|order| order.side == i64::from(*side)) {
             return Ok(Err(format!("{} open obligations, one on this side", obligations.len())));
         }
+        // Identification learns execution; it does not warehouse inventory.
+        // Holding a position, probes go on the side that reduces it (Tokyo
+        // 06:25–06:32 UTC: four ask probes filled in a row, −0.28 SOL, while
+        // the bid probe ranked 2.5% below the touch).
+        if self.ledger.position.signum() == i64::from(*side) {
+            return Ok(Err("identification inventory is already on this side".into()));
+        }
         let contract = &self.config.contract;
         let (price_atoms, quantity) = self.units(*price, *lots)?;
         let minimum = contract.minimum_post_lots(price_atoms)?;
