@@ -158,7 +158,11 @@ impl ExecutionBelief {
     }
 }
 
-/// The public level bounds displayed external size from above. The private
+/// Displayed size a passive order at `price_atoms` waits behind: every
+/// covered level at an equal or better price. A same-price aggregate trade
+/// reaches a deeper level only after the takers consume the better levels,
+/// so a level behind the touch is not served by touch trades alone. The
+/// public levels bound displayed external size from above. The private
 /// resting quantity is an upper bound on our visible size, and its presence
 /// in this particular public update is not established.
 pub fn covered_depth_lots(
@@ -171,16 +175,16 @@ pub fn covered_depth_lots(
         return None;
     }
     let coverage = book.coverage.as_ref()?;
-    let level = if side > 0 {
+    let depth = if side > 0 {
         if price_atoms < coverage.bid_floor {
             return None;
         }
-        book.bids.get(&price_atoms).copied().unwrap_or(0)
+        book.bids.range(price_atoms..).try_fold(0i64, |sum, (_, size)| sum.checked_add(*size))?
     } else {
         if price_atoms > coverage.ask_ceiling {
             return None;
         }
-        book.asks.get(&price_atoms).copied().unwrap_or(0)
+        book.asks.range(..=price_atoms).try_fold(0i64, |sum, (_, size)| sum.checked_add(*size))?
     };
-    Some(level / lot)
+    Some(depth / lot)
 }
