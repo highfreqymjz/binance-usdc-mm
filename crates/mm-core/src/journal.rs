@@ -1501,10 +1501,8 @@ impl Journal {
     /// Stage an order attempt, then move its ordered byte prefix to the
     /// durability worker. The caller may stage later facts while it runs.
     pub(crate) fn append_async<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
-        self.finish_flush(false)?;
-        if self.flush.is_some() {
-            return Err("order admission journal flush is still in progress".into());
-        }
+        // A per-turn flush of deferred records may still run: wait for it.
+        self.finish_flush(true)?;
         let sequence = self.stage(event, class)?;
         self.flush_pending_async()?;
         Ok(sequence)

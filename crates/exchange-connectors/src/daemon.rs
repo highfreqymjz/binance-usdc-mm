@@ -2074,7 +2074,12 @@ pub(crate) fn run_stoppable(
             let committing = Instant::now();
             let admission_flushing = engine.journal_flush_in_progress()?;
             if !admission_flushing {
-                engine.commit_pending()?;
+                // What is still pending here is deferrable (public evidence,
+                // health, read-only service records): its fsync runs on the
+                // flush thread. Synced inline it blocked this thread about
+                // 60 times a second on Tokyo (IO pressure ~11%). Anything a
+                // send, fill or checkpoint needs is made durable on its own.
+                engine.flush_pending_async()?;
             }
             latency.record_since(Stage::WalCommit, committing);
             // An order write not yet at its socket is checked once against
