@@ -1034,7 +1034,7 @@ impl OwnDisplayedIndex {
             *remaining = remaining.checked_add(next.size).ok_or("own remaining quantity overflow")?;
             for &price in &next.prices {
                 let size = totals.entry((next.side, price)).or_default();
-                *size = size.checked_add(next.size).ok_or("own displayed size overflow")?;
+                *size = size.saturating_add(next.size);
             }
             self.orders.insert(id, next);
         }
@@ -2372,8 +2372,8 @@ impl State {
                 let state_count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
                     .map_err(|_| "Funding inventory lattice size overflow")?;
                 let count = funding_scope.settlements.len();
-                let cash_count = state_count.checked_mul(count).ok_or("Funding cash work overflow")?;
-                work.charge(cash_count.checked_add(count).ok_or("Funding cash work overflow")?)?;
+                let cash_count = state_count.saturating_mul(count);
+                work.charge(cash_count.saturating_add(count))?;
                 reserve_solver_buffers(&mut work, &[
                     (count, std::mem::size_of::<InventoryFunding>()),
                     (cash_count, std::mem::size_of::<Interval>()),
@@ -2663,8 +2663,7 @@ impl State {
             return Ok(InventoryReferenceResult::FrozenPerturbation(change));
         }
         work.charge(count)?;
-        reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, count.checked_mul(4)
-            .ok_or("inventory allocation size overflow")?)?;
+        reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, count.saturating_mul(4))?;
         let (candidates, surface_complete_by_side) =
             self.inventory_reference_candidates(inputs.clone(), model, &lattice, continuation, &mut work)?;
         let surface_complete = surface_complete_by_side.into_iter().all(|covered| covered);

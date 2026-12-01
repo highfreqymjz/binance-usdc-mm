@@ -186,8 +186,8 @@ fn resting_successor_inventory(
             (order.remaining_lots, order.remaining_lots)
         };
         let delta = if order.side > 0 { (low, high) } else { (-high, -low) };
-        bounds.0 = bounds.0.checked_add(delta.0).ok_or("resting successor inventory overflow")?;
-        bounds.1 = bounds.1.checked_add(delta.1).ok_or("resting successor inventory overflow")?;
+        bounds.0 = bounds.0.saturating_add(delta.0);
+        bounds.1 = bounds.1.saturating_add(delta.1);
     }
     Ok(bounds.0..=bounds.1)
 }
@@ -209,7 +209,7 @@ fn command_joint_resting_value(
     source_age_ns: std::ops::RangeInclusive<u64>,
     work: &mut dyn SolverWork,
 ) -> Result<ValueVector> {
-    let order_count = input.orders.len().checked_add(1).ok_or("command portfolio size overflow")?;
+    let order_count = input.orders.len().saturating_add(1);
     reserve_solver_items::<(usize, &KernelOrder)>(work, order_count)?;
     let mut ordered = Vec::new();
     ordered.try_reserve_exact(order_count)
@@ -248,8 +248,7 @@ fn command_joint_resting_value(
         RestingAge::Unknown => None,
     };
     let portfolio_match_work = continuation.joint_resting_portfolios.len()
-        .checked_mul(ordered.len())
-        .ok_or("command portfolio match work overflow")?;
+        .saturating_mul(ordered.len());
     work.charge(portfolio_match_work)?;
     let mut portfolios = continuation.joint_resting_portfolios.iter().filter(|portfolio| {
         portfolio.inventory_lots == input.inventory_lots
@@ -333,8 +332,7 @@ fn command_joint_resting_value(
         };
         let subset_search_levels = usize::BITS - portfolio.subsets.len().leading_zeros();
         let subset_search_work = (subset_search_levels as usize + 1)
-            .checked_mul(ordered.len())
-            .ok_or("command subset search work overflow")?;
+            .saturating_mul(ordered.len());
         work.charge(ordered.len())?;
         for inventory in resting_successor_inventory(
             input.inventory_lots, &ordered, &survivor_remaining, mask, Some((target_index, target_fill_lots)),
@@ -569,8 +567,8 @@ fn fill_total_bounds(
         if minimum > maximum {
             return Err("fill interval has no legal integer quantity".into());
         }
-        low = low.checked_add(minimum).ok_or("shared fill quantity overflow")?;
-        high = high.checked_add(maximum).ok_or("shared fill quantity overflow")?;
+        low = low.saturating_add(minimum);
+        high = high.saturating_add(maximum);
     }
     Ok((low, high))
 }
@@ -640,7 +638,7 @@ impl InventoryReview {
                 }
             }
         }
-        let cost = rows.len().checked_mul(2).ok_or("inventory review work overflow")?;
+        let cost = rows.len().saturating_mul(2);
         work.charge(cost)?;
         let mut scratch = MixtureScratch::default();
         let duration = scratch.interval(rows.iter().map(|row| (row.probability, row.elapsed_seconds)))?;
@@ -749,8 +747,7 @@ impl InventoryReview {
             .ok_or("Unknown: Keep review is past the operating endpoint")? as f64 / 1e9;
         let fee_quantum = 10_f64.powi(-i32::from(fee_rounding_scale)).next_up();
         let rows = self.resting_forecast_rows(input, work)?;
-        let row_work = rows.len().checked_mul(input.orders.len().max(1))
-            .ok_or("Keep review work overflow")?;
+        let row_work = rows.len().saturating_mul(input.orders.len().max(1));
         work.charge(row_work)?;
         // Share probability dependencies only after matching the entire ordered
         // public partition. Own fills and rewards belong to the conditional law.
@@ -758,7 +755,7 @@ impl InventoryReview {
             row.event, row.probability, row.elapsed_seconds, row.time_support_seconds,
             row.mark_change_ticks, row.trade_lot_support, row.bid_after_ticks, row.ask_after_ticks,
         );
-        work.charge(self.rows.len().checked_add(rows.len()).ok_or("Keep public partition work overflow")?)?;
+        work.charge(self.rows.len().saturating_add(rows.len()))?;
         let same_public_law = self.rows.iter().filter(|row| row.probability.upper > 0.0).map(public_row)
             .eq(rows.iter().filter(|row| row.probability.upper > 0.0).map(public_row));
         let law = if same_public_law {
@@ -804,8 +801,7 @@ impl InventoryReview {
             // Suffix envelopes let each leaf find the remaining price union
             // by binary search without enumerating allocations across orders.
             let levels = usize::BITS - execution_bands.len().leading_zeros();
-            work.charge(execution_bands.len().checked_mul(levels as usize + 1)
-                .ok_or("Keep execution envelope work overflow")?)?;
+            work.charge(execution_bands.len().saturating_mul(levels as usize + 1))?;
             execution_bands.sort_unstable_by_key(|band| band.maximum_lots);
             for index in (0..execution_bands.len().saturating_sub(1)).rev() {
                 execution_bands[index].net_per_lot = execution_bands[index].net_per_lot
@@ -872,15 +868,12 @@ impl InventoryReview {
                             return Err("Unknown: Keep successor age exceeds the certified time domain".into());
                         }
                         Ok((
-                            age.checked_add(minimum_elapsed as u64)
-                                .ok_or("Unknown: Keep minimum successor age overflow")?,
-                            age.checked_add(maximum_elapsed as u64)
-                                .ok_or("Unknown: Keep maximum successor age overflow")?,
+                            age.saturating_add(minimum_elapsed as u64),
+                            age.saturating_add(maximum_elapsed as u64),
                         ))
                     };
                     let portfolio_match_work = continuation.joint_resting_portfolios.len()
-                        .checked_mul(ordered.len())
-                        .ok_or("Keep portfolio match work overflow")?;
+                        .saturating_mul(ordered.len());
                     work.charge(portfolio_match_work)?;
                     let mut matching = continuation.joint_resting_portfolios.iter().filter(|portfolio| {
                         portfolio.inventory_lots == input.inventory_lots
@@ -947,8 +940,7 @@ impl InventoryReview {
                     let mut combined = None::<ValueVector>;
                     let subset_search_levels = usize::BITS - portfolio.subsets.len().leading_zeros();
                     let subset_search_work = (subset_search_levels as usize + 1)
-                        .checked_mul(ordered.len())
-                        .ok_or("Keep subset search work overflow")?;
+                        .saturating_mul(ordered.len());
                     for mask in possible_masks {
                         if mask == 0 {
                             combined = Some(combined.map_or(Ok(ValueVector::zero()), |value| value.hull(&ValueVector::zero()))?);
@@ -1115,8 +1107,7 @@ pub(crate) fn gross_capital_money(
     let units = contract.units();
     // The control Mark is floored to ticks. Include the remainder of
     // the upper tick when bounding margin in exchange price atoms.
-    let mark_ticks = (mark_support.upper.ceil() as i128).checked_add(1)
-        .ok_or("capital Mark price overflow")?;
+    let mark_ticks = (mark_support.upper.ceil() as i128).saturating_add(1);
     let price_ticks = mark_ticks.max(i128::from(quoted_price));
     let price_atoms = price_ticks.checked_mul(i128::from(units.tick))
         .and_then(|price| i64::try_from(price).ok()).ok_or("capital price overflow")?;
@@ -1134,12 +1125,12 @@ fn mix_command_forecast(
 ) -> Result<[Interval; 4]> {
     let count = branches.len();
     let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
-    let units = count.checked_mul(2 * levels as usize + 10)
-        .and_then(|units| units.checked_mul(4)).ok_or("command forecast work overflow")?;
+    let units = count.saturating_mul(2 * levels as usize + 10)
+        .saturating_mul(4);
     work.charge(units)?;
     // Each column reuses the same endpoint and suffix buffers. Vec growth can
     // reserve up to twice the required length when a larger mixture arrives.
-    let capacity = count.checked_mul(2).ok_or("command forecast allocation overflow")?;
+    let capacity = count.saturating_mul(2);
     reserve_solver_buffers(work, &[
         (capacity, std::mem::size_of::<(Interval, f64)>()),
         (capacity, std::mem::size_of::<f64>()),
@@ -1206,7 +1197,7 @@ impl CommandForecast {
     }
 
     fn reserve_row(&mut self, additional: usize, work: &mut dyn SolverWork) -> Result<()> {
-        let needed = self.branches.len().checked_add(additional).ok_or("command forecast branch count overflow")?;
+        let needed = self.branches.len().saturating_add(additional);
         if needed > self.branches.capacity() {
             let capacity = needed.checked_next_power_of_two().ok_or("command forecast capacity overflow")?;
             reserve_solver_items::<CommandForecastBranch>(work, capacity)?;
@@ -1278,8 +1269,7 @@ pub(super) fn command_inventory_state(
             .collect::<Result<Vec<_>>>()?,
     );
     let gross_lots = input.inventory_lots.unsigned_abs()
-        .checked_add(order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots)).unsigned_abs())
-        .ok_or("reference gross exposure overflow")?;
+        .saturating_add(order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots)).unsigned_abs());
     // No private joint law identifies these fills conditional on a command
     // result. Enclose all executions without multiplying marginal laws.
     for quote in &other_orders {
@@ -1287,17 +1277,16 @@ pub(super) fn command_inventory_state(
             return Err("invalid concurrent reference order".into());
         }
         if quote.side > 0 {
-            other_bounds.1 = other_bounds.1.checked_add(quote.remaining_lots).ok_or("reference buy support overflow")?;
+            other_bounds.1 = other_bounds.1.saturating_add(quote.remaining_lots);
         } else {
             other_bounds.0 = other_bounds.0.checked_sub(quote.remaining_lots).ok_or("reference sell support overflow")?;
         }
-        other_fee_lots = other_fee_lots.checked_add(quote.remaining_lots).ok_or("reference fee support overflow")?;
+        other_fee_lots = other_fee_lots.saturating_add(quote.remaining_lots);
         let quantity = Interval::point(0.0).hull(Interval::from_integer(i128::from(quote.remaining_lots)));
         let price = Interval::from_integer(i128::from(quote.price_ticks));
         other_notional = other_notional.add(quantity.mul(price)?)?;
     }
-    let gross_lots = gross_lots.checked_add(other_fee_lots.unsigned_abs())
-        .ok_or("reference gross exposure overflow")?;
+    let gross_lots = gross_lots.saturating_add(other_fee_lots.unsigned_abs());
     let scope = super::snapshot::ClearanceScope {
         portfolio_lots: u32::try_from(gross_lots - input.inventory_lots.unsigned_abs())
             .map_err(|_| "command portfolio exceeds lot capacity")?,
@@ -1318,8 +1307,8 @@ pub(super) fn command_inventory_state(
         let maximum = order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots));
         let target = if order.side > 0 { (0, maximum) } else { (-maximum, 0) };
         let executable_fills = (
-            target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
-            target.1.checked_add(other_bounds.1).ok_or("reference maximum fill overflow")?,
+            target.0.saturating_add(other_bounds.0),
+            target.1.saturating_add(other_bounds.1),
         );
         work.reserve(1 << 16)?;
         let context_sha256 = crate::joint::controller::fingerprint(&(
@@ -1351,15 +1340,13 @@ pub(super) fn command_inventory_state(
         if bounds.len() != count {
             return Err("Unknown: terminal-truncated command does not cover every positive-mass review row".into());
         }
-        let outcome_count = bounds.iter().try_fold(0usize, |total, branch| {
-            total.checked_add(branch.outcomes.len()).ok_or("terminal command outcome count overflow")
-        })?;
+        let outcome_count = bounds.iter().map(|branch| branch.outcomes.len()).sum::<usize>();
         reserve_solver_buffers(work, &[
             (count, std::mem::size_of::<InventoryReviewRow>()),
             (outcome_count, std::mem::size_of::<InventoryReviewOutcome>()),
             (outcome_count, std::mem::size_of::<InventoryReviewPath>() + 2 * std::mem::size_of::<usize>() + 64),
         ])?;
-        work.charge(count.checked_add(outcome_count).ok_or("terminal command review work overflow")?)?;
+        work.charge(count.saturating_add(outcome_count))?;
         let rows = branches.iter().zip(bounds).map(|(row, bounds)| {
             if row.sha256 != bounds.public_row_sha256 {
                 return Err("Unknown: terminal command path differs from its public review row".into());
@@ -1416,7 +1403,7 @@ pub(super) fn command_inventory_state(
     let capital = Interval::new(0.0, gross_capital_money(
         contract, input.mark_support_ticks, quoted_price, gross_lots,
     )?)?;
-    let other_work = review.rows.len().checked_mul(other_orders.len()).ok_or("command review work overflow")?;
+    let other_work = review.rows.len().saturating_mul(other_orders.len());
     work.charge(other_work)?;
     let mut forecast_data = forecast.as_ref().and_then(|_| {
         let mut data = CommandForecast::default();
@@ -1478,12 +1465,11 @@ pub(super) fn command_inventory_state(
             let price = Interval::from_integer(i128::from(quote.price_ticks));
             other_edge = other_edge.add(quantity.mul(review_mark.sub(price)?)?)?;
         }
-        let support_count = cell.probabilities.len().checked_add(cell.settled_fills.len())
-            .ok_or("command outcome support overflow")?;
+        let support_count = cell.probabilities.len().saturating_add(cell.settled_fills.len());
         // Counting and evaluating both scan zero-mass entries as well.
-        work.charge(support_count.checked_mul(2).ok_or("command outcome work overflow")?)?;
+        work.charge(support_count.saturating_mul(2))?;
         let outcome_count = cell.outcomes().count();
-        let outcome_capacity = outcome_count.checked_mul(2).ok_or("command outcome allocation overflow")?;
+        let outcome_capacity = outcome_count.saturating_mul(2);
         reserve_solver_items::<InventoryReviewOutcome>(work, outcome_capacity)?;
         if let Some(data) = &mut forecast_data
             && data.reserve_row(outcome_count, work).is_err()
@@ -1527,8 +1513,8 @@ pub(super) fn command_inventory_state(
                     let path_score = constraints.map(|weights| weights.score(&path_at_cut)).transpose()?;
                     let target = if order.side > 0 { (0, maximum) } else { (-maximum, 0) };
                     let signed_fill_lots = (
-                        target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
-                        target.1.checked_add(other_bounds.1).ok_or("reference maximum fill overflow")?,
+                        target.0.saturating_add(other_bounds.0),
+                        target.1.saturating_add(other_bounds.1),
                     );
                     if let Some(data) = &mut forecast_data {
                         data.branches.push(CommandForecastBranch {
@@ -1614,8 +1600,8 @@ pub(super) fn command_inventory_state(
             }
             let target = if order.side > 0 { (minimum, maximum) } else { (-maximum, -minimum) };
             let bounds = (
-                target.0.checked_add(other_bounds.0).ok_or("reference minimum fill overflow")?,
-                target.1.checked_add(other_bounds.1).ok_or("reference maximum fill overflow")?,
+                target.0.saturating_add(other_bounds.0),
+                target.1.saturating_add(other_bounds.1),
             );
             let filled = Interval::from_integer(i128::from(minimum))
                 .hull(Interval::from_integer(i128::from(maximum)));
@@ -1660,8 +1646,8 @@ pub(super) fn command_inventory_state(
             // every ordering by adding the same-side target prefix to the
             // two-sided executable support of the rest of the portfolio.
             let fill_prefix = (
-                target.0.min(0).checked_add(other_bounds.0).ok_or("reference minimum fill prefix overflow")?,
-                target.1.max(0).checked_add(other_bounds.1).ok_or("reference maximum fill prefix overflow")?,
+                target.0.min(0).saturating_add(other_bounds.0),
+                target.1.max(0).saturating_add(other_bounds.1),
             );
             let prefix = Interval::from_integer(i128::from(fill_prefix.0))
                 .hull(Interval::from_integer(i128::from(fill_prefix.1)));
@@ -1770,37 +1756,24 @@ impl ServiceTailKey {
 impl InventoryReviewKernel {
     pub(super) fn new(input: &KernelInput<'_>, work: &mut dyn SolverWork) -> Result<Self> {
         let order_validation_work = input.orders.len()
-            .checked_mul(usize::BITS as usize)
-            .ok_or("kernel order validation work overflow")?;
+            .saturating_mul(usize::BITS as usize);
         work.charge(order_validation_work)?;
         reserve_solver_items::<u64>(work, input.orders.len())?;
         input.validate()?;
         let p = &input.law.parameters;
         let n = p.channels.len();
         let beta_count = p.beta.len();
-        let coefficient_count = n.checked_mul(beta_count)
-            .ok_or("kernel coefficient allocation overflow")?;
-        let memory_values = input.memory_h.iter().try_fold(0usize, |total, row| {
-            total.checked_add(row.len()).ok_or("kernel memory allocation overflow")
-        })?;
-        let excitation_rows = p.excitation.iter().try_fold(0usize, |total, channel| {
-            total.checked_add(channel.len()).ok_or("kernel excitation allocation overflow")
-        })?;
+        let coefficient_count = n.saturating_mul(beta_count);
+        let memory_values = input.memory_h.iter().map(|row| row.len()).sum::<usize>();
+        let excitation_rows = p.excitation.iter().map(|channel| channel.len()).sum::<usize>();
         let excitation_values = p.excitation.iter().flat_map(|channel| channel.iter())
-            .try_fold(0usize, |total, row| {
-                total.checked_add(row.len()).ok_or("kernel excitation allocation overflow")
-            })?;
-        let weight_values = p.channels.iter().try_fold(0usize, |total, channel| {
-            total.checked_add(channel.weights.len()).ok_or("kernel weight allocation overflow")
-        })?;
-        let mark_bins = p.channels.iter().try_fold(0usize, |total, channel| {
-            total.checked_add(channel.marks.bins.len()).ok_or("kernel mark allocation overflow")
-        })?;
-        let work_units = n.checked_mul(input.features.len())
-            .and_then(|count| count.checked_add(excitation_values))
-            .and_then(|count| count.checked_add(mark_bins))
-            .and_then(|count| count.checked_add(input.orders.len()))
-            .ok_or("kernel construction work overflow")?;
+            .map(|row| row.len()).sum::<usize>();
+        let weight_values = p.channels.iter().map(|channel| channel.weights.len()).sum::<usize>();
+        let mark_bins = p.channels.iter().map(|channel| channel.marks.bins.len()).sum::<usize>();
+        let work_units = n.saturating_mul(input.features.len())
+            .saturating_add(excitation_values)
+            .saturating_add(mark_bins)
+            .saturating_add(input.orders.len());
         work.charge(work_units)?;
         reserve_solver_buffers(work, &[
             (n, std::mem::size_of::<Interval>()),
@@ -1890,24 +1863,19 @@ impl InventoryReviewKernel {
             .count();
         let channels = self.hazards.baseline.len();
         let decays = self.hazards.beta.len();
-        let per_boundary = channels.checked_mul(decays.checked_mul(4)
-            .and_then(|count| count.checked_add(4)).ok_or("hazard work overflow")?)
-            .and_then(|count| count.checked_add(decays.checked_mul(3)?))
-            .and_then(|count| count.checked_add(1))
-            .ok_or("hazard work overflow")?;
-        let work_units = per_boundary.checked_mul(missing_boundaries)
-            .and_then(|count| count.checked_add(channels.checked_mul(decays.checked_mul(2)?)?))
-            .ok_or("hazard work overflow")?;
+        let per_boundary = channels.saturating_mul(decays.saturating_mul(4).saturating_add(4))
+            .saturating_add(decays.saturating_mul(3))
+            .saturating_add(1);
+        let work_units = per_boundary.saturating_mul(missing_boundaries)
+            .saturating_add(channels.saturating_mul(decays.saturating_mul(2)));
         work.charge(work_units)?;
         if missing_boundaries > 0 {
             reserve_solver_items::<(u64, HazardBoundary)>(work, missing_boundaries)?;
         }
         reserve_solver_items::<((u64, u64), Integrals)>(work, 1)?;
-        let boundary_values = decays.checked_add(channels)
-            .and_then(|count| count.checked_mul(missing_boundaries))
-            .ok_or("hazard boundary allocation overflow")?;
-        let arrival_sources = channels.checked_add(2)
-            .ok_or("hazard integral allocation overflow")?;
+        let boundary_values = decays.saturating_add(channels)
+            .saturating_mul(missing_boundaries);
+        let arrival_sources = channels.saturating_add(2);
         reserve_solver_buffers(work, &[
             (boundary_values, std::mem::size_of::<Interval>()),
             (arrival_sources, std::mem::size_of::<Interval>()),
@@ -1952,11 +1920,9 @@ impl InventoryReviewKernel {
             let additional = maximum.saturating_sub(retained);
             // Two endpoints for the structural tail and one physical cap.
             let per_lot = self.quantity_laws[channel].tail_work()?
-                .checked_mul(3)
-                .and_then(|count| count.checked_add(16))
-                .ok_or("shared fill prefix work overflow")?;
-            work.charge(additional.checked_mul(per_lot).and_then(|count| count.checked_add(1))
-                .ok_or("shared fill prefix work overflow")?)?;
+                .saturating_mul(3)
+                .saturating_add(16);
+            work.charge(additional.saturating_mul(per_lot).saturating_add(1))?;
             reserve_solver_items::<FillMoments>(work, additional)?;
             reserve_solver_items::<Interval>(work, additional)?;
             if !self.fill_prefixes.contains_key(&key) {
@@ -2071,10 +2037,8 @@ impl InventoryReviewKernel {
         }
         let horizon = input.horizon_seconds;
         let fill_evidence_through = input.fill_evidence_through_ns();
-        work.charge(ARRIVAL_BOUNDARIES_NS.len().checked_add(3)
-            .ok_or("review breakpoint work overflow")?)?;
-        reserve_solver_items::<f64>(work, ARRIVAL_BOUNDARIES_NS.len().checked_add(3)
-            .ok_or("review breakpoint allocation overflow")?)?;
+        work.charge(ARRIVAL_BOUNDARIES_NS.len().saturating_add(3))?;
+        reserve_solver_items::<f64>(work, ARRIVAL_BOUNDARIES_NS.len().saturating_add(3))?;
         let mut breaks: Vec<_> = ARRIVAL_BOUNDARIES_NS.into_iter()
             .map(|ns| ns as f64 / 1e9)
             .filter(|&seconds| seconds < horizon)
@@ -2084,27 +2048,23 @@ impl InventoryReviewKernel {
             breaks.push(earliest_deadline);
         }
         breaks.push(horizon);
-        let sort_work = breaks.len().checked_mul(usize::BITS as usize)
-            .ok_or("review breakpoint sort work overflow")?;
+        let sort_work = breaks.len().saturating_mul(usize::BITS as usize);
         work.charge(sort_work)?;
         breaks.sort_by(|a, b| a.partial_cmp(b).expect("finite breakpoints"));
         breaks.dedup();
 
         let side_orders = input.orders.len();
-        work.charge(side_orders.checked_mul(4).and_then(|count| count.checked_add(1))
-            .ok_or("FIFO ladder work overflow")?)?;
-        let ladder_capacity = side_orders.checked_mul(2).ok_or("FIFO ladder capacity overflow")?;
+        work.charge(side_orders.saturating_mul(4).saturating_add(1))?;
+        let ladder_capacity = side_orders.saturating_mul(2);
         reserve_solver_items::<(usize, i64, Interval)>(work, ladder_capacity)?;
         reserve_solver_items::<Fill>(work, ladder_capacity)?;
         let bids = Ladder::build(input, 1)?;
         let asks = Ladder::build(input, -1)?;
         let bid_fills = bids.fill_support(service_fraction)?;
         let ask_fills = asks.fill_support(service_fraction)?;
-        let rows_per_segment = self.quantity_laws.len().checked_add(4)
-            .ok_or("review row capacity overflow")?;
-        let row_capacity = breaks.windows(2).count().checked_mul(rows_per_segment)
-            .and_then(|count| count.checked_add(1))
-            .ok_or("review row capacity overflow")?;
+        let rows_per_segment = self.quantity_laws.len().saturating_add(4);
+        let row_capacity = breaks.windows(2).count().saturating_mul(rows_per_segment)
+            .saturating_add(1);
         reserve_solver_items::<StepRow>(work, row_capacity)?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(row_capacity)
@@ -2117,10 +2077,9 @@ impl InventoryReviewKernel {
             if b <= a {
                 continue;
             }
-            let row_work = rows_per_segment.checked_mul(
-                input.orders.len().checked_add(self.quantity_laws.len()).and_then(|count| count.checked_add(1))
-                    .ok_or("review row work overflow")?,
-            ).ok_or("review row work overflow")?;
+            let row_work = rows_per_segment.saturating_mul(
+                input.orders.len().saturating_add(self.quantity_laws.len()).saturating_add(1),
+            );
             work.charge(row_work)?;
             self.cache_integrals(a, b, work)?;
             let integrals = &self.cache[&(a.to_bits(), b.to_bits())];
@@ -2555,11 +2514,11 @@ fn shared_service_tails(
     }
     let tails = cache.entry(key).or_default();
     let missing = bands.iter().skip(1).filter(|(lots, _)| !tails.contains_key(lots)).count();
-    let tail_work = quantities.tail_work()?.checked_mul(2)
-        .and_then(|count| count.checked_mul(missing)).ok_or("FIFO tail work overflow")?;
+    let tail_work = quantities.tail_work()?.saturating_mul(2)
+        .saturating_mul(missing);
     work.charge(tail_work)?;
     if missing > 0 {
-        reserve_solver_items::<(i64, Interval)>(work, missing.checked_mul(2).ok_or("FIFO tail allocation overflow")?)?;
+        reserve_solver_items::<(i64, Interval)>(work, missing.saturating_mul(2))?;
         tails.try_reserve(missing).map_err(|error| format!("FIFO tail allocation failed: {error}"))?;
     }
     bands.iter().skip(1).map(|&(lots, _)| {

@@ -814,7 +814,7 @@ fn visit_posts(
 /// plan, and formatting storage for three signed 64-bit decimal integers.
 fn admit_candidate_batch(work: &mut dyn SolverWork, retained: usize, additional: usize) -> Result<()> {
     work.charge(additional)?;
-    let capacity = retained.checked_add(additional).ok_or("candidate enumeration size overflow")?;
+    let capacity = retained.saturating_add(additional);
     const LABEL_BYTES: usize = "amend-".len() + 3 * "-9223372036854775808".len() + 2;
     reserve_solver_buffers(work, &[
         (capacity, std::mem::size_of::<[Candidate; 2]>()),
@@ -1166,8 +1166,7 @@ pub(crate) fn reconstruct_resting_forecasts(
         &public_probe, continuation.operating_end_ns, review_ns, Interval::point(horizon), work,
     )?;
     let rows = review.resting_forecast_rows(&probe, work)?;
-    let forecast_work = rows.len().checked_mul(probe.orders.len())
-        .ok_or("resting forecast work overflow")?;
+    let forecast_work = rows.len().saturating_mul(probe.orders.len());
     work.charge(forecast_work)?;
     reserve_solver_items::<OrderForecast>(work, probe.orders.len())?;
     let mut forecasts = Vec::new();
@@ -1416,8 +1415,7 @@ pub(crate) fn optimize_live_quotes(
         let origin_score = if stationary_wait { terminal_score(lots)? } else {
             values.score_at_slices(origin, points.clone(), bands.clone(), constraints)?
         };
-        reserve_solver_items::<(i64, Interval)>(&mut work, values.lots().len().checked_mul(4)
-            .ok_or("live action difference allocation overflow")?)?;
+        reserve_solver_items::<(i64, Interval)>(&mut work, values.lots().len().saturating_mul(4))?;
         admit_candidate_batch(&mut work, 0, 2)?;
         let mut paired_deltas = std::collections::HashMap::<i64, Interval>::new();
         let mut scratch = InventoryComparisonScratch::default();

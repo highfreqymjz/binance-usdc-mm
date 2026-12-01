@@ -194,7 +194,7 @@ impl TerminalExitRow {
         };
         let count = outcomes.len();
         let levels = usize::BITS - count.saturating_sub(1).leading_zeros();
-        work.charge(count.checked_mul(16 * (levels as usize + 1)).ok_or("terminal exit work overflow")?)?;
+        work.charge(count.saturating_mul(16 * (levels as usize + 1)))?;
         reserve_solver_items::<(Interval, ValueVector)>(work, count)?;
         let settled = outcomes.iter().all(|outcome| {
             outcome.probability.upper == 0.0 || matches!(outcome.remainder, TerminalRemainder::SettledFlat)
@@ -206,7 +206,7 @@ impl TerminalExitRow {
         }).collect::<Result<Vec<_>>>()?;
         let mut disposal = ValueVector::conditional_mixture_with(outcomes.iter().map(|(p, value)| (*p, value)), scratch)?;
         let wealth = if settled {
-            work.charge(count.checked_mul(4 * (levels as usize + 1)).ok_or("terminal wealth work overflow")?)?;
+            work.charge(count.saturating_mul(4 * (levels as usize + 1)))?;
             let support = outcomes.iter().filter(|(p, _)| p.upper > 0.0)
                 .map(|(_, value)| value.profit).reduce(Interval::hull)
                 .ok_or("terminal wealth lacks a supported branch")?;
