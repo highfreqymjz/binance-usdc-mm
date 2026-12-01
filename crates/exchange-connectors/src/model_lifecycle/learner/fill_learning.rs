@@ -683,7 +683,9 @@ impl FillLearning {
                     if trade.side != -origin.forecast.context.quote.side
                         || trade.quantity % units.lot != 0
                         || origin.early_private_trade.is_some_and(|(native, execution_ms)| {
-                            trade.trade_ids != Some((native, native))
+                            // A public aggregate trade covers a range of trade
+                            // ids; the own fill must be one of them.
+                            trade.trade_ids.is_none_or(|(first, last)| native < first || native > last)
                                 || transaction.is_none_or(|(_, public_ms)| execution_ms != public_ms)
                         })
                     {
