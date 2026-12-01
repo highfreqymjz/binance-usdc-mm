@@ -1093,7 +1093,7 @@ pub struct State {
     #[serde(deserialize_with = "required_option")]
     pub previous_service_stop: Option<ServiceStop>,
     pub source_epochs: BTreeMap<String, u64>,
-    pub public_sources: BTreeMap<String, crate::input::PublicCursor>,
+    pub public_sources: imbl::OrdMap<String, crate::input::PublicCursor>,
     #[serde(deserialize_with = "required_option")]
     pub funding_forecast: Option<crate::facts::FundingForecast>,
     #[serde(deserialize_with = "required_option")]
@@ -1118,7 +1118,7 @@ pub struct State {
     /// Clock the installed model's market state was formed at.
     #[serde(deserialize_with = "required_option")]
     pub model_since_ns: Option<u64>,
-    pub services: BTreeMap<u64, crate::service::Record>,
+    pub services: imbl::OrdMap<u64, crate::service::Record>,
     #[serde(deserialize_with = "required_option")]
     pub adapter_binding: Option<String>,
     /// Shared: Core copies its state for every transaction and the
@@ -1213,8 +1213,8 @@ pub struct State {
     pub halted: BTreeSet<String>,
     pub sequence: u64,
     pub clock_ns: u64,
-    pub source_sequences: BTreeMap<String, (u64, String)>,
-    pub source_receive_ns: BTreeMap<String, u64>,
+    pub source_sequences: imbl::OrdMap<String, (u64, String)>,
+    pub source_receive_ns: imbl::OrdMap<String, u64>,
     #[serde(deserialize_with = "required_option")]
     pub recovery: Option<crate::recovery::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1571,7 +1571,7 @@ impl State {
             service_stop: None,
             previous_service_stop: None,
             source_epochs: BTreeMap::new(),
-            public_sources: BTreeMap::new(),
+            public_sources: imbl::OrdMap::new(),
             funding_forecast: None,
             funding_history: None,
             authority_sources: BTreeMap::new(),
@@ -1590,7 +1590,7 @@ impl State {
                 trades: imbl::Vector::new(),
             },
             last_service_id: 0,
-            services: BTreeMap::new(),
+            services: imbl::OrdMap::new(),
             adapter_binding: None,
             config: Arc::new(config),
             contract_identity: OnceLock::new(),
@@ -1631,8 +1631,8 @@ impl State {
             halted: BTreeSet::from(["reconciliation_required".into()]),
             sequence: 0,
             clock_ns: 0,
-            source_sequences: BTreeMap::new(),
-            source_receive_ns: BTreeMap::new(),
+            source_sequences: imbl::OrdMap::new(),
+            source_receive_ns: imbl::OrdMap::new(),
             recovery: None,
             handback_sequence: None,
             operating_opening: None,
@@ -6230,12 +6230,11 @@ impl State {
                     .collect::<Vec<_>>();
                 self.requests.budget.abandon_prepared_commands(&abandoned_prepared)?;
                 self.requests.budget.retire_expired_requests(*time)?;
-                self.services.retain(|id, _| {
-                    self.requests
-                        .budget
-                        .reservations
-                        .contains_key(&format!("service/{id}"))
-                });
+                let reservations = &self.requests.budget.reservations;
+                self.services = self.services.iter()
+                    .filter(|(id, _)| reservations.contains_key(&format!("service/{id}")))
+                    .map(|(id, record)| (*id, record.clone()))
+                    .collect();
             }
             Event::ServiceAttempt(attempt) => {
                 if attempt.id <= self.last_service_id {
@@ -7258,9 +7257,13 @@ impl State {
                             .into(),
                     );
                 }
-                for source in self.public_sources.values_mut() {
-                    source.rebase_origin();
-                }
+                self.public_sources = self.public_sources.iter()
+                    .map(|(key, source)| {
+                        let mut source = source.clone();
+                        source.rebase_origin();
+                        (key.clone(), source)
+                    })
+                    .collect();
                 // A reconstruction through an earlier cut predates this origin.
                 self.public_trade_bridge.restart(
                     self.sequence.saturating_add(1),
@@ -7308,9 +7311,13 @@ impl State {
                 );
                 self.model_unavailable = Some(format!("model epoch retired: {reason}"));
                 self.replacement_market = replacement_market.clone();
-                for source in self.public_sources.values_mut() {
-                    source.rebase_origin();
-                }
+                self.public_sources = self.public_sources.iter()
+                    .map(|(key, source)| {
+                        let mut source = source.clone();
+                        source.rebase_origin();
+                        (key.clone(), source)
+                    })
+                    .collect();
             }
             Event::FeedbackProtectionConfigured {
                 cancel_ttl_ns,
@@ -8145,10 +8152,14 @@ impl State {
             Event::Restart => {
                 self.previous_service_stop = self.service_stop.take();
                 self.funding_forecast = None;
-                for source in self.public_sources.values_mut() {
-                    source.gap = Some(crate::input::PublicGap::ProcessRestart);
-                    source.history_incomplete = true;
-                }
+                self.public_sources = self.public_sources.iter()
+                    .map(|(key, source)| {
+                        let mut source = source.clone();
+                        source.gap = Some(crate::input::PublicGap::ProcessRestart);
+                        source.history_incomplete = true;
+                        (key.clone(), source)
+                    })
+                    .collect();
                 let command_ids: Vec<_> = self.pending_commands().map(|(id, _)| id).collect();
                 for id in command_ids {
                     let intent = self

@@ -4,7 +4,6 @@ use crate::{
     request_budget::{Costs, ManagedRequests, Purpose, TimeRange},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     /// Minimum REQUEST_WEIGHT consumption derived by the trusted connector
@@ -82,7 +81,7 @@ pub struct Record {
     pub unknown: bool,
 }
 pub fn begin(
-    records: &mut BTreeMap<u64, Record>,
+    records: &mut imbl::OrdMap<u64, Record>,
     requests: &mut ManagedRequests,
     attempt: &Attempt,
     generation: Option<u64>,
@@ -131,7 +130,7 @@ pub fn begin(
     Ok(())
 }
 pub fn finish(
-    records: &mut BTreeMap<u64, Record>,
+    records: &mut imbl::OrdMap<u64, Record>,
     requests: &mut ManagedRequests,
     id: u64,
     evidence: Option<&str>,
