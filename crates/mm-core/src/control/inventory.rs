@@ -58,7 +58,7 @@ impl SolverWork for ResourceLimitedWork {
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
         self.check_time()?;
         (self.check)(additional_bytes)
-            .map_err(|reason| format!("Unknown: inventory solver resource admission stopped: {reason}"))?;
+            .map_err(|reason| format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"))?;
         self.check_time()
     }
 }
