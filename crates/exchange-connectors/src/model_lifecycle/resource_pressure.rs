@@ -162,7 +162,6 @@ fn elapsed_ms() -> u64 {
 fn observe_resources(counters: &mut BTreeMap<PathBuf, u64>) {
     let observed_ms = elapsed_ms();
     let total = RESERVED_TOTAL.load(SeqCst);
-    let active = RESERVED_ACTIVE.load(SeqCst);
     let (pressured, cgroup) = cgroup_pressure(counters);
     let host = std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -179,8 +178,13 @@ fn observe_resources(counters: &mut BTreeMap<PathBuf, u64>) {
     let limit = if pressured {
         0
     } else {
+        // The measured headroom already reflects every buffer still resident,
+        // so only reservations made after this observation are charged
+        // against it. Charging every reservation of a solve until it ends
+        // refused 576 KB requests at an 870 MiB debit while the Learner's
+        // cgroup peak was 127 MiB: temporary buffers are freed as it runs.
         host.into_iter().chain(cgroup).min().map_or(0, |headroom| {
-            total.saturating_add(headroom.saturating_sub(active))
+            total.saturating_add(headroom)
         })
     };
     RESERVATION_LIMIT.store(limit, SeqCst);
