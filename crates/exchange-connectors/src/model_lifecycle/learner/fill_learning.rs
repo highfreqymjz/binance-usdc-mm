@@ -264,15 +264,15 @@ pub(super) struct FillLearning {
     pub(super) diagnostic_exposures_evicted: u64,
     pub(super) labels_untracked_at_capacity: u64,
     pub(super) resting_forecast_reconstruction_omissions: u64,
-    /// Arrivals meeting a confirmed resting own order with no retained
-    /// pre-arrival state (after a restart, gap or discontinuity): censored.
     /// Censored labels by the end that censored them.
     #[serde(default)]
     censored_by_reason: BTreeMap<ExposureEnd, u64>,
+    /// Arrivals meeting a confirmed resting own order with no retained
+    /// pre-arrival state (after a restart, gap or discontinuity): censored.
     #[serde(default)]
     pub(super) left_limit_unavailable: u64,
     /// Arrivals whose own order changed between the left limit and the
-    /// arrival (generation, command, pending or queue belief): censored.
+    /// arrival (generation, fill, command or pending state): censored.
     #[serde(default)]
     pub(super) left_limit_order_changed: u64,
     /// Recent pre-event states, kept for the model's market age: the left
