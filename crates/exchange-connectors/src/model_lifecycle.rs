@@ -487,6 +487,13 @@ impl Lifecycle {
         self.status.publication_lag_records = engine.committed_watermark().0
             .checked_sub(model.built_through.sequence);
         let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());
+        // A Maker intent is certified against the installed model until it is
+        // sent. Switching while one is in flight revokes it (Tokyo SOLUSDC: a
+        // switch about every 5 s). Switch once it has its receipt.
+        if installed.is_some() && engine.state().maker_write_in_flight() {
+            self.status.refusal = Some("model switch waits for an in-flight Maker write".into());
+            return Ok(());
+        }
         match installed {
             None => {
                 if engine.state().model_fault.is_some() {

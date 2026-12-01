@@ -5930,6 +5930,13 @@ impl State {
         }
     }
 
+    /// A Post or Amend that is prepared or attempted but not yet answered.
+    pub fn maker_write_in_flight(&self) -> bool {
+        self.pending_commands().any(|(_, intent)| {
+            matches!(intent.status, CommandStatus::Prepared | CommandStatus::Attempted)
+                && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+        })
+    }
     /// Unresolved commands in ascending command ID order.
     pub fn pending_commands(&self) -> impl Iterator<Item = (u64, &Intent)> + Clone + '_ {
         self.pending_command_index()
