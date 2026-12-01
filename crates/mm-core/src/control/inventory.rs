@@ -3253,7 +3253,7 @@ impl InventoryValues {
         Ok(())
     }
 
-    pub(crate) fn lots(&self) -> &[i64] {
+    pub fn lots(&self) -> &[i64] {
         &self.lots
     }
 
