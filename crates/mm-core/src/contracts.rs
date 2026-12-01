@@ -209,7 +209,7 @@ impl Contract {
             .ok_or_else(|| "notional overflow".into())
     }
 
-    pub(crate) fn minimum_post_lots(&self, price: i64) -> Result<i64> {
+    pub fn minimum_post_lots(&self, price: i64) -> Result<i64> {
         // The venue minimum is in price-atom x quantity-atom units, exactly
         // as `LimitRules::check` compares it, not in money atoms: with
         // money_decimals above price + quantity decimals (SOLUSDC at 8 vs

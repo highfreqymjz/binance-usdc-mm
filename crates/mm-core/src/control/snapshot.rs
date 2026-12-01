@@ -285,6 +285,11 @@ pub struct OrderContinuationEvidence {
     pub scored_order_lots: Vec<u32>,
     pub clearance_scopes: Vec<ClearanceScope>,
     pub clearance_branches: Vec<(ClearanceScope, super::model::CommandEffectKey, bool)>,
+    /// Every command outcome in a listed scope is enclosed by the structural
+    /// whole-path bounds (`pending_command`, `uncovered_command`), not only
+    /// the outcome branches observed in history.
+    #[serde(default)]
+    pub structural_clearance: bool,
     pub resting_orders: Vec<RestingOrderBounds>,
     pub joint_resting_portfolios: Vec<RestingPortfolioBounds>,
     pub inventory_reference: ValueVector,
@@ -442,6 +447,8 @@ pub struct LocalContinuation {
     pub clearance_scopes: Vec<ClearanceScope>,
     #[serde(default)]
     pub clearance_branches: Vec<(ClearanceScope, super::model::CommandEffectKey, bool)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structural_clearance: bool,
     pub approximation: ContinuationApproximation,
     #[serde(deserialize_with = "Option::deserialize")]
     pub official_mark_risk: Option<OfficialMarkRiskEvidence>,
@@ -486,6 +493,7 @@ impl LocalContinuation {
             && self.scored_order_lots == fresh.scored_order_lots
             && self.clearance_scopes == fresh.clearance_scopes
             && self.clearance_branches == fresh.clearance_branches
+            && self.structural_clearance == fresh.structural_clearance
             && mark(self) == mark(fresh)
             && self.resting_orders == fresh.resting_orders
             && self.joint_resting_portfolios == fresh.joint_resting_portfolios
@@ -506,7 +514,7 @@ impl LocalContinuation {
             "renewal-continuation-inputs-v4",
             (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
                 self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
-            (&self.clearance_branches, &self.clearance_scopes, &self.official_mark_risk, &self.resting_orders, &self.resting_inventory_reference,
+            (&self.clearance_branches, self.structural_clearance, &self.clearance_scopes, &self.official_mark_risk, &self.resting_orders, &self.resting_inventory_reference,
                 &self.joint_resting_portfolios, &self.pending_command, &self.uncovered_command),
             (&self.terminal_exit, &self.funding_evidence, &boundary.terminal,
                 boundary.maximum_step_seconds, boundary.poisson_tail_tolerance,
@@ -712,7 +720,12 @@ impl LocalContinuation {
     pub(super) fn unresolved_command_path(
         &self, scope: ClearanceScope, key: super::model::CommandEffectKey, outstanding: bool, concurrent_lots: u64, initial_requests: f64,
     ) -> Result<InventoryReviewPath> {
-        if self.clearance_branches.binary_search(&(scope, key, outstanding)).is_err() {
+        let covered = if self.structural_clearance {
+            self.clearance_scopes.binary_search(&scope).is_ok()
+        } else {
+            self.clearance_branches.binary_search(&(scope, key, outstanding)).is_ok()
+        };
+        if !covered {
             return Err("Unknown: missing conditional clearance for command review outcome".into());
         }
         let bounds = if outstanding { &self.pending_command } else { &self.uncovered_command };
