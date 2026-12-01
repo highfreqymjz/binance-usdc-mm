@@ -4723,7 +4723,7 @@ impl LearnerState {
                     .map(|attempt| &attempt.origin),
                 _ => None,
             };
-            order_value.observe(before, after, event, origin);
+            order_value.observe(sequence, before, after, event, origin);
             funding_forecast_calibration.observe(sequence, &hash, before, after)?;
             TerminalDisposalObservation::observe(terminal_disposal, sequence, hash, previous, before, after, event);
             if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
@@ -5703,13 +5703,16 @@ pub fn serve(config: &ConfigFile) -> Result<()> {
                     state, &through, authorization.minimum_window_fills,
                 );
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
-                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope| {
-                    let (latest_sequence, _, _) = current.position.as_ref()
-                        .ok_or("missing control Learner WAL position")?;
-                    current.exit_value.rows(state, m, &through, *latest_sequence, scope, authorization)
+                let (latest_sequence, _, _) = current.position.as_ref()
+                    .ok_or("missing control Learner WAL position")?;
+                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
+                    current.exit_value.rows(state, m, &through, *latest_sequence, scope, authorization));
+                let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)| {
+                    let funding = funding.as_ref().map_err(Clone::clone)?;
+                    current.order_value.evidence(
+                        state, m, &through, *latest_sequence, &current.attempt_public_evidence, funding, rows, authorization,
+                    )
                 });
-                let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)|
-                    current.order_value.evidence(state, m, &through, &current.attempt_public_evidence, funding.as_ref().map_err(Clone::clone)?, rows, authorization));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark: funding.as_ref().map_err(Clone::clone).and_then(|scope|
                         local_mark_risk(config, public, state, m, &through, scope.operating_end_ns)),
