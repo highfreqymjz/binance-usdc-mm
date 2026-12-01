@@ -3917,7 +3917,7 @@ impl State {
             let selected_plan = &chosen.candidate.plan;
             let eligible = decision.identification
                 || !chosen.candidate.risk_increasing
-                || model.execution.qualified_at(now_ns);
+                || model.economic_valid_until(now_ns).is_some();
             if eligible {
                 plan = selected_plan.clone();
                 certificate = Some(DecisionCertificate {
@@ -4126,13 +4126,19 @@ impl State {
     /// is a ceiling. Candidate valuation still requires its own cell.
     pub fn conditional_review_end(&self, model: &Model, now: u64) -> Result<u64> {
         use crate::control::kernel::EventTag;
-        let proof = model.execution.qualification.as_ref()
+        // The authorized review horizon bounds the local evaluation. Scored
+        // private command evidence, where current, can only shorten it.
+        let authorized = self.config.mandate.operating.as_ref()
+            .map(|scope| (scope.review_seconds * 1e9).ceil() as u64)
+            .filter(|ns| *ns > 0)
+            .ok_or("Unknown: no authorized operating review horizon")?;
+        let scored = model.execution.qualification.as_ref()
             .filter(|_| model.execution.qualified_at(now))
-            .ok_or("Unknown: no current prospective command review qualification")?;
-        let duration = proof.command_effects.iter()
-            .filter(|cell| cell.key.event == EventTag::Horizon
-                && now.saturating_add(cell.key.end_ns) < cell.valid_until_ns)
-            .map(|cell| cell.key.end_ns).max().ok_or("Unknown: no scored complete review horizon")?;
+            .and_then(|proof| proof.command_effects.iter()
+                .filter(|cell| cell.key.event == EventTag::Horizon
+                    && now.saturating_add(cell.key.end_ns) < cell.valid_until_ns)
+                .map(|cell| cell.key.end_ns).max());
+        let duration = scored.map_or(authorized, |scored| scored.min(authorized));
         let account = self.reconciled(now)?;
         let (forecast, clock, _) = self.current_inventory_funding(model, now)?;
         let model_end = model.economic_valid_until(now).ok_or("Unknown: no current economic model horizon")?;
@@ -4547,12 +4553,8 @@ impl State {
                         if !self.safety.identification_cycles.is_empty() {
                             return Err("ordinary risk awaits identification settlement".into());
                         }
-                        if !model.execution.qualified_at(now_ns)
-                            || model.execution.qualification.as_ref().is_some_and(|proof| {
-                                record.review_ns > proof.valid_until_ns
-                            })
-                        {
-                            return Err("economic decision exceeds its execution qualification".into());
+                        if model.economic_valid_until(now_ns).is_none_or(|end| record.review_ns > end) {
+                            return Err("economic decision exceeds its model's economic horizon".into());
                         }
                     }
                 }
@@ -5178,8 +5180,8 @@ impl State {
             if self.config.mandate.operating.is_none() {
                 return Err("missing operating authorization".into());
             }
-            if !model.execution.qualified_at(now_ns) {
-                return Err("operating execution qualification is absent or expired".into());
+            if model.economic_valid_until(now_ns).is_none() {
+                return Err("operating model has no current economic horizon".into());
             }
             // Revalidate the publication of the command's economic evidence.
             let control = self.current_publication(now_ns)?;
