@@ -842,6 +842,7 @@ impl OrderLearning {
             clearance_scopes: by_command.into_keys().collect(),
             clearance_branches: branches.into_iter().collect(),
             structural_clearance: false,
+            structural_orders: None,
             resting_orders: resting,
             joint_resting_portfolios,
             inventory_reference: reference,
@@ -1008,32 +1009,32 @@ fn whole_path_bounds<'a>(
 }
 
 impl OrderLearning {
-    /// Structural clearance at the current touch geometry, without scored
-    /// private command paths: Post at the touch on each free side over every
-    /// legal quantity within the funded capacity, and Cancel of each working
-    /// order. Every outcome in a listed scope is enclosed by the worst-case
-    /// whole-path bounds; clearance time is the authorized disposal window
-    /// before the next excluded Funding, requests the authorized request rate
-    /// over it, and Mark variation the Official Mark QR rate.
+    /// Structural order and command valuation without execution history.
+    ///
+    /// The domain is every price of the covered displayed book, from the bid
+    /// floor to the ask ceiling, together with the working orders' prices:
+    /// the prices at which a Post, a resting order or either generation of an
+    /// Amend has a known queue. Any order portfolio inside the funded gross
+    /// domain is covered, independent of the inventory at this cut, so the
+    /// order capacity is the whole gross domain. Every command outcome and
+    /// every surviving resting portfolio is enclosed by one worst-case
+    /// whole-path bound over those prices and that capacity. Clearance time is
+    /// the authorized disposal window before the next excluded Funding,
+    /// requests the authorized request rate over it, and Mark variation the
+    /// Official Mark QR rate integrated over the path.
     fn structural_evidence(
         state: &State, model: &Model, through: &Watermark, funding: &HorizonFundingEvidence,
         rows: &[TerminalExitRow], mandate: &OperatingAuthorization, mark_variation: Option<f64>,
     ) -> Result<OrderContinuationEvidence> {
-        use mm_core::control::model::{CommandGeometry, CommandOperation};
         let now = state.clock_ns;
         let rate = mark_variation.filter(|rate| rate.is_finite() && *rate >= 0.0)
             .ok_or("structural clearance lacks an Official Mark variation rate")?;
-        let (lattice, gross) = state.funded_continuation_domain(now, model.support.maximum_inventory_lots)?;
+        let (_, gross) = state.funded_continuation_domain(now, model.support.maximum_inventory_lots)?;
         let contract = &state.config.contract;
         let units = contract.units();
-        if units.lot <= 0 || state.ledger.position % units.lot != 0 {
-            return Err("structural clearance inventory outside the lot lattice".into());
+        if units.lot <= 0 || units.tick <= 0 {
+            return Err("structural clearance lacks positive contract units".into());
         }
-        let inventory_lots = state.ledger.position / units.lot;
-        if !lattice.contains(&inventory_lots) {
-            return Err("structural clearance inventory outside the funded lattice".into());
-        }
-        let touch = state.external_touch()?;
         let end = funding.operating_end_ns;
         let last = state.config.mandate.disposal_cutoff_ns
             .ok_or("structural clearance lacks a disposal cutoff")?
@@ -1047,80 +1048,48 @@ impl OrderLearning {
         // local rate over the whole path to disposal. The local rate is an
         // estimate, not a pathwise bound.
         let variation = rate * path_seconds;
-        let capacity = i64::from(gross) - inventory_lots.abs();
+        let capacity = i64::from(gross);
         if capacity <= 0 {
             return Err("structural clearance has no funded order capacity".into());
         }
-        let depth_at = |side: i8, price: i64| price.checked_mul(units.tick).and_then(|atoms|
-            mm_core::control::execution::covered_depth_lots(&state.book, side, atoms, units.lot));
-        let working: Vec<CommandQuote> = state.execution.orders.values()
+        let coverage = state.book.coverage.as_ref().filter(|_| state.book.invalid.is_none())
+            .ok_or("structural clearance lacks a covered order book")?;
+        let floor = coverage.bid_floor.div_euclid(units.tick)
+            + i64::from(coverage.bid_floor.rem_euclid(units.tick) != 0);
+        let ceiling = coverage.ask_ceiling.div_euclid(units.tick);
+        let (minimum_price_ticks, maximum_price_ticks) = state.execution.orders.values()
             .filter(|order| order.remaining_lots > 0)
-            .map(|order| CommandQuote::from_ticks(order.side, order.price_ticks, order.remaining_lots, &touch))
-            .collect::<Result<_>>()?;
-        let working_lots = working.iter().try_fold(0i64, |sum, quote| sum.checked_add(quote.remaining_lots))
-            .ok_or("working order quantity overflow")?;
-        let price_of = |quote: &CommandQuote| if quote.side > 0 {
-            touch.bid_ticks.checked_sub(quote.passive_offset_ticks)
-        } else {
-            touch.ask_ticks.checked_add(quote.passive_offset_ticks)
-        };
-        let mut scopes = std::collections::BTreeSet::new();
-        let mut scored = std::collections::BTreeSet::new();
-        let mut prices: Vec<i64> = working.iter().filter_map(price_of).collect();
-        let concurrent = CommandQuote::concurrent_order_geometry(working.clone());
-        for side in [1i8, -1] {
-            if working.iter().any(|quote| quote.side == side) { continue; }
-            let price = if side > 0 { touch.bid_ticks } else { touch.ask_ticks };
-            if depth_at(side, price).is_none() { continue; }
-            let minimum = contract.minimum_post_lots(price.checked_mul(units.tick).ok_or("price overflow")?)?;
-            let maximum = (capacity - working_lots).min(model.support.maximum_order_lots);
-            for lots in minimum..=maximum {
-                let requested = CommandQuote::from_ticks(side, price, lots, &touch)?;
-                let portfolio_lots = u32::try_from(lots + working_lots).map_err(|_| "portfolio lots overflow")?;
-                scopes.insert(ClearanceScope {
-                    portfolio_lots, bid_ticks: touch.bid_ticks, inventory_lots, operation: CommandOperation::Post,
-                    geometry: CommandGeometry { spread_ticks: touch.spread_ticks(), previous: None, requested: Some(requested) },
-                    concurrent_orders_sha256: concurrent,
-                });
-                if working.is_empty() { scored.insert(portfolio_lots); }
-                prices.push(price);
-            }
-        }
-        for (index, quote) in working.iter().enumerate() {
-            let others: Vec<_> = working.iter().enumerate().filter(|(other, _)| *other != index)
-                .map(|(_, quote)| *quote).collect();
-            let portfolio_lots = u32::try_from(working_lots).map_err(|_| "portfolio lots overflow")?;
-            scopes.insert(ClearanceScope {
-                portfolio_lots, bid_ticks: touch.bid_ticks, inventory_lots, operation: CommandOperation::Cancel,
-                geometry: CommandGeometry { spread_ticks: touch.spread_ticks(), previous: Some(*quote), requested: None },
-                concurrent_orders_sha256: CommandQuote::concurrent_order_geometry(others),
+            .fold((floor.max(1), ceiling), |(low, high), order| {
+                (low.min(order.price_ticks), high.max(order.price_ticks))
             });
+        if minimum_price_ticks > maximum_price_ticks {
+            return Err("structural clearance has an empty covered price domain".into());
         }
-        if scopes.is_empty() {
-            return Err("no structural clearance scope at the current touch".into());
-        }
-        let concurrent_lots = u32::try_from(working_lots).ok().filter(|lots| *lots > 0);
-        let WholePath { end, reference, bounds, .. } = whole_path_bounds(
+        let WholePath { end, reference, residual, bounds, .. } = whole_path_bounds(
             state, model, funding, rows, now, gross, capacity, maximum_duration, maximum_requests,
-            variation, prices.into_iter(), concurrent_lots, std::iter::empty(),
+            variation, [minimum_price_ticks, maximum_price_ticks].into_iter(),
+            Some(gross), std::iter::empty(),
         )?;
-        let clearance_scopes: Vec<_> = scopes.into_iter().collect();
+        let structural_orders = mm_core::control::snapshot::StructuralOrderDomain {
+            minimum_price_ticks, maximum_price_ticks, residual,
+        };
         Ok(OrderContinuationEvidence {
             through: through.clone(),
             model_sha256: model.sha256()?,
             authorization_sha256: fingerprint(&state.config.mandate)?,
             valuation_cut_sha256: state.working_transition_cut()?,
             joint_path_law_sha256: fingerprint(&(
-                "structural-clearance-v1", through, &clearance_scopes, funding, rows, &bounds,
+                "structural-order-domain-v1", through, &structural_orders, funding, rows, &bounds,
             ))?,
             operating_end_ns: end,
             valid_until_ns: end,
             maximum_gross_lots: gross,
-            maximum_order_portfolio_lots: u32::try_from(capacity).map_err(|_| "capacity overflow")?,
-            scored_order_lots: scored.into_iter().collect(),
-            clearance_scopes,
+            maximum_order_portfolio_lots: gross,
+            scored_order_lots: Vec::new(),
+            clearance_scopes: Vec::new(),
             clearance_branches: Vec::new(),
             structural_clearance: true,
+            structural_orders: Some(structural_orders),
             resting_orders: Vec::new(),
             joint_resting_portfolios: Vec::new(),
             inventory_reference: reference,

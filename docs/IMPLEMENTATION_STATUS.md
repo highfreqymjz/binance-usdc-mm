@@ -126,6 +126,13 @@
 
 A、B、C 三个包互不重叠，立即并行。D 先做宿主和线程骨架，等 A 完成后再迁移估值模块。E 最后统一删除。F 贯穿全程：每个包完成后都用真实快照离线回放一次。
 
+**A 进度（分支 `wp-a/structural-valuation`，基线 `bbd57b89`）**：源码已写，`cargo check --workspace --all-features` 无警告；未运行测试，未离线回放，未部署。
+- 结构订单域 `StructuralOrderDomain`：覆盖账面价格区间内任意挂单组合与 Post/Cancel/Amend，残值取结构全路径包络（含撤单的零残值）。复核步止于第一个公共事件，单事件内只有一侧成交；之后各事件两侧都可能成交，包络覆盖任意顺序，不假设互斥或独立。逐事件传播的联合库存矩（含买卖交叉项）未实现，现为包络近似。
+- Amend 结构命令律；ACK 延迟律 `ConfirmationLatencyLaw`（决策到确认，DKW 带）用于 Cancel/Amend 生效概率下界。
+- 结构退出：盘口扫单为零延迟参考，加未成交余量分支（下一档盘口与 Mark 支持定价、taker 费、请求），运行风险取 Mark QR 速率乘处置时间。
+- 就绪：`State::economic_control_ready`（模型当前 + 非平坦经济 control 已安装）替换 `qualified_at` / `has_live_fill_evidence`。
+- 候选排序仍为“区间中点 + 下界”，这是明示近似，不是条件期望。
+
 #### 8. 验收
 
 - **离线（东京快照，同一 release）**：

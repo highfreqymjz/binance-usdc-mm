@@ -209,6 +209,12 @@ fn command_joint_resting_value(
     source_age_ns: std::ops::RangeInclusive<u64>,
     work: &mut dyn SolverWork,
 ) -> Result<ValueVector> {
+    if let Some(residual) = continuation.structural_portfolio_residual() {
+        // The command review checked every price and the capacity against the
+        // structural domain. The envelope already contains the empty successor.
+        work.charge(1)?;
+        return Ok(residual.clone());
+    }
     let order_count = input.orders.len().saturating_add(1);
     reserve_solver_items::<(usize, &KernelOrder)>(work, order_count)?;
     let mut ordered = Vec::new();
@@ -831,6 +837,11 @@ impl InventoryReview {
                         order, order.remaining_lots - maximum, order.remaining_lots, remaining, ages,
                     )?
                 }
+                // This row is one public event: its fills are on one side only.
+                // Whatever survives keeps both orders' generations and residual
+                // quantities into the next review, where later events can fill
+                // either side; the structural envelope covers every such path.
+                _ if let Some(residual) = continuation.structural_portfolio_residual() => residual.clone(),
                 _ => {
                     reserve_solver_items::<(usize, &KernelOrder)>(work, input.orders.len())?;
                     let mut ordered = Vec::new();
@@ -1212,65 +1223,104 @@ impl CommandForecast {
 /// other executable orders. The optional forecast measures the command's
 /// target order only, including both generations of an amendment.
 /// The structural command law for one review row, without private command
-/// cells. A same-price aggregate on the order's side reaches it only at or
-/// inside the external touch; its settled fill of k lots has probability at
-/// most τ_k = P(S ≥ A + k) over the queue ahead A, with the visible queue
-/// served by every same-price aggressor lot. The fill-conditional Mark
-/// direction is not identified, so each direction keeps that whole bound.
-/// A Post is rejected with at most the pooled rejection share; the rest of
-/// its mass rests unfilled. A Cancel's confirmation and in-flight states
-/// keep their full support. Amendments have no structural law yet.
+/// cells. The row is one public event. A same-price aggregate on an order's
+/// side reaches it only at or inside the external touch; its settled fill of
+/// k lots has probability at most τ_k = P(S ≥ A + k) over the queue ahead A,
+/// with the visible queue served by every same-price aggressor lot. One
+/// aggregate has one aggressor and one price, so in this event at most one
+/// order generation fills. The fill-conditional Mark direction is not
+/// identified, so each direction keeps that whole bound.
+///
+/// The measured confirmation law bounds below the probability that the
+/// command is effective at the venue by the row's earliest event time:
+/// - Post: rejected with at most the pooled rejection share; the rest rests.
+/// - Cancel: terminal by then with at least that probability, when the order
+///   can no longer fill; otherwise it still rests and can fill.
+/// - Amend: the old generation can fill only while the amendment is in
+///   flight; the new generation fills at its new price from the back of that
+///   level (keeping the old queue only for an unchanged price), and the venue
+///   may terminate the order instead of amending it.
 #[allow(clippy::too_many_arguments)]
 fn structural_command_cell(
     quantity_laws: &[AggregateQuantityLaw], row: &StepRow, key: super::model::CommandEffectKey,
     touch: &Touch, operation: super::model::CommandOperation, order: &KernelOrder,
-    requested: Option<&KernelOrder>, rejection: Interval, maker_fee_millibp: i64, fee_rounding_scale: u8,
+    requested: Option<&KernelOrder>, rejection: Interval,
+    latency: Option<&super::model::ConfirmationLatencyLaw>, maker_fee_millibp: i64, fee_rounding_scale: u8,
 ) -> Result<super::model::CommandEffectCell> {
     use super::model::{CommandEffectCell, CommandFillOutcome, CommandFillShape, CommandOperation};
-    let target = match operation {
-        CommandOperation::Post => requested.ok_or("structural Post lacks its requested order")?,
-        CommandOperation::Cancel => order,
-        CommandOperation::Amend => return Err("Unknown: amendment has no structural command law".into()),
-    };
-    let at_touch = if target.side > 0 { target.price_ticks >= touch.bid_ticks } else { target.price_ticks <= touch.ask_ticks };
-    let channel = match (row.event, row.aggregate_channel) {
-        (EventTag::AggregateTrade { aggressor }, Some(channel)) if i64::from(aggressor) == -i64::from(target.side) && at_touch =>
-            Some(channel),
-        _ => None,
-    };
+    let effective_lower = latency.map_or(0.0, |law| {
+        law.confirmed_by(operation, row.time_support_seconds.lower).lower
+    });
+    let still_live = Interval::point(1.0).sub(Interval::point(effective_lower))?.probability()?.upper;
     let mut settled_fills = Vec::new();
-    let mut any_fill = 0.0_f64;
-    if let Some(channel) = channel {
+    // Upper bound on P(any fill in this event), summed over generations.
+    let mut any_fill = Interval::point(0.0);
+    let mut fills = |target: &KernelOrder, ahead: Interval, live_upper: f64, amended_generation: bool| -> Result<()> {
+        let at_touch = if target.side > 0 { target.price_ticks >= touch.bid_ticks } else { target.price_ticks <= touch.ask_ticks };
+        let channel = match (row.event, row.aggregate_channel) {
+            (EventTag::AggregateTrade { aggressor }, Some(channel))
+                if i64::from(aggressor) == -i64::from(target.side) && at_touch => channel,
+            _ => return Ok(()),
+        };
         let quantities = quantity_laws.get(channel).ok_or("structural command channel outside the market law")?;
-        let service = ServiceTailKey::new(channel, target.ahead_lots, Interval::point(1.0));
+        let service = ServiceTailKey::new(channel, ahead, Interval::point(1.0));
         for lots in 1..=target.remaining_lots {
             let tail = structural_service_tail(quantities, service, lots)?
                 .clamp(0.0, quantities.tail(lots)?.upper)
                 .map_err(|_| "Unknown: structural service contradicts physical quantity support")?;
-            if lots == 1 { any_fill = tail.upper; }
-            if tail.upper <= 0.0 { break; }
+            let upper = Interval::point(tail.upper).mul(Interval::point(live_upper))?.probability()?.upper;
+            if lots == 1 { any_fill = any_fill.add(Interval::point(upper))?; }
+            if upper <= 0.0 { break; }
             for mark_direction in [-1, 0, 1] {
                 settled_fills.push(CommandFillOutcome {
                     shape: CommandFillShape {
-                        lots, terminal: lots == target.remaining_lots, amended_generation: false,
+                        lots, terminal: lots == target.remaining_lots, amended_generation,
                         mark_direction, prior_generation_lots: None,
                     },
-                    probability: Interval::new(0.0, tail.upper)?,
+                    probability: Interval::new(0.0, upper)?,
                     maker_fee_millibp, fee_rounding_scale,
                 });
             }
         }
+        Ok(())
+    };
+    match operation {
+        CommandOperation::Post => {
+            let target = requested.ok_or("structural Post lacks its requested order")?;
+            fills(target, target.ahead_lots, 1.0, false)?;
+        }
+        CommandOperation::Cancel => fills(order, order.ahead_lots, still_live, false)?,
+        CommandOperation::Amend => {
+            let new = requested.ok_or("structural Amend lacks its requested generation")?;
+            fills(order, order.ahead_lots, still_live, false)?;
+            // A changed price loses priority. An unchanged price may keep it.
+            let ahead = if new.price_ticks == order.price_ticks {
+                new.ahead_lots.hull(order.ahead_lots)
+            } else {
+                new.ahead_lots
+            };
+            fills(new, ahead, 1.0, true)?;
+        }
     }
     let zero = Interval::point(0.0);
+    let resting_lower = |excluded: f64| -> Result<f64> { Ok(Interval::point(1.0).sub(any_fill)?.sub(Interval::point(excluded))?
+        .lower.max(0.0)) };
     let probabilities = match operation {
         CommandOperation::Post => [
             zero,
             Interval::new(0.0, rejection.upper)?,
             zero,
-            Interval::new((1.0 - any_fill - rejection.upper).max(0.0), 1.0)?,
+            Interval::new(resting_lower(rejection.upper)?.min(1.0), 1.0)?,
             zero,
         ],
-        _ => [Interval::new(0.0, 1.0)?, zero, zero, Interval::new(0.0, 1.0)?, zero],
+        CommandOperation::Cancel => [
+            Interval::new(effective_lower, 1.0)?,
+            zero,
+            zero,
+            Interval::new(0.0, still_live)?,
+            zero,
+        ],
+        CommandOperation::Amend => [zero, zero, Interval::new(0.0, 1.0)?, Interval::new(0.0, 1.0)?, zero],
     };
     Ok(CommandEffectCell { key, valid_until_ns: u64::MAX, probabilities, settled_fills })
 }
@@ -1356,11 +1406,15 @@ pub(super) fn command_inventory_state(
             .map_err(|_| "command portfolio exceeds lot capacity")?,
         bid_ticks: input.touch.bid_ticks, inventory_lots: input.inventory_lots, operation: command.operation, geometry, concurrent_orders_sha256,
     };
-    if continuation.clearance_scopes.binary_search(&scope).is_err()
-        || other_orders.iter().any(|order| !continuation.covers_order_price(order))
-        || gross_lots > u64::from(continuation.maximum_gross_lots)
-        || (other_orders.is_empty() && continuation.scored_order_lots.binary_search(&scope.portfolio_lots).is_err())
-    {
+    let covered = match continuation.structural_covers_prices(
+        previous.into_iter().chain(requested).chain(other_orders.iter().copied()).map(|quote| quote.price_ticks),
+    ) {
+        Some(prices) => prices && scope.portfolio_lots <= continuation.maximum_order_portfolio_lots,
+        None => continuation.clearance_scopes.binary_search(&scope).is_ok()
+            && other_orders.iter().all(|order| continuation.covers_order_price(order))
+            && (!other_orders.is_empty() || continuation.scored_order_lots.binary_search(&scope.portfolio_lots).is_ok()),
+    };
+    if !covered || gross_lots > u64::from(continuation.maximum_gross_lots) {
         return Err("Unknown: command review outside the certified gross domain".into());
     }
     if let Some(produce) = terminal_paths {
@@ -1508,11 +1562,11 @@ pub(super) fn command_inventory_state(
                 .filter(|cell| cell.key == key)
                 .ok_or("Unknown: reference command lacks applicable private execution evidence")?
         } else {
-            work.charge(order.remaining_lots.max(requested.map_or(0, |quote| quote.remaining_lots)).unsigned_abs() as usize * 3 + 5)?;
+            work.charge(order.remaining_lots.saturating_add(requested.map_or(0, |quote| quote.remaining_lots)).unsigned_abs() as usize * 3 + 5)?;
             structural = structural_command_cell(
                 quantity_laws, row, key, &input.touch, command.operation, order, requested,
                 input.execution.post_rejection.ok_or("Unknown: structural command law lacks a rejection enclosure")?,
-                maker_fee_millibp, fee_rounding_scale,
+                input.execution.confirmation_latency.as_ref(), maker_fee_millibp, fee_rounding_scale,
             )?;
             &structural
         };

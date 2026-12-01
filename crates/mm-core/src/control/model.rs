@@ -697,7 +697,80 @@ pub struct ExecutionLaw {
     /// pooled over geometries: the structural command law's rejection mass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_rejection: Option<Interval>,
+    /// Measured decision-to-confirmation latency of accepted commands: the
+    /// structural command law's probability that a command is effective at
+    /// the venue by a review row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_latency: Option<ConfirmationLatencyLaw>,
     pub evidence: ExecutionEvidence,
+}
+
+/// One point of a confirmation-time distribution enclosure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmationLatencyPoint {
+    /// Seconds from the decision cut to the received venue confirmation.
+    pub seconds: f64,
+    /// Enclosure of P(accepted and confirmed within `seconds`).
+    pub confirmed: Interval,
+}
+
+/// Empirical distribution of the time from a decision cut to the received
+/// confirmation of an accepted command, for Post, Cancel and Amend. The
+/// population is every attempted decision command; rejected, abandoned or
+/// untimed commands count as never confirmed. Each point is the empirical
+/// CDF at an order statistic widened by a uniform (Dvoretzky-Kiefer-Wolfowitz)
+/// band at the Learner's coverage. A venue applies a command before its
+/// confirmation is received, so the lower end bounds the probability that the
+/// command is effective by that time; the upper end bounds only receipt.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmationLatencyLaw {
+    /// Post, Cancel and Amend, each sorted by strictly increasing time.
+    pub operations: [Vec<ConfirmationLatencyPoint>; 3],
+}
+
+impl ConfirmationLatencyLaw {
+    fn index(operation: CommandOperation) -> usize {
+        match operation {
+            CommandOperation::Post => 0,
+            CommandOperation::Cancel => 1,
+            CommandOperation::Amend => 2,
+        }
+    }
+
+    /// Enclosure of P(accepted and confirmed within `seconds` of the cut),
+    /// monotone in time: the CDF at an earlier point bounds it below and at
+    /// a later point above. Without a point on a side the bound is trivial.
+    pub fn confirmed_by(&self, operation: CommandOperation, seconds: f64) -> Interval {
+        let points = &self.operations[Self::index(operation)];
+        let before = points.partition_point(|point| point.seconds <= seconds);
+        let after = points.partition_point(|point| point.seconds < seconds);
+        Interval {
+            lower: before.checked_sub(1).map_or(0.0, |index| points[index].confirmed.lower),
+            upper: points.get(after).map_or(1.0, |point| point.confirmed.upper),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for points in &self.operations {
+            for point in points {
+                point.confirmed.validate()?;
+                if !point.seconds.is_finite() || point.seconds < 0.0
+                    || point.confirmed.lower < 0.0 || point.confirmed.upper > 1.0
+                {
+                    return Err("confirmation latency point outside its support".into());
+                }
+            }
+            if points.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds
+                || pair[0].confirmed.lower > pair[1].confirmed.lower
+                || pair[0].confirmed.upper > pair[1].confirmed.upper)
+            {
+                return Err("confirmation latency law is unsorted or not monotone".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn required_execution_qualification<'de, D: serde::Deserializer<'de>>(
@@ -715,6 +788,7 @@ impl ExecutionLaw {
             && self.touch_shift_up_fraction == other.touch_shift_up_fraction
             && self.qualification == other.qualification
             && self.post_rejection == other.post_rejection
+            && self.confirmation_latency == other.confirmation_latency
             && self.fill_cells.len() == other.fill_cells.len()
             && self.fill_cells.iter().zip(&other.fill_cells)
                 .all(|(cell, other)| cell.same_calibration(other))
@@ -759,6 +833,9 @@ impl ExecutionLaw {
             if rejection.lower < 0.0 || rejection.upper > 1.0 {
                 return Err("post rejection outside the unit interval".into());
             }
+        }
+        if let Some(latency) = &self.confirmation_latency {
+            latency.validate()?;
         }
         if self.service_fraction.lower < 0.0
             || self.service_fraction.upper > 1.0

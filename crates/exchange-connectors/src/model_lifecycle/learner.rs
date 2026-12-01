@@ -258,6 +258,48 @@ fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
     samples.push_back(sample);
 }
 
+/// Enclose each operation's confirmation-time distribution by its empirical
+/// CDF at order statistics of the confirmed samples and a uniform DKW band
+/// P(sup |F_n - F| > e) <= 2 exp(-2 n e^2). The band uses the same anytime
+/// coverage threshold as the touch laws, which bounds ln(2 / miss) for every
+/// sample count at once. Points finer than the band carry no information, so
+/// about 1/e order statistics are kept, evenly spaced in confirmed rank.
+fn confirmation_latency_law(
+    samples: &[VecDeque<Option<f64>>; 3],
+) -> Result<mm_core::control::model::ConfirmationLatencyLaw> {
+    use mm_core::control::model::{ConfirmationLatencyLaw, ConfirmationLatencyPoint};
+    let mut law = ConfirmationLatencyLaw::default();
+    for (operation, observations) in samples.iter().enumerate() {
+        let total = observations.len();
+        let mut confirmed: Vec<f64> = observations.iter().flatten().copied()
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0).collect();
+        if total == 0 || confirmed.is_empty() {
+            continue;
+        }
+        confirmed.sort_by(f64::total_cmp);
+        let n = Interval::from_integer(total as i128);
+        let band = touch_log_threshold(total as u64)?.div_positive(n.scale(2.0)?)?.sqrt()?.upper;
+        let levels = (1.0 / band).ceil().min(confirmed.len() as f64).max(1.0) as usize;
+        let mut points: Vec<ConfirmationLatencyPoint> = Vec::with_capacity(levels);
+        for level in 1..=levels {
+            let rank = (level * confirmed.len()).div_ceil(levels);
+            let seconds = confirmed[rank - 1];
+            if points.last().is_some_and(|point| point.seconds >= seconds) {
+                continue;
+            }
+            let at_or_below = confirmed.partition_point(|sample| *sample <= seconds);
+            let cdf = Interval::from_integer(at_or_below as i128).div_positive(n)?;
+            points.push(ConfirmationLatencyPoint {
+                seconds,
+                confirmed: cdf.add(Interval::new(-band, band)?)?.probability()?,
+            });
+        }
+        law.operations[operation] = points;
+    }
+    law.validate()?;
+    Ok(law)
+}
+
 fn execution_quantiles(samples: &VecDeque<f64>) -> Option<Interval> {
     if samples.is_empty() {
         return None;
@@ -312,6 +354,11 @@ struct ExecutionStatistics {
     timed_post_confirmations: VecDeque<f64>,
     timed_cancel_confirmations: VecDeque<f64>,
     timed_amend_confirmations: VecDeque<f64>,
+    /// Post, Cancel, Amend decision commands in attempt order: the seconds
+    /// from the decision cut to the received confirmation of an accepted
+    /// command, None for one rejected, abandoned, terminated or untimed.
+    #[serde(default)]
+    decision_confirmations: [VecDeque<Option<f64>>; 3],
     confirmations_without_acquisition_time: u64,
     /// Post, Cancel, Amend. Sample enclosures describe individual outcomes.
     command_races: [CommandEffectObservations; 3],
@@ -546,6 +593,26 @@ impl ExecutionStatistics {
                 if timing_revision {
                     return;
                 }
+                if matches!(status, "Confirmed" | "Rejected" | "Abandoned")
+                    && record["attempted_ns"].as_u64().is_some()
+                    && let Some(decided) = record["certificate"]["checked_ns"].as_u64()
+                {
+                    let action = &record["resolved_command"]["action"];
+                    if let Some(operation) = ["Post", "Cancel", "Amend"].iter()
+                        .position(|name| action.get(*name).is_some())
+                    {
+                        let accepted = status == "Confirmed"
+                            && record["receipt"]["outcome"].as_str() != Some("amend_cancelled");
+                        let seconds = accepted.then(|| record["confirmation_receive_ns"].as_u64()
+                            .and_then(|received| received.checked_sub(decided))
+                            .map(|elapsed| elapsed as f64 / 1e9)).flatten();
+                        let samples = &mut self.decision_confirmations[operation];
+                        while samples.len() >= MAX_FILL_OUTCOMES {
+                            samples.pop_front();
+                        }
+                        samples.push_back(seconds);
+                    }
+                }
                 let id = record["command_id"].as_u64().unwrap_or(0);
                 if status == "Confirmed" && let Some(attempted) = record["attempted_ns"].as_u64() {
                     let action = &record["resolved_command"]["action"];
@@ -699,6 +766,7 @@ impl ExecutionStatistics {
             ],
             qualification,
             post_rejection: Some(binomial_fraction(self.rejections, self.attempts_total)?),
+            confirmation_latency: Some(confirmation_latency_law(&self.decision_confirmations)?),
             evidence: ExecutionEvidence {
                 attempts: self.attempts_total,
                 fills: self.fills,
@@ -5147,8 +5215,6 @@ impl ControlSolver {
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let (latest_sequence, _, _) = current.position.as_ref()
                     .ok_or("missing control Learner WAL position")?;
-                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    current.exit_value.rows(state, m, &through, *latest_sequence, scope, authorization));
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
@@ -5157,6 +5223,8 @@ impl ControlSolver {
                         Some(ticks_squared_per_second.upper),
                     _ => None,
                 });
+                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope|
+                    current.exit_value.rows(state, m, &through, *latest_sequence, scope, authorization, mark_variation));
                 let orders = terminal.as_ref().map_err(Clone::clone).and_then(|(_, rows)| {
                     let funding = funding.as_ref().map_err(Clone::clone)?;
                     current.order_value.evidence(
