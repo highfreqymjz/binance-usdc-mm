@@ -2977,6 +2977,15 @@ impl InventoryPolicy {
                 work.charge(row.len())?;
                 for value in row {
                     *value = value.add(&model_error)?;
+                    // Notional, running risk and resources are nonnegative by
+                    // definition; the symmetric model error cannot take their
+                    // enclosures below zero.
+                    let floor = Interval::point(0.0);
+                    value.maker_notional = value.maker_notional.max(floor);
+                    value.running_risk = value.running_risk.max(floor);
+                    for resource in &mut value.resources {
+                        *resource = resource.max(floor);
+                    }
                 }
             }
         }
