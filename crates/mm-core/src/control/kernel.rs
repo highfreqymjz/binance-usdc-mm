@@ -351,14 +351,22 @@ impl InventoryReview {
         let mut rows = kernel.review_rows(input, deadline_seconds.lower, work)?;
         // The Official Mark law bounds each row's second moment E[dM^2];
         // |E[dM]| <= sqrt(E[dM^2]) (Cauchy-Schwarz) bounds the row's expected
-        // Mark change inside the valuation domain. Like the second moment it
-        // is the law's estimate, not a pathwise bound.
+        // Mark change inside the valuation domain. With drift evidence the
+        // expected change is also the drift interval over the row's time
+        // (§3.4: α(u) with its uncertainty). Like the second moment these
+        // are the law's estimates, not pathwise bounds.
         for row in rows.iter_mut() {
             let second = input.mark_variation.for_review(row.time_support_seconds)?;
             if second.upper.is_finite() && second.upper >= 0.0 {
                 let mean = Interval::point(second.upper).sqrt()?.upper;
                 row.mark_change_ticks = row.mark_change_ticks.clamp(-mean, mean)
                     .unwrap_or(Interval::new(-mean, mean)?);
+            }
+            if let Some(drift) = input.mark_variation.drift_ticks_per_second {
+                let expected = drift.mul(row.time_support_seconds)?;
+                if let Ok(narrowed) = row.mark_change_ticks.clamp(expected.lower, expected.upper) {
+                    row.mark_change_ticks = narrowed;
+                }
             }
         }
         if deadline_seconds.lower != deadline_seconds.upper {

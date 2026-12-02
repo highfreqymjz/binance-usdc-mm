@@ -376,6 +376,10 @@ pub(in crate::model_lifecycle) struct Learning {
     coverage_breaks: u64,
     observed_seconds: f64,
     realized_ticks_squared: f64,
+    /// Drift sample: Σdt, ΣdM and ΣdM² over the same covered increments
+    /// (accumulated since this field existed; zero means no drift evidence).
+    #[serde(default)]
+    drift_sample: [f64; RESPONSES],
     last_missing: Option<String>,
 }
 
@@ -417,6 +421,21 @@ pub(super) struct Status<'a> {
 
 impl Learning {
     /// Local renewal-reward estimate at a committed discrete receipt cut.
+    /// Sample drift of the covered increments per second, with the
+    /// Chebyshev interval of the ratio estimator at `confidence`: treating
+    /// increments as martingale differences, Var(ΣdM) ≤ ΣdM², so
+    /// |ΣdM/Σdt − μ| ≤ √(ΣdM²)/Σdt/√(1 − confidence) with that probability.
+    pub(in crate::model_lifecycle) fn drift_per_second(&self, confidence: f64) -> Option<Interval> {
+        let [seconds, change, squared] = self.drift_sample;
+        if !(seconds > 0.0 && squared >= 0.0 && confidence > 0.0 && confidence < 1.0) {
+            return None;
+        }
+        let center = change / seconds;
+        let half = (squared.sqrt() / seconds / (1.0 - confidence).sqrt()).next_up();
+        let drift = Interval::new((center - half).next_down(), (center + half).next_up()).ok()?;
+        (drift.lower.is_finite() && drift.upper.is_finite()).then_some(drift)
+    }
+
     pub(in crate::model_lifecycle) fn local_rate(
         &self, state: &State, market: &MarketLaw, through: &mm_core::control::model::Watermark,
     ) -> Result<(Interval, String)> {
@@ -649,7 +668,12 @@ impl Learning {
                 self.covered_increments = self.covered_increments.checked_add(1).ok_or("Official-Mark increment count overflow")?;
                 self.observed_seconds += observed[0];
                 self.realized_ticks_squared += observed[2];
-                if !self.observed_seconds.is_finite() || !self.realized_ticks_squared.is_finite() {
+                for (sum, value) in self.drift_sample.iter_mut().zip(observed) {
+                    *sum += value;
+                }
+                if !self.observed_seconds.is_finite() || !self.realized_ticks_squared.is_finite()
+                    || self.drift_sample.iter().any(|sum| !sum.is_finite())
+                {
                     return Err("Official-Mark realized statistics overflow".into());
                 }
                 self.last_missing = None;

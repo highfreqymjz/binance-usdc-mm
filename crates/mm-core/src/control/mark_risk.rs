@@ -34,6 +34,12 @@ pub struct MarkVariation {
     /// Conditional second moment accumulated on the omitted path, bounding
     /// every review prefix through the horizon of the evidence.
     pub uncovered_review_ticks_squared: Option<Interval>,
+    /// Expected Official Mark change per second: the sample drift of the
+    /// covered increments with its distribution-free (Chebyshev) interval at
+    /// the statistical confidence. Absent: no drift evidence, and a review's
+    /// expected change is bounded by its second moment alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_ticks_per_second: Option<Interval>,
 }
 
 /// Qualification of the Mark variation law over all relevant review
@@ -69,6 +75,7 @@ impl MarkVariation {
         clock: MarkClock::Continuous { ticks_squared_per_second: Interval { lower: 0.0, upper: 0.0 } },
         uncovered_mass: Interval { lower: 0.0, upper: 0.0 },
         uncovered_review_ticks_squared: None,
+        drift_ticks_per_second: None,
     };
 
     pub fn validate(self) -> Result<()> {
@@ -90,6 +97,9 @@ impl MarkVariation {
             }
         };
         clock_bound.validate()?;
+        if let Some(drift) = self.drift_ticks_per_second {
+            drift.validate()?;
+        }
         if self.uncovered_mass.probability()? != self.uncovered_mass {
             return Err("Official Mark uncovered probability is outside [0, 1]".into());
         }
