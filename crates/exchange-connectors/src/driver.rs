@@ -185,10 +185,15 @@ impl Driver {
         {
             return Err("invalid driver lease/write bounds".into());
         }
-        // The event thread renews the lease every third of its term; a live
-        // decision on that thread may spend at most that long.
+        // A service response may arrive up to the client timeout after its
+        // send and must be persisted before its reservation retires at the
+        // admission bound; the event thread stays unresponsive at most for the
+        // difference, so a live decision on it may spend no more. That is also
+        // well within the lease renewal third.
         mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.store(
-            config.lease_ms.saturating_mul(1_000_000) / 3, std::sync::atomic::Ordering::Relaxed,
+            config.maximum_admission_ms.saturating_sub(timeout_ms)
+                .min(config.lease_ms / 3).saturating_mul(1_000_000),
+            std::sync::atomic::Ordering::Relaxed,
         );
         let Link {
             client,
