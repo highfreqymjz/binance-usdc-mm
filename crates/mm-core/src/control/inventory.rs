@@ -2463,23 +2463,46 @@ impl InventoryPolicy {
                 flow.add(&values[target].sub(value)?.scale(jump.rate_per_second)?)
             })
         }).collect::<Result<Vec<_>>>()?;
-        let derivative = derivatives.iter().try_fold(ValueVector::zero(), |bound, local| bound.hull(local))?;
         // H''(h) = exp(hL)LH'(0). The chord error is bounded by h^2/8
         // times the curvature magnitude, and vanishes for affine value paths.
-        let curvature = self.states.iter().zip(&derivatives).enumerate().try_fold(
-            ValueVector::zero(), |bound, (index, (state, origin))| {
-                let local = state.jumps.iter().zip(jump_targets(index)).try_fold(ValueVector::zero(), |sum, (jump, &target)| {
-                    sum.add(&derivatives[target].sub(origin)?.scale(jump.rate_per_second)?)
-                })?;
-                bound.hull(&local)
-            },
-        )?;
-        let flow = derivative.scale(Interval::new(0.0, duration.upper)?)?;
+        let curvatures = self.states.iter().zip(&derivatives).enumerate().map(|(index, (state, origin))| {
+            state.jumps.iter().zip(jump_targets(index)).try_fold(ValueVector::zero(), |sum, (jump, &target)| {
+                sum.add(&derivatives[target].sub(origin)?.scale(jump.rate_per_second)?)
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        // Row q of exp(hL) mixes only states reachable from q, so its
+        // derivative and curvature lie in the hulls over that set. Use the
+        // lattice interval enclosing it (a superset, hence still valid); a
+        // waiting state reaches only itself and keeps an affine path.
+        let n = self.states.len();
+        charge(work, n.saturating_mul(4))?;
+        let mut reach = (0..n).map(|index| (index, index)).collect::<Vec<_>>();
+        loop {
+            let mut changed = false;
+            for index in 0..n {
+                let (mut low, mut high) = reach[index];
+                for &target in jump_targets(index) {
+                    low = low.min(reach[target].0);
+                    high = high.max(reach[target].1);
+                }
+                if (low, high) != reach[index] {
+                    reach[index] = (low, high);
+                    changed = true;
+                }
+            }
+            if !changed { break }
+            charge(work, n)?;
+        }
+        let derivative_hulls = RangeHull::new(&derivatives)?;
+        let curvature_hulls = RangeHull::new(&curvatures)?;
         let chord_factor = duration.mul(duration)?.scale(0.125)?.upper;
-        let chord_error = curvature.scale(Interval::new(-chord_factor, chord_factor)?)?;
+        let flow_time = Interval::new(0.0, duration.upper)?;
+        let chord_time = Interval::new(-chord_factor, chord_factor)?;
         let drift = self.endpoint_drift(sparse, values, work)?;
         let drift_bands = Self::drift_band(values, &drift, duration)?;
-        values.iter().zip(next).zip(&drift_bands).map(|((left, right), drift_band)| {
+        values.iter().zip(next).zip(&drift_bands).zip(&reach).map(|(((left, right), drift_band), &(low, high))| {
+            let flow = derivative_hulls.hull(low, high)?.hull(&ValueVector::zero())?.scale(flow_time)?;
+            let chord_error = curvature_hulls.hull(low, high)?.hull(&ValueVector::zero())?.scale(chord_time)?;
             left.add(&flow)?.intersect(&left.hull(right)?.add(&chord_error)?)?.intersect(drift_band)
         }).collect()
     }
@@ -4025,5 +4048,35 @@ mod tests {
         assert!(!query.tiles.is_empty());
         assert!(query.tiles.len() <= query.tile_limit);
         Ok(())
+    }
+}
+
+/// Componentwise hulls of value vectors over index ranges (sparse table).
+struct RangeHull {
+    levels: Vec<Vec<ValueVector>>,
+}
+
+impl RangeHull {
+    fn new(values: &[ValueVector]) -> Result<Self> {
+        let mut levels = vec![values.to_vec()];
+        let mut width = 1usize;
+        while width * 2 <= values.len() {
+            let previous = levels.last().ok_or("range hull lost its base level")?;
+            let next = (0..=values.len() - width * 2)
+                .map(|start| previous[start].hull(&previous[start + width]))
+                .collect::<Result<Vec<_>>>()?;
+            levels.push(next);
+            width *= 2;
+        }
+        Ok(Self { levels })
+    }
+
+    /// The hull over indices low..=high.
+    fn hull(&self, low: usize, high: usize) -> Result<ValueVector> {
+        let length = high.checked_sub(low).ok_or("empty range hull")? + 1;
+        let level = (usize::BITS - 1 - length.leading_zeros()) as usize;
+        let width = 1usize << level;
+        let row = self.levels.get(level).ok_or("range hull level missing")?;
+        row.get(low).ok_or("range hull index")?.hull(row.get(high + 1 - width).ok_or("range hull index")?)
     }
 }
