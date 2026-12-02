@@ -489,6 +489,52 @@ pub(crate) fn quote_candidates_with_work(
     Ok((candidates, complete))
 }
 
+/// One candidate's share of the live search: at most half of the time left
+/// when its valuation starts, so a candidate whose propagation cannot finish
+/// is omitted and the anytime search moves on to the next one.
+struct CandidateSlice<'w> {
+    inner: &'w mut dyn SolverWork,
+    deadline: std::time::Instant,
+    unclocked: u32,
+}
+
+const CANDIDATE_SLICE_ENDED: &str = "Unknown: candidate valuation used its share of the live search";
+
+impl<'w> CandidateSlice<'w> {
+    fn new(inner: &'w mut dyn SolverWork) -> Option<Self> {
+        let left = inner.time_left()?;
+        Some(Self { deadline: std::time::Instant::now() + left / 2, inner, unclocked: 0 })
+    }
+
+    fn check_time(&self) -> Result<()> {
+        if std::time::Instant::now() >= self.deadline {
+            return Err(CANDIDATE_SLICE_ENDED.into());
+        }
+        Ok(())
+    }
+}
+
+impl SolverWork for CandidateSlice<'_> {
+    fn remaining(&self) -> usize { self.inner.remaining() }
+    fn constrain(&mut self, maximum: usize) { self.inner.constrain(maximum); }
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        self.unclocked += 1;
+        if self.unclocked >= 64 {
+            self.unclocked = 0;
+            self.check_time()?;
+        }
+        self.inner.charge(amount)
+    }
+    fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
+        self.check_time()?;
+        self.inner.reserve(additional_bytes)
+    }
+    fn time_left(&self) -> Option<std::time::Duration> {
+        let own = self.deadline.saturating_duration_since(std::time::Instant::now());
+        Some(self.inner.time_left().map_or(own, |inner| inner.min(own)))
+    }
+}
+
 /// One executable Post price with its legal quantity range.
 struct PostRow {
     side: i8,
@@ -625,7 +671,18 @@ fn visit_posts_nearest(
         let group = &rows[start..end];
         let lowest = group.iter().map(|row| row.minimum).min().unwrap_or(0);
         let highest = group.iter().map(|row| row.max_lots).max().unwrap_or(-1);
-        for lots in lowest..=highest {
+        // Dyadic multiples of the smallest size and the largest first, as in
+        // the reference continuation; a bounded search then spans the whole
+        // size range before it refines between those sizes.
+        let mut dyadic = Vec::new();
+        let mut size = lowest.max(1);
+        while size < highest {
+            dyadic.push(size);
+            size = size.saturating_mul(2);
+        }
+        if highest >= lowest { dyadic.push(highest); }
+        let rest = (lowest..=highest).filter(|lots| dyadic.binary_search(lots).is_err());
+        for lots in dyadic.iter().copied().chain(rest) {
             for row in group {
                 row.visit_lots(inputs, lots, work, visit)?;
             }
@@ -1184,6 +1241,13 @@ pub(crate) fn optimize_live_quotes(
                 }
             };
             let evaluated = (|| -> Result<_> {
+                let mut sliced;
+                let work: &mut dyn SolverWork = if work.time_left().is_some() {
+                    sliced = CandidateSlice::new(&mut *work).ok_or("candidate slice lacks a deadline")?;
+                    &mut sliced
+                } else {
+                    &mut *work
+                };
                 let command = command_transition_with_depth(inputs, &candidate, &mut last_depth)?;
                 let mut forecast = kernel::CommandForecast::default();
                 let action = kernel::command_inventory_state(

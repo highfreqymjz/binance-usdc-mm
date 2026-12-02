@@ -578,16 +578,29 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         // Anytime expansion: half of the wall time left at the start expands
         // the tree; after that every unexpanded state takes its stopped
         // value, a rigorous enclosure, so less time only widens the result.
-        let expansion_deadline = work.time_left()
-            .map(|left| std::time::Instant::now() + left / 2);
+        // Expansion also stops once the stopped values still owed, at their
+        // measured cost so far, would not finish within the time left.
+        let solve_started = std::time::Instant::now();
+        let left = work.time_left();
+        let expansion_deadline = left.map(|left| solve_started + left / 2);
+        let solve_deadline = left.map(|left| solve_started + left);
+        let mut stopped = (std::time::Duration::ZERO, 0u32);
+        let mut expanding = true;
         while !current.is_empty() {
             let mut next: HashMap<StateKey, usize> = HashMap::new();
-            for &index in &current {
+            for (position, &index) in current.iter().enumerate() {
                 work.charge(1)?;
                 record(|stats| stats.states = stats.states.saturating_add(1));
                 let state = nodes[index].state.clone();
                 let reach = nodes[index].reach;
-                if expansion_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                if expanding {
+                    let now = std::time::Instant::now();
+                    let owed = (current.len() - position + next.len()) as u32;
+                    let finish = (stopped.1 > 0).then(|| now + stopped.0 / stopped.1 * owed);
+                    expanding = !expansion_deadline.is_some_and(|deadline| now >= deadline)
+                        && !finish.zip(solve_deadline).is_some_and(|(finish, deadline)| finish >= deadline);
+                }
+                if !expanding {
                     nodes[index].terminal = Some(if state.orders.is_empty() {
                         ValueVector::zero()
                     } else {
@@ -595,8 +608,12 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                     });
                     continue;
                 }
+                let expand_started = std::time::Instant::now();
                 let expanded = match self.expand(&state, reach, work)? {
                     Expansion::Terminal(value) => {
+                        if !state.orders.is_empty() {
+                            stopped = (stopped.0 + expand_started.elapsed(), stopped.1 + 1);
+                        }
                         nodes[index].terminal = Some(value);
                         continue;
                     }
