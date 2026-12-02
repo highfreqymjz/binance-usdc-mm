@@ -485,6 +485,12 @@ impl Session {
         use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
         let result = with_solver_memory(|| engine.decide(now_ns, check_solver_memory));
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if elapsed_ns >= 100_000_000 {
+            eprintln!("decide took {} ms: {}", elapsed_ns / 1_000_000, match &result {
+                Ok(record) => format!("{:?}", record.decision.choice).chars().take(200).collect::<String>(),
+                Err(reason) => reason.chars().take(200).collect::<String>(),
+            });
+        }
         let mut note = DecisionNote {
             sequence,
             wal_sequence: engine.wal_sequence(),
