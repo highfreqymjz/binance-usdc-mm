@@ -2503,12 +2503,47 @@ impl State {
             .min(i64::from(continuation.maximum_gross_lots));
         inputs.bid_lots = self.config.mandate.allows_side(1).then_some(max);
         inputs.ask_lots = self.config.mandate.allows_side(-1).then_some(max);
-        let (mut candidates, complete) = crate::control::select::quote_candidates_with_work(&inputs, model, work)?;
+        let (mut candidates, mut complete) = crate::control::select::quote_candidates_with_work(&inputs, model, work)?;
         candidates.retain(|candidate| {
             candidate.requests <= inputs.request_headroom
                 && matches!(candidate.plan.commands.as_slice(), [command]
                     if matches!(command.action, Action::Post { .. }))
         });
+        // The reference strategy only supplies a valid continuation bound:
+        // any reference policy gives rigorous values, a better one gives
+        // tighter values. Live decisions still search every legal size. At
+        // each price the reference considers the smallest generated size,
+        // the dyadic sizes and the largest one, so the scan grows with the
+        // logarithm of the size range instead of the range itself. A side
+        // whose sizes were thinned no longer claims a complete surface.
+        let geometry = |candidate: &crate::control::select::Candidate| match candidate.kind {
+            crate::control::select::CandidateKind::Post { side, price_ticks, lots } => Some((side, price_ticks, lots)),
+            _ => None,
+        };
+        let mut kept = Vec::with_capacity(candidates.len());
+        let mut thinned = [false; 2];
+        for (index, candidate) in candidates.iter().enumerate() {
+            let Some((side, price, lots)) = geometry(candidate) else { continue };
+            let same_price = |other: Option<&crate::control::select::Candidate>| {
+                other.and_then(geometry).is_some_and(|(s, p, _)| s == side && p == price)
+            };
+            let first = !same_price(index.checked_sub(1).and_then(|i| candidates.get(i)));
+            let last = !same_price(candidates.get(index + 1));
+            let keep = first || last || (lots > 0 && (lots as u64).is_power_of_two());
+            if keep {
+                kept.push(index);
+            } else {
+                thinned[usize::from(side > 0)] = true;
+            }
+        }
+        if kept.len() < candidates.len() {
+            let mut index = 0;
+            let keep = kept.into_iter().collect::<std::collections::BTreeSet<_>>();
+            candidates.retain(|_| { let k = keep.contains(&index); index += 1; k });
+            for (covered, thinned) in complete.iter_mut().zip(thinned) {
+                *covered &= !thinned;
+            }
+        }
         Ok((candidates, complete))
     }
 
