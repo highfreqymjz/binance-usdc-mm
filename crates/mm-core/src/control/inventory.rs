@@ -3572,13 +3572,20 @@ impl InventoryPolicy {
             start = end;
             index += 1;
         }
-        self.validate_request_envelope(
-            result.points.last().ok_or("inventory solve has no terminal source row")?,
-        )?;
+        if result.points.is_empty() {
+            return Err("inventory solve has no terminal source row".into());
+        }
+        self.clamp_request_envelope(&mut result, work)?;
         Ok(result)
     }
 
-    fn validate_request_envelope(&self, initial_values: &[ValueVector]) -> Result<()> {
+    /// The RequestBudget admits at most `maximum_command_attempts` commands
+    /// over the whole request horizon, which contains every remaining time on
+    /// this lattice: the realized command count of any continuation lies in
+    /// [0, maximum]. Interval propagation can widen the enclosure past that
+    /// physical bound, so intersect it; only an enclosure entirely outside
+    /// the bound contradicts the budget.
+    fn clamp_request_envelope(&self, values: &mut InventoryValues, work: &mut dyn SolverWork) -> Result<()> {
         let rounded_limit = self.maximum_command_attempts as f64;
         // Casting back saturates at u128::MAX for the rounded value 2^128.
         let maximum_requests = if rounded_limit >= 2.0_f64.powi(128)
@@ -3587,11 +3594,12 @@ impl InventoryPolicy {
         } else {
             rounded_limit
         };
-        if initial_values.iter().any(|value| {
-            value.resources[REQUESTS].lower < 0.0
-                || value.resources[REQUESTS].upper > maximum_requests
-        }) {
-            return Err("Unknown: inventory continuation exceeds the RequestBudget command-attempt envelope".into());
+        for row in values.points.iter_mut().chain(&mut values.bands) {
+            work.charge(row.len())?;
+            for value in row {
+                value.resources[REQUESTS] = value.resources[REQUESTS].clamp(0.0, maximum_requests)
+                    .map_err(|_| "Unknown: inventory continuation exceeds the RequestBudget command-attempt envelope")?;
+            }
         }
         Ok(())
     }
