@@ -2281,11 +2281,11 @@ impl State {
         };
         let remaining = end.checked_sub(now_ns).filter(|&duration| duration > 0)
             .ok_or("Unknown: continuation operating horizon has elapsed")? as f64 / 1e9;
-        let account = self.reconciled(now_ns)?;
-        let valid_until_ns = account.valid_until_ns.min(account.private_valid_until_ns).min(end);
-        if valid_until_ns <= now_ns {
-            return Err("Unknown: no continuation validity remains at the committed account cut".into());
-        }
+        // The account is reconciled at this cut. Its refresh deadline is input
+        // freshness: each use rechecks the current account against the priced
+        // lattice and gross domain, so it does not end the continuation.
+        self.reconciled(now_ns)?;
+        let valid_until_ns = end;
         if !settled_flat {
             let funding_refusal = inputs.funding.as_ref().err().cloned();
             let missing = [
@@ -2313,8 +2313,9 @@ impl State {
             let lattice = low..=high;
             solver.validate()?;
             let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(model, now_ns)?;
+            // Structural ends only: the next official settlement window and
+            // the clock proof that maps it. Forecast age is rechecked at use.
             let valid_until_ns = valid_until_ns
-                .min(forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns))
                 .min(earliest_ns).min(clock.valid_until_ns.unwrap_or(now_ns));
             let model_sha = model.sha256()?;
             let cut_sha = self.working_transition_cut()?;
@@ -3922,8 +3923,37 @@ impl State {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
         let model = self.model.as_deref().ok_or("Funding validation lacks an installed model")?;
-        self.check_inventory_funding_current(model, control, now_ns)?;
+        self.check_control_applicability(model, control, now_ns)?;
         Ok(control)
+    }
+
+    /// The applicability domain of a control snapshot at the current cut.
+    ///
+    /// A snapshot's validity ends only at structural facts: the operating
+    /// end, the next Funding window it does not price, the official clock
+    /// proof, its model and market law, and the review cadence. The facts
+    /// it priced are its domain, and each use checks the current facts,
+    /// under their own freshness checks, against it:
+    /// - Funding: the next official window lies inside the priced window,
+    ///   the current forecast rate inside the priced signed rate, and no
+    ///   unpriced settlement starts inside the priced Funding-free time;
+    /// - inventory and account: the reachable inventory lattice funded by
+    ///   the current reconciled account and obligations lies inside the
+    ///   priced value lattice for the snapshot's gross domain;
+    /// - model and market law: checked by the callers' model identity;
+    /// - order set: every reviewed order and command is checked by the
+    ///   shared kernel against the continuation's price and gross domain.
+    ///
+    /// Outside the domain the control is Unknown: no new risk, protection
+    /// unchanged, and the solve host schedules a new solve.
+    pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        self.check_inventory_funding_current(model, control, now_ns)?;
+        let lattice = self.inventory_lattice(
+            now_ns, model.support.maximum_inventory_lots, control.active_continuation().maximum_gross_lots,
+        )?;
+        control.inventory_values.require_lattice_coverage(&lattice).map_err(|reason| {
+            format!("Unknown: the current inventory and account domain left the priced lattice: {reason}")
+        })
     }
 
     /// Applicability of the installed continuation before WAL verification.
@@ -3976,7 +4006,7 @@ impl State {
                 Err("exact settled flat policy must have no Funding nodes".into())
             };
         }
-        self.check_funding_schedule_identity(model, continuation, now_ns).map(|_| ())
+        self.check_funding_domain(model, continuation, now_ns).map(|_| ())
     }
 
     pub fn current_inventory_funding(&self, model: &Model, now_ns: u64)
@@ -4014,19 +4044,24 @@ impl State {
 
     /// Common structural review horizon. Optional execution cells retain
     /// their own validity when a candidate uses them.
+    ///
+    /// Only facts that change the economics bound it: the authorized review
+    /// horizon, the model and mandate ends, and the official clock proof that
+    /// maps the Funding calendar. The account and the Funding forecast must be
+    /// valid at this cut, but their refresh deadlines are input freshness, not
+    /// an end of the valuation: every use rechecks the then-current facts
+    /// against the snapshot's applicability domain.
     pub fn conditional_review_end(&self, model: &Model, now: u64) -> Result<u64> {
         let authorized = self.config.mandate.operating.as_ref()
             .map(|scope| (scope.review_seconds * 1e9).ceil() as u64)
             .filter(|ns| *ns > 0)
             .ok_or("Unknown: no authorized operating review horizon")?;
-        let account = self.reconciled(now)?;
-        let (forecast, clock, _) = self.current_inventory_funding(model, now)?;
+        self.reconciled(now)?;
+        let (_, clock, _) = self.current_inventory_funding(model, now)?;
         let model_end = model.economic_valid_until(now).ok_or("Unknown: no current economic model horizon")?;
         let end = now.saturating_add(authorized).min(model_end)
             .min(self.config.mandate.expires_ns.ok_or("missing operating mandate end")?)
-            .min(account.valid_until_ns).min(account.public_valid_until_ns).min(account.private_valid_until_ns)
-            .min(clock.valid_until_ns.unwrap_or(now).saturating_sub(1))
-            .min(forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns));
+            .min(clock.valid_until_ns.unwrap_or(now).saturating_sub(1));
         if end <= now { return Err("Unknown: no positive local evaluation horizon".into()); }
         Ok(end)
     }
@@ -4071,10 +4106,12 @@ impl State {
         if clock.valid_until_ns.is_none_or(|until| operating_end_ns >= until) {
             return Err("official clock proof covering Funding through the operating end".into());
         }
-        let valid_until_ns = forecast.receive_ns.saturating_add(model.support.maximum_market_age_ns)
-            .min(operating_end_ns);
+        // The forecast is fresh here and is checked again at every use
+        // against the priced settlement window and rate. Its age does not end
+        // the valuation of the settlements this calendar prices.
+        let valid_until_ns = operating_end_ns;
         if valid_until_ns <= now_ns {
-            return Err("Funding forecast with positive remaining validity".into());
+            return Err("Funding horizon with positive remaining validity".into());
         }
         Ok(crate::control::snapshot::HorizonFundingEvidence {
             through: through.clone(),
@@ -4137,7 +4174,7 @@ impl State {
             return Ok(());
         }
         let (forecast, _, (earliest_ns, latest_ns)) =
-            self.check_funding_schedule_identity(model, continuation, now_ns)?;
+            self.check_funding_domain(model, continuation, now_ns)?;
         let next = boundary.funding.iter()
             .filter(|cash| cash.settlement_ns > now_ns).min_by_key(|cash| cash.settlement_ns);
         if earliest_ns > continuation.operating_end_ns {
@@ -4175,7 +4212,7 @@ impl State {
         Ok(())
     }
 
-    fn check_funding_schedule_identity(
+    fn check_funding_domain(
         &self,
         model: &Model,
         continuation: &crate::control::snapshot::LocalContinuation,
@@ -4196,9 +4233,22 @@ impl State {
         }
         let scope = continuation.funding_evidence.as_ref()
             .ok_or("Unknown: inventory continuation lacks horizon Funding evidence")?;
+        if !crate::control::model::is_sha256(&scope.schedule_sha256) {
+            return Err("Unknown: horizon Funding evidence lacks its schedule identity".into());
+        }
+        // The priced calendar is the applicability domain. A newer forecast
+        // or clock proof applies while the next official window lies inside
+        // the priced window and its rate inside the priced signed rate.
         let first_excluded = match scope.settlements.as_slice() {
             [] => window.0,
-            [_] => {
+            [priced] => {
+                if window.0 < priced.earliest_ns || window.1 > priced.latest_ns {
+                    return Err("Unknown: the next official Funding window left the priced settlement window".into());
+                }
+                let rate = forecast.rate_interval()?;
+                if rate.lower < priced.rate.lower || rate.upper > priced.rate.upper {
+                    return Err("Unknown: the current Funding forecast left the priced settlement rate".into());
+                }
                 let following_ms = history.following_regular_settlement_ms(forecast.next_funding_ms)
                     .ok_or("Unknown: regular Funding calendar lacks a positive settlement interval")?;
                 clock.exchange_clock_bounds_ns(following_ms)
@@ -4207,19 +4257,15 @@ impl State {
             }
             _ => return Err("Unknown: Funding calendar exceeds the supported settlement schedule".into()),
         };
-        if scope.first_excluded_earliest_ns != first_excluded {
-            return Err("Unknown: first excluded Funding settlement differs from the official calendar".into());
-        }
-        let expected = if scope.settlements.is_empty() {
-            Self::no_settlement_schedule_sha(&scope.through, forecast, clock, window, scope.operating_end_ns)?
-        } else {
-            crate::joint::controller::fingerprint(&(
-                "local-regular-funding-calendar-v1", &scope.through, history, forecast, clock,
-                &scope.settlements, scope.first_excluded_earliest_ns, scope.operating_end_ns,
-            ))?
-        };
-        if scope.schedule_sha256 != expected {
-            return Err("Unknown: settlement forecast, clock or calendar changed since valuation".into());
+        // Exit and clearance paths were priced Funding-free through the
+        // earlier of the disposal cutoff and the first excluded settlement,
+        // and never before the operating end. No settlement the valuation
+        // does not price may start inside that time.
+        let funding_free_through = scope.first_excluded_earliest_ns.saturating_sub(1)
+            .min(self.config.mandate.disposal_cutoff_ns.unwrap_or(u64::MAX))
+            .max(scope.operating_end_ns);
+        if first_excluded <= funding_free_through {
+            return Err("Unknown: an unpriced Funding settlement may start inside the priced Funding-free time".into());
         }
         Ok((forecast, clock, window))
     }
