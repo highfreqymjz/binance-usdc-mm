@@ -1225,6 +1225,8 @@ pub(crate) fn optimize_live_quotes(
             duplicate |= std::mem::replace(&mut occupied[usize::from(order.side > 0)], true);
         }
         let mut sampled_scores: Vec<(String, f64, f64, f64)> = Vec::new();
+        let mut sampled_action_text = String::new();
+        let sampled_action = &mut sampled_action_text;
         let mut consider = |candidate: Candidate, work: &mut dyn SolverWork| -> Result<()> {
             let proposed = (|| -> Result<_> {
                 let desired = working.propose(inputs, &candidate)?;
@@ -1277,8 +1279,21 @@ pub(crate) fn optimize_live_quotes(
                         .and_then(|mass| Interval::point(full).scale(mass))
                         .map_or(full, |bounded| bounded.upper.min(full))
                 });
+                if sampled_scores.is_empty() {
+                    *sampled_action = action.summary(constraints);
+                }
                 Ok((score, inventory_jump, error, forecast))
             })();
+            if let Ok((score, _, _, _)) = &evaluated
+                && sampled_scores.is_empty()
+            {
+                static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if inputs.now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 30_000_000_000 {
+                    LAST.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("live score parts: score {score:?} origin {origin_score:?} action [{sampled_action}] baseline [{}] deltas {:?}",
+                        baseline.summary(constraints), paired_deltas);
+                }
+            }
             let (score, inventory_jump, error, forecast) = match evaluated {
                 Ok(metrics) => metrics,
                 Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
