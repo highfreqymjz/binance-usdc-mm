@@ -1637,6 +1637,12 @@ impl Session {
             // Latched after too many unconverged cycles; a clean one is the
             // convergence it waited for.
             crate::driver::RECOVERY_NOT_CONVERGING_HALT,
+            // Latched by runs before #584, which stopped the service on
+            // repeated public overloads. A public overload now only
+            // invalidates the book until a fresh snapshot; the latched halt
+            // concerns no account fact, so a complete reconciliation of the
+            // restarted service clears it.
+            crate::daemon::PUBLIC_OVERLOAD_HALT,
         ];
         if self.clear_shutdown_on_reconcile {
             halts.push(mm_core::engine::SHUTDOWN_HALT);
