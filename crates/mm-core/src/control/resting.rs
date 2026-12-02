@@ -21,13 +21,15 @@
 //! at the review and may do better, so in score this lower-bounds the
 //! re-deciding policy. A cancel in flight, sent at the deadline or by the
 //! command under review, is effective at the venue by age t with probability
-//! F(t), enclosed by the measured cancel confirmation law; until then the
-//! order keeps being served by the same rows. A branch on which the order
-//! still rests at age a removes it by age b with the conditional mass
-//! [F(b) − F(a)] / [1 − F(a)], and joint outcomes of several cancels and the
-//! row's fill carry Fréchet bounds, not products of marginals. Once every
-//! cancel is conditioned past the law's last measured point no row can
-//! tighten it: the branch is valued by the enclosure of every remaining fill.
+//! F(t); until then the order keeps being served by the same rows. A command
+//! takes effect before its receipt returns, so the measured confirmation
+//! (receipt) law bounds F only from below: F(t) ∈ [F_receipt(t), 1]. A branch
+//! on which the order still rests at age a removes it by age b with the
+//! conditional mass [F(b) − F(a)] / [1 − F(a)], and joint outcomes of several
+//! cancels and the row's fill carry Fréchet bounds, not products of
+//! marginals. Where F(a) can be 1 that conditional mass is only [0, 1]: no
+//! row can tighten it, and the branch is valued by the enclosure of every
+//! fill its orders can still receive before the operating end.
 //!
 //! A branch whose reach mass times its largest fill value is at most one
 //! ledger cash atom stops expanding; it is then valued by the enclosure of
@@ -396,16 +398,15 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         Interval::new(lower, upper)
     }
 
-    /// Enclosure of F(t) = P(the cancel is effective within `t` of its
-    /// decision cut) at an uncertain age `t`, from the measured cancel
-    /// confirmation-time law (final design §3 command law). F is monotone, so
-    /// its lower end is read at the earliest age and its upper end at the
-    /// latest. Without a measured law F is only known to lie in [0, 1].
+    /// Enclosure of F(t) = P(the cancel is effective at the venue within `t`
+    /// of its decision cut) at an uncertain age `t`. The cancel takes effect
+    /// before its receipt returns, so the measured confirmation (receipt)
+    /// law bounds F from below at the earliest age, rounded down; nothing
+    /// measured bounds the effect time from above, so the upper end is 1.
     fn cancel_cdf(&self, age: Interval) -> Interval {
-        self.cut.execution.confirmation_latency.as_ref().map_or(Interval { lower: 0.0, upper: 1.0 }, |law| Interval {
-            lower: law.confirmed_by(CommandOperation::Cancel, age.lower).lower,
-            upper: law.confirmed_by(CommandOperation::Cancel, age.upper).upper,
-        })
+        let lower = self.cut.execution.confirmation_latency.as_ref()
+            .map_or(0.0, |law| law.confirmed_by(CommandOperation::Cancel, age.lower).lower.next_down().max(0.0));
+        Interval { lower, upper: 1.0 }
     }
 
     /// Enclosure of P(T ≤ b | T > a) = [F(b) − F(a)] / [1 − F(a)] =
@@ -438,12 +439,11 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         }
     }
 
-    /// Whether every cancel in flight is past the measured cancel law: no
-    /// further row can tighten its removal mass, so expansion stops there.
-    fn cancels_past_law(&self, state: &RestingState) -> bool {
-        let last = self.cancel_grid.last().copied().unwrap_or(0.0);
-        !state.cancels.is_empty()
-            && state.cancels.iter().all(|cancel| cancel.live_at.lower >= last)
+    /// Whether some cancel in flight has no informative conditional law: F
+    /// at its conditioning age can be 1, so its removal mass over any later
+    /// row is only [0, 1]. Expansion stops there.
+    fn cancel_uninformative(&self, state: &RestingState) -> bool {
+        state.cancels.iter().any(|cancel| self.cancel_cdf(cancel.live_at).upper >= 1.0)
     }
 
     /// An order strictly better than the external touch on its side has no
@@ -481,19 +481,16 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
 
     /// Value where expansion stops: the cancel requests still owed, and every
     /// joint fill the orders can still receive while those cancels are in
-    /// flight, with H at the filled inventory. Fills fall within the cancel
-    /// law's last point after this state when one is measured.
+    /// flight, with H at the filled inventory. No measured law bounds when a
+    /// cancel takes effect, so a fill can come at any time before the
+    /// operating end.
     fn stopped_value(&self, state: &RestingState, work: &mut dyn SolverWork) -> Result<ValueVector> {
         let mut value = ValueVector::zero();
         let owed = state.orders.iter().filter(|order| state.cancel_age(&order.key).is_none()).count();
         value.resources[REQUESTS] = Interval::from_integer(owed as i128);
         let Some(values) = self.values else { return Ok(value) };
         let mut query = InventoryQuery::new(values);
-        let tail = self.cancel_grid.last().copied().unwrap_or(0.0);
-        let remaining = Interval::new(
-            (self.operating_seconds - state.elapsed_seconds.upper - tail).max(0.0),
-            (self.operating_seconds - state.elapsed_seconds.lower).max(0.0),
-        )?;
+        let remaining = Interval::new(0.0, (self.operating_seconds - state.elapsed_seconds.lower).max(0.0))?;
         let before = query.evaluate_with_work((state.inventory_lots, state.inventory_lots), remaining, work)?;
         let mut combinations: Vec<(i64, ValueVector)> = vec![(0, ValueVector::zero())];
         for order in &state.orders {
@@ -683,12 +680,11 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             return Ok(Expansion::Terminal(self.stopped_value(state, work)?));
         }
         // Before the deadline the rows end at the review; after it, every
-        // order has a cancel in flight and one step spans the cancel law,
-        // until each cancel is conditioned past the law's last point.
+        // order has a cancel in flight and one step spans the cancel law.
+        if self.cancel_uninformative(state) {
+            return Ok(Expansion::Terminal(self.stopped_value(state, work)?));
+        }
         let (latest, earliest) = if state.after_deadline {
-            if self.cancels_past_law(state) {
-                return Ok(Expansion::Terminal(self.stopped_value(state, work)?));
-            }
             match self.cancel_grid.last().copied().filter(|seconds| *seconds > 0.0) {
                 Some(step) => (step, step),
                 None => return Ok(Expansion::Terminal(self.stopped_value(state, work)?)),

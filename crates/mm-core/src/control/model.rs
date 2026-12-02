@@ -560,9 +560,10 @@ pub struct ExecutionLaw {
     /// pooled over geometries: the structural command law's rejection mass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_rejection: Option<Interval>,
-    /// Measured decision-to-confirmation latency of accepted commands: the
-    /// structural command law's probability that a command is effective at
-    /// the venue by a review row.
+    /// Measured decision-to-confirmation latency of accepted commands. A
+    /// command takes effect at the venue before its receipt returns, so this
+    /// bounds the probability that it is effective by a review row from
+    /// below only; it gives no upper bound on the effect time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_latency: Option<ConfirmationLatencyLaw>,
     pub evidence: ExecutionEvidence,
