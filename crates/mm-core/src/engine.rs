@@ -9556,6 +9556,15 @@ impl Engine {
     }
 
     fn commit_from(&mut self, mut event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
+        // Phase times of a slow commit (event thread budget diagnostics).
+        let started = std::time::Instant::now();
+        let mut phases = [std::time::Duration::ZERO; 6];
+        let mut mark = started;
+        let mut lap = |slot: usize| {
+            let now = std::time::Instant::now();
+            phases[slot] = now - mark;
+            mark = now;
+        };
         match &event {
             Event::Prepare { plan, .. } | Event::SafeExit { plan, .. } => self.state.check_new_identities(plan)?,
             Event::Decision { record, .. } => self.state.check_new_identities(&record.plan)?,
@@ -9579,15 +9588,19 @@ impl Engine {
             Event::WithdrawUnsent { check_command_evidence, .. } => *check_command_evidence = true,
             _ => {}
         }
+        lap(0);
         let mut next = self.state.as_ref().clone();
+        lap(1);
         if let Some(snapshot) = assessed
             && !Arc::ptr_eq(snapshot, &self.state)
         {
             return Err("decision belongs to a superseded ledger snapshot".into());
         }
         next.apply_inner(&event)?;
+        lap(2);
         let class = self.journal_class(&event);
         let payload = wire(Some(&self.state), &event)?;
+        lap(3);
         let sequence = match mode {
             CommitMode::AsyncAttempt => self.journal.append_async(&payload, class)?,
             CommitMode::CancelAudit => self.journal.stage_cancel_audit(&payload)?,
@@ -9612,9 +9625,18 @@ impl Engine {
         }
         let hash = self.journal.head().1;
         self.appended.push_back((sequence, next.sequence, hash));
+        lap(4);
         let before = std::mem::replace(&mut self.state, Arc::new(next));
         if let Some(observer) = &mut self.observer {
             observer.observe(sequence, hash, &before, &event, &self.state);
+        }
+        drop(before);
+        lap(5);
+        if started.elapsed() >= std::time::Duration::from_millis(200) {
+            let ms = |slot: usize| phases[slot].as_secs_f64() * 1e3;
+            let head: Vec<&String> = payload.as_object().map(|map| map.keys().take(3).collect()).unwrap_or_default();
+            eprintln!("slow commit {:.0} ms ({head:?}): checks {:.0} clone {:.0} apply {:.0} wire {:.0} append {:.0} swap {:.0}",
+                started.elapsed().as_secs_f64() * 1e3, ms(0), ms(1), ms(2), ms(3), ms(4), ms(5));
         }
         Ok(sequence)
     }
