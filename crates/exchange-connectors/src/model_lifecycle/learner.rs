@@ -3092,6 +3092,17 @@ impl ControlSolver {
                         .min(continuation.operating_end_ns);
                     let refresh_ns = ((authorization.review_seconds * 1e9).ceil() as u64).max(1);
                     let valid_until_ns = evidence_until_ns.min(now_ns.saturating_add(refresh_ns.saturating_mul(2)));
+                    {
+                        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
+                            LAST.store(now_ns, std::sync::atomic::Ordering::Relaxed);
+                            let left = |until: u64| until as i128 - now_ns as i128;
+                            eprintln!("control validity from cut: model {} continuation {} (from {}) refresh {} ms; cut age at publish {} ms",
+                                left(m.expires_ns) / 1_000_000, left(continuation.valid_until_ns) / 1_000_000,
+                                left(continuation.valid_from_ns) / 1_000_000, refresh_ns.saturating_mul(2) / 1_000_000,
+                                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |wall| wall.as_nanos() as i128 - now_ns as i128) / 1_000_000);
+                        }
+                    }
                     let incumbent_usable = last_snapshot.is_some_and(|previous| {
                         previous.active_model_sha256() == sha.as_str()
                             && previous.authorization_sha256 == authorization_sha256
