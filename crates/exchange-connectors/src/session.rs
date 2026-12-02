@@ -391,6 +391,7 @@ impl Session {
             return;
         }
         let message = format!("{prefix}{reason}");
+        eprintln!("decision blocked: {}", message.chars().take(400).collect::<String>());
         *blocker = Some(message.clone());
         self.decision_notes.borrow_mut().push(DecisionNote {
             sequence: engine.state().sequence,
