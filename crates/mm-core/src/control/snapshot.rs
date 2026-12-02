@@ -160,13 +160,23 @@ pub struct ContinuationSolverSettings {
 }
 
 impl ContinuationSolverSettings {
-    /// A comparison finer than one cash atom has no ledger resolution.
-    /// Resource tolerances use the authorized rate in their own units.
+    /// The economic resolution is the venue's smallest wealth step: one
+    /// price tick on one lot. No action changes ledger wealth by less, so
+    /// resolving values more finely cannot change which action is better
+    /// by an executable amount; it only multiplies solver nodes. Running
+    /// risk is in squared money and uses the square of that step. Resource
+    /// tolerances use the authorized rate in their own units.
     pub fn for_review(
-        mandate: &crate::risk::OperatingAuthorization, money_decimals: u8, publication_bytes: usize,
+        mandate: &crate::risk::OperatingAuthorization, contract: &crate::contracts::Contract,
+        publication_bytes: usize,
     ) -> Result<Self> {
         let seconds = mandate.review_seconds;
-        let atom = 10_f64.powi(-i32::from(money_decimals));
+        let units = contract.units();
+        let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
+        let atom = contract.notional(units.tick, units.lot)? as f64 / money_scale;
+        if !atom.is_finite() || atom <= 0.0 {
+            return Err("contract tick and lot give no positive wealth step".into());
+        }
         let band = |scale: f64| Interval::new(0.0, scale.max(f64::MIN_POSITIVE));
         let settings = Self {
             // Work is counted in scalar evaluations. Allow a logarithmic

@@ -3022,7 +3022,7 @@ impl ControlSolver {
                     orders,
                     funding,
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review(
-                        authorization, state.config.contract.money_decimals, usize::try_from(MAX_PUBLICATION_BYTES)
+                        authorization, &state.config.contract, usize::try_from(MAX_PUBLICATION_BYTES)
                             .map_err(|_| "control publication exceeds address space")?,
                     )?,
                 };
