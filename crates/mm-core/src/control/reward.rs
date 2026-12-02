@@ -218,16 +218,23 @@ impl MixtureScratch {
         if supported().clone().next().is_none() {
             return Err("renewal ratio has no supported row".into());
         }
-        let mut scale = 0.0_f64;
+        let mut reward = 0.0_f64;
         for (_, a, b) in supported() {
             a.validate()?;
             b.validate()?;
-            if b.lower <= 0.0 {
-                return Err("renewal ratio needs a positive duration on every supported row".into());
+            if b.lower < 0.0 {
+                return Err("renewal ratio needs nonnegative durations".into());
             }
-            scale = scale.max(a.lower.abs().max(a.upper.abs()) / b.lower);
+            reward = reward.max(a.lower.abs().max(a.upper.abs()));
         }
-        let bound = Interval::point(scale).scale(2.0)?.upper.max(f64::MIN_POSITIVE);
+        // |E[a]/E[b]| <= max|a| / min E[b]; rows may have zero duration as
+        // long as every admissible mass assignment has a positive mean.
+        let shortest = self.interval(rows.iter().map(|&(p, _, b)| (p, b)))?.lower;
+        if shortest <= 0.0 {
+            return Err("renewal ratio needs a positive expected duration".into());
+        }
+        let bound = Interval::point(reward).div_positive(Interval::point(shortest))?.scale(2.0)?
+            .upper.max(f64::MIN_POSITIVE);
         // excess(lambda, upper side): the outward bound of max/min E[a - lambda b].
         let mut excess = |lambda: f64, upper: bool| -> Result<f64> {
             let mut branches = Vec::with_capacity(rows.len());
