@@ -63,6 +63,13 @@ pub struct RestingPropagationStats {
     pub states: u64,
     pub kernels: u64,
     pub elapsed_ns: u64,
+    /// Roots, wall time while expanding, and states given stopped values.
+    #[serde(default)]
+    pub roots: u64,
+    #[serde(default)]
+    pub expansion_ns: u64,
+    #[serde(default)]
+    pub stopped: u64,
 }
 
 thread_local! {
@@ -575,6 +582,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         }
         let mut current: Vec<usize> = layer.values().copied().collect();
         current.sort_unstable();
+        record(|stats| stats.roots = stats.roots.saturating_add(roots.len() as u64));
         // Anytime expansion: half of the wall time left at the start expands
         // the tree; after that every unexpanded state takes its stopped
         // value, a rigorous enclosure, so less time only widens the result.
@@ -599,8 +607,13 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                     let finish = (stopped.1 > 0).then(|| now + stopped.0 / stopped.1 * owed);
                     expanding = !expansion_deadline.is_some_and(|deadline| now >= deadline)
                         && !finish.zip(solve_deadline).is_some_and(|(finish, deadline)| finish >= deadline);
+                    if !expanding {
+                        let spent = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        record(|stats| stats.expansion_ns = stats.expansion_ns.saturating_add(spent));
+                    }
                 }
                 if !expanding {
+                    record(|stats| stats.stopped = stats.stopped.saturating_add(1));
                     nodes[index].terminal = Some(if state.orders.is_empty() {
                         ValueVector::zero()
                     } else {
