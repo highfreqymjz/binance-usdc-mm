@@ -4553,14 +4553,61 @@ impl InventoryPolicy {
             if next == policy {
                 break;
             }
-            match evaluate_policy(&next) {
-                Ok(evaluated) => {
+            // The average-reward comparison holds only for a policy that
+            // returns to the anchor within the mandate. Changed states that
+            // cannot reach the anchor, or reach it only after the remaining
+            // mandate in expectation, go back to their previous action;
+            // repeat until the improved policy is admissible.
+            let mut accepted = None;
+            loop {
+                // Breadth-first search backwards from the anchor.
+                let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); count];
+                for at in 0..count {
+                    for (target, probability) in law_of(at, next[at]).successors {
+                        if probability > 0.0 && target != at {
+                            predecessors[target].push(at);
+                        }
+                    }
+                }
+                let mut reaches = vec![false; count];
+                reaches[anchor] = true;
+                let mut frontier = vec![anchor];
+                while let Some(target) = frontier.pop() {
+                    for &at in &predecessors[target] {
+                        if !reaches[at] {
+                            reaches[at] = true;
+                            frontier.push(at);
+                        }
+                    }
+                }
+                let mut reverted = false;
+                for at in 0..count {
+                    if !reaches[at] && next[at] != policy[at] {
+                        next[at] = policy[at];
+                        reverted = true;
+                    }
+                }
+                if reverted {
+                    continue;
+                }
+                let Ok(evaluated) = evaluate_policy(&next) else { break };
+                for at in 0..count {
+                    if evaluated.return_seconds[at] > remaining.upper && next[at] != policy[at] {
+                        next[at] = policy[at];
+                        reverted = true;
+                    }
+                }
+                if !reverted {
+                    accepted = Some(evaluated);
+                    break;
+                }
+            }
+            match accepted {
+                Some(evaluated) if next != policy => {
                     policy = next;
                     solution = evaluated;
                 }
-                // An improving step that loses the anchor's recurrence is
-                // not a comparable average-reward policy; keep the last one.
-                Err(_) => break,
+                _ => break,
             }
         }
         let chosen_quotes = policy.iter().filter(|&&choice| choice >= 2).count();
