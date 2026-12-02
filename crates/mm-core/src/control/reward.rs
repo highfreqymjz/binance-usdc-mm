@@ -101,9 +101,8 @@ impl ValueVector {
         }
         Ok(())
     }
+    /// Every operand interval is validated by the interval operation itself.
     fn combine(&self, other: &Self, op: fn(Interval, Interval) -> Result<Interval>) -> Result<Self> {
-        self.validate()?;
-        other.validate()?;
         Ok(Self {
             maker_notional: op(self.maker_notional, other.maker_notional)?,
             profit: op(self.profit, other.profit)?,
@@ -121,10 +120,12 @@ impl ValueVector {
         self.combine(other, Interval::sub)
     }
     pub(super) fn intersect(&self, other: &Self) -> Result<Self> {
+        // `clamp` validates only its receiver.
+        other.validate()?;
         self.combine(other, |left, right| left.clamp(right.lower, right.upper))
     }
+    /// `Interval::mul` validates each component and the factor.
     pub fn scale(&self, factor: Interval) -> Result<Self> {
-        self.validate()?;
         Ok(Self {
             maker_notional: self.maker_notional.mul(factor)?,
             profit: self.profit.mul(factor)?,
