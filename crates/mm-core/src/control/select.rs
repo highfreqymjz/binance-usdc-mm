@@ -993,69 +993,140 @@ fn entry_order(inputs: &ControlInputs<'_>, key: OrderKey, side: i8, price: i64, 
     })
 }
 
-/// Search order of the quote geometries of one side: nearest the published
-/// policy's quote distance from the own-side touch and size first, then
-/// nearest the touch and smallest (the reference scan's order).
-fn ordered_geometries(
-    inputs: &ControlInputs<'_>, side: i8, center: Option<(i64, i64)>, geometries: &mut [(i64, i64)],
-) {
-    let away = |price: i64| if side > 0 { inputs.touch.bid_ticks - price } else { price - inputs.touch.ask_ticks };
-    let (center_away, center_lots) = center.map_or((0, 0), |(price, lots)| (away(price), lots));
-    geometries.sort_by_key(|&(price, lots)| {
-        let distance = away(price);
-        ((distance - center_away).unsigned_abs(), distance.unsigned_abs(), (lots - center_lots).unsigned_abs(), lots)
-    });
+/// One price of a side's quote geometries: the quantities `minimum..=maximum`
+/// at that price, less the order's own geometry for an amendment.
+struct GeometryRow {
+    price: i64,
+    price_atoms: i64,
+    minimum: i64,
+    maximum: i64,
+    certified: bool,
+    unchanged: Option<i64>,
 }
 
-/// Every legal Post geometry (price, lots) on an unoccupied side.
-fn live_post_geometries(
-    inputs: &ControlInputs<'_>, model: &Model, occupied: [bool; 2], work: &mut dyn SolverWork,
-) -> Result<[Vec<(i64, i64)>; 2]> {
-    let (rows, _) = post_rows(inputs, model, occupied, work)?;
-    let mut sides: [Vec<(i64, i64)>; 2] = [Vec::new(), Vec::new()];
-    for row in &rows {
-        for lots in row.minimum..=row.max_lots {
-            work.charge(1)?;
-            if row.certified || row.legal(inputs, lots)? {
-                reserve_solver_items::<(i64, i64)>(work, 1)?;
-                sides[usize::from(row.side > 0)].push((row.price, lots));
+/// The quote geometries (price, lots) of one side in search order: nearest
+/// the published policy's quote distance from the own-side touch and size
+/// first, then nearest the touch and smallest (the reference scan's order).
+/// Prices are ordered once; quantities are generated and checked only as far
+/// as the decision deadline lets the search reach.
+struct OrderedGeometries {
+    /// Rows by (|distance − center distance|, |distance|), tick order within
+    /// ties, with the bounds of each tie group.
+    rows: Vec<GeometryRow>,
+    groups: Vec<std::ops::Range<usize>>,
+    center_lots: i64,
+    group: usize,
+    offset: i64,
+    found: Vec<(i64, i64)>,
+}
+
+impl OrderedGeometries {
+    fn new(
+        inputs: &ControlInputs<'_>, side: i8, center: Option<(i64, i64)>, mut rows: Vec<GeometryRow>,
+        work: &mut dyn SolverWork,
+    ) -> Result<Self> {
+        let away = |price: i64| if side > 0 { inputs.touch.bid_ticks - price } else { price - inputs.touch.ask_ticks };
+        let (center_away, center_lots) = center.map_or((0, 0), |(price, lots)| (away(price), lots));
+        let key = |row: &GeometryRow| {
+            let distance = away(row.price);
+            ((distance - center_away).unsigned_abs(), distance.unsigned_abs())
+        };
+        work.charge(rows.len().saturating_mul(usize::BITS as usize))?;
+        rows.sort_by_key(|row| key(row));
+        let mut groups = Vec::new();
+        let mut start = 0;
+        for index in 1..=rows.len() {
+            if index == rows.len() || key(&rows[index]) != key(&rows[start]) {
+                groups.push(start..index);
+                start = index;
             }
         }
+        Ok(Self { rows, groups, center_lots, group: 0, offset: 0, found: Vec::new() })
     }
-    Ok(sides)
+
+    /// The geometry of search rank `rank`, or None past the last one.
+    fn get(&mut self, rank: usize, inputs: &ControlInputs<'_>, work: &mut dyn SolverWork) -> Result<Option<(i64, i64)>> {
+        while self.found.len() <= rank && self.group < self.groups.len() {
+            let rows = &self.rows[self.groups[self.group].clone()];
+            let below = self.center_lots - self.offset;
+            let above = self.center_lots + self.offset;
+            // Within a tie group the order is |lots − center|, then lots,
+            // then tick order.
+            for lots in if self.offset == 0 { [Some(below), None] } else { [Some(below), Some(above)] }.into_iter().flatten() {
+                for row in rows {
+                    if lots < row.minimum || lots > row.maximum || row.unchanged == Some(lots) { continue; }
+                    work.charge(1)?;
+                    let legal = row.certified || {
+                        let atoms = lots.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
+                        inputs.contract.limits.check(row.price_atoms, atoms, false).is_ok()
+                    };
+                    if legal {
+                        reserve_solver_items::<(i64, i64)>(work, 1)?;
+                        self.found.push((row.price, lots));
+                    }
+                }
+            }
+            let lowest = rows.iter().map(|row| row.minimum).min().unwrap_or(0);
+            let highest = rows.iter().map(|row| row.maximum).max().unwrap_or(0);
+            if below <= lowest && above >= highest {
+                self.group += 1;
+                self.offset = 0;
+            } else {
+                self.offset += 1;
+            }
+        }
+        Ok(self.found.get(rank).copied())
+    }
 }
 
-/// Every legal amendment (price, total lots) of one resting order.
-fn live_amend_geometries(
-    inputs: &ControlInputs<'_>, model: &Model, order: &OrderBelief, work: &mut dyn SolverWork,
-) -> Result<Vec<(i64, i64)>> {
-    let mut geometries = Vec::new();
-    let capacity = if order.side > 0 { inputs.bid_lots } else { inputs.ask_lots };
-    if !inputs.amend_allowed || capacity.is_none() {
-        return Ok(geometries);
+/// The Post geometries of each unoccupied side, in search order.
+fn live_post_geometries(
+    inputs: &ControlInputs<'_>, model: &Model, occupied: [bool; 2], center: impl Fn(i8) -> Option<(i64, i64)>,
+    work: &mut dyn SolverWork,
+) -> Result<[OrderedGeometries; 2]> {
+    let (rows, _) = post_rows(inputs, model, occupied, work)?;
+    let mut sides: [Vec<GeometryRow>; 2] = [Vec::new(), Vec::new()];
+    for row in rows {
+        sides[usize::from(row.side > 0)].push(GeometryRow {
+            price: row.price, price_atoms: row.price_atoms, minimum: row.minimum, maximum: row.max_lots,
+            certified: row.certified, unchanged: None,
+        });
     }
-    let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
-    let maximum_total = model.support.maximum_order_lots.min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
+    let [asks, bids] = sides;
+    Ok([
+        OrderedGeometries::new(inputs, -1, center(-1), asks, work)?,
+        OrderedGeometries::new(inputs, 1, center(1), bids, work)?,
+    ])
+}
+
+/// The amendments (price, total lots) of one resting order, in search order.
+fn live_amend_geometries(
+    inputs: &ControlInputs<'_>, model: &Model, order: &OrderBelief, center: Option<(i64, i64)>,
+    work: &mut dyn SolverWork,
+) -> Result<OrderedGeometries> {
+    let mut rows = Vec::new();
+    let capacity = if order.side > 0 { inputs.bid_lots } else { inputs.ask_lots };
     let passive = passive_price_ticks(inputs, order.side);
-    let Some(covered) = covered_price_ticks(inputs, order.side, &passive) else { return Ok(geometries) };
-    for price in covered {
-        work.charge(1)?;
-        let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("amend price overflow")?;
-        for total in inputs.contract.minimum_post_lots(price_atoms)?.max(minimum_total)..=maximum_total {
+    if let (true, Some(_), Some(covered)) = (inputs.amend_allowed, capacity, covered_price_ticks(inputs, order.side, &passive)) {
+        let minimum_total = order.filled_lots.checked_add(1).ok_or("amend total overflow")?;
+        let maximum_total = model.support.maximum_order_lots.min(inputs.contract.limits.max_quantity / inputs.lot_atoms);
+        let total = order.filled_lots.checked_add(order.remaining_lots).ok_or("amend total overflow")?;
+        for price in covered {
             work.charge(1)?;
-            if price == order.price_ticks && total - order.filled_lots == order.remaining_lots {
+            let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("amend price overflow")?;
+            if super::execution::covered_depth_lots(inputs.book, order.side, price_atoms, inputs.lot_atoms).is_none() {
                 continue;
             }
-            let atoms = total.checked_mul(inputs.lot_atoms).ok_or("amend quantity overflow")?;
-            if inputs.contract.limits.check(price_atoms, atoms, false).is_ok()
-                && super::execution::covered_depth_lots(inputs.book, order.side, price_atoms, inputs.lot_atoms).is_some()
-            {
-                reserve_solver_items::<(i64, i64)>(work, 1)?;
-                geometries.push((price, total));
-            }
+            reserve_solver_items::<GeometryRow>(work, 1)?;
+            rows.push(GeometryRow {
+                price, price_atoms,
+                minimum: inputs.contract.minimum_post_lots(price_atoms)?.max(minimum_total),
+                maximum: maximum_total, certified: false,
+                unchanged: (price == order.price_ticks).then_some(total),
+            });
         }
     }
-    Ok(geometries)
+    OrderedGeometries::new(inputs, order.side, center, rows, work)
 }
 
 /// Value every live candidate at the current cut and choose (#407 K7):
@@ -1277,18 +1348,11 @@ fn score_live_candidates(
     for order in &resting {
         occupied[usize::from(order.side > 0)] = true;
     }
-    let mut posts = live_post_geometries(inputs, model, occupied, work)?;
-    for (index, side) in [(0usize, -1i8), (1, 1)] {
-        work.charge(posts[index].len().saturating_mul(usize::BITS as usize))?;
-        ordered_geometries(inputs, side, center(side), &mut posts[index]);
-    }
-    let mut amends: Vec<(&OrderBelief, Vec<(i64, i64)>)> = Vec::new();
+    let mut posts = live_post_geometries(inputs, model, occupied, &center, work)?;
+    let mut amends: Vec<(&OrderBelief, OrderedGeometries)> = Vec::new();
     for order in inputs.orders.iter().filter(|order| order.remaining_lots > 0) {
-        let mut geometries = live_amend_geometries(inputs, model, order, work)?;
-        work.charge(geometries.len().saturating_mul(usize::BITS as usize))?;
         let own = center(order.side).or(Some((order.price_ticks, order.filled_lots + order.remaining_lots)));
-        ordered_geometries(inputs, order.side, own, &mut geometries);
-        amends.push((order, geometries));
+        amends.push((order, live_amend_geometries(inputs, model, order, own, work)?));
     }
     // A pair sends the leg that reduces inventory first (at flat, the
     // policy's side when it posts one leg, else the bid); the other follows at the next decision.
@@ -1308,18 +1372,22 @@ fn score_live_candidates(
             candidate, orders: resting.clone(), requests: 1.0, desired,
         })
     };
-    let longest = posts.iter().map(Vec::len).chain(amends.iter().map(|(_, list)| list.len())).max().unwrap_or(0);
-    let pairs = !occupied[0] && !occupied[1] && !posts[0].is_empty() && !posts[1].is_empty();
-    let levels = if pairs { posts[0].len() + posts[1].len() - 1 } else { longest };
-    'levels: for rank in 0..levels.max(longest) {
+    let pairs = !occupied[0] && !occupied[1]
+        && posts[0].get(0, inputs, work)?.is_some() && posts[1].get(0, inputs, work)?.is_some();
+    // Every rank below the last one holds a geometry (a pair at rank r + 1
+    // has one at rank r), so the search ends at the first empty rank.
+    'levels: for rank in 0.. {
+        let mut present = false;
         for (index, side) in [(1usize, 1i8), (0, -1)] {
-            if let Some(&(price, quote_lots)) = posts[index].get(rank) {
+            if let Some((price, quote_lots)) = posts[index].get(rank, inputs, work)? {
+                present = true;
                 let action = post_action(side, price, quote_lots, work);
                 if !consider(&format!("post-{side}-{price}-{quote_lots}"), action, decision, work)? { break 'levels; }
             }
         }
-        for (order, geometries) in &amends {
-            let Some(&(price, total_lots)) = geometries.get(rank) else { continue };
+        for (order, geometries) in &mut amends {
+            let Some((price, total_lots)) = geometries.get(rank, inputs, work)? else { continue };
+            present = true;
             let key = OrderKey { id: order.order_id, generation: order.generation };
             let label = format!("amend-{}-{price}-{total_lots}", key.id);
             reserve_live_candidate_storage(work, 1)?;
@@ -1338,29 +1406,33 @@ fn score_live_candidates(
             })();
             if !consider(&label, action, decision, work)? { break 'levels; }
         }
-        if !pairs { continue; }
-        // Two-sided pairs (bid i, ask j) with i + j = rank: both legs valued
-        // jointly, the first as the command, the second resting beside it.
-        for bid in 0..=rank {
-            let ask = rank - bid;
-            let (Some(&(bid_price, bid_lots)), Some(&(ask_price, ask_lots))) = (posts[1].get(bid), posts[0].get(ask)) else { continue };
-            let ((side, price, quote_lots), (other_side, other_price, other_lots)) = if first_side > 0 {
-                ((1, bid_price, bid_lots), (-1, ask_price, ask_lots))
-            } else {
-                ((-1, ask_price, ask_lots), (1, bid_price, bid_lots))
-            };
-            let label = format!("pair-{bid_price}x{bid_lots}-{ask_price}x{ask_lots}");
-            let action = post_action(side, price, quote_lots, work).and_then(|mut action| {
-                let second = post_candidate(other_side, other_price, other_lots, new_key(1)?.id,
-                    command_id.checked_add(1).ok_or("command identity overflow")?);
-                check_reachable(&action.desired.propose(inputs, &second)?)?;
-                action.candidate.label = label.clone();
-                action.orders.push(entry_order(inputs, new_key(1)?, other_side, other_price, other_lots)?);
-                action.requests = 2.0;
-                Ok(action)
-            });
-            if !consider(&label, action, decision, work)? { break 'levels; }
+        if pairs {
+            // Two-sided pairs (bid i, ask j) with i + j = rank: both legs valued
+            // jointly, the first as the command, the second resting beside it.
+            for bid in 0..=rank {
+                let ask = rank - bid;
+                let (Some((bid_price, bid_lots)), Some((ask_price, ask_lots))) =
+                    (posts[1].get(bid, inputs, work)?, posts[0].get(ask, inputs, work)?) else { continue };
+                present = true;
+                let ((side, price, quote_lots), (other_side, other_price, other_lots)) = if first_side > 0 {
+                    ((1, bid_price, bid_lots), (-1, ask_price, ask_lots))
+                } else {
+                    ((-1, ask_price, ask_lots), (1, bid_price, bid_lots))
+                };
+                let label = format!("pair-{bid_price}x{bid_lots}-{ask_price}x{ask_lots}");
+                let action = post_action(side, price, quote_lots, work).and_then(|mut action| {
+                    let second = post_candidate(other_side, other_price, other_lots, new_key(1)?.id,
+                        command_id.checked_add(1).ok_or("command identity overflow")?);
+                    check_reachable(&action.desired.propose(inputs, &second)?)?;
+                    action.candidate.label = label.clone();
+                    action.orders.push(entry_order(inputs, new_key(1)?, other_side, other_price, other_lots)?);
+                    action.requests = 2.0;
+                    Ok(action)
+                });
+                if !consider(&label, action, decision, work)? { break 'levels; }
+            }
         }
+        if !present { break; }
     }
     let omitted = decision.omissions.len();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
