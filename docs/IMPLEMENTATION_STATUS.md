@@ -21,9 +21,11 @@
 **进度/决定/意外/结果日志（仅维护活跃项）：** 每次交接填写 base SHA → 实际 commit/PR → 已通过的 K/证据 → 未通过和原因 → 下一条可执行动作及 owner；有改变设计的建议，先列反例、最小修改与维护者批准，不自动改蓝图。当前决定：保留 R3 拓扑/QR-Hawkes/SMDP；不再允许区间中点替代概率或长期值代替有限期；把实际净经济选择作为完成条件。尚未进行新生产代码运行或同版收益验证。
 
 
+**#577 设计核对（M1–M3）。** 基线 [224811ac](https://github.com/highfreqymjz/binance-usdc-mm/commit/224811acb813298629011c4f36c14cb290749823)。参考报价已改为[从锚点平移并补 Wait 持仓奖励](https://github.com/highfreqymjz/binance-usdc-mm/blob/224811acb813298629011c4f36c14cb290749823/crates/mm-core/src/control/inventory.rs#L4476)。[物化超时或失败的状态保留原动作](https://github.com/highfreqymjz/binance-usdc-mm/blob/224811acb813298629011c4f36c14cb290749823/crates/mm-core/src/control/inventory.rs#L4572)，随后仍使用原求解结果生成价值；[Live 中心值排名](https://github.com/highfreqymjz/binance-usdc-mm/blob/224811acb813298629011c4f36c14cb290749823/crates/mm-core/src/control/select.rs#L1332)仍须接管。M1 下一步提供同切面的路径风险和资源后继，M2/M3 用[排序反例](MATHEMATICAL_ACCEPTANCE.md#从经济核到实际选择)核对选中策略、发布策略与实际分差。现场效果为 NotVerified。
+
 ## 当前唯一工作（源码与历史证据）
 
-负责人 Claude/belugaming 按 [#485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485) 统筹。在现有授权下完成普通 Maker 经济控制、真实订单反馈与净财富核账。源代码核对切面为 [53756459 / #574](https://github.com/highfreqymjz/binance-usdc-mm/commit/5375645980c801cbdc4e43155efbe08a2a767b26)。最新现场部署身份须另由实际 release、配置和 WAL 切面确认。
+负责人 Claude/belugaming 按 [#485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485) 统筹。在现有授权下完成普通 Maker 经济控制、真实订单反馈与净财富核账。源代码核对切面为 [1606e222 / #572](https://github.com/highfreqymjz/binance-usdc-mm/commit/1606e22264aa52e2b5fac7e0efb9b56731c5ab56)。最新现场部署身份须另由实际 release、配置和 WAL 切面确认。
 
 | 事项 | 有来源的进展 | 尚缺的证据 |
 |---|---|---|
@@ -42,8 +44,6 @@
 - [带宽测量](https://github.com/highfreqymjz/binance-usdc-mm/blob/7b1416335b0f5a312893c9750872c88eb99fd48b/crates/mm-core/src/control/smdp.rs#L164) 在去掉锚行、锚列前遍历全部边，exit→锚的长跳仍扩大存储。先在实际约化矩阵上测带宽、再核验真宽跳、条件性和 P99。633 个状态、锚在中心、仅余对角且各非锚行都有直达锚的转移时，现行带状存储按 632×633 分配，而约化阵只有 632 个对角元。该数是数组元素计数，未测主机时延。
 
 #571 增加分段计时。[#572](https://github.com/highfreqymjz/binance-usdc-mm/pull/572) 改为从近盘口开始，按剩余库存状态分配扫描时间。参考策略只比较预算内实际生成的候选；报告覆盖时区分进入扫描的库存状态和该状态已完成的报价页。[动作排序反例](MATHEMATICAL_ACCEPTANCE.md#569-至-572-的动作排序反例)给出概率中点、退出余仓和有限期限三种情形下可复算的符号翻转。
-
-#573 精简参考候选扫描的区间混合，#574 为锚点记录奖励、持时和离锚质量。此切面仍可定位到[由区间生成点律](https://github.com/highfreqymjz/binance-usdc-mm/blob/5375645980c801cbdc4e43155efbe08a2a767b26/crates/mm-core/src/control/inventory.rs#L4286)、[选 exit 后跳过报价物化](https://github.com/highfreqymjz/binance-usdc-mm/blob/5375645980c801cbdc4e43155efbe08a2a767b26/crates/mm-core/src/control/inventory.rs#L4529)及 [Live 的中心值排序](https://github.com/highfreqymjz/binance-usdc-mm/blob/5375645980c801cbdc4e43155efbe08a2a767b26/crates/mm-core/src/control/select.rs#L1332)。数学验收已补入[从条件核到实际选择的核对](MATHEMATICAL_ACCEPTANCE.md#从经济核到实际选择)。下一条可验证交付是在同一切面让参考求值、发布和 Live 赢家都能回溯到其条件核、期间现金与后继价值；部署和实际动作效果为 NotVerified。
 
 下一步按 [#407](https://github.com/highfreqymjz/binance-usdc-mm/issues/407) 和 [#409](https://github.com/highfreqymjz/binance-usdc-mm/issues/409) 接通共享点复核律、库存与工作订单续值及候选评分。在 [#408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408) 绑定实际发布与证据窗。识别期的订单、单次安装和合成数值速度各自保留原证据范围。
 
