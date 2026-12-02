@@ -1158,10 +1158,18 @@ fn score_live_candidates(
         if !(successor_remaining >= 0.0) {
             return Err("Unknown: live review outlasts the operating horizon".into());
         }
+        // V(q', t − τ) carries Funding settled after the review; the point
+        // law has no inventory at a settlement inside it (as for the frozen
+        // continuation's original review).
+        if boundary.funding.iter().any(|cash| cash.remaining_seconds < remaining
+            && cash.earliest_remaining_seconds >= successor_remaining)
+        {
+            return Err("Unknown: live review overlaps a Funding settlement".into());
+        }
         let mut q = law.reward;
         for &(target, probability) in &law.successors {
             work.charge(1)?;
-            q += probability * values.point_score(values.lots()[target], successor_remaining, &boundary.funding, constraints)?;
+            q += probability * values.point_score(values.lots()[target], successor_remaining, constraints)?;
         }
         if !q.is_finite() {
             return Err("Unknown: live action value is not finite".into());

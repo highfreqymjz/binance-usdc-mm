@@ -2220,13 +2220,11 @@ pub(crate) fn with_point_scan<T>(scan: impl FnOnce() -> T) -> T {
 
 impl InventoryValues {
     /// Point value score of inventory `lots` with `remaining` seconds left
-    /// (#407 K6/K7), for `R_a + Σ P_a(q') V(q', t − τ_a)`. A node holds the
-    /// value after any settlement at that cut, so the open band above a
-    /// Funding node also holds that node's cash; inside a band the value is
-    /// interpolated linearly between its two ends.
-    pub(crate) fn point_score(
-        &self, lots: i64, remaining: f64, funding: &[InventoryFunding], constraints: &OperatingConstraints,
-    ) -> Result<f64> {
+    /// (#407 K6/K7), for `R_a + Σ P_a(q') V(q', t − τ_a)`. The finite-horizon
+    /// publication adds a Funding node's cash before publishing that node,
+    /// so the band above it already carries it; inside a band the values are
+    /// affine in t and linear interpolation between its two ends is exact.
+    pub(crate) fn point_score(&self, lots: i64, remaining: f64, constraints: &OperatingConstraints) -> Result<f64> {
         let (state, _) = self.covered_indices((lots, lots))?;
         if !(remaining.is_finite() && (0.0..=self.horizon).contains(&remaining)) {
             return Err("Unknown: remaining time outside inventory value coverage".into());
@@ -2237,11 +2235,7 @@ impl InventoryValues {
             return score(node - 1);
         }
         let (low, high) = (self.nodes[node - 1], self.nodes[node]);
-        let mut left = score(node - 1)?;
-        for cash in funding.iter().filter(|cash| cash.remaining_seconds == low) {
-            left += cash.cash_by_state.get(state)
-                .ok_or("Unknown: Funding has no cash for this inventory")?.midpoint();
-        }
+        let left = score(node - 1)?;
         let weight = (remaining - low) / (high - low);
         Ok(left + weight * (score(node)? - left))
     }
