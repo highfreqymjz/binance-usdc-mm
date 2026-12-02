@@ -21,6 +21,8 @@
 **进度/决定/意外/结果日志（仅维护活跃项）：** 每次交接填写 base SHA → 实际 commit/PR → 已通过的 K/证据 → 未通过和原因 → 下一条可执行动作及 owner；有改变设计的建议，先列反例、最小修改与维护者批准，不自动改蓝图。当前决定：保留 R3 拓扑/QR-Hawkes/SMDP；不再允许区间中点替代概率或长期值代替有限期；把实际净经济选择作为完成条件。尚未进行新生产代码运行或同版收益验证。
 
 
+**#577 设计核对（M1–M3）。** 基线 [224811ac](https://github.com/highfreqymjz/binance-usdc-mm/commit/224811acb813298629011c4f36c14cb290749823)。参考报价已改为[从锚点平移并补 Wait 持仓奖励](https://github.com/highfreqymjz/binance-usdc-mm/blob/224811acb813298629011c4f36c14cb290749823/crates/mm-core/src/control/inventory.rs#L4476)。[物化超时或失败的状态保留原动作](https://github.com/highfreqymjz/binance-usdc-mm/blob/224811acb813298629011c4f36c14cb290749823/crates/mm-core/src/control/inventory.rs#L4572)，随后仍使用原求解结果生成价值；[Live 中心值排名](https://github.com/highfreqymjz/binance-usdc-mm/blob/224811acb813298629011c4f36c14cb290749823/crates/mm-core/src/control/select.rs#L1332)仍须接管。M1 下一步提供同切面的路径风险和资源后继，M2/M3 用[排序反例](MATHEMATICAL_ACCEPTANCE.md#从经济核到实际选择)核对选中策略、发布策略与实际分差。现场效果为 NotVerified。
+
 ## 当前唯一工作（源码与历史证据）
 
 负责人 Claude/belugaming 按 [#485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485) 统筹。在现有授权下完成普通 Maker 经济控制、真实订单反馈与净财富核账。源代码核对切面为 [1606e222 / #572](https://github.com/highfreqymjz/binance-usdc-mm/commit/1606e22264aa52e2b5fac7e0efb9b56731c5ab56)。最新现场部署身份须另由实际 release、配置和 WAL 切面确认。
