@@ -388,8 +388,16 @@ impl InventoryReview {
         work.charge(rows.len())?;
         let mark_variation_by_row = rows.iter().map(|row| input.mark_variation.for_review(row.time_support_seconds))
             .collect::<Result<Vec<_>>>()?;
-        let mark_variation_per_second = scratch.interval(rows.iter().map(|row| row.probability)
+        let separate = scratch.interval(rows.iter().map(|row| row.probability)
             .zip(mark_variation_by_row.iter().copied()))?.mul(reviews_per_second)?;
+        // Variation per second over the same review law, bounded jointly.
+        work.charge(rows.len().saturating_mul(128))?;
+        let joint_rows = rows.iter().zip(&mark_variation_by_row)
+            .map(|(row, variation)| (row.probability, *variation, row.elapsed_seconds)).collect::<Vec<_>>();
+        let mark_variation_per_second = match scratch.ratio(&joint_rows) {
+            Ok(joint) => joint.clamp(separate.lower, separate.upper)?,
+            Err(_) => separate,
+        };
         let law = InventoryReviewLaw::new(
             rows.iter().filter(|row| row.probability.upper > 0.0)
                 .map(|row| (row.probability, row.review_timing())),

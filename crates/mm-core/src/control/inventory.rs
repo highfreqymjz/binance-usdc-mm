@@ -82,6 +82,9 @@ pub(crate) fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usiz
 
 /// Largest Poisson mean per uniformized step: below -ln(f64::MIN_POSITIVE)
 /// (about 708.4), exp(-mean) is a normal binary64 with full relative precision.
+/// Bisection passes of a joint renewal ratio (two ends of at most 64 steps).
+const RATIO_PASSES: usize = 128;
+
 const MAXIMUM_STEP_POISSON_MEAN: f64 = 708.0;
 
 pub(super) fn validate_solver_settings(
@@ -1073,8 +1076,16 @@ impl InventoryState {
                 scores.push(scratch.interval(branches.iter().copied())?);
                 row_ends.push(outcomes.len());
             }
+            let separate = scratch.interval(law.probabilities.iter().copied().zip(scores.iter().copied()))?.mul(reviews_per_second)?;
+            let joint_rows = law.probabilities.iter().copied().zip(scores.iter().copied()).zip(&law.timing)
+                .map(|((p, score), timing)| (p, score, timing.expected_seconds)).collect::<Vec<_>>();
+            work.charge(joint_rows.len().saturating_mul(RATIO_PASSES))?;
+            let value = match scratch.ratio(&joint_rows) {
+                Ok(joint) => joint.clamp(separate.lower, separate.upper)?,
+                Err(_) => separate,
+            };
             InventoryRate::Scalar {
-                value: scratch.interval(law.probabilities.iter().copied().zip(scores.iter().copied()))?.mul(reviews_per_second)?,
+                value,
                 review: InventoryReviewScores {
                     weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
                     law: Arc::clone(law), row_scores: scores, row_ends, outcomes, has_path_score, fill_scores,
@@ -1095,9 +1106,27 @@ impl InventoryState {
                 let values = conditional.iter().map(|(probability, value)| (*probability, value));
                 rewards.push((row.probability, ValueVector::conditional_mixture_with(values, &mut scratch)?));
             }
-            InventoryRate::Vector(ValueVector::conditional_mixture_with(
+            let separate = ValueVector::conditional_mixture_with(
                 rewards.iter().map(|(probability, reward)| (*probability, reward)), &mut scratch,
-            )?.scale(reviews_per_second)?)
+            )?.scale(reviews_per_second)?;
+            work.charge(rewards.len().saturating_mul(RATIO_PASSES * 5))?;
+            let mut joint = |component: fn(&ValueVector) -> Interval, separate: Interval| -> Result<Interval> {
+                let rows = rewards.iter().zip(&law.timing)
+                    .map(|((p, reward), timing)| (*p, component(reward), timing.expected_seconds)).collect::<Vec<_>>();
+                Ok(match scratch.ratio(&rows) {
+                    Ok(joint) => joint.clamp(separate.lower, separate.upper)?,
+                    Err(_) => separate,
+                })
+            };
+            InventoryRate::Vector(ValueVector {
+                maker_notional: joint(|v| v.maker_notional, separate.maker_notional)?,
+                profit: joint(|v| v.profit, separate.profit)?,
+                running_risk: joint(|v| v.running_risk, separate.running_risk)?,
+                resources: [
+                    joint(|v| v.resources[REQUESTS], separate.resources[REQUESTS])?,
+                    joint(|v| v.resources[CAPITAL_SECONDS], separate.resources[CAPITAL_SECONDS])?,
+                ],
+            })
         };
 
         // Between consecutive support endpoints the support-only laws have
@@ -1131,18 +1160,27 @@ impl InventoryState {
         let jump_work = rows.len().checked_mul(2 * sorting_levels as usize + 10)
             .and_then(|count| count.checked_add(outcome_count))
             .ok_or("inventory jump work overflow")?;
+        let mut ratio_rows = Vec::with_capacity(rows.len());
         let mut rate_at = |change, work: &mut dyn SolverWork| -> Result<Interval> {
-            charge(work, jump_work)?;
+            charge(work, jump_work.saturating_mul(RATIO_PASSES))?;
             events.clear();
-            for row in rows {
+            ratio_rows.clear();
+            for (row, timing) in rows.iter().zip(&law.timing) {
                 let mut probability = jump_probability(&row.outcomes, change)?;
                 if let Some(tails) = &row.fill_tails {
                     let shared = tails.jump_probability(change)?;
                     probability = probability.clamp(shared.lower, shared.upper)?;
                 }
                 events.push((row.probability, probability));
+                ratio_rows.push((row.probability, probability, timing.expected_seconds));
             }
-            scratch.interval(events.iter().copied())?.probability()?.mul(reviews_per_second)
+            // Jumps per second: expected jumps per review over the expected
+            // review length, bounded jointly over the same review law.
+            let separate = scratch.interval(events.iter().copied())?.probability()?.mul(reviews_per_second)?;
+            Ok(match scratch.ratio(&ratio_rows) {
+                Ok(joint) => joint.clamp(separate.lower.max(0.0), separate.upper)?,
+                Err(_) => separate,
+            })
         };
         let mut active = 0i128;
         let mut boundaries = boundaries.into_iter().peekable();

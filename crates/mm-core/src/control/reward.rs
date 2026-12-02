@@ -202,6 +202,76 @@ impl MixtureScratch {
         Interval::new(lower.max(support.lower), upper.min(support.upper))
     }
 
+    /// Range of the renewal-reward ratio E[a]/E[b] over one review law: the
+    /// row masses vary within their intervals (summing to one), each row's
+    /// reward a and duration b within theirs, b > 0. Bounding the mixtures
+    /// of a and b separately and dividing pairs a mass assignment that
+    /// maximizes the reward with another that minimizes the duration; the
+    /// ratio is bounded jointly instead. For each lambda,
+    /// max E[a - lambda b] <= 0 exactly when every ratio is at most lambda
+    /// (Dinkelbach). Bisection keeps rigorous brackets, to a relative width of
+    /// 1e-4 (the ratio's own interval is far wider): the upper end is a
+    /// lambda whose outward-rounded maximum is at most zero, the lower end
+    /// one whose outward-rounded minimum is at least zero.
+    pub(crate) fn ratio(&mut self, rows: &[(Interval, Interval, Interval)]) -> Result<Interval> {
+        let supported = || rows.iter().filter(|(p, _, _)| p.upper > 0.0);
+        if supported().clone().next().is_none() {
+            return Err("renewal ratio has no supported row".into());
+        }
+        let mut scale = 0.0_f64;
+        for (_, a, b) in supported() {
+            a.validate()?;
+            b.validate()?;
+            if b.lower <= 0.0 {
+                return Err("renewal ratio needs a positive duration on every supported row".into());
+            }
+            scale = scale.max(a.lower.abs().max(a.upper.abs()) / b.lower);
+        }
+        let bound = Interval::point(scale).scale(2.0)?.upper.max(f64::MIN_POSITIVE);
+        // excess(lambda, upper side): the outward bound of max/min E[a - lambda b].
+        let mut excess = |lambda: f64, upper: bool| -> Result<f64> {
+            let mut branches = Vec::with_capacity(rows.len());
+            for &(p, a, b) in rows {
+                // For the maximum the largest reward and, at lambda >= 0, the
+                // shortest duration; mirrored for the minimum.
+                let (numerator, duration) = if upper {
+                    (a.upper, if lambda >= 0.0 { b.lower } else { b.upper })
+                } else {
+                    (a.lower, if lambda >= 0.0 { b.upper } else { b.lower })
+                };
+                let value = Interval::point(numerator)
+                    .sub(Interval::point(lambda).mul(Interval::point(duration))?)?;
+                branches.push((p, value));
+            }
+            let mixed = self.interval(branches.iter().copied())?;
+            Ok(if upper { mixed.upper } else { mixed.lower })
+        };
+        // Upper end: smallest lambda with max E[a - lambda b] <= 0.
+        let (mut below, mut above) = (-bound, bound);
+        if excess(above, true)? > 0.0 {
+            return Err("renewal ratio exceeds its reward scale".into());
+        }
+        for _ in 0..64 {
+            let middle = below + (above - below) * 0.5;
+            if middle <= below || middle >= above { break }
+            if excess(middle, true)? <= 0.0 { above = middle } else { below = middle }
+            if above - below <= 1e-4 * above.abs().max(below.abs()).max(f64::MIN_POSITIVE) { break }
+        }
+        let upper = above;
+        // Lower end: largest lambda with min E[a - lambda b] >= 0.
+        let (mut below, mut above) = (-bound, bound);
+        if excess(below, false)? < 0.0 {
+            return Err("renewal ratio falls below its reward scale".into());
+        }
+        for _ in 0..64 {
+            let middle = below + (above - below) * 0.5;
+            if middle <= below || middle >= above { break }
+            if excess(middle, false)? >= 0.0 { below = middle } else { above = middle }
+            if above - below <= 1e-4 * above.abs().max(below.abs()).max(f64::MIN_POSITIVE) { break }
+        }
+        Interval::new(below.min(upper), upper)
+    }
+
     pub(super) fn interval<I>(&mut self, branches: I) -> Result<Interval>
     where
         I: Iterator<Item = (Interval, Interval)> + Clone,
