@@ -8750,12 +8750,11 @@ impl Replay {
             checkpoint.state.check_model_contract(model)?;
         }
         if let Some(control) = &checkpoint.state.control {
+            // Structural identity only. Whether the snapshot still applies at
+            // a later cut (its Funding domain, account lattice) is checked at
+            // every use; a checkpoint taken after it stopped applying is valid.
             checkpoint.state.check_control_contract(control)?;
-            checkpoint.state.check_inventory_funding(
-                checkpoint.state.model.as_deref().ok_or("control snapshot without an installed model")?,
-                control,
-                checkpoint.state.clock_ns,
-            )?;
+            checkpoint.state.model.as_deref().ok_or("control snapshot without an installed model")?;
         }
         Self::anchored(checkpoint.state, (sequence, hash))
     }
@@ -10781,4 +10780,6 @@ impl FundedExposureBase {
         state.safety.check_budget_with_loss(mandate, current_loss, loss)
     }
 }
+
+
 
