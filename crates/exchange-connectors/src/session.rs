@@ -485,11 +485,18 @@ impl Session {
         use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
         let result = with_solver_memory(|| engine.decide(now_ns, check_solver_memory));
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if elapsed_ns >= 100_000_000 {
-            eprintln!("decide took {} ms: {}", elapsed_ns / 1_000_000, match &result {
-                Ok(record) => format!("{:?}", record.decision.choice).chars().take(200).collect::<String>(),
-                Err(reason) => reason.chars().take(200).collect::<String>(),
-            });
+        {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 10_000_000_000 {
+                LAST.store(now_ns, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("decide took {} ms: {}", elapsed_ns / 1_000_000, match &result {
+                    Ok(record) => format!("evaluated {:?} candidates {} omissions {:?} choice {:?}",
+                        record.decision.evaluated_count, record.decision.candidate_count(),
+                        record.decision.omissions.iter().take(2).collect::<Vec<_>>(),
+                        record.decision.choice).chars().take(600).collect::<String>(),
+                    Err(reason) => reason.chars().take(200).collect::<String>(),
+                });
+            }
         }
         let mut note = DecisionNote {
             sequence,
