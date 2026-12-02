@@ -3384,6 +3384,17 @@ impl InventoryPolicy {
     fn solve(&self, horizon: f64, windows: &[Interval], work: &mut dyn SolverWork) -> Result<InventoryValues> {
         let started = std::time::Instant::now();
         let result = self.solve_inner(horizon, windows, work);
+        {
+            static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2
+                && let Some(first) = self.states.first()
+            {
+                eprintln!("inventory edge state {}: disposal profit {:?} capital {:?} rate {:?} funding {:?}",
+                    first.lots, first.disposal.profit, first.disposal.resources[CAPITAL_SECONDS],
+                    first.rate.vector().map(|v| (v.profit, v.resources[CAPITAL_SECONDS])),
+                    self.funding.iter().map(|cash| (cash.remaining_seconds, cash.cash_by_state.first().copied())).collect::<Vec<_>>());
+            }
+        }
         let entries = self.states.iter().map(|state| state.jumps.len()).sum::<usize>();
         let maximum_jumps = self.states.iter().map(|state| state.jumps.len()).max().unwrap_or(0);
         eprintln!(
