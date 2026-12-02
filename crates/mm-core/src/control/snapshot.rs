@@ -168,7 +168,7 @@ impl ContinuationSolverSettings {
     /// tolerances use the authorized rate in their own units.
     pub fn for_review(
         mandate: &crate::risk::OperatingAuthorization, contract: &crate::contracts::Contract,
-        publication_bytes: usize,
+        _publication_bytes: usize,
     ) -> Result<Self> {
         let seconds = mandate.review_seconds;
         let units = contract.units();
@@ -179,14 +179,12 @@ impl ContinuationSolverSettings {
         }
         let band = |scale: f64| Interval::new(0.0, scale.max(f64::MIN_POSITIVE));
         let settings = Self {
-            // Work is counted in scalar evaluations. Allow a logarithmic
-            // refinement pass over the number of interval cells that can fit
-            // in one publication. Wall time and allocation checks can stop earlier.
-            maximum_solver_work: {
-                let cells = publication_bytes / std::mem::size_of::<Interval>();
-                cells.checked_mul(usize::try_from(cells.checked_ilog2().unwrap_or(0) + 1)
-                    .map_err(|_| "solver level count overflow")?).ok_or("solver work bound overflow")?
-            },
+            // The reference solve's resources are its publication deadline
+            // (wall time) and the host's memory admission. A scalar
+            // evaluation count derived from the publication size also
+            // charged candidate scans that size does not govern, so it is no
+            // separate limit.
+            maximum_solver_work: usize::MAX,
             poisson_tail_tolerance: f64::EPSILON,
             time_value_tolerance: ValueVector {
                 maker_notional: band(atom)?,
