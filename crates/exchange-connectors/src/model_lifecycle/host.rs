@@ -300,8 +300,12 @@ impl Dependencies {
         let now_ns = state.clock_ns;
         let control = state.control.as_deref().map(|control| -> Result<(String, bool, bool)> {
             let review_ns = (control.review_seconds * 1e9).ceil();
+            // A solve bounded by half the review (its improvement scan uses
+            // a quarter of the time left) and started at half of the
+            // installed review installs before that review ends, so
+            // consecutive controls cover the operating time without gaps.
             let renewal_due = !review_ns.is_finite()
-                || now_ns >= control.active_published_at_ns().saturating_add(review_ns as u64);
+                || now_ns >= control.active_published_at_ns().saturating_add((review_ns / 2.0) as u64);
             // Applicability includes the priced domain: current facts that
             // leave it (Funding window or rate, funded inventory lattice)
             // change this dependency and restart a waiting solve.

@@ -2839,11 +2839,13 @@ impl InventoryPolicy {
         };
         let mut changes = Vec::with_capacity(self.states.len());
         let mut possibly_positive = vec![false; self.states.len()];
-        // Anytime improvement: the scan uses half of the wall time left when
-        // it starts. States not reached keep their incumbent action; any
-        // reference policy yields rigorous values, so stopping early only
-        // leaves the reference less improved.
-        let scan_deadline = work.time_left().map(|left| std::time::Instant::now() + left / 2);
+        // Anytime improvement: the scan uses a quarter of the wall time left
+        // when it starts, so the whole solve stays within half of its review
+        // and the next control can install before this one ends. States not
+        // reached keep their incumbent action; any reference policy yields
+        // rigorous values, so stopping early only leaves the reference less
+        // improved.
+        let scan_deadline = work.time_left().map(|left| std::time::Instant::now() + left / 4);
         for (index, incumbent) in self.states.iter().enumerate() {
             if scan_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 break;
