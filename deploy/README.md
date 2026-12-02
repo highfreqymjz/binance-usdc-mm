@@ -2,11 +2,11 @@
 
 旧版本退出、权威状态交接与数据清理见[迁移清单](../docs/CLEANUP_AND_MIGRATION.md)。
 
-本页记录当前 Live 配置、发布和只读查询入口，不是新的数学或授权合同。最终发布、真实账户授权、证据交接和验收以[最终设计](../docs/FINAL_SYSTEM_DESIGN.md) §11–13 为准。
+本页记录当前 Live 配置、发布和只读查询入口，不是新的数学或授权合同。最终发布、真实账户授权、证据交接和验收以[最终设计](../docs/FINAL_SYSTEM_DESIGN.md) 为准。
 
 ## 发布反馈
 
-当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Learner 状态文件查看。部署前后的实际验证须按[数学验收](../docs/MATHEMATICAL_ACCEPTANCE.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。此工作树没有可执行的东京观察入口，源码或文档记录不能替代现场证据。
+当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Trader 进程内学习状态查看。部署前后的实际验证须按[数学验收](../docs/MATHEMATICAL_ACCEPTANCE.md)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。此工作树没有可执行的东京观察入口，源码或文档记录不能替代现场证据。
 
 学习在 Trader 进程内运行（事件线程增量观察、一个低优先级后台求解线程），没有单独的 Learner 服务。实际资源占用在目标机核对 `mm-real@` 的 cgroup `memory.current`、`memory.peak`、`memory.events`，以及 `model_lifecycle.json` 中的学习开销。资源预算须依据目标机观测确定。
 
@@ -118,7 +118,7 @@ Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.
   status --socket "$INSTANCE_DIR/status.sock" --watch --interval-ms 1000
 ```
 
-聚合成交的原始单调采样和落盘接收顺序属于不同证据。连续时钟资格缺失或公共覆盖出现缺口时，Trader 标记市场状态降级并停止决策，权威收据仍写入 Core WAL；覆盖恢复后记忆从静止重新形成。适用的初始误差上界随解析记忆衰减并进入首达、成交和价值区间，模型决策依赖这些区间。目标机须核对降级、恢复和覆盖间断。验收口径见[运行手册](../docs/OPERATIONS.md)和[数学验收](../docs/MATHEMATICAL_ACCEPTANCE.md)。
+序列缺口与不连续时钟分别记录。恢复时核对 WAL 水位和受影响的预测覆盖。核账与保护独立进行。见[运行手册](../docs/OPERATIONS.md)。
 
 状态 socket 在快照尚未发布时返回 `snapshot_not_ready`。当前监视面板对缺失状态显示解析提示。快照年龄从发布时的单调时钟计算。监视接口的本版现场验证见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
 
@@ -138,26 +138,23 @@ Real 配置的 `core.mandate.expires_ns` 明确经营终点 `T`，`core.mandate.
 
 停机、故障和保护动作的原因写入服务 stderr（journald）和有界 Runlog，用 `wal_seq` 关联 Core 事实。
 
-决策 Unknown 本身不是故障：区间无法给出相对基准的可证排序时保留 Keep。Trader 在公共覆盖缺口后出现 `ModelUnavailable` 并在缺少适用的绝对记忆上界时拒绝模型决策是符合预期的状态；但 Real 持有未决订单且保护机制无法正常运行，必须按风险处理。
+状态诊断分别记录 Keep/Wait、无正优势、候选不合法、模型或数据缺口、资源阻塞与保护动作。Control 安装只证明一次生命周期事件。
 
 [状态恢复与到期处置](../docs/OPERATIONS.md)
 
 Real 的处置授权需区分正常 post-only 报价、主动 reduce-only 与模型失效时的紧急减仓，绑定账户、合约、版本和时限。旧版仅被动处置的授权不能隐式扩大。
 
-## 记忆预热与在线校准运行证据
+## 在线学习与经营证据
 
-Public Learner policy 的 `statistical_confidence` 声明记忆残差界和候选晋升检验所用置信水平。模型发布时，Learner 从已验证 Core WAL 重放公开成交以形成精确解析记忆；覆盖恢复事件后从恢复切面重新形成记忆，并只比较该切面之后的成交游标。已形成且身份匹配的残差证据可在连续覆盖中传播衰减上界。缺失历史的残差界由平稳次临界 Hawkes 主导过程假设与 Markov 联合界自主计算，证据绑定假设参数身份、Core 水位、形成切面、方法、置信水平及逐衰减坐标上界。该统计界以缺失历史由拟合的平稳次临界主导过程覆盖为条件，稳定性证书本身不证明该假设。残差进入强度、成交概率和经济价值区间，排序不能区分时保留 Unknown。历史不可恢复或安装水位与初始化证据不一致时，不授予绝对记忆资格。
-
-Trader 与 Learner 全程并行，后者不持有交易发送权限。监控须记录预热状态、公共与自身订单覆盖、当前模型与快照身份、统计消费水位、已完成证据窗口与乘子、发布年龄、快照资格与拒绝原因。真实订单的尝试、确认延迟、成交和终态进入控制 Learner 的执行律校准；没有 Real 授权时执行律的服务比例与延迟保持未识别区间，经营资格不成立，仅验证公共预测与无发送决策链。校准闭环和重启恢复有效统计是正式发布要求。脚本说明对应当前实现，实机状态见实现状态文档。
+从 Trader 取得模型身份、消费切面、冻结预测、实际曝光与反馈成熟记录，核验参数更新进入后续估值。公共样本与自身订单分别归属。
 
 ## 东京主机新合同验收
 
 使用[分阶段放行](../docs/MATHEMATICAL_ACCEPTANCE.md#分阶段放行)记录实测负载、事件率、延迟分位、积压与资源占用。阶段回执绑定构建、模式、配置、模型和 WAL 水位。Real Operating 核对有效发送及处置授权后启用。文档中的 CPU 时间估算仅用于制定测量预算。
 
-目标机记录突发及持续输入率、峰值积压、最老未消费事实龄期、WAL 提交与保护发送尾延迟、积压回落时间以及长期 RSS 和磁盘占用。背压下先限速 Learner 和后台任务、完整消费有效事实。增险 Attempt 等待 Core WAL 异步持久回执并在发送前复验。纯撤单复用已持久化的准备记录，减仓保留发送前持久化。预持久化保护计划复用与过载合并仍待接通。同基础资产参考市场特征的前瞻消融与资源占用待目标机取证。
+目标机核对持续及突发输入、CPU 和内存压力、峰值积压、最老未消费事实、WAL 提交、保护发送与续租尾延迟，以及长期 RSS 与磁盘占用。背压时有界后台让位，账务及未决命令持续处理。
 
-当前版本的目标机持续运行、重启恢复和真实账户证据均为 `NotVerified`，见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。联合核代码进度见 [#96](https://github.com/highfreqymjz/binance-usdc-mm/issues/96)。历史吞吐与当前未验收项见[实现状态](../docs/IMPLEMENTATION_STATUS.md#issue-跟踪)。
-
+发布、控制安装、真实发送和经济效果分别记证。真实运行的版本、水位与未通过项见[实现状态](../docs/IMPLEMENTATION_STATUS.md)。
 
 ### Live 实例配置
 
@@ -168,4 +165,4 @@ mm-mkconfig.py --venue binance --symbol "$SYMBOL" --out "$INSTANCE_DIR" \
   --live-policy "$POLICY" --server-uncertainty-ms "$CLOCK_BOUND_MS" --exclusive-request-scopes
 ```
 
-策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`quantity_decimals`、`fee_rounding_scale`、`exit_reserve_numerator` 和 `exit_reserve_denominator`。资金、期限、处置时限及经营或识别授权由账户负责人填写。生成器核对账户实际杠杆、逐仓和单向模式，读取账户费率和分档保证金。Trader 恢复时再核对账户、仓位和真实订单。更换交易对使用独立实例目录，并先完成原实例义务交接。
+策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`quantity_decimals`、`fee_rounding_scale`、`exit_reserve_numerator` 和 `exit_reserve_denominator`。资金、期限、处置时限及普通经营授权由账户负责人填写。生成器核对账户实际杠杆、逐仓和单向模式，读取账户费率和分档保证金。Trader 恢复时再核对账户、仓位和真实订单。更换交易对使用独立实例目录，并先完成原实例义务交接。

@@ -1,6 +1,8 @@
 # 生产工程审计
 
-## 2026-11-30 当前工作树计算收敛审查
+本文保存历史工程审计。现行生产要求见[最终设计](FINAL_SYSTEM_DESIGN.md)，同版本现场结果见[实现状态](IMPLEMENTATION_STATUS.md)和[验收判据](MATHEMATICAL_ACCEPTANCE.md)。以下“当前”、未决项与性能均指各段记录的版本。
+
+## 2026-11-30 工作树计算收敛审查
 
 本节针对当前工作树源码，不把旧 Shadow 采样视为当前版本性能证据。`cargo check --release --workspace` 已通过，`git diff --check` 已通过。本轮没有运行测试。东京实盘等价性、性能及长期资源界限仍为 `NotVerified`。
 
