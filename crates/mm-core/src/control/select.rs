@@ -1152,6 +1152,51 @@ pub(crate) fn optimize_live_quotes(
         if only_wait {
             return Ok(());
         }
+        // SMDP policy execution (#485): the published policy's action at the
+        // current inventory, at the same distance from its own side's touch
+        // as at the solve cut. A resting order that differs from it is
+        // cancelled first; the next decision posts the policy quote.
+        if let super::snapshot::ContinuationApproximation::LocalReview { frozen_policy, .. } = &continuation.approximation {
+            let target = frozen_policy.current_quote(lots, [inputs.touch.bid_ticks, inputs.touch.ask_ticks]);
+            let resting: Vec<_> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
+            let candidate = match (target, resting.as_slice()) {
+                (Some((side, price, quote_lots, _)), [order])
+                    if order.side == side && order.price_ticks == price && order.remaining_lots == quote_lots => None,
+                (_, [order, ..]) => {
+                    if !inputs.cancel_allowed {
+                        return Err("Unknown: the policy needs a cancel that is not allowed now".into());
+                    }
+                    let key = OrderKey { id: order.order_id, generation: order.generation };
+                    Some((live_working_command(inputs, CandidateKind::Cancel { order_id: key.id }, Action::Cancel { key }, &mut work)?, 0.0))
+                }
+                (Some((side, price, quote_lots, improvement)), []) =>
+                    Some((frozen_reference_post(inputs, model, side, price, quote_lots, &mut work)?, improvement)),
+                (None, []) => None,
+            };
+            if let Some((candidate, improvement)) = candidate {
+                let desired = working.propose(inputs, &candidate)?;
+                check_reachable(&desired)?;
+                if desired.plan_from(&working, inputs, inputs.next_command_id)? != candidate.plan {
+                    return Err("live command differs from its desired transition".into());
+                }
+                quote_legal(&candidate.plan, review_ns)?;
+                eprintln!("live policy: {} improvement {improvement:.6}/s at inventory {lots} lots", candidate.label);
+                decision.economic_qualification = if candidate.risk_increasing {
+                    EconomicQualification::PositiveEstimatedAdvantage
+                } else {
+                    EconomicQualification::NotApplicable
+                };
+                decision.evaluated_count = Some(1);
+                decision.choice = Choice::Candidate(decision.evaluated.len());
+                decision.evaluated.push(Evaluated {
+                    candidate, value: None, score: Interval::point(improvement), elapsed_seconds, rows: 0,
+                    command_fill_forecast: None, inventory_jump_advantage_per_second: None,
+                    decision_center_per_second: Some(improvement), reference_fifo_value: None,
+                });
+                decision.desired_state = Some(desired);
+            }
+            return Ok(());
+        }
         let origin = values.lots().binary_search(&lots)
             .map_err(|_| "Unknown: live action starts outside the inventory lattice")?;
         let lattice = *values.lots().first().ok_or("empty inventory lattice")?
