@@ -3298,6 +3298,21 @@ impl InventoryPolicy {
     /// and one enclosing band, and long stretches are crossed by monotone
     /// endpoint bounds once their drift is settled.
     fn solve(&self, horizon: f64, windows: &[Interval], work: &mut dyn SolverWork) -> Result<InventoryValues> {
+        let started = std::time::Instant::now();
+        let result = self.solve_inner(horizon, windows, work);
+        let entries = self.states.iter().map(|state| state.jumps.len()).sum::<usize>();
+        let maximum_jumps = self.states.iter().map(|state| state.jumps.len()).max().unwrap_or(0);
+        eprintln!(
+            "inventory solve: states {} jump entries {} max jumps {} intensity {:.4} horizon {:.2}s windows {:?} nodes {} elapsed {} ms {}",
+            self.states.len(), entries, maximum_jumps, self.uniformization_rate().unwrap_or(f64::NAN), horizon,
+            windows.iter().map(|w| (w.lower, w.upper)).collect::<Vec<_>>(),
+            result.as_ref().map_or(0, |values| values.nodes.len()), started.elapsed().as_millis(),
+            result.as_ref().err().map_or("", String::as_str),
+        );
+        result
+    }
+
+    fn solve_inner(&self, horizon: f64, windows: &[Interval], work: &mut dyn SolverWork) -> Result<InventoryValues> {
         self.validate()?;
         if !horizon.is_finite() || horizon <= 0.0
             || self.funding.last().is_some_and(|cash| cash.remaining_seconds > horizon)
