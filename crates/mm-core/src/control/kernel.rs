@@ -1185,6 +1185,7 @@ pub(super) fn command_inventory_state(
         continuation.inventory_boundary.time_value_tolerance.profit.upper,
     )?;
     let rows = &review.rows;
+    valuation.plan_solves(rows.iter().filter(|row| row.probability.upper > 0.0).count());
     let law = &review.law;
     let quantity_laws = &review.kernel.quantity_laws;
     let rejection = input.execution.post_rejection
