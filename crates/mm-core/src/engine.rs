@@ -4464,7 +4464,7 @@ impl State {
                         Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. } => {
                             if working_transition_cut.is_none()
                                 || record.working_transition_cut.as_ref() != working_transition_cut.as_ref()
-                                || !record.decision.economic_admission_matches(chosen.score, reference)
+                                || !record.decision.economic_admission_matches(chosen, reference)
                             {
                                 return Err("economic command lacks a positive live advantage estimate".into());
                             }
