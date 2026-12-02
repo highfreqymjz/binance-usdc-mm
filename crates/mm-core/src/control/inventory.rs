@@ -3528,13 +3528,21 @@ impl InventoryValues {
             outer.lower <= inner.lower && outer.upper >= inner.upper
         };
         for value in self.points.iter().chain(&self.bands).flatten() {
-            if !contains(reference.profit, value.profit)
-                || !contains(reference.maker_notional, value.maker_notional)
-                || !contains(reference.running_risk, value.running_risk)
-                || reference.resources.len() != value.resources.len()
-                || reference.resources.iter().zip(&value.resources).any(|(&outer, &inner)| !contains(outer, inner))
-            {
-                return Err("Unknown: inventory value outside resting-order residual evidence".into());
+            if reference.resources.len() != value.resources.len() {
+                return Err("Unknown: inventory value outside resting-order residual evidence: resource count".into());
+            }
+            let components = [
+                ("profit", reference.profit, value.profit),
+                ("maker_notional", reference.maker_notional, value.maker_notional),
+                ("running_risk", reference.running_risk, value.running_risk),
+                ("requests", reference.resources[0], value.resources[0]),
+                ("capital_seconds", reference.resources[1], value.resources[1]),
+            ];
+            if let Some((name, outer, inner)) = components.into_iter().find(|&(_, outer, inner)| !contains(outer, inner)) {
+                return Err(format!(
+                    "Unknown: inventory value outside resting-order residual evidence: {name} [{:e}, {:e}] not in [{:e}, {:e}]",
+                    inner.lower, inner.upper, outer.lower, outer.upper,
+                ));
             }
         }
         Ok(())
