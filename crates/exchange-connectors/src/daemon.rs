@@ -245,54 +245,6 @@ fn absolute_clock_base(previous_ns: u64, wall_time_ns: u64) -> Result<u64> {
     ))
 }
 
-/// A public connection whose records cannot be queued, or wait longer than
-/// the backlog bound, is overloaded: its queued backlog is dropped, the book
-/// is invalid (the gate admits no new risk on it and resting quotes are
-/// withdrawn) and the worker subscribes afresh from a snapshot. More than
-/// `maximum` overloads within `window_ms` stop the service fail-safe. Private
-/// evidence cannot be shed: a private overload always stops the service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct OverloadConfig {
-    pub maximum: u32,
-    pub window_ms: u64,
-}
-impl Default for OverloadConfig {
-    fn default() -> Self {
-        Self {
-            maximum: 3,
-            window_ms: 300_000,
-        }
-    }
-}
-/// Overload instants within the configured window.
-pub(crate) struct OverloadWindow {
-    maximum: u32,
-    window: Duration,
-    events: std::collections::VecDeque<Instant>,
-}
-impl OverloadWindow {
-    pub(crate) fn new(maximum: u32, window: Duration) -> Self {
-        Self {
-            maximum,
-            window,
-            events: std::collections::VecDeque::new(),
-        }
-    }
-    /// Records an overload at `now`; true when the window now holds more
-    /// than `maximum` of them.
-    pub(crate) fn exceeded(&mut self, now: Instant) -> bool {
-        while self
-            .events
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
-        {
-            self.events.pop_front();
-        }
-        self.events.push_back(now);
-        self.events.len() > self.maximum as usize
-    }
-}
 /// Kernel checkpoints of the core WAL. A checkpoint is written after the
 /// loop's commit once either interval has passed; resume starts from the
 /// newest one that verifies and replays only the records after it.
@@ -331,6 +283,17 @@ impl CheckpointConfig {
         })
     }
 }
+/// A public connection whose records cannot be queued, or wait longer than
+/// the backlog bound, is overloaded: its queued backlog is dropped unjournaled,
+/// the book is invalid (the gate admits no new risk on it, the model is
+/// unavailable and resting quotes fall to its cancel policy), the account
+/// recovery starts over as after any public disconnect (account health is
+/// bound to the book epoch), and the worker subscribes afresh from a
+/// snapshot, whose request the broker admits against the request budget.
+/// Decisions resume only on the fresh book. An overload is a degraded
+/// market view, not a fault of the account: it never stops the service.
+/// This is the book-invalid reason it records. Private evidence cannot be
+/// shed: a private overload always stops the service.
 pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
@@ -1190,10 +1153,10 @@ pub(crate) fn run_stoppable(
     );
     watch.observe(&runlog, engine.state(), base_ns);
     // Read-only status for operators (final design §15.7): a Core snapshot
-    // written atomically at most once a second; readers never touch the
-    // process or its control socket.
+    // written atomically at most once a second, by its own thread from the
+    // snapshot the loop publishes; readers never touch the process or its
+    // control socket.
     let status_path = state_dir(&config).join("status.json");
-    let mut status_written: Option<Instant> = None;
     // The checkpoint being encoded and written off the single writer: its
     // result, when it began, and the writer's own time spent beginning it.
     let mut checkpoint_job: Option<(
@@ -1230,13 +1193,17 @@ pub(crate) fn run_stoppable(
         .transpose()?;
     // Shared status snapshot: the main loop publishes into it, the status
     // socket server only reads. Never touches Engine from the status path.
-    let status_shared = Arc::new(Mutex::new(None::<crate::status_server::PublishedSnapshot>));
+    let status_shared: crate::status_server::Shared = Arc::new(Mutex::new(None));
     let status_socket = config
         .status_socket
         .as_ref()
         .map(|p| crate::status_server::StatusServer::bind(p, status_shared.clone()))
         .transpose()?;
     let status_stop = Arc::new(AtomicBool::new(false));
+    let _status_file = crate::status_server::spawn_file_writer(
+        status_shared.clone(), status_path, status_stop.clone(),
+    )
+    .map_err(|e| format!("status file thread: {e}"))?;
     let _status_worker = status_socket
         .map(|s| crate::status_server::spawn_worker(s, status_stop.clone()))
         .transpose()
@@ -1424,10 +1391,6 @@ pub(crate) fn run_stoppable(
     // Latest connections a record came from.
     let mut public_connection: Option<u32> = None;
     let mut private_connection: Option<u32> = None;
-    let mut overloads = OverloadWindow::new(
-        OverloadConfig::default().maximum,
-        Duration::from_millis(OverloadConfig::default().window_ms),
-    );
     let backlog_ns = execution.recovery.health_ttl_ms
         .checked_mul(1_000_000)
         .ok_or("backlog bound overflow")?;
@@ -1726,19 +1689,6 @@ pub(crate) fn run_stoppable(
                                 "public ingress overload: backlog of connection {connection} dropped"
                             ));
                     failures += 1;
-                    if overloads.exceeded(Instant::now()) {
-                        engine.apply(Event::Trip {
-                            reason: PUBLIC_OVERLOAD_HALT.into(),
-                        })?;
-                        engine.commit_pending()?;
-                        note_overload(&runlog, &mut overload_pending, overload_dropped);
-                        stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
-                        return Err(format!(
-                            "public ingress overloaded more than {} times within {} ms; \
-                             service stopped",
-                            OverloadConfig::default().maximum, OverloadConfig::default().window_ms
-                        ));
-                    }
                 }
                 let received = match buffered.take().map_or_else(|| rx.try_recv(), Ok) {
                     Ok(record) => record,
@@ -2340,10 +2290,6 @@ pub(crate) fn run_stoppable(
                 latency.record_fsyncs(engine.journal_fsyncs());
             }
             latency.flush_if_due(&runlog);
-            if !admission_flushing && status_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-                status_written = Some(Instant::now());
-                let _ = write_status(&status_path, engine.state());
-            }
             if let Some(driver) = &mut driver {
                 if driver.unsent_dispatch() {
                     driver.revalidate_pending(&mut engine, &session)?;
@@ -2803,16 +2749,6 @@ pub fn clear_operator_halt(
     })
 }
 /// Directory holding `compliance_halt.json`: next to the core WAL.
-/// `status.json`: the kernel's status snapshot, through a temporary file and
-/// a rename so a reader never sees half of it. Diagnostic only: a failure
-/// changes nothing in the service.
-fn write_status(path: &Path, state: &mm_core::engine::State) -> Result<()> {
-    let status = mm_core::status::snapshot(state, state.clock_ns)?;
-    let bytes = serde_json::to_vec_pretty(&status).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.new");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
-}
 
 pub fn state_dir(config: &ConfigFile) -> PathBuf {
     match config.core_wal.parent() {

@@ -6,8 +6,10 @@
 //! (`Frame`/`Event`/`OrderEvidence`/`Trip`), and cannot send an order.
 //!
 //! The snapshot is published by the service main loop into a shared
-//! `Arc<Mutex<Option<PublishedSnapshot>>>`; this server only reads the most
-//! recent immutable copy. If no snapshot has been published yet, it reports
+//! `Shared` slot as an `Arc`; this server and the `status.json` writer only
+//! take the most recent immutable copy. The event thread holds the slot's
+//! lock only to swap a pointer: encoding and file writes run on their own
+//! threads, never on the single writer. If no snapshot has been published yet, it reports
 //! `snapshot_not_ready` instead of fabricating a healthy state.
 //!
 //! Socket path convention: `<instance_dir>/status.sock`.
@@ -29,6 +31,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+/// The slot the service main loop publishes into.
+pub type Shared = Arc<Mutex<Option<Arc<PublishedSnapshot>>>>;
 /// One publishable core status snapshot, immutable once written.
 #[derive(Debug, Clone)]
 pub struct PublishedSnapshot {
@@ -61,12 +65,12 @@ pub(crate) struct RuntimeStatus {
 pub struct StatusServer {
     listener: UnixListener,
     path: PathBuf,
-    snapshot: Arc<Mutex<Option<PublishedSnapshot>>>,
+    snapshot: Shared,
 }
 impl StatusServer {
     /// Bind `path` (unlinking any stale file first), set `0o600` permissions,
     /// and make the socket nonblocking.
-    pub fn bind(path: &Path, snapshot: Arc<Mutex<Option<PublishedSnapshot>>>) -> Result<Self> {
+    pub fn bind(path: &Path, snapshot: Shared) -> Result<Self> {
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
@@ -128,17 +132,19 @@ impl StatusServer {
     fn handle(&self, request: &Request) -> serde_json::Value {
         match request {
             Request::GetStatus => {
-                let snapshot = self.snapshot.lock().unwrap().clone();
+                // Only the pointer is copied under the lock.
+                let snapshot = self.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 match snapshot {
-                    Some(mut s) => {
+                    Some(s) => {
                         let stale_ms = u64::try_from(s.published_at.elapsed().as_millis())
                             .unwrap_or(u64::MAX);
-                        s.status.stale_ms = Some(stale_ms);
+                        let mut status = s.status.clone();
+                        status.stale_ms = Some(stale_ms);
                         serde_json::json!({
                             "ok": true,
                             "published_ns": s.published_ns,
                             "stale_ms": stale_ms,
-                            "status": s.status,
+                            "status": status,
                             "runtime": s.runtime,
                         })
                     }
@@ -165,19 +171,22 @@ pub enum Request {
 }
 /// Publish a freshly computed core status snapshot into the shared unit.
 pub(crate) fn publish(
-    snapshot: &Arc<Mutex<Option<PublishedSnapshot>>>,
+    snapshot: &Shared,
     now_ns: u64,
     runtime: RuntimeStatus,
     compute: impl FnOnce() -> CoreResult<Status>,
 ) {
     match compute() {
         Ok(status) => {
-            let _ = snapshot.lock().unwrap().replace(PublishedSnapshot {
+            let published = Arc::new(PublishedSnapshot {
                 published_ns: now_ns,
                 published_at: Instant::now(),
                 status,
                 runtime,
             });
+            // The replaced copy is dropped after the lock is released.
+            let _previous = snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(published);
         }
         Err(reason) => {
             // A status computation failure is itself diagnostic: record it as
@@ -236,14 +245,53 @@ pub(crate) fn publish(
                 snapshot_ns: now_ns,
                 stale_ms: None,
             };
-            let _ = snapshot.lock().unwrap().replace(PublishedSnapshot {
+            let published = Arc::new(PublishedSnapshot {
                 published_ns: now_ns,
                 published_at: Instant::now(),
                 status,
                 runtime,
             });
+            let _previous = snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(published);
         }
     }
+}
+/// Shortest interval between two `status.json` writes.
+const FILE_INTERVAL: Duration = Duration::from_secs(1);
+/// Spawn the thread that writes `status.json` from the latest published
+/// snapshot, at most once per `FILE_INTERVAL` and only when a newer one was
+/// published. The pretty JSON encoding (about 200 KB) and the temporary
+/// file and rename ran on the event thread before; here a failure or a slow
+/// disk delays only this diagnostic file. The file holds the core status as
+/// before (`stale_ms` absent).
+pub(crate) fn spawn_file_writer(
+    snapshot: Shared,
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new().name("status-file".into()).spawn(move || {
+        #[cfg(target_os = "linux")]
+        crate::model_lifecycle::lower_priority();
+        let mut written: Option<u64> = None;
+        while !stop.load(Ordering::Relaxed) {
+            let latest = snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            if let Some(latest) = latest
+                && written != Some(latest.published_ns)
+            {
+                written = Some(latest.published_ns);
+                let _ = write_status_file(&path, &latest.status);
+            }
+            thread::sleep(FILE_INTERVAL);
+        }
+    })
+}
+/// `status.json` through a temporary file and a rename, so a reader never
+/// sees half of it. Diagnostic only.
+fn write_status_file(path: &Path, status: &Status) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(status).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.new");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 /// Spawn a background thread that repeatedly calls `poll_once` on the server,
 /// so the service main loop never blocks on a status reader.
