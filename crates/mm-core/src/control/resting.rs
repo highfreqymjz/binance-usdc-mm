@@ -575,6 +575,11 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         }
         let mut current: Vec<usize> = layer.values().copied().collect();
         current.sort_unstable();
+        // Anytime expansion: half of the wall time left at the start expands
+        // the tree; after that every unexpanded state takes its stopped
+        // value, a rigorous enclosure, so less time only widens the result.
+        let expansion_deadline = work.time_left()
+            .map(|left| std::time::Instant::now() + left / 2);
         while !current.is_empty() {
             let mut next: HashMap<StateKey, usize> = HashMap::new();
             for &index in &current {
@@ -582,6 +587,14 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                 record(|stats| stats.states = stats.states.saturating_add(1));
                 let state = nodes[index].state.clone();
                 let reach = nodes[index].reach;
+                if expansion_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    nodes[index].terminal = Some(if state.orders.is_empty() {
+                        ValueVector::zero()
+                    } else {
+                        self.stopped_value(&state, work)?
+                    });
+                    continue;
+                }
                 let expanded = match self.expand(&state, reach, work)? {
                     Expansion::Terminal(value) => {
                         nodes[index].terminal = Some(value);
