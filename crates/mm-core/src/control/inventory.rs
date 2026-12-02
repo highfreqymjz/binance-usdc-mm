@@ -2859,11 +2859,14 @@ impl InventoryPolicy {
         // reached keep their incumbent action; any reference policy yields
         // rigorous values, so stopping early only leaves the reference less
         // improved.
+        let phase_started = std::time::Instant::now();
         let scan_deadline = work.time_left().map(|left| std::time::Instant::now() + left / 4);
+        let mut scanned = 0usize;
         for (index, incumbent) in self.states.iter().enumerate() {
             if scan_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 break;
             }
+            scanned += 1;
             let mut comparison_scratch = InventoryComparisonScratch::default();
             let origin = value_at(incumbent.lots, work)?;
             reserve_solver_buffers(work, &[
@@ -2990,13 +2993,19 @@ impl InventoryPolicy {
             let waiting = std::mem::replace(&mut self.states[index], complete);
             replaced[index] = Some(waiting);
         }
+        let scan_ms = phase_started.elapsed().as_millis();
         let mut values = match initial_values {
             Some(values) => values,
             None => self.solve(horizon, &[window], work)?,
         };
+        let resolve_ms = phase_started.elapsed().as_millis();
         // The selected policy's semigroup enclosure is the residual operand.
         // Apply model error before rechecking any action on that policy.
-        let (model_error, provisional) = model_error_for_policy(&self, &values, &replaced, work)?;
+        let model_error_result = model_error_for_policy(&self, &values, &replaced, work);
+        eprintln!("inventory improvement: scanned {scanned}/{} states in {scan_ms} ms, re-solve at {resolve_ms} ms, model error at {} ms ({})",
+            self.states.len(), phase_started.elapsed().as_millis(),
+            model_error_result.as_ref().map_or_else(|error| error.to_string(), |_| "ok".into()));
+        let (model_error, provisional) = model_error_result?;
         let model_error = model_error.hull(&ValueVector::zero())?;
         if unchanged && model_error == ValueVector::zero() {
             return Ok((self, values, possibly_positive, provisional));
