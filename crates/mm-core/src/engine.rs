@@ -2750,6 +2750,18 @@ impl State {
         if reference_posts.windows(2).any(|pair| post_key(pair[0]) >= post_key(pair[1])) {
             return Err("reference posts are not strictly ordered by quote geometry".into());
         }
+        // The SMDP scan visits quotes nearest each side's touch first, so a
+        // state's share of the scan reaches the prices that can fill.
+        work.charge(reference_posts.len().saturating_mul(usize::BITS as usize))?;
+        reserve_solver_items::<usize>(&mut work, reference_posts.len())?;
+        let mut reference_order: Vec<usize> = (0..reference_posts.len()).collect();
+        reference_order.sort_by_key(|&at| match post_key(reference_posts[at]) {
+            Some((std::cmp::Reverse(side), price, lots)) => {
+                let away = if side > 0 { inputs.touch.bid_ticks - price } else { price - inputs.touch.ask_ticks };
+                (away.unsigned_abs(), lots, side)
+            }
+            None => (u64::MAX, i64::MAX, 0),
+        });
         reserve_solver_buffers(&mut work, &[
             (count, std::mem::size_of::<f64>()),
             (count, std::mem::size_of::<(usize, usize, bool)>()),
@@ -2844,24 +2856,15 @@ impl State {
                     assessments[index] = (0, 0, false);
                 }
                 let end = offset.saturating_add(64).min(reference_posts.len());
-                let mut pending = &reference_posts[offset..end];
                 let funding_base = self.reference_funding_base(now_ns, health, lots, &account.obligations)?;
-                while let Some((&candidate, rest)) = pending.split_first() {
-                    pending = rest;
+                for &at in &reference_order[offset..end] {
+                    let candidate = reference_posts[at];
                     work.charge(1)?;
-                    let Some((std::cmp::Reverse(side), price, quantity)) = post_key(candidate) else {
+                    let Some((std::cmp::Reverse(side), _, quantity)) = post_key(candidate) else {
                         return Err("reference post lost its geometry".into());
                     };
                     let room = if side > 0 { buy_room } else { sell_room };
                     if i128::from(quantity) > room {
-                        // All remaining sizes at this price exceed the same inventory room.
-                        let same_price = |next: &&crate::control::select::Candidate| {
-                            post_key(next).is_some_and(|(d, p, _)| d.0 == side && p == price)
-                        };
-                        if pending.first().is_some_and(same_price) {
-                            work.charge((usize::BITS - pending.len().leading_zeros()) as usize + 1)?;
-                            pending = &pending[pending.partition_point(same_price)..];
-                        }
                         continue;
                     }
                     if self.check_inventory_reference_quote(

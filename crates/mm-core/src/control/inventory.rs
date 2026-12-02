@@ -4425,20 +4425,26 @@ impl InventoryPolicy {
         // Scan quotes from the anchor outward within a quarter of the time
         // left; states not reached keep waiting or exit.
         let time_left_ms = work.time_left().map(|left| left.as_millis());
-        let deadline = work.time_left().map(|left| std::time::Instant::now() + left / 4);
+        // Half of the time left, shared evenly by the states still to scan.
+        let scan_end = work.time_left().map(|left| std::time::Instant::now() + left / 2);
         let mut first_state_ms = None;
         let mut first_state_choices = 0usize;
         let mut order: Vec<usize> = (0..count).collect();
         order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
         let (mut scanned, mut refused) = (0usize, 0usize);
         let mut first_refusal: Option<String> = None;
-        for &at in &order {
-            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        for (visited, &at) in order.iter().enumerate() {
+            let now = std::time::Instant::now();
+            if scan_end.is_some_and(|end| now >= end) {
                 break;
             }
+            let state_end = scan_end.map(|end| now + (end - now) / u32::try_from(count - visited).unwrap_or(u32::MAX));
             scanned += 1;
             let mut offset = Some(0);
             while let Some(start) = offset {
+                if start > 0 && state_end.is_some_and(|end| std::time::Instant::now() >= end) {
+                    break;
+                }
                 let (choices, next) = scan(&self.states[at], None, start, work)?;
                 if next.is_some_and(|next| next <= start) {
                     return Err("inventory surface scan did not advance".into());
