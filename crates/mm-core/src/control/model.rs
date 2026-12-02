@@ -779,6 +779,22 @@ impl Model {
             && self.execution.evidence.through.covers(&previous.execution.evidence.through)
     }
 
+    /// Whether the two models state the same economic law: the same market
+    /// parameters on the same memory basis, the same execution parameters,
+    /// support, contract and authorization end. They may differ in their
+    /// evidence cuts (built, trained, scored through), their market memory
+    /// initialization and their execution evidence counts, none of which a
+    /// decision on an installed memory reads.
+    pub fn same_economic_law(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.contract_sha256 == other.contract_sha256
+            && self.expires_ns == other.expires_ns
+            && self.support == other.support
+            && self.market.parameters_sha256 == other.market.parameters_sha256
+            && self.market.shares_memory_basis(&other.market)
+            && self.execution.same_execution_parameters(&other.execution)
+    }
+
     /// Assemble a model; the identity is computed on first use.
     pub fn new(
         contract_sha256: String,

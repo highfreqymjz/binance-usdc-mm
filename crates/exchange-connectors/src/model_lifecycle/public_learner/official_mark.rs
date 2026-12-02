@@ -67,26 +67,83 @@ impl ConditionalMoments {
         Ok(())
     }
 
-    fn coefficients(&self, reference_disabled: bool) -> Option<[[f64; RESPONSES]; COORDINATES]> {
-        if self.rows < COORDINATES as u64 { return None }
+    /// The regression on its identified coordinate subspace. The rows of
+    /// the triangular factor with their transformed responses are a
+    /// sufficient data set: R'R = X'X and R'z = X'y. Coordinates enter in
+    /// order, intercept first; one whose re-triangularized pivot is
+    /// negligible next to the factor's scale lies, on the observed rows, in
+    /// the span of those already entered and is not identified. Its
+    /// coefficient is zero and the law does not condition on it. Without an
+    /// identified intercept (no observed row) there is no law. With the
+    /// intercept alone the law is the renewal estimate ΣdM²/Σdt of the local
+    /// variance rate: an estimate, not a bound.
+    fn identified(&self, reference_disabled: bool) -> Option<([bool; COORDINATES], [[f64; RESPONSES]; COORDINATES])> {
+        if self.rows == 0 { return None }
         let scale = self.triangular.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
-        let mut coefficients = self.transformed;
-        for column in (0..COORDINATES).rev() {
-            if column == 2 && reference_disabled {
-                // The instance has no reference stream. This coordinate is structurally zero.
-                coefficients[column] = [0.0; RESPONSES];
-                continue;
-            }
-            let diagonal = self.triangular[column][column];
-            if diagonal <= scale * f64::EPSILON * COORDINATES as f64 { return None }
-            for response in 0..RESPONSES {
-                let cross = (column + 1..COORDINATES).map(|entry| {
-                    self.triangular[column][entry] * coefficients[entry][response]
-                }).sum::<f64>();
-                coefficients[column][response] = (coefficients[column][response] - cross) / diagonal;
+        let tolerance = scale * f64::EPSILON * COORDINATES as f64;
+        let mut active: Vec<usize> = Vec::with_capacity(COORDINATES);
+        for column in 0..COORDINATES {
+            if column == 2 && reference_disabled { continue }
+            active.push(column);
+            let (triangular, _) = self.restricted(&active);
+            let last = active.len() - 1;
+            if !(triangular[last][last] > tolerance) {
+                active.pop();
             }
         }
-        coefficients.iter().flatten().all(|x| x.is_finite()).then_some(coefficients)
+        if active.first() != Some(&0) { return None }
+        let (triangular, transformed) = self.restricted(&active);
+        let mut solved = [[0.0; RESPONSES]; COORDINATES];
+        for row in (0..active.len()).rev() {
+            for response in 0..RESPONSES {
+                let cross = (row + 1..active.len()).map(|entry| triangular[row][entry] * solved[entry][response]).sum::<f64>();
+                solved[row][response] = (transformed[row][response] - cross) / triangular[row][row];
+            }
+        }
+        let mut identified = [false; COORDINATES];
+        let mut coefficients = [[0.0; RESPONSES]; COORDINATES];
+        for (row, &column) in active.iter().enumerate() {
+            identified[column] = true;
+            coefficients[column] = solved[row];
+        }
+        if reference_disabled {
+            // The instance has no reference stream. This coordinate is structurally zero.
+            identified[2] = true;
+        }
+        coefficients.iter().flatten().all(|x| x.is_finite()).then_some((identified, coefficients))
+    }
+
+    /// The triangular factor and transformed responses of the regression on
+    /// `columns`, re-triangularized from the full factor by Givens rotations.
+    fn restricted(&self, columns: &[usize]) -> ([[f64; COORDINATES]; COORDINATES], [[f64; RESPONSES]; COORDINATES]) {
+        let width = columns.len();
+        let mut triangular = [[0.0_f64; COORDINATES]; COORDINATES];
+        let mut transformed = [[0.0_f64; RESPONSES]; COORDINATES];
+        for row in 0..COORDINATES {
+            let mut x = [0.0; COORDINATES];
+            for (index, &column) in columns.iter().enumerate() {
+                x[index] = self.triangular[row][column];
+            }
+            let mut y = self.transformed[row];
+            for column in 0..width {
+                let pivot = triangular[column][column].hypot(x[column]);
+                if pivot == 0.0 { continue }
+                let cosine = triangular[column][column] / pivot;
+                let sine = x[column] / pivot;
+                triangular[column][column] = pivot;
+                for entry in column + 1..width {
+                    let prior = triangular[column][entry];
+                    triangular[column][entry] = cosine * prior + sine * x[entry];
+                    x[entry] = cosine * x[entry] - sine * prior;
+                }
+                for response in 0..RESPONSES {
+                    let prior = transformed[column][response];
+                    transformed[column][response] = cosine * prior + sine * y[response];
+                    y[response] = cosine * y[response] - sine * prior;
+                }
+            }
+        }
+        (triangular, transformed)
     }
 }
 
@@ -184,8 +241,36 @@ struct FrozenMoments {
     market_basis_sha256: String,
     trained_through_sequence: u64,
     training_rows: u64,
+    /// Coordinates the law conditions on. Earlier releases froze only laws
+    /// identified on every coordinate, which is the default.
+    #[serde(default = "every_coordinate", skip_serializing_if = "is_every_coordinate")]
+    identified: [bool; COORDINATES],
     coefficients: [[f64; RESPONSES]; COORDINATES],
     prospective: ProspectiveMoments,
+}
+
+fn every_coordinate() -> [bool; COORDINATES] { [true; COORDINATES] }
+
+fn is_every_coordinate(identified: &[bool; COORDINATES]) -> bool { identified.iter().all(|value| *value) }
+
+impl FrozenMoments {
+    /// Identity of a frozen law. A law on every coordinate keeps the identity
+    /// earlier releases gave it.
+    fn identity(
+        market_basis_sha256: &str, conditioning_history_sha256: &str, training_information_sha256: &str,
+        coordinate_support: [[f64; 2]; COORDINATES], trained_through_sequence: u64, training_rows: u64,
+        identified: [bool; COORDINATES], coefficients: [[f64; RESPONSES]; COORDINATES],
+    ) -> Result<String> {
+        if is_every_coordinate(&identified) {
+            fingerprint(&("official-mark-discrete-conditional-moments-v3",
+                market_basis_sha256, &Some(conditioning_history_sha256), training_information_sha256,
+                coordinate_support, trained_through_sequence, training_rows, coefficients))
+        } else {
+            fingerprint(&("official-mark-discrete-conditional-moments-v4",
+                market_basis_sha256, &Some(conditioning_history_sha256), training_information_sha256,
+                coordinate_support, trained_through_sequence, training_rows, identified, coefficients))
+        }
+    }
 }
 
 /// Prediction at an actual receipt, before the next response is observed.
@@ -212,20 +297,28 @@ struct FittedMomentRanges {
 }
 
 impl FrozenMoments {
+    /// The fitted moments at `x`, inside the observed box of the identified
+    /// coordinates, when they are those of a renewal: E[dt] > 0 and
+    /// E[dM²] ≥ E[dM]².
     fn predict(&self, x: &[f64; COORDINATES]) -> Option<[f64; RESPONSES]> {
-        if x.iter().zip(&self.coordinate_support).any(|(value, [lower, upper])| value < lower || value > upper) {
+        if x.iter().zip(&self.coordinate_support).zip(&self.identified)
+            .any(|((value, [lower, upper]), identified)| *identified && (value < lower || value > upper))
+        {
             return None;
         }
         let result: [f64; RESPONSES] = std::array::from_fn(|response| {
             x.iter().zip(&self.coefficients).map(|(x, coefficient)| x * coefficient[response]).sum()
         });
-        (result.iter().all(|x| x.is_finite()) && result[0] >= 0.0
+        (result.iter().all(|x| x.is_finite()) && result[0] > 0.0
             && result[2] >= result[1] * result[1]).then_some(result)
     }
 
     fn fitted_ranges(&self) -> Result<FittedMomentRanges> {
         let mut bounds = [Interval::point(0.0); RESPONSES];
-        for (&[lower, upper], coefficients) in self.coordinate_support.iter().zip(&self.coefficients) {
+        for ((&[lower, upper], coefficients), identified) in
+            self.coordinate_support.iter().zip(&self.coefficients).zip(&self.identified)
+        {
+            if !identified { continue }
             let coordinate = Interval::new(lower, upper)?;
             for (bound, &coefficient) in bounds.iter_mut().zip(coefficients) {
                 *bound = bound.add(coordinate.scale(coefficient)?)?;
@@ -239,6 +332,7 @@ impl FrozenMoments {
             let mut mean = Interval::point(0.0);
             let mut second_moment = Interval::point(0.0);
             for (axis, (support, coefficients)) in self.coordinate_support.iter().zip(&self.coefficients).enumerate() {
+                if !self.identified[axis] { continue }
                 let coordinate = Interval::point(support[(vertex >> axis) & 1]);
                 mean = mean.add(coordinate.scale(coefficients[1])?)?;
                 second_moment = second_moment.add(coordinate.scale(coefficients[2])?)?;
@@ -355,6 +449,11 @@ impl Learning {
 }
 
 impl Learning {
+    /// Identity of the frozen conditional law, if one is frozen.
+    pub(in crate::model_lifecycle) fn frozen_sha256(&self) -> Option<&str> {
+        self.frozen.as_ref().map(|law| law.sha256.as_str())
+    }
+
     pub(super) fn status(&self) -> Status<'_> {
         let next_update = self.previous.as_ref().zip(self.frozen.as_ref())
             .and_then(|(previous, law)| {
@@ -547,25 +646,34 @@ impl Learning {
                 .ok_or("Official-Mark baseline count overflow")?;
         }
         self.previous = Some(current);
-        let ready = self.moments.rows >= policy.minimum_records
-            && self.frozen.as_ref().is_none_or(|law| {
-                law.prospective.observations.saturating_add(law.prospective.unsupported_predictions) >= policy.minimum_records
-            });
-        if ready && let Some(coefficients) = self.moments.coefficients(self.coordinate_support.is_some_and(|support| support[2] == [0.0, 0.0])) {
+        // Validity: the law freezes as soon as the regression is identified on
+        // some coordinate subspace containing the intercept. Cadence, a
+        // resource bound only: a frozen law is refrozen once the completed
+        // increments since it reach its own training rows (each refreeze at
+        // least doubles the data, so the law's sampling error shrinks by at
+        // least √2), at most `minimum_records` of them, or at once when more
+        // coordinates become identified.
+        let identified = self.moments.identified(self.coordinate_support.is_some_and(|support| support[2] == [0.0, 0.0]));
+        let due = identified.as_ref().is_some_and(|(coordinates, _)| self.frozen.as_ref().is_none_or(|law| {
+            let completed = law.prospective.observations.saturating_add(law.prospective.unsupported_predictions);
+            completed >= law.training_rows.min(policy.minimum_records)
+                || coordinates.iter().zip(&law.identified).any(|(now, before)| *now && !before)
+        }));
+        if due && let Some((identified, coefficients)) = identified {
             self.complete_score()?;
             let market_basis_sha256 = self.market_basis_sha256.clone().ok_or("Official-Mark conditioning identity missing")?;
             let coordinate_support = self.coordinate_support.ok_or("Official-Mark training coordinates missing")?;
             let training_information_sha256 = fingerprint(&(
                 &self.moments, coordinate_support, &self.conditioning_history_sha256, batch.record_sequence,
             ))?;
-            let sha256 = fingerprint(&("official-mark-discrete-conditional-moments-v3",
-                &market_basis_sha256, &self.conditioning_history_sha256, &training_information_sha256,
-                coordinate_support, batch.record_sequence, self.moments.rows, coefficients))?;
+            let conditioning_history_sha256 = self.conditioning_history_sha256.clone().ok_or("Official-Mark conditioning history missing")?;
+            let sha256 = FrozenMoments::identity(&market_basis_sha256, &conditioning_history_sha256,
+                &training_information_sha256, coordinate_support, batch.record_sequence, self.moments.rows,
+                identified, coefficients)?;
             self.frozen = Some(FrozenMoments { sha256, market_basis_sha256,
-                training_information_sha256, coordinate_support,
-                conditioning_history_sha256: self.conditioning_history_sha256.clone().ok_or("Official-Mark conditioning history missing")?,
+                training_information_sha256, coordinate_support, conditioning_history_sha256,
                 trained_through_sequence: batch.record_sequence, training_rows: self.moments.rows,
-                coefficients, prospective: ProspectiveMoments::default() });
+                identified, coefficients, prospective: ProspectiveMoments::default() });
         }
         Ok(())
     }
@@ -635,7 +743,10 @@ impl Learning {
                 || !valid_hash(&law.training_information_sha256)
                 || law.coordinate_support.iter().any(|[lower, upper]|
                     !lower.is_finite() || !upper.is_finite() || lower > upper)
-                || law.training_rows < COORDINATES as u64 || law.training_rows > self.moments.rows
+                || law.training_rows == 0 || law.training_rows > self.moments.rows
+                || !law.identified[0]
+                || law.identified.iter().zip(&law.coefficients)
+                    .any(|(identified, coefficients)| !identified && coefficients.iter().any(|value| *value != 0.0))
                 || self.last_observation_sequence.is_none_or(|last| law.trained_through_sequence > last)
                 || law.coefficients.iter().flatten().any(|value| !value.is_finite())
                 || law.prospective.last_sequence.is_some_and(|sequence| sequence <= law.trained_through_sequence)
@@ -647,10 +758,9 @@ impl Learning {
                 || self.completed_scores.last_sequence.is_some_and(|sequence| sequence > law.trained_through_sequence)
                 || self.completed_scores.censored_intervals.checked_add(law.prospective.censored_intervals)
                     .is_none_or(|count| count > self.coverage_breaks)
-                || law.sha256 != fingerprint(&("official-mark-discrete-conditional-moments-v3",
-                    &law.market_basis_sha256, &Some(&law.conditioning_history_sha256),
+                || law.sha256 != FrozenMoments::identity(&law.market_basis_sha256, &law.conditioning_history_sha256,
                     &law.training_information_sha256, law.coordinate_support,
-                    law.trained_through_sequence, law.training_rows, law.coefficients))?
+                    law.trained_through_sequence, law.training_rows, law.identified, law.coefficients)?
             {
                 return Err("invalid Official-Mark frozen moment law".into());
             }

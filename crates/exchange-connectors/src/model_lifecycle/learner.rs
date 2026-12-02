@@ -2728,10 +2728,23 @@ struct Status<'a> {
     last_refusal: Option<&'a str>,
 }
 
+/// What a solve's refusal waits for when no later cut alone can change
+/// it. The host restarts such a solve only when that input changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Awaits {
+    /// No market law: neither a public incumbent nor an installed model.
+    MarketLaw,
+    /// The control needs the Official-Mark conditional law, which has not
+    /// frozen; the model release itself stands.
+    OfficialMarkLaw,
+}
+
 /// Work the background solver keeps between solves: the model it last
 /// built and the observations its operator status reports.
 #[derive(Default)]
 pub(super) struct ControlSolver {
+    /// What the last solve's refusal waits for, if no later cut can change it.
+    awaits: Option<Awaits>,
     model: Option<(Model, String)>,
     /// State sequence at which this solver formed the pending cold-start memory.
     pending_memory_cut: Option<u64>,
@@ -2921,8 +2934,24 @@ impl ControlSolver {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
             match current.execution.law(&current.statistics, through.clone()) {
                 Ok(execution) => {
+                    // Every touch law is an anytime enclosure (its threshold
+                    // spends the coverage over all counts at once), so an
+                    // earlier law stays a valid enclosure and a refreshed one
+                    // only tightens it. The command law (rejection, timing)
+                    // changes only with own commands and is taken at once;
+                    // the touch laws, which move with every ticker, are
+                    // re-estimated at the public publication cadence of
+                    // `public_learner::cadence_due` in touch shifts.
                     let unchanged = revised_market.is_none() && previous_model.is_some_and(|previous| {
-                        execution.same_execution_parameters(&previous.execution)
+                        let prior = &previous.execution;
+                        execution.same_execution_parameters(prior)
+                            || (execution.post_rejection == prior.post_rejection
+                                && execution.confirmation_latency == prior.confirmation_latency
+                                && !super::public_learner::cadence_due(
+                                    execution.evidence.touch_shifts.iter().sum(),
+                                    prior.evidence.touch_shifts.iter().sum(),
+                                    public.minimum_records,
+                                ))
                     });
                     if unchanged {
                         execution_evaluated_cut = Some((*seq, *hash));
@@ -3382,6 +3411,18 @@ impl ControlSolver {
         self.inventory_replacement = inventory_replacement;
         self.last_inventory_solve_ns = last_inventory_solve_ns;
         self.last_publication = last_publication.clone();
+        self.awaits = if self.model.is_none() && incumbent.is_none() {
+            Some(Awaits::MarketLaw)
+        } else if config.core.mandate.operating.is_some() && official_mark.frozen_sha256().is_none() {
+            Some(Awaits::OfficialMarkLaw)
+        } else {
+            None
+        };
         result.map(|()| last_publication)
+    }
+
+    /// What the last solve's refusal waits for, if no later cut can change it.
+    pub(super) fn awaits(&self) -> Option<Awaits> {
+        self.awaits
     }
 }

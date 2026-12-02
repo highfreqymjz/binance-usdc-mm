@@ -15,7 +15,7 @@
 //!   observer; without a usable statistics checkpoint it rebuilds once from
 //!   the retained WAL.
 use super::{
-    learner::{ControlSolver, LearnerState, Publication},
+    learner::{Awaits, ControlSolver, LearnerState, Publication},
     public_learner::{self, FitJob, MarketCandidate, PublicState, Recovery, Scored},
     *,
 };
@@ -37,6 +37,17 @@ pub struct LearningCost {
     /// Copying the statistics for the last solve or checkpoint.
     pub last_snapshot_ns: Option<u64>,
     pub maximum_snapshot_ns: u64,
+    #[serde(default)]
+    pub snapshots: u64,
+    #[serde(default)]
+    pub snapshot_total_ns: u64,
+    /// Encoding the public learner's operator status on the event thread.
+    #[serde(default)]
+    pub status_encodings: u64,
+    #[serde(default)]
+    pub status_encode_total_ns: u64,
+    #[serde(default)]
+    pub status_encode_maximum_ns: u64,
     /// Wall time of the last background solve.
     pub last_solve_ns: Option<u64>,
 }
@@ -48,8 +59,9 @@ pub(crate) struct Learning {
     control: LearnerState,
     public: PublicState,
     recovery: Recovery,
-    /// Latched: an observation failed. Learning stops; the installed model
-    /// and control stay until their own validity ends.
+    /// An observation failed: nothing more is observed, snapshotted or
+    /// checkpointed until the host restarts the statistics at the Core head.
+    /// The installed model and control stay until their own validity ends.
     failure: Option<String>,
     cost: LearningCost,
 }
@@ -134,6 +146,15 @@ impl Learning {
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.cost.last_snapshot_ns = Some(elapsed);
         self.cost.maximum_snapshot_ns = self.cost.maximum_snapshot_ns.max(elapsed);
+        self.cost.snapshots = self.cost.snapshots.saturating_add(1);
+        self.cost.snapshot_total_ns = self.cost.snapshot_total_ns.saturating_add(elapsed);
+    }
+
+    fn note_status_encoding(&mut self, started: Instant) {
+        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.cost.status_encodings = self.cost.status_encodings.saturating_add(1);
+        self.cost.status_encode_total_ns = self.cost.status_encode_total_ns.saturating_add(elapsed);
+        self.cost.status_encode_maximum_ns = self.cost.status_encode_maximum_ns.max(elapsed);
     }
 
     /// The statistics at the Core checkpoint cut `(sequence, hash)`: every
@@ -246,9 +267,11 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
 }
 
 enum Job {
-    Fit(FitJob),
+    /// A warmup fit of learning generation `.0`.
+    Fit(u64, FitJob),
     Solve(Box<SolveJob>),
-    Write(PathBuf, Vec<u8>),
+    /// The status slot holds a newer operator status to write.
+    Status,
 }
 
 #[derive(PartialEq)]
@@ -256,6 +279,42 @@ struct SolveInputs {
     cut: (u64, [u8; 32]),
     incumbent: Option<(String, CoreWatermark)>,
     refresh: Option<mm_core::control::model::Watermark>,
+}
+
+/// The inputs a solve's refusal can wait for (`Awaits`): none of them moves
+/// with the cut alone. A solve that waits is restarted when one changes.
+#[derive(PartialEq)]
+struct Dependencies {
+    confirmed: bool,
+    incumbent: Option<(String, CoreWatermark)>,
+    refresh: Option<mm_core::control::model::Watermark>,
+    official_mark_law: Option<String>,
+    model_available: bool,
+    /// The installed control, whether it still applies, and whether its
+    /// review period has passed so that its renewal is due.
+    control: Option<(String, bool, bool)>,
+}
+
+impl Dependencies {
+    fn at(state: &State, learning: &Learning) -> Result<Self> {
+        let now_ns = state.clock_ns;
+        let control = state.control.as_deref().map(|control| -> Result<(String, bool, bool)> {
+            let review_ns = (control.review_seconds * 1e9).ceil();
+            let renewal_due = !review_ns.is_finite()
+                || now_ns >= control.active_published_at_ns().saturating_add(review_ns as u64);
+            Ok((control.sha256()?, control.covers(now_ns) && !control.review_expired(now_ns), renewal_due))
+        }).transpose()?;
+        Ok(Self {
+            confirmed: state.position_confirmed && state.health.is_some(),
+            incumbent: learning.public.incumbent().map(|candidate| {
+                (candidate.parameters_sha256.clone(), candidate.trained_through.clone())
+            }),
+            refresh: learning.control.continuation_refresh_through().cloned(),
+            official_mark_law: learning.public.official_mark().frozen_sha256().map(str::to_owned),
+            model_available: state.model_fault.is_none() && state.model_unavailable.is_none(),
+            control,
+        })
+    }
 }
 
 struct SolveJob {
@@ -266,15 +325,20 @@ struct SolveJob {
 }
 
 enum Outcome {
-    Fit(Result<Scored>),
+    Fit(u64, Result<Scored>),
     Solved {
         publication: Result<Option<Arc<Publication>>>,
         refusal: Option<String>,
+        awaits: Option<Awaits>,
         elapsed: Duration,
     },
 }
 
-fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Sender<Outcome>) {
+/// The latest operator status, written by the learning thread. Only the
+/// newest is kept: a long solve never queues older ones behind it.
+type StatusSlot = Arc<Mutex<Option<(PathBuf, Vec<u8>)>>>;
+
+fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Sender<Outcome>, status: StatusSlot) {
     // Linux nice is per thread: the event and checkpoint threads go first.
     #[cfg(target_os = "linux")]
     super::lower_priority();
@@ -282,9 +346,9 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
     let status_path = crate::daemon::state_dir(&config).join(super::learner::STATUS_FILE);
     while let Ok(job) = jobs.recv() {
         let outcome = match job {
-            Job::Fit(fit) => {
+            Job::Fit(generation, fit) => {
                 let _slot = super::wait_for_background_work();
-                Outcome::Fit(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit.run()))
+                Outcome::Fit(generation, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit.run()))
                     .unwrap_or_else(|_| Err("public market fit panicked".into())))
             }
             Job::Solve(job) => {
@@ -298,14 +362,18 @@ fn work(config: Arc<ConfigFile>, jobs: mpsc::Receiver<Job>, outcomes: mpsc::Send
                     Err("control solve panicked".into())
                 });
                 Outcome::Solved {
+                    awaits: publication.as_ref().ok().and(solver.awaits()),
                     publication,
                     refusal: statistics.last_refusal().map(str::to_owned),
                     elapsed: started.elapsed(),
                 }
             }
-            Job::Write(path, bytes) => {
+            Job::Status => {
+                let latest = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                 // Operator status only: a failed write leaves the older file.
-                let _ = super::learner::publish_bytes(&path, &bytes);
+                if let Some((path, bytes)) = latest {
+                    let _ = super::learner::publish_bytes(&path, &bytes);
+                }
                 continue;
             }
         };
@@ -323,28 +391,67 @@ pub struct LearningStatus {
     /// or WAL rebuild).
     pub formation_ns: u64,
     pub failure: Option<String>,
+    /// Observation failures after which the statistics restarted at the
+    /// Core head, and the last such failure.
+    #[serde(default)]
+    pub resynchronizations: u64,
+    #[serde(default)]
+    pub last_resynchronized_failure: Option<String>,
     pub fit_running: bool,
     pub solve_running: bool,
     pub solves: u64,
     pub solve_failures: u64,
     pub last_solve_error: Option<String>,
+    /// What the last solve's refusal waits for, if no later cut alone can
+    /// change it (`MarketLaw`, `OfficialMarkLaw`).
+    #[serde(default)]
+    pub solve_awaits: Option<String>,
     pub cost: LearningCost,
 }
 
 /// The learning host the lifecycle drives at the quiet point of each turn.
 pub(crate) struct Host {
     config: Arc<ConfigFile>,
+    /// The public learner identity of this configuration.
+    contract: String,
     learning: Arc<Mutex<Learning>>,
+    /// Incremented when the statistics restart at the Core head; a fit
+    /// started on earlier statistics is dropped.
+    generation: u64,
     jobs: mpsc::Sender<Job>,
     outcomes: mpsc::Receiver<Outcome>,
+    status_slot: StatusSlot,
     solving: bool,
     /// The inputs of the last solve started: the confirmed cut, the public
     /// incumbent law and the pending continuation refresh. The next solve
     /// starts once that one has finished and any of these changed.
     solved_inputs: Option<SolveInputs>,
+    /// The dependencies at the start of the running or last solve.
+    solve_dependencies: Option<Dependencies>,
+    /// What the last solve waits for, and its dependencies at its start:
+    /// while it holds, the next solve starts only when they change.
+    awaiting: Option<(Awaits, Dependencies)>,
     status_written: Option<Instant>,
     latest: Option<Arc<Publication>>,
     status: LearningStatus,
+}
+
+/// Statistics that start at the Core cut `(sequence, hash)`, whose state is
+/// `state`: no record before it is observed.
+fn start_at(config: &Arc<ConfigFile>, (sequence, hash): (u64, [u8; 32]), state: &Arc<State>) -> Result<Learning> {
+    let policy = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
+    let mut learning = Learning::new(Arc::clone(config))?;
+    learning.control.resume_at(sequence, hash, state)?;
+    let (public, recovery) = PublicState::default().resume_at(
+        (sequence, hash),
+        &public_learner::identity(policy, &config.binding)?,
+        &config.binding.contract.identity.instrument,
+        policy.time_origin_ns,
+        config.binding.contract.units().lot,
+    )?;
+    learning.public = public;
+    learning.recovery = Recovery { checkpoint_loaded: false, ..recovery };
+    Ok(learning)
 }
 
 impl Host {
@@ -355,46 +462,42 @@ impl Host {
         engine.commit_pending()?;
         let (sequence, hash) = engine.committed_watermark();
         let hash = mm_core::journal::parse_hex(&hash).ok_or("invalid Core head hash")?;
+        let contract = public_learner::identity(
+            config.public_learning.as_ref().ok_or("learning requires the public policy")?, &config.binding,
+        )?;
         let forming = Instant::now();
         let (learning, formed) = match restore(&config, (sequence, hash)) {
             Ok(restored) => restored,
             // Statistics that cannot be formed from history start at the
             // head; the Trader still recovers, reconciles and protects.
-            Err(reason) => {
-                let mut learning = Learning::new(Arc::clone(&config))?;
-                let state = engine.shared_state();
-                learning.control.resume_at(sequence, hash, &state)?;
-                let (public, recovery) = PublicState::default().resume_at(
-                    (sequence, hash),
-                    &public_learner::identity(
-                        config.public_learning.as_ref().ok_or("learning requires the public policy")?,
-                        &config.binding,
-                    )?,
-                    &config.binding.contract.identity.instrument,
-                    config.public_learning.as_ref().map_or(0, |policy| policy.time_origin_ns),
-                    config.binding.contract.units().lot,
-                )?;
-                learning.public = public;
-                learning.recovery = Recovery { checkpoint_loaded: false, ..recovery };
-                (learning, format!("{reason}; statistics start at WAL record {sequence}"))
-            }
+            Err(reason) => (
+                start_at(&config, (sequence, hash), &engine.shared_state())?,
+                format!("{reason}; statistics start at WAL record {sequence}"),
+            ),
         };
         let learning = Arc::new(Mutex::new(learning));
         engine.set_observer(Some(Box::new(Observer(Arc::clone(&learning)))));
         let (jobs, receiver) = mpsc::channel();
         let (sender, outcomes) = mpsc::channel();
+        let status_slot = StatusSlot::default();
         let worker_config = Arc::clone(&config);
+        let worker_status = Arc::clone(&status_slot);
         std::thread::Builder::new()
             .name("trader-learning".into())
-            .spawn(move || work(worker_config, receiver, sender))
+            .spawn(move || work(worker_config, receiver, sender, worker_status))
             .map_err(|error| format!("learning thread: {error}"))?;
         Ok(Self {
             config,
+            contract,
             learning,
+            generation: 0,
             jobs,
             outcomes,
+            status_slot,
             solving: false,
             solved_inputs: None,
+            solve_dependencies: None,
+            awaiting: None,
             status_written: None,
             latest: None,
             status: LearningStatus {
@@ -418,24 +521,51 @@ impl Host {
         self.lock().checkpoint(cut.0, cut.1)
     }
 
+    /// Whether the waiting refusal still describes what the next solve
+    /// could change: the model release it made is installed (or restates
+    /// the installed economic law), so only its dependencies remain.
+    fn awaiting_holds(&self, awaits: Awaits, state: &State) -> bool {
+        match awaits {
+            Awaits::MarketLaw => true,
+            Awaits::OfficialMarkLaw => {
+                let installed = state.market.as_ref().map(|market| market.model_sha256.as_str());
+                installed.is_some()
+                    && state.model_cuts_verified()
+                    && self.latest.as_ref().is_none_or(|release| {
+                        installed == Some(release.model_sha256.as_str())
+                            || state.model.as_deref().is_some_and(|model| release.model.same_economic_law(model))
+                    })
+            }
+        }
+    }
+
     /// Collect finished background work, start what is due, and return the
     /// latest release for the lifecycle to install.
     pub(crate) fn tick(&mut self, engine: &mut Engine) -> Result<Option<Arc<Publication>>> {
         let mut decided = false;
         loop {
             match self.outcomes.try_recv() {
-                Ok(Outcome::Fit(outcome)) => {
+                Ok(Outcome::Fit(generation, outcome)) => {
+                    // A fit of statistics since restarted has no adoption state.
+                    if generation != self.generation {
+                        continue;
+                    }
                     let mut learning = self.lock();
                     if let Err(reason) = learning.public.adopt(outcome) {
                         learning.failure.get_or_insert(format!("public warmup adoption: {reason}"));
                     }
                     decided = true;
                 }
-                Ok(Outcome::Solved { publication, refusal, elapsed }) => {
+                Ok(Outcome::Solved { publication, refusal, awaits, elapsed }) => {
                     self.solving = false;
                     self.status.solves += 1;
-                    self.lock().cost.last_solve_ns = Some(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
-                    self.lock().control.note_refusal(refusal);
+                    self.status.solve_awaits = awaits.map(|awaits| format!("{awaits:?}"));
+                    self.awaiting = awaits.zip(self.solve_dependencies.take());
+                    {
+                        let mut learning = self.lock();
+                        learning.cost.last_solve_ns = Some(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+                        learning.control.note_refusal(refusal);
+                    }
                     match publication {
                         Ok(Some(publication)) => {
                             self.latest = Some(publication);
@@ -455,7 +585,36 @@ impl Host {
             }
         }
         let policy = self.config.public_learning.as_ref().ok_or("learning requires the public policy")?;
+        let state = engine.shared_state();
+        // The observer runs on every accepted record: the latest observed
+        // record is the engine's chain head, whose state this is.
+        let head = engine.chain_head();
         let mut learning = self.learning.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(reason) = learning.failure.clone()
+            && let Some(sequence) = head.0.checked_sub(1)
+        {
+            // An observation failed: the statistics since their last complete
+            // cut are not a learning cut, and none of them is published or
+            // checkpointed. They restart at the current head, an explicit
+            // coverage boundary, as at a start without usable history. The
+            // installed model, control and protection stay as they are.
+            match start_at(&self.config, (sequence, head.1), &state) {
+                Ok(mut fresh) => {
+                    fresh.cost = learning.cost;
+                    *learning = fresh;
+                    self.generation += 1;
+                    self.solved_inputs = None;
+                    self.awaiting = None;
+                    self.status.resynchronizations += 1;
+                    self.status.formed = format!("{reason}; statistics restarted at WAL record {sequence}");
+                    self.status.last_resynchronized_failure = Some(reason);
+                    decided = true;
+                }
+                Err(refused) => {
+                    learning.failure = Some(format!("{reason}; restart at WAL record {sequence} refused: {refused}"));
+                }
+            }
+        }
         if learning.failure.is_none() {
             match learning.public.publish_adaptive(policy) {
                 Ok(changed) => decided |= changed,
@@ -463,52 +622,61 @@ impl Host {
                     learning.failure.get_or_insert(format!("public adaptive law: {reason}"));
                 }
             }
-            let contract = public_learner::identity(policy, &self.config.binding)?;
-            if let Some(fit) = learning.public.start_fit(policy, &contract, &self.config.binding.contract.identity.instrument) {
-                self.jobs.send(Job::Fit(fit)).map_err(|_| "learning thread stopped")?;
+            if let Some(fit) = learning.public.start_fit(policy, &self.contract, &self.config.binding.contract.identity.instrument) {
+                self.jobs.send(Job::Fit(self.generation, fit)).map_err(|_| "learning thread stopped")?;
                 decided = true;
             }
         }
         // The continuation and its release stand at a cut with a confirmed
         // position and granted account health; the event thread waits for one.
-        let state = engine.shared_state();
         let confirmed = state.position_confirmed && state.health.is_some();
-        // The observer runs on every accepted record: the latest observed
-        // record is the engine's chain head, whose state this is.
-        let head = engine.chain_head();
-        let inputs = learning.control.observed().map(|cut| SolveInputs {
-            cut,
-            incumbent: learning.public.incumbent().map(|candidate| {
-                (candidate.parameters_sha256.clone(), candidate.trained_through.clone())
-            }),
-            refresh: learning.control.continuation_refresh_through().cloned(),
-        });
         if learning.failure.is_none() && !self.solving && confirmed
-            && let Some(inputs) = inputs
-            && self.solved_inputs.as_ref() != Some(&inputs)
-            && head == (inputs.cut.0 + 1, inputs.cut.1)
+            && let Some(cut) = learning.control.observed()
+            && head == (cut.0 + 1, cut.1)
         {
-            let (sequence, hash) = inputs.cut;
-            let started = Instant::now();
-            let official_mark = learning.public.official_mark()
-                .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
-            let job = SolveJob {
-                memory_continuity_interrupted: learning.control.take_memory_continuity_interrupted(),
-                statistics: learning.control.snapshot_at(state)?,
-                incumbent: learning.public.incumbent().cloned(),
-                official_mark,
+            let dependencies = Dependencies::at(&state, &learning)?;
+            let due = match &self.awaiting {
+                Some((awaits, waited)) if self.awaiting_holds(*awaits, &state) => waited != &dependencies,
+                _ => self.solved_inputs.as_ref().is_none_or(|inputs| {
+                    inputs.cut != cut || inputs.incumbent != dependencies.incumbent || inputs.refresh != dependencies.refresh
+                }),
             };
-            learning.note_snapshot(started);
-            self.jobs.send(Job::Solve(Box::new(job))).map_err(|_| "learning thread stopped")?;
-            self.solving = true;
-            self.solved_inputs = Some(inputs);
+            if due {
+                let (sequence, hash) = cut;
+                let started = Instant::now();
+                let official_mark = learning.public.official_mark()
+                    .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
+                let job = SolveJob {
+                    memory_continuity_interrupted: learning.control.take_memory_continuity_interrupted(),
+                    statistics: learning.control.snapshot_at(Arc::clone(&state))?,
+                    incumbent: learning.public.incumbent().cloned(),
+                    official_mark,
+                };
+                learning.note_snapshot(started);
+                self.jobs.send(Job::Solve(Box::new(job))).map_err(|_| "learning thread stopped")?;
+                self.solving = true;
+                self.solved_inputs = Some(SolveInputs {
+                    cut,
+                    incumbent: dependencies.incumbent.clone(),
+                    refresh: dependencies.refresh.clone(),
+                });
+                self.solve_dependencies = Some(dependencies);
+                self.awaiting = None;
+            }
         }
         if self.status_written.is_none_or(|at| at.elapsed() >= public_learner::STATUS_INTERVAL) {
             self.status_written = Some(Instant::now());
-            let contract = public_learner::identity(policy, &self.config.binding)?;
-            if let Ok(bytes) = learning.public.status(&contract, &learning.recovery) {
+            let started = Instant::now();
+            let encoded = learning.public.status(&self.contract, &learning.recovery);
+            learning.note_status_encoding(started);
+            if let Ok(bytes) = encoded {
                 let path = crate::daemon::state_dir(&self.config).join(public_learner::STATUS);
-                let _ = self.jobs.send(Job::Write(path, bytes));
+                let previous = self.status_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .replace((path, bytes));
+                // One wake-up per pending status: a slot already full has one queued.
+                if previous.is_none() {
+                    let _ = self.jobs.send(Job::Status);
+                }
             }
         }
         self.status.failure = learning.failure.clone();
@@ -517,8 +685,8 @@ impl Host {
         self.status.cost = learning.cost;
         drop(learning);
         if decided {
-            // A fitted law or a started fit is state the next restart must
-            // not lose or repeat from an earlier window.
+            // A fitted law, a started fit or restarted statistics are state
+            // the next restart must not lose or repeat from an earlier window.
             engine.request_checkpoint();
         }
         Ok(self.latest.clone())
