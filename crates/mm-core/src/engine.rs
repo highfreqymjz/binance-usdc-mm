@@ -701,7 +701,7 @@ pub enum Event {
     /// Install or replace the immutable control snapshot of the installed
     /// model (final design §11). Replaces no fact and prepares no command.
     InstallControl {
-        snapshot: Box<ControlSnapshot>,
+        snapshot: Arc<ControlSnapshot>,
         now_ns: u64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cuts_verified: bool,
@@ -7024,7 +7024,7 @@ impl State {
                         return Err("control snapshot is stale or uncommitted".into());
                     }
                 }
-                self.control = Some(Arc::from(snapshot.clone()));
+                self.control = Some(Arc::clone(snapshot));
                 self.control_cuts_verified = *cuts_verified;
                 self.last_decision = None;
             }
@@ -9604,6 +9604,12 @@ impl Engine {
         let sequence = match mode {
             CommitMode::AsyncAttempt => self.journal.append_async(&payload, class)?,
             CommitMode::CancelAudit => self.journal.stage_cancel_audit(&payload)?,
+            // A control install changes no venue state and sends nothing.
+            // Its write and fsync run on the durability worker; any later
+            // send's durable append waits for that flush first.
+            CommitMode::Standard if matches!(&event, Event::InstallControl { .. }) => {
+                self.journal.append_async(&payload, class)?
+            }
             CommitMode::Standard if self.deferrable(&event) => {
                 self.journal.append_deferred(&payload, class)?
             }
@@ -9762,9 +9768,9 @@ impl Engine {
             now_ns,
         })
     }
-    pub fn install_control(&mut self, snapshot: ControlSnapshot, now_ns: u64) -> Result<u64> {
+    pub fn install_control(&mut self, snapshot: Arc<ControlSnapshot>, now_ns: u64) -> Result<u64> {
         self.apply(Event::InstallControl {
-            snapshot: Box::new(snapshot),
+            snapshot,
             cuts_verified: false,
             now_ns,
         })

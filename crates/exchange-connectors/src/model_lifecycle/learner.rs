@@ -88,7 +88,9 @@ pub struct Publication {
     pub model: Model,
     pub model_sha256: String,
     pub adapter_binding: String,
-    pub snapshot: Option<ControlSnapshot>,
+    /// Shared with the Core event that installs it: the event thread
+    /// neither copies nor re-encodes it beyond its WAL record.
+    pub snapshot: Option<Arc<ControlSnapshot>>,
     pub snapshot_sha256: Option<String>,
 }
 
@@ -3187,7 +3189,7 @@ impl ControlSolver {
         }
         if let Some((m, sha)) = &model {
             let previous = last_publication.as_deref();
-            let published_snapshot = previous.and_then(|publication| publication.snapshot.as_ref());
+            let published_snapshot = previous.and_then(|publication| publication.snapshot.as_deref());
             // A model-only release can leave Trader on its verified bundle.
             // Keep that inventory solve available after publication and restart.
             let last_snapshot = current.position.as_ref().and_then(|(_, _, state)| {
@@ -3538,7 +3540,7 @@ impl ControlSolver {
                     model_sha256: sha.clone(),
                     adapter_binding: adapter_binding.clone(),
                     snapshot_sha256: snapshot.as_ref().map(ControlSnapshot::sha256).transpose()?,
-                    snapshot,
+                    snapshot: snapshot.map(Arc::new),
                 };
                 last_publication = Some(Arc::new(publication));
             }
