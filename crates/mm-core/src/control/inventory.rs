@@ -3421,18 +3421,28 @@ impl InventoryPolicy {
             None => self.propagate(start, end, values, steps, depth, sparse, scratch, work)?,
         };
         let bands = self.segment_band(sparse, values, &next, duration, work)?;
-        let within = |band: &ValueVector, endpoints: &ValueVector| -> bool {
-            let fits = |range: Interval, exact: Interval, tolerance: Interval| {
-                exact.lower - range.lower <= tolerance.upper && range.upper - exact.upper <= tolerance.upper
+        // A band is accepted when its excess over the endpoint hull is within
+        // the economic tolerance or within the endpoints' own enclosure
+        // width, whichever is larger: the endpoint values already carry that
+        // model uncertainty, so a finer time grid cannot make the published
+        // enclosure materially tighter. Bands stay rigorous enclosures.
+        let within = |band: &ValueVector, left: &ValueVector, right: &ValueVector| -> Result<bool> {
+            let endpoints = left.hull(right)?;
+            let fits = |range: Interval, exact: Interval, tolerance: Interval, a: Interval, b: Interval| {
+                let allowed = tolerance.upper.max(a.width().min(b.width()));
+                exact.lower - range.lower <= allowed && range.upper - exact.upper <= allowed
             };
-            fits(band.profit, endpoints.profit, self.time_value_tolerance.profit)
-                && fits(band.maker_notional, endpoints.maker_notional, self.time_value_tolerance.maker_notional)
-                && fits(band.running_risk, endpoints.running_risk, self.time_value_tolerance.running_risk)
-                && band.resources.iter().zip(&endpoints.resources).zip(&self.time_value_tolerance.resources)
-                    .all(|((&range, &exact), &tolerance)| fits(range, exact, tolerance))
+            let tolerance = &self.time_value_tolerance;
+            Ok(fits(band.profit, endpoints.profit, tolerance.profit, left.profit, right.profit)
+                && fits(band.maker_notional, endpoints.maker_notional, tolerance.maker_notional,
+                    left.maker_notional, right.maker_notional)
+                && fits(band.running_risk, endpoints.running_risk, tolerance.running_risk,
+                    left.running_risk, right.running_risk)
+                && (0..band.resources.len()).all(|index| fits(band.resources[index], endpoints.resources[index],
+                    tolerance.resources[index], left.resources[index], right.resources[index])))
         };
         let accepted = bands.iter().zip(values.iter().zip(&next)).try_fold(true, |ok, (band, (left, right))| {
-            Ok::<_, String>(ok && within(band, &left.hull(right)?))
+            Ok::<_, String>(ok && within(band, left, right)?)
         })?;
         if accepted {
             output.nodes.push(end);
