@@ -74,6 +74,9 @@ pub struct RestingPropagationStats {
 
 thread_local! {
     static STATS: RefCell<RestingPropagationStats> = RefCell::new(RestingPropagationStats::default());
+    /// Measured wall cost on this thread of one stopped value and of one
+    /// node in the backward pass, in nanoseconds (zero: not yet measured).
+    static UNIT_COSTS: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
 }
 
 /// Return and reset this thread's propagation counters.
@@ -602,21 +605,25 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         let left = work.time_left().map(|left| left / u32::try_from(share).unwrap_or(u32::MAX));
         let expansion_deadline = left.map(|left| solve_started + left / 2);
         let solve_deadline = left.map(|left| solve_started + left);
-        let mut stopped = (std::time::Duration::ZERO, 0u32);
+        // Expansion stops when the work it leaves (a stopped value for each
+        // state not expanded, then the backward pass over every node), at
+        // the unit costs measured on this host, would not finish in time.
+        let (mut stop_ns, back_ns) = UNIT_COSTS.with(std::cell::Cell::get);
+        let mut stop_phase = (std::time::Duration::ZERO, 0u32);
         let mut expanding = true;
         while !current.is_empty() {
             let mut next: HashMap<StateKey, usize> = HashMap::new();
             for (position, &index) in current.iter().enumerate() {
                 work.charge(1)?;
                 record(|stats| stats.states = stats.states.saturating_add(1));
-                let state = nodes[index].state.clone();
-                let reach = nodes[index].reach;
                 if expanding {
                     let now = std::time::Instant::now();
-                    let owed = (current.len() - position + next.len()) as u32;
-                    let finish = (stopped.1 > 0).then(|| now + stopped.0 / stopped.1 * owed);
+                    let owed = (current.len() - position + next.len()) as f64;
+                    let finish = now + std::time::Duration::from_nanos(
+                        (stop_ns * owed + back_ns * nodes.len() as f64).min(1e18) as u64,
+                    );
                     expanding = !expansion_deadline.is_some_and(|deadline| now >= deadline)
-                        && !finish.zip(solve_deadline).is_some_and(|(finish, deadline)| finish >= deadline);
+                        && !solve_deadline.is_some_and(|deadline| finish >= deadline);
                     if !expanding {
                         let spent = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         record(|stats| stats.expansion_ns = stats.expansion_ns.saturating_add(spent));
@@ -624,25 +631,27 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                 }
                 if !expanding {
                     record(|stats| stats.stopped = stats.stopped.saturating_add(1));
-                    nodes[index].terminal = Some(if state.orders.is_empty() {
+                    let value = if nodes[index].state.orders.is_empty() {
                         ValueVector::zero()
                     } else {
-                        self.stopped_value(&state, work)?
-                    });
+                        let measured = std::time::Instant::now();
+                        let value = self.stopped_value(&nodes[index].state, work)?;
+                        stop_phase = (stop_phase.0 + measured.elapsed(), stop_phase.1 + 1);
+                        value
+                    };
+                    nodes[index].terminal = Some(value);
                     continue;
                 }
-                if stopped.1 == 0 && !state.orders.is_empty() {
+                let state = nodes[index].state.clone();
+                let reach = nodes[index].reach;
+                if stop_ns == 0.0 && !state.orders.is_empty() {
                     // Measure one stopped value before the frontier grows.
                     let measured = std::time::Instant::now();
                     self.stopped_value(&state, work)?;
-                    stopped = (measured.elapsed(), 1);
+                    stop_ns = measured.elapsed().as_nanos() as f64;
                 }
-                let expand_started = std::time::Instant::now();
                 let expanded = match self.expand(&state, reach, work)? {
                     Expansion::Terminal(value) => {
-                        if !state.orders.is_empty() {
-                            stopped = (stopped.0 + expand_started.elapsed(), stopped.1 + 1);
-                        }
                         nodes[index].terminal = Some(value);
                         continue;
                     }
@@ -682,6 +691,10 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             current = next.values().copied().collect();
             current.sort_unstable();
         }
+        if stop_phase.1 > 0 {
+            stop_ns = stop_phase.0.as_nanos() as f64 / f64::from(stop_phase.1);
+        }
+        let backward_started = std::time::Instant::now();
         // Successors are always created after their predecessors.
         let mut values: Vec<Option<ValueVector>> = vec![None; nodes.len()];
         for index in (0..nodes.len()).rev() {
@@ -712,6 +725,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             };
             values[index] = Some(value);
         }
+        let measured_back = backward_started.elapsed().as_nanos() as f64 / nodes.len().max(1) as f64;
+        UNIT_COSTS.with(|costs| costs.set((stop_ns, measured_back)));
         root_nodes.into_iter()
             .map(|index| values[index].clone().ok_or_else(|| "resting root was not valued".into()))
             .collect()
