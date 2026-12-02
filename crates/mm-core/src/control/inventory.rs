@@ -2976,16 +2976,7 @@ impl InventoryPolicy {
             for row in values.points.iter_mut().chain(&mut values.bands) {
                 work.charge(row.len())?;
                 for value in row {
-                    *value = value.add(&model_error)?;
-                    // Notional, running risk and resources are nonnegative by
-                    // definition; the symmetric model error cannot take their
-                    // enclosures below zero.
-                    let floor = Interval::point(0.0);
-                    value.maker_notional = value.maker_notional.max(floor);
-                    value.running_risk = value.running_risk.max(floor);
-                    for resource in &mut value.resources {
-                        *resource = resource.max(floor);
-                    }
+                    *value = with_model_error(value, &model_error)?;
                 }
             }
         }
@@ -3698,7 +3689,7 @@ impl InventoryValues {
         for (&lots, point) in self.lots.iter().zip(&self.points[0]) {
             let index = boundary.terminal.binary_search_by_key(&lots, |state| state.lots)
                 .map_err(|_| "published inventory exceeds authorized terminal disposal domain")?;
-            if *point != boundary.terminal[index].disposal.add(&error)? {
+            if *point != with_model_error(&boundary.terminal[index].disposal, &error)? {
                 return Err("published inventory changes authorized terminal disposal".into());
             }
         }
@@ -4129,4 +4120,18 @@ fn joint_paired_rate(
         Ok(joint) => joint.clamp(separate.lower, separate.upper).unwrap_or(joint),
         Err(_) => separate,
     })
+}
+
+/// A value enclosure widened by model error. Notional, running risk and
+/// resources are nonnegative by definition, so the symmetric error cannot
+/// take their enclosures below zero.
+fn with_model_error(value: &ValueVector, error: &ValueVector) -> Result<ValueVector> {
+    let mut value = value.add(error)?;
+    let floor = Interval::point(0.0);
+    value.maker_notional = value.maker_notional.max(floor);
+    value.running_risk = value.running_risk.max(floor);
+    for resource in &mut value.resources {
+        *resource = resource.max(floor);
+    }
+    Ok(value)
 }
