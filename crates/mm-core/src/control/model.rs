@@ -474,6 +474,19 @@ pub struct ExecutionEvidence {
     pub touch_exposure_seconds: f64,
     pub tracked_orders: u64,
     pub through: Watermark,
+    /// Own resting generations whose same-price queue ahead was depleted,
+    /// and the ordinary aggressor lots and queue lots behind the
+    /// service-fraction estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_service: Option<QueueServiceEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueServiceEvidence {
+    pub generations: u64,
+    pub traded_lots: u64,
+    pub depleted_lots: u64,
 }
 
 pub const COMMAND_NON_FILL_OUTCOMES: usize = 5;
@@ -548,9 +561,15 @@ pub enum CommandOperation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionLaw {
-    /// Share of the aggregate quantity at an own order's price that served
-    /// the queue ahead of it and then the order: [0, 1] while unidentified.
+    /// Enclosure of the share of the external queue ahead of an own resting
+    /// order that ordinary same-price aggressor trades consume; the rest
+    /// leaves by cancellation (final design §6). [0, 1] while unidentified.
     pub service_fraction: Interval,
+    /// Point estimate of the same share from real own-order lifecycles and
+    /// public prints: ΣT/ΣD over generations. None (Unknown) without
+    /// evidence; never a default. The point FIFO law consumes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_fraction_point: Option<f64>,
     /// Hazard (1/s) of an observable best bid (0) or best ask (1) change.
     pub touch_shift_rates: [Interval; 2],
     /// Share of those shifts that improve the touch (a better-priced
@@ -654,6 +673,7 @@ impl ExecutionLaw {
     /// parameters and applicability unchanged.
     pub fn same_execution_parameters(&self, other: &Self) -> bool {
         self.service_fraction == other.service_fraction
+            && self.service_fraction_point == other.service_fraction_point
             && self.touch_shift_rates == other.touch_shift_rates
             && self.touch_shift_up_fraction == other.touch_shift_up_fraction
             && self.post_rejection == other.post_rejection
@@ -673,6 +693,8 @@ impl ExecutionLaw {
         }
         if self.service_fraction.lower < 0.0
             || self.service_fraction.upper > 1.0
+            || self.service_fraction_point.is_some_and(|point| !point.is_finite()
+                || point < self.service_fraction.lower || point > self.service_fraction.upper)
         {
             return Err("execution law outside its support".into());
         }

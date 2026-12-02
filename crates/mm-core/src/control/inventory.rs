@@ -159,6 +159,11 @@ pub(crate) struct InventoryReviewLaw {
     probabilities: Vec<Interval>,
     timing: Vec<InventoryReviewTiming>,
     reviews_per_second: Interval,
+    /// Per row, its probability and conditional elapsed time under the
+    /// point conditional law of the same public rows (#407 K1/K3). None
+    /// when any row lacks one: the point review law is then Unknown.
+    #[serde(skip)]
+    point: Option<Vec<(f64, f64)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -170,7 +175,7 @@ pub(crate) struct InventoryReviewTiming {
 
 impl InventoryReviewLaw {
     pub(crate) fn new(
-        rows: impl Iterator<Item = (Interval, InventoryReviewTiming)> + Clone,
+        rows: impl Iterator<Item = (Interval, InventoryReviewTiming, Option<(f64, f64)>)> + Clone,
         reviews_per_second: Interval,
         source_ns: u64,
         operating_end_ns: u64,
@@ -197,8 +202,20 @@ impl InventoryReviewLaw {
         work.charge(count)?;
         let mut retained = Vec::with_capacity(count);
         let mut timing = Vec::with_capacity(count);
+        let mut point = Some(Vec::with_capacity(count));
         let mut deadline_seen = false;
-        for (probability, row) in rows {
+        for (probability, row, point_row) in rows {
+            match (point_row, point.as_mut()) {
+                (Some((mass, seconds)), Some(points)) => {
+                    if !mass.is_finite() || mass < 0.0 || !seconds.is_finite()
+                        || seconds < row.support_seconds.lower || seconds > row.support_seconds.upper
+                    {
+                        return Err("invalid point inventory review row".into());
+                    }
+                    points.push((mass, seconds));
+                }
+                _ => point = None,
+            }
             let InventoryReviewTiming { expected_seconds, support_seconds, at_deadline } = row;
             expected_seconds.validate()?;
             support_seconds.validate()?;
@@ -217,7 +234,7 @@ impl InventoryReviewLaw {
         validate_mixture_mass_iter(retained.iter().map(|&p| (p, ())))?;
         Ok(Arc::new(Self {
             source_ns, operating_end_ns, review_end_ns, deadline_seconds,
-            probabilities: retained, timing, reviews_per_second,
+            probabilities: retained, timing, reviews_per_second, point,
         }))
     }
 
@@ -396,6 +413,9 @@ pub(crate) struct InventoryFillTails {
     /// The kernel only appends. Published descriptors keep their own support
     /// length while sharing the immutable values already in this sequence.
     pub tails: Arc<RwLock<Vec<Interval>>>,
+    /// The same tails under the point execution law (T_k = P(F ≥ k)), or
+    /// None while the queue service share is Unknown.
+    pub point_tails: Option<Arc<RwLock<Vec<f64>>>>,
 }
 
 impl PartialEq for InventoryFillTails {
@@ -421,6 +441,25 @@ impl InventoryFillTails {
         // larger orders and cannot change this order's final atom at Q.
         let next = if quantity == self.maximum_lots { Interval::point(0.0) } else { tails[quantity] };
         current.sub(next)?.probability()
+    }
+
+    /// P(F = change·side) under the point execution law: T_q − T_{q+1}
+    /// with T_0 = 1 and T_{Q+1} = 0, so the masses telescope to one.
+    fn point_jump_probability(&self, change: i64) -> Result<f64> {
+        let tails = self.point_tails.as_ref()
+            .ok_or("Unknown: FIFO fill law lacks the point queue service share")?
+            .read().map_err(|_| "FIFO tail cache is poisoned")?;
+        let quantity = i128::from(change) * i128::from(self.side);
+        if quantity < 0 || quantity > self.maximum_lots as i128 {
+            return Ok(0.0);
+        }
+        if tails.len() < self.maximum_lots {
+            return Err("FIFO jump exceeds its available point tail prefix".into());
+        }
+        let quantity = usize::try_from(quantity).map_err(|_| "FIFO jump quantity overflow")?;
+        let current = if quantity == 0 { 1.0 } else { tails[quantity - 1] };
+        let next = if quantity == self.maximum_lots { 0.0 } else { tails[quantity] };
+        Ok((current - next).max(0.0))
     }
 }
 
@@ -2227,7 +2266,10 @@ impl InventoryState {
             });
         };
         let law = &review.law;
-        let row_mass: Vec<f64> = law.probabilities.iter().map(|&p| point_of(p).max(0.0)).collect();
+        // The point conditional law of the same rows (#407 K1/K3); dividing
+        // by its total removes only quadrature rounding.
+        let point = law.point.as_ref().ok_or("Unknown: SMDP review law lacks its point conditional law")?;
+        let row_mass: Vec<f64> = point.iter().map(|&(probability, _)| probability).collect();
         let total_mass: f64 = row_mass.iter().sum();
         if !(total_mass > 0.0) {
             return Err("Unknown: SMDP review law has no probability mass".into());
@@ -2239,7 +2281,7 @@ impl InventoryState {
             start = end;
             let row_probability = row_mass[row] / total_mass;
             if row_probability == 0.0 { continue; }
-            seconds += row_probability * point_of(law.timing[row].expected_seconds);
+            seconds += row_probability * point[row].1;
             if let Some(tails) = review.fill_tails.get(row).and_then(Option::as_ref) {
                 let [outcome] = outcomes else {
                     return Err("FIFO continuation row lacks its single outcome".into());
@@ -2248,15 +2290,13 @@ impl InventoryState {
                 let maximum = i64::try_from(tails.maximum_lots).map_err(|_| "FIFO quantity overflow")?;
                 let mut masses = Vec::with_capacity(tails.maximum_lots + 1);
                 for quantity in 0..=maximum {
-                    masses.push(point_of(tails.jump_probability(side * quantity)?).max(0.0));
+                    masses.push(tails.point_jump_probability(side * quantity)?);
                 }
-                let mass: f64 = masses.iter().sum();
-                if !(mass > 0.0) { return Err("Unknown: SMDP fill law has no probability mass".into()); }
                 let score = outcome.fill_score.map(|at| &review.fill_scores[at]);
                 reward_per_lot += row_probability * outcome.reward_per_lot;
                 for (quantity, probability) in (0..=maximum).zip(masses) {
                     if probability == 0.0 { continue; }
-                    let probability = row_probability * probability / mass;
+                    let probability = row_probability * probability;
                     let fill = side * quantity;
                     let value = match score {
                         Some(score) => point_of(score.evaluate(fill)?),
