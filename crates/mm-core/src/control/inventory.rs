@@ -3316,6 +3316,15 @@ impl InventoryPolicy {
                 public_values.iter().map(|(probability, value)| (*probability, value)), &mut scratch,
             )?;
             let delta = value.sub(&current)?;
+            if delta.profit.width() > 1e3 {
+                static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                    let widest = public_values.iter().map(|(p, v)| (p.upper, v.profit.width(), v.profit))
+                        .fold((0.0, 0.0, Interval::point(0.0)), |best, item| if item.1 > best.1 { item } else { best });
+                    eprintln!("renewal residual at {}: current profit {:?} original profit {:?} duration {:?} widest row p<={:.3e} profit {:?}",
+                        state.lots, current.profit, value.profit, duration, widest.0, widest.2);
+                }
+            }
             let rate = review_value_per_second(&delta, duration)?;
             if live_inventory_lots == Some(state.lots) {
                 live_original_value = Some(value);

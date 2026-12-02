@@ -198,6 +198,17 @@ pub(super) fn structural_evidence(
     let structural_orders = mm_core::control::snapshot::StructuralOrderDomain {
         minimum_price_ticks, maximum_price_ticks,
     };
+    {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) > 60_000_000_000 {
+            LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "structural envelope: prices {}..={} ticks gross {} capacity {} duration {:.0}s requests {:.1} variation {:.3e} reference {:?}",
+                minimum_price_ticks, maximum_price_ticks, gross, capacity, maximum_duration as f64 / 1e9,
+                maximum_requests, variation, reference,
+            );
+        }
+    }
     Ok(OrderContinuationEvidence {
         through: through.clone(),
         model_sha256: model.sha256()?,
