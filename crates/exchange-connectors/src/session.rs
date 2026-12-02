@@ -1787,6 +1787,9 @@ impl DecisionWorker {
         std::thread::Builder::new()
             .name("decision".into())
             .spawn(move || {
+                // Linux nice is per thread: the event thread goes first.
+                #[cfg(target_os = "linux")]
+                crate::model_lifecycle::lower_priority();
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
                 while let Ok((state, now_ns)) = inbox.recv() {
                     // A deferred record applies only within the model's market
