@@ -551,7 +551,10 @@ impl Lifecycle {
                     } else {
                         None
                     };
-                    match engine.switch_model(model.clone(), control.as_ref().map(|(snapshot, _)| snapshot.clone()), now_ns) {
+                    let switch_started = std::time::Instant::now();
+                    let switched = engine.switch_model(model.clone(), control.as_ref().map(|(snapshot, _)| snapshot.clone()), now_ns);
+                    eprintln!("model switch: {} ms (control {})", switch_started.elapsed().as_millis(), control.is_some());
+                    match switched {
                         Ok(_) => {
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
@@ -638,7 +641,11 @@ impl Lifecycle {
                 self.status.refusal = Some("published control snapshot is outside its validity".into());
                 return Ok(());
             }
-            match engine.install_control(snapshot.clone(), now_ns) {
+            let install_started = std::time::Instant::now();
+            let installed = engine.install_control(snapshot.clone(), now_ns);
+            eprintln!("control install: {} ms ({})", install_started.elapsed().as_millis(),
+                if installed.is_ok() { "ok" } else { "refused" });
+            match installed {
                 Ok(_) => {
                     self.status.control_installs += 1;
                     self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
