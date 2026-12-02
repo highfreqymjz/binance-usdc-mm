@@ -759,6 +759,81 @@ fn structural_command_cell(
     Ok(CommandEffectCell { probabilities, settled_fills })
 }
 
+/// The point structural Post law of one review row (#407 K2): the venue
+/// rejects with the measured rejection share r (rejections over attempts);
+/// otherwise the order joins the back of its level and, on a same-price
+/// aggregate against it at or inside the touch, fills k lots with
+/// P(F = k) = T_k − T_{k+1}, T_k = P(S ≥ ρA + k), from the point quantity
+/// law and the learned trade share ρ of the queue bound A ahead (final
+/// design §6). The rest rests unfilled through the row. None (Unknown) when
+/// the evidence leaves r or a needed ρ without a point.
+struct PointPostCell {
+    rejected: f64,
+    outstanding: f64,
+    /// P(F = k) for k = 1..=Q.
+    fills: Vec<f64>,
+}
+
+impl PointPostCell {
+    fn new(
+        quantity_laws: &[AggregateQuantityLaw], row: &StepRow, touch: &Touch, target: &KernelOrder,
+        execution: &ExecutionLaw, work: &mut dyn SolverWork,
+    ) -> Result<Option<Self>> {
+        let evidence = &execution.evidence;
+        if evidence.attempts == 0 || evidence.rejections > evidence.attempts {
+            return Ok(None);
+        }
+        let rejected = evidence.rejections as f64 / evidence.attempts as f64;
+        let accepted = 1.0 - rejected;
+        let quantity = usize::try_from(target.remaining_lots).map_err(|_| "point Post quantity overflow")?;
+        work.charge(quantity.saturating_add(1))?;
+        reserve_solver_items::<f64>(work, quantity.saturating_mul(2))?;
+        let at_touch = if target.side > 0 { target.price_ticks >= touch.bid_ticks } else { target.price_ticks <= touch.ask_ticks };
+        let channel = match (row.event, row.aggregate_channel) {
+            (EventTag::AggregateTrade { aggressor }, Some(channel))
+                if i64::from(aggressor) == -i64::from(target.side) && at_touch => Some(channel),
+            _ => None,
+        };
+        let mut tails = vec![0.0; quantity];
+        if let Some(channel) = channel {
+            let Some(share) = execution.service_fraction_point else { return Ok(None) };
+            let quantities = quantity_laws.get(channel).ok_or("point Post channel outside the market law")?;
+            let ahead = target.ahead_lots;
+            let queue = (share * ahead.upper).max(ahead.lower);
+            for (index, tail) in tails.iter_mut().enumerate() {
+                let threshold = (queue + (index + 1) as f64).ceil();
+                if !(threshold < i64::MAX as f64) {
+                    return Ok(None);
+                }
+                *tail = quantities.point_tail(threshold as i64);
+            }
+        }
+        let fills = (0..quantity).map(|index| {
+            let next = tails.get(index + 1).copied().unwrap_or(0.0);
+            accepted * (tails[index] - next).max(0.0)
+        }).collect();
+        let outstanding = accepted * (1.0 - tails.first().copied().unwrap_or(0.0)).max(0.0);
+        Ok(Some(Self { rejected, outstanding, fills }))
+    }
+
+    /// The point mass of one structural Post outcome. The fill-conditional
+    /// Mark direction has no point law yet (K4): each lot count's mass is
+    /// shared equally by its three direction outcomes, whose enclosures are
+    /// identical, as their centers were before.
+    fn probability(&self, effect: &super::model::CommandEffect<'_>) -> Option<f64> {
+        use super::model::CommandEffect;
+        Some(match effect {
+            CommandEffect::Rejected => self.rejected,
+            CommandEffect::Outstanding => self.outstanding,
+            CommandEffect::SettledFill(fill) if !fill.shape.amended_generation && fill.shape.prior_generation_lots.is_none() =>
+                usize::try_from(fill.shape.lots).ok().and_then(|lots| lots.checked_sub(1))
+                    .and_then(|index| self.fills.get(index)).copied()? / 3.0,
+            CommandEffect::Applied | CommandEffect::OldGenerationTerminated | CommandEffect::Unresolved => 0.0,
+            CommandEffect::SettledFill(_) => return None,
+        })
+    }
+}
+
 pub(super) fn command_inventory_state(
     input: &KernelInput<'_>,
     review: &mut InventoryReview,
@@ -916,6 +991,7 @@ pub(super) fn command_inventory_state(
                         path_score: constraints.map(|weights| weights.score(&value)).transpose()?,
                         path_value: Some(std::sync::Arc::new(path)),
                         risk_per_lot: None,
+                        point_probability: None,
                     })
                 }).collect::<Result<Vec<_>>>()?;
             Ok(InventoryReviewRow {
@@ -967,6 +1043,13 @@ pub(super) fn command_inventory_state(
             quantity_laws, row, &input.touch, command.operation, order, requested,
             rejection, input.execution.confirmation_latency.as_ref(), maker_fee_millibp, fee_rounding_scale,
         )?;
+        // Only a Post has a point command law so far; Cancel and Amend keep
+        // the enclosure centers in the point review law (open K2).
+        let point_cell = match (command.operation, requested) {
+            (super::model::CommandOperation::Post, Some(target)) =>
+                PointPostCell::new(quantity_laws, row, &input.touch, target, input.execution, work)?,
+            _ => None,
+        };
         // Conditioning on a private outcome can change the review duration:
         // its successor time must stay inside the review law.
         let elapsed = row.time_support_seconds;
@@ -998,6 +1081,7 @@ pub(super) fn command_inventory_state(
             forecast_data = None;
         }
         let outcomes = cell.outcomes().map(|(probability, effect)| {
+            let point_probability = point_cell.as_ref().and_then(|point| point.probability(&effect));
             let exact_zero_mark_change = matches!(&effect, CommandEffect::SettledFill(fill)
                 if fill.shape.mark_direction == 0);
             let mark_change = if let CommandEffect::SettledFill(fill) = &effect {
@@ -1063,6 +1147,7 @@ pub(super) fn command_inventory_state(
                         order_residual: None,
                         path_value: Some(std::sync::Arc::new(path)),
                         risk_per_lot: None,
+                        point_probability,
                     });
                 }
                 CommandEffect::SettledFill(fill) => {
@@ -1209,6 +1294,7 @@ pub(super) fn command_inventory_state(
                 signed_fill_prefix_lots: Some(fill_prefix),
                 reward, order_residual: Some(residual), path_score: None, path_value: None,
                 risk_per_lot: Some(risk_per_lot),
+                point_probability,
             })
         }).collect::<Result<Vec<_>>>()?;
         if let Some(data) = &mut forecast_data {
@@ -2158,6 +2244,32 @@ impl AggregateQuantityLaw {
             weight = weight.add(survival.scale(self.marks.tail_probability)?)?;
         }
         weight.div_positive(self.total_weight)?.probability()
+    }
+}
+
+impl AggregateQuantityLaw {
+    /// P(Q ≥ threshold) of the same fitted quantity law, evaluated as a
+    /// point: uniform mass within each bin and the geometric tail.
+    fn point_tail(&self, threshold: i64) -> f64 {
+        if threshold <= 1 {
+            return 1.0;
+        }
+        let mut weight = 0.0;
+        let mut total = self.marks.tail_probability;
+        for bin in &self.marks.bins {
+            total += bin.probability;
+            let first = threshold.max(bin.lower);
+            if first <= bin.upper {
+                let count = (i128::from(bin.upper) - i128::from(first) + 1) as f64;
+                let size = (i128::from(bin.upper) - i128::from(bin.lower) + 1) as f64;
+                weight += bin.probability * count / size;
+            }
+        }
+        if self.marks.tail_probability > 0.0 {
+            let exponent = threshold.saturating_sub(self.marks.tail_start).max(0);
+            weight += self.marks.tail_probability * (1.0 - self.marks.tail_success).powf(exponent as f64);
+        }
+        if total > 0.0 { (weight / total).clamp(0.0, 1.0) } else { 0.0 }
     }
 }
 
