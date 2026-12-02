@@ -2656,8 +2656,11 @@ impl State {
         let contract = &self.config.contract;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
         let settlement = &continuation.inventory_boundary;
+        // The published control is usable from its installation to the end
+        // of this window, both counted from this cut: spend at most half of
+        // it, so the control stays usable at least as long as it took.
         let mut work = ResourceLimitedWork::new(settlement.maximum_solver_work, check_solver_resources, started,
-            std::time::Duration::from_nanos(certified_until_ns - now_ns))?;
+            std::time::Duration::from_nanos((certified_until_ns - now_ns) / 2))?;
         let count = usize::try_from(i128::from(*lattice.end()) - i128::from(*lattice.start()) + 1)
             .map_err(|_| "inventory lattice exceeds solver budget")?;
         if let Some(source) = frozen_source {
