@@ -1453,6 +1453,9 @@ pub(crate) fn optimize_live_quotes(
                 Ok(moments) => selected.command_fill_forecast = moments,
                 Err(reason) => decision.omissions.push(("command-forecast".into(), reason)),
             }
+            eprintln!("live choice: {} score ({}, {}, {}) per second, inventory {} lots, {:?}",
+                selected.candidate.label, selected.score.lower, selected.score.midpoint(), selected.score.upper,
+                inputs.inventory_lots, decision.economic_qualification);
             decision.choice = Choice::Candidate(decision.evaluated.len());
             decision.evaluated.push(selected);
             decision.desired_state = Some(desired);
