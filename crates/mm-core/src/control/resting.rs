@@ -509,13 +509,15 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         let mut query = InventoryQuery::new(values);
         let remaining = Interval::new(0.0, (self.operating_seconds - state.elapsed_seconds.lower).max(0.0))?;
         let before = query.evaluate_with_work((state.inventory_lots, state.inventory_lots), remaining, work)?;
+        // A stopped fill can come at any time before the operating end.
+        let marked = Interval::new(0.0, self.operating_seconds.max(state.elapsed_seconds.upper))?;
         let mut combinations: Vec<(i64, ValueVector)> = vec![(0, ValueVector::zero())];
         for order in &state.orders {
             let mut next = Vec::new();
             for (signed, reward) in &combinations {
                 for lots in 0..=order.remaining_lots {
                     work.charge(1)?;
-                    next.push((signed + i64::from(order.side) * lots, reward.add(&self.fill_reward(order, lots)?)?));
+                    next.push((signed + i64::from(order.side) * lots, reward.add(&self.fill_reward(order, lots, marked)?)?));
                 }
             }
             combinations = next;
@@ -872,7 +874,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                         let kept: Vec<OrderKey> = successor.orders.iter().map(|peer| peer.key.clone()).collect();
                         successor.cancels.retain(|cancel| kept.contains(&cancel.key));
                         self.reprice_queue(&mut successor);
-                        let mut reward = base.add(&self.fill_reward(order, lots)?)?;
+                        let mut reward = base.add(&self.fill_reward(order, lots, successor.elapsed_seconds)?)?;
                         if lots > 0 {
                             let query = query.as_mut().ok_or("resting fill lacks the inventory continuation")?;
                             let remaining = Interval::point(self.operating_seconds).sub(successor.elapsed_seconds)?;
@@ -951,16 +953,47 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         Ok(outcomes)
     }
 
-    /// Fill of `lots` relative to marking them at the review Mark, which lies
-    /// in the model's Mark support: side × lots × (M′ − p) less Maker fees.
-    fn fill_reward(&self, order: &KernelOrder, lots: i64) -> Result<ValueVector> {
+    /// Expected Mark at a marking time `elapsed` after the cut: the cut Mark
+    /// plus the expected change. The Official Mark law bounds the change's
+    /// second moment over that time, so |E[M′ − M]| ≤ sqrt(E[dM²])
+    /// (Cauchy–Schwarz); with drift evidence it also lies in the drift
+    /// interval over that time (§3.4: α(u) with its uncertainty). As for the
+    /// inventory review rows these are the law's estimates, not pathwise
+    /// bounds. Without a usable law the whole Mark support applies.
+    fn expected_mark(&self, elapsed: Interval) -> Interval {
+        let support = self.cut.mark_support_ticks;
+        let estimate = (|| -> Result<Interval> {
+            let second = self.cut.mark_variation.for_review(elapsed)?;
+            if !(second.upper.is_finite() && second.upper >= 0.0) {
+                return Err("unbounded Official Mark second moment".into());
+            }
+            let mean = Interval::point(second.upper).sqrt()?.upper;
+            let mut change = Interval::new(-mean, mean)?;
+            if let Some(drift) = self.cut.mark_variation.drift_ticks_per_second {
+                let expected = drift.mul(elapsed)?;
+                if let Ok(narrowed) = change.clamp(expected.lower, expected.upper) {
+                    change = narrowed;
+                }
+            }
+            // The integer cut Mark is the Official Mark rounded down to a tick.
+            let mark = Interval::from_integer(i128::from(self.cut.touch.mark_ticks))
+                .hull(Interval::from_integer(i128::from(self.cut.touch.mark_ticks) + 1));
+            mark.add(change)?.clamp(support.lower, support.upper)
+        })();
+        estimate.unwrap_or(support)
+    }
+
+    /// Fill of `lots` relative to marking them at the Mark expected
+    /// `elapsed` after the cut, inside the model's Mark support:
+    /// side × lots × (E[M′] − p) less Maker fees.
+    fn fill_reward(&self, order: &KernelOrder, lots: i64, elapsed: Interval) -> Result<ValueVector> {
         let mut reward = ValueVector::zero();
         if lots == 0 {
             return Ok(reward);
         }
         let quantity = Interval::from_integer(i128::from(lots));
         let price = Interval::from_integer(i128::from(order.price_ticks));
-        let edge = self.cut.mark_support_ticks.sub(price)?.scale(f64::from(order.side))?;
+        let edge = self.expected_mark(elapsed).sub(price)?.scale(f64::from(order.side))?;
         let notional = quantity.mul(price)?.scale(self.cut.money_per_lot_tick)?;
         let slack = quantity.scale(self.fee_quantum)?.upper;
         reward.maker_notional = notional;
