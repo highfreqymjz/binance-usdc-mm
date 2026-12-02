@@ -793,7 +793,7 @@ pub(crate) fn inventory_reference_rows(
                 state.reference_action = Some(super::inventory::ReferenceQuote {
                     inventory_lots: lots, side, price_ticks, lots: quote_lots,
                     improvement_per_second: Interval::point(0.0),
-                    ranking_margin_per_second: None,
+                    ranking_margin_per_second: None, paired: None,
                 });
                 alternatives.push(state);
             }
