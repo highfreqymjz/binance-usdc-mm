@@ -32,11 +32,15 @@ pub struct ReviewLaw {
     pub seconds: f64,
     /// (successor state index, probability); probabilities sum to one.
     pub successors: Vec<(usize, f64)>,
+    /// Reward change per lot of origin inventory that the holding rate does
+    /// not carry: the scored path-risk cross term −λ 2u²E[∫Y_(s−) d[M]_s]
+    /// of the review's net fill Y (#576). Zero for an action without fills.
+    pub reward_per_lot: f64,
 }
 
 impl ReviewLaw {
     pub fn validate(&self, states: usize) -> Result<()> {
-        if !self.reward.is_finite() || !(self.seconds.is_finite() && self.seconds > 0.0) {
+        if !self.reward.is_finite() || !self.reward_per_lot.is_finite() || !(self.seconds.is_finite() && self.seconds > 0.0) {
             return Err("SMDP review law needs a finite reward and a positive duration".into());
         }
         let mut total = 0.0;

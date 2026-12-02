@@ -898,6 +898,7 @@ pub(super) fn command_inventory_state(
                         order_residual: None,
                         path_score: constraints.map(|weights| weights.score(&value)).transpose()?,
                         path_value: Some(std::sync::Arc::new(path)),
+                        risk_per_lot: None,
                     })
                 }).collect::<Result<Vec<_>>>()?;
             Ok(InventoryReviewRow {
@@ -1044,6 +1045,7 @@ pub(super) fn command_inventory_state(
                         probability, signed_fill_lots, signed_fill_prefix_lots: None, reward, path_score,
                         order_residual: None,
                         path_value: Some(std::sync::Arc::new(path)),
+                        risk_per_lot: None,
                     });
                 }
                 CommandEffect::SettledFill(fill) => {
@@ -1155,8 +1157,15 @@ pub(super) fn command_inventory_state(
             let nearest = if exposure.contains(0.0) { 0.0 }
                 else { exposure.lower.abs().min(exposure.upper.abs()) };
             let farthest = exposure.lower.abs().max(exposure.upper.abs());
+            let variation = input.mark_variation.for_review(elapsed)?;
             let running_risk = Interval::new(nearest, farthest)?.mul(Interval::new(nearest, farthest)?)?
-                .mul(input.mark_variation.for_review(elapsed)?)?.max(Interval::point(0.0));
+                .mul(variation)?.max(Interval::point(0.0));
+            // The same envelope from origin q: (u(q + Y))² integrated against
+            // d[M] is u²q²[M] + 2u²q∫Y d[M] + u²∫Y² d[M]. The q² part is the
+            // holding risk of waiting at q; the cross part is linear in q with
+            // coefficient 2u²E[∫Y_(s−) d[M]_s], Y the net fill prefix (#576).
+            let risk_per_lot = prefix.scale(2.0 * input.money_per_lot_tick * input.money_per_lot_tick)?
+                .mul(variation)?;
             let target_removed = match &effect {
                 CommandEffect::Applied => command.operation == super::model::CommandOperation::Cancel,
                 CommandEffect::Rejected => command.operation == super::model::CommandOperation::Post,
@@ -1182,6 +1191,7 @@ pub(super) fn command_inventory_state(
                 probability, signed_fill_lots: bounds,
                 signed_fill_prefix_lots: Some(fill_prefix),
                 reward, order_residual: Some(residual), path_score: None, path_value: None,
+                risk_per_lot: Some(risk_per_lot),
             })
         }).collect::<Result<Vec<_>>>()?;
         if let Some(data) = &mut forecast_data {

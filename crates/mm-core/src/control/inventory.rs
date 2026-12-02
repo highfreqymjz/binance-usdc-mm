@@ -290,6 +290,9 @@ struct InventoryScoredOutcome {
     score: Interval,
     fill_score: Option<usize>,
     path_score: Option<Interval>,
+    /// Scored reward per lot of origin inventory beyond the holding term:
+    /// minus the running-risk price times the outcome's `risk_per_lot`.
+    reward_per_lot: f64,
 }
 
 /// One public trade executes at one price on one resting side.
@@ -607,6 +610,12 @@ pub(crate) struct InventoryReviewOutcome {
     pub path_score: Option<Interval>,
     /// Whole-path wealth already includes every successor contribution.
     pub path_value: Option<Arc<InventoryReviewPath>>,
+    /// Running risk per lot of origin inventory beyond the holding term:
+    /// 2u²E[∫Y_(s−) d[M]_s] for the net fill Y of this outcome during the
+    /// review (#576). The same outcome posted from origin q carries q times
+    /// this much more running risk than from zero inventory.
+    #[serde(skip)]
+    pub risk_per_lot: Option<Interval>,
 }
 
 impl InventoryReviewOutcome {
@@ -676,7 +685,7 @@ impl InventoryState {
             probability: Interval::point(1.0), signed_fill_lots: (0, 0), reward,
             signed_fill_prefix_lots: Some((0, 0)),
             order_residual: None,
-            path_score: None, path_value: None,
+            path_score: None, path_value: None, risk_per_lot: None,
         }).collect();
         self.original_review = Some(Arc::new(InventoryOriginalReview {
             law: Arc::clone(law), reward_source_remaining: None, row_ends, outcomes,
@@ -698,6 +707,7 @@ impl InventoryState {
         let row_ends = (1..=row_scores.len()).collect();
         let outcomes = row_scores.iter().map(|&score| InventoryScoredOutcome {
             probability: Interval::point(1.0), signed_fill_lots: (0, 0), score, fill_score: None, path_score: None,
+            reward_per_lot: 0.0,
         }).collect();
         let review = InventoryReviewScores {
             weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
@@ -802,8 +812,13 @@ impl InventoryState {
                     let score = constraints.score(&outcome.value_at_review()?)?;
                     has_path_score |= outcome.probability.upper > 0.0 && outcome.path_score.is_some();
                     branches.push((outcome.probability, score));
+                    let reward_per_lot = match outcome.risk_per_lot {
+                        Some(risk) => -constraints.running_risk * point_of(risk),
+                        None => 0.0,
+                    };
                     outcomes.push(InventoryScoredOutcome {
                         probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score, path_score: outcome.path_score,
+                        reward_per_lot,
                     });
                 }
                 scores.push(if point_scan { Interval::point(0.0) } else { scratch.interval(branches.iter().copied())? });
@@ -1111,6 +1126,8 @@ pub struct InventoryBoundary {
 pub struct InventoryPolicy {
     states: Vec<InventoryState>,
     maximum_solver_work: usize,
+    /// Absolute value tolerance of the finite-horizon recursion.
+    time_value_tolerance: ValueVector,
     funding: Vec<InventoryFunding>,
 }
 
@@ -1506,6 +1523,7 @@ impl InventoryBoundary {
         let policy = InventoryPolicy {
             states,
             maximum_solver_work: self.maximum_solver_work,
+            time_value_tolerance: self.time_value_tolerance.clone(),
             funding,
         };
         policy.validate()?;
@@ -2054,7 +2072,7 @@ mod tests {
                     probability: Interval::new(lower, upper)?,
                     reward: ValueVector::zero(),
                     order_residual: None,
-                    path_score: None, path_value: None,
+                    path_score: None, path_value: None, risk_per_lot: None,
                 })
             }).collect::<Result<Vec<_>>>()?;
         for change in -1..=3 {
@@ -2173,7 +2191,9 @@ impl InventoryState {
                 if rate > 0.0 { add(lots, rate * seconds)?; }
             }
             if total == 0.0 { add(self.lots, 1.0)?; }
-            return Ok(super::smdp::ReviewLaw { reward: flow * seconds, seconds, successors: successors.into_iter().collect() });
+            return Ok(super::smdp::ReviewLaw {
+                reward: flow * seconds, seconds, successors: successors.into_iter().collect(), reward_per_lot: 0.0,
+            });
         };
         let law = &review.law;
         let row_mass: Vec<f64> = law.probabilities.iter().map(|&p| point_of(p).max(0.0)).collect();
@@ -2181,7 +2201,7 @@ impl InventoryState {
         if !(total_mass > 0.0) {
             return Err("Unknown: SMDP review law has no probability mass".into());
         }
-        let (mut seconds, mut reward) = (0.0, 0.0);
+        let (mut seconds, mut reward, mut reward_per_lot) = (0.0, 0.0, 0.0);
         let mut start = 0;
         for (row, &end) in review.row_ends.iter().enumerate() {
             let outcomes = &review.outcomes[start..end];
@@ -2202,6 +2222,7 @@ impl InventoryState {
                 let mass: f64 = masses.iter().sum();
                 if !(mass > 0.0) { return Err("Unknown: SMDP fill law has no probability mass".into()); }
                 let score = outcome.fill_score.map(|at| &review.fill_scores[at]);
+                reward_per_lot += row_probability * outcome.reward_per_lot;
                 for (quantity, probability) in (0..=maximum).zip(masses) {
                     if probability == 0.0 { continue; }
                     let probability = row_probability * probability / mass;
@@ -2228,6 +2249,7 @@ impl InventoryState {
                     None => point_of(outcome.score),
                 };
                 reward += probability * value;
+                reward_per_lot += probability * outcome.reward_per_lot;
                 add(self.lots + fill, probability)?;
             }
         }
@@ -2235,64 +2257,167 @@ impl InventoryState {
             return Err("Unknown: SMDP review has no positive expected duration".into());
         }
         let _ = origin;
-        Ok(super::smdp::ReviewLaw { reward, seconds, successors: successors.into_iter().collect() })
+        Ok(super::smdp::ReviewLaw { reward, seconds, successors: successors.into_iter().collect(), reward_per_lot })
     }
 }
 
 impl InventoryPolicy {
-    /// Publish H(q, t) = g t + b(q) (+ settled Funding) for t > 0, with the
-    /// authorized terminal disposal at t = 0: the average-reward value seen
-    /// from a review with t seconds of local horizon left.
-    fn smdp_values(&self, horizon: f64, solution: &super::smdp::Solution, work: &mut dyn SolverWork) -> Result<InventoryValues> {
-        if !horizon.is_finite() || horizon <= 0.0 || solution.bias.len() != self.states.len() {
-            return Err("invalid SMDP publication horizon".into());
+    /// Values of the fixed published policy on the finite calendar (#407):
+    /// a backward recursion from the authorized terminal disposal at t = 0,
+    /// with each Funding settlement paid at its own time on the inventory
+    /// held then, and review steps at the published point review laws.
+    ///
+    /// A review of mean length τ_i is a renewal whose next state follows
+    /// P_i·; on the calendar it moves at rates P_ij/τ_i and earns R_i/τ_i
+    /// per second. The recursion is the uniformized chain at the fastest
+    /// total jump rate, which is exact for those rates. Inside a segment
+    /// between nodes, once the per-step increments settle (their change
+    /// shrinking geometrically, so the rest of the segment cannot move the
+    /// values by more than the time-value tolerance), the remaining steps
+    /// are taken as one affine extension of those increments.
+    ///
+    /// Publishes the same nodes, points and bands as before: points hold the
+    /// scored value in `profit` (the disposal itself at t = 0), bands enclose
+    /// every recursion value inside each open segment. Also returns the
+    /// values at `now` seconds left, a node.
+    fn finite_horizon_values(
+        &self, horizon: f64, now: f64, laws: &[&super::smdp::ReviewLaw], constraints: &OperatingConstraints,
+        work: &mut dyn SolverWork,
+    ) -> Result<(InventoryValues, Vec<f64>)> {
+        let count = self.states.len();
+        if !horizon.is_finite() || horizon <= 0.0 || !(now > 0.0 && now <= horizon) || laws.len() != count {
+            return Err("invalid finite-horizon publication".into());
         }
+        if self.funding.iter().any(|cash| cash.cash_by_state.len() != count) {
+            return Err("Funding cash does not cover the inventory lattice".into());
+        }
+        let mut flows = Vec::with_capacity(count);
+        let mut jumps: Vec<Vec<(usize, f64)>> = Vec::with_capacity(count);
+        for (at, law) in laws.iter().enumerate() {
+            law.validate(count)?;
+            flows.push(law.reward / law.seconds);
+            jumps.push(law.successors.iter().filter(|&&(target, probability)| target != at && probability > 0.0)
+                .map(|&(target, probability)| (target, probability / law.seconds)).collect());
+        }
+        let fastest = jumps.iter().map(|row| row.iter().map(|(_, rate)| rate).sum::<f64>()).fold(0.0, f64::max);
+        let step = if fastest > 0.0 { 1.0 / fastest } else { horizon };
+        let entries = count.saturating_add(jumps.iter().map(Vec::len).sum::<usize>());
+        let tolerance = self.time_value_tolerance.profit.upper;
+        let tolerance = if tolerance.is_finite() && tolerance > 0.0 { tolerance } else { 0.0 };
         let mut nodes: Vec<f64> = self.funding.iter().map(|cash| cash.remaining_seconds)
-            .filter(|&time| 0.0 < time && time < horizon).collect();
-        nodes.push(horizon);
+            .filter(|&time| 0.0 < time && time < horizon).chain([now, horizon]).collect();
         nodes.sort_unstable_by(f64::total_cmp);
         nodes.dedup();
-        reserve_solver_items::<ValueVector>(work, self.states.len().saturating_mul(2 * nodes.len() + 2))?;
+        reserve_solver_items::<ValueVector>(work, count.saturating_mul(2 * nodes.len() + 2))?;
+        reserve_solver_items::<f64>(work, count.saturating_mul(6))?;
         let disposal: Vec<ValueVector> = self.states.iter().map(|state| state.disposal.clone()).collect();
-        let at = |time: f64| -> Result<Vec<ValueVector>> {
-            self.states.iter().enumerate().map(|(index, _)| {
-                let mut value = solution.gain * time + solution.bias[index];
-                for cash in &self.funding {
-                    if cash.remaining_seconds <= time {
-                        value += point_of(cash.cash_by_state[index]);
-                    }
-                }
+        let mut value = disposal.iter().map(|vector| constraints.score(vector).map(point_of)).collect::<Result<Vec<_>>>()?;
+        // Funding settled exactly at the end is paid on every path with time left.
+        for cash in self.funding.iter().filter(|cash| cash.remaining_seconds <= 0.0) {
+            for (value, &payment) in value.iter_mut().zip(&cash.cash_by_state) {
+                *value += point_of(payment);
+            }
+        }
+        let scored = |values: &[f64]| -> Vec<ValueVector> {
+            values.iter().map(|&value| {
                 let mut vector = ValueVector::zero();
                 vector.profit = Interval::point(value);
-                Ok(vector)
+                vector
             }).collect()
         };
         let mut points = vec![disposal];
         let mut bands = Vec::with_capacity(nodes.len());
-        let mut previous_time = 0.0;
-        for &time in &nodes {
-            charge(work, self.states.len())?;
-            let right = at(time)?;
-            // Between nodes the value is affine in t; the band at the
-            // terminal end also spans the disposal at t = 0.
-            let left = if previous_time == 0.0 { points[0].clone() } else { at(previous_time)? };
-            let inner = if previous_time == 0.0 { at(0.0)? } else { left.clone() };
-            let band = right.iter().zip(&left).zip(&inner)
-                .map(|((right, left), inner)| right.hull(left)?.hull(inner))
-                .collect::<Result<Vec<_>>>()?;
+        let mut now_values = None;
+        let mut next = vec![0.0; count];
+        let (mut time, mut steps) = (0.0, 0usize);
+        for &node in &nodes {
+            let (mut low, mut high) = (value.clone(), value.clone());
+            let mut increment: Option<Vec<f64>> = None;
+            let mut previous_change: Option<f64> = None;
+            while time < node {
+                let full = node - time > step;
+                let delta = if full { step } else { node - time };
+                work.charge(entries)?;
+                steps += 1;
+                for at in 0..count {
+                    let here = value[at];
+                    let moved: f64 = jumps[at].iter().map(|&(target, rate)| rate * (value[target] - here)).sum();
+                    next[at] = here + delta * (flows[at] + moved);
+                }
+                let mut change = None;
+                if full {
+                    let current: Vec<f64> = next.iter().zip(&value).map(|(after, before)| after - before).collect();
+                    if let Some(previous) = &increment {
+                        change = Some(current.iter().zip(previous).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max));
+                    }
+                    increment = Some(current);
+                } else {
+                    increment = None;
+                }
+                std::mem::swap(&mut value, &mut next);
+                time = if full { time + delta } else { node };
+                for at in 0..count {
+                    low[at] = low[at].min(value[at]);
+                    high[at] = high[at].max(value[at]);
+                }
+                let (Some(change), Some(increments)) = (change, &increment) else {
+                    previous_change = None;
+                    continue;
+                };
+                // Geometric settling with ratio ρ moves the rest of the
+                // segment by at most (steps left)·change·ρ/(1 − ρ).
+                let left = (node - time) / step;
+                let settled = if change == 0.0 {
+                    true
+                } else {
+                    previous_change.is_some_and(|previous| {
+                        let ratio = change / previous;
+                        ratio < 1.0 && left * change * ratio / (1.0 - ratio) <= tolerance
+                    })
+                };
+                previous_change = Some(change);
+                if settled && left > 0.0 {
+                    for (value, increment) in value.iter_mut().zip(increments) {
+                        *value += increment * left;
+                    }
+                    time = node;
+                    for at in 0..count {
+                        low[at] = low[at].min(value[at]);
+                        high[at] = high[at].max(value[at]);
+                    }
+                }
+            }
+            // The node itself is after any settlement there.
+            for cash in self.funding.iter().filter(|cash| cash.remaining_seconds == node) {
+                for (value, &payment) in value.iter_mut().zip(&cash.cash_by_state) {
+                    *value += point_of(payment);
+                }
+            }
+            let left_point = points.last().ok_or("finite-horizon publication lost its last node")?;
+            let right_point = scored(&value);
+            let band = (0..count).map(|at| {
+                let mut vector = ValueVector::zero();
+                vector.profit = Interval::new(low[at], high[at])?;
+                vector.hull(&left_point[at])?.hull(&right_point[at])
+            }).collect::<Result<Vec<_>>>()?;
             bands.push(band);
-            points.push(right);
-            previous_time = time;
+            points.push(right_point);
+            if node == now {
+                now_values = Some(value.clone());
+            }
         }
+        eprintln!("inventory SMDP finite horizon: {} nodes, step {step:.4}s, {steps} steps over {horizon:.0}s", nodes.len());
         nodes.insert(0, 0.0);
-        Ok(InventoryValues { horizon, lots: self.states.iter().map(|state| state.lots).collect(), nodes, points, bands })
+        let values = InventoryValues { horizon, lots: self.states.iter().map(|state| state.lots).collect(), nodes, points, bands };
+        Ok((values, now_values.ok_or("finite-horizon publication lacks the current node")?))
     }
 
     /// Reference policy improvement on the point review laws (#407 D):
     /// Howard iteration of the average-reward SMDP anchored at zero
     /// inventory. Every state may also exit to zero inventory at its
-    /// authorized terminal disposal, which keeps the policy unichain; the
-    /// published values follow the improved policy.
+    /// authorized terminal disposal, which keeps the policy unichain. The
+    /// published values are the finite-calendar evaluation of the policy
+    /// actually published: materialized quotes, Wait everywhere else.
     pub(crate) fn improve_reference_smdp<T>(
         mut self,
         horizon: f64,
@@ -2326,6 +2451,7 @@ impl InventoryPolicy {
                 reward: point_of(constraints.score(&state.disposal)?),
                 seconds: incumbent.seconds,
                 successors: vec![(anchor, 1.0)],
+                reward_per_lot: 0.0,
             };
             laws.push([incumbent, exit]);
         }
@@ -2366,12 +2492,16 @@ impl InventoryPolicy {
             }
         }
         let scan_ms = started.elapsed().as_millis();
+        // Lots of each state; the anchor is zero inventory.
+        let lots: Vec<f64> = self.states.iter().map(|state| state.lots as f64).collect();
         // Holding reward per second of waiting, relative to the anchor.
         let holding: Vec<f64> = laws.iter()
             .map(|[wait, _]| wait.reward / wait.seconds - laws[anchor][0].reward / laws[anchor][0].seconds)
             .collect();
         // R + P b − g τ of anchor quote k translated to state `at`; None when
-        // a fill would leave the lattice.
+        // a fill would leave the lattice. Translation adds the holding rate
+        // difference over the review and the path-risk cross term, linear in
+        // the state's inventory (#576).
         let translated_score = |k: usize, at: usize, solution: &super::smdp::Solution| -> Option<f64> {
             let law = &anchor_quotes[k].0;
             let mut expected = 0.0;
@@ -2380,7 +2510,8 @@ impl InventoryPolicy {
                 let target = (target + at).checked_sub(anchor).filter(|&target| target < count)?;
                 expected += probability * solution.bias[target];
             }
-            Some(law.reward + law.seconds * holding[at] + expected - solution.gain * law.seconds)
+            Some(law.reward + law.seconds * holding[at] + law.reward_per_lot * lots[at] + expected
+                - solution.gain * law.seconds)
         };
         let law_of = |at: usize, choice: usize| -> ReviewLaw {
             match choice {
@@ -2388,10 +2519,11 @@ impl InventoryPolicy {
                 k => {
                     let law = &anchor_quotes[k - 2].0;
                     ReviewLaw {
-                        reward: law.reward + law.seconds * holding[at],
+                        reward: law.reward + law.seconds * holding[at] + law.reward_per_lot * lots[at],
                         seconds: law.seconds,
                         successors: law.successors.iter().filter(|(_, p)| *p != 0.0)
                             .map(|&(target, p)| (target + at - anchor, p)).collect(),
+                        reward_per_lot: law.reward_per_lot,
                     }
                 }
             }
@@ -2515,6 +2647,7 @@ impl InventoryPolicy {
         let mut possibly_positive = vec![false; count];
         let mut replaced: Vec<Option<InventoryState>> = Vec::new();
         replaced.resize_with(count, || None);
+        let mut published_laws: Vec<Option<ReviewLaw>> = vec![None; count];
         let materialize_end = work.time_left().map(|left| std::time::Instant::now() + left / 2);
         let mut order: Vec<usize> = (0..count).filter(|&at| policy[at] >= 2).collect();
         order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
@@ -2527,8 +2660,6 @@ impl InventoryPolicy {
             let mut action = anchor_quotes[k].1.clone();
             action.lots = self.states[at].lots;
             action.disposal = self.states[at].disposal.clone();
-            let advantage = (translated_score(k, at, &solution).ok_or("SMDP quote left the lattice")?
-                - laws[at][0].score(&solution)) / anchor_quotes[k].0.seconds;
             let rows = scan(&self.states[at], Some(&action), 0, work);
             let mut complete = match rows {
                 Ok((mut rows, None)) if rows.len() == 1 => rows.pop().ok_or("selected reference reward is missing")?,
@@ -2546,20 +2677,78 @@ impl InventoryPolicy {
             if complete.lots != action.lots || complete.disposal != action.disposal {
                 return Err("materialized reference changes the selected transition".into());
             }
+            // The published action is valued by its own law at its own state.
+            let law = match complete.point_review_law(constraints, &index) {
+                Ok(law) => law,
+                Err(reason) => {
+                    failed += 1;
+                    first_failure.get_or_insert(reason);
+                    continue;
+                }
+            };
             complete.reference_action = action.reference_action;
             if let Some(quote) = &mut complete.reference_action {
                 quote.inventory_lots = complete.lots;
-                quote.improvement_per_second = Interval::point(advantage);
                 quote.ranking_margin_per_second = None;
             }
-            possibly_positive[at] = advantage > 0.0;
             materialized += 1;
+            published_laws[at] = Some(law);
             let waiting = std::mem::replace(&mut self.states[at], complete);
             replaced[at] = Some(waiting);
         }
         eprintln!("inventory SMDP materialized {materialized}/{chosen_quotes}, failed {failed} {first_failure:?}, {} ms",
             started.elapsed().as_millis());
-        let mut values = self.smdp_values(horizon, &solution, work)?;
+        // Re-evaluate the policy actually published (#485): materialized
+        // quotes, Wait where a chosen quote did not materialize, and exit
+        // where the improvement chose it as the average-reward closure.
+        {
+            let average: Vec<&ReviewLaw> = (0..count).map(|at| match &published_laws[at] {
+                Some(law) => law,
+                None if policy[at] == 1 => &laws[at][1],
+                None => &laws[at][0],
+            }).collect();
+            match super::smdp::evaluate(&average, anchor) {
+                Ok(published) => eprintln!("inventory SMDP published policy: gain {:.6}/s (improved {:.6}/s) residual {:.3e}",
+                    published.gain, solution.gain, published.residual),
+                Err(reason) => eprintln!("inventory SMDP published policy has no average-reward evaluation: {reason}"),
+            }
+        }
+        // Finite-calendar values of the published policy. The frozen policy
+        // executes no exit, so every state without a quote waits through to
+        // its terminal disposal. A quote whose advantage over waiting at the
+        // current clock is not positive under these values goes back to
+        // Wait, and the published policy is evaluated again.
+        let now = remaining.upper;
+        let advantage_of = |law: &ReviewLaw, at: usize, values: &[f64]| -> f64 {
+            let moved: f64 = law.successors.iter().map(|&(target, probability)| probability * (values[target] - values[at])).sum();
+            (law.reward + moved) / law.seconds
+        };
+        let mut values = loop {
+            let published: Vec<&ReviewLaw> = (0..count)
+                .map(|at| published_laws[at].as_ref().unwrap_or(&laws[at][0])).collect();
+            let (values, at_now) = self.finite_horizon_values(horizon, now, &published, constraints, work)?;
+            let mut reverted = 0usize;
+            for at in 0..count {
+                let Some(law) = &published_laws[at] else { continue };
+                let advantage = advantage_of(law, at, &at_now) - advantage_of(&laws[at][0], at, &at_now);
+                if advantage > 0.0 {
+                    if let Some(quote) = &mut self.states[at].reference_action {
+                        quote.improvement_per_second = Interval::point(advantage);
+                    }
+                    possibly_positive[at] = true;
+                    continue;
+                }
+                let waiting = replaced[at].take().ok_or("reverted quote lost its waiting state")?;
+                self.states[at] = waiting;
+                published_laws[at] = None;
+                possibly_positive[at] = false;
+                reverted += 1;
+            }
+            if reverted == 0 {
+                break values;
+            }
+            eprintln!("inventory SMDP: {reverted} quotes without a positive finite-horizon advantage wait instead");
+        };
         let (model_error, provisional) = model_error_for_policy(&self, &values, &replaced, work)?;
         let model_error = model_error.hull(&ValueVector::zero())?;
         if model_error != ValueVector::zero() {
