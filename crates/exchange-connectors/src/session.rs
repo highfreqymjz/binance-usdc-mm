@@ -493,7 +493,16 @@ impl Session {
                 Some(worker) => worker,
                 None => worker.insert(DecisionWorker::start()?),
             };
+            // A result that finished while no review was due can wait here
+            // past the market freshness of its cut; it can no longer bind,
+            // so drop it and value the current cut instead.
+            let maximum_age_ns = engine.state().model.as_ref()
+                .map_or(u64::MAX, |model| model.support.maximum_market_age_ns);
             match worker.poll()? {
+                Some((evaluated_ns, _, _)) if now_ns.saturating_sub(evaluated_ns) > maximum_age_ns => {
+                    worker.submit(engine.shared_state(), now_ns)?;
+                    None
+                }
                 Some(finished) => Some(finished),
                 None => {
                     if !worker.busy {
