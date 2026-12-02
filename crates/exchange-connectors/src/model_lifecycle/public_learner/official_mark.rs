@@ -392,15 +392,29 @@ pub(in crate::model_lifecycle) struct Learning {
 /// aggressor −s, so these are the trade-conditioned price moves a fill
 /// shares (the design's E[ΔM | fill] term, from public evidence).
 #[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(in crate::model_lifecycle) struct TradeMarkouts {
-    /// (trade receive ns, aggressor index, Mark atoms before the trade,
-    /// next horizon index).
-    pending: std::collections::VecDeque<(u64, usize, i64, usize)>,
+    /// Trades between two Official Mark receipts share the Mark before them:
+    /// one entry per receipt interval (bounded by the Mark rate over the
+    /// longest horizon), timed at its last trade so every trade in it has
+    /// run at least the horizon. Open markouts are transient: a restart
+    /// starts a new covered run.
+    #[serde(skip)]
+    pending: std::collections::VecDeque<PendingMarkout>,
+    #[serde(skip)]
     last_mark: Option<(u64, i64, u64, Option<u32>)>,
     /// [aggressor sell, aggressor buy][horizon] = (n, Σ ticks, Σ ticks²).
     sums: [[[f64; 3]; mm_core::learning::MARKOUT_HORIZONS_S.len()]; 2],
     dropped: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PendingMarkout {
+    mark_ns: u64,
+    last_trade_ns: u64,
+    before: i64,
+    /// Trades by aggressor index.
+    count: [f64; 2],
+    next: usize,
 }
 
 impl TradeMarkouts {
@@ -414,11 +428,19 @@ impl TradeMarkouts {
         if receive_ns.checked_sub(mark_ns).is_none_or(|age| age > maximum_age_ns) {
             return;
         }
+        let side = usize::from(aggressor > 0);
+        if let Some(open) = self.pending.back_mut() && open.mark_ns == mark_ns {
+            open.count[side] += 1.0;
+            open.last_trade_ns = open.last_trade_ns.max(receive_ns);
+            return;
+        }
         if self.pending.len() >= mm_core::learning::MAX_PENDING_MARKOUTS {
             self.dropped = self.dropped.saturating_add(1);
             return;
         }
-        self.pending.push_back((receive_ns, usize::from(aggressor > 0), price, 0));
+        let mut count = [0.0; 2];
+        count[side] = 1.0;
+        self.pending.push_back(PendingMarkout { mark_ns, last_trade_ns: receive_ns, before: price, count, next: 0 });
     }
 
     fn observe_mark(&mut self, receive_ns: u64, price: i64, epoch: u64, connection: Option<u32>, tick: i64) {
@@ -427,21 +449,23 @@ impl TradeMarkouts {
         }
         self.last_mark = Some((receive_ns, price, epoch, connection));
         let horizons = mm_core::learning::MARKOUT_HORIZONS_S;
-        let mut kept = std::collections::VecDeque::with_capacity(self.pending.len());
-        while let Some((trade_ns, side, before, mut next)) = self.pending.pop_front() {
-            while next < horizons.len() && receive_ns >= trade_ns.saturating_add(horizons[next] * 1_000_000_000) {
-                let change = (i128::from(price) - i128::from(before)) as f64 / tick as f64;
-                let sum = &mut self.sums[side][next];
-                sum[0] += 1.0;
-                sum[1] += change;
-                sum[2] += change * change;
-                next += 1;
-            }
-            if next < horizons.len() {
-                kept.push_back((trade_ns, side, before, next));
+        for entry in self.pending.iter_mut() {
+            while entry.next < horizons.len()
+                && receive_ns >= entry.last_trade_ns.saturating_add(horizons[entry.next] * 1_000_000_000)
+            {
+                let change = (i128::from(price) - i128::from(entry.before)) as f64 / tick as f64;
+                for side in 0..2 {
+                    let n = entry.count[side];
+                    if n == 0.0 { continue }
+                    let sum = &mut self.sums[side][entry.next];
+                    sum[0] += n;
+                    sum[1] += n * change;
+                    sum[2] += n * change * change;
+                }
+                entry.next += 1;
             }
         }
-        self.pending = kept;
+        self.pending.retain(|entry| entry.next < horizons.len());
     }
 
     fn finite(&self) -> bool {
