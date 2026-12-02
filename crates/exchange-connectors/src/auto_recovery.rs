@@ -263,7 +263,7 @@ pub enum Progress {
     Recovered,
     AccountChanged,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Stage {
     /// Together: the instrument rules (when due), and on Binance the
     /// account permission and modes, the symbol's margin type and, with a
@@ -288,6 +288,9 @@ pub struct Recovery {
     policy: Policy,
     stage: Stage,
     started_ns: u64,
+    /// When the cycle was first stepped in each stage (diagnostics of a
+    /// cycle that runs past its bound).
+    stage_trace: Vec<(Stage, u64)>,
     end_ms: u64,
     account_config: Option<Response>,
     account_before: Option<Response>,
@@ -420,6 +423,7 @@ impl Recovery {
             pager_slots: vec![],
             funding_pager: None,
             adjusted_funding_interval_ms: None,
+            stage_trace: vec![],
         })
     }
     /// This cycle uses still-valid canonical exchangeInfo evidence. The
@@ -483,6 +487,11 @@ impl Recovery {
         io: &mut impl Io,
     ) -> Result<Progress> {
         let now = io.now_ns()?;
+        if self.stage_trace.last().is_none_or(|(stage, _)| {
+            std::mem::discriminant(stage) != std::mem::discriminant(&self.stage)
+        }) {
+            self.stage_trace.push((self.stage, now));
+        }
         if now < self.started_ns
             || now - self.started_ns
                 > self
@@ -491,6 +500,11 @@ impl Recovery {
                     .checked_mul(1_000_000)
                     .ok_or("recovery deadline overflow")?
         {
+            let trace: Vec<String> = self.stage_trace.iter()
+                .map(|(stage, at)| format!("{stage:?}@{}ms", at.saturating_sub(self.started_ns) / 1_000_000))
+                .collect();
+            eprintln!("recovery cycle past its bound at {} ms: {}",
+                now.saturating_sub(self.started_ns) / 1_000_000, trace.join(" "));
             return Err("recovery cycle exceeded declared time bound".into());
         }
         let binding = &session.binding.clone();
