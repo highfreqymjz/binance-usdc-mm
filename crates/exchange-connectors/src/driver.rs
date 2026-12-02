@@ -185,6 +185,11 @@ impl Driver {
         {
             return Err("invalid driver lease/write bounds".into());
         }
+        // The event thread renews the lease every third of its term; a live
+        // decision on that thread may spend at most that long.
+        mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.store(
+            config.lease_ms.saturating_mul(1_000_000) / 3, std::sync::atomic::Ordering::Relaxed,
+        );
         let Link {
             client,
             credentials,
