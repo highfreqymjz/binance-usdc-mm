@@ -3486,14 +3486,14 @@ impl InventoryPolicy {
         };
         let bands = self.segment_band(sparse, values, &next, duration, work)?;
         // A band is accepted when its excess over the endpoint hull is within
-        // the economic tolerance or within the endpoints' own enclosure
+        // the economic tolerance or within the wider endpoint's own enclosure
         // width, whichever is larger: the endpoint values already carry that
         // model uncertainty, so a finer time grid cannot make the published
         // enclosure materially tighter. Bands stay rigorous enclosures.
         let within = |band: &ValueVector, left: &ValueVector, right: &ValueVector| -> Result<bool> {
             let endpoints = left.hull(right)?;
             let fits = |range: Interval, exact: Interval, tolerance: Interval, a: Interval, b: Interval| {
-                let allowed = tolerance.upper.max(a.width().min(b.width()));
+                let allowed = tolerance.upper.max(a.width().max(b.width()));
                 exact.lower - range.lower <= allowed && range.upper - exact.upper <= allowed
             };
             let tolerance = &self.time_value_tolerance;
