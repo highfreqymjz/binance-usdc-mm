@@ -2389,9 +2389,9 @@ impl InventoryPolicy {
     /// are taken as one affine extension of those increments.
     ///
     /// Publishes the same nodes, points and bands as before: points hold the
-    /// scored value in `profit` (the disposal itself at t = 0), bands enclose
-    /// every recursion value inside each open segment. Also returns the
-    /// values at `now` seconds left, a node.
+    /// scored value V(q, t) in `profit` (the disposal itself at t = 0), bands
+    /// enclose every recursion value inside each open segment. Also returns
+    /// the values at `now` seconds left, a node.
     fn finite_horizon_values(
         &self, horizon: f64, now: f64, laws: &[&super::smdp::ReviewLaw], constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
@@ -2416,11 +2416,17 @@ impl InventoryPolicy {
         let entries = count.saturating_add(jumps.iter().map(Vec::len).sum::<usize>());
         let tolerance = self.time_value_tolerance.profit.upper;
         let tolerance = if tolerance.is_finite() && tolerance > 0.0 { tolerance } else { 0.0 };
-        let mut nodes: Vec<f64> = self.funding.iter().map(|cash| cash.remaining_seconds)
-            .filter(|&time| 0.0 < time && time < horizon).chain([now, horizon]).collect();
-        nodes.sort_unstable_by(f64::total_cmp);
-        nodes.dedup();
-        reserve_solver_items::<ValueVector>(work, count.saturating_mul(2 * nodes.len() + 2))?;
+        // Nodes: Funding times, the current clock, one longest review before
+        // it (so V(q', now − τ) of every published review lies in one
+        // segment), and the horizon. Each segment also gets a node where its
+        // increments settle: past it the values are affine in t, so linear
+        // interpolation between published points is exact there.
+        let longest = laws.iter().map(|law| law.seconds).fold(0.0, f64::max);
+        let mut targets: Vec<f64> = self.funding.iter().map(|cash| cash.remaining_seconds)
+            .chain([now, now - longest, horizon]).filter(|&time| 0.0 < time && time <= horizon).collect();
+        targets.sort_unstable_by(f64::total_cmp);
+        targets.dedup();
+        reserve_solver_items::<ValueVector>(work, count.saturating_mul(4 * targets.len() + 2))?;
         reserve_solver_items::<f64>(work, count.saturating_mul(6))?;
         let disposal: Vec<ValueVector> = self.states.iter().map(|state| state.disposal.clone()).collect();
         let mut value = disposal.iter().map(|vector| constraints.score(vector).map(point_of)).collect::<Result<Vec<_>>>()?;
@@ -2430,19 +2436,37 @@ impl InventoryPolicy {
                 *value += point_of(payment);
             }
         }
-        let scored = |values: &[f64]| -> Vec<ValueVector> {
+        fn scored(values: &[f64]) -> Vec<ValueVector> {
             values.iter().map(|&value| {
                 let mut vector = ValueVector::zero();
                 vector.profit = Interval::point(value);
                 vector
             }).collect()
-        };
+        }
+        // Close the band since the last published node and publish `value`.
+        fn publish(
+            time: f64, value: &[f64], low: &[f64], high: &[f64],
+            nodes: &mut Vec<f64>, points: &mut Vec<Vec<ValueVector>>, bands: &mut Vec<Vec<ValueVector>>,
+        ) -> Result<()> {
+            let left_point = points.last().ok_or("finite-horizon publication lost its last node")?;
+            let right_point = scored(value);
+            let band = (0..value.len()).map(|at| {
+                let mut vector = ValueVector::zero();
+                vector.profit = Interval::new(low[at], high[at])?;
+                vector.hull(&left_point[at])?.hull(&right_point[at])
+            }).collect::<Result<Vec<_>>>()?;
+            bands.push(band);
+            points.push(right_point);
+            nodes.push(time);
+            Ok(())
+        }
+        let mut nodes = vec![0.0];
         let mut points = vec![disposal];
-        let mut bands = Vec::with_capacity(nodes.len());
+        let mut bands = Vec::with_capacity(2 * targets.len());
         let mut now_values = None;
         let mut next = vec![0.0; count];
         let (mut time, mut steps) = (0.0, 0usize);
-        for &node in &nodes {
+        for &node in &targets {
             let (mut low, mut high) = (value.clone(), value.clone());
             let mut increment: Option<Vec<f64>> = None;
             let mut previous_change: Option<f64> = None;
@@ -2489,13 +2513,15 @@ impl InventoryPolicy {
                 };
                 previous_change = Some(change);
                 if settled && left > 0.0 {
+                    publish(time, &value, &low, &high, &mut nodes, &mut points, &mut bands)?;
                     for (value, increment) in value.iter_mut().zip(increments) {
                         *value += increment * left;
                     }
                     time = node;
+                    // Affine in t: the endpoints enclose the open segment.
                     for at in 0..count {
-                        low[at] = low[at].min(value[at]);
-                        high[at] = high[at].max(value[at]);
+                        low[at] = value[at].min(points[points.len() - 1][at].profit.lower);
+                        high[at] = value[at].max(points[points.len() - 1][at].profit.upper);
                     }
                 }
             }
@@ -2505,21 +2531,12 @@ impl InventoryPolicy {
                     *value += point_of(payment);
                 }
             }
-            let left_point = points.last().ok_or("finite-horizon publication lost its last node")?;
-            let right_point = scored(&value);
-            let band = (0..count).map(|at| {
-                let mut vector = ValueVector::zero();
-                vector.profit = Interval::new(low[at], high[at])?;
-                vector.hull(&left_point[at])?.hull(&right_point[at])
-            }).collect::<Result<Vec<_>>>()?;
-            bands.push(band);
-            points.push(right_point);
+            publish(node, &value, &low, &high, &mut nodes, &mut points, &mut bands)?;
             if node == now {
                 now_values = Some(value.clone());
             }
         }
         eprintln!("inventory SMDP finite horizon: {} nodes, step {step:.4}s, {steps} steps over {horizon:.0}s", nodes.len());
-        nodes.insert(0, 0.0);
         let values = InventoryValues { horizon, lots: self.states.iter().map(|state| state.lots).collect(), nodes, points, bands };
         Ok((values, now_values.ok_or("finite-horizon publication lacks the current node")?))
     }
