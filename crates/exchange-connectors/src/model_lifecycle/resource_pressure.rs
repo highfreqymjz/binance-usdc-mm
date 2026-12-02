@@ -167,8 +167,7 @@ fn elapsed_ms() -> u64 {
 fn observe_resources(counters: &mut BTreeMap<PathBuf, u64>) {
     let observed_ms = elapsed_ms();
     let total = RESERVED_TOTAL.load(SeqCst);
-    let (cgroup_pressured, cgroup) = cgroup_pressure(counters);
-    let pressured = cgroup_pressured | hypervisor_throttled();
+    let (pressured, cgroup) = cgroup_pressure(counters);
     let host = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|text| {
@@ -234,22 +233,6 @@ fn cgroup_pressure(counters: &mut BTreeMap<PathBuf, u64>) -> (bool, Option<u64>)
     // the current hierarchy, independent of the number of migrations.
     counters.retain(|path, _| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent)));
     (pressured, headroom)
-}
-
-/// CPU throttling one level up: the hypervisor withheld CPU from this
-/// virtual machine (`steal` in /proc/stat) since the adjacent observation, as
-/// a burstable host does once its CPU credit is spent. Deferring routine
-/// refinement then lets the host earn credit back for the event thread and
-/// the live decision.
-#[cfg(target_os = "linux")]
-fn hypervisor_throttled() -> bool {
-    static LAST_STEAL: AtomicU64 = AtomicU64::new(u64::MAX);
-    let Some(steal) = std::fs::read_to_string("/proc/stat").ok().and_then(|text| {
-        let line = text.lines().find(|line| line.starts_with("cpu "))?;
-        line.split_whitespace().nth(8)?.parse::<u64>().ok()
-    }) else { return false };
-    let previous = LAST_STEAL.swap(steal, SeqCst);
-    previous != u64::MAX && steal > previous
 }
 
 #[cfg(target_os = "linux")]
