@@ -388,36 +388,45 @@ fn confirmation_latency_law(
     samples: &[VecDeque<(Option<f64>, bool)>; 3],
 ) -> Result<mm_core::control::model::ConfirmationLatencyLaw> {
     use mm_core::control::model::{ConfirmationLatencyLaw, ConfirmationLatencyPoint};
+    // The empirical CDF over `total` attempts of the answered times, at
+    // about 1/e order statistics, with the DKW band and the point CDF.
+    let cdf_points = |answered: &mut Vec<f64>, total: usize| -> Result<Vec<ConfirmationLatencyPoint>> {
+        if total == 0 || answered.is_empty() {
+            return Ok(Vec::new());
+        }
+        answered.sort_by(f64::total_cmp);
+        let n = Interval::from_integer(total as i128);
+        let band = touch_log_threshold(total as u64)?.div_positive(n.scale(2.0)?)?.sqrt()?.upper;
+        let levels = (1.0 / band).ceil().min(answered.len() as f64).max(1.0) as usize;
+        let mut points: Vec<ConfirmationLatencyPoint> = Vec::with_capacity(levels);
+        for level in 1..=levels {
+            let rank = (level * answered.len()).div_ceil(levels);
+            let seconds = answered[rank - 1];
+            if points.last().is_some_and(|point| point.seconds >= seconds) {
+                continue;
+            }
+            let at_or_below = answered.partition_point(|sample| *sample <= seconds);
+            let cdf = Interval::from_integer(at_or_below as i128).div_positive(n)?;
+            let confirmed = cdf.add(Interval::new(-band, band)?)?.probability()?;
+            let point = (at_or_below as f64 / total as f64).clamp(confirmed.lower, confirmed.upper);
+            points.push(ConfirmationLatencyPoint { seconds, confirmed, point: Some(point) });
+        }
+        Ok(points)
+    };
+    let timed = |seconds: &Option<f64>| seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
     let mut law = ConfirmationLatencyLaw::default();
     let amends = &samples[2];
     let terminated = amends.iter().filter(|(_, terminated)| *terminated).count();
     law.amend_termination = Some(binomial_fraction(terminated as u64, amends.len() as u64)?);
+    if !amends.is_empty() {
+        let mut answered: Vec<f64> = amends.iter().filter(|(_, terminated)| *terminated)
+            .filter_map(|(seconds, _)| timed(seconds)).collect();
+        law.amend_terminated = Some(cdf_points(&mut answered, amends.len())?);
+    }
     for (operation, observations) in samples.iter().enumerate() {
-        let total = observations.len();
-        let mut confirmed: Vec<f64> = observations.iter().filter_map(|(seconds, _)| *seconds)
-            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0).collect();
-        if total == 0 || confirmed.is_empty() {
-            continue;
-        }
-        confirmed.sort_by(f64::total_cmp);
-        let n = Interval::from_integer(total as i128);
-        let band = touch_log_threshold(total as u64)?.div_positive(n.scale(2.0)?)?.sqrt()?.upper;
-        let levels = (1.0 / band).ceil().min(confirmed.len() as f64).max(1.0) as usize;
-        let mut points: Vec<ConfirmationLatencyPoint> = Vec::with_capacity(levels);
-        for level in 1..=levels {
-            let rank = (level * confirmed.len()).div_ceil(levels);
-            let seconds = confirmed[rank - 1];
-            if points.last().is_some_and(|point| point.seconds >= seconds) {
-                continue;
-            }
-            let at_or_below = confirmed.partition_point(|sample| *sample <= seconds);
-            let cdf = Interval::from_integer(at_or_below as i128).div_positive(n)?;
-            points.push(ConfirmationLatencyPoint {
-                seconds,
-                confirmed: cdf.add(Interval::new(-band, band)?)?.probability()?,
-            });
-        }
-        law.operations[operation] = points;
+        let mut confirmed: Vec<f64> = observations.iter().filter(|(_, terminated)| !*terminated)
+            .filter_map(|(seconds, _)| timed(seconds)).collect();
+        law.operations[operation] = cdf_points(&mut confirmed, observations.len())?;
     }
     law.validate()?;
     Ok(law)
@@ -478,9 +487,11 @@ struct ExecutionStatistics {
     timed_cancel_confirmations: VecDeque<f64>,
     timed_amend_confirmations: VecDeque<f64>,
     /// Post, Cancel, Amend decision commands in attempt order: the seconds
-    /// from the decision cut to the received confirmation of an accepted
-    /// command, None for one rejected, abandoned, terminated or untimed;
-    /// and whether the venue terminated the order instead (amend_cancelled).
+    /// from the decision cut to the received answer of a confirmed command
+    /// (accepted, or an amendment the venue terminated), None for one
+    /// rejected, abandoned or untimed; and whether the venue terminated the
+    /// order instead (amend_cancelled). Samples from before termination times
+    /// were kept hold None for a termination: it counts as unanswered.
     #[serde(default)]
     decision_confirmations: [VecDeque<(Option<f64>, bool)>; 3],
     confirmations_without_acquisition_time: u64,
@@ -730,8 +741,7 @@ impl ExecutionStatistics {
                     {
                         let terminated = status == "Confirmed"
                             && record["receipt"]["outcome"].as_str() == Some("amend_cancelled");
-                        let accepted = status == "Confirmed" && !terminated;
-                        let seconds = accepted.then(|| record["confirmation_receive_ns"].as_u64()
+                        let seconds = (status == "Confirmed").then(|| record["confirmation_receive_ns"].as_u64()
                             .and_then(|received| received.checked_sub(decided))
                             .map(|elapsed| elapsed as f64 / 1e9)).flatten();
                         let samples = &mut self.decision_confirmations[operation];
@@ -2327,6 +2337,9 @@ fn local_mark_risk(
             uncovered_review_ticks_squared: None,
             drift_ticks_per_second: drift,
             fill_markout_ticks: fill_markout,
+            drift_point_ticks_per_second: drift.and(official_mark.drift_point())
+                .filter(|point| drift.is_some_and(|drift| drift.lower <= *point && *point <= drift.upper)),
+            fill_markout_point_ticks: fill_markout.and(official_mark.trade_markouts().conditional_point()),
         },
     })
 }

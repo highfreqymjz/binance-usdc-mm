@@ -596,6 +596,11 @@ pub struct ConfirmationLatencyPoint {
     pub seconds: f64,
     /// Enclosure of P(accepted and confirmed within `seconds`).
     pub confirmed: Interval,
+    /// The empirical CDF itself at `seconds`: the share of all attempts of
+    /// the operation answered within it (#407 K2 point command law). None in
+    /// a law learned before the point was retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<f64>,
 }
 
 /// Empirical distribution of the time from a decision cut to the received
@@ -617,6 +622,13 @@ pub struct ConfirmationLatencyLaw {
     /// probability that it has happened by a given time from above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amend_termination: Option<Interval>,
+    /// Time from the decision cut to the received answer of the amendments
+    /// the venue terminated instead of amending: the empirical CDF over all
+    /// attempted decision amendments, built like `operations`. A termination
+    /// without its answer time counts as not answered. None in a law learned
+    /// before termination times were retained (#407 K2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amend_terminated: Option<Vec<ConfirmationLatencyPoint>>,
 }
 
 impl ConfirmationLatencyLaw {
@@ -641,6 +653,38 @@ impl ConfirmationLatencyLaw {
         }
     }
 
+    /// The point CDF of `points` at `seconds`: the empirical CDF at the
+    /// latest retained order statistic at or before it, zero before the
+    /// first. The Learner keeps only statistics resolved by its uniform band,
+    /// so this is the empirical law on that grid. None when the operation has
+    /// no retained evidence or a retained point lacks its CDF value.
+    fn point_cdf(points: &[ConfirmationLatencyPoint], seconds: f64) -> Option<f64> {
+        if points.is_empty() || !(seconds.is_finite() && seconds >= 0.0) {
+            return None;
+        }
+        let before = points.partition_point(|point| point.seconds <= seconds);
+        match before.checked_sub(1) {
+            Some(index) => points[index].point,
+            None => points.iter().all(|point| point.point.is_some()).then_some(0.0),
+        }
+    }
+
+    /// Point P(accepted and confirmed within `seconds` of the cut) (#407 K2).
+    pub fn confirmed_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
+        Self::point_cdf(&self.operations[Self::index(operation)], seconds)
+    }
+
+    /// Point P(the venue terminated an amendment and answered within
+    /// `seconds` of the cut) (#407 K2). An empty retained law means no
+    /// amendment was terminated: the CDF is zero everywhere.
+    pub fn terminated_point(&self, seconds: f64) -> Option<f64> {
+        let points = self.amend_terminated.as_ref()?;
+        if points.is_empty() {
+            return (seconds.is_finite() && seconds >= 0.0).then_some(0.0);
+        }
+        Self::point_cdf(points, seconds)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if let Some(share) = self.amend_termination {
             share.validate()?;
@@ -648,18 +692,20 @@ impl ConfirmationLatencyLaw {
                 return Err("amend termination share outside the unit interval".into());
             }
         }
-        for points in &self.operations {
+        for points in self.operations.iter().chain(self.amend_terminated.as_ref()) {
             for point in points {
                 point.confirmed.validate()?;
                 if !point.seconds.is_finite() || point.seconds < 0.0
                     || point.confirmed.lower < 0.0 || point.confirmed.upper > 1.0
+                    || point.point.is_some_and(|cdf| !(point.confirmed.lower..=point.confirmed.upper).contains(&cdf))
                 {
                     return Err("confirmation latency point outside its support".into());
                 }
             }
             if points.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds
                 || pair[0].confirmed.lower > pair[1].confirmed.lower
-                || pair[0].confirmed.upper > pair[1].confirmed.upper)
+                || pair[0].confirmed.upper > pair[1].confirmed.upper
+                || pair[0].point.zip(pair[1].point).is_some_and(|(left, right)| left > right))
             {
                 return Err("confirmation latency law is unsorted or not monotone".into());
             }

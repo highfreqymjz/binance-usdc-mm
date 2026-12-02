@@ -475,6 +475,19 @@ impl TradeMarkouts {
     /// Mean Official Mark change (ticks) after trades of `aggressor` at each
     /// horizon, with the interval mean ± s/√n/√(1 − confidence) (Chebyshev
     /// on the sample mean, treating trades as independent draws).
+    /// The sample means behind `conditional`, when it exists.
+    pub(in crate::model_lifecycle) fn conditional_point(&self) -> Option<[[f64; 4]; 2]> {
+        let mut out = [[0.0; 4]; 2];
+        for side in 0..2 {
+            for horizon in 0..mm_core::learning::MARKOUT_HORIZONS_S.len() {
+                let [n, sum, _] = self.sums[side][horizon];
+                if n < 2.0 { return None }
+                out[side][horizon] = sum / n;
+            }
+        }
+        Some(out)
+    }
+
     pub(in crate::model_lifecycle) fn conditional(&self, confidence: f64) -> Option<[[Interval; 4]; 2]> {
         if !(confidence > 0.0 && confidence < 1.0) { return None }
         let mut out = [[Interval::point(0.0); 4]; 2];
@@ -534,6 +547,12 @@ impl Learning {
     /// Chebyshev interval of the ratio estimator at `confidence`: treating
     /// increments as martingale differences, Var(ΣdM) ≤ ΣdM², so
     /// |ΣdM/Σdt − μ| ≤ √(ΣdM²)/Σdt/√(1 − confidence) with that probability.
+    /// The sample drift, the center of `drift_per_second`.
+    pub(in crate::model_lifecycle) fn drift_point(&self) -> Option<f64> {
+        let [seconds, change, _] = self.drift_sample;
+        (seconds > 0.0).then(|| change / seconds).filter(|drift| drift.is_finite())
+    }
+
     pub(in crate::model_lifecycle) fn drift_per_second(&self, confidence: f64) -> Option<Interval> {
         let [seconds, change, squared] = self.drift_sample;
         if !(seconds > 0.0 && squared >= 0.0 && confidence > 0.0 && confidence < 1.0) {
