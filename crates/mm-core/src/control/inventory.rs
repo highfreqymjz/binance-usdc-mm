@@ -1080,6 +1080,7 @@ impl InventoryState {
             (mixture_capacity, std::mem::size_of::<(Interval, Interval)>()),
         ])?;
         let mut scratch = MixtureScratch::default();
+        let point_scan = POINT_SCAN.with(std::cell::Cell::get);
         let rate = if let Some(constraints) = constraints {
             constraints.validate()?;
             let fill_score_count = rows.iter().filter(|row| row.fill_reward.is_some()).count();
@@ -1118,8 +1119,18 @@ impl InventoryState {
                         probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score, path_score: outcome.path_score,
                     });
                 }
-                scores.push(scratch.interval(branches.iter().copied())?);
+                scores.push(if point_scan { Interval::point(0.0) } else { scratch.interval(branches.iter().copied())? });
                 row_ends.push(outcomes.len());
+            }
+            if point_scan {
+                return Ok(Self { lots, jumps: Vec::new(), rate: InventoryRate::Scalar {
+                    value: Interval::point(0.0),
+                    review: InventoryReviewScores {
+                        weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
+                        law: Arc::clone(law), row_scores: scores, row_ends, outcomes, has_path_score, fill_scores,
+                        fill_tails: rows.iter().map(|row| row.fill_tails.clone()).collect(),
+                    },
+                }, disposal, reference_action: None, original_review: None });
             }
             let separate = scratch.interval(law.probabilities.iter().copied().zip(scores.iter().copied()))?.mul(reviews_per_second)?;
             let joint_rows = law.probabilities.iter().copied().zip(scores.iter().copied()).zip(&law.timing)
@@ -4234,6 +4245,14 @@ fn point_of(value: Interval) -> f64 {
     value.midpoint()
 }
 
+thread_local! {
+    /// Set while the SMDP scan streams candidates: a candidate then keeps
+    /// only its review law, outcomes and fill tails for its point law. The
+    /// interval flow and jump-rate mixtures are built only when a selected
+    /// action is materialized.
+    static POINT_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl InventoryState {
     /// The point review law of this action (#407 D): the expected review
     /// reward, the expected review duration and the successor law, from the
@@ -4445,7 +4464,10 @@ impl InventoryPolicy {
                 if start > 0 && state_end.is_some_and(|end| std::time::Instant::now() >= end) {
                     break;
                 }
-                let (choices, next) = scan(&self.states[at], None, start, work)?;
+                POINT_SCAN.with(|flag| flag.set(true));
+                let scanned_chunk = scan(&self.states[at], None, start, work);
+                POINT_SCAN.with(|flag| flag.set(false));
+                let (choices, next) = scanned_chunk?;
                 if next.is_some_and(|next| next <= start) {
                     return Err("inventory surface scan did not advance".into());
                 }
@@ -4499,7 +4521,7 @@ impl InventoryPolicy {
                     return Err("selected reference could not materialize on its source cut".into());
                 }
                 let mut complete = rows.pop().ok_or("selected reference reward is missing")?;
-                if complete.lots != action.lots || complete.jumps != action.jumps || complete.disposal != action.disposal {
+                if complete.lots != action.lots || complete.disposal != action.disposal {
                     return Err("materialized reference changes the selected transition".into());
                 }
                 complete.reference_action = action.reference_action;
