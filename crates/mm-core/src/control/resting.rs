@@ -262,6 +262,9 @@ pub(super) struct RestingValuation<'a, 'm> {
     /// Cancel confirmation-time points: the age grid and the post-deadline step.
     cancel_grid: Vec<f64>,
     cache: HashMap<(StateKey, Vec<u64>), ValueVector>,
+    /// Propagations the caller still owes in this valuation: each takes an
+    /// equal share of the time left, so later ones are not starved.
+    solves_left: usize,
 }
 
 impl<'a, 'm> RestingValuation<'a, 'm> {
@@ -290,8 +293,13 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         Ok(Self {
             cut, values, contract, levels, operating_seconds,
             fee_quantum: 10_f64.powi(-i32::from(fee_rounding_scale)).next_up(),
-            tolerance, grid, cancel_grid, cache: HashMap::new(),
+            tolerance, grid, cancel_grid, cache: HashMap::new(), solves_left: 1,
         })
+    }
+
+    /// Announce how many propagations this valuation will run.
+    pub(super) fn plan_solves(&mut self, count: usize) {
+        self.solves_left = count.max(1);
     }
 
     /// The successor of a cut-level review row, before applying its fills:
@@ -589,7 +597,9 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         // Expansion also stops once the stopped values still owed, at their
         // measured cost so far, would not finish within the time left.
         let solve_started = std::time::Instant::now();
-        let left = work.time_left();
+        let share = self.solves_left.max(1);
+        self.solves_left = share.saturating_sub(1).max(1);
+        let left = work.time_left().map(|left| left / u32::try_from(share).unwrap_or(u32::MAX));
         let expansion_deadline = left.map(|left| solve_started + left / 2);
         let solve_deadline = left.map(|left| solve_started + left);
         let mut stopped = (std::time::Duration::ZERO, 0u32);
@@ -620,6 +630,12 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                         self.stopped_value(&state, work)?
                     });
                     continue;
+                }
+                if stopped.1 == 0 && !state.orders.is_empty() {
+                    // Measure one stopped value before the frontier grows.
+                    let measured = std::time::Instant::now();
+                    self.stopped_value(&state, work)?;
+                    stopped = (measured.elapsed(), 1);
                 }
                 let expand_started = std::time::Instant::now();
                 let expanded = match self.expand(&state, reach, work)? {
