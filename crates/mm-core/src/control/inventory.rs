@@ -4421,9 +4421,13 @@ impl InventoryPolicy {
             }
             laws.push(actions);
         }
+        let incumbents_ms = started.elapsed().as_millis();
         // Scan quotes from the anchor outward within a quarter of the time
         // left; states not reached keep waiting or exit.
+        let time_left_ms = work.time_left().map(|left| left.as_millis());
         let deadline = work.time_left().map(|left| std::time::Instant::now() + left / 4);
+        let mut first_state_ms = None;
+        let mut first_state_choices = 0usize;
         let mut order: Vec<usize> = (0..count).collect();
         order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
         let (mut scanned, mut refused) = (0usize, 0usize);
@@ -4440,10 +4444,14 @@ impl InventoryPolicy {
                     return Err("inventory surface scan did not advance".into());
                 }
                 offset = next;
+                if scanned == 1 && offset.is_none() {
+                    first_state_ms = Some(started.elapsed().as_millis() - incumbents_ms);
+                }
                 for choice in choices {
                     if choice.lots != self.states[at].lots || choice.disposal != self.states[at].disposal {
                         return Err("reference action changes inventory or terminal disposal contract".into());
                     }
+                    if scanned == 1 { first_state_choices += 1; }
                     match choice.point_review_law(constraints, &index) {
                         Ok(law) => {
                             laws[at].push(law);
@@ -4458,6 +4466,7 @@ impl InventoryPolicy {
             }
         }
         let scan_ms = started.elapsed().as_millis();
+        eprintln!("inventory SMDP timing: incumbents {incumbents_ms} ms, time left {time_left_ms:?} ms, first state {first_state_ms:?} ms with {first_state_choices} choices");
         let initial = (0..count).map(|at| usize::from(at != anchor)).collect();
         let (policy, solution) = improve(&laws, initial, anchor, count)?;
         let quote_offset = |at: usize| if at == anchor { 1 } else { 2 };
