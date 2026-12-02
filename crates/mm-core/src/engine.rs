@@ -2791,7 +2791,7 @@ impl State {
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
         eprintln!("inventory reference: waiting baselines done at {} ms", started.elapsed().as_millis());
-        let (policy, values, possibly_positive, proof) = policy.improve_reference(
+        let (policy, values, possibly_positive, proof) = policy.improve_reference_smdp(
             continuation.maximum_remaining_seconds, remaining, constraints, &mut work,
             |policy, provisional, waiting_rows, work| {
                 if !provisional_renewal {
