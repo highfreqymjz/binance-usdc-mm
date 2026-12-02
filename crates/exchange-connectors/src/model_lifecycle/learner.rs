@@ -2838,8 +2838,15 @@ impl ControlSolver {
         };
         let initialize_market = |market: &mut MarketLaw, state: &State, through: &Watermark| -> Result<()> {
             market.memory_initialization = reconstruct_market_memory(state, market, through)?;
+            // The reconstruction is exact from the first retained trade; the
+            // stationary residual covers only history omitted before it, so
+            // it applies there and decays over the replayed span.
+            let residual_ns = market.memory_initialization.as_ref()
+                .and_then(|initial| initial.last_recovery_ns)
+                .unwrap_or(state.clock_ns)
+                .max(market.time_origin_ns);
             market.memory_initialization_bound = Some(stationary_memory_bound(
-                market, through, public.statistical_confidence, state.clock_ns.max(market.time_origin_ns),
+                market, through, public.statistical_confidence, residual_ns,
             )?);
             Ok(())
         };
