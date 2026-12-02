@@ -3395,7 +3395,11 @@ impl InventoryPolicy {
             let value = ValueVector::conditional_mixture_with(
                 public_values.iter().map(|(probability, value)| (*probability, value)), &mut scratch,
             )?;
-            let delta = value.sub(&current)?;
+            // The provisional values are enclosures: the one-step image only
+            // needs them widened by how far it leaves them. Subtracting the
+            // two enclosures would count their common widths twice and feed
+            // them back into the next solve's values.
+            let delta = value.escape(&current)?;
             if delta.profit.width() > 1e3 {
                 static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
