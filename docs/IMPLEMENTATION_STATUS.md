@@ -2,7 +2,7 @@
 
 ## 当前唯一工作（接班入口）
 
-负责人 Claude/belugaming 按 [#485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485) 统筹。在现有授权下完成普通 Maker 经济控制、真实订单反馈与净财富核账。源代码核对切面为 [1606e222 / #572](https://github.com/highfreqymjz/binance-usdc-mm/commit/1606e22264aa52e2b5fac7e0efb9b56731c5ab56)。最新现场部署身份须另由实际 release、配置和 WAL 切面确认。
+负责人 Claude/belugaming 按 [#485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485) 统筹。在现有授权下完成普通 Maker 经济控制、真实订单反馈与净财富核账。源代码核对切面为 [53756459 / #574](https://github.com/highfreqymjz/binance-usdc-mm/commit/5375645980c801cbdc4e43155efbe08a2a767b26)。最新现场部署身份须另由实际 release、配置和 WAL 切面确认。
 
 | 事项 | 有来源的进展 | 尚缺的证据 |
 |---|---|---|
@@ -21,6 +21,8 @@
 - [带宽测量](https://github.com/highfreqymjz/binance-usdc-mm/blob/7b1416335b0f5a312893c9750872c88eb99fd48b/crates/mm-core/src/control/smdp.rs#L164) 在去掉锚行、锚列前遍历全部边，exit→锚的长跳仍扩大存储。先在实际约化矩阵上测带宽、再核验真宽跳、条件性和 P99。633 个状态、锚在中心、仅余对角且各非锚行都有直达锚的转移时，现行带状存储按 632×633 分配，而约化阵只有 632 个对角元。该数是数组元素计数，未测主机时延。
 
 #571 增加分段计时。[#572](https://github.com/highfreqymjz/binance-usdc-mm/pull/572) 改为从近盘口开始，按剩余库存状态分配扫描时间。参考策略只比较预算内实际生成的候选；报告覆盖时区分进入扫描的库存状态和该状态已完成的报价页。[动作排序反例](MATHEMATICAL_ACCEPTANCE.md#569-至-572-的动作排序反例)给出概率中点、退出余仓和有限期限三种情形下可复算的符号翻转。
+
+#573 精简参考候选扫描的区间混合，#574 为锚点记录奖励、持时和离锚质量。此切面仍可定位到[由区间生成点律](https://github.com/highfreqymjz/binance-usdc-mm/blob/5375645980c801cbdc4e43155efbe08a2a767b26/crates/mm-core/src/control/inventory.rs#L4286)、[选 exit 后跳过报价物化](https://github.com/highfreqymjz/binance-usdc-mm/blob/5375645980c801cbdc4e43155efbe08a2a767b26/crates/mm-core/src/control/inventory.rs#L4529)及 [Live 的中心值排序](https://github.com/highfreqymjz/binance-usdc-mm/blob/5375645980c801cbdc4e43155efbe08a2a767b26/crates/mm-core/src/control/select.rs#L1332)。数学验收已补入[从条件核到实际选择的核对](MATHEMATICAL_ACCEPTANCE.md#从经济核到实际选择)。下一条可验证交付是在同一切面让参考求值、发布和 Live 赢家都能回溯到其条件核、期间现金与后继价值；部署和实际动作效果为 NotVerified。
 
 下一步按 [#407](https://github.com/highfreqymjz/binance-usdc-mm/issues/407) 和 [#409](https://github.com/highfreqymjz/binance-usdc-mm/issues/409) 接通共享点复核律、库存与工作订单续值及候选评分。在 [#408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408) 绑定实际发布与证据窗。识别期的订单、单次安装和合成数值速度各自保留原证据范围。
 
