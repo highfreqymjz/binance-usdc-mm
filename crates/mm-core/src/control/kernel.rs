@@ -349,6 +349,18 @@ impl InventoryReview {
         work.reserve(0)?;
         let mut kernel = InventoryReviewKernel::new(input, work)?;
         let mut rows = kernel.review_rows(input, deadline_seconds.lower, work)?;
+        // The Official Mark law bounds each row's second moment E[dM^2];
+        // |E[dM]| <= sqrt(E[dM^2]) (Cauchy-Schwarz) bounds the row's expected
+        // Mark change inside the valuation domain. Like the second moment it
+        // is the law's estimate, not a pathwise bound.
+        for row in rows.iter_mut() {
+            let second = input.mark_variation.for_review(row.time_support_seconds)?;
+            if second.upper.is_finite() && second.upper >= 0.0 {
+                let mean = Interval::point(second.upper).sqrt()?.upper;
+                row.mark_change_ticks = row.mark_change_ticks.clamp(-mean, mean)
+                    .unwrap_or(Interval::new(-mean, mean)?);
+            }
+        }
         if deadline_seconds.lower != deadline_seconds.upper {
             work.charge(rows.len())?;
             // Over a fixed market law, an arrival bucket gains mass as the
