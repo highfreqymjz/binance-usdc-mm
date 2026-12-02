@@ -1203,6 +1203,7 @@ pub(crate) fn optimize_live_quotes(
             // alternating sides, with the smallest size first: a bounded
             // search then covers the quotes most likely to trade.
             let posts_complete = duplicate || {
+                let generation_started = std::time::Instant::now();
                 let mut posts = Vec::new();
                 let complete = visit_posts(inputs, model, occupied, &mut work, &mut |candidate: Candidate, _: &mut dyn SolverWork| -> Result<()> {
                     posts.push(candidate);
@@ -1215,10 +1216,35 @@ pub(crate) fn optimize_live_quotes(
                     }
                     _ => (i64::MAX, i64::MAX, 0),
                 };
-                posts.sort_by_key(distance);
-                for candidate in posts {
-                    consider(candidate, &mut work)?;
+                // Order small keys, not the candidates themselves.
+                let mut order = posts.iter().enumerate()
+                    .map(|(index, candidate)| (distance(candidate), index)).collect::<Vec<_>>();
+                order.sort_unstable();
+                let mut posts = posts.into_iter().map(Some).collect::<Vec<_>>();
+                let generated_ms = generation_started.elapsed().as_millis();
+                let mut timings = Vec::new();
+                let total = order.len();
+                let mut outcome = Ok(());
+                for (_, index) in order {
+                    if let Some(candidate) = posts[index].take() {
+                        let label = candidate.label.clone();
+                        let candidate_started = std::time::Instant::now();
+                        outcome = consider(candidate, &mut work);
+                        if timings.len() < 4 {
+                            timings.push((label, candidate_started.elapsed().as_millis()));
+                        }
+                        if outcome.is_err() { break; }
+                    }
                 }
+                {
+                    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if inputs.now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 30_000_000_000 {
+                        LAST.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!("live search: setup {} ms, {total} posts generated in {generated_ms} ms, first {:?}",
+                            generation_started.duration_since(started).as_millis(), timings);
+                    }
+                }
+                outcome?;
                 complete
             }
                 .into_iter().all(|complete| complete);
