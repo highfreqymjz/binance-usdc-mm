@@ -31,12 +31,19 @@ pub struct ResourceLimitedWork {
     remaining: usize,
     deadline: std::time::Instant,
     check: fn(usize) -> Result<()>,
+    /// Charges since the clock was last read: reading it on every unit of
+    /// work cost more than the work itself in the live search.
+    unclocked: u32,
 }
+
+/// Work charges between deadline reads; each charge is at most a few
+/// arithmetic operations, so the overshoot is microseconds.
+const CHARGES_PER_CLOCK: u32 = 64;
 
 impl ResourceLimitedWork {
     pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
-        Ok(Self { remaining: maximum, deadline, check })
+        Ok(Self { remaining: maximum, deadline, check, unclocked: 0 })
     }
 
     pub(super) fn limit_duration(&mut self, started: std::time::Instant, duration: std::time::Duration) -> Result<()> {
@@ -59,7 +66,14 @@ impl SolverWork for ResourceLimitedWork {
     }
     fn remaining(&self) -> usize { self.remaining }
     fn constrain(&mut self, maximum: usize) { self.remaining = self.remaining.min(maximum); }
-    fn charge(&mut self, amount: usize) -> Result<()> { self.check_time()?; self.remaining.charge(amount) }
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        self.unclocked += 1;
+        if self.unclocked >= CHARGES_PER_CLOCK {
+            self.unclocked = 0;
+            self.check_time()?;
+        }
+        self.remaining.charge(amount)
+    }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
         self.check_time()?;
         (self.check)(additional_bytes)

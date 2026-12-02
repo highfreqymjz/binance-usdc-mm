@@ -489,17 +489,47 @@ pub(crate) fn quote_candidates_with_work(
     Ok((candidates, complete))
 }
 
-/// Stream executable Post geometries into the caller’s work budget.
+/// One executable Post price with its legal quantity range.
+struct PostRow {
+    side: i8,
+    price: i64,
+    price_atoms: i64,
+    minimum: i64,
+    max_lots: i64,
+    certified: bool,
+}
+
+impl PostRow {
+    fn legal(&self, inputs: &ControlInputs<'_>, lots: i64) -> Result<bool> {
+        let atoms = lots.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
+        Ok(inputs.contract.limits.check(self.price_atoms, atoms, false).is_ok())
+    }
+
+    fn visit_lots(
+        &self, inputs: &ControlInputs<'_>, lots: i64, work: &mut dyn SolverWork,
+        visit: &mut dyn FnMut(Candidate, &mut dyn SolverWork) -> Result<()>,
+    ) -> Result<()> {
+        if lots < self.minimum || lots > self.max_lots { return Ok(()); }
+        work.charge(1)?;
+        if self.certified || self.legal(inputs, lots)? {
+            reserve_live_candidate_storage(work, 1)?;
+            visit(post_candidate(self.side, self.price, lots, inputs.next_order_id, inputs.next_command_id), work)?;
+        }
+        Ok(())
+    }
+}
+
+/// Executable Post prices with depth coverage, in tick order per side.
 /// Coverage is indexed by side > 0 and is returned only after a complete scan.
-fn visit_posts(
+fn post_rows(
     inputs: &ControlInputs<'_>, model: &Model, occupied: [bool; 2],
     work: &mut dyn SolverWork,
-    mut visit: impl FnMut(Candidate, &mut dyn SolverWork) -> Result<()>,
-) -> Result<[bool; 2]> {
+) -> Result<(Vec<PostRow>, [bool; 2])> {
     // Index by side > 0, matching the working-order side table.
     let mut complete_by_side = [true; 2];
+    let mut rows = Vec::new();
     if !inputs.contract.capabilities.post_only || inputs.request_headroom == 0 {
-        return Ok(complete_by_side);
+        return Ok((rows, complete_by_side));
     }
     for (side, capacity) in [(1i8, inputs.bid_lots), (-1i8, inputs.ask_lots)] {
         let index = usize::from(side > 0);
@@ -539,30 +569,70 @@ fn visit_posts(
             let price_atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
             let minimum = inputs.contract.minimum_post_lots(price_atoms)?;
             if max_lots < minimum { continue; }
-            let legal = |lots: i64| -> Result<bool> {
-                let atoms = lots.checked_mul(inputs.lot_atoms).ok_or("quote quantity overflow")?;
-                Ok(inputs.contract.limits.check(price_atoms, atoms, false).is_ok())
-            };
+            let mut row = PostRow { side, price, price_atoms, minimum, max_lots, certified: false };
             if super::execution::covered_depth_lots(inputs.book, side, price_atoms, inputs.lot_atoms).is_none() {
-                *complete &= !legal(max_lots)?;
+                *complete &= !row.legal(inputs, max_lots)?;
                 continue;
             }
             // The public same-price FIFO law values every legal quantity. At
             // fixed price, quantity and minimum notional are interval
             // constraints on exchange lots: both endpoints certify the range.
-            let certified = legal(minimum)? && legal(max_lots)?
+            row.certified = row.legal(inputs, minimum)? && row.legal(inputs, max_lots)?
                 && inputs.lot_atoms == inputs.contract.limits.units.lot;
-            for lots in minimum..=max_lots {
-                work.charge(1)?;
-                if certified || legal(lots)? {
-                    reserve_live_candidate_storage(work, 1)?;
-                    let candidate = post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id);
-                    visit(candidate, work)?;
-                }
-            }
+            reserve_solver_items::<PostRow>(work, 1)?;
+            rows.push(row);
         }
     }
-    Ok(complete_by_side)
+    Ok((rows, complete_by_side))
+}
+
+/// Stream executable Post geometries into the caller’s work budget.
+/// Coverage is indexed by side > 0 and is returned only after a complete scan.
+fn visit_posts(
+    inputs: &ControlInputs<'_>, model: &Model, occupied: [bool; 2],
+    work: &mut dyn SolverWork,
+    mut visit: impl FnMut(Candidate, &mut dyn SolverWork) -> Result<()>,
+) -> Result<[bool; 2]> {
+    let (rows, complete) = post_rows(inputs, model, occupied, work)?;
+    for row in &rows {
+        for lots in row.minimum..=row.max_lots {
+            row.visit_lots(inputs, lots, work, &mut visit)?;
+        }
+    }
+    Ok(complete)
+}
+
+/// Stream Posts nearest the touch first: by ticks away from the own-side
+/// touch, then smallest size, alternating sides. Only the price rows are
+/// materialized, so a bounded search pays only for the quotes it values.
+fn visit_posts_nearest(
+    inputs: &ControlInputs<'_>, model: &Model, occupied: [bool; 2],
+    work: &mut dyn SolverWork,
+    visit: &mut dyn FnMut(Candidate, &mut dyn SolverWork) -> Result<()>,
+) -> Result<[bool; 2]> {
+    let (mut rows, complete) = post_rows(inputs, model, occupied, work)?;
+    let away = |row: &PostRow| (if row.side > 0 {
+        inputs.touch.bid_ticks - row.price
+    } else {
+        row.price - inputs.touch.ask_ticks
+    }).max(0);
+    rows.sort_unstable_by_key(|row| (away(row), row.side));
+    let mut start = 0;
+    while start < rows.len() {
+        let distance = away(&rows[start]);
+        let end = rows[start..].iter().position(|row| away(row) != distance)
+            .map_or(rows.len(), |offset| start + offset);
+        let group = &rows[start..end];
+        let lowest = group.iter().map(|row| row.minimum).min().unwrap_or(0);
+        let highest = group.iter().map(|row| row.max_lots).max().unwrap_or(-1);
+        for lots in lowest..=highest {
+            for row in group {
+                row.visit_lots(inputs, lots, work, visit)?;
+            }
+        }
+        start = end;
+    }
+    Ok(complete)
 }
 
 /// Admit the quantity search before allocating its plans. The bound includes
@@ -1204,48 +1274,28 @@ pub(crate) fn optimize_live_quotes(
             // search then covers the quotes most likely to trade.
             let posts_complete = duplicate || {
                 let generation_started = std::time::Instant::now();
-                let mut posts = Vec::new();
-                let complete = visit_posts(inputs, model, occupied, &mut work, &mut |candidate: Candidate, _: &mut dyn SolverWork| -> Result<()> {
-                    posts.push(candidate);
-                    Ok(())
-                })?;
-                let distance = |candidate: &Candidate| match candidate.kind {
-                    CandidateKind::Post { side, price_ticks, lots } => {
-                        let away = if side > 0 { inputs.touch.bid_ticks - price_ticks } else { price_ticks - inputs.touch.ask_ticks };
-                        (away.max(0), lots, side)
-                    }
-                    _ => (i64::MAX, i64::MAX, 0),
-                };
-                // Order small keys, not the candidates themselves.
-                let mut order = posts.iter().enumerate()
-                    .map(|(index, candidate)| (distance(candidate), index)).collect::<Vec<_>>();
-                order.sort_unstable();
-                let mut posts = posts.into_iter().map(Some).collect::<Vec<_>>();
-                let generated_ms = generation_started.elapsed().as_millis();
                 let mut timings = Vec::new();
-                let total = order.len();
-                let mut outcome = Ok(());
-                for (_, index) in order {
-                    if let Some(candidate) = posts[index].take() {
-                        let label = candidate.label.clone();
-                        let candidate_started = std::time::Instant::now();
-                        outcome = consider(candidate, &mut work);
-                        if timings.len() < 4 {
-                            timings.push((label, candidate_started.elapsed().as_millis()));
-                        }
-                        if outcome.is_err() { break; }
+                let mut total = 0usize;
+                let complete = visit_posts_nearest(inputs, model, occupied, &mut work, &mut |candidate: Candidate, work: &mut dyn SolverWork| -> Result<()> {
+                    total += 1;
+                    let label = (timings.len() < 4).then(|| candidate.label.clone());
+                    let candidate_started = std::time::Instant::now();
+                    let outcome = consider(candidate, work);
+                    if let Some(label) = label {
+                        timings.push((label, candidate_started.elapsed().as_millis()));
                     }
-                }
+                    outcome
+                });
                 {
                     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     if inputs.now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 30_000_000_000 {
                         LAST.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
-                        eprintln!("live search: setup {} ms, {total} posts generated in {generated_ms} ms, first {:?}",
-                            generation_started.duration_since(started).as_millis(), timings);
+                        eprintln!("live search: setup {} ms, {total} posts valued in {} ms, first {:?}",
+                            generation_started.duration_since(started).as_millis(),
+                            generation_started.elapsed().as_millis(), timings);
                     }
                 }
-                outcome?;
-                complete
+                complete?
             }
                 .into_iter().all(|complete| complete);
             let amendments_complete = visit_amends(inputs, model, duplicate, &mut work, |kind, action, work| {

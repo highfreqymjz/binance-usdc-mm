@@ -4385,21 +4385,31 @@ impl State {
                 )
             }).transpose()?
         };
-        if (!deferred && record.sequence != self.sequence)
-            || evaluated_ns > now_ns
-            || record.decision.model_sha256 != model.sha256()?
-            || record.review_ns <= now_ns
-            || record.review_ns != record.decision.review_ns.min(model.expires_ns)
-            || record.execution_signature != execution_signature
-            || (!deferred && record.economic_observation.as_ref().is_some_and(|expected| {
-                economic_observation.as_ref() != Some(expected)
-            }))
-        {
-            return Err("decision does not bind the current cut".into());
+        let unbound = if !deferred && record.sequence != self.sequence {
+            Some("sequence")
+        } else if evaluated_ns > now_ns {
+            Some("evaluation time")
+        } else if record.decision.model_sha256 != model.sha256()? {
+            Some("model")
+        } else if record.review_ns <= now_ns {
+            Some("review elapsed")
+        } else if record.review_ns != record.decision.review_ns.min(model.expires_ns) {
+            Some("review")
+        } else if record.execution_signature != execution_signature {
+            Some("execution signature")
+        } else if !deferred && record.economic_observation.as_ref().is_some_and(|expected| {
+            economic_observation.as_ref() != Some(expected)
+        }) {
+            Some("economic observation")
+        } else {
+            None
+        };
+        if let Some(part) = unbound {
+            return Err(format!("decision does not bind the current cut: {part}").into());
         }
         let control = self.economic_control(now_ns)?;
         if record.decision.basis_sha256 != control.sha256()? || record.review_ns > control.active_valid_until_ns() {
-            return Err("decision does not bind the current cut".into());
+            return Err("decision does not bind the current cut: control".into());
         }
         if record.decision.continuation_replacement_error_per_second.is_some_and(|bound| {
             !bound.is_finite() || bound < 0.0
