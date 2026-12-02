@@ -1390,12 +1390,12 @@ impl Journal {
     }
     /// Durable append: returns only after this record and every record
     /// appended before it (deferred ones included) are written and fsynced.
-    pub fn append<T: Serialize>(&mut self, event: &T) -> Result<u64> {
+    pub fn append<T: Serialize + 'static>(&mut self, event: &T) -> Result<u64> {
         self.append_class(event, Class::Routine)
     }
     /// Budget refusals are decided before any byte is written and do not
     /// poison the writer.
-    pub fn append_class<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+    pub fn append_class<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
         let sequence = self.stage(event, class)?;
         self.commit()?;
         Ok(sequence)
@@ -1404,7 +1404,7 @@ impl Journal {
     /// the next durable append or `commit`, or here once a `GroupCommit`
     /// bound is reached. It must not be the last record before an external
     /// effect: whoever sends after it commits first.
-    pub fn append_deferred<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+    pub fn append_deferred<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
         let sequence = self.stage(event, class)?;
         if self.commit_due() {
             self.commit()?;
@@ -1414,7 +1414,7 @@ impl Journal {
     /// Queue the audit of a cancellation against an already durable order.
     /// Rotation is deferred to the next ordinary append so it cannot wait
     /// on storage before this cancellation's socket permit.
-    pub(crate) fn stage_cancel_audit<T: Serialize>(&mut self, event: &T) -> Result<u64> {
+    pub(crate) fn stage_cancel_audit<T: Serialize + 'static>(&mut self, event: &T) -> Result<u64> {
         self.stage_record(event, Class::Safety, false)
     }
     pub fn set_group_commit(&mut self, group: GroupCommit) -> Result<()> {
@@ -1471,7 +1471,7 @@ impl Journal {
 
     /// Stage an order attempt, then move its ordered byte prefix to the
     /// durability worker. The caller may stage later facts while it runs.
-    pub(crate) fn append_async<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+    pub(crate) fn append_async<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
         // A per-turn flush of deferred records may still run: wait for it.
         self.finish_flush(true)?;
         let sequence = self.stage(event, class)?;
@@ -1567,13 +1567,22 @@ impl Journal {
         Ok(())
     }
 
-    fn stage<T: Serialize>(&mut self, event: &T, class: Class) -> Result<u64> {
+    fn stage<T: Serialize + 'static>(&mut self, event: &T, class: Class) -> Result<u64> {
         self.stage_record(event, class, true)
     }
 
-    fn stage_record<T: Serialize>(&mut self, event: &T, class: Class, allow_rotation: bool) -> Result<u64> {
-        let payload = serde_json::to_value(event).map_err(err)?;
-        let bytes = encode(self.next, self.hash, &payload)?;
+    fn stage_record<T: Serialize + 'static>(&mut self, event: &T, class: Class, allow_rotation: bool) -> Result<u64> {
+        // The record is the JSON value of the event. A payload that already
+        // is one (the Core's wire form) is encoded as it is, not copied.
+        let converted;
+        let payload = match (event as &dyn std::any::Any).downcast_ref::<serde_json::Value>() {
+            Some(value) => value,
+            None => {
+                converted = serde_json::to_value(event).map_err(err)?;
+                &converted
+            }
+        };
+        let bytes = encode(self.next, self.hash, payload)?;
         let hash = Sha256::digest(&bytes).into();
         self.stage_frame(&bytes, hash, class, allow_rotation)
     }

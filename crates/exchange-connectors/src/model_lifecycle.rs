@@ -587,7 +587,7 @@ impl Lifecycle {
                     }
                     let control = if let Some(snapshot) = published_snapshot {
                         let sha = snapshot_sha256.clone().ok_or("published snapshot lacks an identity")?;
-                        Some((snapshot.clone(), sha))
+                        Some((mm_core::control::snapshot::ControlSnapshot::clone(snapshot), sha))
                     } else if &current == model_sha256 && let Some(snapshot) = installed_control {
                         Some((snapshot.clone(), snapshot.sha256()?))
                     } else {
@@ -684,7 +684,7 @@ impl Lifecycle {
                 return Ok(());
             }
             let install_started = std::time::Instant::now();
-            let installed = engine.install_control(snapshot.clone(), now_ns);
+            let installed = engine.install_control(Arc::clone(snapshot), now_ns);
             eprintln!("control install: {} ms ({})", install_started.elapsed().as_millis(),
                 installed.as_ref().map_or_else(|reason| format!("refused: {reason}"), |_| "ok".into()));
             match installed {
