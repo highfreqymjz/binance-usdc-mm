@@ -40,6 +40,13 @@ pub struct MarkVariation {
     /// expected change is bounded by its second moment alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_ticks_per_second: Option<Interval>,
+    /// Expected Official Mark change (ticks) after a public aggressive trade,
+    /// [aggressor sell, aggressor buy][markout horizon of
+    /// `learning::MARKOUT_HORIZONS_S`], with its sampling interval. A resting
+    /// order of side s fills on trades of aggressor −s: this is the
+    /// fill-conditioned price move of that fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_markout_ticks: Option<[[Interval; 4]; 2]>,
 }
 
 /// Qualification of the Mark variation law over all relevant review
@@ -76,6 +83,7 @@ impl MarkVariation {
         uncovered_mass: Interval { lower: 0.0, upper: 0.0 },
         uncovered_review_ticks_squared: None,
         drift_ticks_per_second: None,
+        fill_markout_ticks: None,
     };
 
     pub fn validate(self) -> Result<()> {
@@ -100,6 +108,11 @@ impl MarkVariation {
         if let Some(drift) = self.drift_ticks_per_second {
             drift.validate()?;
         }
+        if let Some(markouts) = self.fill_markout_ticks {
+            for markout in markouts.iter().flatten() {
+                markout.validate()?;
+            }
+        }
         if self.uncovered_mass.probability()? != self.uncovered_mass {
             return Err("Official Mark uncovered probability is outside [0, 1]".into());
         }
@@ -117,6 +130,17 @@ impl MarkVariation {
             return Err("negative Official Mark second moment bound".into());
         }
         Ok(())
+    }
+
+    /// The expected Mark change from a fill of a resting order of `side`
+    /// to its marking `elapsed` seconds later: the trade markout at the
+    /// shortest horizon covering `elapsed` (the longest one beyond it).
+    pub(crate) fn fill_markout(self, side: i8, elapsed: Interval) -> Option<Interval> {
+        let markouts = self.fill_markout_ticks?;
+        let horizons = crate::learning::MARKOUT_HORIZONS_S;
+        let index = horizons.iter().position(|&seconds| seconds as f64 >= elapsed.upper)
+            .unwrap_or(horizons.len() - 1);
+        Some(markouts[usize::from(side < 0)][index])
     }
 
     pub(crate) fn for_review(self, elapsed_seconds: Interval) -> Result<Interval> {
