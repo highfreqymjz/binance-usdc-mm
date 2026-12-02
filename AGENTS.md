@@ -2,7 +2,7 @@
 
 ## 目标和权威来源
 
-单人维护、单交易对、双核资源下，以真实净经济收益为目标。只维护一套生产数学与行为合同：
+单人维护、单交易对、双核资源下，以真实净经济收益为目标。现行生产数学与行为以 R3（#406–411）和最终设计为准，#485 跟踪后续负责人决定与现场证据。docs/research 与 docs/evidence 中带日期的材料各按原版本使用。
 
 - [FINAL_SYSTEM_DESIGN](docs/FINAL_SYSTEM_DESIGN.md)：生产规范、数学与不变量。
 - [IMPLEMENTATION_STATUS](docs/IMPLEMENTATION_STATUS.md) 顶部：唯一当前工作、阻塞和下一步；其余为实现/历史证据。
