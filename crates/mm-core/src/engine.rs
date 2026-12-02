@@ -4371,7 +4371,9 @@ impl State {
         if deferred && (record.sequence > self.sequence
             || now_ns - evaluated_ns > model.support.maximum_market_age_ns)
         {
-            return Err("deferred decision is stale or ahead of the state".into());
+            return Err(format!("deferred decision is stale or ahead of the state: age {} ms of {} ms, sequence {} of {}",
+                now_ns.saturating_sub(evaluated_ns) / 1_000_000, model.support.maximum_market_age_ns / 1_000_000,
+                record.sequence, self.sequence));
         }
         let economic_observation = record.economic_observation.as_ref()
             .map(|_| self.economic_observation()).transpose()?;
