@@ -762,6 +762,21 @@ pub(crate) enum InventoryRate {
     },
 }
 
+impl InventoryState {
+    /// Diagnostic: the scored reward flow and the jump rates of this state.
+    pub(crate) fn summary(&self, constraints: &OperatingConstraints) -> String {
+        let flow = self.rate.score(constraints).map_or_else(|error| error.to_string(), |score| format!("{score:?}"));
+        let components = self.rate.components().map(|vector| format!(
+            "profit {:?} risk {:?} notional {:?} resources {:?}",
+            vector.profit, vector.running_risk, vector.maker_notional, vector.resources,
+        ));
+        let jumps = self.jumps.iter().take(6)
+            .map(|jump| (jump.target_lots, jump.rate_per_second.lower, jump.rate_per_second.upper))
+            .collect::<Vec<_>>();
+        format!("lots {} flow {flow} {components:?} jumps {} {jumps:?}", self.lots, self.jumps.len())
+    }
+}
+
 impl InventoryRate {
     fn vector(&self) -> Result<&ValueVector> {
         self.components().ok_or_else(|| "inventory propagation requires materialized reward components".into())
