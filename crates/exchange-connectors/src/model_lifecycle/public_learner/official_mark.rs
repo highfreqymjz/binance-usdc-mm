@@ -451,7 +451,12 @@ impl Learning {
     // coordinate-free renewal estimate of the same training data applies.
     let rate = match law.predict(&current_coordinates) {
         Some(prediction) => Interval::point(prediction[2]).div_positive(Interval::point(prediction[0]))?,
+        // A law frozen before the rate was stored uses the covered
+        // increments these estimates hold at the cut.
         None => Interval::point(law.renewal_rate
+            .or_else(|| (estimates.observed_seconds > 0.0)
+                .then(|| estimates.realized_ticks_squared / estimates.observed_seconds))
+            .filter(|rate| rate.is_finite() && *rate >= 0.0)
             .ok_or("Official Mark coordinates outside fitted domain")?),
     };
     Ok((rate, fingerprint(&("local-mark-qr-renewal-v1", scored, law, prior, through,
