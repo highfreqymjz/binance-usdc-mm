@@ -302,7 +302,10 @@ impl Dependencies {
             let review_ns = (control.review_seconds * 1e9).ceil();
             let renewal_due = !review_ns.is_finite()
                 || now_ns >= control.active_published_at_ns().saturating_add(review_ns as u64);
-            Ok((control.sha256()?, control.covers(now_ns) && !control.review_expired(now_ns), renewal_due))
+            // Applicability includes the priced domain: current facts that
+            // leave it (Funding window or rate, funded inventory lattice)
+            // change this dependency and restart a waiting solve.
+            Ok((control.sha256()?, state.applicable_installed_control(now_ns).is_ok(), renewal_due))
         }).transpose()?;
         Ok(Self {
             confirmed: state.position_confirmed && state.health.is_some(),
