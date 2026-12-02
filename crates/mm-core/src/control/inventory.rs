@@ -11,6 +11,8 @@ pub trait SolverWork {
     fn constrain(&mut self, maximum: usize);
     fn charge(&mut self, amount: usize) -> Result<()>;
     fn reserve(&mut self, additional_bytes: usize) -> Result<()>;
+    /// Wall time left before the deadline, when the budget has one.
+    fn time_left(&self) -> Option<std::time::Duration> { None }
 }
 
 impl SolverWork for usize {
@@ -52,6 +54,9 @@ impl ResourceLimitedWork {
 }
 
 impl SolverWork for ResourceLimitedWork {
+    fn time_left(&self) -> Option<std::time::Duration> {
+        Some(self.deadline.saturating_duration_since(std::time::Instant::now()))
+    }
     fn remaining(&self) -> usize { self.remaining }
     fn constrain(&mut self, maximum: usize) { self.remaining = self.remaining.min(maximum); }
     fn charge(&mut self, amount: usize) -> Result<()> { self.check_time()?; self.remaining.charge(amount) }
