@@ -78,6 +78,15 @@ impl Interval {
         if other == Self::point(1.0) {
             return Ok(self);
         }
+        // Nonnegative operands: the extreme products are the endpoint
+        // products, the same values the four-product scan selects.
+        if self.lower >= 0.0 && other.lower >= 0.0 {
+            let (lower, upper) = (self.lower * other.lower, self.upper * other.upper);
+            if !lower.is_finite() || !upper.is_finite() {
+                return Err("cell interval multiplication overflow".into());
+            }
+            return Self::rounded(lower, upper);
+        }
         let products = [
             self.lower * other.lower,
             self.lower * other.upper,
