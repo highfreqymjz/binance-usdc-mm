@@ -2691,31 +2691,50 @@ impl State {
                 let quantity = i64::try_from(i128::from(lots).abs() * i128::from(inputs.lot_atoms))
                     .map_err(|_| "reference waiting exposure overflow")?;
                 let capital = contract.required_margin(contract.notional(mark, quantity)?)? as f64 / money_scale;
-                let post = match action {
-                    FrozenInventoryAction::Wait => None,
-                    FrozenInventoryAction::Post { side, price_ticks, lots: quote_lots } => {
-                        let post = frozen_reference_post(&inputs, model, side, price_ticks, quote_lots, &mut work)?;
-                        if !self.config.mandate.allows_side(side.into())
-                            || !self.check_inventory_reference_quote(
-                                now_ns, &lattice, lots, continuation.maximum_gross_lots,
-                                &account.obligations, account.reachable, *base_margin, *base_worst_price,
-                                health,
-                                self.reference_funding_base(now_ns, health, lots, &account.obligations)?.as_ref(),
-                                &post.plan.commands[0].action,
-                            )?
-                        {
-                            return Err("frozen reference post is no longer funded or authorized".into());
-                        }
-                        Some(post)
-                    }
+                let legs = match action {
+                    FrozenInventoryAction::Wait => Vec::new(),
+                    FrozenInventoryAction::Post { side, price_ticks, lots: quote_lots } => vec![(side, price_ticks, quote_lots)],
+                    FrozenInventoryAction::Pair { bid_price_ticks, bid_lots, ask_price_ticks, ask_lots } =>
+                        vec![(1, bid_price_ticks, bid_lots), (-1, ask_price_ticks, ask_lots)],
                 };
-                let candidate = post.as_ref();
-                let (waiting, mut posts) = inventory_reference_rows(
-                    &inputs, model, continuation, &lattice, lots, candidate.as_slice(), review_end_ns,
+                let mut posts = Vec::with_capacity(legs.len());
+                for (side, price_ticks, quote_lots) in legs {
+                    let post = frozen_reference_post(&inputs, model, side, price_ticks, quote_lots, &mut work)?;
+                    if !self.config.mandate.allows_side(side.into())
+                        || !self.check_inventory_reference_quote(
+                            now_ns, &lattice, lots, continuation.maximum_gross_lots,
+                            &account.obligations, account.reachable, *base_margin, *base_worst_price,
+                            health,
+                            self.reference_funding_base(now_ns, health, lots, &account.obligations)?.as_ref(),
+                            &post.plan.commands[0].action,
+                        )?
+                    {
+                        return Err("frozen reference post is no longer funded or authorized".into());
+                    }
+                    posts.push(post);
+                }
+                let candidates: Vec<_> = posts.iter().collect();
+                // A pair is valued against Wait on the same review.
+                let build_waiting = candidates.len() != 1;
+                let (waiting, mut states) = inventory_reference_rows(
+                    &inputs, model, continuation, &lattice, lots, &candidates, review_end_ns,
                     review_deadline, source_remaining, None, Interval::point(capital),
-                    &terminal.disposal, None, post.is_none(), &mut review, installed_values, &mut work, None,
+                    &terminal.disposal, None, build_waiting, &mut review, installed_values, &mut work, None,
                 )?;
-                rows.push(waiting.or_else(|| posts.pop()).ok_or("frozen reference action lacks current evidence")?);
+                if states.len() != candidates.len() {
+                    return Err("frozen reference action lacks current evidence".into());
+                }
+                let row = match (waiting, states.len()) {
+                    (Some(waiting), 0) => waiting,
+                    (None, 1) => states.pop().ok_or("frozen reference action lacks current evidence")?,
+                    (Some(waiting), 2) => {
+                        let ask = states.pop().ok_or("frozen reference ask lacks current evidence")?;
+                        let bid = states.pop().ok_or("frozen reference bid lacks current evidence")?;
+                        InventoryState::paired(&bid, &ask, &waiting, &lattice, &mut work)?
+                    }
+                    _ => return Err("frozen reference action lacks current evidence".into()),
+                };
+                rows.push(row);
             }
             let change = frozen_policy.perturbation(
                 &rows, &source.inventory_values, &source.continuation.inventory_boundary, settlement,

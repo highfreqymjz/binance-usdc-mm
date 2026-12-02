@@ -593,6 +593,10 @@ pub struct ReferenceQuote {
     /// Worst paired advantage against every evaluated alternative and waiting.
     #[serde(deserialize_with = "Option::deserialize")]
     pub ranking_margin_per_second: Option<Interval>,
+    /// The ask leg (price ticks, lots) when this bid rests together with an
+    /// ask through the same reviews (#485).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<(i64, i64)>,
 }
 
 /// Conditional outcome at the next review cut under one reference action.
@@ -1158,6 +1162,8 @@ struct FrozenInventoryRow {
 pub(crate) enum FrozenInventoryAction {
     Wait,
     Post { side: i8, price_ticks: i64, lots: i64 },
+    /// A bid and an ask resting together (#485).
+    Pair { bid_price_ticks: i64, bid_lots: i64, ask_price_ticks: i64, ask_lots: i64 },
 }
 
 /// Rows without an SMDP advantage serialize as before #579, so existing
@@ -1171,19 +1177,36 @@ impl FrozenInventoryPolicy {
         self.rows.iter().map(|row| (row.lots, row.action))
     }
 
-    /// The policy's quote at `lots`, re-anchored to the current touch at the
-    /// same distance from its own side's touch as at the solve cut, with its
-    /// SMDP advantage per second. None for Wait or without a solve touch.
+    /// The policy's single quote at `lots` for the current live execution,
+    /// which posts one leg: None for Wait, for a two-sided action (see
+    /// `current_quotes`) or without a solve touch.
     pub(crate) fn current_quote(&self, lots: i64, touch_ticks: [i64; 2]) -> Option<(i8, i64, i64, f64)> {
+        match self.current_quotes(lots, touch_ticks)? {
+            (legs, improvement) if legs.len() == 1 => legs.first().map(|&(side, price, lots)| (side, price, lots, improvement)),
+            _ => None,
+        }
+    }
+
+    /// The policy's quote legs (side, price ticks, lots) at `lots`, each
+    /// re-anchored to the current touch at the same distance from its own
+    /// side's touch as at the solve cut, with the action's SMDP advantage per
+    /// second. None for Wait or without a solve touch.
+    pub(crate) fn current_quotes(&self, lots: i64, touch_ticks: [i64; 2]) -> Option<(Vec<(i8, i64, i64)>, f64)> {
         let solved = self.touch_ticks?;
         let row = self.rows.iter().find(|row| row.lots == lots)?;
-        let FrozenInventoryAction::Post { side, price_ticks, lots } = row.action else { return None };
-        let price = if side > 0 {
+        let shift = |side: i8, price_ticks: i64| if side > 0 {
             touch_ticks[0] - (solved[0] - price_ticks)
         } else {
             touch_ticks[1] + (price_ticks - solved[1])
         };
-        Some((side, price, lots, row.improvement_per_second))
+        let legs = match row.action {
+            FrozenInventoryAction::Wait => return None,
+            FrozenInventoryAction::Post { side, price_ticks, lots } => vec![(side, shift(side, price_ticks), lots)],
+            FrozenInventoryAction::Pair { bid_price_ticks, bid_lots, ask_price_ticks, ask_lots } => vec![
+                (1, shift(1, bid_price_ticks), bid_lots), (-1, shift(-1, ask_price_ticks), ask_lots),
+            ],
+        };
+        Some((legs, row.improvement_per_second))
     }
 
     pub(crate) fn validate(&self, lattice: &[i64]) -> Result<()> {
@@ -1199,6 +1222,11 @@ impl FrozenInventoryPolicy {
                 && (!matches!(side, -1 | 1) || price_ticks <= 0 || lots <= 0)
             {
                 return Err("invalid frozen reference quote".into());
+            }
+            if let FrozenInventoryAction::Pair { bid_price_ticks, bid_lots, ask_price_ticks, ask_lots } = row.action
+                && (bid_price_ticks <= 0 || bid_lots <= 0 || ask_price_ticks <= bid_price_ticks || ask_lots <= 0)
+            {
+                return Err("invalid frozen two-sided reference quote".into());
             }
             if row.jumps.windows(2).any(|pair| pair[0].target_lots >= pair[1].target_lots) {
                 return Err("frozen policy jump targets must be sorted and unique".into());
@@ -1586,8 +1614,11 @@ impl InventoryPolicy {
         for state in &self.states {
             work.charge(state.jumps.len())?;
             reserve_solver_items::<InventoryJump>(work, state.jumps.len())?;
-            let action = state.reference_action.as_ref().map_or(FrozenInventoryAction::Wait, |quote| {
-                FrozenInventoryAction::Post { side: quote.side, price_ticks: quote.price_ticks, lots: quote.lots }
+            let action = state.reference_action.as_ref().map_or(FrozenInventoryAction::Wait, |quote| match quote.paired {
+                Some((ask_price_ticks, ask_lots)) => FrozenInventoryAction::Pair {
+                    bid_price_ticks: quote.price_ticks, bid_lots: quote.lots, ask_price_ticks, ask_lots,
+                },
+                None => FrozenInventoryAction::Post { side: quote.side, price_ticks: quote.price_ticks, lots: quote.lots },
             });
             let improvement_per_second = state.reference_action.as_ref()
                 .map_or(0.0, |quote| quote.improvement_per_second.midpoint());
@@ -2261,6 +2292,87 @@ impl InventoryState {
     }
 }
 
+impl InventoryState {
+    /// A bid and an ask resting together through the same public review
+    /// (#485). One public trade executes at one price on one resting side,
+    /// so on each public row at most one leg can fill. The pair's outcomes
+    /// on a row are the filling leg's outcomes, and the other leg adds its
+    /// own expected row value over waiting (its request, capital and resting
+    /// residual). A row on which both legs can fill has no such
+    /// decomposition and the pair is refused. `waiting` is the Wait state at
+    /// the same inventory on the same review; the legs carry their original
+    /// review rows (materialized without constraints).
+    pub(crate) fn paired(
+        bid: &Self, ask: &Self, waiting: &Self, lattice: &std::ops::RangeInclusive<i64>, work: &mut dyn SolverWork,
+    ) -> Result<Self> {
+        let (Some(bids), Some(asks), Some(waits)) = (&bid.original_review, &ask.original_review, &waiting.original_review) else {
+            return Err("Unknown: two-sided quote legs lack their original review rows".into());
+        };
+        let (Some(bid_quote), Some(ask_quote)) = (&bid.reference_action, &ask.reference_action) else {
+            return Err("two-sided quote legs lack their quotes".into());
+        };
+        let rows_count = bids.law.probabilities.len();
+        if bid_quote.side != 1 || ask_quote.side != -1 || bid_quote.paired.is_some() || ask_quote.paired.is_some()
+            || bid.lots != ask.lots || bid.lots != waiting.lots
+            || bid.disposal != ask.disposal || bid.disposal != waiting.disposal
+            || !Arc::ptr_eq(&bids.law, &asks.law) || !Arc::ptr_eq(&bids.law, &waits.law)
+            || [bids, asks, waits].iter().any(|review| review.row_ends.len() != rows_count)
+        {
+            return Err("Unknown: two-sided quote legs do not share one public review".into());
+        }
+        work.charge(bids.outcomes.len().saturating_add(asks.outcomes.len()).saturating_add(waits.outcomes.len()))?;
+        reserve_solver_items::<InventoryReviewRow>(work, rows_count)?;
+        reserve_solver_items::<InventoryReviewOutcome>(work, bids.outcomes.len().saturating_add(asks.outcomes.len()))?;
+        let fills = |outcomes: &[InventoryReviewOutcome]| outcomes.iter()
+            .any(|outcome| outcome.probability.upper > 0.0 && outcome.signed_fill_lots != (0, 0));
+        let mut rows = Vec::with_capacity(rows_count);
+        let (mut bid_start, mut ask_start, mut wait_start) = (0, 0, 0);
+        for (row, &probability) in bids.law.probabilities.iter().enumerate() {
+            let bid_rows = bids.outcomes.get(bid_start..bids.row_ends[row]).ok_or("invalid bid leg rows")?;
+            let ask_rows = asks.outcomes.get(ask_start..asks.row_ends[row]).ok_or("invalid ask leg rows")?;
+            let [wait_row] = waits.outcomes.get(wait_start..waits.row_ends[row]).ok_or("invalid waiting rows")? else {
+                return Err("waiting review row lacks its single outcome".into());
+            };
+            (bid_start, ask_start, wait_start) = (bids.row_ends[row], asks.row_ends[row], waits.row_ends[row]);
+            let (filling, other) = match (fills(bid_rows), fills(ask_rows)) {
+                (true, true) => return Err("Unknown: both legs of a two-sided quote can fill on one public row".into()),
+                (false, true) => (ask_rows, bid_rows),
+                _ => (bid_rows, ask_rows),
+            };
+            if filling.iter().chain(other).any(|outcome| outcome.path_value.is_some() || outcome.path_score.is_some()) {
+                return Err("Unknown: a two-sided quote leg has whole-path outcomes".into());
+            }
+            // The other leg's expected value on this row, by its outcome law.
+            let mass: f64 = other.iter().map(|outcome| point_of(outcome.probability).max(0.0)).sum();
+            if !(mass > 0.0) {
+                return Err("Unknown: two-sided quote leg has no row outcome mass".into());
+            }
+            let mut other_value = ValueVector::zero();
+            for outcome in other {
+                let weight = point_of(outcome.probability).max(0.0) / mass;
+                if weight > 0.0 {
+                    other_value = other_value.add(&outcome.value_at_review()?.scale(Interval::point(weight))?)?;
+                }
+            }
+            let extra = other_value.sub(&wait_row.value_at_review()?)?;
+            let outcomes = filling.iter().map(|outcome| Ok(InventoryReviewOutcome {
+                reward: outcome.reward.add(&extra)?,
+                ..outcome.clone()
+            })).collect::<Result<Vec<_>>>()?;
+            rows.push(InventoryReviewRow { probability, outcomes, fill_reward: None, fill_tails: None });
+        }
+        let remaining = bids.reward_source_remaining.unwrap_or_else(|| bids.law.source_remaining());
+        let mut state = Self::from_review_scored(
+            bid.lots, lattice, &rows, &bids.law, remaining, bid.disposal.clone(), None, work,
+        )?;
+        state.reference_action = Some(ReferenceQuote {
+            paired: Some((ask_quote.price_ticks, ask_quote.lots)),
+            ..bid_quote.clone()
+        });
+        Ok(state)
+    }
+}
+
 impl InventoryPolicy {
     /// Values of the fixed published policy on the finite calendar (#407):
     /// a backward recursion from the authorized terminal disposal at t = 0,
@@ -2513,20 +2625,97 @@ impl InventoryPolicy {
             Some(law.reward + law.seconds * holding[at] + law.reward_per_lot * lots[at] + expected
                 - solution.gain * law.seconds)
         };
-        let law_of = |at: usize, choice: usize| -> ReviewLaw {
-            match choice {
-                0 | 1 => laws[at][choice].clone(),
-                k => {
-                    let law = &anchor_quotes[k - 2].0;
-                    ReviewLaw {
-                        reward: law.reward + law.seconds * holding[at] + law.reward_per_lot * lots[at],
-                        seconds: law.seconds,
-                        successors: law.successors.iter().filter(|(_, p)| *p != 0.0)
-                            .map(|&(target, p)| (target + at - anchor, p)).collect(),
-                        reward_per_lot: law.reward_per_lot,
+        // Two-sided actions (#485): a bid k and an ask l resting through the
+        // same review. One public trade fills one resting side, so when no
+        // public row can fill both a bid and an ask, the pair's point law is
+        // the bid's plus the ask's minus waiting's: L_kl = L_k + L_l − L_wait
+        // (rewards, successor masses and cross terms; the reviews share one
+        // public law and so one mean duration). Pair choices are encoded
+        // after the single quotes as 2 + K + k·K + l.
+        let quotes = anchor_quotes.len();
+        let anchor_law = self.states[anchor].rate.review().map(|review| Arc::clone(&review.law));
+        let mut sides = Vec::with_capacity(quotes);
+        let mut bid_rows: Vec<bool> = Vec::new();
+        let mut ask_rows: Vec<bool> = Vec::new();
+        for (law, state) in &anchor_quotes {
+            work.charge(1)?;
+            let review = state.rate.review()
+                .filter(|review| anchor_law.as_ref().is_some_and(|shared| Arc::ptr_eq(&review.law, shared)));
+            let side = match (state.reference_action.as_ref(), review) {
+                (Some(quote), Some(review)) if law.seconds == laws[anchor][0].seconds => {
+                    let rows = if quote.side > 0 { &mut bid_rows } else { &mut ask_rows };
+                    rows.resize(review.row_ends.len(), false);
+                    let mut start = 0;
+                    for (row, &end) in review.row_ends.iter().enumerate() {
+                        rows[row] |= review.outcomes[start..end].iter()
+                            .any(|outcome| outcome.probability.upper > 0.0 && outcome.signed_fill_lots != (0, 0));
+                        start = end;
+                    }
+                    quote.side
+                }
+                _ => 0,
+            };
+            sides.push(side);
+        }
+        let pairs_enabled = !bid_rows.is_empty() && !ask_rows.is_empty()
+            && bid_rows.iter().zip(&ask_rows).all(|(&bid, &ask)| !(bid && ask));
+        if !pairs_enabled && !bid_rows.is_empty() && !ask_rows.is_empty() {
+            eprintln!("inventory SMDP: two-sided quotes refused, a public row can fill both sides");
+        }
+        let pair_law = |bid: usize, ask: usize| -> Option<ReviewLaw> {
+            if !pairs_enabled || sides[bid] != 1 || sides[ask] != -1 {
+                return None;
+            }
+            let (bid_law, ask_law, wait) = (&anchor_quotes[bid].0, &anchor_quotes[ask].0, &laws[anchor][0]);
+            let mut successors: BTreeMap<usize, f64> = BTreeMap::new();
+            for (law, sign) in [(bid_law, 1.0), (ask_law, 1.0), (wait, -1.0)] {
+                for &(target, probability) in &law.successors {
+                    if target != anchor {
+                        *successors.entry(target).or_insert(0.0) += sign * probability;
                     }
                 }
             }
+            if successors.values().any(|&probability| probability < 0.0) {
+                return None;
+            }
+            let moved: f64 = successors.values().sum();
+            successors.insert(anchor, (1.0 - moved).max(0.0));
+            let law = ReviewLaw {
+                reward: bid_law.reward + ask_law.reward - wait.reward,
+                seconds: bid_law.seconds,
+                successors: successors.into_iter().filter(|&(_, probability)| probability > 0.0).collect(),
+                reward_per_lot: bid_law.reward_per_lot + ask_law.reward_per_lot - wait.reward_per_lot,
+            };
+            law.validate(count).ok().map(|()| law)
+        };
+        let decode = |choice: usize| ((choice - 2 - quotes) / quotes, (choice - 2 - quotes) % quotes);
+        let translate = |law: &ReviewLaw, at: usize| ReviewLaw {
+            reward: law.reward + law.seconds * holding[at] + law.reward_per_lot * lots[at],
+            seconds: law.seconds,
+            successors: law.successors.iter().filter(|(_, p)| *p != 0.0)
+                .map(|&(target, p)| (target + at - anchor, p)).collect(),
+            reward_per_lot: law.reward_per_lot,
+        };
+        let law_of = |at: usize, choice: usize| -> ReviewLaw {
+            match choice {
+                0 | 1 => laws[at][choice].clone(),
+                k if k < 2 + quotes => translate(&anchor_quotes[k - 2].0, at),
+                k => {
+                    let (bid, ask) = decode(k);
+                    // Pairs are chosen only when their law exists.
+                    pair_law(bid, ask).map_or_else(|| laws[at][0].clone(), |law| translate(&law, at))
+                }
+            }
+        };
+        // R + P b − g τ of a pair at `at`: both legs' translated scores less
+        // waiting's, on reviews of one mean duration.
+        let pair_score = |bid: usize, ask: usize, at: usize, solution: &super::smdp::Solution| -> Option<f64> {
+            if laws[at][0].seconds != anchor_quotes[bid].0.seconds {
+                return None;
+            }
+            pair_law(bid, ask)?;
+            Some(translated_score(bid, at, solution)? + translated_score(ask, at, solution)?
+                - laws[at][0].score(solution))
         };
         {
             // The anchor's incumbent and its best few quotes, at b = 0.
@@ -2562,14 +2751,34 @@ impl InventoryPolicy {
                 work.charge(1)?;
                 let score = |choice: usize| match choice {
                     0 | 1 => Some(laws[at][choice].score(&solution)),
-                    k => translated_score(k - 2, at, &solution),
+                    k if k < 2 + quotes => translated_score(k - 2, at, &solution),
+                    k => {
+                        let (bid, ask) = decode(k);
+                        pair_score(bid, ask, at, &solution)
+                    }
                 };
                 let incumbent = score(policy[at]).ok_or("SMDP incumbent left the lattice")?;
                 let (mut best, mut value) = (policy[at], incumbent);
-                for choice in 0..anchor_quotes.len() + 2 {
-                    if let Some(candidate) = score(choice) && candidate > value {
+                // The best pair is the best bid with the best ask: the pair
+                // score separates into its legs' advantages over waiting.
+                let mut best_leg: [Option<(f64, usize)>; 2] = [None, None];
+                for choice in 0..quotes + 2 {
+                    let Some(candidate) = score(choice) else { continue };
+                    if candidate > value {
                         (best, value) = (choice, candidate);
                     }
+                    if choice >= 2 && pairs_enabled && sides[choice - 2] != 0 {
+                        let leg = &mut best_leg[usize::from(sides[choice - 2] < 0)];
+                        if leg.is_none_or(|(score, _)| candidate > score) {
+                            *leg = Some((candidate, choice - 2));
+                        }
+                    }
+                }
+                if let [Some((_, bid)), Some((_, ask))] = best_leg
+                    && let Some(candidate) = pair_score(bid, ask, at, &solution)
+                    && candidate > value
+                {
+                    (best, value) = (2 + quotes + bid * quotes + ask, candidate);
                 }
                 if best != policy[at] && value > incumbent + tolerance {
                     next[at] = best;
@@ -2636,8 +2845,9 @@ impl InventoryPolicy {
             }
         }
         let chosen_quotes = policy.iter().filter(|&&choice| choice >= 2).count();
+        let chosen_pairs = policy.iter().filter(|&&choice| choice >= 2 + quotes).count();
         let exits = (0..count).filter(|&at| at != anchor && policy[at] == 1).count();
-        eprintln!("inventory SMDP: {} anchor quotes refused {refused} {first_refusal:?}, {rounds} rounds, gain {:.6}/s residual {:.3e}, quotes {chosen_quotes} exits {exits}, bias at 0 ±1 {:?}, {} ms",
+        eprintln!("inventory SMDP: {} anchor quotes refused {refused} {first_refusal:?}, {rounds} rounds, gain {:.6}/s residual {:.3e}, quotes {chosen_quotes} (pairs {chosen_pairs}) exits {exits}, bias at 0 ±1 {:?}, {} ms",
             anchor_quotes.len(), solution.gain, solution.residual,
             [anchor.checked_sub(1), Some(anchor), Some(anchor + 1).filter(|&at| at < count)].map(|at| at.map(|at| solution.bias[at])),
             started.elapsed().as_millis());
@@ -2656,27 +2866,55 @@ impl InventoryPolicy {
             if materialize_end.is_some_and(|end| std::time::Instant::now() >= end) {
                 break;
             }
-            let k = policy[at] - 2;
-            let mut action = anchor_quotes[k].1.clone();
-            action.lots = self.states[at].lots;
-            action.disposal = self.states[at].disposal.clone();
-            let rows = scan(&self.states[at], Some(&action), 0, work);
-            let mut complete = match rows {
-                Ok((mut rows, None)) if rows.len() == 1 => rows.pop().ok_or("selected reference reward is missing")?,
-                Ok(_) => {
-                    failed += 1;
-                    first_failure.get_or_insert_with(|| "selected reference did not materialize on its source cut".into());
-                    continue;
+            let legs = if policy[at] < 2 + quotes {
+                vec![policy[at] - 2]
+            } else {
+                let (bid, ask) = decode(policy[at]);
+                vec![bid, ask]
+            };
+            let mut completes = Vec::with_capacity(legs.len());
+            for k in legs {
+                let mut action = anchor_quotes[k].1.clone();
+                action.lots = self.states[at].lots;
+                action.disposal = self.states[at].disposal.clone();
+                match scan(&self.states[at], Some(&action), 0, work) {
+                    Ok((mut rows, None)) if rows.len() == 1 => {
+                        let mut complete = rows.pop().ok_or("selected reference reward is missing")?;
+                        if complete.lots != action.lots || complete.disposal != action.disposal {
+                            return Err("materialized reference changes the selected transition".into());
+                        }
+                        complete.reference_action = action.reference_action;
+                        completes.push(complete);
+                    }
+                    Ok(_) => {
+                        first_failure.get_or_insert_with(|| "selected reference did not materialize on its source cut".into());
+                        break;
+                    }
+                    Err(reason) => {
+                        first_failure.get_or_insert(reason);
+                        break;
+                    }
                 }
-                Err(reason) => {
-                    failed += 1;
-                    first_failure.get_or_insert(reason);
-                    continue;
+            }
+            let complete = match completes.len() {
+                _ if completes.len() != if policy[at] < 2 + quotes { 1 } else { 2 } => None,
+                1 => completes.pop(),
+                _ => {
+                    let lattice = self.states[0].lots..=self.states[count - 1].lots;
+                    match InventoryState::paired(&completes[0], &completes[1], &self.states[at], &lattice, work) {
+                        Ok(pair) => Some(pair),
+                        Err(reason) if solver_resource_exhausted(&reason) => return Err(reason),
+                        Err(reason) => {
+                            first_failure.get_or_insert(reason);
+                            None
+                        }
+                    }
                 }
             };
-            if complete.lots != action.lots || complete.disposal != action.disposal {
-                return Err("materialized reference changes the selected transition".into());
-            }
+            let Some(mut complete) = complete else {
+                failed += 1;
+                continue;
+            };
             // The published action is valued by its own law at its own state.
             let law = match complete.point_review_law(constraints, &index) {
                 Ok(law) => law,
@@ -2686,7 +2924,6 @@ impl InventoryPolicy {
                     continue;
                 }
             };
-            complete.reference_action = action.reference_action;
             if let Some(quote) = &mut complete.reference_action {
                 quote.inventory_lots = complete.lots;
                 quote.ranking_margin_per_second = None;
