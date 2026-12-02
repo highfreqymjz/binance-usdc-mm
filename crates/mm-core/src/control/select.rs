@@ -1224,6 +1224,7 @@ pub(crate) fn optimize_live_quotes(
         for order in &working.orders {
             duplicate |= std::mem::replace(&mut occupied[usize::from(order.side > 0)], true);
         }
+        let mut sampled_scores: Vec<(String, f64, f64, f64)> = Vec::new();
         let mut consider = |candidate: Candidate, work: &mut dyn SolverWork| -> Result<()> {
             let proposed = (|| -> Result<_> {
                 let desired = working.propose(inputs, &candidate)?;
@@ -1287,6 +1288,9 @@ pub(crate) fn optimize_live_quotes(
                 }
             };
             evaluated_count = evaluated_count.saturating_add(1);
+            if sampled_scores.len() < 8 {
+                sampled_scores.push((candidate.label.clone(), score.lower, score.midpoint(), score.upper));
+            }
             let rank = (score.midpoint(), score.lower);
             let improves = super::reward::positive_advantage_admitted(score)
                 && best.as_ref().is_none_or(|(current, _)|
@@ -1373,6 +1377,13 @@ pub(crate) fn optimize_live_quotes(
             })?;
             Ok(posts_complete && amendments_complete)
         })();
+        {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if inputs.now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 30_000_000_000 {
+                LAST.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("live scores (lower, mid, upper per second): {sampled_scores:?}");
+            }
+        }
         let complete = match scan {
             Ok(complete) => complete,
             Err(reason) => {
