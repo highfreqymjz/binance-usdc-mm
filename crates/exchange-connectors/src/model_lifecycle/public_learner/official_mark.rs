@@ -247,6 +247,12 @@ struct FrozenMoments {
     identified: [bool; COORDINATES],
     coefficients: [[f64; RESPONSES]; COORDINATES],
     prospective: ProspectiveMoments,
+    /// The coordinate-free renewal estimate ΣdM²/Σdt over the covered
+    /// increments through the freeze cut. It applies where the current
+    /// coordinates leave the fitted support, so the affine law would
+    /// extrapolate. Like the conditional law it is an estimate, not a bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal_rate: Option<f64>,
 }
 
 fn every_coordinate() -> [bool; COORDINATES] { [true; COORDINATES] }
@@ -439,10 +445,15 @@ impl Learning {
         return Err("Official Mark QR source does not match the committed valuation cut".into());
     }
     let current_coordinates = coordinates_for_market(state, market, state.clock_ns, &basis)?;
-    let prediction = law.predict(&current_coordinates).ok_or("Official Mark coordinates outside fitted domain")?;
     // The prospective residuals remain in the fitted law and public status.
     // A residual band for single receipts cannot bound a stopped review.
-    let rate = Interval::point(prediction[2]).div_positive(Interval::point(prediction[0]))?;
+    // Outside the fitted support the affine law would extrapolate; the
+    // coordinate-free renewal estimate of the same training data applies.
+    let rate = match law.predict(&current_coordinates) {
+        Some(prediction) => Interval::point(prediction[2]).div_positive(Interval::point(prediction[0]))?,
+        None => Interval::point(law.renewal_rate
+            .ok_or("Official Mark coordinates outside fitted domain")?),
+    };
     Ok((rate, fingerprint(&("local-mark-qr-renewal-v1", scored, law, prior, through,
         &market.parameters_sha256, current_coordinates, mark, rate))?))
 }
@@ -673,7 +684,10 @@ impl Learning {
             self.frozen = Some(FrozenMoments { sha256, market_basis_sha256,
                 training_information_sha256, coordinate_support, conditioning_history_sha256,
                 trained_through_sequence: batch.record_sequence, training_rows: self.moments.rows,
-                identified, coefficients, prospective: ProspectiveMoments::default() });
+                identified, coefficients, prospective: ProspectiveMoments::default(),
+                renewal_rate: (self.observed_seconds > 0.0)
+                    .then(|| self.realized_ticks_squared / self.observed_seconds)
+                    .filter(|rate| rate.is_finite() && *rate >= 0.0) });
         }
         Ok(())
     }
