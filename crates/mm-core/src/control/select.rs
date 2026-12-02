@@ -1355,7 +1355,8 @@ fn score_live_candidates(
         amends.push((order, live_amend_geometries(inputs, model, order, own, work)?));
     }
     // A pair sends the leg that reduces inventory first (at flat, the
-    // policy's side when it posts one leg, else the bid); the other follows at the next decision.
+    // policy's side when it posts one leg, else the bid); the other follows
+    // at the next decision. Single posts are searched in the same side order.
     let first_side: i8 = if lots > 0 { -1 } else if lots < 0 { 1 } else { match policy_legs.as_slice() { [(side, ..)] => *side, _ => 1 } };
     let new_key = |offset: u64| -> Result<OrderKey> {
         Ok(OrderKey { id: inputs.next_order_id.checked_add(offset).ok_or("order identity overflow")?, generation: 0 })
@@ -1378,7 +1379,9 @@ fn score_live_candidates(
     // has one at rank r), so the search ends at the first empty rank.
     'levels: for rank in 0.. {
         let mut present = false;
-        for (index, side) in [(1usize, 1i8), (0, -1)] {
+        // The leg that reduces inventory first, as for pairs.
+        for side in [first_side, -first_side] {
+            let index = usize::from(side > 0);
             if let Some((price, quote_lots)) = posts[index].get(rank, inputs, work)? {
                 present = true;
                 let action = post_action(side, price, quote_lots, work);
