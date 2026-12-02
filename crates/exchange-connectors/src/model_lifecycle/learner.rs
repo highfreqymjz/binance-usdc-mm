@@ -2106,10 +2106,22 @@ impl OperatingWindows {
 
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
-    state: &State, model: &Model, through: &Watermark, end: u64,
+    state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
     let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
+    let drift = official_mark.drift_per_second(confidence);
+    {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
+            LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("official mark: variance {rate:?} ticks²/s drift {drift:?} ticks/s at confidence {confidence}");
+        }
+    }
+    let law = match drift {
+        Some(drift) => fingerprint(&("local-mark-drift-v1", &law, drift, confidence))?,
+        None => law,
+    };
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,
@@ -2124,6 +2136,7 @@ fn local_mark_risk(
             clock: MarkClock::LocalRenewalEstimate { ticks_squared_per_second: rate },
             uncovered_mass: Interval::new(0.0, 1.0)?,
             uncovered_review_ticks_squared: None,
+            drift_ticks_per_second: drift,
         },
     })
 }
@@ -3010,7 +3023,7 @@ impl ControlSolver {
                 );
                 let funding = state.funding_horizon_from_facts(m, &through, funding_prediction.as_ref());
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
                 let mark_variation = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
                     mm_core::control::mark_risk::MarkClock::Continuous { ticks_squared_per_second }
                     | mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>

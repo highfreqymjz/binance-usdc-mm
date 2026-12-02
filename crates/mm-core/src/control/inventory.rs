@@ -3019,7 +3019,8 @@ impl InventoryPolicy {
         let model_error_result = model_error_for_policy(&self, &values, &replaced, work);
         eprintln!("inventory improvement: scanned {scanned}/{} states in {scan_ms} ms, re-solve at {resolve_ms} ms, model error at {} ms ({})",
             self.states.len(), phase_started.elapsed().as_millis(),
-            model_error_result.as_ref().map_or_else(|error| error.to_string(), |_| "ok".into()));
+            model_error_result.as_ref().map_or_else(|error| error.to_string(), |(error, _)| format!(
+                "profit {:?} risk {:?} notional {:?}", error.profit, error.running_risk, error.maker_notional)));
         let (model_error, provisional) = model_error_result?;
         let model_error = model_error.hull(&ValueVector::zero())?;
         if unchanged && model_error == ValueVector::zero() {
