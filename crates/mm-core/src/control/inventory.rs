@@ -311,6 +311,9 @@ struct InventoryScoredOutcome {
     /// minus the running-risk price times the outcome's `risk_per_lot`.
     reward_per_lot: f64,
     point_probability: Option<f64>,
+    /// Point branches (probability, signed fill, scored point value, scored
+    /// reward per lot) of the outcome's point law, when it has one.
+    point_branches: Option<Vec<(f64, i64, f64, f64)>>,
 }
 
 /// One public trade executes at one price on one resting side.
@@ -642,6 +645,24 @@ pub(crate) struct InventoryReviewOutcome {
     /// conditional law (#407 K2), when a point producer covers the row.
     #[serde(skip)]
     pub point_probability: Option<f64>,
+    /// The outcome's point conditional law of fills and rewards (#407
+    /// K2/K4), when a point producer covers it: branches over the fills the
+    /// outcome leaves open (a concurrent order's lot law), each with its
+    /// point reward. The order residual is added at scoring.
+    #[serde(skip)]
+    pub point_branches: Option<Vec<InventoryPointBranch>>,
+}
+
+/// One branch of an outcome's point law (#407 K2/K4).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InventoryPointBranch {
+    /// Probability given the outcome; the branches of an outcome sum to 1.
+    pub probability: f64,
+    pub signed_fill_lots: i64,
+    /// Point reward of the step, without the order residual.
+    pub reward: ValueVector,
+    /// Point path-risk cross term per lot of origin inventory (#576).
+    pub risk_per_lot: f64,
 }
 
 impl InventoryReviewOutcome {
@@ -695,9 +716,10 @@ impl InventoryState {
     }
 
     pub(crate) fn bind_original_waiting_review(
-        &mut self, law: &Arc<InventoryReviewLaw>, rewards: Vec<ValueVector>, work: &mut dyn SolverWork,
+        &mut self, law: &Arc<InventoryReviewLaw>, rewards: Vec<ValueVector>, point_rewards: &[Option<ValueVector>],
+        work: &mut dyn SolverWork,
     ) -> Result<()> {
-        if rewards.len() != law.probabilities.len() {
+        if rewards.len() != law.probabilities.len() || point_rewards.len() != rewards.len() {
             return Err("waiting rewards differ from the original public review".into());
         }
         reserve_solver_buffers(work, &[
@@ -707,11 +729,14 @@ impl InventoryState {
         ])?;
         work.charge(rewards.len())?;
         let row_ends = (1..=rewards.len()).collect();
-        let outcomes = rewards.into_iter().map(|reward| InventoryReviewOutcome {
+        let outcomes = rewards.into_iter().zip(point_rewards).map(|(reward, point)| InventoryReviewOutcome {
             probability: Interval::point(1.0), signed_fill_lots: (0, 0), reward,
             signed_fill_prefix_lots: Some((0, 0)),
             order_residual: None,
             path_score: None, path_value: None, risk_per_lot: None, point_probability: Some(1.0),
+            point_branches: point.clone().map(|reward| vec![InventoryPointBranch {
+                probability: 1.0, signed_fill_lots: 0, reward, risk_per_lot: 0.0,
+            }]),
         }).collect();
         self.original_review = Some(Arc::new(InventoryOriginalReview {
             law: Arc::clone(law), reward_source_remaining: None, row_ends, outcomes,
@@ -720,10 +745,13 @@ impl InventoryState {
     }
 
     pub(crate) fn bind_waiting_review(
-        &mut self, law: &Arc<InventoryReviewLaw>, row_scores: Vec<Interval>, constraints: &OperatingConstraints,
-        work: &mut dyn SolverWork,
+        &mut self, law: &Arc<InventoryReviewLaw>, row_scores: Vec<Interval>, point_rewards: &[Option<ValueVector>],
+        constraints: &OperatingConstraints, work: &mut dyn SolverWork,
     ) -> Result<()> {
         constraints.validate()?;
+        if point_rewards.len() != row_scores.len() {
+            return Err("waiting point rewards differ from the original public review".into());
+        }
         reserve_solver_buffers(work, &[
             (row_scores.len(), std::mem::size_of::<usize>()),
             (row_scores.len(), std::mem::size_of::<InventoryScoredOutcome>()),
@@ -731,11 +759,14 @@ impl InventoryState {
         ])?;
         work.charge(row_scores.len())?;
         let row_ends = (1..=row_scores.len()).collect();
-        let outcomes = row_scores.iter().map(|&score| InventoryScoredOutcome {
+        let outcomes = row_scores.iter().zip(point_rewards).map(|(&score, point)| Ok(InventoryScoredOutcome {
             probability: Interval::point(1.0), signed_fill_lots: (0, 0), score, fill_score: None, path_score: None,
             reward_per_lot: 0.0,
             point_probability: Some(1.0),
-        }).collect();
+            point_branches: point.as_ref().map(|reward| -> Result<_> {
+                Ok(vec![(1.0, 0, constraints.score(reward)?.midpoint(), 0.0)])
+            }).transpose()?,
+        })).collect::<Result<_>>()?;
         let review = InventoryReviewScores {
             weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
             law: Arc::clone(law), row_scores, row_ends, outcomes, has_path_score: false, fill_scores: Vec::new(),
@@ -843,10 +874,25 @@ impl InventoryState {
                         Some(risk) => -constraints.running_risk * point_of(risk),
                         None => 0.0,
                     };
+                    // The point value of each branch: its point step reward plus
+                    // the order residual, whose point stays at its enclosure
+                    // center (resting continuation, open).
+                    let point_branches = outcome.point_branches.as_ref().map(|branches| {
+                        work.charge(branches.len())?;
+                        branches.iter().map(|branch| {
+                            let value = match &outcome.order_residual {
+                                Some(residual) => branch.reward.add(residual)?,
+                                None => branch.reward.clone(),
+                            };
+                            Ok((branch.probability, branch.signed_fill_lots, constraints.score(&value)?.midpoint(),
+                                -constraints.running_risk * branch.risk_per_lot))
+                        }).collect::<Result<Vec<_>>>()
+                    }).transpose()?;
                     outcomes.push(InventoryScoredOutcome {
                         probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score, path_score: outcome.path_score,
                         reward_per_lot,
                         point_probability: outcome.point_probability,
+                        point_branches,
                     });
                 }
                 scores.push(if point_scan { Interval::point(0.0) } else { scratch.interval(branches.iter().copied())? });
@@ -2118,6 +2164,7 @@ mod tests {
                     reward: ValueVector::zero(),
                     order_residual: None,
                     path_score: None, path_value: None, risk_per_lot: None, point_probability: None,
+                    point_branches: None,
                 })
             }).collect::<Result<Vec<_>>>()?;
         for change in -1..=3 {
@@ -2334,6 +2381,17 @@ impl InventoryState {
             for outcome in outcomes {
                 let probability = row_probability * outcome_mass(outcome) / mass;
                 if probability == 0.0 { continue; }
+                // The outcome's point law of fills and rewards (#407 K2/K4).
+                if let Some(branches) = &outcome.point_branches {
+                    for &(weight, fill, value, per_lot) in branches {
+                        let probability = probability * weight;
+                        if probability == 0.0 { continue; }
+                        reward += probability * value;
+                        reward_per_lot += probability * per_lot;
+                        add(self.lots + fill, probability)?;
+                    }
+                    continue;
+                }
                 let (low, high) = outcome.signed_fill_lots;
                 // A fill range without its conditional law: its center lot.
                 let fill = low + (high - low) / 2;
@@ -2423,8 +2481,34 @@ impl InventoryState {
                 }
             }
             let extra = other_value.sub(&wait_row.value_at_review()?)?;
+            // The same extra under the point law (#407 K4): the other leg's
+            // point branch values over waiting's point reward, when both
+            // have one; otherwise the filling leg loses its point rewards.
+            let point_extra = (|| -> Option<ValueVector> {
+                let mut value = ValueVector::zero();
+                for outcome in other {
+                    let weight = outcome_mass(outcome) / mass;
+                    if weight == 0.0 { continue; }
+                    for branch in outcome.point_branches.as_ref()? {
+                        let branch_value = match &outcome.order_residual {
+                            Some(residual) => branch.reward.add(residual).ok()?,
+                            None => branch.reward.clone(),
+                        };
+                        value = value.add(&branch_value.scale(Interval::point(weight * branch.probability)).ok()?).ok()?;
+                    }
+                }
+                let [wait] = wait_row.point_branches.as_deref()? else { return None };
+                value.sub(&wait.reward).ok()
+            })();
             let outcomes = filling.iter().map(|outcome| Ok(InventoryReviewOutcome {
                 reward: outcome.reward.add(&extra)?,
+                point_branches: match (&outcome.point_branches, &point_extra) {
+                    (Some(branches), Some(point_extra)) => Some(branches.iter().map(|branch| Ok(InventoryPointBranch {
+                        reward: branch.reward.add(point_extra)?,
+                        ..branch.clone()
+                    })).collect::<Result<Vec<_>>>()?),
+                    _ => None,
+                },
                 ..outcome.clone()
             })).collect::<Result<Vec<_>>>()?;
             rows.push(InventoryReviewRow { probability, outcomes, fill_reward: None, fill_tails: None });

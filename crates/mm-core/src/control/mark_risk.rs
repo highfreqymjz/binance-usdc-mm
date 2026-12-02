@@ -47,6 +47,13 @@ pub struct MarkVariation {
     /// fill-conditioned price move of that fill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_markout_ticks: Option<[[Interval; 4]; 2]>,
+    /// The sample drift itself, the center of `drift_ticks_per_second`
+    /// (#407 K4 point reward). None without drift evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_point_ticks_per_second: Option<f64>,
+    /// The sample means of `fill_markout_ticks`, same layout (#407 K4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_markout_point_ticks: Option<[[f64; 4]; 2]>,
 }
 
 /// Qualification of the Mark variation law over all relevant review
@@ -84,6 +91,8 @@ impl MarkVariation {
         uncovered_review_ticks_squared: None,
         drift_ticks_per_second: None,
         fill_markout_ticks: None,
+        drift_point_ticks_per_second: None,
+        fill_markout_point_ticks: None,
     };
 
     pub fn validate(self) -> Result<()> {
@@ -111,6 +120,21 @@ impl MarkVariation {
         if let Some(markouts) = self.fill_markout_ticks {
             for markout in markouts.iter().flatten() {
                 markout.validate()?;
+            }
+        }
+        if self.drift_point_ticks_per_second.is_some_and(|point| !self.drift_ticks_per_second
+            .is_some_and(|drift| drift.lower <= point && point <= drift.upper))
+        {
+            return Err("Official Mark point drift outside its interval".into());
+        }
+        if let Some(points) = self.fill_markout_point_ticks {
+            let Some(markouts) = self.fill_markout_ticks else {
+                return Err("Official Mark point markouts lack their intervals".into());
+            };
+            if points.iter().flatten().zip(markouts.iter().flatten())
+                .any(|(point, markout)| !(markout.lower <= *point && *point <= markout.upper))
+            {
+                return Err("Official Mark point markout outside its interval".into());
             }
         }
         if self.uncovered_mass.probability()? != self.uncovered_mass {
@@ -141,6 +165,43 @@ impl MarkVariation {
         let index = horizons.iter().position(|&seconds| seconds as f64 >= elapsed.upper)
             .unwrap_or(horizons.len() - 1);
         Some(markouts[usize::from(side < 0)][index])
+    }
+
+    /// Point expected Official Mark change (ticks) over a review row of
+    /// conditional mean length `elapsed` seconds (#407 K4). A row that ends
+    /// at a public aggressive trade of `aggressor` takes the trade markout of
+    /// the resting side it fills, at the shortest horizon covering `elapsed`,
+    /// exactly as `fill_markout` and the resting valuation mark a fill; any
+    /// other row takes the sample drift over `elapsed`. None (Unknown)
+    /// without that evidence.
+    pub(crate) fn point_change(self, aggressor: Option<i8>, elapsed: f64) -> Option<f64> {
+        if !(elapsed.is_finite() && elapsed >= 0.0) {
+            return None;
+        }
+        match aggressor {
+            Some(aggressor) => {
+                let points = self.fill_markout_point_ticks?;
+                let horizons = crate::learning::MARKOUT_HORIZONS_S;
+                let index = horizons.iter().position(|&seconds| seconds as f64 >= elapsed)
+                    .unwrap_or(horizons.len() - 1);
+                // A resting order of side −aggressor fills on this trade.
+                Some(points[usize::from(-aggressor < 0)][index])
+            }
+            None => self.drift_point_ticks_per_second.map(|drift| drift * elapsed),
+        }
+    }
+
+    /// Point accumulated Mark variance (ticks²) over `elapsed` seconds
+    /// (#407 K4 path risk). Only the local renewal estimate is a fitted point
+    /// rate (its interval encloses the numerical evaluation); the other
+    /// clocks bound the variance and leave its point Unknown.
+    pub(crate) fn point_variance(self, elapsed: f64) -> Option<f64> {
+        match self.clock {
+            MarkClock::LocalRenewalEstimate { ticks_squared_per_second }
+                if elapsed.is_finite() && elapsed >= 0.0 =>
+                Some(ticks_squared_per_second.midpoint().max(0.0) * elapsed),
+            _ => None,
+        }
     }
 
     pub(crate) fn for_review(self, elapsed_seconds: Interval) -> Result<Interval> {
