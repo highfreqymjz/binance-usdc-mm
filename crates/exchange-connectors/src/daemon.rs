@@ -2245,7 +2245,11 @@ pub(crate) fn run_stoppable(
             // Protection and account gating remain on the writer.
             if !admission_flushing && serving && let Some(lifecycle) = &mut lifecycle {
                 let at = quiet.unwrap_or(engine.state().clock_ns);
+                let lifecycle_started = std::time::Instant::now();
                 let notes = lifecycle.tick(&mut engine, &mut session, at)?;
+                if lifecycle_started.elapsed().as_millis() >= 500 {
+                    eprintln!("lifecycle tick took {} ms", lifecycle_started.elapsed().as_millis());
+                }
                 emit_lifecycle_notes(notes, &engine);
                 lifecycle.publish_status();
             }
