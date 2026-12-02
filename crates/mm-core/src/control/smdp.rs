@@ -74,6 +74,9 @@ pub struct Solution {
     pub bias: Vec<f64>,
     /// Largest |R + P b − b − g τ| over the states.
     pub residual: f64,
+    /// Expected seconds to first reach the anchor from each state (zero at
+    /// the anchor).
+    pub return_seconds: Vec<f64>,
 }
 
 /// Dense band storage of an n×n matrix with `lower` subdiagonals and
@@ -206,18 +209,20 @@ pub fn evaluate(laws: &[&ReviewLaw], anchor: usize) -> Result<Solution> {
     }
     let gain = numerator / denominator;
     let mut bias = vec![0.0; n];
+    let mut return_seconds = vec![0.0; n];
     for state in 0..n {
         if state != anchor {
             bias[state] = u[reduced(state)] - gain * v[reduced(state)];
+            return_seconds[state] = v[reduced(state)];
         }
     }
     let residual = laws.iter().enumerate().map(|(state, law)| {
         (law.reward + law.expected_successor(&bias) - bias[state] - gain * law.seconds).abs()
     }).fold(0.0, f64::max);
-    if !(gain.is_finite() && residual.is_finite() && bias.iter().all(|value| value.is_finite())) {
+    if !(gain.is_finite() && residual.is_finite() && bias.iter().chain(&return_seconds).all(|value| value.is_finite())) {
         return Err("Unknown: SMDP solution is not finite".into());
     }
-    Ok(Solution { gain, bias, residual })
+    Ok(Solution { gain, bias, residual, return_seconds })
 }
 
 /// Howard policy iteration. `actions[i]` lists the legal actions of state
