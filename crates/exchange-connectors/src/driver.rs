@@ -190,11 +190,10 @@ impl Driver {
         // admission bound; the event thread stays unresponsive at most for the
         // difference, so a live decision on it may spend no more. That is also
         // well within the lease renewal third.
-        mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.store(
+        mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|budget| budget.set(
             config.maximum_admission_ms.saturating_sub(timeout_ms)
                 .min(config.lease_ms / 3).saturating_mul(1_000_000),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        ));
         let Link {
             client,
             credentials,

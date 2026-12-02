@@ -937,10 +937,12 @@ pub(crate) fn frozen_reference_post(
     Ok(post_candidate(side, price, lots, inputs.next_order_id, inputs.next_command_id))
 }
 
-/// Compute time a live decision may spend on the event thread. The host sets
-/// it from its writer lease (the thread must renew the lease within a third
-/// of its term); unset, only the review deadline applies.
-pub static EVENT_THREAD_COMPUTE_BUDGET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+thread_local! {
+    /// Compute time a live decision may spend on the calling thread. The host
+    /// sets it on its event thread; a decision worker thread leaves it unset
+    /// and is bounded only by the review deadline.
+    pub static EVENT_THREAD_COMPUTE_BUDGET_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
 
 /// Optimize one executable command against Wait or Keep using one live review.
 pub(crate) fn optimize_live_quotes(
@@ -958,7 +960,7 @@ pub(crate) fn optimize_live_quotes(
         .ok_or("published reference review deadline has elapsed")?;
     // The decision runs on the event thread, which must also renew its writer
     // lease; its compute time is bounded by that host budget as well.
-    let budget_ns = EVENT_THREAD_COMPUTE_BUDGET_NS.load(std::sync::atomic::Ordering::Relaxed);
+    let budget_ns = EVENT_THREAD_COMPUTE_BUDGET_NS.with(std::cell::Cell::get);
     let mut work = super::inventory::ResourceLimitedWork::new(
         control.active_continuation().inventory_boundary.maximum_solver_work, check_solver_resources, started,
         std::time::Duration::from_nanos(room_ns.min(budget_ns)),

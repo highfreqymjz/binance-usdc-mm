@@ -40,6 +40,7 @@ pub struct Session {
     /// Decision notes drained by the daemon into the run log.
     decision_notes: RefCell<Vec<DecisionNote>>,
     economic_blocker: RefCell<Option<String>>,
+    decision_worker: DecisionWorkerSlot,
     /// Decisions evaluated, those that chose a candidate, those that ended
     /// Unknown, and evaluations refused before a record was committed.
     decisions: std::cell::Cell<u64>,
@@ -274,6 +275,7 @@ impl Session {
             pending_review_source: None,
             decision_notes: RefCell::new(Vec::new()),
             economic_blocker: RefCell::new(None),
+            decision_worker: DecisionWorkerSlot::default(),
             decisions: std::cell::Cell::new(0),
             economic_candidates: std::cell::Cell::new(0),
             decisions_chosen: std::cell::Cell::new(0),
@@ -479,12 +481,42 @@ impl Session {
         if !due || now_ns >= engine.state().risk_send_deadline_ns()? {
             return Ok(());
         }
-        let started = std::time::Instant::now();
         crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
         let sequence = engine.state().sequence;
-        use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
-        let result = with_solver_memory(|| engine.decide(now_ns, check_solver_memory));
-        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        // The economic search runs on a worker thread over an immutable state
+        // snapshot; the event thread only submits a due review and applies a
+        // finished record through the ordinary Decision event, which binds
+        // the cut it was evaluated at (`Engine::apply_decision`).
+        let finished = {
+            let mut worker = self.decision_worker.0.borrow_mut();
+            let worker = match worker.as_mut() {
+                Some(worker) => worker,
+                None => worker.insert(DecisionWorker::start()?),
+            };
+            match worker.poll()? {
+                Some(finished) => Some(finished),
+                None => {
+                    if !worker.busy {
+                        worker.submit(engine.shared_state(), now_ns)?;
+                    }
+                    None
+                }
+            }
+        };
+        let Some((evaluated_ns, evaluated, elapsed_ns)) = finished else { return Ok(()) };
+        let deferred = evaluated_ns < now_ns;
+        let result = evaluated.and_then(|record| {
+            engine.apply(Event::Decision { record: Box::new(record.clone()), now_ns })?;
+            Ok(record)
+        });
+        let result = match result {
+            // A deferred record that no longer binds (an order or command
+            // changed, or it aged past freshness) is dropped, not a fault.
+            Err(reason) if deferred && (reason.starts_with("decision does not bind")
+                || reason.starts_with("deferred decision")) =>
+                Err(format!("Unknown: deferred decision superseded: {reason}")),
+            other => other,
+        };
         {
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 10_000_000_000 {
@@ -1739,4 +1771,68 @@ pub enum Step {
     Progress,
     Sent(Outcome),
     NeedsEvidence(Work),
+}
+
+/// The economic search off the event thread.
+struct DecisionWorker {
+    jobs: std::sync::mpsc::Sender<(std::sync::Arc<mm_core::engine::State>, u64)>,
+    results: std::sync::mpsc::Receiver<(u64, Result<mm_core::engine::DecisionRecord>, u64)>,
+    busy: bool,
+}
+
+impl DecisionWorker {
+    fn start() -> Result<Self> {
+        let (jobs, inbox) = std::sync::mpsc::channel::<(std::sync::Arc<mm_core::engine::State>, u64)>();
+        let (outbox, results) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("decision".into())
+            .spawn(move || {
+                use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
+                while let Ok((state, now_ns)) = inbox.recv() {
+                    let started = std::time::Instant::now();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        with_solver_memory(|| state.decide(now_ns, check_solver_memory))
+                    })).unwrap_or_else(|_| Err("decision worker panicked".into()));
+                    let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    if outbox.send((now_ns, result, elapsed)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|error| format!("decision worker: {error}"))?;
+        Ok(Self { jobs, results, busy: false })
+    }
+
+    fn submit(&mut self, state: std::sync::Arc<mm_core::engine::State>, now_ns: u64) -> Result<()> {
+        self.jobs.send((state, now_ns)).map_err(|_| "decision worker stopped")?;
+        self.busy = true;
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<Option<(u64, Result<mm_core::engine::DecisionRecord>, u64)>> {
+        match self.results.try_recv() {
+            Ok(finished) => {
+                self.busy = false;
+                Ok(Some(finished))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("decision worker stopped".into()),
+        }
+    }
+}
+
+/// A session copy starts its own worker on first use.
+#[derive(Default)]
+struct DecisionWorkerSlot(RefCell<Option<DecisionWorker>>);
+
+impl Clone for DecisionWorkerSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for DecisionWorkerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DecisionWorkerSlot")
+    }
 }
