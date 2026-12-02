@@ -909,7 +909,6 @@ pub(crate) fn optimize_live_quotes(
         if review_ns >= inputs.funding_review_limit_ns {
             return Err("reference review reaches the Funding or clock validity limit".into());
         }
-        let continuation = control.active_continuation();
         let values = &control.inventory_values;
         let lots = inputs.inventory_lots;
         let check_reachable = |state: &DesiredState| -> Result<()> {
@@ -926,7 +925,9 @@ pub(crate) fn optimize_live_quotes(
         // current inventory, at the same distance from its own side's touch
         // as at the solve cut. A resting order that differs from it is
         // cancelled first; the next decision posts the policy quote.
-        if let super::snapshot::ContinuationApproximation::LocalReview { frozen_policy, .. } = &continuation.approximation {
+        // A transport extends the published source control; its frozen
+        // policy is still the policy in force.
+        if let super::snapshot::ContinuationApproximation::LocalReview { frozen_policy, .. } = &control.continuation.approximation {
             let target = frozen_policy.current_quote(lots, [inputs.touch.bid_ticks, inputs.touch.ask_ticks]);
             let resting: Vec<_> = inputs.orders.iter().filter(|order| order.remaining_lots > 0).collect();
             let candidate = match (target, resting.as_slice()) {
@@ -968,7 +969,7 @@ pub(crate) fn optimize_live_quotes(
             return Ok(());
         }
         // Only a published SMDP policy values actions (#485). An exact settled
-        // flat continuation or a transport has none at this cut: wait, and
+        // flat continuation has none at this cut: wait, and
         // leave a resting order to the independent risk check and protective
         // cancels rather than value it here.
         if inputs.orders.iter().any(|order| order.remaining_lots > 0) {
