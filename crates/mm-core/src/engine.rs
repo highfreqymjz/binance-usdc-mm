@@ -3703,6 +3703,7 @@ impl State {
         let next_order_id = self.next_order_id()?;
         Ok(ControlInputs {
             now_ns,
+            mark_domain_ticks: self.valuation_mark_ticks(model)?,
             inventory_lots,
             touch,
             venue_passive_touch_atoms: self.passive_touch_atoms(now_ns).ok(),
@@ -4197,6 +4198,29 @@ impl State {
         let money = Interval::from_integer(contract.notional(1, units.lot)?)
             .div_positive(Interval::from_integer(money_scale))?;
         mark.mul(money)
+    }
+
+    /// The Official Mark ticks valuations price: the current Official Mark
+    /// within the authorized operating stress move, inside the model's market
+    /// support (the same domain as `official_mark_support_money_per_lot`).
+    pub fn valuation_mark_ticks(&self, model: &Model) -> Result<crate::control::interval::Interval> {
+        use crate::control::interval::Interval;
+        let support = model.support.mark_ticks_interval()?;
+        let Some(stress) = self.config.mandate.operating.as_ref().and_then(|scope| scope.operating_stress) else {
+            return Ok(support);
+        };
+        let tick = i128::from(self.config.contract.units().tick);
+        let mark_ticks = i128::from(self.official_mark.as_ref()
+            .ok_or("Unknown: valuation needs a current Official Mark")?.price_atoms).div_euclid(tick);
+        let low = mark_ticks - crate::contracts::ratio_ceil(mark_ticks, i128::from(stress.price_move_bps), 10_000)?;
+        let high = mark_ticks + 1 + crate::contracts::ratio_ceil(mark_ticks + 1, i128::from(stress.price_move_bps), 10_000)?;
+        let domain = Interval::from_integer(low).hull(Interval::from_integer(high));
+        let lower = domain.lower.max(support.lower);
+        let upper = domain.upper.min(support.upper);
+        if lower > upper {
+            return Err("Unknown: current Official Mark lies outside the model market support".into());
+        }
+        Interval::new(lower, upper)
     }
 
     /// The current Official Mark lies in a priced valuation domain.
