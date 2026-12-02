@@ -119,6 +119,16 @@ impl ValueVector {
     pub fn sub(&self, other: &Self) -> Result<Self> {
         self.combine(other, Interval::sub)
     }
+    /// How far this enclosure leaves `enclosure`, per component: the
+    /// widening of `enclosure` that makes it contain this one, as a
+    /// zero-containing interval [min(0, lower − lower'), max(0, upper − upper')].
+    pub(super) fn escape(&self, enclosure: &Self) -> Result<Self> {
+        self.combine(enclosure, |inner, outer| {
+            let low = Interval::point(inner.lower).sub(Interval::point(outer.lower))?.lower.min(0.0);
+            let high = Interval::point(inner.upper).sub(Interval::point(outer.upper))?.upper.max(0.0);
+            Interval::new(low, high)
+        })
+    }
     pub(super) fn intersect(&self, other: &Self) -> Result<Self> {
         // `clamp` validates only its receiver.
         other.validate()?;

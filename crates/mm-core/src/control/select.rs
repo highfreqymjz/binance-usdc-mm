@@ -1225,6 +1225,7 @@ pub(crate) fn optimize_live_quotes(
             duplicate |= std::mem::replace(&mut occupied[usize::from(order.side > 0)], true);
         }
         let mut sampled_scores: Vec<(String, f64, f64, f64)> = Vec::new();
+        let mut sampled_stages: Vec<String> = Vec::new();
         let mut sampled_action_text = String::new();
         let sampled_action = &mut sampled_action_text;
         let mut consider = |candidate: Candidate, work: &mut dyn SolverWork| -> Result<()> {
@@ -1310,6 +1311,9 @@ pub(crate) fn optimize_live_quotes(
             evaluated_count = evaluated_count.saturating_add(1);
             if sampled_scores.len() < 8 {
                 sampled_scores.push((candidate.label.clone(), score.lower, score.midpoint(), score.upper));
+                sampled_stages.push(format!("{}: {}", candidate.label, super::inventory::COMPARISON_STAGES.with(|stages| stages.borrow().iter()
+                    .map(|(name, value)| format!("{name} {:.3e}/{:.3e}", value.midpoint(), value.upper - value.lower))
+                    .collect::<Vec<_>>().join(", "))));
             }
             let rank = (score.midpoint(), score.lower);
             let improves = super::reward::positive_advantage_admitted(score)
@@ -1402,6 +1406,7 @@ pub(crate) fn optimize_live_quotes(
             if inputs.now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 30_000_000_000 {
                 LAST.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("live scores (lower, mid, upper per second): {sampled_scores:?}");
+                eprintln!("live stages (mid/width): {}", sampled_stages.join(" | "));
             }
         }
         let complete = match scan {
