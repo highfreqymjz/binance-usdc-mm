@@ -21,8 +21,15 @@
 //! at the review and may do better, so in score this lower-bounds the
 //! re-deciding policy. A cancel in flight, sent at the deadline or by the
 //! command under review, is effective at the venue by age t with probability
-//! at least the measured confirmation law's lower end F(t); until then the
-//! order keeps being served by the same rows.
+//! F(t); until then the order keeps being served by the same rows. A command
+//! takes effect before its receipt returns, so the measured confirmation
+//! (receipt) law bounds F only from below: F(t) ∈ [F_receipt(t), 1]. A branch
+//! on which the order still rests at age a removes it by age b with the
+//! conditional mass [F(b) − F(a)] / [1 − F(a)], and joint outcomes of several
+//! cancels and the row's fill carry Fréchet bounds, not products of
+//! marginals. Where F(a) can be 1 that conditional mass is only [0, 1]: no
+//! row can tighten it, and the branch is valued by the enclosure of every
+//! fill its orders can still receive before the operating end.
 //!
 //! A branch whose reach mass times its largest fill value is at most one
 //! ledger cash atom stops expanding; it is then valued by the enclosure of
@@ -125,13 +132,24 @@ impl DisplayedLevels {
     }
 }
 
+/// A cancel in flight for a resting order. `age` is its age at the state;
+/// `live_at` is the age at which the branch last conditioned the order on
+/// still resting (the cancel not yet effective). The next removal mass is
+/// conditional on that event: P(T <= age | T > live_at).
+#[derive(Debug, Clone, PartialEq)]
+struct InFlightCancel {
+    key: OrderKey,
+    age: Interval,
+    live_at: Interval,
+}
+
 /// One resting configuration at an uncertain time after the decision cut.
 #[derive(Debug, Clone)]
 pub(super) struct RestingState {
     pub inventory_lots: i64,
     pub orders: Vec<KernelOrder>,
-    /// Age of the cancel in flight for each such order, sorted by key.
-    cancels: Vec<(OrderKey, Interval)>,
+    /// The cancel in flight for each such order, sorted by key.
+    cancels: Vec<InFlightCancel>,
     /// The review deadline has passed and every order's cancel was sent.
     after_deadline: bool,
     pub touch: Touch,
@@ -144,7 +162,7 @@ pub(super) struct RestingState {
 }
 
 type StateKey = (
-    i64, Vec<(i8, i64, i64, u64, u64)>, Vec<(u64, u64, u64, u64)>, bool,
+    i64, Vec<(i8, i64, i64, u64, u64)>, Vec<(u64, u64, u64, u64, u64, u64)>, bool,
     (i64, i64, [i64; 2], [i64; 2]), (u64, u64),
 );
 
@@ -156,15 +174,22 @@ impl RestingState {
         orders.sort_unstable();
         (
             self.inventory_lots, orders,
-            self.cancels.iter().map(|(key, age)| (key.id, key.generation, age.lower.to_bits(), age.upper.to_bits())).collect(),
+            self.cancels.iter().map(|cancel| (
+                cancel.key.id, cancel.key.generation, cancel.age.lower.to_bits(), cancel.age.upper.to_bits(),
+                cancel.live_at.lower.to_bits(), cancel.live_at.upper.to_bits(),
+            )).collect(),
             self.after_deadline,
             (self.touch.bid_ticks, self.touch.ask_ticks, self.touch.next_gap_ticks, self.touch.depth_lots),
             (self.elapsed_seconds.lower.to_bits(), self.elapsed_seconds.upper.to_bits()),
         )
     }
 
+    fn cancel(&self, key: &OrderKey) -> Option<&InFlightCancel> {
+        self.cancels.iter().find(|cancel| &cancel.key == key)
+    }
+
     fn cancel_age(&self, key: &OrderKey) -> Option<Interval> {
-        self.cancels.iter().find(|(cancelled, _)| cancelled == key).map(|(_, age)| *age)
+        self.cancel(key).map(|cancel| cancel.age)
     }
 
     /// Enclose both states in one: the same key, hulls of queue and memory.
@@ -282,9 +307,11 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         let mut next = self.advance(&origin, row)?;
         next.inventory_lots = inventory_lots;
         let age = self.round_age(row.time_support_seconds)?;
+        // Sent at the cut, where the order was known to rest: the first
+        // removal mass of this cancel is conditional on age zero only.
         next.cancels = orders.iter().filter(|order| cancelled.contains(&order.key))
-            .map(|order| (order.key.clone(), age)).collect();
-        next.cancels.sort_by(|a, b| a.0.cmp(&b.0));
+            .map(|order| InFlightCancel { key: order.key.clone(), age, live_at: Interval::point(0.0) }).collect();
+        next.cancels.sort_by(|a, b| a.key.cmp(&b.key));
         next.orders = orders;
         self.reprice_queue(&mut next);
         Ok(next)
@@ -342,8 +369,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
             }
         }
         let mut cancels = state.cancels.clone();
-        for (_, age) in &mut cancels {
-            *age = self.round_age(age.add(time)?)?;
+        for cancel in &mut cancels {
+            cancel.age = self.round_age(cancel.age.add(time)?)?;
         }
         Ok(RestingState {
             inventory_lots: state.inventory_lots,
@@ -371,10 +398,52 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         Interval::new(lower, upper)
     }
 
-    /// P(a cancel of this age is effective at the venue) ≥ this.
-    fn cancel_effective(&self, age: f64) -> f64 {
-        self.cut.execution.confirmation_latency.as_ref()
-            .map_or(0.0, |law| law.confirmed_by(CommandOperation::Cancel, age).lower)
+    /// Enclosure of F(t) = P(the cancel is effective at the venue within `t`
+    /// of its decision cut) at an uncertain age `t`. The cancel takes effect
+    /// before its receipt returns, so the measured confirmation (receipt)
+    /// law bounds F from below at the earliest age, rounded down; nothing
+    /// measured bounds the effect time from above, so the upper end is 1.
+    fn cancel_cdf(&self, age: Interval) -> Interval {
+        let lower = self.cut.execution.confirmation_latency.as_ref()
+            .map_or(0.0, |law| law.confirmed_by(CommandOperation::Cancel, age.lower).lower.next_down().max(0.0));
+        Interval { lower, upper: 1.0 }
+    }
+
+    /// Enclosure of P(T ≤ b | T > a) = [F(b) − F(a)] / [1 − F(a)] =
+    /// 1 − S(b)/S(a) for a cancel known not yet effective at age `a` and the
+    /// later age `b`, with S = 1 − F. The survival ratio's upper end divides
+    /// the largest S(b) by the smallest S(a) and its lower end the smallest
+    /// by the largest, each rounded outward. When S(a) can vanish (F(a) = 1)
+    /// the conditional law carries no mass and the enclosure is [0, 1]; when
+    /// no time has passed it is zero.
+    fn conditional_cancel(&self, live_at: Interval, age: Interval) -> Interval {
+        if age.upper <= live_at.lower {
+            return Interval::point(0.0);
+        }
+        let at = self.cancel_cdf(live_at);
+        let by = self.cancel_cdf(age);
+        let survival_at = Interval { lower: (1.0 - at.upper).next_down().max(0.0), upper: (1.0 - at.lower).next_up().min(1.0) };
+        let survival_by = Interval { lower: (1.0 - by.upper).next_down().max(0.0), upper: (1.0 - by.lower).next_up().min(1.0) };
+        if survival_at.upper <= 0.0 {
+            return Interval { lower: 0.0, upper: 1.0 };
+        }
+        let ratio_upper = if survival_at.lower > 0.0 {
+            (survival_by.upper / survival_at.lower).next_up().min(1.0)
+        } else {
+            1.0
+        };
+        let ratio_lower = (survival_by.lower / survival_at.upper).next_down().clamp(0.0, 1.0);
+        Interval {
+            lower: (1.0 - ratio_upper).next_down().clamp(0.0, 1.0),
+            upper: (1.0 - ratio_lower).next_up().clamp(0.0, 1.0),
+        }
+    }
+
+    /// Whether some cancel in flight has no informative conditional law: F
+    /// at its conditioning age can be 1, so its removal mass over any later
+    /// row is only [0, 1]. Expansion stops there.
+    fn cancel_uninformative(&self, state: &RestingState) -> bool {
+        state.cancels.iter().any(|cancel| self.cancel_cdf(cancel.live_at).upper >= 1.0)
     }
 
     /// An order strictly better than the external touch on its side has no
@@ -412,19 +481,16 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
 
     /// Value where expansion stops: the cancel requests still owed, and every
     /// joint fill the orders can still receive while those cancels are in
-    /// flight, with H at the filled inventory. Fills fall within the cancel
-    /// law's last point after this state when one is measured.
+    /// flight, with H at the filled inventory. No measured law bounds when a
+    /// cancel takes effect, so a fill can come at any time before the
+    /// operating end.
     fn stopped_value(&self, state: &RestingState, work: &mut dyn SolverWork) -> Result<ValueVector> {
         let mut value = ValueVector::zero();
         let owed = state.orders.iter().filter(|order| state.cancel_age(&order.key).is_none()).count();
         value.resources[REQUESTS] = Interval::from_integer(owed as i128);
         let Some(values) = self.values else { return Ok(value) };
         let mut query = InventoryQuery::new(values);
-        let tail = self.cancel_grid.last().copied().unwrap_or(0.0);
-        let remaining = Interval::new(
-            (self.operating_seconds - state.elapsed_seconds.upper - tail).max(0.0),
-            (self.operating_seconds - state.elapsed_seconds.lower).max(0.0),
-        )?;
+        let remaining = Interval::new(0.0, (self.operating_seconds - state.elapsed_seconds.lower).max(0.0))?;
         let before = query.evaluate_with_work((state.inventory_lots, state.inventory_lots), remaining, work)?;
         let mut combinations: Vec<(i64, ValueVector)> = vec![(0, ValueVector::zero())];
         for order in &state.orders {
@@ -615,6 +681,9 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         }
         // Before the deadline the rows end at the review; after it, every
         // order has a cancel in flight and one step spans the cancel law.
+        if self.cancel_uninformative(state) {
+            return Ok(Expansion::Terminal(self.stopped_value(state, work)?));
+        }
         let (latest, earliest) = if state.after_deadline {
             match self.cancel_grid.last().copied().filter(|seconds| *seconds > 0.0) {
                 Some(step) => (step, step),
@@ -660,10 +729,10 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                 // The review deadline: cancel what rests, one request each.
                 let age = self.round_age(Interval::point(0.0))?;
                 let owed = moved.orders.iter().filter(|order| moved.cancel_age(&order.key).is_none())
-                    .map(|order| (order.key.clone(), age)).collect::<Vec<_>>();
+                    .map(|order| InFlightCancel { key: order.key.clone(), age, live_at: age }).collect::<Vec<_>>();
                 base.resources[REQUESTS] = Interval::from_integer(owed.len() as i128);
                 moved.cancels.extend(owed);
-                moved.cancels.sort_by(|a, b| a.0.cmp(&b.0));
+                moved.cancels.sort_by(|a, b| a.key.cmp(&b.key));
                 moved.after_deadline = true;
                 self.reprice_queue(&mut moved);
                 branches.push((row.probability, self.settle_cancels(moved, Interval::point(1.0), base)?));
@@ -683,11 +752,14 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                 }
                 Some((order_index, channel)) => {
                     let order = &input.orders[order_index];
-                    // A cancel effective before the event leaves nothing to serve.
-                    let live = match state.cancel_age(&order.key) {
-                        Some(age) => Interval::point(1.0)
-                            .sub(Interval::point(self.cancel_effective(age.lower + row.time_support_seconds.lower)))?
-                            .probability()?.upper,
+                    // A cancel effective before the event leaves nothing to
+                    // serve: the order rests at the event with probability
+                    // S(b)/S(a), given it rested at the branch's age a.
+                    let live = match state.cancel(&order.key) {
+                        Some(cancel) => {
+                            let at_event = cancel.age.add(row.time_support_seconds)?;
+                            (1.0 - self.conditional_cancel(cancel.live_at, at_event).lower).next_up().min(1.0)
+                        }
                         None => 1.0,
                     };
                     let tails = (1..=order.remaining_lots).map(|lots| kernel.structural_tail(channel, order.ahead_lots, lots))
@@ -723,7 +795,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                             else { Interval::new(0.0, filled.ahead_lots.upper)? };
                         successor.orders.retain(|peer| peer.remaining_lots > 0);
                         let kept: Vec<OrderKey> = successor.orders.iter().map(|peer| peer.key.clone()).collect();
-                        successor.cancels.retain(|(key, _)| kept.contains(key));
+                        successor.cancels.retain(|cancel| kept.contains(&cancel.key));
                         self.reprice_queue(&mut successor);
                         let mut reward = base.add(&self.fill_reward(order, lots)?)?;
                         if lots > 0 {
@@ -743,33 +815,65 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         Ok(Expansion::Branches(branches))
     }
 
-    /// Split an outcome on whether each cancel in flight has become effective
-    /// by the end of the row: at least F(age) for the cancel law's lower end.
-    /// An effective cancel removes the order; otherwise it keeps resting.
+    /// Split an outcome on which cancels in flight have become effective by
+    /// the end of the row. Each cancel's removal mass is conditional on the
+    /// branch's last age at which the order still rested (see
+    /// `conditional_cancel`); a surviving order is conditioned on resting at
+    /// the new age. Nothing establishes that the cancels, or a cancel and the
+    /// fill outcome `probability` of the same row, are conditionally
+    /// independent, so each joint outcome carries the Fréchet bounds of its n
+    /// events: max(0, Σ lower − (n − 1)) ≤ P(∩ E) ≤ min upper.
     #[allow(clippy::type_complexity)]
     fn settle_cancels(
-        &self, state: RestingState, probability: Interval, reward: ValueVector,
+        &self, mut state: RestingState, probability: Interval, reward: ValueVector,
     ) -> Result<Vec<(Interval, ValueVector, Option<RestingState>)>> {
-        let mut outcomes = vec![(probability, state)];
-        let cancels = outcomes[0].1.cancels.clone();
-        for (key, age) in cancels {
-            let effective = self.cancel_effective(age.lower);
-            if effective <= 0.0 {
+        let mut uncertain = Vec::new();
+        let mut removed = Vec::new();
+        for cancel in &mut state.cancels {
+            let effective = self.conditional_cancel(cancel.live_at, cancel.age);
+            if effective.upper <= 0.0 {
+                cancel.live_at = cancel.age;
+            } else if effective.lower >= 1.0 {
+                removed.push(cancel.key.clone());
+            } else {
+                uncertain.push((cancel.key.clone(), effective));
+            }
+        }
+        state.orders.retain(|order| !removed.contains(&order.key));
+        state.cancels.retain(|cancel| !removed.contains(&cancel.key));
+        if uncertain.len() >= usize::BITS as usize - 1 {
+            return Err("resting propagation has too many cancels in flight".into());
+        }
+        let events = uncertain.len() as f64;
+        let mut outcomes = Vec::with_capacity(1 << uncertain.len());
+        for atom in 0..1usize << uncertain.len() {
+            let mut lower_sum = probability.lower;
+            let mut upper = probability.upper;
+            let mut next = state.clone();
+            for (index, (key, effective)) in uncertain.iter().enumerate() {
+                let event = if atom >> index & 1 == 1 {
+                    next.orders.retain(|order| &order.key != key);
+                    next.cancels.retain(|cancel| &cancel.key != key);
+                    *effective
+                } else {
+                    if let Some(cancel) = next.cancels.iter_mut().find(|cancel| &cancel.key == key) {
+                        cancel.live_at = cancel.age;
+                    }
+                    Interval {
+                        lower: (1.0 - effective.upper).next_down().max(0.0),
+                        upper: (1.0 - effective.lower).next_up().min(1.0),
+                    }
+                };
+                lower_sum = (lower_sum + event.lower).next_down();
+                upper = upper.min(event.upper);
+            }
+            if upper <= 0.0 {
                 continue;
             }
-            let removed = Interval::new(effective, 1.0)?;
-            let resting = Interval::new(0.0, Interval::point(1.0).sub(Interval::point(effective))?.probability()?.upper)?;
-            let mut next = Vec::with_capacity(outcomes.len() * 2);
-            for (mass, state) in outcomes {
-                let mut gone = state.clone();
-                gone.orders.retain(|order| order.key != key);
-                gone.cancels.retain(|(cancelled, _)| *cancelled != key);
-                next.push((mass.mul(removed)?.probability()?, gone));
-                next.push((mass.mul(resting)?.probability()?, state));
-            }
-            outcomes = next;
+            let lower = (lower_sum - events).next_down().clamp(0.0, upper);
+            outcomes.push((Interval::new(lower, upper)?, reward.clone(), Some(next)));
         }
-        Ok(outcomes.into_iter().map(|(mass, state)| (mass, reward.clone(), Some(state))).collect())
+        Ok(outcomes)
     }
 
     /// Fill of `lots` relative to marking them at the review Mark, which lies

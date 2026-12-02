@@ -560,9 +560,10 @@ pub struct ExecutionLaw {
     /// pooled over geometries: the structural command law's rejection mass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_rejection: Option<Interval>,
-    /// Measured decision-to-confirmation latency of accepted commands: the
-    /// structural command law's probability that a command is effective at
-    /// the venue by a review row.
+    /// Measured decision-to-confirmation latency of accepted commands. A
+    /// command takes effect at the venue before its receipt returns, so this
+    /// bounds the probability that it is effective by a review row from
+    /// below only; it gives no upper bound on the effect time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_latency: Option<ConfirmationLatencyLaw>,
     pub evidence: ExecutionEvidence,
@@ -777,6 +778,22 @@ impl Model {
         self.built_through.covers(&previous.built_through)
             && self.market.trained_through.covers(&previous.market.trained_through)
             && self.execution.evidence.through.covers(&previous.execution.evidence.through)
+    }
+
+    /// Whether the two models state the same economic law: the same market
+    /// parameters on the same memory basis, the same execution parameters,
+    /// support, contract and authorization end. They may differ in their
+    /// evidence cuts (built, trained, scored through), their market memory
+    /// initialization and their execution evidence counts, none of which a
+    /// decision on an installed memory reads.
+    pub fn same_economic_law(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.contract_sha256 == other.contract_sha256
+            && self.expires_ns == other.expires_ns
+            && self.support == other.support
+            && self.market.parameters_sha256 == other.market.parameters_sha256
+            && self.market.shares_memory_basis(&other.market)
+            && self.execution.same_execution_parameters(&other.execution)
     }
 
     /// Assemble a model; the identity is computed on first use.

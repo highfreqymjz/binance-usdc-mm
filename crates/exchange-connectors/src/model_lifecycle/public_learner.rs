@@ -44,8 +44,10 @@ pub struct PublicLearning {
     /// Accepted records the rolling window holds; the oldest leave as new
     /// ones arrive. A resource bound, not a claim that so many are needed.
     pub window_receipts: usize,
-    /// Accepted records between warmup fits or online publications. A cadence bound, not a
-    /// claim that so many records suffice for qualification.
+    /// Largest number of accepted records between warmup fits or online
+    /// publications (`cadence_due`). A cadence bound, not a claim that so
+    /// many records suffice for qualification; Official-Mark laws refreeze
+    /// at most this many completed increments apart.
     pub minimum_records: u64,
     /// Measured execution timescale, when available. Public-only fits use the
     /// observed receipt clock resolution as the decay floor.
@@ -55,6 +57,16 @@ pub struct PublicLearning {
     /// Confidence used by stationary-memory bounds.
     pub statistical_confidence: f64,
 }
+/// Publication cadence of public laws, a resource bound and not an
+/// estimation-validity condition: the next fit or publication waits until
+/// the accepted records since the last one reach the records before it (the
+/// data at least doubles, so a refit's sampling error shrinks by at least
+/// √2), at most `minimum_records` of them. The first one waits for none:
+/// whether a law is identified is the fit's own decision.
+pub(super) fn cadence_due(collected: u64, last: u64, minimum_records: u64) -> bool {
+    collected >= last.saturating_add(last.clamp(1, minimum_records.max(1)))
+}
+
 impl PublicLearning {
     pub fn validate(&self) -> Result<()> {
         if self.imbalance_levels == 0
@@ -651,7 +663,7 @@ impl PublicState {
         let [buys, sells] = self.aggressors;
         if self.incumbent.is_some()
             || self.adoption.is_some()
-            || self.collected < self.fitted_at.saturating_add(policy.minimum_records)
+            || !cadence_due(self.collected, self.fitted_at, policy.minimum_records)
             || buys < 2
             || sells < 2
             || buys + sells < 8
@@ -668,8 +680,8 @@ impl PublicState {
             })
             .map(|_| self.run_serial);
         let cut = CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) };
-        // The cut the fit was started on: the window does not start it
-        // again before `minimum_records` more records.
+        // The cut the fit was started on: the next fit waits for the
+        // cadence (`cadence_due`).
         self.fitted_at = self.collected;
         self.fits_started += 1;
         let mut adoption = self.clone();
@@ -731,11 +743,13 @@ impl PublicState {
         Ok(())
     }
 
-    /// Publish the adaptive law once `minimum_records` more records were
-    /// scored. Returns whether the incumbent changed.
+    /// Publish the adaptive law at the publication cadence (`cadence_due`).
+    /// The online estimate is an estimate at every record; the cadence only
+    /// bounds how often a new law is published, solved and installed.
+    /// Returns whether the incumbent changed.
     pub(super) fn publish_adaptive(&mut self, policy: &PublicLearning) -> Result<bool> {
         let mut decided = false;
-        if self.collected >= self.fitted_at.saturating_add(policy.minimum_records)
+        if cadence_due(self.collected, self.fitted_at, policy.minimum_records)
             && let (Some(incumbent), Some((seed, learned)), Some((sequence, hash))) =
                 (&self.incumbent, &self.trainer, &self.position)
             && let Some(estimator) = &seed.score.filter.stats.estimator

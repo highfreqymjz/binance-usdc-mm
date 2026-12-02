@@ -520,6 +520,19 @@ impl Lifecycle {
                         snapshot.active_model_sha256() == model_sha256.as_str()
                             && engine.state().check_control_publication_order(snapshot, now_ns).is_ok()
                     });
+                    // A release that restates the installed economic law at a
+                    // later evidence cut, with no control snapshot to attach,
+                    // changes nothing a decision reads: switching would only
+                    // journal the same law again. A changed market or
+                    // execution parameter, a new memory basis or an attached
+                    // snapshot still switches.
+                    if published_snapshot.is_none()
+                        && engine.state().model_cuts_verified()
+                        && model.same_economic_law(installed)
+                        && (engine.state().control.is_none() || installed_control.is_some())
+                    {
+                        return Ok(());
+                    }
                     if published_snapshot.is_none()
                         && engine.state().model_cuts_verified()
                         && engine.state().control_cuts_verified()
