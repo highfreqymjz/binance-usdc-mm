@@ -73,7 +73,7 @@ fn decision_current(state: &State, record: &DecisionRecord, now_ns: u64) -> Resu
             .is_ok_and(|basis| basis == record.decision.basis_sha256)
         && record.decision.now_ns <= now_ns
         && now_ns < record.review_ns
-        && record.execution_signature == state.execution_signature()?)
+        && record.execution_signature == state.execution_signature_like(&record.execution_signature)?)
 }
 
 fn evaluate_semantic_at(

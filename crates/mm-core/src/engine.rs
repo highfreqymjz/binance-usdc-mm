@@ -4360,7 +4360,7 @@ impl State {
     fn apply_decision(&mut self, record: &DecisionRecord, now_ns: u64) -> Result<()> {
         self.clock(now_ns)?;
         let model = self.model.clone().ok_or("decision without an installed model")?;
-        let execution_signature = self.execution_signature()?;
+        let execution_signature = self.execution_signature_like(&record.execution_signature)?;
         // A decision evaluated off the event thread binds the earlier cut it
         // was evaluated at: no order or command changed since (same execution
         // signature), the cut is no older than the model's market freshness,
@@ -5115,20 +5115,38 @@ impl State {
     }
     /// Fingerprint of the own order and command facts a decision was taken
     /// on: a change ends the hold on the decision before its review.
+    /// Identity of the own orders, commands and venue sweep a decision acts
+    /// on. Version 2 leaves out when conditional orders were last read: the
+    /// light refresh renews that every few seconds without changing what
+    /// exists, and its freshness is enforced by account health instead.
     pub fn execution_signature(&self) -> Result<String> {
         self.execution_signature_cache
             .get_or_init(|| {
-                let orders = SerializeIterator(self.active_orders().map(|(id, order)| (
-                    *id, order.generation, order.price, order.order.total, order.order.filled,
-                    order.order.pending,
-                )));
-                let commands = SerializeIterator(self.pending_commands().map(|(id, intent)| (id, intent.status)));
-                crate::joint::controller::fingerprint(&(orders, commands, &self.venue_sweep))
-                    .map(|fingerprint| format!("active-v1:{fingerprint}"))
+                let sweep = &self.venue_sweep;
+                self.execution_fingerprint(&(sweep.ordinary_ns, sweep.algo_ns, sweep.open_algo_orders))
+                    .map(|fingerprint| format!("active-v2:{fingerprint}"))
                     .map_err(|error| error.to_string())
             })
             .clone()
             .map_err(Into::into)
+    }
+
+    /// The signature in the version a committed record was written with.
+    pub(crate) fn execution_signature_like(&self, recorded: &str) -> Result<String> {
+        if recorded.starts_with("active-v1:") {
+            return self.execution_fingerprint(&self.venue_sweep)
+                .map(|fingerprint| format!("active-v1:{fingerprint}"));
+        }
+        self.execution_signature()
+    }
+
+    fn execution_fingerprint(&self, sweep: &impl Serialize) -> Result<String> {
+        let orders = SerializeIterator(self.active_orders().map(|(id, order)| (
+            *id, order.generation, order.price, order.order.total, order.order.filled,
+            order.order.pending,
+        )));
+        let commands = SerializeIterator(self.pending_commands().map(|(id, intent)| (id, intent.status)));
+        crate::joint::controller::fingerprint(&(orders, commands, sweep))
     }
 
     fn economic_observation(&self) -> Result<String> {
@@ -5310,7 +5328,7 @@ impl State {
             return now_ns.checked_add(1).ok_or_else(|| "decision review clock exhausted".into());
         }
         if now_ns >= last.review_ns
-            || last.execution_signature != self.execution_signature()?
+            || last.execution_signature != self.execution_signature_like(&last.execution_signature)?
         {
             return Ok(now_ns);
         }
