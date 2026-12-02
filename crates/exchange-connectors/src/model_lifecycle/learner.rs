@@ -2111,15 +2111,22 @@ fn local_mark_risk(
     use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
     let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
     let drift = official_mark.drift_per_second(confidence);
+    let fill_markout = official_mark.trade_markouts().conditional(confidence);
     {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if state.clock_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 60_000_000_000 {
             LAST.store(state.clock_ns, std::sync::atomic::Ordering::Relaxed);
             eprintln!("official mark: variance {rate:?} ticks²/s drift {drift:?} ticks/s at confidence {confidence}");
+            eprintln!("official mark after trades (ticks, [sell, buy aggressor][1/10/60/300 s]): {:?}",
+                fill_markout.map(|sides| sides.map(|side| side.map(|value| (value.midpoint(), value.width())))));
         }
     }
     let law = match drift {
         Some(drift) => fingerprint(&("local-mark-drift-v1", &law, drift, confidence))?,
+        None => law,
+    };
+    let law = match fill_markout {
+        Some(markout) => fingerprint(&("local-mark-fill-markout-v1", &law, markout))?,
         None => law,
     };
     Ok(OfficialMarkRiskEvidence {
@@ -2137,6 +2144,7 @@ fn local_mark_risk(
             uncovered_mass: Interval::new(0.0, 1.0)?,
             uncovered_review_ticks_squared: None,
             drift_ticks_per_second: drift,
+            fill_markout_ticks: fill_markout,
         },
     })
 }

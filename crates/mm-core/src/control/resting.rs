@@ -983,6 +983,21 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         estimate.unwrap_or(support)
     }
 
+    /// Expected Mark at the marking of a fill of a resting order of `side`:
+    /// the cut Mark plus the Official Mark change measured after public
+    /// trades that fill that side (E[ΔM | fill], adverse selection
+    /// included). Without that evidence, the unconditional expected Mark.
+    fn fill_mark(&self, side: i8, elapsed: Interval) -> Interval {
+        let support = self.cut.mark_support_ticks;
+        let Some(markout) = self.cut.mark_variation.fill_markout(side, elapsed) else {
+            return self.expected_mark(elapsed);
+        };
+        let mark = Interval::from_integer(i128::from(self.cut.touch.mark_ticks))
+            .hull(Interval::from_integer(i128::from(self.cut.touch.mark_ticks) + 1));
+        mark.add(markout).and_then(|value| value.clamp(support.lower, support.upper))
+            .unwrap_or_else(|_| self.expected_mark(elapsed))
+    }
+
     /// Fill of `lots` relative to marking them at the Mark expected
     /// `elapsed` after the cut, inside the model's Mark support:
     /// side × lots × (E[M′] − p) less Maker fees.
@@ -993,7 +1008,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         }
         let quantity = Interval::from_integer(i128::from(lots));
         let price = Interval::from_integer(i128::from(order.price_ticks));
-        let edge = self.expected_mark(elapsed).sub(price)?.scale(f64::from(order.side))?;
+        let edge = self.fill_mark(order.side, elapsed).sub(price)?.scale(f64::from(order.side))?;
         let notional = quantity.mul(price)?.scale(self.cut.money_per_lot_tick)?;
         let slack = quantity.scale(self.fee_quantum)?.upper;
         reward.maker_notional = notional;

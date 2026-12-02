@@ -380,7 +380,92 @@ pub(in crate::model_lifecycle) struct Learning {
     /// (accumulated since this field existed; zero means no drift evidence).
     #[serde(default)]
     drift_sample: [f64; RESPONSES],
+    /// Official Mark change after public aggressive trades, by aggressor side.
+    #[serde(default)]
+    trade_markouts: TradeMarkouts,
     last_missing: Option<String>,
+}
+
+/// Official Mark change from the last receipt before a public aggressive
+/// trade to the first receipt at least each markout horizon after it, on one
+/// covered connection run. A resting order of side s fills only on trades of
+/// aggressor −s, so these are the trade-conditioned price moves a fill
+/// shares (the design's E[ΔM | fill] term, from public evidence).
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::model_lifecycle) struct TradeMarkouts {
+    /// (trade receive ns, aggressor index, Mark atoms before the trade,
+    /// next horizon index).
+    pending: std::collections::VecDeque<(u64, usize, i64, usize)>,
+    last_mark: Option<(u64, i64, u64, Option<u32>)>,
+    /// [aggressor sell, aggressor buy][horizon] = (n, Σ ticks, Σ ticks²).
+    sums: [[[f64; 3]; mm_core::learning::MARKOUT_HORIZONS_S.len()]; 2],
+    dropped: u64,
+}
+
+impl TradeMarkouts {
+    fn interrupt(&mut self) {
+        self.pending.clear();
+        self.last_mark = None;
+    }
+
+    fn observe_trade(&mut self, receive_ns: u64, aggressor: i8, maximum_age_ns: u64) {
+        let Some((mark_ns, price, _, _)) = self.last_mark else { return };
+        if receive_ns.checked_sub(mark_ns).is_none_or(|age| age > maximum_age_ns) {
+            return;
+        }
+        if self.pending.len() >= mm_core::learning::MAX_PENDING_MARKOUTS {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.pending.push_back((receive_ns, usize::from(aggressor > 0), price, 0));
+    }
+
+    fn observe_mark(&mut self, receive_ns: u64, price: i64, epoch: u64, connection: Option<u32>, tick: i64) {
+        if self.last_mark.is_some_and(|(_, _, last_epoch, last_connection)| last_epoch != epoch || last_connection != connection) {
+            self.pending.clear();
+        }
+        self.last_mark = Some((receive_ns, price, epoch, connection));
+        let horizons = mm_core::learning::MARKOUT_HORIZONS_S;
+        let mut kept = std::collections::VecDeque::with_capacity(self.pending.len());
+        while let Some((trade_ns, side, before, mut next)) = self.pending.pop_front() {
+            while next < horizons.len() && receive_ns >= trade_ns.saturating_add(horizons[next] * 1_000_000_000) {
+                let change = (i128::from(price) - i128::from(before)) as f64 / tick as f64;
+                let sum = &mut self.sums[side][next];
+                sum[0] += 1.0;
+                sum[1] += change;
+                sum[2] += change * change;
+                next += 1;
+            }
+            if next < horizons.len() {
+                kept.push_back((trade_ns, side, before, next));
+            }
+        }
+        self.pending = kept;
+    }
+
+    fn finite(&self) -> bool {
+        self.sums.iter().flatten().flatten().all(|value| value.is_finite())
+    }
+
+    /// Mean Official Mark change (ticks) after trades of `aggressor` at each
+    /// horizon, with the interval mean ± s/√n/√(1 − confidence) (Chebyshev
+    /// on the sample mean, treating trades as independent draws).
+    pub(in crate::model_lifecycle) fn conditional(&self, confidence: f64) -> Option<[[Interval; 4]; 2]> {
+        if !(confidence > 0.0 && confidence < 1.0) { return None }
+        let mut out = [[Interval::point(0.0); 4]; 2];
+        for side in 0..2 {
+            for horizon in 0..mm_core::learning::MARKOUT_HORIZONS_S.len() {
+                let [n, sum, squares] = self.sums[side][horizon];
+                if n < 2.0 { return None }
+                let mean = sum / n;
+                let variance = ((squares - n * mean * mean) / (n - 1.0)).max(0.0);
+                let half = ((variance / n).sqrt() / (1.0 - confidence).sqrt()).next_up();
+                out[side][horizon] = Interval::new((mean - half).next_down(), (mean + half).next_up()).ok()?;
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Each qualified starting receipt yields a covered increment, a continuity
@@ -534,6 +619,7 @@ impl Learning {
         if self.through.as_ref().is_some_and(|cut| sequence <= cut.sequence) {
             return;
         }
+        self.trade_markouts.interrupt();
         if let Some(previous) = self.previous.take() {
             self.coverage_breaks = self.coverage_breaks.saturating_add(1);
             if let Some(frozen) = &mut self.frozen
@@ -543,6 +629,21 @@ impl Learning {
             }
         }
         self.last_missing = Some(reason.into());
+    }
+
+    /// Public aggressive trades of a covered batch start trade markouts.
+    pub(super) fn observe_trades(&mut self, batch: &LearningReceipt<'_>, maximum_age_ns: u64) {
+        if self.through.as_ref().is_some_and(|cut| batch.record_sequence <= cut.sequence) { return }
+        if batch.training_exclusion.is_some() || batch.causal_gap.is_some() { return }
+        for fact in &batch.frame.facts {
+            if let mm_core::input::Fact::PublicTrade(trade) = fact {
+                self.trade_markouts.observe_trade(trade.receive_ns, trade.side, maximum_age_ns);
+            }
+        }
+    }
+
+    pub(in crate::model_lifecycle) fn trade_markouts(&self) -> &TradeMarkouts {
+        &self.trade_markouts
     }
 
     pub(super) fn expire_preceding_receipt(&mut self, sequence: u64, receive_ns: u64, maximum_age_ns: u64) {
@@ -622,6 +723,12 @@ impl Learning {
                 receive_ns: mark.receive_ns, price_atoms: mark.price_atoms,
                 epoch: observation.epoch, connection: observation.connection, market_basis_sha256, coordinates })
         })();
+        if let Ok(current) = &qualified {
+            let tick = batch.applied_state.config.contract.units().tick;
+            if tick > 0 {
+                self.trade_markouts.observe_mark(current.receive_ns, current.price_atoms, current.epoch, current.connection, tick);
+            }
+        }
         let current = match qualified {
             Ok(current) => current,
             Err(reason) => {
@@ -672,7 +779,7 @@ impl Learning {
                     *sum += value;
                 }
                 if !self.observed_seconds.is_finite() || !self.realized_ticks_squared.is_finite()
-                    || self.drift_sample.iter().any(|sum| !sum.is_finite())
+                    || self.drift_sample.iter().any(|sum| !sum.is_finite()) || !self.trade_markouts.finite()
                 {
                     return Err("Official-Mark realized statistics overflow".into());
                 }
