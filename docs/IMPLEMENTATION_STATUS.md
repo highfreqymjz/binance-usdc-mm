@@ -2,7 +2,7 @@
 
 ## 当前唯一工作（接班入口）
 
-负责人 Claude/belugaming 按 [#485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485) 统筹。在现有授权下完成普通 Maker 经济控制、真实订单反馈与净财富核账。源代码核对切面为 [7b141633 / #569](https://github.com/highfreqymjz/binance-usdc-mm/commit/7b1416335b0f5a312893c9750872c88eb99fd48b)。最新现场部署身份须另由实际 release、配置和 WAL 切面确认。
+负责人 Claude/belugaming 按 [#485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485) 统筹。在现有授权下完成普通 Maker 经济控制、真实订单反馈与净财富核账。源代码核对切面为 [1606e222 / #572](https://github.com/highfreqymjz/binance-usdc-mm/commit/1606e22264aa52e2b5fac7e0efb9b56731c5ab56)。最新现场部署身份须另由实际 release、配置和 WAL 切面确认。
 
 | 事项 | 有来源的进展 | 尚缺的证据 |
 |---|---|---|
@@ -19,6 +19,8 @@
 - [exit 动作](https://github.com/highfreqymjz/binance-usdc-mm/blob/7b1416335b0f5a312893c9750872c88eb99fd48b/crates/mm-core/src/control/inventory.rs#L4407) 把非零仓位确定转到零，持时沿用 incumbent。必须逐分支验证真实授权、成交、剩余义务和时间；动作集合中存在 exit 不能证明改进后的每个策略单链。[改进循环](https://github.com/highfreqymjz/binance-usdc-mm/blob/7b1416335b0f5a312893c9750872c88eb99fd48b/crates/mm-core/src/control/smdp.rs#L249) 在候选评估出错时回退并停止，须区分经济可达性、数值故障，以及最终只评估过的策略。核对策略发布与实际动作一致，当前 policy 选 exit 时 [quote 映射](https://github.com/highfreqymjz/binance-usdc-mm/blob/7b1416335b0f5a312893c9750872c88eb99fd48b/crates/mm-core/src/control/inventory.rs#L4463) 走跳过分支。
 - [smdp_values](https://github.com/highfreqymjz/binance-usdc-mm/blob/7b1416335b0f5a312893c9750872c88eb99fd48b/crates/mm-core/src/control/inventory.rs#L4334) 对正剩余时间计算 gain × time + bias，并按起始库存下标加 Funding，端点 0 单列 disposal。此代理不足以证明期限内真实 $q_{fund}$ 现金或临界时行动排序。须把终端、结算时实际库存及途中动作放回同一有限期核。
 - [带宽测量](https://github.com/highfreqymjz/binance-usdc-mm/blob/7b1416335b0f5a312893c9750872c88eb99fd48b/crates/mm-core/src/control/smdp.rs#L164) 在去掉锚行、锚列前遍历全部边，exit→锚的长跳仍扩大存储。先在实际约化矩阵上测带宽、再核验真宽跳、条件性和 P99。633 个状态、锚在中心、仅余对角且各非锚行都有直达锚的转移时，现行带状存储按 632×633 分配，而约化阵只有 632 个对角元。该数是数组元素计数，未测主机时延。
+
+#571 增加分段计时。[#572](https://github.com/highfreqymjz/binance-usdc-mm/pull/572) 改为从近盘口开始，按剩余库存状态分配扫描时间。参考策略只比较预算内实际生成的候选；报告覆盖时区分进入扫描的库存状态和该状态已完成的报价页。[动作排序反例](MATHEMATICAL_ACCEPTANCE.md#569-至-572-的动作排序反例)给出概率中点、退出余仓和有限期限三种情形下可复算的符号翻转。
 
 下一步按 [#407](https://github.com/highfreqymjz/binance-usdc-mm/issues/407) 和 [#409](https://github.com/highfreqymjz/binance-usdc-mm/issues/409) 接通共享点复核律、库存与工作订单续值及候选评分。在 [#408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408) 绑定实际发布与证据窗。识别期的订单、单次安装和合成数值速度各自保留原证据范围。
 
