@@ -1344,9 +1344,15 @@ pub(crate) fn optimize_live_quotes(
                     total += 1;
                     let label = (timings.len() < 4).then(|| candidate.label.clone());
                     let candidate_started = std::time::Instant::now();
+                    let _ = super::resting::take_propagation_stats();
                     let outcome = consider(candidate, work);
                     if let Some(label) = label {
-                        timings.push((label, candidate_started.elapsed().as_millis()));
+                        let stats = super::resting::take_propagation_stats();
+                        timings.push((label, candidate_started.elapsed().as_millis(), format!(
+                            "solves {} roots {} states {} kernels {} stopped {} resting {} ms expansion {} ms",
+                            stats.solves, stats.roots, stats.states, stats.kernels, stats.stopped,
+                            stats.elapsed_ns / 1_000_000, stats.expansion_ns / 1_000_000,
+                        )));
                     }
                     outcome
                 });
