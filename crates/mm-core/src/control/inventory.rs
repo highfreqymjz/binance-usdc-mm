@@ -2011,6 +2011,35 @@ struct SparseScratch {
     mixture: MixtureScratch,
     /// Per refinement depth, the last step enclosure and its flow part.
     flows: Vec<Option<(Interval, Vec<ValueVector>)>>,
+    /// The last extrapolated stretch's step enclosure and flow part.
+    stretch_flow: Option<(Interval, Vec<ValueVector>)>,
+}
+
+/// Reward components in a fixed order, for per-component endpoint bounds.
+fn value_parts(value: &ValueVector) -> [Interval; 5] {
+    [value.maker_notional, value.profit, value.running_risk, value.resources[REQUESTS], value.resources[CAPITAL_SECONDS]]
+}
+
+fn from_parts(parts: [Interval; 5]) -> ValueVector {
+    let [maker_notional, profit, running_risk, requests, capital] = parts;
+    ValueVector { maker_notional, profit, running_risk, resources: [requests, capital] }
+}
+
+/// Bounds on the initial time derivative of the exact lower and upper
+/// endpoint semigroups started from the published endpoint vectors.
+///
+/// Per component, the lower endpoint follows a robust value function l(h)
+/// whose step map T is monotone and commutes with adding a constant to every
+/// state (each admissible kernel is stochastic). Started from the point
+/// vector u <= l(h), the exact trajectory T_s(u) is a lower bound for l(h+s),
+/// and min_q of its derivative never decreases: T_s(x) - T_s(y) >= min(x - y).
+/// Hence l(h+s) >= u + s * min_q (r + G u)_q, minimizing over admissible
+/// rates G. The upper endpoint is symmetric with maxima.
+struct EndpointDrift {
+    lower_minimum: [f64; 5],
+    lower_span: [f64; 5],
+    upper_maximum: [f64; 5],
+    upper_span: [f64; 5],
 }
 
 impl SparsePropagation {
@@ -2019,10 +2048,12 @@ impl SparsePropagation {
         self.probabilities[entries.clone()].iter().copied().zip(self.targets[entries].iter().copied())
     }
 
-    /// input <- P input, row by row as a conditional mixture over the row's support.
+    /// input <- P input, row by row as a conditional mixture over the row's
+    /// support. Row masses are validated once when the rows are built, and
+    /// every input value is a validated enclosure from the solve.
     fn apply(&self, input: &mut Vec<ValueVector>, next: &mut Vec<ValueVector>, mixture: &mut MixtureScratch) -> Result<()> {
         for (index, value) in next.iter_mut().enumerate() {
-            *value = ValueVector::conditional_mixture_with(
+            *value = ValueVector::validated_conditional_mixture(
                 self.row(index).map(|(probability, target)| (probability, &input[target])), mixture,
             )?;
         }
@@ -2204,6 +2235,8 @@ impl InventoryPolicy {
                 probabilities.push(jump.rate_per_second.div_positive(lambda)?.probability()?);
             }
             row_ends.push(targets.len());
+            let row = row_ends[index]..targets.len();
+            validate_mixture_mass_iter(probabilities[row].iter().map(|&probability| (probability, ())))?;
         }
         let rates = self.states.iter().map(|state| state.rate.vector().cloned()).collect::<Result<Vec<_>>>()?;
         let rate_hull = rates.iter().try_fold(ValueVector::zero(), |bound, value| bound.hull(value))?;
@@ -2227,6 +2260,7 @@ impl InventoryPolicy {
             next: vec![ValueVector::zero(); n],
             mixture: MixtureScratch::default(),
             flows: Vec::new(),
+            stretch_flow: None,
         })
     }
 
@@ -2312,6 +2346,348 @@ impl InventoryPolicy {
         Ok(next)
     }
 
+    /// Endpoint drift bounds from the lower and upper endpoint point vectors.
+    fn endpoint_drift(&self, sparse: &SparsePropagation, values: &[ValueVector], work: &mut dyn SolverWork) -> Result<EndpointDrift> {
+        charge(work, sparse.stride.saturating_mul(2))?;
+        let endpoint = |value: &ValueVector, upper: bool| from_parts(value_parts(value)
+            .map(|part| Interval::point(if upper { part.upper } else { part.lower })));
+        let mut drift = EndpointDrift {
+            lower_minimum: [f64::INFINITY; 5], lower_span: [0.0; 5],
+            upper_maximum: [f64::NEG_INFINITY; 5], upper_span: [0.0; 5],
+        };
+        let mut lower_maximum = [f64::NEG_INFINITY; 5];
+        let mut upper_minimum = [f64::INFINITY; 5];
+        for (index, (state, value)) in self.states.iter().zip(values).enumerate() {
+            let targets = &sparse.targets[sparse.row_ends[index] + 1..sparse.row_ends[index + 1]];
+            for upper in [false, true] {
+                let origin = endpoint(value, upper);
+                // Interval rates make each jump term an enclosure over every admissible rate.
+                let rate = state.jumps.iter().zip(targets).try_fold(state.rate.vector()?.clone(), |rate, (jump, &target)| {
+                    rate.add(&endpoint(&values[target], upper).sub(&origin)?.scale(jump.rate_per_second)?)
+                })?;
+                for (component, part) in value_parts(&rate).into_iter().enumerate() {
+                    if upper {
+                        drift.upper_maximum[component] = drift.upper_maximum[component].max(part.upper);
+                        upper_minimum[component] = upper_minimum[component].min(part.upper);
+                    } else {
+                        drift.lower_minimum[component] = drift.lower_minimum[component].min(part.lower);
+                        lower_maximum[component] = lower_maximum[component].max(part.lower);
+                    }
+                }
+            }
+        }
+        for component in 0..5 {
+            drift.lower_span[component] = lower_maximum[component] - drift.lower_minimum[component];
+            drift.upper_span[component] = drift.upper_maximum[component] - upper_minimum[component];
+        }
+        Ok(drift)
+    }
+
+    /// Enclosure of H over [h, h + length] from the drift bounds at h.
+    fn drift_band(values: &[ValueVector], drift: &EndpointDrift, length: Interval) -> Result<Vec<ValueVector>> {
+        let span = Interval::new(0.0, length.upper)?;
+        values.iter().map(|value| {
+            let mut parts = value_parts(value);
+            for (component, part) in parts.iter_mut().enumerate() {
+                let lower = Interval::point(part.lower).add(span.mul(Interval::point(drift.lower_minimum[component]))?)?.lower;
+                let upper = Interval::point(part.upper).add(span.mul(Interval::point(drift.upper_maximum[component]))?)?.upper;
+                *part = Interval::new(lower, upper)?;
+            }
+            Ok(from_parts(parts))
+        }).collect()
+    }
+
+    /// Enclosure of H over one propagated step [h, h + duration]: the
+    /// contraction of the global derivative hull, the chord bound from the
+    /// curvature hull, and the endpoint drift bounds, intersected.
+    fn segment_band(
+        &self, sparse: &SparsePropagation, values: &[ValueVector], next: &[ValueVector], duration: Interval,
+        work: &mut dyn SolverWork,
+    ) -> Result<Vec<ValueVector>> {
+        charge(work, self.states.len())?;
+        // dH/dh = exp(hL)(LH(0)+r). A stochastic semigroup contracts
+        // the componentwise global hull of the initial derivative.
+        // Jump targets are the generator row after its diagonal entry.
+        let jump_targets = |index: usize| &sparse.targets[sparse.row_ends[index] + 1..sparse.row_ends[index + 1]];
+        let derivatives = self.states.iter().zip(values).enumerate().map(|(index, (state, value))| {
+            state.jumps.iter().zip(jump_targets(index)).try_fold(state.rate.vector()?.clone(), |flow, (jump, &target)| {
+                flow.add(&values[target].sub(value)?.scale(jump.rate_per_second)?)
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        let derivative = derivatives.iter().try_fold(ValueVector::zero(), |bound, local| bound.hull(local))?;
+        // H''(h) = exp(hL)LH'(0). The chord error is bounded by h^2/8
+        // times the curvature magnitude, and vanishes for affine value paths.
+        let curvature = self.states.iter().zip(&derivatives).enumerate().try_fold(
+            ValueVector::zero(), |bound, (index, (state, origin))| {
+                let local = state.jumps.iter().zip(jump_targets(index)).try_fold(ValueVector::zero(), |sum, (jump, &target)| {
+                    sum.add(&derivatives[target].sub(origin)?.scale(jump.rate_per_second)?)
+                })?;
+                bound.hull(&local)
+            },
+        )?;
+        let flow = derivative.scale(Interval::new(0.0, duration.upper)?)?;
+        let chord_factor = duration.mul(duration)?.scale(0.125)?.upper;
+        let chord_error = curvature.scale(Interval::new(-chord_factor, chord_factor)?)?;
+        let drift = self.endpoint_drift(sparse, values, work)?;
+        let drift_bands = Self::drift_band(values, &drift, duration)?;
+        values.iter().zip(next).zip(&drift_bands).map(|((left, right), drift_band)| {
+            left.add(&flow)?.intersect(&left.hull(right)?.add(&chord_error)?)?.intersect(drift_band)
+        }).collect()
+    }
+
+    /// Propagate a Funding-free stretch outside every query window. Steps
+    /// continue until the endpoint drift bounds carried over the remaining
+    /// length are within the time tolerance; the rest of the stretch is then
+    /// covered by those bounds and by the monotone one-step bounds, and only
+    /// the stretch end and one band over the stretch are published.
+    #[allow(clippy::too_many_arguments)]
+    fn extrapolated_segment(
+        &self, end: f64, values: Vec<ValueVector>, step: Interval, steps: usize, sparse: &SparsePropagation,
+        scratch: &mut SparseScratch, work: &mut dyn SolverWork, output: &mut InventoryValues,
+    ) -> Result<Vec<ValueVector>> {
+        reserve_solver_items::<ValueVector>(work, values.len().saturating_mul(8))?;
+        let weights = PoissonWeights::new(step, sparse.intensity, self.poisson_tail_tolerance, work)?;
+        // Funding periods of equal length share their step and its flow part.
+        let flow = match scratch.stretch_flow.take() {
+            Some((cached, flow)) if cached == step => flow,
+            _ => Self::step_flow(sparse, scratch, &weights, work)?,
+        };
+        let tolerance = value_parts(&self.time_value_tolerance);
+        let mut current = values;
+        let mut previous: Option<Vec<ValueVector>> = None;
+        let mut band: Option<Vec<ValueVector>> = None;
+        let include = |band: &mut Option<Vec<ValueVector>>, part: Vec<ValueVector>| -> Result<()> {
+            *band = Some(match band.take() {
+                None => part,
+                Some(prior) => prior.iter().zip(&part).map(|(left, right)| left.hull(right)).collect::<Result<_>>()?,
+            });
+            Ok(())
+        };
+        let mut taken = 0usize;
+        let next = loop {
+            let left = steps - taken;
+            if left == 0 {
+                break current;
+            }
+            if let Some(previous) = &previous {
+                // The one-step increments of the computed endpoints settle to
+                // a common drift; their spread times the steps still to come
+                // is what the monotone bound gives away against stepping on.
+                let increments = Self::step_drift(&current, previous)?;
+                if (0..5).all(|component| {
+                    (left as f64) * (increments.lower_span[component] + increments.upper_span[component])
+                        <= tolerance[component].upper
+                }) {
+                    // The exact remaining length is left times the exact step.
+                    let length = step.mul(Interval::point(left as f64))?;
+                    let drift = self.endpoint_drift(sparse, &current, work)?;
+                    include(&mut band, Self::drift_band(&current, &drift, length)?)?;
+                    break Self::extrapolate(&current, &drift, &increments, length, left)?;
+                }
+            }
+            charge(work, sparse.stride)?;
+            let mut next = current.clone();
+            Self::sparse_action(sparse, scratch, step, &weights, &flow, &mut next, work)?;
+            include(&mut band, self.segment_band(sparse, &current, &next, step, work)?)?;
+            previous = Some(std::mem::replace(&mut current, next));
+            taken += 1;
+        };
+        scratch.stretch_flow = Some((step, flow));
+        output.nodes.push(end);
+        output.points.push(next.clone());
+        output.bands.push(band.ok_or("inventory stretch published no band")?);
+        Ok(next)
+    }
+
+    /// Per component, the least lower-endpoint and greatest upper-endpoint
+    /// one-step increments across states, with their spreads.
+    fn step_drift(current: &[ValueVector], previous: &[ValueVector]) -> Result<EndpointDrift> {
+        let mut drift = EndpointDrift {
+            lower_minimum: [f64::INFINITY; 5], lower_span: [0.0; 5],
+            upper_maximum: [f64::NEG_INFINITY; 5], upper_span: [0.0; 5],
+        };
+        let mut lower_maximum = [f64::NEG_INFINITY; 5];
+        let mut upper_minimum = [f64::INFINITY; 5];
+        for (now, before) in current.iter().zip(previous) {
+            for (component, (now, before)) in value_parts(now).into_iter().zip(value_parts(before)).enumerate() {
+                let lower = Interval::point(now.lower).sub(Interval::point(before.lower))?;
+                let upper = Interval::point(now.upper).sub(Interval::point(before.upper))?;
+                drift.lower_minimum[component] = drift.lower_minimum[component].min(lower.lower);
+                lower_maximum[component] = lower_maximum[component].max(lower.upper);
+                drift.upper_maximum[component] = drift.upper_maximum[component].max(upper.upper);
+                upper_minimum[component] = upper_minimum[component].min(upper.lower);
+            }
+        }
+        for component in 0..5 {
+            drift.lower_span[component] = lower_maximum[component] - drift.lower_minimum[component];
+            drift.upper_span[component] = drift.upper_maximum[component] - upper_minimum[component];
+        }
+        Ok(drift)
+    }
+
+    /// Endpoint bounds `left` steps after the current cut. With u0 the lower
+    /// endpoints one step earlier and u1 the current ones, the computed step
+    /// gives u1 <= T(u0) for the exact step map T of the lower endpoint, so
+    /// T(u1) >= T(u0 + a) = T(u0) + a >= u1 + a for a = min_q (u1 - u0)_q, and
+    /// by induction l(h + k step) >= u1 + k a (MacQueen). The drift bound
+    /// u1 + length * min_q (r + G u1)_q is a second valid lower bound; the
+    /// larger is kept. Upper endpoints are symmetric.
+    fn extrapolate(
+        current: &[ValueVector], drift: &EndpointDrift, increments: &EndpointDrift, length: Interval, left: usize,
+    ) -> Result<Vec<ValueVector>> {
+        let count = Interval::point(left as f64);
+        current.iter().map(|value| {
+            let mut parts = value_parts(value);
+            for (component, part) in parts.iter_mut().enumerate() {
+                let start = |endpoint: f64| Interval::point(endpoint);
+                let lower = start(part.lower).add(length.mul(start(drift.lower_minimum[component]))?)?.lower
+                    .max(start(part.lower).add(count.mul(start(increments.lower_minimum[component]))?)?.lower);
+                let upper = start(part.upper).add(length.mul(start(drift.upper_maximum[component]))?)?.upper
+                    .min(start(part.upper).add(count.mul(start(increments.upper_maximum[component]))?)?.upper);
+                *part = Interval::new(lower, upper)?;
+            }
+            Ok(from_parts(parts))
+        }).collect()
+    }
+
+    /// Equal uniformized steps across a duration enclosure. Uniformization is
+    /// exact for any step length; the step is halved only until exp(-mean) is
+    /// a normal binary64, so the first series weight keeps full relative
+    /// precision. Longer steps need fewer Poisson terms per unit of mean
+    /// (about 18 at mean 1, 1.3 at 700).
+    fn uniform_steps(duration: Interval, intensity: f64) -> Result<(Interval, usize)> {
+        let mut length = duration.upper;
+        let mut steps = 1usize;
+        while length * intensity > MAXIMUM_STEP_POISSON_MEAN {
+            length *= 0.5;
+            steps = steps.checked_mul(2).ok_or("inventory step count overflow")?;
+        }
+        Ok((duration.div_positive(Interval::point(steps as f64))?, steps))
+    }
+
+    /// Consecutive Funding periods outside every query window. Every period
+    /// is propagated with one common duration enclosure D (the hull of the
+    /// periods) and the hull C of their settlement cash, so each computed
+    /// period map lies below psi(x) = min over d in D of T_d(x) + min C and
+    /// above its upper counterpart, for every period at once. Both are
+    /// monotone and commute with constant shifts, so once two consecutive
+    /// period-end vectors are known the MacQueen bounds carry the endpoints
+    /// over the remaining periods: l(t_p + k) >= u_p + k a with
+    /// a = min_q (u_p - u_{p-1})_q. Published nodes stay before their own
+    /// settlement, whose cash interval is removed from the period-end bound.
+    #[allow(clippy::too_many_arguments)]
+    fn periodic_run(
+        &self, times: &[f64], cashes: &[&InventoryFunding], values: Vec<ValueVector>, sparse: &SparsePropagation,
+        scratch: &mut SparseScratch, work: &mut dyn SolverWork, output: &mut InventoryValues,
+    ) -> Result<Vec<ValueVector>> {
+        let periods = cashes.len();
+        if times.len() != periods + 1 || periods == 0 {
+            return Err("invalid inventory Funding period run".into());
+        }
+        let mut duration: Option<Interval> = None;
+        for pair in times.windows(2) {
+            let length = Interval::point(pair[1]).sub(Interval::point(pair[0]))?;
+            duration = Some(duration.map_or(length, |prior| prior.hull(length)));
+        }
+        let duration = duration.ok_or("empty inventory Funding period run")?;
+        let (step, steps) = Self::uniform_steps(duration, sparse.intensity)?;
+        charge(work, periods.saturating_mul(self.states.len()))?;
+        reserve_solver_items::<Interval>(work, self.states.len())?;
+        let cash = (0..self.states.len()).map(|state| {
+            let mut hull: Option<Interval> = None;
+            for settlement in cashes {
+                let cash = *settlement.cash_by_state.get(state).ok_or("Funding has no cash for an inventory state")?;
+                hull = Some(hull.map_or(cash, |prior| prior.hull(cash)));
+            }
+            hull.ok_or_else(|| "empty Funding cash hull".into())
+        }).collect::<Result<Vec<_>>>()?;
+        let tolerance = value_parts(&self.time_value_tolerance);
+        let mut current = values;
+        let mut previous: Option<Vec<ValueVector>> = None;
+        for period in 0..periods {
+            let left = periods - period;
+            if let Some(previous) = &previous {
+                let increments = Self::step_drift(&current, previous)?;
+                if (0..5).all(|component| {
+                    (left as f64) * (increments.lower_span[component] + increments.upper_span[component])
+                        <= tolerance[component].upper
+                }) {
+                    let drift = self.endpoint_drift(sparse, &current, work)?;
+                    let mut settled = current.clone();
+                    for skipped in 1..=left {
+                        work.charge(self.states.len())?;
+                        reserve_solver_items::<ValueVector>(work, self.states.len().saturating_mul(2))?;
+                        let band = Self::shifted_drift_band(&current, &increments, &drift, skipped - 1, duration)?;
+                        settled = Self::shifted(&current, &increments, skipped)?;
+                        let mut point = settled.clone();
+                        for (value, cash) in point.iter_mut().zip(&cashes[period + skipped - 1].cash_by_state) {
+                            value.profit = value.profit.sub(*cash)?;
+                        }
+                        output.nodes.push(times[period + skipped]);
+                        output.points.push(point);
+                        output.bands.push(band);
+                    }
+                    return Ok(settled);
+                }
+            }
+            let mut next = self.extrapolated_segment(times[period + 1], current.clone(), step, steps, sparse, scratch, work, output)?;
+            for (value, cash) in next.iter_mut().zip(&cash) {
+                value.profit = value.profit.add(*cash)?;
+            }
+            previous = Some(std::mem::replace(&mut current, next));
+        }
+        Ok(current)
+    }
+
+    /// The MacQueen endpoint bounds `count` steps after the current cut.
+    fn shifted(current: &[ValueVector], increments: &EndpointDrift, count: usize) -> Result<Vec<ValueVector>> {
+        let count = Interval::point(count as f64);
+        current.iter().map(|value| {
+            let mut parts = value_parts(value);
+            for (component, part) in parts.iter_mut().enumerate() {
+                let lower = Interval::point(part.lower).add(count.mul(Interval::point(increments.lower_minimum[component]))?)?.lower;
+                let upper = Interval::point(part.upper).add(count.mul(Interval::point(increments.upper_maximum[component]))?)?.upper;
+                *part = Interval::new(lower, upper)?;
+            }
+            Ok(from_parts(parts))
+        }).collect()
+    }
+
+    /// Enclosure of H through one period that starts `count` periods after
+    /// the current cut. The exact endpoint trajectories from u + count a and
+    /// from mu + count b are shifts of those from u and mu, so the drift
+    /// bounds computed at the current cut apply unchanged.
+    fn shifted_drift_band(
+        current: &[ValueVector], increments: &EndpointDrift, drift: &EndpointDrift, count: usize, length: Interval,
+    ) -> Result<Vec<ValueVector>> {
+        let count = Interval::point(count as f64);
+        let span = Interval::new(0.0, length.upper)?;
+        current.iter().map(|value| {
+            let mut parts = value_parts(value);
+            for (component, part) in parts.iter_mut().enumerate() {
+                let lower = Interval::point(part.lower)
+                    .add(count.mul(Interval::point(increments.lower_minimum[component]))?)?
+                    .add(span.mul(Interval::point(drift.lower_minimum[component]))?)?.lower;
+                let upper = Interval::point(part.upper)
+                    .add(count.mul(Interval::point(increments.upper_maximum[component]))?)?
+                    .add(span.mul(Interval::point(drift.upper_maximum[component]))?)?.upper;
+                *part = Interval::new(lower, upper)?;
+            }
+            Ok(from_parts(parts))
+        }).collect()
+    }
+
+    /// Remaining times the reference improvement and its consumers query:
+    /// the source domain and every successor up to one review deadline earlier.
+    fn query_window(&self, remaining: Interval) -> Result<Interval> {
+        let deadline = self.states.iter().flat_map(|state| {
+            state.original_review.iter().map(|review| review.law.deadline_seconds.upper)
+                .chain(state.rate.review().map(|review| review.law.deadline_seconds.upper))
+        }).fold(0.0_f64, f64::max);
+        let lower = Interval::point(remaining.lower).sub(Interval::point(deadline))?.lower.max(0.0);
+        Interval::new(lower, remaining.upper)
+    }
+
     /// One synchronous local improvement over the publication's remaining-time domain.
     /// Each row of alternatives contains other qualified actions for the
     /// corresponding inventory, with the same terminal disposal contract.
@@ -2359,7 +2735,8 @@ impl InventoryPolicy {
             return Err("invalid inventory improvement domain".into());
         }
         work.constrain(self.maximum_solver_work);
-        let values = self.solve(horizon, &[remaining.lower, remaining.upper], work)?;
+        let window = self.query_window(remaining)?;
+        let values = self.solve(horizon, &[window], work)?;
         let mut query = InventoryQuery::new(&values);
         charge(work, self.states.len())?;
         let (points, bands) = values.time_slices(remaining)?;
@@ -2511,7 +2888,7 @@ impl InventoryPolicy {
         }
         let mut values = match initial_values {
             Some(values) => values,
-            None => self.solve(horizon, &[remaining.lower, remaining.upper], work)?,
+            None => self.solve(horizon, &[window], work)?,
         };
         // The selected policy's semigroup enclosure is the residual operand.
         // Apply model error before rechecking any action on that policy.
@@ -2916,8 +3293,11 @@ impl InventoryPolicy {
     }
 
     /// Uniformized sparse steps act on the value vector; no transition matrix
-    /// is formed. Only error-selected query bands and settlement boundaries are published.
-    fn solve(&self, horizon: f64, query_boundaries: &[f64], work: &mut dyn SolverWork) -> Result<InventoryValues> {
+    /// is formed. Inside the query windows bands are refined to the time
+    /// tolerance. Elsewhere each Funding-free stretch publishes only its end
+    /// and one enclosing band, and long stretches are crossed by monotone
+    /// endpoint bounds once their drift is settled.
+    fn solve(&self, horizon: f64, windows: &[Interval], work: &mut dyn SolverWork) -> Result<InventoryValues> {
         self.validate()?;
         if !horizon.is_finite() || horizon <= 0.0
             || self.funding.last().is_some_and(|cash| cash.remaining_seconds > horizon)
@@ -2927,7 +3307,8 @@ impl InventoryPolicy {
         let mut values = self.states.iter().map(|state| state.disposal.clone()).collect::<Vec<_>>();
         let mut result = InventoryValues { horizon, lots: self.states.iter().map(|state| state.lots).collect(),
             nodes: vec![0.0], points: vec![values.clone()], bands: Vec::new() };
-        let mut boundaries: Vec<_> = query_boundaries.iter().copied()
+        for window in windows { window.validate()?; }
+        let mut boundaries: Vec<_> = windows.iter().flat_map(|window| [window.lower, window.upper])
             .filter(|&cut| 0.0 < cut && cut < horizon)
             .chain(self.funding.iter().map(|cash| cash.remaining_seconds))
             .chain(std::iter::once(horizon))
@@ -2936,10 +3317,14 @@ impl InventoryPolicy {
         boundaries.dedup();
         let mut funding = self.funding.iter().peekable();
         let mut propagation: Option<(SparsePropagation, SparseScratch)> = None;
+        let outside = |start: f64, end: f64| !windows.iter().any(|window| window.lower <= start && end <= window.upper);
+        let settles = |time: f64| self.funding.iter().any(|cash| cash.remaining_seconds == time);
         let mut start = 0.0;
-        for end in boundaries {
+        let mut index = 0;
+        while index < boundaries.len() {
+            let end = boundaries[index];
             reserve_solver_items::<ValueVector>(work, self.states.len().saturating_mul(8))?;
-            if end > start && intensity == 0.0 {
+            if intensity == 0.0 {
                 charge(work, self.states.len())?;
                 let duration = Interval::point(end).sub(Interval::point(start))?;
                 let mut band = Vec::with_capacity(values.len());
@@ -2952,17 +3337,7 @@ impl InventoryPolicy {
                 result.nodes.push(end);
                 result.points.push(values.clone());
                 result.bands.push(band);
-            } else if end > start {
-                // Uniformization is exact for any step length. Halve the step only
-                // until exp(-mean) is a normal binary64, so the first series
-                // weight keeps full relative precision. Longer steps need fewer
-                // Poisson terms per unit of mean (about 18 at mean 1, 1.3 at 700).
-                let mut duration = end - start;
-                let mut steps = 1usize;
-                while duration * intensity > MAXIMUM_STEP_POISSON_MEAN {
-                    duration *= 0.5;
-                    steps = steps.checked_mul(2).ok_or("inventory step count overflow")?;
-                }
+            } else {
                 let (sparse, scratch) = match &mut propagation {
                     Some((sparse, scratch)) => (&*sparse, scratch),
                     None => {
@@ -2972,7 +3347,30 @@ impl InventoryPolicy {
                         (&*sparse, scratch)
                     }
                 };
-                values = self.publish_segment(start, end, &values, None, steps, 0, sparse, scratch, work, &mut result)?;
+                // Consecutive Funding periods outside every query window.
+                let mut periods = 0;
+                let mut cut = start;
+                while start > 0.0 && settles(start) && index + periods < boundaries.len()
+                    && settles(boundaries[index + periods]) && outside(cut, boundaries[index + periods])
+                {
+                    cut = boundaries[index + periods];
+                    periods += 1;
+                }
+                if periods >= 3 {
+                    let times = std::iter::once(start).chain(boundaries[index..index + periods].iter().copied()).collect::<Vec<_>>();
+                    let cashes = times[1..].iter().map(|&time| funding.next_if(|cash| cash.remaining_seconds == time)
+                        .ok_or_else(|| "inventory Funding period lost its settlement".to_string())).collect::<Result<Vec<_>>>()?;
+                    values = self.periodic_run(&times, &cashes, values, sparse, scratch, work, &mut result)?;
+                    start = times[periods];
+                    index += periods;
+                    continue;
+                }
+                let (step, steps) = Self::uniform_steps(Interval::point(end).sub(Interval::point(start))?, intensity)?;
+                values = if outside(start, end) {
+                    self.extrapolated_segment(end, values, step, steps, sparse, scratch, work, &mut result)?
+                } else {
+                    self.publish_segment(start, end, &values, None, steps, 0, sparse, scratch, work, &mut result)?
+                };
             }
             if let Some(funding) = funding.next_if(|cash| cash.remaining_seconds == end) {
                 // At the boundary itself the cash has settled. For every
@@ -2982,6 +3380,7 @@ impl InventoryPolicy {
                 }
             }
             start = end;
+            index += 1;
         }
         self.validate_request_envelope(
             result.points.last().ok_or("inventory solve has no terminal source row")?,
@@ -3021,33 +3420,7 @@ impl InventoryPolicy {
             Some(next) => next,
             None => self.propagate(start, end, values, steps, depth, sparse, scratch, work)?,
         };
-        charge(work, self.states.len())?;
-        // dH/dh = exp(hL)(LH(0)+r). A stochastic semigroup contracts
-        // the componentwise global hull of the initial derivative.
-        // Jump targets are the generator row after its diagonal entry.
-        let jump_targets = |index: usize| &sparse.targets[sparse.row_ends[index] + 1..sparse.row_ends[index + 1]];
-        let derivatives = self.states.iter().zip(values).enumerate().map(|(index, (state, value))| {
-            state.jumps.iter().zip(jump_targets(index)).try_fold(state.rate.vector()?.clone(), |flow, (jump, &target)| {
-                flow.add(&values[target].sub(value)?.scale(jump.rate_per_second)?)
-            })
-        }).collect::<Result<Vec<_>>>()?;
-        let derivative = derivatives.iter().try_fold(ValueVector::zero(), |bound, local| bound.hull(local))?;
-        // H''(h) = exp(hL)LH'(0). The chord error is bounded by h^2/8
-        // times the curvature magnitude, and vanishes for affine value paths.
-        let curvature = self.states.iter().zip(&derivatives).enumerate().try_fold(
-            ValueVector::zero(), |bound, (index, (state, origin))| {
-                let local = state.jumps.iter().zip(jump_targets(index)).try_fold(ValueVector::zero(), |sum, (jump, &target)| {
-                    sum.add(&derivatives[target].sub(origin)?.scale(jump.rate_per_second)?)
-                })?;
-                bound.hull(&local)
-            },
-        )?;
-        let flow = derivative.scale(Interval::new(0.0, duration.upper)?)?;
-        let chord_factor = duration.mul(duration)?.scale(0.125)?.upper;
-        let chord_error = curvature.scale(Interval::new(-chord_factor, chord_factor)?)?;
-        let bands = values.iter().zip(&next).map(|(left, right)| {
-            left.add(&flow)?.intersect(&left.hull(right)?.add(&chord_error)?)
-        }).collect::<Result<Vec<_>>>()?;
+        let bands = self.segment_band(sparse, values, &next, duration, work)?;
         let within = |band: &ValueVector, endpoints: &ValueVector| -> bool {
             let fits = |range: Interval, exact: Interval, tolerance: Interval| {
                 exact.lower - range.lower <= tolerance.upper && range.upper - exact.upper <= tolerance.upper
@@ -3378,7 +3751,7 @@ mod tests {
         });
         let mut work = 1_000_000usize;
         assert!(work < policy.states.len().pow(3));
-        let values = policy.solve(horizon, &[], &mut work)?;
+        let values = policy.solve(horizon, &[Interval::new(0.0, horizon)?], &mut work)?;
         let mut query = InventoryQuery::new(&values);
         let expected = |t: f64| {
             let flow = 5.0 * t - 0.7 * (1.0 - (-10.0 * t).exp());
@@ -3391,7 +3764,7 @@ mod tests {
         }
         let endpoint = query.evaluate((0, 0), Interval::point(horizon))?.profit;
         assert!(endpoint.width() < 1e-7);
-        let error = policy.solve(horizon, &[], &mut 32usize).unwrap_err();
+        let error = policy.solve(horizon, &[Interval::point(horizon)], &mut 32usize).unwrap_err();
         assert!(error.contains("solver budget exhausted"));
         Ok(())
     }
@@ -3522,7 +3895,7 @@ mod tests {
             cash_by_state: vec![Interval::point(3.0); 2],
         });
         let mut work = policy.maximum_solver_work;
-        let values = policy.solve(86_400.0, &[], &mut work)?;
+        let values = policy.solve(86_400.0, &[Interval::new(0.0, 86_400.0)?], &mut work)?;
         assert!(values.nodes.len() <= 16, "{:?}", values.nodes);
         assert!(values.nodes.contains(&36_000.0));
         assert_eq!(values.nodes.last(), Some(&86_400.0));

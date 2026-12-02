@@ -47,6 +47,15 @@ impl ValueVector {
         for (_, value) in branches.clone() {
             value.validate()?;
         }
+        Self::validated_conditional_mixture(branches, scratch)
+    }
+
+    /// The same mixture for callers that already validated the probability
+    /// mass of this exact branch law and every branch value.
+    pub(super) fn validated_conditional_mixture<'a, I>(branches: I, scratch: &mut MixtureScratch) -> Result<Self>
+    where
+        I: Iterator<Item = (Interval, &'a Self)> + Clone,
+    {
         let mut supported = branches.clone().filter(|(p, _)| p.upper > 0.0);
         let first = supported.next().ok_or("conditional mixture has no supported outcome")?;
         let mut binary = None;
@@ -347,24 +356,85 @@ fn minimum_mixture(
 }
 
 fn minimum_mixture_sorted(endpoints: &[(Interval, f64)], suffix_mass: &mut [f64]) -> Result<f64> {
-    let mut mandatory = Interval::point(0.0);
+    // The same outward-rounded interval operations as Interval, including
+    // their exact zero and unit shortcuts, on endpoints that are already
+    // validated. A non-finite intermediate leaves a non-finite result.
+    let zero = RawInterval(0.0, 0.0);
+    let mut mandatory = zero;
     for ((probability, _), suffix) in endpoints.iter().zip(suffix_mass.iter_mut()).rev() {
-        *suffix = mandatory.lower;
-        mandatory = mandatory.add(Interval::point(probability.lower))?;
+        *suffix = mandatory.0;
+        mandatory = mandatory.add(RawInterval::point(probability.lower));
     }
-    let mut capacity = Interval::point(0.0);
-    let mut minimum = Interval::point(endpoints.last().ok_or("empty mixture")?.1);
+    let mut capacity = zero;
+    let last = endpoints.last().ok_or("empty mixture")?.1;
+    let mut minimum = RawInterval::point(last);
     for (index, adjacent) in endpoints.windows(2).enumerate() {
         let [(probability, left), (_, right)] = adjacent else {
             return Err("invalid mixture endpoint window".into());
         };
-        capacity = capacity.add(Interval::point(probability.upper))?;
-        let available = Interval::point(1.0).sub(Interval::point(suffix_mass[index]))?;
-        let mass = capacity.upper.min(available.upper).clamp(0.0, 1.0);
-        let gap = Interval::point(*right).sub(Interval::point(*left))?;
-        minimum = minimum.sub(gap.scale(mass)?)?;
+        capacity = capacity.add(RawInterval::point(probability.upper));
+        let available = RawInterval::point(1.0).sub(RawInterval::point(suffix_mass[index]));
+        let mass = capacity.1.min(available.1).clamp(0.0, 1.0);
+        if !capacity.1.is_finite() || !available.1.is_finite() {
+            return Err("invalid cell interval".into());
+        }
+        let gap = RawInterval::point(*right).sub(RawInterval::point(*left));
+        minimum = minimum.sub(gap.mul(RawInterval::point(mass)));
     }
-    Ok(minimum.lower)
+    if !(minimum.0.is_finite() && minimum.1.is_finite() && mandatory.0.is_finite() && mandatory.1.is_finite()) {
+        return Err("invalid cell interval".into());
+    }
+    Ok(minimum.0)
+}
+
+/// Interval arithmetic without per-operation validation, for the mixture
+/// inner loop. Each operation matches the corresponding Interval method.
+#[derive(Clone, Copy, PartialEq)]
+struct RawInterval(f64, f64);
+
+impl RawInterval {
+    #[inline]
+    fn point(value: f64) -> Self {
+        Self(value, value)
+    }
+    #[inline]
+    fn is_zero(self) -> bool {
+        self.0 == 0.0 && self.1 == 0.0
+    }
+    #[inline]
+    fn add(self, other: Self) -> Self {
+        if self.is_zero() {
+            return other;
+        }
+        if other.is_zero() {
+            return self;
+        }
+        Self((self.0 + other.0).next_down(), (self.1 + other.1).next_up())
+    }
+    #[inline]
+    fn sub(self, other: Self) -> Self {
+        if self.0 == self.1 && self == other {
+            return Self(0.0, 0.0);
+        }
+        self.add(Self(-other.1, -other.0))
+    }
+    #[inline]
+    fn mul(self, other: Self) -> Self {
+        if self.is_zero() || other.is_zero() {
+            return Self(0.0, 0.0);
+        }
+        if self == Self(1.0, 1.0) {
+            return other;
+        }
+        if other == Self(1.0, 1.0) {
+            return self;
+        }
+        let products = [self.0 * other.0, self.0 * other.1, self.1 * other.0, self.1 * other.1];
+        Self(
+            products.iter().copied().fold(f64::INFINITY, f64::min).next_down(),
+            products.iter().copied().fold(f64::NEG_INFINITY, f64::max).next_up(),
+        )
+    }
 }
 
 /// Risk and resource shadow prices used by the operating constraint contract.
