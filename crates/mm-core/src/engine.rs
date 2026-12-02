@@ -3922,45 +3922,6 @@ impl State {
         self.current_publication(now_ns)
     }
 
-    fn reference_use(
-        &self,
-        control: &ControlSnapshot,
-        now_ns: u64,
-        working_cut: Option<&str>,
-        execution_signature: &str,
-        pending_command_headroom: usize,
-    ) -> Result<crate::control::select::ReferenceUse> {
-        use crate::control::{select::ReferenceUse, snapshot::ContinuationApproximation};
-        use crate::control::mark_risk::MarkClock;
-        if control.transport.is_some()
-            || control.continuation.official_mark_risk.as_ref().is_some_and(|mark| {
-                matches!(mark.variation.clock, MarkClock::LocalRenewalEstimate { .. })
-            })
-        {
-            return Ok(ReferenceUse::Approximate);
-        }
-        let ContinuationApproximation::LocalReview {
-            cut_sha256, valuation_inputs_sha256, stationary_wait_inputs, ..
-        } = &control.continuation.approximation else {
-            return Ok(ReferenceUse::Conditional);
-        };
-        if let Some(expected) = stationary_wait_inputs
-            && self.stationary_wait_inputs(execution_signature, pending_command_headroom)? == *expected
-        {
-            return Ok(ReferenceUse::StationaryWait);
-        }
-        if now_ns == control.published_at_ns
-            && (working_cut == Some(cut_sha256.as_str())
-                || valuation_inputs_sha256.as_ref().is_some_and(|expected| {
-                    self.local_review_inputs(execution_signature, pending_command_headroom)
-                        .is_ok_and(|actual| actual == *expected)
-                }))
-        {
-            return Ok(ReferenceUse::Conditional);
-        }
-        Ok(ReferenceUse::Approximate)
-    }
-
     fn current_publication(&self, now_ns: u64) -> Result<&ControlSnapshot> {
         let control = self.control.as_deref().ok_or("Unknown: no published continuation")?;
         if control.review_expired(now_ns) {
@@ -4467,10 +4428,6 @@ impl State {
                 }
                 {
                     let inputs = self.control_inputs(now_ns)?;
-                    let reference = self.reference_use(
-                        control, evaluated_ns, working_transition_cut.as_deref(),
-                        &execution_signature, self.pending_command_headroom()?,
-                    )?;
                     if record.review_ns > Self::economic_review_deadline(control, &model, inputs.funding_review_limit_ns) {
                         return Err("economic decision exceeds its review deadline".into());
                     }
@@ -4487,7 +4444,7 @@ impl State {
                         Action::Post { .. } | Action::Cancel { .. } | Action::Amend { .. } => {
                             if working_transition_cut.is_none()
                                 || record.working_transition_cut.as_ref() != working_transition_cut.as_ref()
-                                || !record.decision.economic_admission_matches(chosen, reference)
+                                || !record.decision.economic_admission_matches(chosen)
                             {
                                 return Err("economic command lacks a positive live advantage estimate".into());
                             }

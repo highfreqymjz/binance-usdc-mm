@@ -1201,16 +1201,6 @@ impl FrozenInventoryPolicy {
         self.rows.iter().map(|row| (row.lots, row.action))
     }
 
-    /// The policy's single quote at `lots` for the current live execution,
-    /// which posts one leg: None for Wait, for a two-sided action (see
-    /// `current_quotes`) or without a solve touch.
-    pub(crate) fn current_quote(&self, lots: i64, touch_ticks: [i64; 2]) -> Option<(i8, i64, i64, f64)> {
-        match self.current_quotes(lots, touch_ticks)? {
-            (legs, improvement) if legs.len() == 1 => legs.first().map(|&(side, price, lots)| (side, price, lots, improvement)),
-            _ => None,
-        }
-    }
-
     /// The policy's quote legs (side, price ticks, lots) at `lots`, each
     /// re-anchored to the current touch at the same distance from its own
     /// side's touch as at the solve cut, with the action's SMDP advantage per
@@ -2217,6 +2207,38 @@ thread_local! {
     /// interval flow and jump-rate mixtures are built only when a selected
     /// action is materialized.
     static POINT_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `scan` under the point scan: candidates keep only what their point
+/// review law reads. The live decision scores its candidates this way.
+pub(crate) fn with_point_scan<T>(scan: impl FnOnce() -> T) -> T {
+    let previous = POINT_SCAN.with(|flag| flag.replace(true));
+    let result = scan();
+    POINT_SCAN.with(|flag| flag.set(previous));
+    result
+}
+
+impl InventoryValues {
+    /// Point value score of inventory `lots` with `remaining` seconds left
+    /// (#407 K6/K7), for `R_a + Σ P_a(q') V(q', t − τ_a)`. The finite-horizon
+    /// publication adds a Funding node's cash before publishing that node,
+    /// so the band above it already carries it; inside a band the values are
+    /// affine in t and linear interpolation between its two ends is exact.
+    pub(crate) fn point_score(&self, lots: i64, remaining: f64, constraints: &OperatingConstraints) -> Result<f64> {
+        let (state, _) = self.covered_indices((lots, lots))?;
+        if !(remaining.is_finite() && (0.0..=self.horizon).contains(&remaining)) {
+            return Err("Unknown: remaining time outside inventory value coverage".into());
+        }
+        let score = |node: usize| -> Result<f64> { Ok(constraints.score(&self.points[node][state])?.midpoint()) };
+        let node = self.nodes.partition_point(|&time| time <= remaining);
+        if self.nodes[node - 1] == remaining {
+            return score(node - 1);
+        }
+        let (low, high) = (self.nodes[node - 1], self.nodes[node]);
+        let left = score(node - 1)?;
+        let weight = (remaining - low) / (high - low);
+        Ok(left + weight * (score(node)? - left))
+    }
 }
 
 impl InventoryState {
