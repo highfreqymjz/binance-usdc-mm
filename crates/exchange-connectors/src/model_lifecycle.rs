@@ -363,7 +363,12 @@ impl Lifecycle {
         if let Some(model) = engine.state().model.clone()
             && Self::coverage_returned(engine.state(), now_ns, model.support.maximum_market_age_ns)
         {
-            match engine.recover_market(now_ns) {
+            let recover_started = std::time::Instant::now();
+            let recovered = engine.recover_market(now_ns);
+            if recover_started.elapsed().as_millis() >= 200 {
+                eprintln!("market recovery took {} ms", recover_started.elapsed().as_millis());
+            }
+            match recovered {
                 Ok(_) => {
                     self.status.market_recoveries += 1;
                     notes.push(Note {
@@ -383,7 +388,11 @@ impl Lifecycle {
         // The learning host's release.
         let release = match self.learning.as_mut() {
             Some(learning) => {
+                let host_started = std::time::Instant::now();
                 let release = learning.tick(engine);
+                if host_started.elapsed().as_millis() >= 200 {
+                    eprintln!("learning host tick took {} ms", host_started.elapsed().as_millis());
+                }
                 self.status.learning = Some(learning.status().clone());
                 release
             }
@@ -393,7 +402,11 @@ impl Lifecycle {
             Ok(Some(publication)) => {
                 self.status.published_model_sha256 = Some(publication.model_sha256.clone());
                 self.status.published_control_sha256 = publication.snapshot_sha256.clone();
+                let consume_started = std::time::Instant::now();
                 self.consume(engine, session, &publication, now_ns, &mut notes)?;
+                if consume_started.elapsed().as_millis() >= 200 {
+                    eprintln!("publication consume took {} ms", consume_started.elapsed().as_millis());
+                }
             }
             Ok(None) => {}
             Err(reason) => self.status.refusal = Some(format!("learning: {reason}")),
@@ -486,7 +499,11 @@ impl Lifecycle {
                     self.status.refusal = Some("market installation awaits evidence after the public history origin".into());
                     return Ok(());
                 }
-                match engine.install_model(model.clone(), now_ns, Some(memory_cut)) {
+                let install_started = std::time::Instant::now();
+                let installed = engine.install_model(model.clone(), now_ns, Some(memory_cut));
+                eprintln!("model install: {} ms ({})", install_started.elapsed().as_millis(),
+                    if installed.is_ok() { "ok" } else { "refused" });
+                match installed {
                     Ok(_) => {
                         session.configure_model(&self.policy);
                         self.status.installs += 1;

@@ -545,6 +545,7 @@ impl Host {
     /// Collect finished background work, start what is due, and return the
     /// latest release for the lifecycle to install.
     pub(crate) fn tick(&mut self, engine: &mut Engine) -> Result<Option<Arc<Publication>>> {
+        let tick_started = Instant::now();
         let mut decided = false;
         loop {
             match self.outcomes.try_recv() {
@@ -618,6 +619,8 @@ impl Host {
                 }
             }
         }
+        if tick_started.elapsed().as_millis() >= 200 { eprintln!("learning outcomes/resync took {} ms", tick_started.elapsed().as_millis()); }
+        let phase_started = Instant::now();
         if learning.failure.is_none() {
             match learning.public.publish_adaptive(policy) {
                 Ok(changed) => decided |= changed,
@@ -630,6 +633,8 @@ impl Host {
                 decided = true;
             }
         }
+        if phase_started.elapsed().as_millis() >= 200 { eprintln!("learning publish/fit took {} ms", phase_started.elapsed().as_millis()); }
+        let phase_started = Instant::now();
         // The continuation and its release stand at a cut with a confirmed
         // position and granted account health; the event thread waits for one.
         let confirmed = state.position_confirmed && state.health.is_some();
@@ -667,6 +672,8 @@ impl Host {
                 self.awaiting = None;
             }
         }
+        if phase_started.elapsed().as_millis() >= 200 { eprintln!("learning solve start took {} ms", phase_started.elapsed().as_millis()); }
+        let phase_started = Instant::now();
         if self.status_written.is_none_or(|at| at.elapsed() >= public_learner::STATUS_INTERVAL) {
             self.status_written = Some(Instant::now());
             let started = Instant::now();
@@ -682,6 +689,7 @@ impl Host {
                 }
             }
         }
+        if phase_started.elapsed().as_millis() >= 200 { eprintln!("learning status took {} ms", phase_started.elapsed().as_millis()); }
         self.status.failure = learning.failure.clone();
         self.status.fit_running = learning.public.fit_running();
         self.status.solve_running = self.solving;
