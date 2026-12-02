@@ -198,6 +198,175 @@ struct OrderTrack {
     total_atoms: i64,
 }
 
+/// One own resting generation followed through the same-price FIFO: the
+/// external queue bound ahead of it when it first rested, the running bound
+/// since, and the ordinary same-price aggressor quantity printed against its
+/// side before the print that first reached it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueTrack {
+    order_id: u64,
+    generation: u64,
+    side: i8,
+    price_atoms: i64,
+    ahead_at_rest_lots: i64,
+    ahead_bound_lots: i64,
+    traded_lots: i64,
+    /// Native trade id range and lots of the latest counted print, so the
+    /// print that carried the first own fill is not counted as queue ahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_print: Option<((u64, u64), i64)>,
+}
+
+/// Evidence of the trade share of queue-ahead depletion (final design §6:
+/// the queue ahead A leaves by ordinary same-price service V or by cancels
+/// C). Per generation the depleted queue ahead is D = A₀ when the order was
+/// first reached (FIFO: nothing external is left ahead), otherwise the fall
+/// of the running level bound A₀ − A_end; the trade-consumed part is
+/// T = min(V, D), with V the ordinary (non-RPI) aggressor lots printed at the
+/// order's price before the print that first filled it.
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct QueueServiceStatistics {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    open: Vec<QueueTrack>,
+    /// Generations with positive depletion.
+    generations: u64,
+    traded_lots: u64,
+    depleted_lots: u64,
+    depleted_lots_squared: u128,
+}
+
+impl QueueServiceStatistics {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn close(&mut self, track: &QueueTrack, reached: bool) {
+        let depleted = if reached {
+            track.ahead_at_rest_lots
+        } else {
+            track.ahead_at_rest_lots - track.ahead_bound_lots
+        }.max(0);
+        if depleted == 0 {
+            return;
+        }
+        let traded = track.traded_lots.clamp(0, depleted);
+        let depleted = depleted.unsigned_abs();
+        self.generations = self.generations.saturating_add(1);
+        self.traded_lots = self.traded_lots.saturating_add(traded.unsigned_abs());
+        self.depleted_lots = self.depleted_lots.saturating_add(depleted);
+        self.depleted_lots_squared = self.depleted_lots_squared
+            .saturating_add(u128::from(depleted) * u128::from(depleted));
+    }
+
+    fn observe(&mut self, before: &State, event: &Event, after: &State) {
+        let covered = |state: &State| state.book.invalid.is_none()
+            && !state.public_sources.values().any(|source| source.identified_gap());
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || after.clock_ns < before.clock_ns || !covered(before) || !covered(after)
+        {
+            // Prints may be missing: the open generations are not evidence.
+            self.open.clear();
+            return;
+        }
+        let lot = after.config.contract.units().lot;
+        if lot <= 0 {
+            self.open.clear();
+            return;
+        }
+        let facts: &[mm_core::input::Fact] = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => &frame.facts,
+            _ => &[],
+        };
+        let mut reached: Vec<(u64, u64)> = Vec::new();
+        for fact in facts {
+            match fact {
+                mm_core::input::Fact::PublicTrade(trade) => {
+                    let lots = trade.normal_quantity.unwrap_or(trade.quantity) / lot;
+                    for track in &mut self.open {
+                        // The aggressor side opposite the resting order at its price.
+                        if trade.price == track.price_atoms && trade.side == -track.side {
+                            track.traded_lots = track.traded_lots.saturating_add(lots);
+                            track.last_print = trade.trade_ids.map(|range| (range, lots));
+                        }
+                    }
+                }
+                mm_core::input::Fact::Fill { order_id, generation, trade } => {
+                    if let Some(track) = self.open.iter_mut().find(|track| track.order_id == *order_id
+                        && generation.is_none_or(|generation| generation == track.generation))
+                    {
+                        if let (Some(id), Some(((first, last), lots))) = (trade.native_trade_id, track.last_print)
+                            && (first..=last).contains(&id)
+                        {
+                            track.traded_lots -= lots;
+                        }
+                        reached.push((track.order_id, track.generation));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let orders = &after.execution.orders;
+        let mut index = 0;
+        while index < self.open.len() {
+            let track = &self.open[index];
+            let key = mm_core::joint::control::OrderKey { id: track.order_id, generation: track.generation };
+            let belief = orders.get(&key);
+            let filled = reached.contains(&(track.order_id, track.generation))
+                || belief.is_some_and(|order| order.filled_lots > 0);
+            if filled || belief.is_none_or(|order| !order.resting) {
+                let track = self.open.swap_remove(index);
+                self.close(&track, filled);
+                continue;
+            }
+            if let Some(bound) = belief.and_then(|order| order.same_level_ahead_lots) {
+                self.open[index].ahead_bound_lots = self.open[index].ahead_bound_lots.min(bound);
+            }
+            index += 1;
+        }
+        let tick = after.config.contract.units().tick;
+        for (key, order) in orders.iter() {
+            if order.reduce_only || !order.resting || order.filled_lots != 0
+                || self.open.iter().any(|track| (track.order_id, track.generation) == (key.id, key.generation))
+                || before.execution.orders.get(key).is_some_and(|prior| prior.resting)
+            {
+                // Only a generation seen from its first resting state, unfilled.
+                continue;
+            }
+            let Some(ahead) = order.same_level_ahead_lots else { continue };
+            self.open.push(QueueTrack {
+                order_id: key.id,
+                generation: key.generation,
+                side: order.side,
+                price_atoms: order.price_ticks.saturating_mul(tick),
+                ahead_at_rest_lots: ahead,
+                ahead_bound_lots: ahead,
+                traded_lots: 0,
+                last_print: None,
+            });
+        }
+    }
+
+    /// The point trade share ΣT/ΣD and a Hoeffding enclosure of the
+    /// depletion-weighted mean of the per-generation shares T_i/D_i, at the
+    /// touch laws' anytime threshold. Unknown without depleted queue ahead.
+    fn law(&self) -> Result<(Option<f64>, Interval)> {
+        if self.depleted_lots == 0 {
+            return Ok((None, Interval::new(0.0, 1.0)?));
+        }
+        let depleted = Interval::from_integer(i128::from(self.depleted_lots));
+        let share = Interval::from_integer(i128::from(self.traded_lots)).div_positive(depleted)?.probability()?;
+        let point = self.traded_lots as f64 / self.depleted_lots as f64;
+        let concentration = Interval::from_integer(i128::try_from(self.depleted_lots_squared)
+            .map_err(|_| "queue depletion moment overflow")?)
+            .div_positive(depleted.mul(depleted)?)?;
+        let margin = touch_log_threshold(self.generations)?.mul(concentration)?.scale(0.5)?.sqrt()?.upper;
+        let enclosure = share.add(Interval::new(-margin, margin)?)?.probability()?;
+        Ok((Some(point.clamp(enclosure.lower, enclosure.upper)), enclosure))
+    }
+}
+
 const MAX_FILL_OUTCOMES: usize = 20_000;
 
 fn retain_execution_sample(samples: &mut VecDeque<f64>, sample: f64) {
@@ -331,6 +500,9 @@ struct ExecutionStatistics {
     markouts_awaiting_fee: BTreeMap<u64, Vec<(MarkoutSeries, f64)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     markout_fee_capacity_omissions: Option<u64>,
+    /// Trade share of queue-ahead depletion of own resting generations.
+    #[serde(default, skip_serializing_if = "QueueServiceStatistics::is_empty")]
+    queue_service: QueueServiceStatistics,
 }
 
 /// Diagnostic projection of existing schedule outcomes. The ledger supplies
@@ -698,13 +870,14 @@ impl ExecutionStatistics {
         }
     }
     fn law(&self, market: &MarketStatistics, through: Watermark) -> Result<ExecutionLaw> {
-        let service_fraction = Interval { lower: 0.0, upper: 1.0 };
+        let (service_fraction_point, service_fraction) = self.queue_service.law()?;
         let exposure = market.touch_exposure_seconds;
         if !exposure.is_finite() || exposure <= 0.0 {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
             service_fraction,
+            service_fraction_point,
             touch_shift_rates: [
                 touch_rate(market.touch_shifts[0], exposure)?,
                 touch_rate(market.touch_shifts[1], exposure)?,
@@ -727,6 +900,13 @@ impl ExecutionStatistics {
                 touch_exposure_seconds: exposure,
                 tracked_orders: self.tracked_orders,
                 through,
+                queue_service: (self.queue_service.generations > 0).then_some(
+                    mm_core::control::model::QueueServiceEvidence {
+                        generations: self.queue_service.generations,
+                        traded_lots: self.queue_service.traded_lots,
+                        depleted_lots: self.queue_service.depleted_lots,
+                    },
+                ),
             },
         })
     }
@@ -2423,6 +2603,7 @@ impl LearnerState {
         for record in &records {
             execution.consume(record, after);
         }
+        execution.queue_service.observe(before, event, after);
         execution.settle_markout_fees(before, after);
         if let Some(request) = self.continuation_refresh.as_mut() {
             let applies = if let Some(snapshot) = after.control.as_ref()
@@ -2966,7 +3147,8 @@ impl ControlSolver {
                     // spends the coverage over all counts at once), so an
                     // earlier law stays a valid enclosure and a refreshed one
                     // only tightens it. The command law (rejection, timing)
-                    // changes only with own commands and is taken at once;
+                    // and the queue service share change only with own
+                    // orders and are taken at once;
                     // the touch laws, which move with every ticker, are
                     // re-estimated at the public publication cadence of
                     // `public_learner::cadence_due` in touch shifts.
@@ -2975,6 +3157,8 @@ impl ControlSolver {
                         execution.same_execution_parameters(prior)
                             || (execution.post_rejection == prior.post_rejection
                                 && execution.confirmation_latency == prior.confirmation_latency
+                                && execution.service_fraction == prior.service_fraction
+                                && execution.service_fraction_point == prior.service_fraction_point
                                 && !super::public_learner::cadence_due(
                                     execution.evidence.touch_shifts.iter().sum(),
                                     prior.evidence.touch_shifts.iter().sum(),

@@ -159,6 +159,11 @@ pub(crate) struct InventoryReviewLaw {
     probabilities: Vec<Interval>,
     timing: Vec<InventoryReviewTiming>,
     reviews_per_second: Interval,
+    /// Per row, its probability and conditional elapsed time under the
+    /// point conditional law of the same public rows (#407 K1/K3), or None
+    /// when any row lacks one.
+    #[serde(skip)]
+    point: Option<Vec<(f64, f64)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -170,7 +175,7 @@ pub(crate) struct InventoryReviewTiming {
 
 impl InventoryReviewLaw {
     pub(crate) fn new(
-        rows: impl Iterator<Item = (Interval, InventoryReviewTiming)> + Clone,
+        rows: impl Iterator<Item = (Interval, InventoryReviewTiming, Option<(f64, f64)>)> + Clone,
         reviews_per_second: Interval,
         source_ns: u64,
         operating_end_ns: u64,
@@ -197,8 +202,20 @@ impl InventoryReviewLaw {
         work.charge(count)?;
         let mut retained = Vec::with_capacity(count);
         let mut timing = Vec::with_capacity(count);
+        let mut point = Some(Vec::with_capacity(count));
         let mut deadline_seen = false;
-        for (probability, row) in rows {
+        for (probability, row, point_row) in rows {
+            match (point_row, point.as_mut()) {
+                (Some((mass, seconds)), Some(points)) => {
+                    if !mass.is_finite() || mass < 0.0 || !seconds.is_finite()
+                        || seconds < row.support_seconds.lower || seconds > row.support_seconds.upper
+                    {
+                        return Err("invalid point inventory review row".into());
+                    }
+                    points.push((mass, seconds));
+                }
+                _ => point = None,
+            }
             let InventoryReviewTiming { expected_seconds, support_seconds, at_deadline } = row;
             expected_seconds.validate()?;
             support_seconds.validate()?;
@@ -217,7 +234,7 @@ impl InventoryReviewLaw {
         validate_mixture_mass_iter(retained.iter().map(|&p| (p, ())))?;
         Ok(Arc::new(Self {
             source_ns, operating_end_ns, review_end_ns, deadline_seconds,
-            probabilities: retained, timing, reviews_per_second,
+            probabilities: retained, timing, reviews_per_second, point,
         }))
     }
 
@@ -293,6 +310,7 @@ struct InventoryScoredOutcome {
     /// Scored reward per lot of origin inventory beyond the holding term:
     /// minus the running-risk price times the outcome's `risk_per_lot`.
     reward_per_lot: f64,
+    point_probability: Option<f64>,
 }
 
 /// One public trade executes at one price on one resting side.
@@ -620,6 +638,10 @@ pub(crate) struct InventoryReviewOutcome {
     /// this much more running risk than from zero inventory.
     #[serde(skip)]
     pub risk_per_lot: Option<Interval>,
+    /// Probability of this outcome given its row under the point
+    /// conditional law (#407 K2), when a point producer covers the row.
+    #[serde(skip)]
+    pub point_probability: Option<f64>,
 }
 
 impl InventoryReviewOutcome {
@@ -689,7 +711,7 @@ impl InventoryState {
             probability: Interval::point(1.0), signed_fill_lots: (0, 0), reward,
             signed_fill_prefix_lots: Some((0, 0)),
             order_residual: None,
-            path_score: None, path_value: None, risk_per_lot: None,
+            path_score: None, path_value: None, risk_per_lot: None, point_probability: Some(1.0),
         }).collect();
         self.original_review = Some(Arc::new(InventoryOriginalReview {
             law: Arc::clone(law), reward_source_remaining: None, row_ends, outcomes,
@@ -712,6 +734,7 @@ impl InventoryState {
         let outcomes = row_scores.iter().map(|&score| InventoryScoredOutcome {
             probability: Interval::point(1.0), signed_fill_lots: (0, 0), score, fill_score: None, path_score: None,
             reward_per_lot: 0.0,
+            point_probability: Some(1.0),
         }).collect();
         let review = InventoryReviewScores {
             weights: [constraints.running_risk, constraints.resources[REQUESTS], constraints.resources[CAPITAL_SECONDS]],
@@ -823,6 +846,7 @@ impl InventoryState {
                     outcomes.push(InventoryScoredOutcome {
                         probability: outcome.probability, signed_fill_lots: outcome.signed_fill_lots, score, fill_score, path_score: outcome.path_score,
                         reward_per_lot,
+                        point_probability: outcome.point_probability,
                     });
                 }
                 scores.push(if point_scan { Interval::point(0.0) } else { scratch.interval(branches.iter().copied())? });
@@ -2103,7 +2127,7 @@ mod tests {
                     probability: Interval::new(lower, upper)?,
                     reward: ValueVector::zero(),
                     order_residual: None,
-                    path_score: None, path_value: None, risk_per_lot: None,
+                    path_score: None, path_value: None, risk_per_lot: None, point_probability: None,
                 })
             }).collect::<Result<Vec<_>>>()?;
         for change in -1..=3 {
@@ -2227,7 +2251,13 @@ impl InventoryState {
             });
         };
         let law = &review.law;
-        let row_mass: Vec<f64> = law.probabilities.iter().map(|&p| point_of(p).max(0.0)).collect();
+        // The point conditional law of the same rows (#407 K1/K3) where the
+        // kernel produced one; otherwise the previous enclosure centers (open).
+        let point = law.point.as_ref();
+        let row_mass: Vec<f64> = match point {
+            Some(point) => point.iter().map(|&(probability, _)| probability).collect(),
+            None => law.probabilities.iter().map(|&p| point_of(p).max(0.0)).collect(),
+        };
         let total_mass: f64 = row_mass.iter().sum();
         if !(total_mass > 0.0) {
             return Err("Unknown: SMDP review law has no probability mass".into());
@@ -2239,7 +2269,10 @@ impl InventoryState {
             start = end;
             let row_probability = row_mass[row] / total_mass;
             if row_probability == 0.0 { continue; }
-            seconds += row_probability * point_of(law.timing[row].expected_seconds);
+            seconds += row_probability * match point {
+                Some(point) => point[row].1,
+                None => point_of(law.timing[row].expected_seconds),
+            };
             if let Some(tails) = review.fill_tails.get(row).and_then(Option::as_ref) {
                 let [outcome] = outcomes else {
                     return Err("FIFO continuation row lacks its single outcome".into());
@@ -2267,10 +2300,17 @@ impl InventoryState {
                 }
                 continue;
             }
-            let mass: f64 = outcomes.iter().map(|outcome| point_of(outcome.probability).max(0.0)).sum();
+            // The point outcome law (#407 K2) where the row has one; otherwise
+            // the previous enclosure centers (open).
+            let pointed = outcomes.iter().all(|outcome| outcome.point_probability.is_some());
+            let outcome_mass = |outcome: &InventoryScoredOutcome| match outcome.point_probability {
+                Some(probability) if pointed => probability,
+                _ => point_of(outcome.probability).max(0.0),
+            };
+            let mass: f64 = outcomes.iter().map(outcome_mass).sum();
             if !(mass > 0.0) { return Err("Unknown: SMDP review row has no outcome mass".into()); }
             for outcome in outcomes {
-                let probability = row_probability * point_of(outcome.probability).max(0.0) / mass;
+                let probability = row_probability * outcome_mass(outcome) / mass;
                 if probability == 0.0 { continue; }
                 let (low, high) = outcome.signed_fill_lots;
                 // A fill range without its conditional law: its center lot.
@@ -2342,14 +2382,20 @@ impl InventoryState {
             if filling.iter().chain(other).any(|outcome| outcome.path_value.is_some() || outcome.path_score.is_some()) {
                 return Err("Unknown: a two-sided quote leg has whole-path outcomes".into());
             }
-            // The other leg's expected value on this row, by its outcome law.
-            let mass: f64 = other.iter().map(|outcome| point_of(outcome.probability).max(0.0)).sum();
+            // The other leg's expected value on this row, by its point outcome
+            // law (#407 K2) where it has one, otherwise the enclosure centers.
+            let pointed = other.iter().all(|outcome| outcome.point_probability.is_some());
+            let outcome_mass = |outcome: &InventoryReviewOutcome| match outcome.point_probability {
+                Some(probability) if pointed => probability,
+                _ => point_of(outcome.probability).max(0.0),
+            };
+            let mass: f64 = other.iter().map(outcome_mass).sum();
             if !(mass > 0.0) {
                 return Err("Unknown: two-sided quote leg has no row outcome mass".into());
             }
             let mut other_value = ValueVector::zero();
             for outcome in other {
-                let weight = point_of(outcome.probability).max(0.0) / mass;
+                let weight = outcome_mass(outcome) / mass;
                 if weight > 0.0 {
                     other_value = other_value.add(&outcome.value_at_review()?.scale(Interval::point(weight))?)?;
                 }

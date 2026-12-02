@@ -117,6 +117,17 @@ pub(super) struct StepRow {
     /// External touch after the step, ticks.
     pub bid_after_ticks: i64,
     pub ask_after_ticks: i64,
+    /// The same row under the point conditional law (#407 K1/K3): its
+    /// probability and conditional elapsed time from the point hazards at the
+    /// cut. None where the row has no point law (a variable deadline, or
+    /// evidence that leaves a point Unknown); never a midpoint.
+    pub point: Option<PointRow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PointRow {
+    pub probability: f64,
+    pub elapsed_seconds: f64,
 }
 
 impl StepRow {
@@ -126,6 +137,10 @@ impl StepRow {
             support_seconds: self.time_support_seconds,
             at_deadline: self.event == EventTag::Horizon,
         }
+    }
+
+    fn point_law(&self) -> Option<(f64, f64)> {
+        self.point.map(|point| (point.probability, point.elapsed_seconds))
     }
 
     fn terminal_branch_sha256(&self, context_sha256: &str) -> Result<String> {
@@ -375,6 +390,8 @@ impl InventoryReview {
                 .ok_or("inventory review lacks the earliest deadline boundary")?.survival;
             let reward_base = RewardContext::from_input(input);
             for row in &mut rows {
+                // A deadline anywhere in a range has no single point law.
+                row.point = None;
                 if row.event == EventTag::Horizon {
                     row.probability = Interval::new(row.probability.lower, earliest_survival.upper)?;
                     row.elapsed_seconds = deadline_seconds;
@@ -430,7 +447,7 @@ impl InventoryReview {
         };
         let law = InventoryReviewLaw::new(
             rows.iter().filter(|row| row.probability.upper > 0.0)
-                .map(|row| (row.probability, row.review_timing())),
+                .map(|row| (row.probability, row.review_timing(), row.point_law())),
             reviews_per_second, input.now_ns, operating_end_ns, review_end_ns, deadline_seconds, work,
         )?;
         Ok(Self {
@@ -742,6 +759,81 @@ fn structural_command_cell(
     Ok(CommandEffectCell { probabilities, settled_fills })
 }
 
+/// The point structural Post law of one review row (#407 K2): the venue
+/// rejects with the measured rejection share r (rejections over attempts);
+/// otherwise the order joins the back of its level and, on a same-price
+/// aggregate against it at or inside the touch, fills k lots with
+/// P(F = k) = T_k − T_{k+1}, T_k = P(S ≥ ρA + k), from the point quantity
+/// law and the learned trade share ρ of the queue bound A ahead (final
+/// design §6). The rest rests unfilled through the row. None (Unknown) when
+/// the evidence leaves r or a needed ρ without a point.
+struct PointPostCell {
+    rejected: f64,
+    outstanding: f64,
+    /// P(F = k) for k = 1..=Q.
+    fills: Vec<f64>,
+}
+
+impl PointPostCell {
+    fn new(
+        quantity_laws: &[AggregateQuantityLaw], row: &StepRow, touch: &Touch, target: &KernelOrder,
+        execution: &ExecutionLaw, work: &mut dyn SolverWork,
+    ) -> Result<Option<Self>> {
+        let evidence = &execution.evidence;
+        if evidence.attempts == 0 || evidence.rejections > evidence.attempts {
+            return Ok(None);
+        }
+        let rejected = evidence.rejections as f64 / evidence.attempts as f64;
+        let accepted = 1.0 - rejected;
+        let quantity = usize::try_from(target.remaining_lots).map_err(|_| "point Post quantity overflow")?;
+        work.charge(quantity.saturating_add(1))?;
+        reserve_solver_items::<f64>(work, quantity.saturating_mul(2))?;
+        let at_touch = if target.side > 0 { target.price_ticks >= touch.bid_ticks } else { target.price_ticks <= touch.ask_ticks };
+        let channel = match (row.event, row.aggregate_channel) {
+            (EventTag::AggregateTrade { aggressor }, Some(channel))
+                if i64::from(aggressor) == -i64::from(target.side) && at_touch => Some(channel),
+            _ => None,
+        };
+        let mut tails = vec![0.0; quantity];
+        if let Some(channel) = channel {
+            let Some(share) = execution.service_fraction_point else { return Ok(None) };
+            let quantities = quantity_laws.get(channel).ok_or("point Post channel outside the market law")?;
+            let ahead = target.ahead_lots;
+            let queue = (share * ahead.upper).max(ahead.lower);
+            for (index, tail) in tails.iter_mut().enumerate() {
+                let threshold = (queue + (index + 1) as f64).ceil();
+                if !(threshold < i64::MAX as f64) {
+                    return Ok(None);
+                }
+                *tail = quantities.point_tail(threshold as i64);
+            }
+        }
+        let fills = (0..quantity).map(|index| {
+            let next = tails.get(index + 1).copied().unwrap_or(0.0);
+            accepted * (tails[index] - next).max(0.0)
+        }).collect();
+        let outstanding = accepted * (1.0 - tails.first().copied().unwrap_or(0.0)).max(0.0);
+        Ok(Some(Self { rejected, outstanding, fills }))
+    }
+
+    /// The point mass of one structural Post outcome. The fill-conditional
+    /// Mark direction has no point law yet (K4): each lot count's mass is
+    /// shared equally by its three direction outcomes, whose enclosures are
+    /// identical, as their centers were before.
+    fn probability(&self, effect: &super::model::CommandEffect<'_>) -> Option<f64> {
+        use super::model::CommandEffect;
+        Some(match effect {
+            CommandEffect::Rejected => self.rejected,
+            CommandEffect::Outstanding => self.outstanding,
+            CommandEffect::SettledFill(fill) if !fill.shape.amended_generation && fill.shape.prior_generation_lots.is_none() =>
+                usize::try_from(fill.shape.lots).ok().and_then(|lots| lots.checked_sub(1))
+                    .and_then(|index| self.fills.get(index)).copied()? / 3.0,
+            CommandEffect::Applied | CommandEffect::OldGenerationTerminated | CommandEffect::Unresolved => 0.0,
+            CommandEffect::SettledFill(_) => return None,
+        })
+    }
+}
+
 pub(super) fn command_inventory_state(
     input: &KernelInput<'_>,
     review: &mut InventoryReview,
@@ -899,6 +991,7 @@ pub(super) fn command_inventory_state(
                         path_score: constraints.map(|weights| weights.score(&value)).transpose()?,
                         path_value: Some(std::sync::Arc::new(path)),
                         risk_per_lot: None,
+                        point_probability: None,
                     })
                 }).collect::<Result<Vec<_>>>()?;
             Ok(InventoryReviewRow {
@@ -950,6 +1043,13 @@ pub(super) fn command_inventory_state(
             quantity_laws, row, &input.touch, command.operation, order, requested,
             rejection, input.execution.confirmation_latency.as_ref(), maker_fee_millibp, fee_rounding_scale,
         )?;
+        // Only a Post has a point command law so far; Cancel and Amend keep
+        // the enclosure centers in the point review law (open K2).
+        let point_cell = match (command.operation, requested) {
+            (super::model::CommandOperation::Post, Some(target)) =>
+                PointPostCell::new(quantity_laws, row, &input.touch, target, input.execution, work)?,
+            _ => None,
+        };
         // Conditioning on a private outcome can change the review duration:
         // its successor time must stay inside the review law.
         let elapsed = row.time_support_seconds;
@@ -981,6 +1081,7 @@ pub(super) fn command_inventory_state(
             forecast_data = None;
         }
         let outcomes = cell.outcomes().map(|(probability, effect)| {
+            let point_probability = point_cell.as_ref().and_then(|point| point.probability(&effect));
             let exact_zero_mark_change = matches!(&effect, CommandEffect::SettledFill(fill)
                 if fill.shape.mark_direction == 0);
             let mark_change = if let CommandEffect::SettledFill(fill) = &effect {
@@ -1046,6 +1147,7 @@ pub(super) fn command_inventory_state(
                         order_residual: None,
                         path_value: Some(std::sync::Arc::new(path)),
                         risk_per_lot: None,
+                        point_probability,
                     });
                 }
                 CommandEffect::SettledFill(fill) => {
@@ -1192,6 +1294,7 @@ pub(super) fn command_inventory_state(
                 signed_fill_prefix_lots: Some(fill_prefix),
                 reward, order_residual: Some(residual), path_score: None, path_value: None,
                 risk_per_lot: Some(risk_per_lot),
+                point_probability,
             })
         }).collect::<Result<Vec<_>>>()?;
         if let Some(data) = &mut forecast_data {
@@ -1221,6 +1324,9 @@ pub(super) struct InventoryReviewKernel {
     cache: std::collections::HashMap<(u64, u64), Integrals>,
     boundaries: std::collections::HashMap<u64, HazardBoundary>,
     quantity_laws: Vec<AggregateQuantityLaw>,
+    /// Point hazards of the same step, when the evidence identifies them.
+    point: Option<PointHazards>,
+    point_cache: std::collections::HashMap<(u64, u64), PointIntegrals>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1285,8 +1391,21 @@ impl InventoryReviewKernel {
             )?;
             sigmoid_enclosure(predictor)?.scale(channel.cap)?.clamp(0.0, channel.cap)
         }).collect::<Result<Vec<_>>>()?;
+        // The point baseline: the same logistic at the cut's covariates.
+        let baseline_points = p.channels.iter().map(|channel| {
+            let predictor: f64 = channel.weights.iter().zip(input.features).map(|(&weight, &feature)| weight * feature).sum();
+            let logistic = if predictor >= 0.0 {
+                1.0 / (1.0 + (-predictor).exp())
+            } else {
+                predictor.exp() / (1.0 + predictor.exp())
+            };
+            (logistic * channel.cap).clamp(0.0, channel.cap)
+        }).collect::<Vec<_>>();
         // λ_i(u) = b_i + Σ_k c_ik e^{−β_k u}.
         let mut coefficients = vec![vec![Interval::point(0.0); p.beta.len()]; n];
+        // The point memory is the filter's observed state; the decaying
+        // formation residual stays in the enclosure only.
+        let mut coefficient_points = vec![vec![0.0_f64; p.beta.len()]; n];
         for (i, row) in p.excitation.iter().enumerate() {
             for (j, a) in row.iter().enumerate() {
                 for (k, v) in a.iter().enumerate() {
@@ -1294,6 +1413,7 @@ impl InventoryReviewKernel {
                     let omitted = Interval::new(0.0, input.memory_error_by_decay[k])?;
                     coefficients[i][k] = coefficients[i][k].add(observed.add(omitted)?.scale(*v)?)?
                         .max(Interval::point(0.0));
+                    coefficient_points[i][k] = (coefficient_points[i][k] + input.memory_h[j][k] * v).max(0.0);
                 }
             }
         }
@@ -1317,6 +1437,8 @@ impl InventoryReviewKernel {
             boundaries: std::collections::HashMap::new(),
             quantity_laws: p.channels.iter().map(|channel| AggregateQuantityLaw::new(&channel.marks))
                 .collect::<Result<Vec<_>>>()?,
+            point: PointHazards::new(input, &baseline_points, &coefficient_points),
+            point_cache: std::collections::HashMap::new(),
         })
     }
     /// Whether `input` shares this kernel's market state and laws.
@@ -1325,6 +1447,8 @@ impl InventoryReviewKernel {
         p.channels.len() == self.channels
             && p.beta == self.hazards.beta
             && input.execution.touch_shift_rates == self.hazards.shift
+            && self.point.as_ref().map(|point| (point.shift, point.up_fraction))
+                == PointHazards::shift_law(input.execution)
             && input.features == self.features.as_slice()
             && p.channels.iter().zip(&self.baseline_parameters)
                 .all(|(channel, (cap, weights))| channel.cap == *cap && channel.weights.as_slice() == weights.as_slice())
@@ -1375,6 +1499,21 @@ impl InventoryReviewKernel {
         Ok(())
     }
 
+    /// Point first-arrival integrals of one segment, memoized like the
+    /// enclosures; None when the evidence leaves the point hazards Unknown.
+    fn point_integrals(&mut self, a: f64, b: f64, work: &mut dyn SolverWork) -> Result<Option<PointIntegrals>> {
+        let Some(point) = &self.point else { return Ok(None) };
+        let key = (a.to_bits(), b.to_bits());
+        if let Some(integrals) = self.point_cache.get(&key) {
+            return Ok(Some(integrals.clone()));
+        }
+        reserve_solver_items::<((u64, u64), PointIntegrals)>(work, 1)?;
+        reserve_solver_items::<(f64, f64)>(work, self.channels.saturating_add(2))?;
+        let integrals = point.integrals(a, b, work)?;
+        self.point_cache.insert(key, integrals.clone());
+        Ok(Some(integrals))
+    }
+
     fn review_rows(
         &mut self, input: &KernelInput<'_>, earliest_deadline: f64, work: &mut dyn SolverWork,
     ) -> Result<Vec<StepRow>> {
@@ -1400,6 +1539,7 @@ impl InventoryReviewKernel {
             };
             let deadline = Interval::new(earliest, horizon)?;
             for row in &mut rows {
+                row.point = None;
                 if row.event == EventTag::Horizon {
                     row.probability = Interval::new(row.probability.lower, survival.upper)?;
                     row.elapsed_seconds = deadline;
@@ -1478,6 +1618,7 @@ impl InventoryReviewKernel {
             );
             work.charge(row_work)?;
             self.cache_integrals(a, b, work)?;
+            let point_integrals = self.point_integrals(a, b, work)?;
             let integrals = &self.cache[&(a.to_bits(), b.to_bits())];
             // Same-price aggregate notifications on each channel.
             for channel in 0..self.quantity_laws.len() {
@@ -1537,6 +1678,8 @@ impl InventoryReviewKernel {
                     trade_lot_support: Some((1, None)),
                     bid_after_ticks: input.touch.bid_ticks,
                     ask_after_ticks: input.touch.ask_ticks,
+                    point: point_integrals.as_ref()
+                        .map(|point| PointIntegrals::row(&point.channels[channel], a, b)),
                 });
             }
             // Touch shifts on each side.
@@ -1552,6 +1695,13 @@ impl InventoryReviewKernel {
                 } else {
                     input.execution.touch_shift_up_fraction[side_index]
                 };
+                let point_up = match &self.point {
+                    _ if spread <= 1 => Some(0.0),
+                    Some(point) => Some(point.up_fraction[side_index]),
+                    None => None,
+                };
+                let point_shift = point_integrals.as_ref().zip(point_up)
+                    .map(|(point, up)| (PointIntegrals::row(&point.shifts[side_index], a, b), up));
                 for up in [true, false] {
                     let fraction = if up {
                         up_fraction
@@ -1601,6 +1751,10 @@ impl InventoryReviewKernel {
                         trade_lot_support: None,
                         bid_after_ticks: bid_after,
                         ask_after_ticks: ask_after,
+                        point: point_shift.map(|(row, up_share)| PointRow {
+                            probability: row.probability * if up { up_share } else { 1.0 - up_share },
+                            elapsed_seconds: row.elapsed_seconds,
+                        }),
                     });
                 }
             }
@@ -1624,7 +1778,10 @@ impl InventoryReviewKernel {
             elapsed,
             elapsed,
         )?;
+        let point_survival = self.point.as_ref()
+            .map(|point| PointRow { probability: point.survival(horizon), elapsed_seconds: horizon });
         rows.push(StepRow {
+            point: point_survival,
             event: EventTag::Horizon,
             probability: survival,
             elapsed_seconds: elapsed,
@@ -1739,6 +1896,199 @@ fn conditional_time((mass, moment): (Interval, Interval), a: f64, b: f64) -> (In
         Interval { lower: a, upper: midpoint_upper }
     };
     (probability, elapsed)
+}
+
+/// The point hazards of one step with frozen covariates (#407 K1): the
+/// same analytic Hawkes intensities λ_i(u) = μ_i + Σ_k c_ik e^{−β_k u} at the
+/// point baseline and the filter's memory state, and the touch-shift rates
+/// and up shares at their evidence estimates (counts over covered exposure).
+struct PointHazards {
+    baseline: Vec<f64>,
+    coefficients: Vec<Vec<f64>>,
+    beta: Vec<f64>,
+    shift: [f64; 2],
+    up_fraction: [f64; 2],
+}
+
+/// Point first-arrival mass ∫ λ S and first time moment ∫ u λ S of one
+/// segment, per aggregate channel and per touch-shift side.
+#[derive(Clone)]
+struct PointIntegrals {
+    channels: Vec<(f64, f64)>,
+    shifts: [(f64, f64); 2],
+}
+
+impl PointIntegrals {
+    fn row(&(mass, moment): &(f64, f64), a: f64, b: f64) -> PointRow {
+        let elapsed_seconds = if mass > 0.0 { (moment / mass).clamp(a, b) } else { a };
+        PointRow { probability: mass, elapsed_seconds }
+    }
+}
+
+impl PointHazards {
+    /// The touch-shift rate and up share of each side at their counts over
+    /// the covered touch exposure; Unknown (None) without exposure. A side
+    /// without shifts has rate zero, so its up share carries no mass.
+    fn shift_law(execution: &ExecutionLaw) -> Option<([f64; 2], [f64; 2])> {
+        let evidence = &execution.evidence;
+        let exposure = evidence.touch_exposure_seconds;
+        if !exposure.is_finite() || exposure <= 0.0 {
+            return None;
+        }
+        let rate = |side: usize| evidence.touch_shifts[side] as f64 / exposure;
+        let up = |side: usize| match evidence.touch_shifts[side] {
+            0 => 0.0,
+            shifts => evidence.touch_shift_up[side] as f64 / shifts as f64,
+        };
+        Some(([rate(0), rate(1)], [up(0), up(1)]))
+    }
+
+    fn new(input: &KernelInput<'_>, baseline: &[f64], coefficients: &[Vec<f64>]) -> Option<Self> {
+        let (shift, up_fraction) = Self::shift_law(input.execution)?;
+        let beta = input.law.parameters.beta.clone();
+        if baseline.iter().chain(coefficients.iter().flatten()).chain(&shift)
+            .any(|value| !value.is_finite() || *value < 0.0)
+            || beta.iter().any(|value| !value.is_finite() || *value <= 0.0)
+        {
+            // The enclosure path stands; only the point law is Unknown.
+            return None;
+        }
+        Some(Self { baseline: baseline.to_vec(), coefficients: coefficients.to_vec(), beta, shift, up_fraction })
+    }
+
+    /// Λ(u) = (Σμ + Σν) u + Σ_k C_k (1 − e^{−β_k u}) / β_k from the cut.
+    fn compensator(&self, time: f64) -> f64 {
+        let rate: f64 = self.baseline.iter().sum::<f64>() + self.shift[0] + self.shift[1];
+        let excitation: f64 = self.beta.iter().enumerate().map(|(k, &beta)| {
+            let total: f64 = self.coefficients.iter().map(|row| row[k]).sum();
+            total * (-(-beta * time).exp_m1()) / beta
+        }).sum();
+        rate * time + excitation
+    }
+
+    fn survival(&self, time: f64) -> f64 {
+        (-self.compensator(time)).exp()
+    }
+
+    /// The basis integrals ∫ φ_m S and ∫ u φ_m S over [a, b] with φ_0 = 1,
+    /// φ_k = e^{−β_k u}, combined into each source's mass and moment.
+    fn integrals(&self, a: f64, b: f64, work: &mut dyn SolverWork) -> Result<PointIntegrals> {
+        let decays = self.beta.len();
+        // Every basis value is at most S(a), times u ≤ b for the moments.
+        let start = self.survival(a);
+        let mut scales = vec![start; decays + 1];
+        scales.extend(std::iter::repeat_n(start * b, decays + 1));
+        let basis = gauss_kronrod(a, b, &scales, work, &mut |time, values: &mut [f64]| {
+            let survival = self.survival(time);
+            values[0] = survival;
+            values[decays + 1] = time * survival;
+            for (k, &beta) in self.beta.iter().enumerate() {
+                let weighted = (-beta * time).exp() * survival;
+                values[k + 1] = weighted;
+                values[decays + 2 + k] = time * weighted;
+            }
+        })?;
+        let source = |baseline: f64, coefficients: &[f64]| -> (f64, f64) {
+            let mut mass = baseline * basis[0];
+            let mut moment = baseline * basis[decays + 1];
+            for (k, &coefficient) in coefficients.iter().enumerate() {
+                mass += coefficient * basis[k + 1];
+                moment += coefficient * basis[decays + 2 + k];
+            }
+            (mass.max(0.0), moment.max(0.0))
+        };
+        let none = vec![0.0; decays];
+        Ok(PointIntegrals {
+            channels: self.baseline.iter().zip(&self.coefficients)
+                .map(|(&baseline, row)| source(baseline, row)).collect(),
+            shifts: [source(self.shift[0], &none), source(self.shift[1], &none)],
+        })
+    }
+}
+
+/// Kronrod 15-point nodes and weights on [−1, 1] with the embedded 7-point
+/// Gauss weights (the standard QUADPACK qk15 rule).
+const KRONROD_NODES: [f64; 8] = [
+    0.991_455_371_120_812_639_206_854_697_526_329, 0.949_107_912_342_758_524_526_189_684_047_851,
+    0.864_864_423_359_769_072_789_712_788_640_926, 0.741_531_185_599_394_439_863_864_773_280_788,
+    0.586_087_235_467_691_130_294_144_845_693_013, 0.405_845_151_377_397_166_906_606_412_076_961,
+    0.207_784_955_007_898_467_600_689_403_773_245, 0.0,
+];
+const KRONROD_WEIGHTS: [f64; 8] = [
+    0.022_935_322_010_529_224_963_732_008_058_970, 0.063_092_092_629_978_553_290_700_663_189_204,
+    0.104_790_010_322_250_183_839_876_322_541_518, 0.140_653_259_715_525_918_745_189_590_510_238,
+    0.169_004_726_639_267_902_826_583_426_598_550, 0.190_350_578_064_785_409_913_256_402_421_014,
+    0.204_432_940_075_298_892_414_161_999_234_649, 0.209_482_141_084_727_828_012_999_174_891_714,
+];
+const GAUSS_WEIGHTS: [f64; 4] = [
+    0.129_484_966_168_869_693_270_611_432_679_082, 0.279_705_391_489_276_667_901_467_771_423_780,
+    0.381_830_050_505_118_944_950_369_775_488_975, 0.417_959_183_673_469_387_755_102_040_816_327,
+];
+
+/// Adaptive Gauss–Kronrod integration of a nonnegative vector integrand
+/// whose component c never exceeds scales[c] on [a, b]. A panel is accepted
+/// when the Kronrod–Gauss difference of every component is within the
+/// floating-point rounding bound of a 15-term sum of values of that size
+/// (15·2ε times the larger of Σ w|f| and the component's scale), or the panel
+/// can no longer be halved; otherwise it is split. Work is charged per
+/// evaluation, so the solver budget bounds the effort.
+fn gauss_kronrod(
+    a: f64, b: f64, scales: &[f64], work: &mut dyn SolverWork,
+    integrand: &mut dyn FnMut(f64, &mut [f64]),
+) -> Result<Vec<f64>> {
+    let dimension = scales.len();
+    if !(a.is_finite() && b.is_finite() && a <= b) {
+        return Err("invalid point quadrature segment".into());
+    }
+    let mut total = vec![0.0; dimension];
+    if a == b {
+        return Ok(total);
+    }
+    let rounding = KRONROD_NODES.len() as f64 * 2.0 * f64::EPSILON;
+    let mut panels = vec![(a, b)];
+    let mut values = vec![0.0; dimension];
+    let mut kronrod = vec![0.0; dimension];
+    let mut gauss = vec![0.0; dimension];
+    let mut magnitude = vec![0.0; dimension];
+    while let Some((left, right)) = panels.pop() {
+        work.charge(2 * KRONROD_NODES.len() - 1)?;
+        let center = left.midpoint(right);
+        let half = (right - left) / 2.0;
+        kronrod.fill(0.0);
+        gauss.fill(0.0);
+        magnitude.fill(0.0);
+        for (index, (&node, &weight)) in KRONROD_NODES.iter().zip(&KRONROD_WEIGHTS).enumerate() {
+            let gauss_weight = (index % 2 == 1).then(|| GAUSS_WEIGHTS[index / 2]);
+            let points: &[f64] = if node == 0.0 { &[0.0] } else { &[-1.0, 1.0] };
+            for &sign in points {
+                integrand(center + sign * half * node, &mut values);
+                for component in 0..dimension {
+                    let value = values[component];
+                    if !value.is_finite() {
+                        return Err("Unknown: point first-arrival integrand is not finite".into());
+                    }
+                    kronrod[component] += weight * value;
+                    magnitude[component] += weight * value.abs();
+                    if let Some(gauss_weight) = gauss_weight {
+                        gauss[component] += gauss_weight * value;
+                    }
+                }
+            }
+        }
+        let converged = (0..dimension).all(|component| {
+            (kronrod[component] - gauss[component]).abs()
+                <= rounding * magnitude[component].max(scales[component])
+        });
+        if converged || center <= left || center >= right {
+            for component in 0..dimension {
+                total[component] += half * kronrod[component];
+            }
+        } else {
+            panels.push((center, right));
+            panels.push((left, center));
+        }
+    }
+    Ok(total)
 }
 
 fn exponential_decay(seconds: Interval, beta: f64) -> Result<Interval> {
@@ -1894,6 +2244,32 @@ impl AggregateQuantityLaw {
             weight = weight.add(survival.scale(self.marks.tail_probability)?)?;
         }
         weight.div_positive(self.total_weight)?.probability()
+    }
+}
+
+impl AggregateQuantityLaw {
+    /// P(Q ≥ threshold) of the same fitted quantity law, evaluated as a
+    /// point: uniform mass within each bin and the geometric tail.
+    fn point_tail(&self, threshold: i64) -> f64 {
+        if threshold <= 1 {
+            return 1.0;
+        }
+        let mut weight = 0.0;
+        let mut total = self.marks.tail_probability;
+        for bin in &self.marks.bins {
+            total += bin.probability;
+            let first = threshold.max(bin.lower);
+            if first <= bin.upper {
+                let count = (i128::from(bin.upper) - i128::from(first) + 1) as f64;
+                let size = (i128::from(bin.upper) - i128::from(bin.lower) + 1) as f64;
+                weight += bin.probability * count / size;
+            }
+        }
+        if self.marks.tail_probability > 0.0 {
+            let exponent = threshold.saturating_sub(self.marks.tail_start).max(0);
+            weight += self.marks.tail_probability * (1.0 - self.marks.tail_success).powf(exponent as f64);
+        }
+        if total > 0.0 { (weight / total).clamp(0.0, 1.0) } else { 0.0 }
     }
 }
 
