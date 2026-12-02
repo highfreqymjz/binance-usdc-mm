@@ -6,9 +6,11 @@
 |---|---|---|
 | 合约规则、资本与账户责任 | 实际交易所、账户与签署授权 → 合法域、发送复验、独立保护 | tick/lot、费用、Funding、阶梯、在途和已用额度分别追溯。[#410](https://github.com/highfreqymjz/binance-usdc-mm/issues/410) 维护当前及最终资本的接管条件。 |
 | 标记 QR-Hawkes 与记忆 | 按源内顺序提交的真实增量 → 公共条件预测 | 基底、时间单位、参数 epoch、连续覆盖与缺口可查。标记或衰减率改变时更新对应记忆。 |
+| 条件价格响应与共享尾部 | 公共条件标记、可用 Hawkes 响应算子与有效 FIFO/命令规律 → Theo、T/C、实际候选 | 同 cut/共同终点、动作条件与闭合假设；不使用 1/3、区间中点、固定半衰期或无条件公共 markout 替代自身联合矩。 |
 | 信息、先验与遗忘 | 事前预测误差和有效曝光 → Trader 的同一估计器 | 保留先验信息，预测前冻结版本，按观测律区分零信息与合法零成交。公共和私有数据可有不同时间尺度。 |
 | 命令、队列和价格 | 同价普通服务、私有命令代际、真实订单反馈 → 条件联合矩及候选排序 | 区分收到、送达、成交、生效、拒绝；保留删失、旧单余量、未决和双边相关。未来 RTT 不能进入事前特征。 |
 | 库存与订单续值 | 共享点复核律、实际库存与终端责任 → $b$、$U$ 和经济评分 | 归一转移、正持时、同单位奖励、残差及排序误差；工作订单余值只入账一次。 |
+| 最小执行校准 | 已确认自身曝光、命令、成熟成交及删失 → 必要服务/延迟/条件价格参数 | 不学习策略、不反复扫描历史、不以固定自身样本数阻止有效基础模型。 |
 | 数值和工程常量 | 浮点精度、可验证误差、主机及协议约束 → 有界计算 | 区分数值容差、实际能力和所有者的风险偏好；固定历史样本门、价差、余额使用率和无来源的方向规则退出普通交易。 |
 
-详细估计式与消费者见 [#407](https://github.com/highfreqymjz/binance-usdc-mm/issues/407)、[#409](https://github.com/highfreqymjz/binance-usdc-mm/issues/409) 和[最终设计](FINAL_SYSTEM_DESIGN.md)。配置事实见[证据来源](CONFIG_AND_EVIDENCE_TRUTH.md)。[旧版记录](https://github.com/highfreqymjz/binance-usdc-mm/blob/2abe1eca74b6d9f15c234cbac46cb8f8e6db6ccf/docs/PARAMETER_PROVENANCE.md)仅用于还原旧版本阈值和检查点。
+P99≤5ms、各阶段预算等是工程 SLO，非经济资格；实际速度、覆盖与误差见 #408。模型不可辨识与资源阻塞独立报告。详细估计式与消费者见 [#407](https://github.com/highfreqymjz/binance-usdc-mm/issues/407)、[#409](https://github.com/highfreqymjz/binance-usdc-mm/issues/409) 和[最终设计](FINAL_SYSTEM_DESIGN.md)。配置事实见[证据来源](CONFIG_AND_EVIDENCE_TRUTH.md)。[旧版记录](https://github.com/highfreqymjz/binance-usdc-mm/blob/2abe1eca74b6d9f15c234cbac46cb8f8e6db6ccf/docs/PARAMETER_PROVENANCE.md)仅用于还原旧版本阈值和检查点。
