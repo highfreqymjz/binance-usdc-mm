@@ -1,5 +1,19 @@
 # 实现状态与实机证据
 
+## 负责人当前工作（2026-12-02 21:30 UTC，详情见 [#485 评论](https://github.com/highfreqymjz/binance-usdc-mm/issues/485#issuecomment-7359736277)）
+
+- **已部署：** main `a81362cc` / release `28ccfec5…`，实例 `binance-SOLUSDC-live-db2d8a9f`。持仓 0，无挂单，权益 49.747 USDC。
+- **今天合并的改动：**
+  - #577：锚点报价律平移到全部库存格。
+  - #578：只接受能在授权期内回到零库存的策略。
+  - #579：Live 直接执行 SMDP 冻结策略的报价，不再逐候选做区间估值。
+  - #580：修复检查点兼容。
+- **现场结果：** SMDP 多数轮次判定零库存挂单的收益抵不过成交后的库存成本，所以选择 Wait。`live policy` 尚无下单，这一判断未经成交验证（NotVerified）。另有一次 Lightsail CPU 额度耗尽，steal 约 60%，正在恢复。
+- **下一步（负责人）：**
+  1. 额度恢复后观察实际下单与成交。
+  2. 删除 LocalReview 下已不用的旧区间路径。
+  3. 把执行律 service_fraction 改为点估计。
+
 
 ## 唯一执行计划（M0–M5，接班时先看）
 
