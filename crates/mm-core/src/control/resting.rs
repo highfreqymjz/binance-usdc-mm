@@ -267,9 +267,11 @@ pub(super) struct RestingValuation<'a, 'm> {
     /// Cancel confirmation-time points: the age grid and the post-deadline step.
     cancel_grid: Vec<f64>,
     cache: HashMap<(StateKey, Vec<u64>), ValueVector>,
-    /// Propagations the caller still owes in this valuation: each takes an
-    /// equal share of the time left, so later ones are not starved.
-    solves_left: usize,
+    /// Expansion in every propagation of this valuation ends here: half of
+    /// the time left at its first propagation. Each propagation expands only
+    /// while its own stopped values and backward pass would still finish by
+    /// then; after it the remaining propagations take stopped values only.
+    expansion_until: Option<Option<std::time::Instant>>,
 }
 
 impl<'a, 'm> RestingValuation<'a, 'm> {
@@ -298,13 +300,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         Ok(Self {
             cut, values, contract, levels, operating_seconds,
             fee_quantum: 10_f64.powi(-i32::from(fee_rounding_scale)).next_up(),
-            tolerance, grid, cancel_grid, cache: HashMap::new(), solves_left: 1,
+            tolerance, grid, cancel_grid, cache: HashMap::new(), expansion_until: None,
         })
-    }
-
-    /// Announce how many propagations this valuation will run.
-    pub(super) fn plan_solves(&mut self, count: usize) {
-        self.solves_left = count.max(1);
     }
 
     /// The successor of a cut-level review row, before applying its fills:
@@ -596,17 +593,11 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         let mut current: Vec<usize> = layer.values().copied().collect();
         current.sort_unstable();
         record(|stats| stats.roots = stats.roots.saturating_add(roots.len() as u64));
-        // Anytime expansion: half of the wall time left at the start expands
-        // the tree; after that every unexpanded state takes its stopped
-        // value, a rigorous enclosure, so less time only widens the result.
-        // Expansion also stops once the stopped values still owed, at their
-        // measured cost so far, would not finish within the time left.
+        // Anytime expansion: every unexpanded state takes its stopped value,
+        // a rigorous enclosure, so less time only widens the result.
         let solve_started = std::time::Instant::now();
-        let share = self.solves_left.max(1);
-        self.solves_left = share.saturating_sub(1).max(1);
-        let left = work.time_left().map(|left| left / u32::try_from(share).unwrap_or(u32::MAX));
-        let expansion_deadline = left.map(|left| solve_started + left / 2);
-        let solve_deadline = left.map(|left| solve_started + left);
+        let deadline = *self.expansion_until
+            .get_or_insert_with(|| work.time_left().map(|left| solve_started + left / 2));
         // Expansion stops when the work it leaves (a stopped value for each
         // state not expanded, then the backward pass over every node), at
         // the unit costs measured on this host, would not finish in time.
@@ -627,8 +618,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                     let finish = now + std::time::Duration::from_nanos(
                         (expand_ns + stop_ns * owed + back_ns * (nodes.len() as f64 + expand_children)).min(1e18) as u64,
                     );
-                    expanding = !expansion_deadline.is_some_and(|deadline| now >= deadline)
-                        && !solve_deadline.is_some_and(|deadline| finish >= deadline);
+                    expanding = !deadline.is_some_and(|deadline| finish >= deadline);
                     if !expanding {
                         let spent = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         record(|stats| stats.expansion_ns = stats.expansion_ns.saturating_add(spent));
