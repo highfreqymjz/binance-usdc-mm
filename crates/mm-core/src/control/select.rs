@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
     pub now_ns: u64,
+    /// Official Mark ticks the valuation prices (`State::valuation_mark_ticks`).
+    pub mark_domain_ticks: Interval,
     pub inventory_lots: i64,
     pub touch: Touch,
     pub(crate) venue_passive_touch_atoms: Option<(i64, i64)>,
@@ -698,7 +700,7 @@ pub(crate) fn inventory_reference_rows(
     let regional = source_remaining != anchor_remaining;
     let probe = KernelInput {
         now_ns: inputs.now_ns,
-        mark_support_ticks: model.support.mark_ticks_interval()?,
+        mark_support_ticks: inputs.mark_domain_ticks,
         law: &model.market,
         execution: &model.execution,
         memory_h: &inputs.memory_h,
@@ -877,7 +879,7 @@ fn working_probe<'a>(
         .filter(|fees| fees.usable_at(inputs.now_ns / 1_000_000))
         .ok_or("Unknown: working transition lacks a current fee schedule")?.rounding_scale;
     let orders = resting_orders(inputs)?;
-    let mark_support = model.support.mark_ticks_interval()?;
+    let mark_support = inputs.mark_domain_ticks;
     let gross_lots = orders.iter().try_fold(inputs.inventory_lots.unsigned_abs(), |gross, order| {
         gross.checked_add(order.remaining_lots.unsigned_abs()).ok_or("working capital quantity overflow")
     })?;
