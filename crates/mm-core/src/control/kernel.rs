@@ -383,6 +383,18 @@ impl InventoryReview {
             return Err("Unknown: reference review has no positive expected duration bound".into());
         }
         let mark_move = scratch.interval(rows.iter().map(|row| (row.probability, row.mark_change_ticks)))?;
+        // Mark drift per second over the same review law, bounded jointly
+        // with the review length.
+        let mark_ticks_per_second = {
+            let separate = mark_move.div_positive(duration)?;
+            let drift_rows = rows.iter()
+                .map(|row| (row.probability, row.mark_change_ticks, row.elapsed_seconds)).collect::<Vec<_>>();
+            work.charge(rows.len().saturating_mul(128))?;
+            match scratch.ratio(&drift_rows) {
+                Ok(joint) => joint.clamp(separate.lower, separate.upper).unwrap_or(joint),
+                Err(_) => separate,
+            }
+        };
         let reviews_per_second = Interval::point(1.0).div_positive(duration)?;
         reserve_solver_items::<Interval>(work, rows.len())?;
         work.charge(rows.len())?;
@@ -412,7 +424,7 @@ impl InventoryReview {
             mark_support_ticks: input.mark_support_ticks,
             touch_shift_up_fraction: input.execution.touch_shift_up_fraction,
             reviews_per_second,
-            mark_ticks_per_second: mark_move.div_positive(duration)?,
+            mark_ticks_per_second,
             money_per_lot_tick: input.money_per_lot_tick,
             mark_variation: input.mark_variation,
             mark_variation_by_row,
