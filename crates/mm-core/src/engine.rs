@@ -2719,6 +2719,8 @@ impl State {
         reserve_solver_items::<crate::control::inventory::InventoryState>(&mut work, count.saturating_mul(4))?;
         let (candidates, surface_complete_by_side) =
             self.inventory_reference_candidates(inputs.clone(), model, &lattice, continuation, &mut work)?;
+        eprintln!("inventory reference: {} candidates over {} states, {} ms since solve start",
+            candidates.len(), count, started.elapsed().as_millis());
         let surface_complete = surface_complete_by_side.into_iter().all(|covered| covered);
         let (health, base_margin, base_worst_price) = account.funded_account.as_ref()
             .ok_or("Unknown: reference quote requires reconciled account margin")?;
@@ -2780,6 +2782,7 @@ impl State {
             capital_by_inventory.push(waiting_capital);
         }
         let policy = settlement.on_lattice(&lattice, states, &mut work)?;
+        eprintln!("inventory reference: waiting baselines done at {} ms", started.elapsed().as_millis());
         let (policy, values, possibly_positive, proof) = policy.improve_reference(
             continuation.maximum_remaining_seconds, remaining, constraints, &mut work,
             |policy, provisional, waiting_rows, work| {
@@ -2877,6 +2880,7 @@ impl State {
         )?;
         work.charge(count)?;
         reserve_solver_items::<bool>(&mut work, count)?;
+        eprintln!("inventory reference: improvement done at {} ms", started.elapsed().as_millis());
         let wait_coverage = policy.reference_quote_presence()
             .zip(assessments).zip(possibly_positive)
             .map(|((has_quote, (legal, evaluated, no_legal_quantity)), possibly_positive)| {
