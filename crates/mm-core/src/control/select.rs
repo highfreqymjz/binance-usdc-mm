@@ -1199,7 +1199,28 @@ pub(crate) fn optimize_live_quotes(
             visit_cancels(inputs, &mut work, |kind, action, work| {
                 consider(live_working_command(inputs, kind, action, work)?, work)
             })?;
-            let posts_complete = duplicate || visit_posts(inputs, model, occupied, &mut work, &mut consider)?
+            // The anytime search values quotes nearest the touch first,
+            // alternating sides, with the smallest size first: a bounded
+            // search then covers the quotes most likely to trade.
+            let posts_complete = duplicate || {
+                let mut posts = Vec::new();
+                let complete = visit_posts(inputs, model, occupied, &mut work, &mut |candidate: Candidate, _: &mut dyn SolverWork| -> Result<()> {
+                    posts.push(candidate);
+                    Ok(())
+                })?;
+                let distance = |candidate: &Candidate| match candidate.kind {
+                    CandidateKind::Post { side, price_ticks, lots } => {
+                        let away = if side > 0 { inputs.touch.bid_ticks - price_ticks } else { price_ticks - inputs.touch.ask_ticks };
+                        (away.max(0), lots, side)
+                    }
+                    _ => (i64::MAX, i64::MAX, 0),
+                };
+                posts.sort_by_key(distance);
+                for candidate in posts {
+                    consider(candidate, &mut work)?;
+                }
+                complete
+            }
                 .into_iter().all(|complete| complete);
             let amendments_complete = visit_amends(inputs, model, duplicate, &mut work, |kind, action, work| {
                 consider(live_working_command(inputs, kind, action, work)?, work)
