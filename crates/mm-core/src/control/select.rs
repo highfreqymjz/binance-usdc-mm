@@ -1258,6 +1258,7 @@ pub(crate) fn optimize_live_quotes(
                     fee_scale, &lattice, disposal.clone(), Some(constraints), work, inputs.contract,
                     Some(values.as_ref()), levels.as_ref(), Some(&mut forecast),
                 )?;
+                super::inventory::COMPARISON_STAGES.with(|stages| stages.borrow_mut().clear());
                 let (score, inventory_jump) = action.compare_review(
                     &baseline, constraints, &mut scratch, origin_score, work,
                     |successor, work| {
@@ -1290,6 +1291,10 @@ pub(crate) fn optimize_live_quotes(
                 static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if inputs.now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 30_000_000_000 {
                     LAST.store(inputs.now_ns, std::sync::atomic::Ordering::Relaxed);
+                    let stages = super::inventory::COMPARISON_STAGES.with(|stages| stages.borrow().iter()
+                        .map(|(name, value)| format!("{name} ({:.3e}, {:.3e}, {:.3e})", value.lower, value.midpoint(), value.upper))
+                        .collect::<Vec<_>>().join("; "));
+                    eprintln!("live score stages: {stages}");
                     eprintln!("live score parts: score {score:?} origin {origin_score:?} action [{sampled_action}] baseline [{}] deltas {:?}",
                         baseline.summary(constraints), paired_deltas);
                 }

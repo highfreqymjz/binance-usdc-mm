@@ -499,6 +499,17 @@ pub(super) struct InventoryComparisonScratch {
     fill_continuation: InventoryFillContinuationCache,
 }
 
+thread_local! {
+    /// Diagnostic: the stages of the last live comparison (paired flow,
+    /// coarse advantage, joint refinements).
+    pub(super) static COMPARISON_STAGES: std::cell::RefCell<Vec<(&'static str, Interval)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_stage(name: &'static str, value: Interval) {
+    COMPARISON_STAGES.with(|stages| stages.borrow_mut().push((name, value)));
+}
+
 /// Telescoping continuation sums on the two signed quantity axes. Every
 /// retained term binds both the conditional tail rate and the marginal H.
 /// Matching these operands permits reuse across sizes even when command
@@ -1590,6 +1601,7 @@ impl InventoryState {
         self.prepare_comparison(incumbent, work)?;
         let coarse = self.advantage_rate_paired(incumbent, constraints, scratch,
             |target| continuation_difference(target, work))?;
+        record_stage("coarse", coarse);
         if sufficient.is_some_and(|enough| enough(coarse)) {
             return Ok(coarse);
         }
@@ -1610,6 +1622,7 @@ impl InventoryState {
         if shared_fill && self.prepare_joint_comparison(incumbent, constraints, scratch, true, work)? {
             let prefix = self.joint_advantage_rate(incumbent, constraints, scratch, origin_score,
                 true, work, &mut continuation_difference)?;
+            record_stage("shared-fill joint", prefix);
             coarse = coarse.clamp(prefix.lower, prefix.upper)?;
             if !coarse.contains(0.0) { return Ok(coarse) }
         }
@@ -1618,6 +1631,7 @@ impl InventoryState {
         }
         let joint = self.joint_advantage_rate(incumbent, constraints, scratch, origin_score,
             false, work, &mut continuation_difference)?;
+        record_stage("joint", joint);
         coarse.clamp(joint.lower, joint.upper)
     }
 
@@ -1675,6 +1689,7 @@ impl InventoryState {
         mut continuation_difference: impl FnMut(i64) -> Result<Interval>,
     ) -> Result<Interval> {
         let flow = advantage;
+        record_stage("flow", flow);
         let capacity = self.jumps.len().saturating_add(incumbent.jumps.len());
         prefix.paired_rates.clear();
         prefix.paired_rates.try_reserve_exact(capacity)
@@ -1686,6 +1701,8 @@ impl InventoryState {
             Ok(())
         })?;
         let jump_advantage = prefix.evaluate(self.lots)?;
+        record_stage("paired jumps", advantage.sub(flow).unwrap_or(advantage));
+        record_stage("telescoped jumps", jump_advantage);
         prefix.last_jump_advantage = Some(jump_advantage);
         let telescoped = flow.add(jump_advantage)?;
         advantage.clamp(telescoped.lower, telescoped.upper)
