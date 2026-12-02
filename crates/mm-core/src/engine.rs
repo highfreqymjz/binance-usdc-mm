@@ -4361,23 +4361,39 @@ impl State {
         self.clock(now_ns)?;
         let model = self.model.clone().ok_or("decision without an installed model")?;
         let execution_signature = self.execution_signature()?;
+        // A decision evaluated off the event thread binds the earlier cut it
+        // was evaluated at: no order or command changed since (same execution
+        // signature), the cut is no older than the model's market freshness,
+        // and the record's own economic and working cuts stand for that cut.
+        // Every account, risk and legality check below uses the current state.
+        let evaluated_ns = record.decision.now_ns;
+        let deferred = evaluated_ns < now_ns;
+        if deferred && (record.sequence > self.sequence
+            || now_ns - evaluated_ns > model.support.maximum_market_age_ns)
+        {
+            return Err("deferred decision is stale or ahead of the state".into());
+        }
         let economic_observation = record.economic_observation.as_ref()
             .map(|_| self.economic_observation()).transpose()?;
-        let working_transition_cut = record.working_transition_cut.as_ref().map(|_| {
-            self.working_transition_cut_from(
-                &execution_signature,
-                economic_observation.as_deref().ok_or("economic cut identity missing")?,
-            )
-        }).transpose()?;
-        if record.sequence != self.sequence
-            || record.decision.now_ns != now_ns
+        let working_transition_cut = if deferred {
+            record.working_transition_cut.clone()
+        } else {
+            record.working_transition_cut.as_ref().map(|_| {
+                self.working_transition_cut_from(
+                    &execution_signature,
+                    economic_observation.as_deref().ok_or("economic cut identity missing")?,
+                )
+            }).transpose()?
+        };
+        if (!deferred && record.sequence != self.sequence)
+            || evaluated_ns > now_ns
             || record.decision.model_sha256 != model.sha256()?
             || record.review_ns <= now_ns
             || record.review_ns != record.decision.review_ns.min(model.expires_ns)
             || record.execution_signature != execution_signature
-            || record.economic_observation.as_ref().is_some_and(|expected| {
+            || (!deferred && record.economic_observation.as_ref().is_some_and(|expected| {
                 economic_observation.as_ref() != Some(expected)
-            })
+            }))
         {
             return Err("decision does not bind the current cut".into());
         }
@@ -4404,7 +4420,7 @@ impl State {
                 };
                 let chosen = record.decision.evaluated.get(index).ok_or("decision candidate index is invalid")?;
                 if chosen.candidate.plan != record.plan
-                    || certificate.checked_ns != now_ns
+                    || certificate.checked_ns != evaluated_ns
                     || certificate.expires_ns != record.review_ns
                     || certificate.model_sha256 != record.decision.model_sha256
                     || certificate.basis_sha256 != record.decision.basis_sha256
@@ -4417,7 +4433,7 @@ impl State {
                 {
                     let inputs = self.control_inputs(now_ns)?;
                     let reference = self.reference_use(
-                        control, now_ns, working_transition_cut.as_deref(),
+                        control, evaluated_ns, working_transition_cut.as_deref(),
                         &execution_signature, self.pending_command_headroom()?,
                     )?;
                     if record.review_ns > Self::economic_review_deadline(control, &model, inputs.funding_review_limit_ns) {
