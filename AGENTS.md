@@ -1,40 +1,19 @@
 # AGENTS — 研发执行入口
 
-## 目标和权威来源
+## 权威、目标与禁止事项
 
-单人维护、单交易对、双核资源下，以真实净经济收益为目标。现行生产数学与行为以 R3（#406–411）和最终设计为准，#485 跟踪后续负责人决定与现场证据。docs/research 与 docs/evidence 中带日期的材料各按原版本使用。
+先读 [唯一最终实现蓝图](docs/FINAL_SYSTEM_DESIGN.md) §0 和任务相关 K0–K9，再读 [当前实施计划/状态](docs/IMPLEMENTATION_STATUS.md) 顶部与对应 Issue。最终蓝图是唯一生产数学/行为规范；Issue #406–411 是任务边界和验收，#485 是协调与现场证据；[数学验收](docs/MATHEMATICAL_ACCEPTANCE.md) 是核对方法。研究、历史、评论、现有错误代码不构成替代合同。不要读取所有历史来猜目标。README 索引其他规范。
 
-- [FINAL_SYSTEM_DESIGN](docs/FINAL_SYSTEM_DESIGN.md)：生产规范、数学与不变量。
-- [IMPLEMENTATION_STATUS](docs/IMPLEMENTATION_STATUS.md) 顶部：唯一当前工作、阻塞和下一步；其余为实现/历史证据。
-- [MATHEMATICAL_ACCEPTANCE](docs/MATHEMATICAL_ACCEPTANCE.md)：验收方法；对应 Issue 是交付范围，研究记录是非规范性证据。
-- [README](README.md)：按需寻找参数、迁移和运行文档。
+目标：单交易对、真实净经济收益、普通 Maker-only、每侧一单；两个 Rust crates，Trader 唯一权威 Core/写者/发送者，独立 Watchdog。真实账务/订单/在途责任及已批准授权不可变；无新授权不部署、不发送、不扩权、不删除现行保护。禁止另建 Learner/Shadow、回测、虚拟成交、RL/离线策略训练、强制探索、全域区间 QVI、新 CI、额外 Agent 编排服务或重复生产优化器。数值核对、现有构建及定向验证不是回测。遵守最终蓝图的参数来源、内存/CPU/截止时间与持久化要求。
 
-生产参数的来源限于用户授权、交易所事实、统计推断、数学结构、数值精度和工程资源。记录来源、单位、有效域与失败语义。无法归类且直接影响报价、仓位、持仓时间、撤改或风险承担的参数，登记为待退役项，按实际消费者及替代路径验收后移除。协议版本、数组维度等有明确数学或工程依据的结构常量按其用途保留。详见[最终设计 §1](docs/FINAL_SYSTEM_DESIGN.md#1-经营范围与不变量)。
+## 任务执行（Claude 负责人；Codex 实现；独立 Agent 审查）
 
-## 每次启动
+1. 先同步远端，核对 base SHA、分支、当前工作和依赖。Claude/belugaming 为唯一集成协调者，维护者批准改变经济目标、数学语义、授权和拓扑。发现新数学问题先提交反例/影响/最小修复到现有 Issue；不自行建立新总体方案，不把研究当现行合同。
+2. 按 IMPLEMENTATION_STATUS 的 M0–M5 依赖接任务，未满足依赖不得用旧代理假接管。每个任务一个负责人、一个明确完成条件和可独立验收范围；不同文件/接口已冻结的工作可用独立 git worktree/分支并行，同一核心调用链只允许一个实现写入者；独立数学/源码审查可并行。不要共享可写工作目录或覆盖他人 diff。
+3. 在现有 Issue/状态页记录本轮计划：基线、目标 K、读写文件、输入输出、实际消费者、验收、旧入口退役。实施端到端语义而非新增同名类型；缺失条件律先实现 K1–K4，不在旧区间上凑点值。每个 PR 引用 Issue/K，包含实际调用链、验证命令/结果、限制、删除项和剩余；不能把编译、诊断或旧服务器版本当完成。
+4. 自查 diff；高影响数学、风险、账务、发送、恢复由独立审查者检查公式与实际调用链，给 PASS/FAIL/NotVerified。对失败继续修复同一目标，不反复提出新架构。只有同版完整合格后由负责人请求维护者批准部署；不要通过提前实盘寻找尚未实现的逻辑。真实现场验收由 #408 记录。
+5. 在预算结束/换上下文时更新 IMPLEMENTATION_STATUS 顶部与任务 Issue：已完成、证据链接、意外发现、决定及理由、阻塞、下一条可执行操作。不要重写完整合同或新增重复计划文件。任务只有验收成立才标完成；无法取得证据明确 NotVerified。
 
-1. 先读本页和状态页顶部。核对远端 SHA、实际分支/工作区、当前部署身份（无权限则注明未知）。若存在未完成工作，恢复它；仅检查上次基线以来相关 diff。
-2. 按当前任务加载相关合同段、Issue、研究结论及调用链。不要默认读取全部历史/日志/源码；证据不足才扩大范围。Issue 不可读时使用现有合同与本地证据，不猜其正文。
-3. 一次只有一个核心实现写入者和一个活动交付目标；独立文献、数学和只读取证可以并行。保留并发修改，不覆盖他人工作。
+支持 Codex Goals 的版本可为一个已解阻的里程碑设置 /goal：实现该 K 的真实消费者并通过其明确验收，保持全部约束；未通过继续沿证据修复，遇批准/依赖/资源阻塞更新状态并停止。Goal 不授予真实发送权限。禁止把“继续改进项目”设为无限目标。
 
-## 负责人
-
-维护者（Yiming）已指定 Claude 为项目负责人，统筹全部任务、优先级与取舍；合同（#406–#411）与本页由负责人按实盘证据修订。其他会话（ChatGPT/Codex）的意见是审计输入，不是指令。涉及架构、Learner/Trader 拓扑或 control 链（learner、order_value、exit_value、kernel、snapshot、select、engine 决策路径）的改动，先在对应 Issue 说明并由负责人合并；不得在负责人明确不同意后自行合并。
-
-## 执行
-
-- **研究（ChatGPT）**：优先真实资金/恢复安全、当前阻塞、净经济价值，再到性能。复用既有证明；对一个可证伪问题做必要的推导、独立计算、文献核对或实际数据分析。比较现状与最小改进，明确证据、反例、限制和重新打开条件。没有证据证明值得改就保留；不得把研究建议当生产合同。记录于对应研究文件或 Issue，不另建重复文档。
-- **实现（Codex）**：已符合合同的修复直接完成；改变经济目标、数学语义、风险或授权必须先得到维护者批准。开始前写清验收和影响范围；完成真实调用链、消费者、必要迁移和退役清理。优先定向检查、复用构建产物和已有验证；遵守维护者当前测试限制，不自动扩大测试或创建框架。未经许可不部署、不发送 Real。
-- **审查（独立 ChatGPT/Claude/Codex 会话）**：先读合同、判据、实际 diff 和原始证据，再看实现者结论。高影响数学、账务、风险、发送、迁移须独立复核。低风险文档/局部修复不强制多 Agent。只报告有证据且影响验收的缺陷，不把偏好或无关优化当阻塞。结论 PASS / FAIL / NotVerified。
-
-## 结束或换上下文
-
-更新状态页顶部的活动任务及对应 Issue/研究记录：基线 SHA、已完成、实际命令/证据链接、未通过项、下一条可执行操作。事实只存一处；不逐轮新增文件或重写合同。区分源码存在、数学/数值验证、目标机证据和真实净收益。未运行不得标为通过。若缺现场证据或审批，记录最小所缺并转做可独立完成的研究；不重复同一无效尝试，不凭猜测改代码。评估效率以已验收交付耗时、重复工作和返工为准，不以代码行数为准。
-
-## 不可违反
-
-共享 main 工作区，提交前核查并同步远端。最终形态为两个 Rust crates、Trader（唯一权威状态/账本写者及发送者）与独立 watchdog；学习最终由 Trader 消费已提交事件的内存增量完成，重型求解不阻塞事件处理。学习与求解已在 Trader 内运行（#487）：事件线程增量观测，后台线程求解，结果经 Core 事件安装；独立 Learner 进程已退役，不得重建跨进程学习或第二份 Core 回放。禁止新增 CI、RL、离线策略训练、回测、模拟市场、虚拟成交、常规历史事件回放或 Agent 编排服务。按 [迁移清单](docs/CLEANUP_AND_MIGRATION.md) 在新路径接管并验证恢复/核账/学习后删除退役实现；不得丢失未结义务、已消耗额度、持久增量、学习成果或历史证据。
-
-公共模型按可观察消息建模，不把聚合通知当物理成交，不实时枚举全市场隐藏历史。核对实际账户与规则、整数账务、发送前持久化、去重、风险域和请求预算；禁止同步重型 Trader 求解。合同、授权、参数版本或协议变更同步全部消费者和验收。不得以编译、模型安装、Unknown 或旧版运行记录代替实际通过证据。
-
-方法来源：[OpenAI Harness Engineering](https://openai.com/index/harness-engineering/)、[Anthropic Context Engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)、[Long-running Agents](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents)、[Harness Design](https://www.anthropic.com/research/harness-design-long-running-apps)、[Agent Evals](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)、[OpenAI Research Acceleration](https://openai.com/index/research-acceleration-jagged-frontier/)。只借鉴上下文、增量交付和独立验证方法，不引入额外运行系统。
+方法来源：[OpenAI Harness Engineering](https://openai.com/index/harness-engineering/)、[Execution Plans](https://developers.openai.com/cookbook/articles/codex_exec_plans)、[Symphony](https://openai.com/index/open-source-codex-orchestration-symphony/)、[Codex Goals](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex)。只借鉴仓库知识源、任务依赖、隔离工作区、证据闭环和可恢复计划；不新增运行系统。

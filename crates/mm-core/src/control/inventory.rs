@@ -4411,7 +4411,7 @@ impl InventoryPolicy {
             &InventoryState, Option<&InventoryState>, usize, &mut dyn SolverWork,
         ) -> Result<(Vec<InventoryState>, Option<usize>)>,
     ) -> Result<(Self, InventoryValues, Vec<bool>, T)> {
-        use super::smdp::{ReviewLaw, improve};
+        use super::smdp::ReviewLaw;
         remaining.validate()?;
         if remaining.lower < 0.0 || remaining.upper <= 0.0 || remaining.upper > horizon {
             return Err("invalid inventory improvement domain".into());
@@ -4424,137 +4424,201 @@ impl InventoryPolicy {
             usize::try_from(i128::from(lots) - i128::from(first)).ok().filter(|&at| at < count)
         };
         let anchor = index(0).ok_or("Unknown: SMDP anchor (zero inventory) is outside the lattice")?;
-        // Actions per state: 0 the incumbent, 1 exit (off the anchor), then
-        // the scanned quotes.
-        let mut laws: Vec<Vec<ReviewLaw>> = Vec::with_capacity(count);
-        let mut quotes: Vec<Vec<InventoryState>> = (0..count).map(|_| Vec::new()).collect();
-        for (at, state) in self.states.iter().enumerate() {
+        // Actions per state: 0 the incumbent (wait), 1 exit at the disposal
+        // score, 2 + k the anchor's quote k translated to the state.
+        let mut laws: Vec<[ReviewLaw; 2]> = Vec::with_capacity(count);
+        for state in &self.states {
             let incumbent = state.point_review_law(constraints, &index)?;
-            let mut actions = vec![incumbent.clone()];
-            if at != anchor {
-                actions.push(ReviewLaw {
-                    reward: point_of(constraints.score(&state.disposal)?),
-                    seconds: incumbent.seconds,
-                    successors: vec![(anchor, 1.0)],
-                });
-            }
-            laws.push(actions);
+            let exit = ReviewLaw {
+                reward: point_of(constraints.score(&state.disposal)?),
+                seconds: incumbent.seconds,
+                successors: vec![(anchor, 1.0)],
+            };
+            laws.push([incumbent, exit]);
         }
         let incumbents_ms = started.elapsed().as_millis();
-        // Scan quotes from the anchor outward within a quarter of the time
-        // left; states not reached keep waiting or exit.
         let time_left_ms = work.time_left().map(|left| left.as_millis());
-        // Half of the time left, shared evenly by the states still to scan.
+        // A quote's review law (fill probability, duration, fill sizes) does
+        // not depend on the inventory it is posted from; only the holding
+        // part of the reward does. Scan the quotes once, at the anchor, within
+        // half of the time left, and translate them to every state.
         let scan_end = work.time_left().map(|left| std::time::Instant::now() + left / 2);
-        let mut first_state_ms = None;
-        let mut first_state_choices = 0usize;
-        let mut order: Vec<usize> = (0..count).collect();
-        order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
-        let (mut scanned, mut refused) = (0usize, 0usize);
-        let mut first_refusal: Option<String> = None;
-        for (visited, &at) in order.iter().enumerate() {
-            let now = std::time::Instant::now();
-            if scan_end.is_some_and(|end| now >= end) {
+        let mut anchor_quotes: Vec<(ReviewLaw, InventoryState)> = Vec::new();
+        let (mut refused, mut first_refusal, mut scan_complete) = (0usize, None::<String>, true);
+        let mut offset = Some(0);
+        while let Some(start) = offset {
+            if start > 0 && scan_end.is_some_and(|end| std::time::Instant::now() >= end) {
+                scan_complete = false;
                 break;
             }
-            let state_end = scan_end.map(|end| now + (end - now) / u32::try_from(count - visited).unwrap_or(u32::MAX));
-            scanned += 1;
-            let mut offset = Some(0);
-            while let Some(start) = offset {
-                if start > 0 && state_end.is_some_and(|end| std::time::Instant::now() >= end) {
-                    break;
+            POINT_SCAN.with(|flag| flag.set(true));
+            let scanned_chunk = scan(&self.states[anchor], None, start, work);
+            POINT_SCAN.with(|flag| flag.set(false));
+            let (choices, next) = scanned_chunk?;
+            if next.is_some_and(|next| next <= start) {
+                return Err("inventory surface scan did not advance".into());
+            }
+            offset = next;
+            for choice in choices {
+                if choice.lots != self.states[anchor].lots || choice.disposal != self.states[anchor].disposal {
+                    return Err("reference action changes inventory or terminal disposal contract".into());
                 }
-                POINT_SCAN.with(|flag| flag.set(true));
-                let scanned_chunk = scan(&self.states[at], None, start, work);
-                POINT_SCAN.with(|flag| flag.set(false));
-                let (choices, next) = scanned_chunk?;
-                if next.is_some_and(|next| next <= start) {
-                    return Err("inventory surface scan did not advance".into());
-                }
-                offset = next;
-                if scanned == 1 && offset.is_none() {
-                    first_state_ms = Some(started.elapsed().as_millis() - incumbents_ms);
-                }
-                for choice in choices {
-                    if choice.lots != self.states[at].lots || choice.disposal != self.states[at].disposal {
-                        return Err("reference action changes inventory or terminal disposal contract".into());
-                    }
-                    if scanned == 1 { first_state_choices += 1; }
-                    match choice.point_review_law(constraints, &index) {
-                        Ok(law) => {
-                            laws[at].push(law);
-                            quotes[at].push(choice);
-                        }
-                        Err(reason) => {
-                            refused += 1;
-                            first_refusal.get_or_insert(reason);
-                        }
+                match choice.point_review_law(constraints, &index) {
+                    Ok(law) => anchor_quotes.push((law, choice)),
+                    Err(reason) => {
+                        refused += 1;
+                        first_refusal.get_or_insert(reason);
                     }
                 }
             }
         }
         let scan_ms = started.elapsed().as_millis();
+        // Holding reward per second of waiting, relative to the anchor.
+        let holding: Vec<f64> = laws.iter()
+            .map(|[wait, _]| wait.reward / wait.seconds - laws[anchor][0].reward / laws[anchor][0].seconds)
+            .collect();
+        // R + P b − g τ of anchor quote k translated to state `at`; None when
+        // a fill would leave the lattice.
+        let translated_score = |k: usize, at: usize, solution: &super::smdp::Solution| -> Option<f64> {
+            let law = &anchor_quotes[k].0;
+            let mut expected = 0.0;
+            for &(target, probability) in &law.successors {
+                if probability == 0.0 { continue; }
+                let target = (target + at).checked_sub(anchor).filter(|&target| target < count)?;
+                expected += probability * solution.bias[target];
+            }
+            Some(law.reward + law.seconds * holding[at] + expected - solution.gain * law.seconds)
+        };
+        let law_of = |at: usize, choice: usize| -> ReviewLaw {
+            match choice {
+                0 | 1 => laws[at][choice].clone(),
+                k => {
+                    let law = &anchor_quotes[k - 2].0;
+                    ReviewLaw {
+                        reward: law.reward + law.seconds * holding[at],
+                        seconds: law.seconds,
+                        successors: law.successors.iter().filter(|(_, p)| *p != 0.0)
+                            .map(|&(target, p)| (target + at - anchor, p)).collect(),
+                    }
+                }
+            }
+        };
         {
             // The anchor's incumbent and its best few quotes, at b = 0.
-            let mut best: Vec<(f64, usize)> = laws[anchor].iter().enumerate()
-                .map(|(at, law)| (law.reward / law.seconds, at)).collect();
+            let mut best: Vec<(f64, usize)> = anchor_quotes.iter().enumerate()
+                .map(|(k, (law, _))| (law.reward / law.seconds, k)).collect();
             best.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let describe = |at: usize| {
-                let law = &laws[anchor][at];
-                let quote = at.checked_sub(1).and_then(|q| quotes[anchor].get(q))
-                    .and_then(|state| state.reference_action.as_ref())
+            let describe = |law: &ReviewLaw, state: Option<&InventoryState>| {
+                let quote = state.and_then(|state| state.reference_action.as_ref())
                     .map(|quote| (quote.side, quote.price_ticks, quote.lots));
                 let moved: f64 = law.successors.iter().filter(|(target, _)| *target != anchor).map(|(_, p)| p).sum();
                 format!("{quote:?} R {:.6} tau {:.3}s fill-p {:.4}", law.reward, law.seconds, moved)
             };
-            eprintln!("inventory SMDP anchor: wait {} | best {}", describe(0),
-                best.iter().take(3).map(|&(_, at)| describe(at)).collect::<Vec<_>>().join(" | "));
+            eprintln!("inventory SMDP anchor: wait {} | best {}", describe(&laws[anchor][0], None),
+                best.iter().take(3).map(|&(_, k)| describe(&anchor_quotes[k].0, Some(&anchor_quotes[k].1)))
+                    .collect::<Vec<_>>().join(" | "));
         }
-        eprintln!("inventory SMDP timing: incumbents {incumbents_ms} ms, time left {time_left_ms:?} ms, first state {first_state_ms:?} ms with {first_state_choices} choices");
-        let initial = (0..count).map(|at| usize::from(at != anchor)).collect();
-        let (policy, solution) = improve(&laws, initial, anchor, count)?;
-        let quote_offset = |at: usize| if at == anchor { 1 } else { 2 };
-        let chosen_quotes = (0..count).filter(|&at| policy[at] >= quote_offset(at)).count();
+        eprintln!("inventory SMDP timing: incumbents {incumbents_ms} ms, time left {time_left_ms:?} ms, anchor scan {} ms, {} quotes, complete {scan_complete}",
+            scan_ms - incumbents_ms, anchor_quotes.len());
+        // Howard policy iteration from wait at the anchor and exit elsewhere.
+        let solve_end = work.time_left().map(|left| std::time::Instant::now() + left / 2);
+        let mut policy: Vec<usize> = (0..count).map(|at| usize::from(at != anchor)).collect();
+        let evaluate_policy = |policy: &[usize]| {
+            let chosen: Vec<ReviewLaw> = policy.iter().enumerate().map(|(at, &choice)| law_of(at, choice)).collect();
+            super::smdp::evaluate(&chosen.iter().collect::<Vec<_>>(), anchor)
+        };
+        let mut solution = evaluate_policy(&policy)?;
+        let mut rounds = 0usize;
+        while rounds < count && !solve_end.is_some_and(|end| std::time::Instant::now() >= end) {
+            rounds += 1;
+            let tolerance = solution.residual;
+            let mut next = policy.clone();
+            for at in 0..count {
+                work.charge(1)?;
+                let score = |choice: usize| match choice {
+                    0 | 1 => Some(laws[at][choice].score(&solution)),
+                    k => translated_score(k - 2, at, &solution),
+                };
+                let incumbent = score(policy[at]).ok_or("SMDP incumbent left the lattice")?;
+                let (mut best, mut value) = (policy[at], incumbent);
+                for choice in 0..anchor_quotes.len() + 2 {
+                    if let Some(candidate) = score(choice) && candidate > value {
+                        (best, value) = (choice, candidate);
+                    }
+                }
+                if best != policy[at] && value > incumbent + tolerance {
+                    next[at] = best;
+                }
+            }
+            if next == policy {
+                break;
+            }
+            match evaluate_policy(&next) {
+                Ok(evaluated) => {
+                    policy = next;
+                    solution = evaluated;
+                }
+                // An improving step that loses the anchor's recurrence is
+                // not a comparable average-reward policy; keep the last one.
+                Err(_) => break,
+            }
+        }
+        let chosen_quotes = policy.iter().filter(|&&choice| choice >= 2).count();
         let exits = (0..count).filter(|&at| at != anchor && policy[at] == 1).count();
-        eprintln!("inventory SMDP: scanned {scanned}/{count} states in {scan_ms} ms, refused {refused} {:?}, gain {:.6}/s residual {:.3e}, quotes {chosen_quotes} exits {exits}, bias at 0 ±1 {:?}, {} ms",
-            first_refusal, solution.gain, solution.residual,
+        eprintln!("inventory SMDP: {} anchor quotes refused {refused} {first_refusal:?}, {rounds} rounds, gain {:.6}/s residual {:.3e}, quotes {chosen_quotes} exits {exits}, bias at 0 ±1 {:?}, {} ms",
+            anchor_quotes.len(), solution.gain, solution.residual,
             [anchor.checked_sub(1), Some(anchor), Some(anchor + 1).filter(|&at| at < count)].map(|at| at.map(|at| solution.bias[at])),
             started.elapsed().as_millis());
+        // Materialize the chosen quotes on their own states, nearest the
+        // anchor first, within half of the time then left. A state that is
+        // not reached, or whose quote cannot be valued there, keeps waiting.
         let mut possibly_positive = vec![false; count];
         let mut replaced: Vec<Option<InventoryState>> = Vec::new();
         replaced.resize_with(count, || None);
-        for at in 0..count {
-            let offset = quote_offset(at);
-            if policy[at] < offset {
-                continue;
+        let materialize_end = work.time_left().map(|left| std::time::Instant::now() + left / 2);
+        let mut order: Vec<usize> = (0..count).filter(|&at| policy[at] >= 2).collect();
+        order.sort_by_key(|&at| self.states[at].lots.unsigned_abs());
+        let (mut materialized, mut failed, mut first_failure) = (0usize, 0usize, None::<String>);
+        for at in order {
+            if materialize_end.is_some_and(|end| std::time::Instant::now() >= end) {
+                break;
             }
-            let action = quotes[at].swap_remove(policy[at] - offset);
-            let law = &laws[at][policy[at]];
-            let advantage = (law.score(&solution) - laws[at][0].score(&solution)) / law.seconds;
-            let mut complete = if matches!(action.rate, InventoryRate::Scalar { .. }) {
-                let (mut rows, next) = scan(&self.states[at], Some(&action), 0, work)?;
-                if rows.len() != 1 || next.is_some() {
-                    return Err("selected reference could not materialize on its source cut".into());
+            let k = policy[at] - 2;
+            let mut action = anchor_quotes[k].1.clone();
+            action.lots = self.states[at].lots;
+            action.disposal = self.states[at].disposal.clone();
+            let advantage = (translated_score(k, at, &solution).ok_or("SMDP quote left the lattice")?
+                - laws[at][0].score(&solution)) / anchor_quotes[k].0.seconds;
+            let rows = scan(&self.states[at], Some(&action), 0, work);
+            let mut complete = match rows {
+                Ok((mut rows, None)) if rows.len() == 1 => rows.pop().ok_or("selected reference reward is missing")?,
+                Ok(_) => {
+                    failed += 1;
+                    first_failure.get_or_insert_with(|| "selected reference did not materialize on its source cut".into());
+                    continue;
                 }
-                let mut complete = rows.pop().ok_or("selected reference reward is missing")?;
-                if complete.lots != action.lots || complete.disposal != action.disposal {
-                    return Err("materialized reference changes the selected transition".into());
+                Err(reason) => {
+                    failed += 1;
+                    first_failure.get_or_insert(reason);
+                    continue;
                 }
-                complete.reference_action = action.reference_action;
-                complete
-            } else {
-                constraints.score(action.rate.vector()?)?;
-                action
             };
+            if complete.lots != action.lots || complete.disposal != action.disposal {
+                return Err("materialized reference changes the selected transition".into());
+            }
+            complete.reference_action = action.reference_action;
             if let Some(quote) = &mut complete.reference_action {
                 quote.inventory_lots = complete.lots;
                 quote.improvement_per_second = Interval::point(advantage);
                 quote.ranking_margin_per_second = None;
             }
             possibly_positive[at] = advantage > 0.0;
+            materialized += 1;
             let waiting = std::mem::replace(&mut self.states[at], complete);
             replaced[at] = Some(waiting);
         }
+        eprintln!("inventory SMDP materialized {materialized}/{chosen_quotes}, failed {failed} {first_failure:?}, {} ms",
+            started.elapsed().as_millis());
         let mut values = self.smdp_values(horizon, &solution, work)?;
         let (model_error, provisional) = model_error_for_policy(&self, &values, &replaced, work)?;
         let model_error = model_error.hull(&ValueVector::zero())?;
