@@ -1797,7 +1797,7 @@ pub struct FrozenInventoryPolicy {
     rows: Vec<FrozenInventoryRow>,
     /// Best bid and ask ticks at the solve cut; live execution keeps each
     /// quote's distance from its own side's touch (#485).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     touch_ticks: Option<[i64; 2]>,
 }
 
@@ -1807,7 +1807,7 @@ struct FrozenInventoryRow {
     lots: i64,
     action: FrozenInventoryAction,
     /// SMDP advantage of the action over waiting, per second.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     improvement_per_second: f64,
     rate: ValueVector,
     jumps: Vec<InventoryJump>,
@@ -1818,6 +1818,12 @@ struct FrozenInventoryRow {
 pub(crate) enum FrozenInventoryAction {
     Wait,
     Post { side: i8, price_ticks: i64, lots: i64 },
+}
+
+/// Rows without an SMDP advantage serialize as before #579, so existing
+/// checkpoints keep their canonical bytes.
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 impl FrozenInventoryPolicy {
