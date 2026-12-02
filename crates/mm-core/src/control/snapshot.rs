@@ -557,9 +557,9 @@ impl PartialEq for ControlSnapshot {
 }
 impl ControlSnapshot {
     pub fn market_scope(model: &Model) -> Result<String> {
-        crate::joint::controller::fingerprint(&(
-            "control-reference-market-scope-v1", model.market.basis_sha256()?, &model.support,
-        ))
+        model.market_scope_sha256(|| crate::joint::controller::fingerprint(&(
+            "control-reference-market-scope-v1", model.market_basis_sha256()?, &model.support,
+        )))
     }
 
     pub fn active_model_sha256(&self) -> &str {

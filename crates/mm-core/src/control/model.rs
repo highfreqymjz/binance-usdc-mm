@@ -740,6 +740,13 @@ pub struct Model {
     /// The identity, computed once per value (never serialized).
     #[serde(skip)]
     sha256_cache: std::sync::OnceLock<String>,
+    /// `MarketLaw::basis_sha256` of `market`, computed once per value (never
+    /// serialized). Read at every Official-Mark receipt and control check.
+    #[serde(skip)]
+    basis_sha256_cache: std::sync::OnceLock<String>,
+    /// `ControlSnapshot::market_scope` of this model, computed once per value.
+    #[serde(skip)]
+    market_scope_cache: std::sync::OnceLock<String>,
     pub schema_version: u32,
     /// Fingerprint of the Core contract the model was built for.
     pub contract_sha256: String,
@@ -807,6 +814,8 @@ impl Model {
     ) -> Self {
         Self {
             sha256_cache: std::sync::OnceLock::new(),
+            basis_sha256_cache: std::sync::OnceLock::new(),
+            market_scope_cache: std::sync::OnceLock::new(),
             schema_version: MODEL_SCHEMA_VERSION,
             contract_sha256,
             market,
@@ -853,6 +862,24 @@ impl Model {
         }
         let hash = crate::joint::controller::fingerprint(self)?;
         let _ = self.sha256_cache.set(hash.clone());
+        Ok(hash)
+    }
+    /// `self.market.basis_sha256()`, cached like `sha256`: the same digest.
+    pub fn market_basis_sha256(&self) -> Result<String> {
+        if let Some(cached) = self.basis_sha256_cache.get() {
+            return Ok(cached.clone());
+        }
+        let hash = self.market.basis_sha256()?;
+        let _ = self.basis_sha256_cache.set(hash.clone());
+        Ok(hash)
+    }
+    /// `ControlSnapshot::market_scope(self)`, cached like `sha256`.
+    pub(crate) fn market_scope_sha256(&self, compute: impl FnOnce() -> Result<String>) -> Result<String> {
+        if let Some(cached) = self.market_scope_cache.get() {
+            return Ok(cached.clone());
+        }
+        let hash = compute()?;
+        let _ = self.market_scope_cache.set(hash.clone());
         Ok(hash)
     }
     pub fn model_time(&self, at_ns: u64) -> Result<f64> {

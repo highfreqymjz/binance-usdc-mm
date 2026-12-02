@@ -557,7 +557,11 @@ impl Learning {
     let cursor = state.public_sources.get(mm_core::input::PublicStream::Mark.source())
         .filter(|cursor| !cursor.identified_gap()).and_then(|cursor| cursor.last.as_ref())
         .ok_or("Official Mark source lacks continuous observations")?;
-    let basis = market.basis_sha256()?;
+    // The installed model caches the identity of its own law.
+    let basis = match state.model.as_deref() {
+        Some(installed) if std::ptr::eq(market, &installed.market) => installed.market_basis_sha256()?,
+        _ => market.basis_sha256()?,
+    };
     // The rate uses only the frozen law and the cut's own coordinates. No
     // information after the cut enters it when the law was trained before
     // the cut. The estimates' latest Mark may postdate the cut (an earlier
@@ -978,7 +982,7 @@ impl Learning {
 
 pub(super) fn coordinates(state: &State, receive_ns: u64) -> Result<(String, [f64; COORDINATES])> {
     let model = state.model.as_ref().ok_or("Official Mark awaits an available installed model")?;
-    let basis = model.market.basis_sha256()?;
+    let basis = model.market_basis_sha256()?;
     let coordinates = coordinates_for_market(state, &model.market, receive_ns, &basis)?;
     Ok((basis, coordinates))
 }
@@ -991,7 +995,7 @@ fn coordinates_for_market(
         .ok_or("Official Mark awaits an available installed model")?;
     let market = state.market.as_ref().filter(|market| market.degraded.is_none())
         .ok_or("Official Mark current market coordinates unavailable")?;
-    if !std::ptr::eq(law, &installed.market) && installed.market.basis_sha256()? != basis {
+    if !std::ptr::eq(law, &installed.market) && installed.market_basis_sha256()? != basis {
         return Err("Official Mark candidate does not share the installed observation basis".into());
     }
     let mut memory = market.memory.clone();

@@ -414,6 +414,42 @@ impl FitJob {
     }
 }
 
+/// A fitted trainer and the operations deferred from its cut until it was
+/// returned: replayed on the learning thread, not on the event thread.
+pub(super) struct CatchUp {
+    trainer: Scored,
+    learned: Parameters,
+    operations: Vec<DeferredScore>,
+}
+
+impl CatchUp {
+    pub(super) fn run(self) -> Result<(Scored, Parameters)> {
+        let Self { mut trainer, mut learned, operations } = self;
+        let parameters = trainer.candidate.parameters.clone();
+        replay_deferred(&mut trainer, &parameters, &mut learned, operations)?;
+        Ok((trainer, learned))
+    }
+}
+
+/// Apply deferred operations to a trainer, in WAL order: what it would have
+/// seen had it existed when each record came.
+fn replay_deferred(
+    trainer: &mut Scored, parameters: &Parameters, learned: &mut Parameters, operations: Vec<DeferredScore>,
+) -> Result<()> {
+    for operation in operations {
+        match operation {
+            DeferredScore::Observe { event, ordinal, sequence } => trainer.score.observe(
+                parameters, &event, ordinal, sequence, Some(learned),
+            ),
+            DeferredScore::Interrupt => trainer.score.interrupt(Some(learned)),
+        }
+        if let Some(reason) = &trainer.score.failure {
+            return Err(reason.clone());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct Status<'a> {
     official_mark: official_mark::Status<'a>,
@@ -687,9 +723,13 @@ impl PublicState {
         // cadence (`cadence_due`).
         self.fitted_at = self.collected;
         self.fits_started += 1;
+        // The adoption state holds no window: the window is set aside while
+        // the rest is copied, rather than copied whole and dropped, on the
+        // event thread (the fit's own copy is `runs` above).
+        let window = std::mem::take(&mut self.runs);
         let mut adoption = self.clone();
+        self.runs = window;
         adoption.adopting = true;
-        adoption.runs = Default::default();
         adoption.held = 0;
         adoption.aggressors = [0; 2];
         adoption.deferred = Vec::new();
@@ -704,45 +744,49 @@ impl PublicState {
         })
     }
 
-    /// The outcome of the background warmup fit.
-    pub(super) fn adopt(&mut self, outcome: Result<Scored>) -> Result<()> {
-        let adoption = self.adoption.take();
+    /// The outcome of the background warmup fit. A fitted law is returned
+    /// with the operations deferred since the fit's cut, for the learning
+    /// thread to replay (`CatchUp::run`); the event thread keeps deferring
+    /// the later ones and replays only those at `adopt`. A refused fit
+    /// drops the adoption state here.
+    pub(super) fn catch_up(&mut self, outcome: Result<Scored>) -> Result<Option<CatchUp>> {
         match outcome {
             Ok(mut trainer) => {
-                let mut next = *adoption.ok_or("public fit result lacks its adoption state")?;
-                let candidate = trainer.candidate.clone();
-                let mut learned = candidate.parameters.clone();
+                let adoption = self.adoption.as_mut().ok_or("public fit result lacks its adoption state")?;
+                let learned = trainer.candidate.parameters.clone();
                 trainer.score.filter.enable_learning(&learned);
-                for operation in std::mem::take(&mut next.deferred) {
-                    match operation {
-                        DeferredScore::Observe { event, ordinal, sequence } => trainer.score.observe(
-                            &candidate.parameters, &event, ordinal, sequence, Some(&mut learned),
-                        ),
-                        DeferredScore::Interrupt => trainer.score.interrupt(Some(&mut learned)),
-                    }
-                    if let Some(reason) = &trainer.score.failure {
-                        return Err(reason.clone());
-                    }
-                }
-                next.adopting = false;
-                next.last_decision = Some(format!(
-                    "adopted warmup law {} at record {}",
-                    candidate.parameters_sha256, candidate.trained_through.sequence
-                ));
-                next.incumbent = Some(Incumbent { candidate });
-                next.trainer = Some((trainer, learned));
-                next.fits_started = self.fits_started;
-                next.fits_refused = self.fits_refused;
-                next.fitted_at = self.fitted_at;
-                next.parameter_publications = self.parameter_publications + 1;
-                next.last_refusal = None;
-                *self = next;
+                Ok(Some(CatchUp { trainer, learned, operations: std::mem::take(&mut adoption.deferred) }))
             }
             Err(reason) => {
+                self.adoption = None;
                 self.fits_refused += 1;
                 self.last_refusal = Some(reason);
+                Ok(None)
             }
         }
+    }
+
+    /// A fitted trainer caught up through the operations `catch_up` handed
+    /// out: the rest are replayed here, in WAL order, and the law adopted.
+    pub(super) fn adopt(&mut self, caught_up: Result<(Scored, Parameters)>) -> Result<()> {
+        let adoption = self.adoption.take();
+        let (mut trainer, mut learned) = caught_up?;
+        let mut next = *adoption.ok_or("public fit result lacks its adoption state")?;
+        let candidate = trainer.candidate.clone();
+        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, std::mem::take(&mut next.deferred))?;
+        next.adopting = false;
+        next.last_decision = Some(format!(
+            "adopted warmup law {} at record {}",
+            candidate.parameters_sha256, candidate.trained_through.sequence
+        ));
+        next.incumbent = Some(Incumbent { candidate });
+        next.trainer = Some((trainer, learned));
+        next.fits_started = self.fits_started;
+        next.fits_refused = self.fits_refused;
+        next.fitted_at = self.fitted_at;
+        next.parameter_publications = self.parameter_publications + 1;
+        next.last_refusal = None;
+        *self = next;
         Ok(())
     }
 
