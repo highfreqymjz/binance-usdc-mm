@@ -1177,10 +1177,21 @@ impl InventoryState {
             // Jumps per second: expected jumps per review over the expected
             // review length, bounded jointly over the same review law.
             let separate = scratch.interval(events.iter().copied())?.probability()?.mul(reviews_per_second)?;
-            Ok(match scratch.ratio(&ratio_rows) {
+            let rate = match scratch.ratio(&ratio_rows) {
                 Ok(joint) => joint.clamp(separate.lower.max(0.0), separate.upper)?,
                 Err(_) => separate,
-            })
+            };
+            if rate.upper > 10.0 {
+                static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                    let rows = ratio_rows.iter().map(|(p, a, b)| format!(
+                        "p[{:.3e},{:.3e}] a[{:.3e},{:.3e}] b[{:.3e},{:.3e}]", p.lower, p.upper, a.lower, a.upper, b.lower, b.upper,
+                    )).collect::<Vec<_>>().join("; ");
+                    eprintln!("inventory jump rate {change}: [{:.3e},{:.3e}] separate [{:.3e},{:.3e}] rows {}",
+                        rate.lower, rate.upper, separate.lower, separate.upper, rows);
+                }
+            }
+            Ok(rate)
         };
         let mut active = 0i128;
         let mut boundaries = boundaries.into_iter().peekable();
