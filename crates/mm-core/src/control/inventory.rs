@@ -1795,6 +1795,10 @@ pub struct InventoryPolicy {
 #[serde(deny_unknown_fields)]
 pub struct FrozenInventoryPolicy {
     rows: Vec<FrozenInventoryRow>,
+    /// Best bid and ask ticks at the solve cut; live execution keeps each
+    /// quote's distance from its own side's touch (#485).
+    #[serde(default)]
+    touch_ticks: Option<[i64; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1802,6 +1806,9 @@ pub struct FrozenInventoryPolicy {
 struct FrozenInventoryRow {
     lots: i64,
     action: FrozenInventoryAction,
+    /// SMDP advantage of the action over waiting, per second.
+    #[serde(default)]
+    improvement_per_second: f64,
     rate: ValueVector,
     jumps: Vec<InventoryJump>,
 }
@@ -1816,6 +1823,21 @@ pub(crate) enum FrozenInventoryAction {
 impl FrozenInventoryPolicy {
     pub(crate) fn actions(&self) -> impl Iterator<Item = (i64, FrozenInventoryAction)> + '_ {
         self.rows.iter().map(|row| (row.lots, row.action))
+    }
+
+    /// The policy's quote at `lots`, re-anchored to the current touch at the
+    /// same distance from its own side's touch as at the solve cut, with its
+    /// SMDP advantage per second. None for Wait or without a solve touch.
+    pub(crate) fn current_quote(&self, lots: i64, touch_ticks: [i64; 2]) -> Option<(i8, i64, i64, f64)> {
+        let solved = self.touch_ticks?;
+        let row = self.rows.iter().find(|row| row.lots == lots)?;
+        let FrozenInventoryAction::Post { side, price_ticks, lots } = row.action else { return None };
+        let price = if side > 0 {
+            touch_ticks[0] - (solved[0] - price_ticks)
+        } else {
+            touch_ticks[1] + (price_ticks - solved[1])
+        };
+        Some((side, price, lots, row.improvement_per_second))
     }
 
     pub(crate) fn validate(&self, lattice: &[i64]) -> Result<()> {
@@ -3156,7 +3178,7 @@ impl InventoryPolicy {
         self.states.iter().map(|state| state.reference_action.is_some())
     }
 
-    pub(crate) fn frozen_reference(&self, work: &mut dyn SolverWork) -> Result<FrozenInventoryPolicy> {
+    pub(crate) fn frozen_reference(&self, touch_ticks: Option<[i64; 2]>, work: &mut dyn SolverWork) -> Result<FrozenInventoryPolicy> {
         work.charge(self.states.len())?;
         reserve_solver_items::<FrozenInventoryRow>(work, self.states.len())?;
         let mut rows = Vec::with_capacity(self.states.len());
@@ -3166,11 +3188,13 @@ impl InventoryPolicy {
             let action = state.reference_action.as_ref().map_or(FrozenInventoryAction::Wait, |quote| {
                 FrozenInventoryAction::Post { side: quote.side, price_ticks: quote.price_ticks, lots: quote.lots }
             });
+            let improvement_per_second = state.reference_action.as_ref()
+                .map_or(0.0, |quote| quote.improvement_per_second.midpoint());
             rows.push(FrozenInventoryRow {
-                lots: state.lots, action, rate: state.rate.vector()?.clone(), jumps: state.jumps.clone(),
+                lots: state.lots, action, improvement_per_second, rate: state.rate.vector()?.clone(), jumps: state.jumps.clone(),
             });
         }
-        Ok(FrozenInventoryPolicy { rows })
+        Ok(FrozenInventoryPolicy { rows, touch_ticks })
     }
 
     #[cfg(test)]

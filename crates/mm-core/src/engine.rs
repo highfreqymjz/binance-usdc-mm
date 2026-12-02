@@ -2919,7 +2919,7 @@ impl State {
                 cut_sha256: valuation_cut_sha256.clone(), valuation_inputs_sha256: Some(self.local_review_inputs(
                     &execution_signature, pending_command_headroom,
                 )?),
-                policy_sha256, frozen_policy: policy.frozen_reference(&mut work)?, provisional_values_sha256,
+                policy_sha256, frozen_policy: policy.frozen_reference(Some([inputs.touch.bid_ticks, inputs.touch.ask_ticks]), &mut work)?, provisional_values_sha256,
                 values_sha256: fingerprint(&values)?, wait_coverage_sha256: fingerprint(&wait_coverage)?, residual,
             };
             Ok(certified)
