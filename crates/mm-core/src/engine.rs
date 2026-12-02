@@ -3621,6 +3621,20 @@ impl State {
             return Err("reference market ticker outside the model freshness".into());
         }
         let memory_error_by_decay = model.market.memory_error_at(self.model_since_ns, now_ns)?;
+        {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+            if now_ns.saturating_sub(last) > 60_000_000_000 {
+                LAST.store(now_ns, std::sync::atomic::Ordering::Relaxed);
+                let bound = model.market.memory_initialization_bound.as_ref();
+                eprintln!(
+                    "market memory: since {:?} age {:.3}s error {:?} bound {:?} formed [{:?},{:?}] beta {:?}",
+                    self.model_since_ns, self.model_since_ns.map_or(f64::NAN, |since| now_ns.saturating_sub(since) as f64 / 1e9),
+                    memory_error_by_decay, bound.map(|b| b.upper_by_decay.clone()),
+                    bound.map(|b| b.formed_from_ns), bound.map(|b| b.formed_through_ns), model.market.parameters.beta,
+                );
+            }
+        }
         let touch = self.external_touch()?;
         let spread = touch.spread_ticks();
         let support = &model.support;
