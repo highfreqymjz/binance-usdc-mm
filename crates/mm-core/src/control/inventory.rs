@@ -2839,7 +2839,15 @@ impl InventoryPolicy {
         };
         let mut changes = Vec::with_capacity(self.states.len());
         let mut possibly_positive = vec![false; self.states.len()];
+        // Anytime improvement: the scan uses half of the wall time left when
+        // it starts. States not reached keep their incumbent action; any
+        // reference policy yields rigorous values, so stopping early only
+        // leaves the reference less improved.
+        let scan_deadline = work.time_left().map(|left| std::time::Instant::now() + left / 2);
         for (index, incumbent) in self.states.iter().enumerate() {
+            if scan_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                break;
+            }
             let mut comparison_scratch = InventoryComparisonScratch::default();
             let origin = value_at(incumbent.lots, work)?;
             reserve_solver_buffers(work, &[
