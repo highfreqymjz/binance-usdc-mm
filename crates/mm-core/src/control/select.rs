@@ -1230,8 +1230,11 @@ pub(crate) fn optimize_live_quotes(
         });
         if let Some((mut selected, desired)) = best {
             // Work exhaustion can leave a completed incumbent. An expired
-            // review cannot be used even if that incumbent was fully evaluated.
-            work.charge(0)?;
+            // review cannot be used even if that incumbent was fully evaluated;
+            // the compute budget ending first does not expire the review.
+            if started.elapsed() >= std::time::Duration::from_nanos(room_ns) {
+                return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
+            }
             decision.economic_qualification = if reference == ReferenceUse::Approximate {
                 EconomicQualification::PositiveReferenceApproximation
             } else if selected.score.lower <= 0.0 {
