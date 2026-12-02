@@ -1513,9 +1513,11 @@ impl InventoryState {
         right.scores_with_continuation(self.lots, origin_score, &mut scratch.mixture, &mut scratch.right_scores,
             &mut scratch.branches, &mut scratch.continuation, &mut scratch.fill_continuation,
             prefix_only, work, &mut continuation_difference)?;
-        scratch.mixture.difference(left.law.probabilities.iter().copied()
+        let separate = scratch.mixture.difference(left.law.probabilities.iter().copied()
             .zip(scratch.left_scores.iter().copied().zip(scratch.right_scores.iter().copied()))
-            .map(|(p, (a, b))| (p, a, b)))?.mul(left.law.reviews_per_second)
+            .map(|(p, (a, b))| (p, a, b)))?.mul(left.law.reviews_per_second)?;
+        charge(work, left.law.probabilities.len().saturating_mul(RATIO_PASSES))?;
+        joint_paired_rate(&left.law, &scratch.left_scores, &scratch.right_scores, separate, &mut scratch.mixture)
     }
 
     pub(super) fn compare_review(
@@ -1622,9 +1624,10 @@ impl InventoryState {
             if left.row_scores.len() != left.law.probabilities.len() || right.row_scores.len() != left.law.probabilities.len() {
                 return Err("inventory paired review dimension mismatch".into());
             }
-            let paired = scratch.difference(left.law.probabilities.iter().copied()
+            let separate = scratch.difference(left.law.probabilities.iter().copied()
                 .zip(left.row_scores.iter().copied().zip(right.row_scores.iter().copied()))
                 .map(|(p, (a, b))| (p, a, b)))?.mul(left.law.reviews_per_second)?;
+            let paired = joint_paired_rate(&left.law, &left.row_scores, &right.row_scores, separate, scratch)?;
             advantage = advantage.clamp(paired.lower, paired.upper)?;
         }
         Ok(advantage)
@@ -4079,4 +4082,22 @@ impl RangeHull {
         let row = self.levels.get(level).ok_or("range hull level missing")?;
         row.get(low).ok_or("range hull index")?.hull(row.get(high + 1 - width).ok_or("range hull index")?)
     }
+}
+
+/// A paired score difference per second over one review law: the renewal
+/// ratio of the per-row differences to the expected review length, bounded
+/// jointly and intersected with the separate bound.
+fn joint_paired_rate(
+    law: &InventoryReviewLaw, left: &[Interval], right: &[Interval], separate: Interval, scratch: &mut MixtureScratch,
+) -> Result<Interval> {
+    if left.len() != law.probabilities.len() || right.len() != law.probabilities.len() {
+        return Err("inventory paired review dimension mismatch".into());
+    }
+    let rows = law.probabilities.iter().zip(left.iter().zip(right)).zip(&law.timing)
+        .map(|((&p, (&a, &b)), timing)| Ok((p, a.sub(b)?, timing.expected_seconds)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(match scratch.ratio(&rows) {
+        Ok(joint) => joint.clamp(separate.lower, separate.upper).unwrap_or(joint),
+        Err(_) => separate,
+    })
 }
