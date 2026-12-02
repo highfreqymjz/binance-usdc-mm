@@ -232,6 +232,8 @@ struct AttemptedCommandForecast {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     public_review: Option<CommandPublicReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    horizon_mark: Option<mm_core::facts::OfficialMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     booked_atoms_at_attempt: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attempt_clock: Option<mm_core::input::AuthorityObservation>,
@@ -328,7 +330,11 @@ impl CommandReviewLabel {
 enum CommandPublicReview {
     Pending,
     Censored,
-    Horizon { confirmed_through: Watermark },
+    Horizon {
+        confirmed_through: Watermark,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<mm_core::facts::OfficialMark>,
+    },
     Arrival {
         through: Watermark,
         receive_ns: u64,
@@ -345,12 +351,20 @@ const REVIEW_PUBLIC_STREAMS: [PublicStream; 4] = [
     PublicStream::AggregateTrade, PublicStream::BookTicker, PublicStream::Mark, PublicStream::DepthDelta,
 ];
 
+fn command_review_stream_crossed(state: &State, stream: PublicStream, endpoint_ns: u64) -> bool {
+    state.public_sources.get(stream.source()).is_some_and(|cursor| !cursor.identified_gap()
+        && cursor.last.as_ref().is_some_and(|last| !last.historical
+            && last.sampled_receive_ns == Some(cursor.last_receive_ns)
+            && cursor.last_receive_ns > endpoint_ns))
+}
+
 fn command_review_crossed(state: &State, endpoint_ns: u64) -> bool {
-    REVIEW_PUBLIC_STREAMS.iter().all(|stream| state.public_sources.get(stream.source())
-        .is_some_and(|cursor| !cursor.identified_gap()
-            && cursor.last.as_ref().is_some_and(|last| !last.historical
-                && last.sampled_receive_ns == Some(cursor.last_receive_ns)
-                && cursor.last_receive_ns > endpoint_ns)))
+    REVIEW_PUBLIC_STREAMS.iter()
+        .all(|&stream| command_review_stream_crossed(state, stream, endpoint_ns))
+}
+
+fn command_review_mark_change(mark: Option<&mm_core::facts::OfficialMark>, source: Option<i64>) -> Option<i128> {
+    Some(i128::from(mark?.price_atoms) - i128::from(source?))
 }
 
 fn command_review_interrupted(before: &State, event: &Event, after: &State) -> bool {
@@ -417,7 +431,7 @@ impl AttemptedCommandForecast {
 
     fn confirmed_review(&self) -> Option<&Watermark> {
         match self.public_review.as_ref()? {
-            CommandPublicReview::Horizon { confirmed_through }
+            CommandPublicReview::Horizon { confirmed_through, .. }
             | CommandPublicReview::Arrival { confirmed_through: Some(confirmed_through), .. } =>
                 Some(confirmed_through),
             _ => None,
@@ -449,6 +463,7 @@ impl AttemptedCommandForecast {
             context: context.clone(),
             predicted,
             public_review: None,
+            horizon_mark: None,
             booked_atoms_at_attempt: if let Some(previous) = &context.previous {
                 let order = before.orders.get(&previous.key.id)?;
                 // A prepared Amend may already carry the new local generation.
@@ -508,9 +523,11 @@ impl AttemptedCommandForecast {
         let rejected_post = matches!(&intent.command.action, Action::Post { .. })
             && intent.status == CommandStatus::Rejected && receipt.outcome == ReceiptOutcome::Rejected
             && receipt.filled == 0;
-        let mark_change_atoms = arrival.and_then(|(mark, ..)| {
-            Some(i128::from(mark?.price_atoms) - i128::from(self.context.source_mark_atoms?))
-        });
+        let mark = match self.public_review.as_ref()? {
+            CommandPublicReview::Arrival { mark, .. } | CommandPublicReview::Horizon { mark, .. } => mark,
+            _ => return None,
+        };
+        let mark_change_atoms = command_review_mark_change(mark.as_ref(), self.context.source_mark_atoms);
         let mut label = CommandReviewLabel {
             through: through.clone(), fill_lots: 0, mark_change_atoms,
             ledger_trade_id: None, second_ledger_trade_id: None, filled_generation: None,
@@ -1005,10 +1022,30 @@ impl ExecutionStatistics {
                         }
                         None => {}
                     }
+                    // Freeze the deadline's left-limit observation when the
+                    // Mark stream first advances beyond it. The other streams
+                    // can confirm the horizon after several more Mark updates.
+                    if !command_review_stream_crossed(before, PublicStream::Mark, deadline_ns)
+                        && command_review_stream_crossed(after, PublicStream::Mark, deadline_ns)
+                    {
+                        let mark = before.official_mark.as_ref().filter(|mark| {
+                            mark.receive_ns < deadline_ns && deadline_ns - mark.receive_ns <= maximum_age_ns
+                                && before.public_sources.get(PublicStream::Mark.source())
+                                    .is_some_and(|cursor| !cursor.identified_gap()
+                                        && cursor.last_receive_ns == mark.receive_ns
+                                        && cursor.last.as_ref().is_some_and(|last| !last.historical
+                                            && last.sampled_receive_ns == Some(mark.receive_ns)))
+                        });
+                        if let Some(mark) = mark {
+                            Arc::make_mut(forecast).horizon_mark = Some(mark.clone());
+                        }
+                    }
                     if public_receipt.is_none() || !command_review_crossed(after, deadline_ns) {
                         return true;
                     }
-                    Arc::make_mut(forecast).public_review = Some(CommandPublicReview::Horizon {
+                    let forecast = Arc::make_mut(forecast);
+                    forecast.public_review = Some(CommandPublicReview::Horizon {
+                        mark: forecast.horizon_mark.take(),
                         confirmed_through: confirmation.get_or_insert_with(|| Watermark {
                             sequence, chain_sha256: mm_core::journal::hex(hash),
                         }).clone(),
@@ -2957,6 +2994,11 @@ impl LearnerState {
                 }
                 match forecast.public_review.as_ref() {
                     Some(CommandPublicReview::Pending) => {
+                        if forecast.horizon_mark.as_ref().is_some_and(|mark| {
+                            mark.receive_ns >= forecast.context.deadline_ns || mark.price_atoms <= 0
+                        }) {
+                            return Err("pending command forecast has an invalid horizon Mark".into());
+                        }
                         self.execution.pending_public_reviews.insert((operation, *id));
                     }
                     Some(CommandPublicReview::Arrival { through, receive_ns, mark, confirmed_through, .. }) => {
@@ -2982,12 +3024,15 @@ impl LearnerState {
                             self.execution.pending_public_reviews.insert((operation, *id));
                         }
                     }
-                    Some(CommandPublicReview::Horizon { confirmed_through }) => {
+                    Some(CommandPublicReview::Horizon { confirmed_through, mark }) => {
                         confirmed_through.validate()?;
                         if confirmed_through.sequence <= forecast.attempt_through.sequence
                             || confirmed_through.sequence > sequence
                             || (confirmed_through.sequence == sequence && confirmed_through.chain_sha256 != checkpoint_hash)
                             || forecast.context.deadline_ns > state.clock_ns
+                            || mark.as_ref().is_some_and(|mark| {
+                                mark.receive_ns >= forecast.context.deadline_ns || mark.price_atoms <= 0
+                            })
                         {
                             return Err("command forecast horizon lies outside the restored learning cut".into());
                         }
@@ -3004,6 +3049,13 @@ impl LearnerState {
                             || (label.through.sequence == sequence && label.through.chain_sha256 != checkpoint_hash)
                         {
                             return Err("command review label lies outside the restored learning cut".into());
+                        }
+                        if let Some(CommandPublicReview::Horizon { mark, .. }) = forecast.public_review.as_ref()
+                            && label.mark_change_atoms != command_review_mark_change(
+                                mark.as_ref(), forecast.context.source_mark_atoms,
+                            )
+                        {
+                            return Err("command review label conflicts with its horizon Mark".into());
                         }
                         label.validate_booked_fills(forecast, state)?;
                     }
