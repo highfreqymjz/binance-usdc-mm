@@ -77,6 +77,8 @@ thread_local! {
     /// Measured wall cost on this thread of one stopped value and of one
     /// node in the backward pass, in nanoseconds (zero: not yet measured).
     static UNIT_COSTS: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
+    /// Measured mean wall cost (ns) and new states of one expansion.
+    static EXPANSION_COST: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
 }
 
 /// Return and reset this thread's propagation counters.
@@ -609,6 +611,8 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         // state not expanded, then the backward pass over every node), at
         // the unit costs measured on this host, would not finish in time.
         let (mut stop_ns, back_ns) = UNIT_COSTS.with(std::cell::Cell::get);
+        let (mut expand_ns, mut expand_children) = EXPANSION_COST.with(std::cell::Cell::get);
+        let mut expansions = (std::time::Duration::ZERO, 0usize, 0u32);
         let mut stop_phase = (std::time::Duration::ZERO, 0u32);
         let mut expanding = true;
         while !current.is_empty() {
@@ -618,9 +622,10 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                 record(|stats| stats.states = stats.states.saturating_add(1));
                 if expanding {
                     let now = std::time::Instant::now();
-                    let owed = (current.len() - position + next.len()) as f64;
+                    // After one more expansion: its own cost and its new states.
+                    let owed = (current.len() - position + next.len()) as f64 + expand_children;
                     let finish = now + std::time::Duration::from_nanos(
-                        (stop_ns * owed + back_ns * nodes.len() as f64).min(1e18) as u64,
+                        (expand_ns + stop_ns * owed + back_ns * (nodes.len() as f64 + expand_children)).min(1e18) as u64,
                     );
                     expanding = !expansion_deadline.is_some_and(|deadline| now >= deadline)
                         && !solve_deadline.is_some_and(|deadline| finish >= deadline);
@@ -650,6 +655,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                     self.stopped_value(&state, work)?;
                     stop_ns = measured.elapsed().as_nanos() as f64;
                 }
+                let expand_started = (std::time::Instant::now(), nodes.len());
                 let expanded = match self.expand(&state, reach, work)? {
                     Expansion::Terminal(value) => {
                         nodes[index].terminal = Some(value);
@@ -687,6 +693,10 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
                     branches.push(Branch { probability, outcomes: resolved });
                 }
                 nodes[index].branches = branches;
+                expansions = (expansions.0 + expand_started.0.elapsed(),
+                    expansions.1 + (nodes.len() - expand_started.1), expansions.2 + 1);
+                expand_ns = expansions.0.as_nanos() as f64 / f64::from(expansions.2);
+                expand_children = expansions.1 as f64 / f64::from(expansions.2);
             }
             current = next.values().copied().collect();
             current.sort_unstable();
@@ -727,6 +737,7 @@ impl<'a, 'm> RestingValuation<'a, 'm> {
         }
         let measured_back = backward_started.elapsed().as_nanos() as f64 / nodes.len().max(1) as f64;
         UNIT_COSTS.with(|costs| costs.set((stop_ns, measured_back)));
+        EXPANSION_COST.with(|costs| costs.set((expand_ns, expand_children)));
         root_nodes.into_iter()
             .map(|index| values[index].clone().ok_or_else(|| "resting root was not valued".into()))
             .collect()
