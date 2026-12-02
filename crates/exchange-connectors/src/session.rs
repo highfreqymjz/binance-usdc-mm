@@ -1796,8 +1796,14 @@ impl DecisionWorker {
                     // freshness of its cut; the search takes at most half of
                     // it, leaving the rest for the snapshot's queueing and the
                     // event thread's application.
+                    // The cut is the triggering event's receive time; the
+                    // time it already waited (ingress and queueing) counts
+                    // against the same freshness.
+                    let waited = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
+                        .and_then(|wall| u64::try_from(wall.as_nanos()).ok())
+                        .map_or(0, |wall| wall.saturating_sub(now_ns));
                     let budget = state.model.as_ref()
-                        .map_or(u64::MAX, |model| model.support.maximum_market_age_ns / 2);
+                        .map_or(u64::MAX, |model| model.support.maximum_market_age_ns.saturating_sub(waited) / 2);
                     mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|cell| cell.set(budget));
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
