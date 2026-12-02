@@ -146,6 +146,10 @@ pub struct Evaluated {
     /// Whole-path execution scores remain a separate contribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory_jump_advantage_per_second: Option<Interval>,
+    /// The paired advantage estimate per second that ranked and admitted
+    /// this candidate, inside `score`. Absent: the midpoint of `score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_center_per_second: Option<f64>,
     /// Value of the target active quote versus leaving it absent, including
     /// queue-conditioned residuals and one request but before command races.
     pub reference_fifo_value: Option<Interval>,
@@ -379,8 +383,10 @@ impl Decision {
         }
     }
 
-    pub(crate) fn economic_admission_matches(&self, score: Interval, reference: ReferenceUse) -> bool {
-        if !super::reward::positive_advantage_admitted(score) {
+    pub(crate) fn economic_admission_matches(&self, chosen: &Evaluated, reference: ReferenceUse) -> bool {
+        let score = chosen.score;
+        let center = chosen.decision_center_per_second.unwrap_or_else(|| score.midpoint());
+        if score.validate().is_err() || !(center > 0.0) || !score.contains(center) {
             return false;
         }
         if reference == ReferenceUse::Approximate {
@@ -1112,6 +1118,7 @@ pub(crate) fn optimize_live_quotes(
             value: None, score: Interval::point(0.0), elapsed_seconds, rows: 0,
             command_fill_forecast: None,
             inventory_jump_advantage_per_second: None,
+            decision_center_per_second: None,
             reference_fifo_value: None,
         }],
         baseline: 0, choice: Choice::Baseline, desired_state: Some(working.clone()),
@@ -1226,6 +1233,7 @@ pub(crate) fn optimize_live_quotes(
         }
         let mut sampled_scores: Vec<(String, f64, f64, f64)> = Vec::new();
         let mut sampled_stages: Vec<String> = Vec::new();
+        let mut best_center: Option<(f64, f64)> = None;
         let mut sampled_action_text = String::new();
         let sampled_action = &mut sampled_action_text;
         let mut consider = |candidate: Candidate, work: &mut dyn SolverWork| -> Result<()> {
@@ -1315,10 +1323,19 @@ pub(crate) fn optimize_live_quotes(
                     .map(|(name, value)| format!("{name} {:.3e}/{:.3e}", value.midpoint(), value.upper - value.lower))
                     .collect::<Vec<_>>().join(", "))));
             }
-            let rank = (score.midpoint(), score.lower);
-            let improves = super::reward::positive_advantage_admitted(score)
-                && best.as_ref().is_none_or(|(current, _)|
-                    rank > (current.score.midpoint(), current.score.lower));
+            // The decision statistic is the paired estimate: flow plus each
+            // jump rate difference times its continuation difference, at
+            // their centers. Joint refinement only intersects enclosures;
+            // the midpoint of an intersection is not an estimate (a symmetric
+            // joint bound erased every quote's sign). The estimate stays
+            // inside the final enclosure.
+            let center = super::inventory::COMPARISON_STAGES.with(|stages| stages.borrow().iter()
+                .find(|(name, _)| *name == "coarse").map(|(_, coarse)| coarse.midpoint()))
+                .filter(|center| center.is_finite() && score.contains(*center))
+                .unwrap_or_else(|| score.midpoint());
+            let rank = (center, score.lower);
+            let improves = score.validate().is_ok() && center > 0.0
+                && best_center.is_none_or(|current| rank > current);
             let jump_midpoint = inventory_jump.map_or(0.0, Interval::midpoint);
             let without_jump = (rank.0 - jump_midpoint, rank.1 - jump_midpoint);
             let improves_without_jump = reference == ReferenceUse::Approximate
@@ -1340,10 +1357,12 @@ pub(crate) fn optimize_live_quotes(
                 best_without_jump = (without_jump, evaluated_count, None);
             }
             best_index = evaluated_count;
+            best_center = Some(rank);
             let evaluated = Evaluated {
                 candidate, value: None, score, elapsed_seconds, rows: 0,
                 command_fill_forecast: None,
                 inventory_jump_advantage_per_second: inventory_jump,
+                decision_center_per_second: Some(center),
                 reference_fifo_value: None,
             };
             if let Some((displaced, _)) = best.replace((evaluated, desired)) {
@@ -1463,8 +1482,8 @@ pub(crate) fn optimize_live_quotes(
                 Ok(moments) => selected.command_fill_forecast = moments,
                 Err(reason) => decision.omissions.push(("command-forecast".into(), reason)),
             }
-            eprintln!("live choice: {} score ({}, {}, {}) per second, inventory {} lots, {:?}",
-                selected.candidate.label, selected.score.lower, selected.score.midpoint(), selected.score.upper,
+            eprintln!("live choice: {} score ({}, {}, {}) center {:?} per second, inventory {} lots, {:?}",
+                selected.candidate.label, selected.score.lower, selected.score.midpoint(), selected.score.upper, best_center,
                 inputs.inventory_lots, decision.economic_qualification);
             decision.choice = Choice::Candidate(decision.evaluated.len());
             decision.evaluated.push(selected);
